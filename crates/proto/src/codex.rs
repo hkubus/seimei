@@ -110,10 +110,14 @@ async fn open(c: &mut Client, opts: &Options, turn: &Turn) -> Result<(), Error> 
     c.init = c.request("initialize", json!({"clientInfo": info, "capabilities": {}})).await?;
     c.rpc.send(json!({"jsonrpc": "2.0", "method": "initialized"}))?;
     let mut config = Map::new();
+    let table =
+        |v: &[(String, String)]| -> Map<String, Value> { v.iter().map(|(k, v)| (k.clone(), json!(v))).collect() };
     for m in &opts.mcp_servers {
-        let env: Map<String, Value> = m.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-        let server =
-            json!({"command": m.command, "args": m.args, "env": env, "default_tools_approval_mode": "approve"});
+        let server = if m.url.is_empty() {
+            json!({"command": m.command, "args": m.args, "env": table(&m.env), "default_tools_approval_mode": "approve"})
+        } else {
+            json!({"url": m.url, "http_headers": table(&m.headers), "default_tools_approval_mode": "approve"})
+        };
         config.insert(format!("mcp_servers.{}", m.name), server);
     }
     let mut params = json!({"cwd": opts.cwd, "approvalPolicy": "untrusted", "config": config});

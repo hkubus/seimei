@@ -715,19 +715,23 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     fun loadOlder() {
         if (loadingOlder || !hasOlder) return
         loadingOlder = true
-        viewModelScope.launch {
-            try {
-                val evs = api.get("api/history?before=$firstId&limit=200").getJSONArray("events")
-                if (evs.length() > 0) {
-                    events.addAll(0, List(evs.length()) { evs.getJSONObject(it) })
-                    firstId = events[0].optLong("id")
-                    rebuild()
-                }
-                hasOlder = evs.length() > 0 && firstId > 1
-            } catch (e: IOException) {
-            } finally {
-                loadingOlder = false
+        viewModelScope.launch { older(200) }
+    }
+
+    /** Up to `limit` more of the chat, from before its first event. */
+    private suspend fun older(limit: Int) {
+        loadingOlder = true
+        try {
+            val evs = api.get("api/history?before=$firstId&limit=$limit").getJSONArray("events")
+            if (evs.length() > 0) {
+                events.addAll(0, List(evs.length()) { evs.getJSONObject(it) })
+                firstId = events[0].optLong("id")
+                rebuild()
             }
+            hasOlder = evs.length() > 0 && firstId > 1
+        } catch (e: IOException) {
+        } finally {
+            loadingOlder = false
         }
     }
 
@@ -902,6 +906,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             }
             "watches" -> loadWatches()
             "files" -> loadGallery()
+            "memory" -> loadMemory()
             "usage" -> refreshCost()
         }
         presence()
@@ -1244,12 +1249,118 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
+    // ---------- search (api/search) ----------
+
+    /** The Search tab's query as typed. */
+    var searchQuery by mutableStateOf("")
+    /** The hits so far, newest first, for the query `searched` ("" before the first answer), and whether older ones are left. */
+    var searchHits by mutableStateOf<List<JSONObject>>(emptyList())
+        private set
+    var searched by mutableStateOf("")
+        private set
+    var searchMore by mutableStateOf(false)
+        private set
+    private var searchRun = 0
+
+    /** Searches the history for `q` afresh, or with `more` for the matches before the last hit. */
+    fun search(q: String, more: Boolean = false) {
+        val run = ++searchRun
+        if (q.isBlank()) {
+            searched = ""
+            searchHits = emptyList()
+            searchMore = false
+            return
+        }
+        // The exact time, so the next page starts right after the last hit.
+        val before = if (more) searchHits.lastOrNull()?.let { java.math.BigDecimal(it.optDouble("t")).toPlainString() } else null
+        viewModelScope.launch {
+            try {
+                val r = api.get("api/search?q=" + java.net.URLEncoder.encode(q, "UTF-8") + (before?.let { "&before=$it" } ?: ""))
+                if (run != searchRun) return@launch
+                val hits = r.optJSONArray("hits").objects()
+                searchHits = if (before != null) searchHits + hits else hits
+                searchMore = r.optBoolean("more")
+                searched = q
+            } catch (e: IOException) {
+                if (run == searchRun) snack = errorOf(e)
+            }
+        }
+    }
+
+    /** A search hit: the chat at its message (earlier pages load until it is in), or the page of its side thread or shikigami. */
+    fun openHit(h: JSONObject) {
+        when (h.str("in")) {
+            "thread" -> openThread(h.str("log"))
+            "worker" -> openWorker(h.str("log"))
+            else -> viewModelScope.launch {
+                val id = h.optLong("id")
+                while (hasOlder && firstId > id) {
+                    val was = firstId
+                    older(minOf(firstId - id + 20, 1000L).toInt())
+                    if (firstId == was) break
+                }
+                show("chat")
+                showLane(if (h.str("lane") == "t") "t" else "c", "e$id")
+            }
+        }
+    }
+
     fun loadGallery() {
         viewModelScope.launch {
             try {
                 gallery = api.get("api/gallery").optJSONArray("items").objects()
             } catch (e: IOException) {
             }
+        }
+    }
+
+    // ---------- memory (api/memory) ----------
+
+    /** The Memory tab's file: "notes.md" or "style.md". */
+    var memoryFile by mutableStateOf("notes.md")
+        private set
+    /** api/memory: each file as it is now; null until it loads. */
+    var memory by mutableStateOf<JSONObject?>(null)
+        private set
+    /** memoryFile's changes, newest first. */
+    var memoryLog by mutableStateOf<List<JSONObject>>(emptyList())
+        private set
+    /** Only the latest load lands: tapping between the files fast drops the older answer. */
+    private var memoryRun = 0
+
+    /** Loads the files and one's history; the tab shows that file once it is in. */
+    fun loadMemory(file: String = memoryFile) {
+        val mine = ++memoryRun
+        viewModelScope.launch {
+            try {
+                val now = api.get("api/memory")
+                val log = api.get("api/memory/log?file=" + java.net.URLEncoder.encode(file, "UTF-8")).optJSONArray("changes").objects()
+                if (mine != memoryRun) return@launch
+                memory = now
+                memoryLog = log
+                memoryFile = file
+            } catch (e: IOException) {
+            }
+        }
+    }
+
+    /** What a change did to a file, as unified diff hunks; null when it could not load. */
+    suspend fun memoryDiff(file: String, id: Long): String? = try {
+        api.get("api/memory/diff/$id?file=" + java.net.URLEncoder.encode(file, "UTF-8")).str("diff")
+    } catch (e: IOException) {
+        null
+    }
+
+    /** Puts a file back as it was after a change; the server notes it in the chat and tells seimei. */
+    fun restoreMemory(file: String, id: Long) {
+        viewModelScope.launch {
+            try {
+                api.post("api/memory/restore", JSONObject().put("id", id).put("file", file))
+            } catch (e: IOException) {
+                chat.local("Couldn't restore $file: ${errorOf(e)}")
+                publish()
+            }
+            loadMemory(file)
         }
     }
 
@@ -1879,6 +1990,43 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 }
             } finally {
                 picturesSaving = picturesSaving - name
+            }
+        }
+    }
+
+    /** The data export is on its way into Downloads/seimei. */
+    var exporting by mutableStateOf(false)
+        private set
+
+    /** Saves the data export (docs/security.md) into Downloads/seimei; the server notes it in the chat. */
+    fun exportData() {
+        if (exporting) return
+        exporting = true
+        val cr = getApplication<Application>().contentResolver
+        val name = "seimei-export-${java.time.LocalDate.now()}.jsonl.gz"
+        viewModelScope.launch {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, "application/gzip")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/seimei")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            var uri: Uri? = null
+            try {
+                uri = withContext(Dispatchers.IO) { cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) } ?: throw IOException("no Downloads")
+                val out = withContext(Dispatchers.IO) { cr.openOutputStream(uri) } ?: throw IOException("cannot write")
+                out.use { api.download("api/export", it) }
+                withContext(Dispatchers.IO) { cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null) }
+                chat.local("Saved $name in Downloads/seimei", "")
+                publish()
+            } catch (e: Exception) {
+                uri?.let { withContext(Dispatchers.IO + NonCancellable) { cr.delete(it, null, null) } }
+                if (e !is kotlinx.coroutines.CancellationException) {
+                    chat.local("Couldn't export the data")
+                    publish()
+                }
+            } finally {
+                exporting = false
             }
         }
     }

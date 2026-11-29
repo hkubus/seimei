@@ -406,6 +406,11 @@ impl Plugins {
         }
     }
 
+    /// Every session token: a data export hides them.
+    pub fn tokens(&self) -> Vec<String> {
+        self.tokens.lock().unwrap().keys().cloned().collect()
+    }
+
     /// Drop a session's token (a shikigami whose start was taken back).
     pub fn forget(&self, who: &str, worker: Option<&str>) {
         self.tokens.lock().unwrap().retain(|_, g| !(g.who == who && g.worker.as_deref() == worker));

@@ -1,4 +1,4 @@
-// The navigation drawer (M3 modal): seimei, the recent side threads, agents and watches, files; usage and settings at its foot.
+// The navigation drawer (M3 modal): seimei and search, the recent side threads, agents and watches, files and memory; usage and settings at its foot.
 // The menu icon opens it, and so does a sideways swipe anywhere; the phone's back button closes it.
 import { $, S, hooks, el, svg, short, when } from './util.js';
 import { fromWorker, fromSession, tile, tint, pageOpen } from './agents.js';
@@ -6,6 +6,8 @@ import { THR } from './threads.js';
 import { WATCH_ICON, due, loadWatches } from './pages.js';
 import { tone, fmtPct } from './usage.js';
 import { sheet } from './sheet.js';
+import { SEARCH } from './search.js';
+import { MEMORY } from './memory.js';
 
 const wrap = $('drawer');
 const list = $('drawer-list');
@@ -17,8 +19,8 @@ const TUNE = 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 1
 // How many recent rows each section shows; its header opens the rest.
 const RECENT = { threads: 3, agents: 4, watches: 3 };
 
-// Set by app.js: where a pick goes (a page, a thread, the threads archive).
-export const nav = { go: () => {}, thread: () => {}, agent: () => {}, threadsArchive: () => {} };
+// Set by app.js: where a pick goes (a page, a thread, the threads archive, a search hit in the chat).
+export const nav = { go: () => {}, thread: () => {}, agent: () => {}, threadsArchive: () => {}, chatEvent: () => {} };
 
 export const drawerOpen = () => !wrap.hidden;
 
@@ -82,6 +84,7 @@ export function renderDrawer() {
   const n = S.unread || 0;
   parts.push(item(glyph(), 'seimei', { on: tab === 'chat', run: () => nav.go('chat'),
     trail: n ? el('i', 'nbadge', n > 99 ? '99+' : String(n)) : null }));
+  parts.push(item(svg(SEARCH, 22), 'Search', { on: tab === 'search', run: () => nav.go('search') }));
   parts.push(el('hr'));
 
   parts.push(head('Side threads', () => nav.go('threads')));
@@ -108,6 +111,7 @@ export function renderDrawer() {
   }
   parts.push(el('hr'));
   parts.push(item(svg(FILES, 22), 'Files', { on: tab === 'files', run: () => nav.go('files') }));
+  parts.push(item(svg(MEMORY, 22), 'Memory', { on: tab === 'memory', run: () => nav.go('memory') }));
   list.replaceChildren(...parts);
 
   const w = S.usage?.windows?.five_hour;

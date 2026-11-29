@@ -47,8 +47,13 @@ pub struct Window {
 }
 
 fn password() -> Option<String> {
+    password_in(&data_dir())
+}
+
+/// The remote-control password in a data folder's kitty-rc.conf.
+pub(crate) fn password_in(data: &Path) -> Option<String> {
     static PW: LazyLock<Regex> = LazyLock::new(|| re(r#"remote_control_password\s+"([^"]+)""#));
-    let text = std::fs::read_to_string(data_dir().join("kitty-rc.conf")).ok()?;
+    let text = std::fs::read_to_string(data.join("kitty-rc.conf")).ok()?;
     PW.captures(&text).map(|c| c[1].to_string())
 }
 

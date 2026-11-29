@@ -110,6 +110,26 @@ Push goes to phones only while they are away, so the server holds pushes while t
 
 A browser turns on notifications in Settings, under Notifications. The page subscribes through the Push API, and `/sw.js` shows what comes while the page is closed or its tab is hidden. The subscription ends with the browser's login. Opening the page clears what it shows. A browser gets no take-backs, because it would show an empty notification.
 
+## Search
+
+Search, in the drawer, finds the messages in the chat, the side threads and the shikigami that hold every word of a query, in any case, newest first. It reads what was said: the user's and seimei's messages, voice turns, reports, notes and captions. Tool calls and their output stay out.
+
+`GET /api/search?q=` scans the logs the server already holds in memory, so there is no index to keep in step. A page holds 50 hits, and `before=<t>`, the last hit's time, gives the next. Each hit is `{in, log, name, id, t, type, lane, parts}`, where `in` is `chat`, `thread` or `worker` and `parts` alternate plain and matched text around the first match.
+
+A hit in the chat opens the chat at its message, loading earlier history until it is in. A hit in a side thread or a shikigami opens its page. The web page also scrolls to the message when it is among the 400 the page loads.
+
+## Memory
+
+seimei keeps versions of `notes.md` and `style.md`, so Memory in the drawer shows each file as it is, every change to it with its diff, and Restore. The page only reads; the agents and the user still edit the files where they are.
+
+- The versions live in `memory.json` in the state folder, a state file written like the others. Each holds the whole file, and a file keeps its newest 200 changes.
+- The dispatcher edits the files with its own tools on any harness, so seimei keeps a version after each of its turns, named after the user's newest message, such as `After "remember I moved"`. A one-minute check keeps the rest as `Changed between turns`, and startup keeps what changed while seimei was off.
+- Restore writes the file as it was after the chosen change, as a new version, so the history is never rewritten. It keeps any newer edit first, the chat says what was restored, and the dispatcher hears it with its next message.
+- seimei reads and writes the two files itself and follows no link. A symlink, a hard link or anything but a plain text file gets no version, the page does not show it, and Restore refuses it. Restore writes a new file and renames it into place.
+- A harness's own memory, such as the `[voice] memory` folder, belongs to that harness and stays out.
+
+The routes are `GET /api/memory` for the files, `GET /api/memory/log?file=` for a file's changes as `{id, t, message, added, removed}`, `GET /api/memory/diff/{id}?file=` for one change's diff, and `POST /api/memory/restore` with `{id, file}`. The diff is unified, with 3 lines of context, as git prints it.
+
 ## Cards
 
 A card holds a tool call until the user answers it on the phone or the web. Cards come from three sources.
@@ -134,7 +154,7 @@ seimei keeps its config in `~/.config/seimei/` and its state in `~/.local/share/
 | `~/.local/state/seimei/seimei.log` | the OpenRC service's log |
 | `$XDG_RUNTIME_DIR/seimei/browser.sock` | the browser connector's socket |
 
-The state folder holds the events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds the watch rules, and `boot.json` with `sessions-seen.json` what a start after a reboot reports. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
+The state folder holds the events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds the watch rules, `memory.json` the versions of the notes and style, and `boot.json` with `sessions-seen.json` what a start after a reboot reports. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
 
 ## Themes
 
@@ -195,6 +215,9 @@ The code map lists where each part lives. Paths are relative to the repo root.
 - `plan.rs`: the `[models]` plan.
 - `style.rs`: the user's writing style, from `style.md` in the state folder.
 - `recall.rs`: what survives a compaction.
+- `search.rs`: the history search over the chat, side threads and shikigami.
+- `memory.rs`: the versions of notes.md and style.md, and their diffs.
+- `export.rs`: the data export, with its secrets hidden.
 
 `crates/core/src` also holds the checks:
 
@@ -215,9 +238,9 @@ Dictation, voice and plugins:
 
 The binary, the server and the clients:
 
-- `crates/server/src/lib.rs`: every HTTP route. `threads.rs` has the handlers for side threads, watch rules and the files gallery, and `adb.rs` the watch's adb relay.
+- `crates/server/src/lib.rs`: every HTTP route. `threads.rs` has the handlers for side threads, watch rules and the files gallery, `memory.rs` the Memory page's, and `adb.rs` the watch's adb relay.
 - `crates/seimei/src`: `main.rs` for startup and the account commands, `lib.rs` for the list of built-in plugins, `setup.rs` and `update.rs`.
-- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
+- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `memory.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
 - `android/`: the app, with the same screens in Compose. `Dictate.kt` is the mic.
 
 ## Tests

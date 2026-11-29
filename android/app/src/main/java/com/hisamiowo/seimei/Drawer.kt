@@ -85,7 +85,7 @@ import kotlin.math.abs
 import org.json.JSONObject
 import java.time.LocalDate
 
-// The navigation drawer (M3 modal look, its own swipe): seimei, the recent side threads, agents and watches, files; usage and settings at its foot.
+// The navigation drawer (M3 modal look, its own swipe): seimei and search, the recent side threads, agents and watches, files and memory; usage and settings at its foot.
 // And the drawer's quieter pages: watches, files, settings.
 
 /** How many recent rows each section shows; its header opens the rest. */
@@ -146,6 +146,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                 on = tab == "chat", trail = if (n > 0) ({ Text(if (n > 99) "99+" else "$n", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.primary) }) else null) {
                 vm.show("chat")
             }
+            Item("Search", { Ico(Icons.search) }, on = tab == "search") { vm.show("search") }
             Rule()
             Head("Side threads") { vm.show("threads") }
             for (t in vm.threads.take(RECENT_THREADS)) {
@@ -171,6 +172,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
             }
             Rule()
             Item("Files", { Ico(Icons.files) }, on = tab == "files") { vm.show("files") }
+            Item("Memory", { Ico(Icons.notebook) }, on = tab == "memory") { vm.show("memory") }
         }
         Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {
             HorizontalDivider(Modifier.padding(horizontal = 28.dp, vertical = 8.dp), color = cs.outlineVariant)
@@ -343,6 +345,7 @@ fun SettingsTab(vm: Seimei) {
         if (Delivery.available) add(Triple("Notifications", Icons.bell) { vm.pushTest = null; notifications = true })
         add(Triple("Theme", Icons.palette) { themes = true })
         add(Triple("Activity log", Icons.shield) { audit = true })
+        add(Triple(if (vm.exporting) "Exporting data" else "Export data", Icons.download) { vm.exportData() })
         add(Triple("Log out", Icons.logout) { vm.logOut() })
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 24.dp)) {

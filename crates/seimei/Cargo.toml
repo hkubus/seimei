@@ -26,6 +26,7 @@ toml = "1.1.8"
 mimalloc = { version = "0.1.52", default-features = false }
 
 [dev-dependencies]
+flate2 = "1.1.10"
 futures-util = "0.3.34"
 minisign = "0.10.0"
 openssl = "0.10.81"

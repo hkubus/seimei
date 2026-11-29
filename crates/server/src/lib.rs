@@ -61,6 +61,7 @@ macro_rules! attempt {
     };
 }
 
+mod memory;
 mod threads;
 
 fn conflict(e: impl std::fmt::Display) -> Response {
@@ -125,6 +126,8 @@ pub struct App {
     pub voice: Option<Arc<seimei_core::voice::Voice>>,
     /// The watch's adb relay (docs/watch-adb.md): adb's connections waiting for their watch.
     pub adb: adb::Relay,
+    /// notes.md and style.md under git; None without git.
+    pub memory: Arc<seimei_core::memory::Memory>,
 }
 
 /// What the server is built from.
@@ -270,6 +273,7 @@ impl App {
             asr,
             voice,
             adb: Default::default(),
+            memory: Arc::new(seimei_core::memory::Memory::open(state)),
         })
     }
 
@@ -384,6 +388,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/sw.js", get(service_worker))
         .route("/api/hello", get(hello))
         .route("/api/history", get(history))
+        .route("/api/search", get(search))
+        .route("/api/export", get(export))
+        .route("/api/memory", get(memory::files))
+        .route("/api/memory/log", get(memory::log))
+        .route("/api/memory/diff/{id}", get(memory::diff))
+        .route("/api/memory/restore", post(memory::restore))
         .route("/api/stream", get(stream))
         .route("/api/auth/me", get(me))
         .route("/api/app", get(app_info))
@@ -869,6 +879,127 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let events: Vec<Cow<Value>> = events.iter().map(|e| app.sized(e)).collect();
     ok(json!({"events": events, "last": app.events.last_id(), "state": app.state(), "workers": app.workers()["list"],
               "threads": app.pool.thread_listing()}))
+}
+
+/// Hits per search page.
+const HITS: usize = 50;
+
+/// History search (docs/architecture.md): the chat, the side threads and the shikigami, newest first, paged by `before` (a time).
+async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
+    let before = match q.get("before").filter(|b| !b.is_empty()).map(|b| b.parse::<f64>()) {
+        None => None,
+        Some(Ok(b)) if b.is_finite() => Some(b),
+        Some(_) => return bad_request(),
+    };
+    let query = q.get("q").cloned().unwrap_or_default();
+    let (hits, more) = tokio::task::spawn_blocking(move || {
+        use seimei_core::search::{Log, search};
+        let all = usize::MAX;
+        let chat = Log { kind: "chat", id: String::new(), name: String::new(), events: app.events.before(None, all) };
+        let mut logs = vec![chat];
+        for (kind, ws) in [("thread", app.pool.threads()), ("worker", app.pool.all())] {
+            for w in ws {
+                logs.push(Log { kind, id: w.id.clone(), name: w.name(), events: w.log.before(None, all) });
+            }
+        }
+        search(&logs, &query, before, HITS)
+    })
+    .await
+    .unwrap_or_default();
+    ok(json!({"hits": hits, "more": more}))
+}
+
+/// Data export (docs/security.md): the history and lists as gzipped JSON Lines, secrets hidden, streamed as it is written.
+/// The chat notes which device took it.
+async fn export(State(app): Shared, method: Method, headers: HeaderMap) -> Response {
+    // A GET that writes to the chat: no other site may start it. The app sends no Sec-Fetch-Site.
+    let site = headers.get("sec-fetch-site").map(|v| v.to_str().unwrap_or(""));
+    if site.is_some_and(|s| s != "same-origin" && s != "none") {
+        return json_status(StatusCode::FORBIDDEN, json!({"error": "An export starts on seimei's own page"}));
+    }
+    let name = format!("seimei-export-{}.jsonl.gz", seimei_core::util::local_time(now(), "%Y-%m-%d"));
+    let head = [
+        (header::CONTENT_TYPE, "application/gzip".to_string()),
+        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+        (header::CACHE_CONTROL, "no-store".to_string()),
+    ];
+    if method == Method::HEAD {
+        return head.into_response();
+    }
+    let state = app.pool.state().to_path_buf();
+    let mut secrets = match seimei_core::export::secrets_here(&state) {
+        Ok(s) => s,
+        Err(e) => return json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e})),
+    };
+    secrets.extend(app.pool.plugins.tokens());
+    let deny = app.pool.denied();
+    let text = match requester(&app, &headers) {
+        Some(who) => format!("Your data was exported from {who}."),
+        None => "Your data was exported.".into(),
+    };
+    app.events.add(json!({"type": "system", "level": "warn", "text": text}));
+    let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(16);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let chunks = std::io::BufWriter::with_capacity(1 << 16, Chunks(tx.clone()));
+        let mut gz = flate2::write::GzEncoder::new(chunks, flate2::Compression::default());
+        let done = seimei_core::export::write(&state, &deny, &secrets, &mut gz).and_then(|_| gz.finish()?.flush());
+        // A failure ends the download with an error, so the file is not taken for whole.
+        if let Err(e) = done {
+            let _ = tx.blocking_send(Err(e));
+        }
+    });
+    (head, Body::from_stream(ReceiverStream::new(rx))).into_response()
+}
+
+/// What the export writes, handed to the response a chunk at a time.
+struct Chunks(mpsc::Sender<std::io::Result<Bytes>>);
+
+impl std::io::Write for Chunks {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let gone = |_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the download stopped");
+        self.0.blocking_send(Ok(Bytes::copy_from_slice(buf))).map_err(gone)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Who a request comes from, for a note in the chat: a paired phone by name, or a browser; None with no login.
+fn requester(app: &App, headers: &HeaderMap) -> Option<String> {
+    let s = app.auth.as_ref()?.current(headers)?;
+    let Some(id) = s.device else { return Some(browser(&s.agent).unwrap_or_else(|| "a browser".into())) };
+    let named = auth(app).devices().into_iter().find(|d| d["id"] == json!(id));
+    Some(format!("the phone {}", named.and_then(|d| d["name"].as_str().map(String::from)).unwrap_or(id)))
+}
+
+/// A browser's name and system from its user agent: "Firefox on Linux".
+fn browser(ua: &str) -> Option<String> {
+    let pick = |list: &[(&str, &'static str)]| list.iter().find(|(m, _)| ua.contains(m)).map(|(_, n)| *n);
+    let name = pick(&[
+        ("Edg/", "Edge"),
+        ("OPR/", "Opera"),
+        ("Firefox/", "Firefox"),
+        ("Chrome/", "Chrome"),
+        ("Safari/", "Safari"),
+    ]);
+    let os = pick(&[
+        ("Android", "Android"),
+        ("iPhone", "iOS"),
+        ("iPad", "iPadOS"),
+        ("Windows", "Windows"),
+        ("Mac OS", "macOS"),
+        ("CrOS", "ChromeOS"),
+        ("Linux", "Linux"),
+    ]);
+    match (name, os) {
+        (Some(n), Some(o)) => Some(format!("{n} on {o}")),
+        (Some(n), None) => Some(n.into()),
+        (None, Some(o)) => Some(format!("a browser on {o}")),
+        (None, None) => None,
+    }
 }
 
 fn sse(ev: &Value) -> Bytes {

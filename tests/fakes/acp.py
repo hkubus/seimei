@@ -152,7 +152,9 @@ def turn(sid: str, text: str) -> str:
         os._exit(3)
     elif cmd == "!mcp":
         got = [{"name": m.get("name"), "command": m.get("command"), "args": m.get("args"),
-                "env": sorted(e["name"] for e in m.get("env") or [])} for m in sessions[sid]["mcp"]]
+                "env": sorted(e["name"] for e in m.get("env") or [])} if "url" not in m else
+               {"name": m.get("name"), "type": m.get("type"), "url": m.get("url"),
+                "headers": sorted(h["name"] for h in m.get("headers") or [])} for m in sessions[sid]["mcp"]]
         say(sid, json.dumps(got))
     elif cmd == "!call":
         server, tool, args = rest.split(" ", 2)
@@ -223,7 +225,7 @@ def handle(msg: dict):
         return
     if method == "initialize":
         caps = {"loadSession": not os.environ.get("FAKE_ACP_NO_LOAD"), "promptCapabilities": {"image": True},
-                "mcpCapabilities": {"http": False, "sse": False}}
+                "mcpCapabilities": {"http": bool(os.environ.get("FAKE_ACP_HTTP")), "sse": False}}
         if os.environ.get("FAKE_ACP_RESUME"):
             caps["sessionCapabilities"] = {"resume": {}}
         send({"id": i, "result": {"protocolVersion": 1, "agentCapabilities": caps, "authMethods": [],

@@ -64,7 +64,8 @@ pub fn configured(cfg: &toml::Table, key: &str) -> String {
 }
 
 /// seimei's own secrets in its data folder, and in the dev server's: what [approvals] deny_paths holds by default.
-const SECRETS: [&str; 6] = ["auth.json", "unlock", "push-vapid.pem", "kitty-rc.conf", "signing/", "firebase/"];
+pub(crate) const SECRETS: [&str; 6] =
+    ["auth.json", "unlock", "push-vapid.pem", "kitty-rc.conf", "signing/", "firebase/"];
 
 /// The paths no agent of seimei's may read or edit, from [approvals] deny_paths: absolute or under `~`, a folder with a trailing `/`.
 pub fn deny_paths(cfg: &toml::Table) -> Vec<String> {

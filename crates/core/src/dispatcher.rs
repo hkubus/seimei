@@ -360,6 +360,8 @@ pub struct Dispatcher {
     pub drift: OnceLock<Text>,
     /// The open board items and running shikigami, for the block after a compaction; set by the wiring.
     pub recall: OnceLock<Text>,
+    /// Runs as each turn ends (memory keeps a version of what it changed); set by the wiring.
+    pub turn_ended: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl crate::workers::Listener for Dispatcher {
@@ -402,6 +404,7 @@ impl Dispatcher {
             rx: std::sync::Mutex::new(Some(rx)),
             drift: OnceLock::new(),
             recall: OnceLock::new(),
+            turn_ended: OnceLock::new(),
         })
     }
 
@@ -988,6 +991,12 @@ impl Turns {
         self.d.busy.store(self.busy, Ordering::Relaxed);
         if before != (self.connected, self.busy) {
             self.events.flash(self.d.state());
+        }
+        if before.1
+            && !self.busy
+            && let Some(f) = self.d.turn_ended.get()
+        {
+            f();
         }
     }
 

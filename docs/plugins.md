@@ -147,6 +147,25 @@ What it is for and its rules."""
 
 External servers get no cards of their own. Their calls go through Claude Code's permission prompts like any other tool, so "Always allow" works for them.
 
+### Remote servers
+
+A server at a `url` speaks streamable HTTP, and its login goes in `headers`. Claude Code and Codex always get it, and an ACP agent gets it when its `initialize` says it takes HTTP servers, with `mcpCapabilities.http`.
+
+```toml
+[plugins.deals]
+url = "https://deals.example/mcp"
+headers = { Authorization = "Bearer <token>" }
+prompt = """## Deals
+What it is for and its rules."""
+```
+
+seimei runs no sign-in for a server. Its sessions have no terminal, so no harness can open an OAuth login in them.
+
+- A server that takes a bearer token gets it in `headers`.
+- A server that signs in only with OAuth needs a token got once by hand, then put in `headers`. This holds only while the token does not expire, since nothing refreshes it.
+
+An ACP agent that takes no HTTP servers starts without the server, and seimei's log names it. An SSE server, `type = "sse"`, reaches Claude Code only. The token is plain text in config.toml, which the agents can read, since they run as the user.
+
 ## Writing a plugin
 
 A user plugin is a folder `~/.config/seimei/plugins/<name>/` with a `plugin.toml`, and it can be written in any language. Start from [plugins/template](../plugins/template/README.md), which has the steps and the full contract.

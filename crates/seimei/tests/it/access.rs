@@ -80,6 +80,12 @@ pub(crate) struct Reply {
 
 /// One HTTP/1.1 request; `headers` are "Name: value" lines, Host and Content-Length are added unless given.
 pub(crate) fn call(port: u16, method: &str, path: &str, headers: &[&str], body: &[u8]) -> Reply {
+    let (status, head, body) = call_raw(port, method, path, headers, body);
+    Reply { status, head, body: String::from_utf8_lossy(&body).into_owned() }
+}
+
+/// `call` with the body as sent: the status, the head and the bytes.
+pub(crate) fn call_raw(port: u16, method: &str, path: &str, headers: &[&str], body: &[u8]) -> (u16, String, Vec<u8>) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     let mut req = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
@@ -98,10 +104,11 @@ pub(crate) fn call(port: u16, method: &str, path: &str, headers: &[&str], body: 
     let _ = s.write_all(body);
     let mut out = vec![];
     let _ = s.read_to_end(&mut out);
-    let text = String::from_utf8_lossy(&out).into_owned();
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let split = out.windows(4).position(|w| w == b"\r\n\r\n");
+    let (head, body) = split.map_or((&out[..], &[][..]), |at| (&out[..at], &out[at + 4..]));
+    let head = String::from_utf8_lossy(head).into_owned();
     let status = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-    Reply { status, head: head.to_string(), body: body.to_string() }
+    (status, head, body.to_vec())
 }
 
 pub(crate) fn post_json(port: u16, path: &str, extra: &[&str], body: &str) -> Reply {
