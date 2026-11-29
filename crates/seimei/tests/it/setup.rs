@@ -86,7 +86,21 @@ fn setup_first_run_then_again() {
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     assert!(out.contains("Claude Code 2.1.296 found"), "{out}");
-    assert!(out.contains("at least 8"), "the short one is refused: {out}");
+    // Every built-in is asked, in its order, and nothing else is: a plugin left out or added would shift the answers.
+    let names = seimei::BUILTINS.map(|f| f.name);
+    assert_eq!(names, ["desktop", "browser", "music", "queue", "homeassistant", "proxmox", "pbs", "uptimekuma"]);
+    let asked = String::from_utf8_lossy(&o.stderr);
+    let mut rest = &asked[..];
+    for f in &seimei::BUILTINS {
+        let question = format!("  {}: {}; needs {}", f.name, f.what, f.needs);
+        let at = rest.find(&question).unwrap_or_else(|| panic!("{} is asked after the one before it: {asked}", f.name));
+        rest = &rest[at + question.len()..];
+        let enable = rest.starts_with(". Enable [y/N]: ") || rest.starts_with(" (found). Enable [y/N]: ");
+        assert!(enable, "{} is asked whether to enable it: {rest}", f.name);
+    }
+    assert_eq!(asked.matches(". Enable [y/N]: ").count(), 8, "{asked}");
+    // Both short ones are refused, and only they: the plugins' answers end where the password's begin.
+    assert_eq!(out.matches("use at least 8 characters").count(), 2, "{out}");
 
     let cfg: toml::Table = h.read("cfg/seimei/config.toml").parse().unwrap();
     assert_eq!(cfg["server"]["port"].as_integer(), Some(9100));
