@@ -152,6 +152,8 @@ pub struct Plugins {
     pub seimei: OnceLock<SeimeiTools>,
     /// `seimei mcp` in the user's own sessions; set by the worker pool.
     pub share: OnceLock<ShareTools>,
+    /// The enabled plugins that could not load, with why; the heartbeat tells of them.
+    pub failed: Vec<(String, String)>,
 }
 
 /// A session token's session: who it is, the plugins it was given, and its agent process.
@@ -255,6 +257,7 @@ impl Plugins {
             own: OnceLock::new(),
             seimei: OnceLock::new(),
             share: OnceLock::new(),
+            failed: vec![],
         };
         let enabled = cfg.get("enabled").and_then(|e| e.as_array()).cloned().unwrap_or_default();
         for name in enabled.iter().filter_map(|n| n.as_str()) {
@@ -262,18 +265,23 @@ impl Plugins {
             if let Some(f) = builtins.iter().find(|f| f.name == name) {
                 match out.factory(f, &own, state, exe) {
                     Ok(p) => out.list.push(p),
-                    Err(e) => eprintln!("seimei: plugin {name}: {e}; seimei goes on without it"),
+                    Err(e) => out.skip(name, e),
                 }
                 continue;
             }
             match out.plugin(name, &own, &dir) {
                 Ok(p) => out.list.push(p),
-                Err(e) => eprintln!("seimei: plugin {name}: {e}; seimei goes on without it"),
+                Err(e) => out.skip(name, e),
             }
         }
         let names = out.names();
         eprintln!("seimei: plugins: {}", if names.is_empty() { "none".into() } else { names.join(", ") });
         out
+    }
+
+    fn skip(&mut self, name: &str, e: String) {
+        eprintln!("seimei: plugin {name}: {e}; seimei goes on without it");
+        self.failed.push((name.into(), e));
     }
 
     /// A built-in Factory, made and listed.

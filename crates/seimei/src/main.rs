@@ -511,6 +511,8 @@ fn main() {
             });
         }
         tokio::spawn(app.watches.clone().run(events.clone()));
+        let heartbeat = seimei_core::heartbeat::Heartbeat::new(&state.join("heartbeat.json"));
+        tokio::spawn(heartbeat.run(app.pool.clone(), state.clone()));
         tokio::spawn(app.pool.plugins.clone().listen(app.approvals.clone()));
         seimei::link(&app.pool.plugins);
         let (pool, disp) = (app.pool.clone(), app.dispatcher.clone());

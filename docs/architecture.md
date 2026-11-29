@@ -95,6 +95,8 @@ A watch rule pings the user, or wakes the dispatcher with its own note, when som
 
 A command outlives a restart of seimei. Under systemd it runs in a scope of its own. Elsewhere it runs in a cgroup next to seimei's, since the OpenRC service empties seimei's cgroup on stop. A restarted seimei finds it by pid and start time and still sees its exit file. A command that ends without one, after a kill or a reboot, wakes the dispatcher with no exit code. seimei never runs it again by itself.
 
+The heartbeat looks every 30 minutes, in Rust and with no model, for trouble that nothing else reports: a shikigami that waits on the user for a question or a card, pushes to a device that failed 3 times in a row, a plugin that did not load, and less than 1 GB free on the state folder's disk. A finding seen at two looks in a row reaches the dispatcher once, as a [seimei] line. A waiting shikigami and a full disk wake it, and the rest wait for its next turn. A finding that goes away is forgotten, so it is told again if it comes back. Usage warnings and failing poll rules are left to their own reports.
+
 At each start seimei compares the machine's boot id with the one in `boot.json`. On a new boot the dispatcher wakes with the shikigami that were mid-task, the user's sessions as last seen in `sessions-seen.json`, and the after_reboot notes. A note that names a session of the user's resumes it in a terminal with its message, since the user approved it with the reboot. The other sessions are only reported.
 
 ## Events and clients
@@ -135,7 +137,7 @@ seimei keeps its config in `~/.config/seimei/` and its state in `~/.local/share/
 | `~/.local/state/seimei/seimei.log` | the OpenRC service's log |
 | `$XDG_RUNTIME_DIR/seimei/browser.sock` | the browser connector's socket |
 
-The state folder holds the events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds the watch rules, and `boot.json` with `sessions-seen.json` what a start after a reboot reports. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
+The state folder holds the events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds the watch rules, `heartbeat.json` what the heartbeat found, and `boot.json` with `sessions-seen.json` what a start after a reboot reports. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
 
 ## Themes
 
@@ -203,7 +205,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 - `audit.rs`: the audit log of every tool call.
 - `approvals.rs`: cards that wait for the user.
 
-State and the user live in `crates/core/src` too. `events.rs` is the log, next to `auth.rs`, `push.rs`, `files.rs`, `uploads.rs`, `usage.rs`, `cost.rs`, `metrics.rs`, `watches.rs` with `cron.rs`, `boot.rs`, `archive.rs`, `aliases.rs`, `wake.rs`, `deploys.rs` and `util.rs`.
+State and the user live in `crates/core/src` too. `events.rs` is the log, next to `auth.rs`, `push.rs`, `files.rs`, `uploads.rs`, `usage.rs`, `cost.rs`, `metrics.rs`, `watches.rs` with `cron.rs`, `heartbeat.rs`, `boot.rs`, `archive.rs`, `aliases.rs`, `wake.rs`, `deploys.rs` and `util.rs`.
 
 Dictation, voice and plugins:
 

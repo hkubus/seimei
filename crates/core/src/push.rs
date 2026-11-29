@@ -447,6 +447,8 @@ struct State {
     pings: HashMap<String, Vec<(String, String)>>,
     /// Collapse key -> pings on it since the app was last open.
     keyed: HashMap<String, u32>,
+    /// Device -> pushes to it that failed in a row, for the heartbeat.
+    failing: HashMap<String, u32>,
 }
 
 impl State {
@@ -599,7 +601,24 @@ impl Push {
             {
                 auth.set_push(&dev, None);
             }
+            let failing = &mut self.st.lock().unwrap().failing;
+            if out == "error" {
+                *failing.entry(dev).or_default() += 1;
+            } else {
+                failing.remove(&dev);
+            }
         }
+    }
+
+    /// The devices whose last pushes failed: id, name, and how many in a row.
+    pub fn failing(&self) -> Vec<(String, String, u32)> {
+        let failing = self.st.lock().unwrap().failing.clone();
+        let name = |dev: &str| match &self.auth {
+            _ if dev.starts_with("b:") => "a browser".to_string(),
+            Some(auth) => auth.device(dev).map_or(dev.to_string(), |d| d.name),
+            None => dev.to_string(),
+        };
+        failing.into_iter().map(|(dev, n)| (dev.clone(), name(&dev), n)).collect()
     }
 
     fn fire(self: &Arc<Self>, data: Value, ttl: u64, only: Only) -> usize {

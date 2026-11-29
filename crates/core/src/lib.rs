@@ -17,6 +17,7 @@ pub mod dsh_web;
 pub mod events;
 pub mod files;
 pub mod harness;
+pub mod heartbeat;
 pub mod metrics;
 pub mod paths;
 pub mod permissions;
