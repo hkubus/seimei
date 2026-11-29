@@ -15,7 +15,7 @@ phone app / web page ──https──> proxy ──> 127.0.0.1:8417  seimei
             │ audit.rs:      every tool call, from the harness's events       │
             │ permissions.rs: Claude Code's permission prompts become cards   │
             │ sessions.rs / adopt.rs: the user's own Claude Code sessions     │
-            │ plugins/: desktop, browser, music, queue (MCP servers)         │
+            │ plugins/: desktop, browser, computer, music, queue (MCP)        │
             └─────────────────────────────────────────────────────────────────┘
                            │ stream-json over stdio (crates/proto)
                            ▼
@@ -26,7 +26,7 @@ The workspace has five parts:
 
 - `crates/proto`: the clients for Claude Code's stream-json protocol, ACP and Codex.
 - `crates/core`: state, sessions, the audit log, push and the plugin host.
-- `plugins/*`: one crate per built-in plugin, for desktop, browser, music and queue.
+- `plugins/*`: one crate per built-in plugin, for desktop, browser, computer, music and queue.
 - `crates/server`: the HTTP routes. The web page in `web/` is built into the binary.
 - `crates/seimei`: the binary, with serve, setup, update and the account commands.
 
@@ -211,6 +211,7 @@ Dictation, voice and plugins:
 - `crates/core/src/plugins/mod.rs`: the host, with the `Builtin` trait, `Factory`, enabling, the plugin socket and prompt sections. It also serves a session's own tools over stdio for agents that cannot take them in-process: `seimei plugin shikigami` and `seimei plugin seimei`.
 - `crates/core/src/plugins/link.rs`: a connector's socket.
 - `plugins/<name>`: a built-in plugin's crate. `src/lib.rs` exports its `PLUGIN: Factory`, next to `plugin.toml`, `prompt.md`, `tools.json`, tests and connector.
+- `plugins/computer`: the user's other computers, through each desktop app's connection. The server hands a paired app's `GET /api/plugins/{name}/ws` socket to that plugin's `attach` as a `Peer`, and checks the app's login on it every 15 seconds.
 - `plugins/template`: a user plugin in Python to copy, with no build.
 
 The binary, the server and the clients:

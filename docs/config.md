@@ -95,6 +95,7 @@ Notes on the keys:
 - `[sessions] terminal` opens a session the user takes over, as with "Open on server". It is a command line such as `foot -D {cwd} --title {title}`, and the session's command follows it. The default is `$TERMINAL`'s, else the first one installed of kitty, foot, alacritty, ghostty, wezterm, gnome-terminal, konsole and xfce4-terminal.
 - `[approvals]` takes Claude Code's mode names, see [Permission modes](#permission-modes).
 - `deny_paths` takes absolute paths or paths under `~`, with a trailing `/` for a folder. The default is seimei's own secrets, which [security.md](security.md) lists. Claude Code sessions get them as Read and Edit deny rules.
+- `[plugins] enabled` takes the built-in plugins `desktop`, `browser`, `computer`, `music` and `queue`, and the names of external servers. `computer` drives other computers through the seimei desktop app, see [plugins.md](plugins.md#other-computers).
 - `[plugins.<name>]` tables configure each plugin, see [plugins.md](plugins.md).
 - An `[agents.<name>]` agent is picked with summon's `harness = "acp:<name>"`. It keeps its own login and model.
 - Without the OpenRouter key in `key_file` the mic is not shown, see [asr.md](asr.md). `vocab_max` stays at 100 because MAI got worse with 150.
@@ -134,10 +135,10 @@ seimei version
 seimei --dev [--no-login]    local testing on port + 1 with its own state in ~/.local/share/seimei/dev
 seimei passwd [--keep-sessions]   set the password; ends every session unless --keep-sessions
 seimei passkeys [--clear]    list or remove passkeys
-seimei pair                  a pairing code for the app
-seimei devices [--revoke ID] list or unpair phones
+seimei pair                  a pairing code for the phone or desktop app
+seimei devices [--revoke ID] list or unpair phones and computers
 seimei logout-all            end every session
-seimei lockdown              end every session, remove every passkey, unpair every phone
+seimei lockdown              end every session, remove every passkey, unpair every phone and computer
 seimei screen-password [--clear]  the screen lock password the desktop plugin types
 seimei mcp                   an MCP server for your own sessions: show_image and send_file to the chat
 ```

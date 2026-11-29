@@ -8,7 +8,7 @@ Report a vulnerability privately through GitHub's private vulnerability reportin
 
 Use the repository's Security tab, then "Report a vulnerability". Say what an attacker needs, what they get, and how to reproduce it.
 
-What an attacker needs can be network reach, a local account, an agent's shell or a stolen phone.
+What an attacker needs can be network reach, a local account, an agent's shell, or a stolen phone or computer.
 
 These are in scope:
 
@@ -16,6 +16,8 @@ These are in scope:
 - A card bypass: a tool of seimei's own that acts without the card it should raise. Each confirmed bypass becomes a test.
 - A Claude Code session of seimei's that starts without the deny rules of `deny_paths`.
 - A card that shows one thing and approves another.
+- A computer action without its card: the `run` or `clipboard_read` tool acting on a paired computer without the card it raises.
+- A computer that keeps acting after unpair or lockdown: its socket still open, or its requests still served, past the 15-second check.
 - Another local user reading seimei's state, tokens or sockets.
 - A signature check in `seimei update` that accepts a binary not signed with `contrib/minisign.pub`.
 

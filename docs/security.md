@@ -15,7 +15,8 @@ POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer to
 
 - **Password:** scrypt with N=2^17, r=8 and p=1, checked one at a time. After 5 failures a global lockout starts, doubling up to 15 minutes. Passkeys and phones are not throttled, so a guesser cannot lock the owner out.
 - **New passkeys and phones:** adding one needs a browser login from the last 10 minutes, and a phone session cannot add either. Each addition sends an urgent push that names the device.
-- **Recovery:** `seimei lockdown` on the server ends every session, removes every passkey and unpairs every phone. `seimei passwd` ends every session too.
+- **Unpairing:** a browser login may unpair any phone or computer. A paired app may unpair only itself, with its token as a bearer header or as the page's cookie.
+- **Recovery:** `seimei lockdown` on the server ends every session, removes every passkey and unpairs every phone and computer. `seimei passwd` ends every session too.
 
 ## What the agents can do
 
@@ -40,8 +41,23 @@ Some tools of seimei's ask the user themselves, whatever the permission mode. A 
 - The browser plugin closes a tab the user opened only after their card.
 - The desktop plugin closes a window seimei did not open, or ends the desktop session, only after the user's card.
 - The desktop plugin reads the user's clipboard only after their card, once per call.
+- The computer plugin runs a command on another computer only after the user's card, every time.
+- The computer plugin reads another computer's clipboard only after the user's card, once per call.
 
 The music and queue plugins have no cards of their own. Writing tags, deleting a playlist and stopping the GPU holder go as the harness's permissions decide.
+
+### Other computers
+
+With the computer plugin on, the agent drives each connected computer as the user at its screen. Neither the denied paths nor the harness's permissions reach that computer, because a click or a typed key there is not a tool call the harness checks.
+
+- Screenshots and clipboard text leave the computer for seimei, and from there for the agent's model provider.
+- `run` needs the user's card every time, and also the app's Allow commands switch, which is off by default.
+- The input tools need no card. With control on, the agent can type a command into a terminal, or paste the clipboard and take a screenshot of it.
+- With the app's Allow control switch off, the app answers only the `computer` list. The app enforces its switches whatever seimei sends.
+- The stop key on any computer or on the server ends the dispatcher's turn and blocks input on every computer for a minute. A shikigami's turn goes on, and its input tools on the computers fail for that minute.
+- Only a paired app's bearer token opens the plugin's socket. A cookie session cannot, so a page on seimei's origin cannot pose as a computer.
+
+Text on a computer's screen is untrusted, like a web page.
 
 ### The audit log
 

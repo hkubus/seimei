@@ -16,12 +16,13 @@ enabled = ["desktop", "music", "mytool"]
 
 ## Built in
 
-seimei has four built-in plugins: desktop, browser, music and queue. Each one needs some programs on the server.
+seimei has five built-in plugins: desktop, browser, computer, music and queue. Each one needs some programs on the server, or for computer, on the computers it drives.
 
 | plugin | what | needs |
 |---|---|---|
 | `desktop` | windows, workspaces, screenshots, typing, pointer, AT-SPI | a supported window manager, see below |
 | `browser` | tabs, page text and elements, acting on pages | the seimei extension in Firefox or Chromium |
+| `computer` | other computers: screen, mouse, keyboard, windows, clipboard, commands | the seimei desktop app, paired, on each one |
 | `music` | Quod Libet and MPRIS players | the Quod Libet bridge for tags and playlists |
 | `queue` | GPU turns: one command holds the GPU at a time | claude-queue installed, with its shim and command prefix |
 
@@ -39,6 +40,7 @@ The built-in plugins raise cards for actions the user should see first.
 
 - **desktop:** closing a window seimei did not open with the WM's own tool, quitting the compositor, and reading the user's clipboard. The agent display's clipboard needs no card.
 - **browser:** the first action or navigation in a tab the user opened, once per tab and site, and closing a tab the user opened.
+- **computer:** every command it runs on a computer, and reading a computer's clipboard.
 
 seimei's own browser tabs need no card. seimei keeps them in a collapsed "seimei" tab group, and every tab in the agent browser is its own too.
 
@@ -119,6 +121,48 @@ Each backend talks to its desktop through that desktop's own interface.
 
 The GNOME extension loads at the next login after setup installs it.
 
+### Other computers
+
+The computer plugin lets the agent see and drive the user's other computers through the seimei desktop app, on macOS, Windows or Linux. The app pairs like a phone. It keeps a socket open to seimei for the tool calls, and another for its notifications.
+
+Its tools:
+
+- `computer` lists the connected computers: OS, app version, the app's switches and the screens with their sizes.
+- `screenshot` takes a screen, a window or a region. By default it saves the image to `shots/` in seimei's state folder and returns the path. With `show: true` it shows the image in the chat and returns the image itself instead.
+- `click`, `drag`, `scroll`, `type_text` and `press_keys` drive the mouse and the keyboard. Key names are the desktop plugin's, plus `cmd` for super, `option` for alt, `plus` and f13 to f24. On macOS there is no `insert`, `menu`, `print` or f21 to f24.
+- `windows` lists the windows, with their bounds in screenshot pixels.
+- `clipboard_read` and `clipboard_write` read and set the clipboard's text.
+- `open_url` opens an http or https link in the computer's default browser. It refuses any other scheme.
+- `run` runs a shell command, with a timeout of 1 to 600 seconds, 60 by default. Its result is the exit code, stdout and stderr, cut to 30000 characters.
+
+Every tool takes `machine`, the name the computer was paired with. It is needed only when more than one computer is connected. Give each computer its own name: a name that two connected computers share is refused.
+
+Click coordinates are pixels of the newest full screenshot of that screen, which is at most 1568 pixels on its long edge. The app maps them to the screen's own units. A window or region screenshot is at full resolution, so its pixels are not click coordinates.
+
+`run` raises a card every time, with its folder and then the whole command. A command longer than a card shows, 6000 characters, is refused. `clipboard_read` raises one too, because the clipboard may hold a password. The other tools raise none, and the app's switches decide what they may do.
+
+The app's tray menu holds its switches, and the app enforces them whatever seimei sends:
+
+- **Allow control**, on by default. Off, the app answers only `computer`.
+- **Allow commands**, off by default. Off, `run` fails even after its card.
+- **Stop the agent**, also the global shortcut Ctrl+Alt+Shift+Esc where the desktop lets the app have it. It also ends the op that is running, such as a command or typing.
+
+The stop key on a computer works like seimei's own, `systemctl --user kill -s USR1 seimei`. The dispatcher's turn ends, the other plugins stop driving, and input on every computer is blocked for a minute, in seimei and in each app. A shikigami's turn goes on, but its input tools on the computers fail for that minute.
+
+The app connects to `GET /api/plugins/computer/ws` with its device token as a bearer header. Each frame is one JSON text message:
+
+- seimei sends `{"id", "op", "args"}`, and the app answers `{"id", "ok": true, "result"}` or `{"id", "ok": false, "error"}`.
+- The app sends `{"event": "stop"}` when its stop key is pressed. seimei sends `{"event": "halt"}` when its own is.
+- seimei pings every 30 seconds and drops an app that sends nothing back for 90 seconds. It checks the app's login every 15 seconds.
+
+A newer connection of the same computer replaces the older one, and calls waiting on the older one fail. Ops time out after 10 to 60 seconds, and `run` after its own timeout plus 15.
+
+Each OS needs its own permissions:
+
+- **macOS:** the app needs Screen Recording and Accessibility, in System Settings, Privacy & Security. Without them, screenshots or input fail with an error that names the missing one.
+- **Windows:** input does not reach windows that run as administrator.
+- **Linux:** X11 works. On Wayland, capture depends on the compositor and its screenshot portal, input reaches only apps on XWayland, and the stop key works only while an XWayland window has focus.
+
 ### The GPU queue
 
 The queue plugin gives one queued command at a time the GPU or NPU, and the others wait in the order they asked. seimei serve runs it on claude-queue's socket, `$XDG_RUNTIME_DIR/claude-queue/cqd.sock`, in `plugins/queue/src/gate.rs`.
@@ -173,6 +217,8 @@ The plugin implements the `Builtin` trait. `call` runs a tool, and the other hoo
 - `env` and `wrap`, for the sessions it serves.
 - `triggers`, for watch rules.
 - `start`, for background work such as a connector's socket.
+- `attach`, for a paired app's connection to `GET /api/plugins/<name>/ws`. A plugin without it refuses the connection with a 404.
+- `halt`, for the stop key.
 
 Its tests and connector sit in the same folder. `crates/seimei/src/lib.rs` lists the plugins the binary has.
 

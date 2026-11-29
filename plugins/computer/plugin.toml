@@ -1,0 +1,6 @@
+# The computer plugin, built into seimei: the harness starts `seimei plugin computer` for each session that has it.
+# Its tools run inside seimei, which holds each computer's connection from the desktop app; the process forwards each call.
+name = "computer"
+command = "seimei"
+args = ["plugin", "computer"]
+prompt = "prompt.md"

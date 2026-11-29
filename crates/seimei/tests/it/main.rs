@@ -17,6 +17,7 @@ mod interim;
 mod live_acp;
 mod live_dispatcher;
 mod plugin;
+mod plugin_ws;
 mod relay;
 mod seimei_tools;
 mod setup;

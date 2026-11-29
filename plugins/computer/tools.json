@@ -1,0 +1,336 @@
+{
+ "initialize": {
+  "capabilities": {
+   "tools": {
+    "listChanged": false
+   }
+  },
+  "protocolVersion": "2025-06-18",
+  "serverInfo": {
+   "name": "computer",
+   "version": "1.0.0"
+  }
+ },
+ "tools": [
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "description": "List the user's computers connected through the seimei desktop app: name, OS, app version, whether control and commands are on there, and the screens with the size of a full screenshot of each. Start here.",
+   "inputSchema": {
+    "properties": {
+     "machine": {
+      "type": "string",
+      "description": "The computer's name from computer; needed only when more than one is connected."
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "computer"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "description": "See a computer's screen. By default a full screenshot of one screen (the primary unless screen is given) as JPEG; click, drag and scroll take pixel coordinates from it. window (an id from windows): that window alone, for reading. region [x, y, width, height] (pixels of the full screenshot of that screen): that part at full resolution, for small text. Neither is for click coordinates. It returns the image's path: Read it to see the image. show=true puts the image in the chat and returns the image itself.",
+   "inputSchema": {
+    "properties": {
+     "screen": {
+      "type": "integer",
+      "description": "screen id from computer, default the primary screen"
+     },
+     "window": {
+      "type": "integer",
+      "description": "window id from windows"
+     },
+     "region": {
+      "type": "array",
+      "items": {
+       "type": "number"
+      },
+      "description": "[x, y, width, height] in pixels of the full screenshot"
+     },
+     "show": {
+      "type": "boolean",
+      "default": false
+     },
+     "caption": {
+      "type": "string",
+      "description": "a line under the image in the chat, with show"
+     },
+     "machine": {
+      "type": "string",
+      "description": "The computer's name from computer; needed only when more than one is connected."
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "screenshot"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "description": "Click at pixel coordinates of the newest full screenshot of a screen. count=2 double-clicks, count=0 only moves the pointer.",
+   "inputSchema": {
+    "properties": {
+     "x": {
+      "type": "number"
+     },
+     "y": {
+      "type": "number"
+     },
+     "screen": {
+      "type": "integer",
+      "description": "screen id from computer, default the primary screen"
+     },
+     "button": {
+      "type": "string",
+      "enum": [
+       "left",
+       "right",
+       "middle"
+      ],
+      "default": "left"
+     },
+     "count": {
+      "type": "integer",
+      "default": 1
+     },
+     "machine": {
+      "type": "string",
+      "description": "The computer's name from computer; needed only when more than one is connected."
+     }
+    },
+    "required": [
+     "x",
+     "y"
+    ],
+    "type": "object"
+   },
+   "name": "click"
+  },
+  {
+   "description": "Press a mouse button at one point and release it at another, in pixels of the newest full screenshot of a screen: to move a window, select text or drop a file.",
+   "inputSchema": {
+    "properties": {
+     "x": {
+      "type": "number"
+     },
+     "y": {
+      "type": "number"
+     },
+     "to_x": {
+      "type": "number"
+     },
+     "to_y": {
+      "type": "number"
+     },
+     "screen": {
+      "type": "integer",
+      "description": "screen id from computer, default the primary screen"
+     },
+     "button": {
+      "type": "string",
+      "enum": [
+       "left",
+       "right",
+       "middle"
+      ],
+      "default": "left"
+     },
+     "machine": {
+      "type": "string",
+      "description": "The computer's name from computer; needed only when more than one is connected."
+     }
+    },
+    "required": [
+     "x",
+     "y",
+     "to_x",
+     "to_y"
+    ],
+    "type": "object"
+   },
+   "name": "drag"
+  },
+  {
+   "description": "Scroll with the wheel at pixel coordinates of the newest full screenshot of a screen. A positive amount scrolls down, or right with horizontal=true, in wheel clicks.",
+   "inputSchema": {
+    "properties": {
+     "x": {
+      "type": "number"
+     },
+     "y": {
+      "type": "number"
+     },
+     "amount": {
+      "type": "integer"
+     },
+     "screen": {
+      "type": "integer",
+      "description": "screen id from computer, default the primary screen"
+     },
+     "horizontal": {
+      "type": "boolean",
+      "default": false
+     },
+     "machine": {
+      "type": "string",
+      "description": "The computer's name from computer; needed only when more than one is connected."
+     }
+    },
+    "required": [
+     "x",
+     "y",
+     "amount"
+    ],
+    "type": "object"
+   },
+   "name": "scroll"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "description": "Type text on a computer's keyboard, into whatever has the focus: take a screenshot first.",
+   "inputSchema": {
+    "properties": {
+     "text": {
+      "type": "string"
+     },
+     "machine": {
+      "type": "string",
+      "description": "The computer's name from computer; needed only when more than one is connected."
+     }
+    },
+    "required": [
+     "text"
+    ],
+    "type": "object"
+   },
+   "name": "type_text"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "description": "Press keys or combinations on a computer, in order, like [\"ctrl+l\"], [\"enter\"], [\"cmd+space\"], [\"ctrl+a\", \"delete\"]. Names: letters, digits, punctuation, enter, esc, tab, backspace, delete, space, up, down, left, right, home, end, pageup, pagedown, f1-f24 (f1-f20 on macOS), ctrl, shift, alt (option), super (cmd, win).",
+   "inputSchema": {
+    "properties": {
+     "keys": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "machine": {
+      "type": "string",
+      "description": "The computer's name from computer; needed only when more than one is connected."
+     }
+    },
+    "required": [
+     "keys"
+    ],
+    "type": "object"
+   },
+   "name": "press_keys"
+  },
+  {
+   "description": "List a computer's windows: id, app, title, the screen it is on and its bounds in pixels of that screen's full screenshot, and whether it is focused or minimized.",
+   "inputSchema": {
+    "properties": {
+     "machine": {
+      "type": "string",
+      "description": "The computer's name from computer; needed only when more than one is connected."
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "windows"
+  },
+  {
+   "description": "Read the text on a computer's clipboard. It asks the user with an Approve card first (it may hold a password).",
+   "inputSchema": {
+    "properties": {
+     "machine": {
+      "type": "string",
+      "description": "The computer's name from computer; needed only when more than one is connected."
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "clipboard_read"
+  },
+  {
+   "description": "Put text on a computer's clipboard.",
+   "inputSchema": {
+    "properties": {
+     "text": {
+      "type": "string"
+     },
+     "machine": {
+      "type": "string",
+      "description": "The computer's name from computer; needed only when more than one is connected."
+     }
+    },
+    "required": [
+     "text"
+    ],
+    "type": "object"
+   },
+   "name": "clipboard_write"
+  },
+  {
+   "description": "Open an http or https link in the computer's default browser.",
+   "inputSchema": {
+    "properties": {
+     "url": {
+      "type": "string"
+     },
+     "machine": {
+      "type": "string",
+      "description": "The computer's name from computer; needed only when more than one is connected."
+     }
+    },
+    "required": [
+     "url"
+    ],
+    "type": "object"
+   },
+   "name": "open_url"
+  },
+  {
+   "description": "Run a shell command on a computer, after the user's Approve card each time: sh (the user's login shell) on macOS and Linux, cmd on Windows. Returns the exit code, stdout and stderr. The app's Allow commands switch must be on there.",
+   "inputSchema": {
+    "properties": {
+     "command": {
+      "type": "string"
+     },
+     "cwd": {
+      "type": "string",
+      "description": "the folder to run in, default the user's home"
+     },
+     "timeout": {
+      "type": "integer",
+      "default": 60,
+      "description": "seconds, 1 to 600; the command is killed after it"
+     },
+     "machine": {
+      "type": "string",
+      "description": "The computer's name from computer; needed only when more than one is connected."
+     }
+    },
+    "required": [
+     "command"
+    ],
+    "type": "object"
+   },
+   "name": "run"
+  }
+ ]
+}

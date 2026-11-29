@@ -803,8 +803,9 @@ fn approval_note(a: &Value) -> Value {
         Some((verb, rest)) if whole.chars().count() > 28 => (format!("{who} wants to {verb}"), rest.to_string()),
         _ => (whole, String::new()),
     };
-    // "run a command": the command in the body says it, "a command" adds nothing
-    let lead = if lead.starts_with("a ") || lead.starts_with("an ") { String::new() } else { lead };
+    // "a command" or "a web page" adds nothing to the detail, but "a command on desk" names the machine
+    let generic = (lead.starts_with("a ") || lead.starts_with("an ")) && lead.split_whitespace().count() <= 3;
+    let lead = if generic { String::new() } else { lead };
     let body = match (lead.is_empty(), detail.is_empty()) {
         (true, _) => detail.to_string(),
         (false, true) => lead,
@@ -908,6 +909,17 @@ mod tests {
         let mut small = Data::new();
         small.insert("body".into(), json!("hi ü"));
         assert_eq!(fit(&small), "{\"body\":\"hi ü\"}".as_bytes());
+    }
+
+    #[test]
+    fn an_approval_names_the_machine_but_not_a_generic_target() {
+        let note =
+            |target: &str| approval_note(&json!({"who": "seimei", "aid": "a1", "target": target, "detail": "ls -la"}));
+        let (here, there) = (note("run a command"), note("run a command on desk"));
+        assert_eq!((&here["title"], &here["body"]), (&json!("seimei wants to run"), &json!("ls -la")));
+        assert_eq!(there["body"], "a command on desk\nls -la", "the machine leads the body");
+        let page = note("open a web page");
+        assert_eq!((&page["title"], &page["body"]), (&json!("seimei wants to open"), &json!("ls -la")));
     }
 
     #[test]

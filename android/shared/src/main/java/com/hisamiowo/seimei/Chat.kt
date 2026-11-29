@@ -419,7 +419,7 @@ fun clock(t: Double): String =
 fun plural(n: Int, one: String, many: String) = if (n == 1) one else "$n $many"
 
 /** The built-in plugins' tools (mcp__browser__browser_tabs) read like seimei's own, as they were named before them. */
-private val PLUGIN_TOOL = Regex("^mcp__(desktop|browser|music|queue)__")
+private val PLUGIN_TOOL = Regex("^mcp__(desktop|browser|computer|music|queue)__")
 
 /** "ran 3 commands", "read a file": what a group of tool calls did. */
 fun phrase(tool: String, n: Int): String = phraseOf(PLUGIN_TOOL.replace(tool, "mcp__seimei__"), n)

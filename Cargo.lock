@@ -1942,6 +1942,7 @@ dependencies = [
  "reqwest",
  "seimei-core",
  "seimei-plugin-browser",
+ "seimei-plugin-computer",
  "seimei-plugin-desktop",
  "seimei-plugin-music",
  "seimei-plugin-queue",
@@ -1985,6 +1986,16 @@ dependencies = [
 
 [[package]]
 name = "seimei-plugin-browser"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "seimei-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "seimei-plugin-computer"
 version = "0.1.0"
 dependencies = [
  "regex",

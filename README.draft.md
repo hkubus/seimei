@@ -26,7 +26,7 @@ The Android app is `seimei.apk` on the release page; on first run it asks for yo
 
 ## Plugins
 
-Off until you enable them in setup or config: the desktop (windows, screenshots, keyboard and mouse), music, the browser (an extension for Firefox and Chromium browsers) and claude-queue. Each has its own cards. See [docs/plugins.md](docs/plugins.md).
+Off until you enable them in setup or config: the desktop (windows, screenshots, keyboard and mouse), music, the browser (an extension for Firefox and Chromium browsers), other computers (through the desktop app for Linux, macOS and Windows) and claude-queue. Each has its own cards. See [docs/plugins.md](docs/plugins.md).
 
 ## Safety
 
@@ -38,9 +38,9 @@ In bypass mode the cards protect against mistakes, not against a determined agen
 
 ```
 seimei passwd        # a new password (ends every session)
-seimei lockdown      # after a leak: ends every session, removes every passkey, unpairs every phone
-seimei pair          # a pairing code for the phone app
-seimei devices       # the paired phones (--revoke ID)
+seimei lockdown      # after a leak: ends every session, removes every passkey, unpairs every phone and computer
+seimei pair          # a pairing code for the phone or desktop app
+seimei devices       # the paired phones and computers (--revoke ID)
 seimei passkeys      # the passkeys (--clear)
 seimei --dev         # a second instance on port + 1 with its own state, for trying changes
 ```
