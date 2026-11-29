@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::boot::{BOOT_ID, boot_id};
+use crate::cron::Cron;
 use crate::events::EventLog;
 use crate::plugins::Plugins;
 use crate::push::Push;
@@ -33,7 +34,7 @@ pub const TRIGGERS: [(&str, &str); 9] = [
     ),
     (
         "time",
-        "wakes you at target (HH:MM, YYYY-MM-DD HH:MM, or a delay like 30m or 2h), and again each every when given",
+        "wakes you at target (HH:MM, YYYY-MM-DD HH:MM, a delay like 30m or 2h, or a cron expression like 0 9 * * 1 in local time), and again each every when given; with a title and no note it only pings the user",
     ),
     (
         "after_reboot",
@@ -48,6 +49,8 @@ const RUN: &str = "sh -c \"$1\"; echo $? > \"$2\"";
 const KEEP_OUTPUT: f64 = 7.0 * 86400.0;
 /// A time that came this late fired while seimei was not running.
 const LATE: f64 = 120.0;
+/// A time rule repeats at most this often: each run is a turn of the dispatcher or a ping.
+const MIN_REPEAT: f64 = 300.0;
 pub const DEFAULT_HOURS: f64 = 24.0;
 pub const MAX_HOURS: f64 = 7.0 * 24.0;
 const TICK: Duration = Duration::from_secs(15);
@@ -87,6 +90,18 @@ pub struct NewRule {
     pub session: Value,
     /// Who set it: empty for the dispatcher, else a shikigami's name.
     pub by: String,
+}
+
+/// "30m", "6h", "1d" or "1d12h" for a repeat.
+pub fn span_text(s: f64) -> String {
+    let m = (s / 60.0).round() as i64;
+    let mut out = String::new();
+    for (n, unit) in [(m / 1440, "d"), (m % 1440 / 60, "h"), (m % 60, "m")] {
+        if n > 0 {
+            out += &format!("{n}{unit}");
+        }
+    }
+    out
 }
 
 /// "90s", "30m", "2h", "1d" or "1h30m" in seconds.
@@ -225,13 +240,28 @@ impl Watches {
                     rule[k] = v;
                 }
             }
+            "time" if Cron::looks_like(target) => {
+                let cron = Cron::parse(target)?;
+                if !r.every.trim().is_empty() {
+                    return Err("a cron expression repeats by itself: leave every out".into());
+                }
+                if cron.least_gap() < MIN_REPEAT {
+                    return Err(format!(
+                        "{target} runs less than 5 minutes apart; a time rule repeats at most every 5m"
+                    ));
+                }
+                rule["due"] = json!(cron.next(at).ok_or(format!("{target} never runs"))?);
+                rule["cron"] = json!(target);
+                rule["expires"] = Value::Null;
+                rule["repeat"] = json!(true);
+            }
             "time" => {
                 rule["due"] = json!(when(target, at)?);
                 rule["expires"] = Value::Null;
                 if !r.every.trim().is_empty() {
-                    let every = span_secs(&r.every).filter(|s| *s >= 60.0);
+                    let every = span_secs(&r.every).filter(|s| *s >= MIN_REPEAT);
                     rule["every"] =
-                        json!(every.ok_or(format!("every is a repeat of 1m or more, like 1d, not \"{}\"", r.every))?);
+                        json!(every.ok_or(format!("every is a repeat of 5m or more, like 1d, not \"{}\"", r.every))?);
                     rule["repeat"] = json!(true);
                 }
             }
@@ -313,6 +343,7 @@ impl Watches {
     }
 
     /// A WAKES rule fired: the dispatcher hears what and its note, and a rule with a title pings the user too.
+    /// A time rule with a title and no note is a reminder: the dispatcher hears it at its next turn instead of waking.
     fn woke(&self, r: &Value, what: &str, more: &str) {
         let note = as_text(&r["note"]);
         let fill = |x: &Value| as_text(x).replace("{name}", &as_text(&r["target"])).replace("{detail}", what);
@@ -327,9 +358,10 @@ impl Watches {
             text += &format!("\nPinged the user \"{}\" to {n} phone(s).", fill(&r["title"]));
         }
         text += more;
+        let reminder = r["trigger"] == "time" && note.is_empty() && !as_text(&r["title"]).is_empty();
         match self.wake.get() {
-            Some(wake) => wake(&text),
-            None => (self.tell)(&text),
+            Some(wake) if !reminder => wake(&text),
+            _ => (self.tell)(&text),
         }
     }
 
@@ -370,9 +402,14 @@ impl Watches {
         for r in due {
             let when = r["due"].as_f64().unwrap_or(at);
             let every = r["every"].as_f64().filter(|e| *e > 0.0);
-            match every {
-                Some(e) => {
-                    let next = when + e * (((at - when) / e).floor() + 1.0);
+            // The next run counts from now: a long time down fires once, not once per missed time.
+            let next = match (every, r["cron"].as_str()) {
+                (Some(e), _) => Some(when + e * (((at - when) / e).floor() + 1.0)),
+                (None, Some(c)) => Cron::parse(c).ok().and_then(|c| c.next(at)),
+                (None, None) => None,
+            };
+            match next {
+                Some(next) => {
                     let mut rules = self.rules.lock().unwrap();
                     let Some(x) = rules.iter_mut().find(|x| x["id"] == r["id"]) else { continue };
                     x["due"] = json!(next);
@@ -386,9 +423,10 @@ impl Watches {
             } else {
                 String::new()
             };
-            let next = match every {
-                Some(e) => format!(" It comes again every {}.", mins(e)),
-                None => String::new(),
+            let next = match (every, next) {
+                (Some(e), _) => format!(" It comes again every {}.", mins(e)),
+                (None, Some(n)) => format!(" It comes again {}.", local_time(n, "%a %Y-%m-%d %H:%M")),
+                (None, None) => String::new(),
             };
             self.woke(&r, &format!("it is {}, the time you set{late}.{next}", local_time(at, "%a %H:%M")), "");
         }
@@ -461,8 +499,9 @@ impl Watches {
                 }
             };
             let running = trigger == "command_exits" && Watches::running(&r);
+            let every = r["every"].as_f64().map(span_text);
             out.push(json!({"id": r["id"], "group": group, "title": head, "sub": sub, "at": at,
-                "every": r["every"], "running": running}));
+                "every": every, "cron": r["cron"], "running": running}));
         }
         out
     }
@@ -517,7 +556,8 @@ impl Watches {
             "time" => {
                 let due = local_time(r["due"].as_f64().unwrap_or(0.0), "%a %Y-%m-%d %H:%M");
                 let every = r["every"].as_f64().map(|e| format!(", then every {}", mins(e))).unwrap_or_default();
-                format!("{id}: time {target}, next {due}{every}")
+                let cron = if r["cron"].is_string() { " (cron)" } else { "" };
+                format!("{id}: time {target}{cron}, next {due}{every}")
             }
             _ => {
                 let by =

@@ -274,7 +274,8 @@ private fun WatchRow(w: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
                 val time = if (g == "time") due(at) else if (at > 0 && g != "ping") short(at) else ""
                 if (time.isNotEmpty()) Text(time, Modifier.padding(start = 8.dp), fontSize = 12.sp, color = x.text3)
             }
-            val sub = if (g == "time") listOf(w.str("sub"), if (at > 0) ahead(at) else "", w.str("every").let { if (it.isEmpty()) "" else "every $it" })
+            val repeat = if (w.str("cron").isNotEmpty()) "cron " + w.str("cron") else w.str("every").let { if (it.isEmpty()) "" else "every $it" }
+            val sub = if (g == "time") listOf(w.str("sub"), if (at > 0) ahead(at) else "", repeat)
                 .filter { it.isNotEmpty() }.joinToString(" · ") else w.str("sub")
             if (sub.isNotEmpty()) Text(sub, fontSize = 14.sp, lineHeight = 20.sp, color = x.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }

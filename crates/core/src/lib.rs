@@ -10,6 +10,7 @@ pub mod audit;
 pub mod auth;
 pub mod boot;
 pub mod cost;
+pub mod cron;
 pub mod deploys;
 pub mod dispatcher;
 pub mod dsh_web;

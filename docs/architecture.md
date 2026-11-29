@@ -89,7 +89,7 @@ A watch rule pings the user, or wakes the dispatcher with its own note, when som
 
 - **Ping rules** fire on a shikigami or session that finishes, fails or asks, or on a plugin's trigger. They expire after their hours.
 - **command_exits** runs a shell command at nice 19, in a session of its own, with its output in `watch/<id>.out`. The exit code goes to `watch/<id>.exit`, and the dispatcher wakes with it and the last lines. Remove stops the command's process group.
-- **time** wakes the dispatcher at a local time or after a delay, and again every so often when it repeats. A time that passed while seimei was down fires at the next start and says it came late.
+- **time** wakes the dispatcher at a local time, after a delay or on a five-field cron expression, and again every so often when it repeats. Repeats are at least 5 minutes apart. A time that passed while seimei was down fires once at the next start and says it came late. A time rule with a title and no note is a reminder: it pings the user, and the dispatcher hears it at its next turn instead of waking.
 - **after_reboot** holds a note for the first start on a new boot. A shikigami leaves one with its own after_reboot tool.
 
 A command outlives a restart of seimei. Under systemd it runs in a scope of its own. Elsewhere it runs in a cgroup next to seimei's, since the OpenRC service empties seimei's cgroup on stop. A restarted seimei finds it by pid and start time and still sees its exit file. A command that ends without one, after a kill or a reboot, wakes the dispatcher with no exit code. seimei never runs it again by itself.
@@ -202,7 +202,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 - `audit.rs`: the audit log of every tool call.
 - `approvals.rs`: cards that wait for the user.
 
-State and the user live in `crates/core/src` too. `events.rs` is the log, next to `auth.rs`, `push.rs`, `files.rs`, `uploads.rs`, `usage.rs`, `cost.rs`, `metrics.rs`, `watches.rs`, `boot.rs`, `archive.rs`, `aliases.rs`, `wake.rs`, `deploys.rs` and `util.rs`.
+State and the user live in `crates/core/src` too. `events.rs` is the log, next to `auth.rs`, `push.rs`, `files.rs`, `uploads.rs`, `usage.rs`, `cost.rs`, `metrics.rs`, `watches.rs` with `cron.rs`, `boot.rs`, `archive.rs`, `aliases.rs`, `wake.rs`, `deploys.rs` and `util.rs`.
 
 Dictation, voice and plugins:
 

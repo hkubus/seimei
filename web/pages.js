@@ -53,7 +53,8 @@ function watchRow(w) {
   // A timer shows when it rings; a command and a reboot note how long ago they were set; a ping has no time of its own
   const when = w.group === 'time' ? due(w.at) : w.at && w.group !== 'ping' ? short(w.at) : '';
   top.append(el('b', null, w.title), el('time', null, when));
-  const subText = w.group === 'time' ? [w.sub, w.at && ahead(w.at), w.every && `every ${w.every}`].filter(Boolean).join(' · ') : w.sub;
+  const repeat = w.cron ? `cron ${w.cron}` : w.every && `every ${w.every}`;
+  const subText = w.group === 'time' ? [w.sub, w.at && ahead(w.at), repeat].filter(Boolean).join(' · ') : w.sub;
   const sub = el('span', 'sub');
   sub.append(el('span', 'line', subText || ''));
   const txt = el('span', 'txt');

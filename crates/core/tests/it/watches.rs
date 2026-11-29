@@ -179,3 +179,34 @@ fn a_command_outlives_a_restart_and_remove_stops_it() {
     assert!(w.rules().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A time rule with a title and no note only pings: the dispatcher hears it at its next turn, and is not woken.
+#[test]
+fn a_reminder_pings_without_a_turn() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _rt = rt.enter();
+    let dir = std::env::temp_dir().join(format!("seimei-reminder-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let (told, woke) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(Vec::<String>::new())));
+    let t = told.clone();
+    let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
+    let k = woke.clone();
+    let _ = w.wake.set(Box::new(move |line| k.lock().unwrap().push(line.into())));
+    let time = |target: &str, title: &str, note: &str| NewRule {
+        trigger: "time".into(),
+        target: target.into(),
+        title: title.into(),
+        note: note.into(),
+        ..Default::default()
+    };
+    w.add(time("10m", "Stand up", "")).unwrap();
+    w.add(time("10m", "", "look at the build")).unwrap();
+    w.tick_at(seimei_core::util::now() + 700.0);
+    let (told, woke) = (told.lock().unwrap().clone(), woke.lock().unwrap().clone());
+    assert!(told.len() == 1 && told[0].contains("Pinged the user \"Stand up\""), "{told:?}");
+    assert!(woke.len() == 1 && woke[0].contains("Your note: look at the build"), "{woke:?}");
+    assert!(w.rules().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
