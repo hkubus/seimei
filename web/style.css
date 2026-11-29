@@ -66,6 +66,9 @@
   --on-ok-container: #c8f3c3;
   --error-container: #45293a;
   --on-error-container: #ffd0dc;
+  --chart-1: #3987e5;
+  --chart-2: #d95926;
+  --chart-3: #199e70;
   --sans: 'Google Sans Flex', 'Roboto Flex', system-ui, sans-serif;
   --mono: 'Roboto Mono', ui-monospace, monospace;
   --ease: cubic-bezier(.05, .7, .1, 1);

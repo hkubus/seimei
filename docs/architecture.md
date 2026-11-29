@@ -142,6 +142,8 @@ A theme is one token file in `web/themes/`, built by `contrib/themes.py` from a 
 
 The page sets the tokens as CSS variables in `theme.js`. The app reads the same files as assets in `Theme.kt`.
 
+`chart-1` to `chart-3` are a chart's series colors: the same blue, orange and aqua in every theme, one set for dark and one for light. Each set was checked as a whole with a color-blind simulation, so any two series stay apart. Material You takes them from its file, as it does `ok` and `warn`.
+
 Material You has no fixed colors. The app uses Android's wallpaper scheme and sends its seed to `/api/theme`. The page rebuilds the same M3 scheme from that seed with material-color-utilities, vendored as `mcu.js`. When no phone has sent a seed, the page uses one picked on the page. The server never reads its own wallpaper.
 
 ## Dictation

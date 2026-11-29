@@ -27,6 +27,8 @@ class Tokens(m: Map<String, Color>, val tints: List<Color>) {
     val okContainer = this.m.getValue("ok-container"); val onOkContainer = this.m.getValue("on-ok-container")
     val errorContainer = this.m.getValue("error-container"); val onErrorContainer = this.m.getValue("on-error-container")
     val onWarn = this.m.getValue("on-warn")
+    /** A chart's series colors, in order. */
+    val chart = (1..3).map { this.m.getValue("chart-$it") }
 }
 
 fun hex(s: String): Color = Color(("FF" + s.removePrefix("#")).toLong(16))
@@ -65,6 +67,7 @@ val MOCHA = Tokens(mapOf(
     "text" to 0xFFCDD6F4, "text-2" to 0xFFBAC2DE, "text-3" to 0xFFA6ADC8, "outline" to 0xFF6C7086,
     "warn-container" to 0xFF45393E, "on-warn-container" to 0xFFFFDCC4, "ok-container" to 0xFF364142, "on-ok-container" to 0xFFC8F3C3,
     "error-container" to 0xFF45293A, "on-error-container" to 0xFFFFD0DC, "on-warn" to 0xFF3B2313,
+    "chart-1" to 0xFF3987E5, "chart-2" to 0xFFD95926, "chart-3" to 0xFF199E70,
 ).mapValues { Color(it.value) }, listOf(0xFF89B4FA, 0xFFA6E3A1, 0xFF94E2D5, 0xFFCBA6F7, 0xFFF5C2E7, 0xFFB4BEFE, 0xFFF9E2AF, 0xFF74C7EC,
     0xFFEBA0AC, 0xFFFAB387).map { Color(it) })
 

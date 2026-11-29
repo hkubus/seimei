@@ -35,6 +35,9 @@ fn rules() -> Vec<(String, Vec<&'static str>, f64)> {
     for mark in ["warn", "error", "ok"] {
         r.push((mark.into(), vec!["surface-low"], 3.0));
     }
+    for i in 1..=3 {
+        r.push((format!("chart-{i}"), vec!["surface", "surface-low"], 3.0));
+    }
     r
 }
 
