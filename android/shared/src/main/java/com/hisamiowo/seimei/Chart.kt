@@ -7,6 +7,8 @@ import org.json.JSONTokener
 import java.math.BigDecimal
 import java.math.MathContext
 import java.math.RoundingMode
+import java.time.DateTimeException
+import java.time.LocalDate
 import java.text.DecimalFormat
 import java.text.DecimalFormatSymbols
 import java.util.Locale
@@ -17,13 +19,24 @@ import kotlin.math.pow
 
 // ---------- charts in replies: a ```chart block holding JSON, checked by the rules of web/chart.js ----------
 
-private val KINDS = listOf("line", "bar", "scatter", "meter")
+private val KINDS = listOf("line", "bar", "scatter", "range", "matrix", "timeline", "meter", "calendar", "treemap", "compare")
 // Past three series the colors stop telling apart for color-blind readers.
 private const val MAX_SERIES = 3
 private const val MAX_POINTS = 500
-// Horizontal bars and meters take a row each.
+// Horizontal bars, ranges, meters and the rest take a row each.
 private const val MAX_ROWS = 40
 private const val MAX_REFS = 3
+// A matrix's columns share the width of a phone.
+private const val MAX_COLUMNS = 8
+private const val MAX_EVENTS = 60
+// Timeline lanes are told apart by row, not color, and each needs rows of its own.
+private const val MAX_LANES = 8
+// A calendar's days: a year, with a week to spare at each end.
+private const val MAX_DAYS = 371
+private const val MAX_WEEKS = 54
+private const val MAX_TILES = 60
+// Side by side, as many as fit across a phone.
+private const val MAX_COMPARED = 4
 
 data class Ref(val value: Double, val label: String)
 data class Series(val name: String?, val data: List<Double?>)
@@ -56,6 +69,57 @@ sealed interface Chart {
     }
 
     data class Meter(override val title: String?, val unit: String?, val rows: List<MeterRow>) : Chart
+
+    /** A span from low to high a row, such as a price across shops, with a mark inside it where it has one. */
+    data class Range(override val title: String?, val unit: String?, val markName: String, val rows: List<Row>) : Chart {
+        data class Row(val label: String, val low: Double, val high: Double, val mark: Double?)
+        val marked get() = rows.any { it.mark != null }
+    }
+
+    /** Options against criteria, a value in each cell (null where unknown), each column shaded from its worst to its best. */
+    data class Matrix(override val title: String?, val rows: List<String>, val columns: List<Criterion>, val values: List<List<Double?>>) : Chart {
+        data class Criterion(val name: String, val unit: String?, val lowIsBetter: Boolean)
+
+        /** A cell's place from its column's worst (0) to its best (1); null where the column has nothing to tell apart. */
+        fun rank(ri: Int, ci: Int): Double? {
+            val v = values[ri][ci] ?: return null
+            val vs = values.mapNotNull { it[ci] }
+            val lo = vs.min()
+            val hi = vs.max()
+            if (hi <= lo) return null
+            val t = (v - lo) / (hi - lo)
+            return if (columns[ci].lowIsBetter) 1 - t else t
+        }
+    }
+
+    /** Dated events, or spans with an end, in time order; [lanes] split them into rows, "" for none. */
+    data class Timeline(override val title: String?, val events: List<Event>, val lanes: List<String>) : Chart {
+        /** [first] and [last] are the days it covers, as epoch days. */
+        data class Event(val label: String, val date: String, val end: String?, val lane: String, val first: Long, val last: Long) {
+            val dates get() = if (end != null) "${dateText(date)} – ${dateText(end)}" else dateText(date)
+        }
+        val named get() = lanes.size > 1 || lanes[0].isNotEmpty()
+    }
+
+    /** A value a day as a grid of weeks, the days in order. */
+    data class Calendar(override val title: String?, val unit: String?, val days: List<Day>) : Chart {
+        /** [day] is the epoch day. */
+        data class Day(val date: String, val day: Long, val value: Double)
+    }
+
+    /** Parts of a whole as boxes sized by value, largest first. */
+    data class Treemap(override val title: String?, val unit: String?, val items: List<Item>) : Chart {
+        data class Item(val label: String, val value: Double)
+    }
+
+    /** Two to four things side by side, a row per property, in words. */
+    data class Compare(override val title: String?, val columns: List<String>, val rows: List<Row>) : Chart {
+        /** [best] is the column that wins the row. */
+        data class Row(val label: String, val values: List<String?>, val best: Int?) {
+            /** The same for each: it says nothing about which to pick. */
+            val same get() = values.filterNotNull().let { k -> k.size > 1 && k.all { it == k[0] } }
+        }
+    }
 }
 
 /** A chart block's chart, or the problem with it in words the agent can fix it from. */
@@ -68,7 +132,8 @@ private fun ok(c: Chart) = ChartParse(c, null)
 private fun absent(v: Any?) = v == null || v == JSONObject.NULL
 private fun num(v: Any?): Double? = (v as? Number)?.toDouble()?.takeIf { it.isFinite() }
 private fun isText(v: Any?, max: Int, min: Int = 0) = v is String && v.length in min..max
-private fun values(n: Int) = "$n value${if (n == 1) "" else "s"}"
+private fun count(n: Int, what: String) = "$n $what${if (n == 1) "" else "s"}"
+private fun values(n: Int) = count(n, "value")
 private fun named(what: String, o: Any?, i: Int): String {
     val n = (o as? JSONObject)?.opt("name")
     return "$what ${if (n is String && n.isNotEmpty()) "\"$n\"" else "${i + 1}"}"
@@ -96,9 +161,22 @@ fun parseChart(src: String): ChartParse {
     for (k in listOf("unit", "xUnit", "yUnit")) if (!absent(s.opt(k)) && !isText(s.opt(k), 12)) return bad("$k must be text, at most 12 characters")
     return when (type) {
         "scatter" -> scatter(s)
+        "range" -> range(s)
+        "matrix" -> matrix(s)
+        "timeline" -> timeline(s)
         "meter" -> meter(s)
+        "calendar" -> calendar(s)
+        "treemap" -> treemap(s)
+        "compare" -> compare(s)
         else -> columns(s, type == "bar")
     }
+}
+
+// A list of 1 to [max] things, or the problem with it.
+private fun listProblem(v: Any?, name: String, what: String, max: Int): String? = when {
+    v !is JSONArray || v.length() == 0 -> "$name must be a list of $what"
+    v.length() > max -> "at most $max $name"
+    else -> null
 }
 
 private fun columns(s: JSONObject, bar: Boolean): ChartParse {
@@ -197,6 +275,281 @@ private fun meter(s: JSONObject): ChartParse {
     return ok(Chart.Meter(str(s.opt("title")), str(s.opt("unit")), rows))
 }
 
+private fun range(s: JSONObject): ChartParse {
+    val markName = s.opt("markName")
+    if (!absent(markName) && !isText(markName, 60)) return bad("markName must be text, at most 60 characters")
+    listProblem(s.opt("rows"), "rows", "{\"label\", \"low\", \"high\"}", MAX_ROWS)?.let { return bad(it) }
+    val rows = ArrayList<Chart.Range.Row>()
+    for ((i, r) in list(s.getJSONArray("rows")).withIndex()) {
+        val o = r as? JSONObject
+        val l = o?.opt("label")
+        if (o == null || !isText(l, 60, 1)) return bad("row ${i + 1} needs a \"label\" of at most 60 characters")
+        val which = "row \"$l\""
+        val low = num(o.opt("low"))
+        val high = num(o.opt("high"))
+        if (low == null || high == null) return bad("$which: low and high must be numbers")
+        if (low > high) return bad("$which: low is above high")
+        val mark = num(o.opt("mark"))
+        if (!absent(o.opt("mark")) && (mark == null || mark < low || mark > high)) return bad("$which: mark must be a number from low to high")
+        rows.add(Chart.Range.Row(l as String, low, high, mark))
+    }
+    return ok(Chart.Range(str(s.opt("title")), str(s.opt("unit")), str(markName) ?: "mark", rows))
+}
+
+private fun matrix(s: JSONObject): ChartParse {
+    (listProblem(s.opt("rows"), "rows", "names", MAX_ROWS) ?: listProblem(s.opt("columns"), "columns", "{\"name\", \"unit\", \"better\"}", MAX_COLUMNS))
+        ?.let { return bad(it) }
+    val rows = list(s.getJSONArray("rows"))
+    if (!rows.all { isText(it, 60, 1) }) return bad("each row must be a name of at most 60 characters")
+    val columns = ArrayList<Chart.Matrix.Criterion>()
+    for ((i, c) in list(s.getJSONArray("columns")).withIndex()) {
+        val o = c as? JSONObject
+        val name = o?.opt("name")
+        if (o == null || !isText(name, 60, 1)) return bad("column ${i + 1} needs a \"name\" of at most 60 characters")
+        val which = "column \"$name\""
+        val unit = o.opt("unit")
+        if (!absent(unit) && !isText(unit, 12)) return bad("$which: unit must be text, at most 12 characters")
+        val better = o.opt("better")
+        if (!absent(better) && better != "high" && better != "low") return bad("$which: better must be \"high\" or \"low\"")
+        columns.add(Chart.Matrix.Criterion(name as String, str(unit), better == "low"))
+    }
+    val n = columns.size
+    val va = s.opt("values") as? JSONArray
+    if (va == null || va.length() != rows.size || !list(va).all { it is JSONArray }) return bad("values must be ${count(rows.size, "list")}, one per row")
+    val cells = ArrayList<List<Double?>>()
+    for ((i, r) in list(va).withIndex()) {
+        val vs = list(r as JSONArray)
+        val which = "row \"${rows[i]}\""
+        if (vs.size != n) return bad("$which has ${values(vs.size)} for ${count(n, "column")}")
+        if (!vs.all { absent(it) || num(it) != null }) return bad("$which: each value must be a number or null")
+        cells.add(vs.map { num(it) })
+    }
+    if (cells.none { r -> r.any { it != null } }) return bad("no values")
+    return ok(Chart.Matrix(str(s.opt("title")), rows.map { it as String }, columns, cells))
+}
+
+private fun timeline(s: JSONObject): ChartParse {
+    listProblem(s.opt("events"), "events", "{\"date\", \"label\"}", MAX_EVENTS)?.let { return bad(it) }
+    val events = ArrayList<Chart.Timeline.Event>()
+    for ((i, e) in list(s.getJSONArray("events")).withIndex()) {
+        val o = e as? JSONObject
+        val l = o?.opt("label")
+        if (o == null || !isText(l, 60, 1)) return bad("event ${i + 1} needs a \"label\" of at most 60 characters")
+        val which = "event \"$l\""
+        val from = dateSpan(o.opt("date")) ?: return bad("$which: date must be YYYY, YYYY-MM or YYYY-MM-DD")
+        val end = o.opt("end")
+        var last = from.second
+        if (!absent(end)) {
+            val to = dateSpan(end) ?: return bad("$which: end must be YYYY, YYYY-MM or YYYY-MM-DD")
+            if (to.second < from.first) return bad("$which: end is before date")
+            last = to.second
+        }
+        val lane = o.opt("lane")
+        if (!absent(lane) && !isText(lane, 40)) return bad("$which: lane must be text, at most 40 characters")
+        events.add(Chart.Timeline.Event(l as String, o.getString("date"), end as? String, lane as? String ?: "", from.first, last))
+    }
+    val lanes = events.map { it.lane }.distinct()
+    if (lanes.size > MAX_LANES) return bad("at most $MAX_LANES lanes")
+    return ok(Chart.Timeline(str(s.opt("title")), events.sortedWith(compareBy({ it.first }, { it.last })), lanes))
+}
+
+private fun calendar(s: JSONObject): ChartParse {
+    listProblem(s.opt("days"), "days", "{\"date\", \"value\"}", MAX_DAYS)?.let { return bad(it) }
+    val days = ArrayList<Chart.Calendar.Day>()
+    val seen = HashSet<String>()
+    for ((i, d) in list(s.getJSONArray("days")).withIndex()) {
+        val o = d as? JSONObject
+        val date = o?.opt("date")
+        val at = if (isText(date, 10, 10)) dateSpan(date) else null
+        if (o == null || at == null) return bad("day ${i + 1}: date must be YYYY-MM-DD")
+        val value = num(o.opt("value")) ?: return bad("day $date: value must be a number")
+        if (!seen.add(date as String)) return bad("day $date comes twice")
+        days.add(Chart.Calendar.Day(date, at.first, value))
+    }
+    if (weeksOf(days.map { it.day }).second > MAX_WEEKS) return bad("the days span more than a year")
+    return ok(Chart.Calendar(str(s.opt("title")), str(s.opt("unit")), days.sortedBy { it.day }))
+}
+
+private fun treemap(s: JSONObject): ChartParse {
+    listProblem(s.opt("items"), "items", "{\"label\", \"value\"}", MAX_TILES)?.let { return bad(it) }
+    val items = ArrayList<Chart.Treemap.Item>()
+    for ((i, it) in list(s.getJSONArray("items")).withIndex()) {
+        val o = it as? JSONObject
+        val l = o?.opt("label")
+        if (o == null || !isText(l, 60, 1)) return bad("item ${i + 1} needs a \"label\" of at most 60 characters")
+        val value = num(o.opt("value"))
+        if (value == null || value <= 0) return bad("item \"$l\": value must be a number above 0")
+        items.add(Chart.Treemap.Item(l as String, value))
+    }
+    return ok(Chart.Treemap(str(s.opt("title")), str(s.opt("unit")), items.sortedByDescending { it.value }))
+}
+
+private fun compare(s: JSONObject): ChartParse {
+    val ca = s.opt("columns") as? JSONArray
+    if (ca == null || ca.length() < 2 || ca.length() > MAX_COMPARED) return bad("columns must be a list of 2 to $MAX_COMPARED names")
+    val columns = list(ca)
+    if (!columns.all { isText(it, 60, 1) }) return bad("each column must be a name of at most 60 characters")
+    listProblem(s.opt("rows"), "rows", "{\"label\", \"values\"}", MAX_ROWS)?.let { return bad(it) }
+    val n = columns.size
+    val rows = ArrayList<Chart.Compare.Row>()
+    for ((i, r) in list(s.getJSONArray("rows")).withIndex()) {
+        val o = r as? JSONObject
+        val l = o?.opt("label")
+        if (o == null || !isText(l, 60, 1)) return bad("row ${i + 1} needs a \"label\" of at most 60 characters")
+        val which = "row \"$l\""
+        val vs = (o.opt("values") as? JSONArray)?.let(::list) ?: return bad("$which needs \"values\", one per column")
+        if (vs.size != n) return bad("$which has ${values(vs.size)} for ${count(n, "column")}")
+        if (!vs.all { absent(it) || isText(it, 80) }) return bad("$which: each value must be text of at most 80 characters, or null")
+        val best = o.opt("best")
+        val b = num(best)
+        if (!absent(best) && (b == null || b != floor(b) || b < 0 || b >= n)) return bad("$which: best must be a column number from 0 to ${n - 1}")
+        rows.add(Chart.Compare.Row(l as String, vs.map { it as? String }, b?.toInt()))
+    }
+    return ok(Chart.Compare(str(s.opt("title")), columns.map { it as String }, rows))
+}
+
+// ---------- dates ----------
+
+private val DATE = Regex("^(\\d{4})(?:-(\\d{2})(?:-(\\d{2}))?)?$")
+private val MONTHS = listOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+/** The first and last day a date covers, as epoch days: 2024-03 is all of March. Null for one that isn't YYYY, YYYY-MM or a day that exists. */
+fun dateSpan(d: Any?): Pair<Long, Long>? {
+    val m = (d as? String)?.let { DATE.matchEntire(it) } ?: return null
+    val y = m.groupValues[1].toInt()
+    val month = m.groups[2]?.value?.toInt()
+    val day = m.groups[3]?.value?.toInt()
+    return try {
+        when {
+            month == null -> LocalDate.of(y, 1, 1).toEpochDay() to LocalDate.of(y, 12, 31).toEpochDay()
+            day == null -> LocalDate.of(y, month, 1).let { it.toEpochDay() to it.plusMonths(1).toEpochDay() - 1 }
+            else -> LocalDate.of(y, month, day).toEpochDay().let { it to it }
+        }
+    } catch (e: DateTimeException) {
+        null
+    }
+}
+
+/** The Monday on or before the first of [days] (epoch days), and how many weeks reach the last. */
+fun weeksOf(days: List<Long>): Pair<Long, Int> {
+    val lo = days.min()
+    val start = lo - (LocalDate.ofEpochDay(lo).dayOfWeek.value - 1)
+    return start to ((days.max() - start) / 7 + 1).toInt()
+}
+
+/** 2024, Mar 2024, Mar 15, 2024. */
+fun dateText(d: String): String {
+    val p = d.split('-')
+    return when (p.size) {
+        1 -> p[0]
+        2 -> "${MONTHS[p[1].toInt() - 1]} ${p[0]}"
+        else -> "${MONTHS[p[1].toInt() - 1]} ${p[2].toInt()}, ${p[0]}"
+    }
+}
+
+/** An epoch day's month, from 0, and day of the month. */
+fun monthDay(day: Long): Pair<Int, Int> = LocalDate.ofEpochDay(day).let { it.monthValue - 1 to it.dayOfMonth }
+
+fun monthName(m: Int) = MONTHS[m]
+
+/** A tick on a time axis: its epoch day and text. */
+data class TimeTick(val day: Long, val text: String)
+
+/** Ticks inside [lo, hi] (epoch days), no closer than [gap] on a [w] wide axis: years, months or days, whichever the span needs. */
+fun timeTicks(lo: Long, hi: Long, w: Float, gap: Float): List<TimeTick> {
+    val fit = maxOf(2, floor(w / gap).toInt())
+    val days = (hi - lo).toDouble()
+    val d0 = LocalDate.ofEpochDay(lo)
+    val ticks = ArrayList<TimeTick>()
+    if (days > 3 * 366) {
+        val years = days / 365.25
+        val step = listOf(1, 2, 5, 10, 20, 50, 100, 200, 500).firstOrNull { years / it <= fit } ?: 1000
+        var y = Math.floorDiv(d0.year, step) * step
+        while (true) {
+            val t = LocalDate.of(y, 1, 1).toEpochDay()
+            ticks.add(TimeTick(t, y.toString()))
+            if (t >= hi) break
+            y += step
+        }
+    } else if (days > 62) {
+        val step = listOf(1, 2, 3, 6, 12).firstOrNull { days / 30.4 / it <= fit } ?: 12
+        var k = Math.floorDiv(d0.year * 12 + d0.monthValue - 1, step) * step
+        while (true) {
+            val t = LocalDate.of(k / 12, k % 12 + 1, 1).toEpochDay()
+            ticks.add(TimeTick(t, if (k % 12 == 0) (k / 12).toString() else MONTHS[k % 12]))
+            if (t >= hi) break
+            k += step
+        }
+    } else {
+        val step = listOf(1, 2, 7, 14).firstOrNull { days / it <= fit } ?: 28
+        var t = lo
+        while (true) {
+            val d = LocalDate.ofEpochDay(t)
+            ticks.add(TimeTick(t, "${MONTHS[d.monthValue - 1]} ${d.dayOfMonth}"))
+            if (t >= hi) break
+            t += step
+        }
+    }
+    val inside = ticks.filter { it.day in lo..hi }
+    // A month axis without a January says the year at its first tick.
+    if (inside.isEmpty() || days <= 62 || inside.any { it.text[0].isDigit() }) return inside
+    return listOf(inside[0].copy(text = "${inside[0].text} ${LocalDate.ofEpochDay(inside[0].day).year}")) + inside.drop(1)
+}
+
+// ---------- treemap layout ----------
+
+/** Box [i] of a treemap, at [x], [y], [w] by [h]. */
+data class Tile(val i: Int, val x: Float, val y: Float, val w: Float, val h: Float)
+
+/** Squarified treemap (Bruls, Huizing and van Wijk): boxes for [vs], largest first, in a [w] by [h] rectangle, as near square as they get. */
+fun squarify(vs: List<Double>, w: Float, h: Float): List<Tile> {
+    val scale = w.toDouble() * h / vs.sum()
+    val out = ArrayList<Tile>()
+    var x = 0.0
+    var y = 0.0
+    var rw = w.toDouble()
+    var rh = h.toDouble()
+    // How far the row's worst box is from square, laid along [side].
+    fun worst(areas: List<Double>, side: Double): Double {
+        val sum = areas.sum()
+        return maxOf(side * side * areas.max() / (sum * sum), sum * sum / (side * side * areas.min()))
+    }
+    val row = ArrayList<Pair<Int, Double>>()
+    fun lay() {
+        val sum = row.sumOf { it.second }
+        if (rw >= rh) {
+            // A column down the left of what's left.
+            val cw = sum / rh
+            var cy = y
+            for ((i, area) in row) {
+                out.add(Tile(i, x.toFloat(), cy.toFloat(), cw.toFloat(), (area / cw).toFloat()))
+                cy += area / cw
+            }
+            x += cw
+            rw -= cw
+        } else {
+            val ch = sum / rw
+            var cx = x
+            for ((i, area) in row) {
+                out.add(Tile(i, cx.toFloat(), y.toFloat(), (area / ch).toFloat(), ch.toFloat()))
+                cx += area / ch
+            }
+            y += ch
+            rh -= ch
+        }
+        row.clear()
+    }
+    vs.forEachIndexed { i, v ->
+        val area = v * scale
+        val side = minOf(rw, rh)
+        val areas = row.map { it.second }
+        if (row.isNotEmpty() && worst(areas + area, side) > worst(areas, side)) lay()
+        row.add(i to area)
+    }
+    if (row.isNotEmpty()) lay()
+    return out
+}
+
 // ---------- numbers ----------
 
 // $ and the euro, pound, yen, ruble and rupee signs go in front.
@@ -262,4 +615,17 @@ fun Chart.table(): List<List<String>> = when (this) {
         }
     }
     is Chart.Meter -> listOf(listOf("", "value", "max")) + rows.map { listOf(it.label, chartNum(it.value, unit), chartNum(it.max, unit)) }
+    is Chart.Range -> {
+        val mark = if (marked) listOf(markName) else emptyList()
+        listOf(listOf("", "low", "high") + mark) + rows.map { r ->
+            listOf(r.label, chartNum(r.low, unit), chartNum(r.high, unit)) + if (marked) listOf(r.mark?.let { chartNum(it, unit) } ?: "") else emptyList()
+        }
+    }
+    is Chart.Matrix -> listOf(listOf("") + columns.map { it.name }) +
+        rows.mapIndexed { ri, r -> listOf(r) + columns.mapIndexed { ci, c -> values[ri][ci]?.let { chartNum(it, c.unit) } ?: "" } }
+    is Chart.Timeline -> listOf(listOf("", "date") + (if (named) listOf("lane") else emptyList())) +
+        events.map { e -> listOf(e.label, e.dates) + if (named) listOf(e.lane.ifEmpty { "Other" }) else emptyList() }
+    is Chart.Calendar -> listOf(listOf("", "value")) + days.map { listOf(dateText(it.date), chartNum(it.value, unit)) }
+    is Chart.Treemap -> listOf(listOf("", "value")) + items.map { listOf(it.label, chartNum(it.value, unit)) }
+    is Chart.Compare -> listOf(listOf("") + columns) + rows.map { r -> listOf(r.label) + r.values.map { it ?: "" } }
 }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -21,7 +22,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -31,8 +34,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -44,12 +50,16 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -75,6 +85,16 @@ private const val LABEL_MAX = 12
 private const val REACH = 24f
 // The other marks while one is read out.
 private const val DIM = 0.45f
+// Narrower than this, a range's labels go over their spans.
+private const val NARROW = 440f
+private const val SPAN_H = 14f
+private const val TRACK = 22f
+private const val LANE_H = 20f
+private const val EVENT_H = 8f
+private const val CAL_TOP = 16f
+private const val CAL_LEFT = 30f
+private const val TREE_H = 240f
+private const val TILE_PAD = 6f
 
 private enum class TextAnchor { START, MIDDLE, END }
 
@@ -86,7 +106,9 @@ private class Kit(
 
 private class TipLine(val value: String, val name: String?, val color: Color?, val indent: Boolean = false)
 
-/** A chart block: title, legend for two or more series, then the plot; a tap or a drag reads a mark out. */
+private class Key(val name: String, val shape: String, val color: Color)
+
+/** A chart block: title, legend for two or more series (or a range's mark), then the plot or the table; a tap or a drag reads a mark out. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChartView(c: Chart, color: Color) {
@@ -96,21 +118,26 @@ fun ChartView(c: Chart, color: Color) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         c.title?.let { Text(it, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = color) }
-        val (names, shape) = when (c) {
-            is Chart.Columns -> c.names to if (c.bar) "swatch" else "key"
-            is Chart.Scatter -> c.names to "point"
-            is Chart.Meter -> emptyList<String>() to ""
-        }
-        if (names.size > 1) FlowRow(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            names.forEachIndexed { i, name ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(legendMark(shape).background(t.chart[i]))
-                    Spacer(Modifier.width(6.dp))
-                    Text(name, fontSize = 12.sp, color = t.text2)
-                }
+        val keys = when (c) {
+            is Chart.Columns -> c.names.mapIndexed { i, n -> Key(n, if (c.bar) "swatch" else "key", t.chart[i]) }.takeIf { it.size > 1 }
+            is Chart.Scatter -> c.names.mapIndexed { i, n -> Key(n, "point", t.chart[i]) }.takeIf { it.size > 1 }
+            // The mark is ink, apart from the span's color.
+            is Chart.Range -> if (c.marked) listOf(Key(c.markName, "point", t.text)) else null
+            else -> null
+        }.orEmpty()
+        if (keys.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (key in keys) Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(legendMark(key.shape).background(key.color))
+                Spacer(Modifier.width(6.dp))
+                Text(key.name, fontSize = 12.sp, color = t.text2)
             }
         }
-        if (c is Chart.Meter) Meters(c, color) else Plot(c)
+        when (c) {
+            is Chart.Meter -> Meters(c, color)
+            is Chart.Matrix -> MatrixTable(c)
+            is Chart.Compare -> CompareTable(c)
+            else -> Plot(c)
+        }
     }
 }
 
@@ -124,8 +151,17 @@ private fun legendMark(shape: String): Modifier = when (shape) {
 private fun describe(c: Chart): String {
     val t = c.table()
     val head = t.first()
-    val rows = t.drop(1).joinToString(". ") { r ->
-        r.withIndex().filter { it.value.isNotEmpty() }.joinToString(", ") { (j, v) -> if (head.getOrNull(j).isNullOrEmpty()) v else "${head[j]} $v" }
+    // A table's winning cells say so, as their tint does.
+    fun best(ri: Int, ci: Int) = when (c) {
+        is Chart.Matrix -> c.rank(ri, ci) == 1.0
+        is Chart.Compare -> c.rows[ri].best == ci
+        else -> false
+    }
+    val rows = t.drop(1).withIndex().joinToString(". ") { (ri, r) ->
+        r.withIndex().filter { it.value.isNotEmpty() }.joinToString(", ") { (j, v) ->
+            val s = if (j > 0 && best(ri, j - 1)) "$v (best)" else v
+            if (head.getOrNull(j).isNullOrEmpty()) s else "${head[j]} $s"
+        }
     }
     return "${c.title ?: "Chart"}. $rows"
 }
@@ -144,7 +180,11 @@ private fun Plot(c: Chart) {
         when (c) {
             is Chart.Columns -> if (c.bar && c.horizontal) RowsPlot(c, width, k) else ColumnsPlot(c, width, k)
             is Chart.Scatter -> ScatterPlot(c, width, k)
-            is Chart.Meter -> {}
+            is Chart.Range -> RangePlot(c, width, k)
+            is Chart.Timeline -> TimelinePlot(c, width, k)
+            is Chart.Calendar -> CalendarPlot(c, width, k)
+            is Chart.Treemap -> TreemapPlot(c, width, k)
+            is Chart.Meter, is Chart.Matrix, is Chart.Compare -> {}
         }
     }
 }
@@ -153,8 +193,9 @@ private fun Plot(c: Chart) {
 
 private fun DrawScope.label(
     k: Kit, s: String, x: Float, y: Float, color: Color, anchor: TextAnchor = TextAnchor.START, middle: Boolean = true, alpha: Float = 1f,
+    style: TextStyle = k.style,
 ) {
-    val l = k.measurer.measure(s, k.style)
+    val l = k.measurer.measure(s, style)
     val left = when (anchor) {
         TextAnchor.START -> x
         TextAnchor.MIDDLE -> x - l.size.width / 2f
@@ -625,4 +666,411 @@ private fun Meters(c: Chart.Meter, color: Color) {
             }
         }
     }
+}
+
+// ---------- ranges: a span from low to high a row, such as a price across shops, with a mark inside it ----------
+
+private class Rng(val c: Chart.Range, val width: Float, k: Kit) {
+    val d = k.d
+    val n = c.rows.size
+    // On a phone each label goes over its span; wider, to its left.
+    val narrow = width < NARROW * d
+    val rowH = (if (narrow) 40f else 24f) * d
+    val cut = if (narrow) floor(width / k.charW).toInt() else floor((width * 0.35f - 10 * d) / k.charW).toInt().coerceIn(4, 18)
+    val left = if (narrow) 0f else minOf(c.rows.maxOf { it.label.length }, cut) * k.charW + 10 * d
+    val plotX = left + c.rows.maxOf { chartNum(it.low, c.unit).length } * k.charW + 8 * d
+    val plotW = maxOf(40 * d, width - plotX - c.rows.maxOf { chartNum(it.high, c.unit).length } * k.charW - 8 * d)
+    val lo = c.rows.minOf { it.low }
+    val hi = c.rows.maxOf { it.high }
+    // The axis spans the values, not zero: ranges float. Its ticks are the round values inside it.
+    val ticks = niceTicks(lo, hi, maxOf(2, floor(plotW / (50 * d)).toInt())).filter { it in lo..hi }
+    val plotH = n * rowH
+    val height = plotH + AXIS_H * d
+
+    fun v(value: Double) = plotX + if (hi > lo) ((value - lo) / (hi - lo)).toFloat() * plotW else plotW / 2
+    fun mid(i: Int) = i * rowH + if (narrow) 27 * d else rowH / 2
+    fun pick(py: Float) = floor(py / rowH).toInt().coerceIn(0, n - 1)
+}
+
+@Composable
+private fun RangePlot(c: Chart.Range, width: Float, k: Kit) {
+    val g = remember(c, width, k.charW) { Rng(c, width, k) }
+    var at by remember(c) { mutableStateOf<Int?>(null) }
+    val d = k.d
+    val heightDp = with(LocalDensity.current) { g.height.toDp() }
+    Box(Modifier.fillMaxWidth().height(heightDp)) {
+        Canvas(Modifier.fillMaxWidth().height(heightDp).pointerInput(g) { detectTapGestures { p -> g.pick(p.y).let { at = if (at == it) null else it } } }) {
+            for (tv in g.ticks) {
+                drawLine(k.grid, Offset(g.v(tv), 0f), Offset(g.v(tv), g.plotH), d)
+                label(k, chartNum(tv, c.unit, true), g.v(tv), g.height - 6 * d, k.text3, TextAnchor.MIDDLE, middle = false)
+            }
+            val sel = at
+            c.rows.forEachIndexed { i, r ->
+                val alpha = if (sel == null || sel == i) 1f else DIM
+                val cy = g.mid(i)
+                // A span with no width still shows, as a short pill.
+                val (x0, x1) = if (g.v(r.high) - g.v(r.low) < 4 * d) g.v(r.low) - 2 * d to g.v(r.low) + 2 * d else g.v(r.low) to g.v(r.high)
+                label(k, cutTo(r.label, g.cut), 0f, if (g.narrow) cy - 18 * d else cy, k.text2, alpha = alpha)
+                drawRoundRect(k.series[0], Offset(x0, cy - SPAN_H * d / 2), Size(x1 - x0, SPAN_H * d), CornerRadius(minOf(4 * d, (x1 - x0) / 2)), alpha = alpha)
+                label(k, chartNum(r.low, c.unit), x0 - 6 * d, cy, k.text2, TextAnchor.END, alpha = alpha)
+                if (r.high != r.low) label(k, chartNum(r.high, c.unit), x1 + 6 * d, cy, k.text2, alpha = alpha)
+                r.mark?.let { dot(k, Offset(g.v(it), cy), 4 * d, k.text, alpha) }
+            }
+        }
+        at?.let { i ->
+            val r = c.rows[i]
+            val lines = listOf(TipLine("${chartNum(r.low, c.unit)} – ${chartNum(r.high, c.unit)}", null, null)) +
+                listOfNotNull(r.mark?.let { TipLine(chartNum(it, c.unit), c.markName, null) })
+            if (g.mid(i) < g.plotH / 2 || g.n < 4) Tip(k, r.label, lines, start = g.left, top = (i + 1) * g.rowH)
+            else Tip(k, r.label, lines, start = g.left, bottom = g.height - i * g.rowH + 4 * d)
+        }
+    }
+}
+
+// ---------- timeline: dated events, or spans with an end, along one axis; lanes split them into rows ----------
+
+private enum class Side { RIGHT, LEFT, UNDER }
+
+/** An event where it's drawn: its mark from [x0] to [x1], its label at [lx] on [side], and [room0] to [room1] the room both take. */
+private class Ev(
+    val e: Chart.Timeline.Event, val span: Boolean, val x0: Float, val x1: Float, val text: String, val side: Side, val lx: Float, val room0: Float, val room1: Float,
+) {
+    var track = 0
+}
+
+private class Tl(val c: Chart.Timeline, val width: Float, k: Kit) {
+    val d = k.d
+    val pad = 5 * d
+    val plotW = maxOf(40 * d, width - 2 * pad)
+    // From the first day to the end of the last.
+    val lo = c.events.minOf { it.first }
+    val hi = c.events.maxOf { it.last + 1 }
+    val ticks = timeTicks(lo, hi, plotW, 64 * d)
+    val laneH = if (c.named) LANE_H * d else 0f
+    val placed: List<Ev>
+    val laneTop: List<Float>
+    val plotH: Float
+    val height: Float
+
+    fun x(t: Double) = pad + ((t - lo) / (hi - lo)).toFloat() * plotW
+
+    init {
+        placed = c.events.map { e ->
+            val span = e.end != null
+            val mid = x((e.first + e.last + 1) / 2.0)
+            val x0 = if (span) x(e.first.toDouble()) else mid - 4 * d
+            val x1 = if (span) maxOf(x(e.last + 1.0), x0 + EVENT_H * d) else mid + 4 * d
+            val full = e.label.length * k.charW
+            // Beside the mark, right first; where neither side has room, on the track below it.
+            val side = if (width - x1 - 6 * d >= full) Side.RIGHT else if (x0 - 6 * d >= full) Side.LEFT else Side.UNDER
+            val text = cutTo(e.label, floor(width / k.charW).toInt())
+            val w = text.length * k.charW
+            val lx = when (side) {
+                Side.RIGHT -> x1 + 6 * d
+                Side.LEFT -> x0 - 6 * d
+                Side.UNDER -> minOf(width - w, maxOf(0f, x0))
+            }
+            val (r0, r1) = when (side) {
+                Side.RIGHT -> x0 to lx + w
+                Side.LEFT -> lx - w to x1
+                Side.UNDER -> minOf(x0, lx) to maxOf(x1, lx + w)
+            }
+            Ev(e, span, x0, x1, text, side, lx, r0, r1)
+        }
+        // Each lane's events on the first track where they hit nothing; a label under its mark takes the track below too.
+        var y = 4 * d
+        laneTop = c.lanes.map { name ->
+            val ends = ArrayList<Float>()
+            fun free(t: Int, from: Float) = (ends.getOrNull(t) ?: Float.NEGATIVE_INFINITY) + 8 * d <= from
+            fun take(t: Int, to: Float) {
+                while (ends.size <= t) ends.add(Float.NEGATIVE_INFINITY)
+                ends[t] = to
+            }
+            for (e in placed) {
+                if (e.e.lane != name) continue
+                val under = e.side == Side.UNDER
+                var t = 0
+                while (!free(t, e.room0) || (under && !free(t + 1, e.room0))) t++
+                take(t, e.room1)
+                if (under) take(t + 1, e.room1)
+                e.track = t
+            }
+            val top = y
+            y += laneH + ends.size * TRACK * d
+            top
+        }
+        plotH = y + 4 * d
+        height = plotH + AXIS_H * d
+    }
+
+    fun rowY(e: Ev) = laneTop[c.lanes.indexOf(e.e.lane)] + laneH + (e.track + 0.5f) * TRACK * d
+
+    fun pick(px: Float, py: Float): Int? {
+        var best: Int? = null
+        var bestD = REACH * d
+        placed.forEachIndexed { i, e ->
+            val dy = py - rowY(e)
+            if (dy < -TRACK * d / 2 || dy > (if (e.side == Side.UNDER) 1.5f else 0.5f) * TRACK * d) return@forEachIndexed
+            val dist = if (px < e.room0) e.room0 - px else if (px > e.room1) px - e.room1 else 0f
+            if (dist < bestD) {
+                best = i
+                bestD = dist
+            }
+        }
+        return best
+    }
+}
+
+@Composable
+private fun TimelinePlot(c: Chart.Timeline, width: Float, k: Kit) {
+    val g = remember(c, width, k.charW) { Tl(c, width, k) }
+    var at by remember(c) { mutableStateOf<Int?>(null) }
+    val d = k.d
+    val heightDp = with(LocalDensity.current) { g.height.toDp() }
+    val bold = k.style.copy(fontWeight = FontWeight.SemiBold)
+    Box(Modifier.fillMaxWidth().height(heightDp)) {
+        Canvas(Modifier.fillMaxWidth().height(heightDp).pointerInput(g) { detectTapGestures { p -> g.pick(p.x, p.y).let { at = if (at == it) null else it } } }) {
+            for (tk in g.ticks) {
+                val tx = g.x(tk.day.toDouble())
+                val w = tk.text.length * k.charW
+                val anchor = if (tx - w / 2 < 0) TextAnchor.START else if (tx + w / 2 > width) TextAnchor.END else TextAnchor.MIDDLE
+                drawLine(k.grid, Offset(tx, 0f), Offset(tx, g.plotH), d)
+                label(k, tk.text, tx, g.height - 6 * d, k.text3, anchor, middle = false)
+            }
+            if (c.named) c.lanes.forEachIndexed { li, name ->
+                if (li > 0) drawLine(k.outline, Offset(0f, g.laneTop[li] - 2 * d), Offset(width, g.laneTop[li] - 2 * d), d)
+                label(k, name.ifEmpty { "Other" }, 0f, g.laneTop[li] + LANE_H * d / 2, k.text2, style = bold)
+            }
+            val sel = at
+            g.placed.forEachIndexed { i, e ->
+                val alpha = if (sel == null || sel == i) 1f else DIM
+                val cy = g.rowY(e)
+                if (e.span) drawRoundRect(k.series[0], Offset(e.x0, cy - EVENT_H * d / 2), Size(e.x1 - e.x0, EVENT_H * d), CornerRadius(EVENT_H * d / 2), alpha = alpha)
+                else dot(k, Offset((e.x0 + e.x1) / 2, cy), 4 * d, k.series[0], alpha)
+                label(k, e.text, e.lx, if (e.side == Side.UNDER) cy + TRACK * d else cy, k.text2, if (e.side == Side.LEFT) TextAnchor.END else TextAnchor.START, alpha = alpha)
+            }
+        }
+        at?.let { i ->
+            val e = g.placed[i]
+            val cy = g.rowY(e)
+            val x = if (e.span) e.x0 else (e.x0 + e.x1) / 2
+            val lines = listOf(TipLine(e.e.label, if (c.named && e.e.lane.isNotEmpty()) e.e.lane else null, null))
+            val start = if (x < width / 2) x + 12 * d else null
+            val end = if (x < width / 2) null else width - x + 12 * d
+            if (cy < g.plotH / 2) Tip(k, e.e.dates, lines, start, end, top = cy + TRACK * d / 2)
+            else Tip(k, e.e.dates, lines, start, end, bottom = g.height - cy + TRACK * d / 2)
+        }
+    }
+}
+
+// ---------- calendar: a value a day as a grid of weeks, Monday first ----------
+
+private val WEEKDAYS = listOf("Mon", "", "Wed", "", "Fri", "", "")
+
+private class Cal(val c: Chart.Calendar, width: Float, k: Kit) {
+    val d = k.d
+    private val span = weeksOf(c.days.map { it.day })
+    val start = span.first
+    val weeks = span.second
+    // In dp, as chart.js has them in px: cells as big as the width allows, 14 at the most.
+    private val fit = floor((width / d - CAL_LEFT) / weeks)
+    private val gap = if (fit >= 10) 2f else 1f
+    val cell = (fit - gap).coerceIn(3f, 14f) * d
+    val pitch = cell + gap * d
+    val height = CAL_TOP * d + 7 * pitch
+    // From zero, so a day with nothing (no failed backups) reads as empty.
+    private val lo = minOf(0.0, c.days.minOf { it.value })
+    private val hi = c.days.maxOf { it.value }
+    val index = c.days.withIndex().associate { (i, day) -> day.day to i }
+
+    fun strength(v: Double) = if (hi > lo) ((v - lo) / (hi - lo)).toFloat() else 1f
+    fun spot(day: Long): Offset {
+        val n = (day - start).toInt()
+        return Offset(CAL_LEFT * d + n / 7 * pitch, CAL_TOP * d + n % 7 * pitch)
+    }
+    fun pick(px: Float, py: Float): Int? {
+        val w = floor((px - CAL_LEFT * d) / pitch).toInt()
+        val wd = floor((py - CAL_TOP * d) / pitch).toInt()
+        if (w < 0 || w >= weeks || wd < 0 || wd > 6) return null
+        return index[start + w * 7 + wd]
+    }
+}
+
+@Composable
+private fun CalendarPlot(c: Chart.Calendar, width: Float, k: Kit) {
+    val g = remember(c, width) { Cal(c, width, k) }
+    var at by remember(c) { mutableStateOf<Int?>(null) }
+    val d = k.d
+    val heightDp = with(LocalDensity.current) { g.height.toDp() }
+    Box(Modifier.fillMaxWidth().height(heightDp)) {
+        Canvas(Modifier.fillMaxWidth().height(heightDp).pointerInput(g) { detectTapGestures { p -> g.pick(p.x, p.y).let { at = if (at == it) null else it } } }) {
+            WEEKDAYS.forEachIndexed { wd, name -> if (name.isNotEmpty()) label(k, name, 0f, CAL_TOP * d + wd * g.pitch + g.cell / 2, k.text2) }
+            val sel = at
+            val corner = CornerRadius(minOf(2 * d, g.cell / 3))
+            val box = Size(g.cell, g.cell)
+            var named = Float.NEGATIVE_INFINITY
+            for (w in 0 until g.weeks) {
+                val week = List(7) { g.start + w * 7 + it }
+                // A month's name over the week it starts in (the first week's too), where the last name left room.
+                val first = week.firstOrNull { monthDay(it).second == 1 } ?: if (w == 0) week[6] else null
+                val lx = CAL_LEFT * d + w * g.pitch
+                if (first != null && lx - named >= 3 * k.charW + 6 * d) {
+                    label(k, monthName(monthDay(first).first), lx, (CAL_TOP - 6) * d, k.text3, middle = false)
+                    named = lx
+                }
+                week.forEachIndexed { wd, day ->
+                    val i = g.index[day]
+                    val s = i?.let { g.strength(c.days[it].value) } ?: 0f
+                    val at0 = Offset(lx, CAL_TOP * d + wd * g.pitch)
+                    if (s == 0f) drawRoundRect(k.grid, at0, box, corner) else drawRoundRect(k.series[0], at0, box, corner, alpha = 0.2f + 0.8f * s)
+                    if (i != null && i == sel) drawRoundRect(k.text, at0, box, corner, style = Stroke(1.5f * d))
+                }
+            }
+        }
+        at?.let { i ->
+            val day = c.days[i]
+            val p = g.spot(day.day)
+            val start = if (p.x < width / 2) p.x + g.cell + 8 * d else null
+            val end = if (p.x < width / 2) null else width - p.x + 8 * d
+            val lines = listOf(TipLine(chartNum(day.value, c.unit), null, null))
+            if (p.y < g.height / 2) Tip(k, dateText(day.date), lines, start, end, top = p.y)
+            else Tip(k, dateText(day.date), lines, start, end, bottom = g.height - p.y - g.cell)
+        }
+    }
+}
+
+// ---------- treemap: parts of a whole as boxes sized by value, largest first ----------
+
+@Composable
+private fun TreemapPlot(c: Chart.Treemap, width: Float, k: Kit) {
+    val d = k.d
+    val h = TREE_H * d
+    val tiles = remember(c, width) { squarify(c.items.map { it.value }, width, h) }
+    var at by remember(c) { mutableStateOf<Int?>(null) }
+    val max = c.items[0].value
+    val total = c.items.sumOf { it.value }
+    val bold = k.style.copy(fontWeight = FontWeight.SemiBold)
+    fun pick(p: Offset) = tiles.firstOrNull { p.x >= it.x && p.x < it.x + it.w && p.y >= it.y && p.y < it.y + it.h }?.i
+    Box(Modifier.fillMaxWidth().height(TREE_H.dp)) {
+        Canvas(Modifier.fillMaxWidth().height(TREE_H.dp).pointerInput(tiles) { detectTapGestures { p -> pick(p).let { at = if (at == it) null else it } } }) {
+            val sel = at
+            for (t in tiles) {
+                val item = c.items[t.i]
+                // A 2dp gap between boxes.
+                val at0 = Offset(t.x + d, t.y + d)
+                val box = Size(maxOf(0f, t.w - 2 * d), maxOf(0f, t.h - 2 * d))
+                val corner = CornerRadius(minOf(4 * d, t.w / 4, t.h / 4))
+                drawRoundRect(k.series[0], at0, box, corner, alpha = 0.15f + 0.45f * (item.value / max).toFloat())
+                if (t.i == sel) drawRoundRect(k.text, at0, box, corner, style = Stroke(1.5f * d))
+                if (t.w < 56 * d || t.h < 30 * d) continue
+                val cut = floor((t.w - 2 * TILE_PAD * d) / k.charW).toInt()
+                label(k, cutTo(item.label, cut), t.x + TILE_PAD * d, t.y + (TILE_PAD + 9) * d, k.text, middle = false, style = bold)
+                if (t.h >= 44 * d) label(k, cutTo(chartNum(item.value, c.unit), cut), t.x + TILE_PAD * d, t.y + (TILE_PAD + 24) * d, k.text2, middle = false)
+            }
+        }
+        at?.let { i ->
+            val item = c.items[i]
+            val t = tiles.first { it.i == i }
+            val lines = listOf(TipLine(chartNum(item.value, c.unit), chartNum(100 * item.value / total, "%"), null))
+            val start = maxOf(0f, minOf(t.x, width - 160 * d))
+            if (t.y + t.h + 4 * d < h - 40 * d) Tip(k, item.label, lines, start = start, top = t.y + t.h + 4 * d)
+            else Tip(k, item.label, lines, start = start, bottom = h - t.y + 4 * d)
+        }
+    }
+}
+
+// ---------- matrix and compare: tables in the reply's style, the cells that win tinted ----------
+
+private class Cell(val text: String, val tint: Color? = null, val best: Boolean = false, val none: Boolean = false)
+
+/** A row: its name, then its cells; [same] when it's the same for each, so it says nothing about which to pick. */
+private class TRow(val name: String, val cells: List<Cell>, val same: Boolean = false)
+
+@Composable
+private fun ChartTable(head: List<AnnotatedString>, rows: List<TRow>) {
+    val t = LocalTokens.current
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val scroll = rememberScrollState()
+        // The columns share the width: the names 112dp at the least, the values 88dp.
+        val even = maxWidth / (head.size + 1)
+        val name = maxOf(112.dp, even)
+        val cell = if (even >= 112.dp) even else maxOf(88.dp, (maxWidth - name) / head.size)
+        Box(Modifier.clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainer).height(IntrinsicSize.Min)) {
+            Box(Modifier.sideScroll(scroll)) {
+                Column(Modifier.width(IntrinsicSize.Max)) {
+                    Row {
+                        Spacer(Modifier.width(name))
+                        for (h in head) Text(
+                            h, Modifier.width(cell).padding(horizontal = 12.dp, vertical = 10.dp),
+                            fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, color = t.text2,
+                        )
+                    }
+                    for (r in rows) {
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.surfaceContainerHighest))
+                        Row(Modifier.height(IntrinsicSize.Min)) {
+                            Text(
+                                r.name, Modifier.width(name).padding(horizontal = 12.dp, vertical = 10.dp),
+                                fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, color = if (r.same) t.text3 else t.text,
+                            )
+                            for (c in r.cells) Text(
+                                c.text, Modifier.width(cell).fillMaxHeight().background(c.tint ?: Color.Transparent).padding(horizontal = 12.dp, vertical = 10.dp),
+                                fontSize = 13.sp, lineHeight = 18.sp, fontWeight = if (c.best) FontWeight.SemiBold else null,
+                                color = if (c.none || r.same) t.text3 else t.text, style = TextStyle(fontFeatureSettings = "tnum"),
+                            )
+                        }
+                    }
+                }
+            }
+            // A shade at an edge with more columns beyond it.
+            val shade = Color.Black.copy(alpha = .45f)
+            if (scroll.canScrollForward) Box(
+                Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(16.dp).background(Brush.horizontalGradient(listOf(Color.Transparent, shade))),
+            )
+            if (scroll.canScrollBackward) Box(
+                Modifier.align(Alignment.CenterStart).fillMaxHeight().width(16.dp).background(Brush.horizontalGradient(listOf(shade, Color.Transparent))),
+            )
+        }
+    }
+}
+
+// A value without its unit, which its column's head carries: 1,200 under "price $".
+private fun bare(v: Double, unit: String?): String {
+    val t = chartNum(v, unit)
+    if (unit == null) return t
+    return if (t.endsWith(" $unit")) t.dropLast(unit.length + 1) else t.replaceFirst(unit, "")
+}
+
+@Composable
+private fun MatrixTable(c: Chart.Matrix) {
+    val t = LocalTokens.current
+    val head = c.columns.map { col ->
+        buildAnnotatedString {
+            append(col.name)
+            col.unit?.let { withStyle(SpanStyle(fontWeight = FontWeight.Normal, color = t.text3)) { append(" $it") } }
+        }
+    }
+    val rows = c.rows.mapIndexed { ri, name ->
+        TRow(name, c.columns.mapIndexed { ci, col ->
+            val v = c.values[ri][ci]
+            val rank = c.rank(ri, ci)
+            // 8% of the chart color at the worst to 50% at the best; the text stays readable on both.
+            Cell(v?.let { bare(it, col.unit) } ?: "–", rank?.let { t.chart[0].copy(alpha = (0.08 + 0.42 * it).toFloat()) }, best = rank == 1.0, none = v == null)
+        })
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        ChartTable(head, rows)
+        Text("A stronger shade is better in each column.", fontSize = 12.sp, color = t.text3)
+    }
+}
+
+@Composable
+private fun CompareTable(c: Chart.Compare) {
+    val t = LocalTokens.current
+    val rows = c.rows.map { r ->
+        TRow(r.label, r.values.mapIndexed { ci, v ->
+            val best = v != null && r.best == ci
+            Cell(v ?: "–", if (best) t.chart[0].copy(alpha = 0.22f) else null, best = best, none = v == null)
+        }, same = r.same)
+    }
+    ChartTable(c.columns.map { AnnotatedString(it) }, rows)
 }

@@ -87,7 +87,8 @@ private fun Blocks(blocks: List<Block>, color: Color) {
                 val c = b.chart
                 c.title?.let { Text(it, color = color, fontSize = SMALL, fontWeight = FontWeight.SemiBold, fontFamily = Sans) }
                 val rows = c.table()
-                val body = rows.drop(1).let { if (c is Chart.Columns && !c.bar) it.takeLast(12) else it.take(12) }
+                // The latest of a line or a calendar, the first (the largest) of the rest.
+                val body = rows.drop(1).let { if ((c is Chart.Columns && !c.bar) || c is Chart.Calendar) it.takeLast(12) else it.take(12) }
                 Blocks(listOf(Block.Table(rows.first().map { AnnotatedString(it) }, body.map { r -> r.map { AnnotatedString(it) } })), color)
                 if (rows.size - 1 > body.size) Text("${rows.size - 1 - body.size} more on the phone", color = t.text3, fontSize = SMALL, fontFamily = Sans)
             }
