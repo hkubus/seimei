@@ -928,7 +928,8 @@ impl Watches {
         let Some(r) = self.rules().into_iter().find(|r| r["id"] == id && r["trigger"] == "webhook") else {
             return (404, "no such hook");
         };
-        let keys = match self.hooks.check(id, &as_text(&r["auth"]), d, at) {
+        // Taken before the rule fires, so a copy sent at once is seen already.
+        let keys = match self.hooks.take(id, &as_text(&r["auth"]), d, at) {
             Err(e) => return (401, e),
             Ok(None) => return (200, "seen already"),
             Ok(Some(keys)) => keys,
@@ -956,6 +957,7 @@ impl Watches {
         let r = match taken {
             Ok(r) => r,
             Err(tell) => {
+                self.hooks.release(id, &keys);
                 if tell {
                     (self.tell)(&format!(
                         "watch {id} (webhook) took {HOOK_FIRES} deliveries in a day, so seimei turns the next away until the day has passed. A sender that calls this often needs fewer events, or remove the rule."
@@ -964,7 +966,6 @@ impl Watches {
                 return (429, "too many deliveries today");
             }
         };
-        self.hooks.remember(id, &keys, at);
         let dir = self.dir();
         prune(&dir);
         // Two deliveries can come in the same millisecond.
