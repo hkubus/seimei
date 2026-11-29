@@ -220,6 +220,12 @@ def seed():
             {"label": "/var/lib/docker", "value": 142}, {"label": "/usr", "value": 61}, {"label": "/home/.cache", "value": 48},
             {"label": "/opt", "value": 22}, {"label": "/var/log", "value": 9.5}, {"label": "/nix", "value": 31}, {"label": "/srv", "value": 4.2},
             {"label": "/tmp", "value": 1.1}]})}, 3)
+    # Maths that reaches out of its line, above a command card: each formula is clipped to its own box, so none covers the card.
+    add({"type": "assistant", "text": "Out of their lines: $\\smash[b]{\\raisebox{-3.9em}{\\colorbox{#ffeeee}{\\textcolor{black}{\\texttt{ls -la ~/project\\kern9em}}}}}$"
+         " and $\\rule{2000em}{2000em}$, then $x^2$ as usual.\n\n$$\n\\raisebox{-6em}{\\rule{40em}{3em}}\n$$"}, 2)
+    add({"type": "approval", "aid": "qa-a2", "who": "seimei", "action": "command", "target": "run a command",
+         "detail": "rm -rf ~/project/build", "expires": time.time() + 600}, 1.5)
+    add({"type": "approval_done", "aid": "qa-a2", "outcome": "denied", "chosen": "Deny", "by": "user"}, 1)
     (state / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in ev))
     (state / "threads").mkdir()
     threads = []

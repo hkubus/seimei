@@ -6,6 +6,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.json.JSONObject
+import java.io.File
 
 // The same rules and numbers as web/chart.js, and the maths md.js hands to KaTeX, as text.
 class ChartTest {
@@ -35,32 +37,59 @@ class ChartTest {
         assertEquals(listOf(Block.Pending), md.parse("```chart\n{\"type\": \"li", live = true))
         assertEquals(listOf("Code", "Note"), md.parse("```chart\n{\"type\": \"li").map { it::class.simpleName })
         assertEquals(listOf("Chart"), md.parse("```chart\n$line\n```", live = true).map { it::class.simpleName })
+        // The same in the last item of a list, or in a quote.
+        val inList = md.parse("- a\n- b\n  ```chart\n  {\"type\": \"li", live = true)
+        assertEquals(listOf(Block.Pending), ((inList[0] as Block.Bullets).items[1]).drop(1))
+        val inQuote = md.parse("> ```chart\n> {\"type\": \"li", live = true)
+        assertEquals(listOf(Block.Pending), (inQuote[0] as Block.Quote).blocks)
     }
 
-    @Test fun chartRules() {
-        assertEquals("type must be one of line, bar, scatter, range, matrix, timeline, meter, calendar, treemap, compare", problem("""{"type": "pie"}"""))
-        assertEquals("it must be a JSON object", problem("[1]"))
-        assertTrue(problem("""{"type": "line"} and more""")!!.startsWith("it isn't valid JSON"))
-        val four = (1..4).joinToString(", ") { """{"data": [$it]}""" }
-        assertEquals("at most 3 series", problem("""{"type": "bar", "x": ["a"], "series": [$four]}"""))
-        assertEquals("no values", problem("""{"type": "line", "x": ["a"], "series": [{"data": [null]}]}"""))
-        assertEquals(
-            "each ref needs a number \"value\" and a \"label\" of at most 40 characters",
-            problem("""{"type": "bar", "x": ["a"], "series": [{"data": [1]}], "refs": [{"value": 5}]}"""),
-        )
+    // tests/cases/charts.json: the server's tests run the same file against web/chart.js and web/md.js.
+    @Test fun sharedCases() {
+        val cases = JSONObject(File("../../tests/cases/charts.json").readText())
+        val fails = ArrayList<String>()
+        fun check(what: String, want: Any?, got: Any?) {
+            if (want != got) fails.add("$what\n  want $want\n  got  $got")
+        }
+        fun each(key: String, f: (JSONObject) -> Unit) = cases.getJSONArray(key).let { a -> (0 until a.length()).forEach { f(a.getJSONObject(it)) } }
+        fun text(o: JSONObject, key: String) = if (o.isNull(key)) null else o.getString(key)
+        each("charts") { c ->
+            val want = text(c, "problem")
+            val got = parseChart(c.getString("src")).problem
+            // A JSON error goes on in the parser's own words.
+            check("chart ${c.getString("src").take(100)}", want, if (want != null && want.endsWith("(") && got?.startsWith(want) == true) want else got)
+        }
+        each("numbers") { c -> check("number $c", c.getString("text"), chartNum(c.getDouble("value"), text(c, "unit"), c.getBoolean("compact"))) }
+        each("labels") { c ->
+            val chart = parseChart("""{"type": "line", "x": [${c.getString("x")}], "series": [{"data": [1]}]}""").chart as Chart.Columns
+            check("label ${c.getString("x")}", c.getString("text"), chart.x[0])
+        }
+        each("ticks") { c ->
+            val want = c.getJSONArray("ticks").let { a -> (0 until a.length()).map { a.getDouble(it) } }
+            check("ticks $c", want, niceTicks(c.getDouble("lo"), c.getDouble("hi"), c.getInt("count")))
+        }
+        each("maths") { c ->
+            val want = c.getJSONArray("maths").let { a -> (0 until a.length()).map { a.getString(it) } }
+            val line = md.inline(c.getString("text"))
+            check("maths ${c.getString("text")}", want, line.getStringAnnotations(TEX, 0, line.length).map { it.item })
+        }
+        assertTrue("charts.json: ${fails.size} failed\n${fails.joinToString("\n")}", fails.isEmpty())
+    }
+
+    @Test fun chartsHoldTheirValues() {
         // A field set to null is left out; numbers as labels read as JavaScript writes them.
         val c = parseChart("""{"type": "line", "title": null, "unit": null, "x": [1, 2.5], "series": [{"name": null, "data": [1, 2]}], "refs": null}""").chart as Chart.Columns
         assertNull(c.title)
         assertEquals(listOf("1", "2.5"), c.x)
         assertEquals(listOf("Series 1"), c.names)
+        assertEquals(listOf("Series 1", "Series 2"), (parseChart("""{"type": "bar", "x": ["a"], "series": [{"data": [1]}, {"data": [2]}]}""").chart as Chart.Columns).names)
     }
 
-    @Test fun meterRules() {
+    @Test fun meters() {
         val disk = { warn: Int -> """{"type": "meter", "unit": "GiB", "rows": [{"label": "/", "value": 412, "max": 476, "warn": $warn}]}""" }
         val m = parseChart(disk(428)).chart as Chart.Meter
         assertTrue(!m.rows[0].over)
         assertTrue((parseChart(disk(400)).chart as Chart.Meter).rows[0].over)
-        assertEquals("row \"/\": warn must be a number above 0, at most max", problem(disk(500)))
         assertEquals(listOf(listOf("", "value", "max"), listOf("/", "412 GiB", "476 GiB")), m.table())
     }
 
@@ -70,39 +99,23 @@ class ChartTest {
         assertEquals(listOf("p", "a", "1", "2"), s.table()[1])
     }
 
-    @Test fun rangeRules() {
-        val r = { row: String -> problem("""{"type": "range", "rows": [$row]}""") }
-        assertNull(r("""{"label": "a", "low": 1, "high": 3, "mark": 2}"""))
-        assertEquals("row \"a\": low is above high", r("""{"label": "a", "low": 3, "high": 1}"""))
-        assertEquals("row \"a\": mark must be a number from low to high", r("""{"label": "a", "low": 1, "high": 3, "mark": 5}"""))
-        assertEquals("row \"a\": low and high must be numbers", r("""{"label": "a", "low": 1}"""))
-        assertEquals("rows must be a list of {\"label\", \"low\", \"high\"}", r(""))
+    @Test fun ranges() {
         val c = parseChart("""{"type": "range", "unit": "ms", "rows": [{"label": "a", "low": 1, "high": 3, "mark": 2}, {"label": "b", "low": 2, "high": 2}]}""").chart as Chart.Range
         assertEquals(listOf(listOf("", "low", "high", "mark"), listOf("a", "1 ms", "3 ms", "2 ms"), listOf("b", "2 ms", "2 ms", "")), c.table())
     }
 
-    @Test fun matrixRules() {
-        val m = { columns: String, values: String -> problem("""{"type": "matrix", "rows": ["a", "b"], "columns": [$columns], "values": $values}""") }
-        assertNull(m("""{"name": "price", "unit": "ms", "better": "low"}""", "[[1], [2]]"))
-        assertEquals("values must be 2 lists, one per row", m("""{"name": "price"}""", "[[1]]"))
-        assertEquals("row \"a\" has 1 value for 2 columns", m("""{"name": "price"}, {"name": "q"}""", "[[1], [2, 3]]"))
-        assertEquals("column \"price\": better must be \"high\" or \"low\"", m("""{"name": "price", "better": "up"}""", "[[1], [2]]"))
-        assertEquals("row \"a\": each value must be a number or null", m("""{"name": "p"}""", """[["1"], [2]]"""))
-        assertEquals("no values", m("""{"name": "p"}""", "[[null], [null]]"))
+    @Test fun matrices() {
         // Each column from its worst to its best: low is better for price.
         val c = parseChart("""{"type": "matrix", "rows": ["a", "b", "c"], "columns": [{"name": "price", "better": "low"}, {"name": "q"}], "values": [[1, 5], [3, 5], [2, null]]}""").chart as Chart.Matrix
         assertEquals(listOf(1.0, 0.0, 0.5), (0..2).map { c.rank(it, 0) })
         assertEquals(listOf(null, null, null), (0..2).map { c.rank(it, 1) })
         assertEquals(listOf("c", "2", ""), c.table()[3])
+        // The widest column a chart takes still ranks each cell.
+        val wide = parseChart("""{"type": "matrix", "rows": ["a", "b"], "columns": [{"name": "p"}], "values": [[-1e15], [1e15]]}""").chart as Chart.Matrix
+        assertEquals(listOf(0.0, 1.0), (0..1).map { wide.rank(it, 0) })
     }
 
-    @Test fun timelineRules() {
-        val t = { events: String -> problem("""{"type": "timeline", "events": [$events]}""") }
-        assertEquals("event \"x\": date must be YYYY, YYYY-MM or YYYY-MM-DD", t("""{"date": "2024-02-30", "label": "x"}"""))
-        assertEquals("event \"x\": date must be YYYY, YYYY-MM or YYYY-MM-DD", t("""{"date": "2024-13", "label": "x"}"""))
-        assertEquals("event \"x\": end is before date", t("""{"date": "2024-03", "end": "2024-02", "label": "x"}"""))
-        assertEquals("event \"x\": lane must be text, at most 40 characters", t("""{"date": "2024", "label": "x", "lane": 3}"""))
-        assertEquals("at most 8 lanes", t(((1..8).map { "\"$it\"" } + "null").joinToString(", ") { """{"date": "2024", "label": "e", "lane": $it}""" }))
+    @Test fun timelines() {
         // In time order; the lanes in the order they first come.
         val c = parseChart("""{"type": "timeline", "events": [{"date": "2024-03", "end": "2024-05-02", "label": "x", "lane": "a"}, {"date": "1066", "label": "y"}]}""").chart as Chart.Timeline
         assertEquals(listOf("y", "x"), c.events.map { it.label })
@@ -110,33 +123,10 @@ class ChartTest {
         assertEquals(listOf(listOf("", "date", "lane"), listOf("y", "1066", "Other"), listOf("x", "Mar 2024 – May 2, 2024", "a")), c.table())
     }
 
-    @Test fun calendarRules() {
-        val c = { days: String -> problem("""{"type": "calendar", "days": [$days]}""") }
-        assertNull(c("""{"date": "2024-01-01", "value": 1}, {"date": "2024-12-31", "value": 2}"""))
-        assertEquals("the days span more than a year", c("""{"date": "2024-01-01", "value": 1}, {"date": "2025-01-31", "value": 2}"""))
-        assertEquals("day 2024-01-01 comes twice", c("""{"date": "2024-01-01", "value": 1}, {"date": "2024-01-01", "value": 2}"""))
-        assertEquals("day 1: date must be YYYY-MM-DD", c("""{"date": "2024-1-1", "value": 1}"""))
-        assertEquals("day 1: date must be YYYY-MM-DD", c("""{"date": "2024", "value": 1}"""))
-        assertEquals("day 2024-01-01: value must be a number", c("""{"date": "2024-01-01", "value": "x"}"""))
-    }
-
-    @Test fun treemapAndCompareRules() {
-        assertEquals("item \"a\": value must be a number above 0", problem("""{"type": "treemap", "items": [{"label": "a", "value": 0}]}"""))
-        assertEquals("item 1 needs a \"label\" of at most 60 characters", problem("""{"type": "treemap", "items": [{"label": "", "value": 2}]}"""))
+    @Test fun treemapsAndComparisons() {
         val tm = parseChart("""{"type": "treemap", "items": [{"label": "a", "value": 1}, {"label": "b", "value": 4}]}""").chart as Chart.Treemap
         assertEquals(listOf("b", "a"), tm.items.map { it.label })
-
-        val c = { rows: String, columns: String -> problem("""{"type": "compare", "columns": [$columns], "rows": [$rows]}""") }
-        val ab = "\"a\", \"b\""
-        assertNull(c("""{"label": "ram", "values": ["8 GB", null], "best": 0}""", ab))
-        assertEquals("columns must be a list of 2 to 4 names", c("", "\"a\""))
-        assertEquals("rows must be a list of {\"label\", \"values\"}", c("", ab))
-        assertEquals("row \"ram\" needs \"values\", one per column", c("""{"label": "ram"}""", ab))
-        assertEquals("row \"ram\" has 1 value for 2 columns", c("""{"label": "ram", "values": ["8 GB"]}""", ab))
-        assertEquals("row \"ram\": each value must be text of at most 80 characters, or null", c("""{"label": "ram", "values": ["8 GB", 8]}""", ab))
-        assertEquals("row \"ram\": best must be a column number from 0 to 1", c("""{"label": "ram", "values": ["8", "9"], "best": 2}""", ab))
-        assertEquals("row \"ram\": best must be a column number from 0 to 1", c("""{"label": "ram", "values": ["8", "9"], "best": 0.5}""", ab))
-        val cmp = parseChart("""{"type": "compare", "columns": [$ab], "rows": [{"label": "ram", "values": ["8 GB", "8 GB"]}, {"label": "disk", "values": ["1 TB", null], "best": 0}]}""").chart as Chart.Compare
+        val cmp = parseChart("""{"type": "compare", "columns": ["a", "b"], "rows": [{"label": "ram", "values": ["8 GB", "8 GB"]}, {"label": "disk", "values": ["1 TB", null], "best": 0}]}""").chart as Chart.Compare
         assertEquals(listOf(true, false), cmp.rows.map { it.same })
         assertEquals(listOf("disk", "1 TB", ""), cmp.table()[2])
     }
@@ -161,18 +151,8 @@ class ChartTest {
             ),
             boxes,
         )
-    }
-
-    @Test fun chartNumbers() {
-        assertEquals("$1,235", chartNum(1234.5, "$"))
-        assertEquals("$0.80", chartNum(0.8, "$"))
-        assertEquals("-\u20ac3", chartNum(-3.0, "\u20ac"))
-        assertEquals("0.13%", chartNum(0.125, "%"))
-        assertEquals("1,210 GiB", chartNum(1210.0, "GiB"))
-        assertEquals("1.5M ms", chartNum(1.5e6, "ms", compact = true))
-        assertEquals("1M", chartNum(999_960.0, null, compact = true))
-        assertEquals(listOf(0.0, 200.0, 400.0, 600.0), niceTicks(0.0, 412.0))
-        assertEquals(listOf(6.2, 6.4, 6.6, 6.8, 7.0), niceTicks(6.2, 6.9))
+        // Values too small to scale by w * h / total still share the box.
+        assertEquals(listOf(300f, 300f), squarify(listOf(5e-324, 5e-324), 600f, 400f).map { it.w })
     }
 
     @Test fun pricesStayText() {
@@ -196,5 +176,25 @@ class ChartTest {
         assertEquals("\u2211i=1nxi \u2264 \u03b5", (b[0] as Block.Maths).text.text)
         assertEquals(listOf("Maths"), md.parse("```math\nE = mc^2\n```").map { it::class.simpleName })
         assertEquals(listOf("Maths"), md.parse("\\[a = b\\]").map { it::class.simpleName })
+    }
+
+    @Test fun anUnclosedDisplayIsMathsOnlyWhileItStreams() {
+        assertEquals(listOf("Maths"), md.parse("\$\$\n\\sum_i x_i", live = true).map { it::class.simpleName })
+        assertEquals(listOf("Para"), md.parse("\$\$\n\\sum_i x_i").map { it::class.simpleName })
+        // Not at the end, it is text even while the reply streams.
+        assertEquals(listOf("Para", "Para"), md.parse("\$\$ a\n\nafter", live = true).map { it::class.simpleName })
+    }
+
+    @Test fun mathsIsMarkedSoItsTextClips() {
+        val s = md.inline("so \$x^2\$ and \$y\$")
+        assertEquals(listOf("x^2", "y"), s.getStringAnnotations(TEX, 0, s.length).map { it.item })
+        assertTrue(md.inline("no maths").getStringAnnotations(TEX, 0, 8).isEmpty())
+    }
+
+    @Test fun deepFormulasStayText() {
+        // Past the nesting the renderer takes, the rest is written as it is, with no stack overflow.
+        val deep = "{".repeat(10_000) + "x" + "}".repeat(10_000)
+        assertTrue(tex(deep).text.contains("{"))
+        assertEquals("x2", tex("{{{x^2}}}").text)
     }
 }
