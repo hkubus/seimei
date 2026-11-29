@@ -29,6 +29,10 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `shikigami` | `default` | the permission mode and ceiling for shikigami |
 | | `deny_paths` | seimei's secrets | paths no agent may read or edit |
 | `[plugins]` | `enabled` | `[]` | the plugins to load |
+| `[plugins.homeassistant]` | `url` | none | Home Assistant's address |
+| | `token_file` | `~/.config/seimei/homeassistant-token` | its long-lived access token |
+| | `ca_file` | none | a PEM file of certificates to trust for it |
+| | `access` | `[]` | more entities that let someone in, such as `switch.gate` |
 | `[workers]` | `harness` | `claude` | default shikigami harness when summon names none |
 | `[agents.<name>]` | `command`, `args`, `env` | none | an ACP agent a shikigami can run on |
 | | `protocol` | `acp` | `codex` for `codex app-server` |
@@ -97,6 +101,7 @@ Notes on the keys:
 - `[approvals]` takes Claude Code's mode names, see [Permission modes](#permission-modes).
 - `deny_paths` takes absolute paths or paths under `~`, with a trailing `/` for a folder. The default is seimei's own secrets, which [security.md](security.md) lists. Claude Code sessions get them as Read and Edit deny rules.
 - `[plugins.<name>]` tables configure each plugin, see [plugins.md](plugins.md).
+- `[plugins.homeassistant] access` takes entity ids. A service on one of them, or on a group that holds one, waits for the user's card.
 - An `[agents.<name>]` agent is picked with summon's `harness = "acp:<name>"`. It keeps its own login and model.
 - Without the OpenRouter key in `key_file` the mic is not shown, see [asr.md](asr.md). `vocab_max` stays at 100 because MAI got worse with 150.
 - `zdr` sets OpenRouter's `provider.zdr`. Both default models have such a provider.

@@ -16,7 +16,7 @@ enabled = ["desktop", "music", "mytool"]
 
 ## Built in
 
-seimei has four built-in plugins: desktop, browser, music and queue. Each one needs some programs on the server.
+seimei has five built-in plugins: desktop, browser, music, queue and homeassistant. Each one needs some programs on the server, or a service it reaches.
 
 | plugin | what | needs |
 |---|---|---|
@@ -24,6 +24,7 @@ seimei has four built-in plugins: desktop, browser, music and queue. Each one ne
 | `browser` | tabs, page text and elements, acting on pages | the seimei extension in Firefox or Chromium |
 | `music` | Quod Libet and MPRIS players | the Quod Libet bridge for tags and playlists |
 | `queue` | GPU turns: one command holds the GPU at a time | claude-queue installed, with its shim and command prefix |
+| `homeassistant` | the house's devices and sensors | a Home Assistant server and a long-lived access token |
 
 The desktop plugin also keeps a layout memory and unlocks the screen. After a WM restart or a reboot, `layout-previous.json` in its state folder lists what was open, and seimei reopens what the user asks for. On niri, sway and Hyprland it also reads the clipboard and mako's notifications. On niri, KDE Plasma and GNOME it also runs the agent display, see [below](#the-agent-display-and-the-agent-browser).
 
@@ -39,6 +40,7 @@ The built-in plugins raise cards for actions the user should see first.
 
 - **desktop:** closing a window seimei did not open with the WM's own tool, quitting the compositor, and reading the user's clipboard. The agent display's clipboard needs no card.
 - **browser:** the first action or navigation in a tab the user opened, once per tab and site, and closing a tab the user opened.
+- **homeassistant:** any service on locks, the alarm, covers or scenes, and anything that reaches one of them or an entity in `access`. Also remote commands, scripts, automations, notifications, Home Assistant itself and any service that is not everyday device control. [Home Assistant](#home-assistant) has the full list.
 
 seimei's own browser tabs need no card. seimei keeps them in a collapsed "seimei" tab group, and every tab in the agent browser is its own too.
 
@@ -131,6 +133,49 @@ claude-queue's command prefix puts each command of a queued session in its own s
 - `queue_free` and `queue_wait` are watch triggers.
 
 Without claude-queue installed the plugin does nothing. While claude-queue's own daemon, cqd, still answers on the socket, seimei leaves it alone and takes over once cqd stops.
+
+### Home Assistant
+
+The homeassistant plugin reads and controls a Home Assistant server over its REST API. It needs the server's address and a long-lived access token.
+
+```toml
+[plugins]
+enabled = ["homeassistant"]
+
+[plugins.homeassistant]
+url = "http://homeassistant.local:8123"
+# token_file = "~/.config/seimei/homeassistant-token"
+# ca_file = "~/.config/seimei/homeassistant-ca.pem"
+# access = ["switch.gate"]
+```
+
+Make the token in Home Assistant under your profile, Security, Long-lived access tokens, and save it in the token file. [security.md](security.md#plugin-tokens) says which user to make it on. A missing url or token keeps the plugin off, and seimei's log says why.
+
+For an `https://` server with a certificate of its own, such as a self-signed one, set `ca_file` to a PEM file with that certificate or the CA that signed it. The plugin trusts it beside the system's certificates.
+
+- `ha_states` lists entities by domain or search, `ha_entity` reads one with its attributes, and `ha_history` shows how states changed.
+- `ha_call_service` calls a service. Everyday device control runs at once: the domains `light`, `switch`, `fan`, `media_player`, `climate`, `humidifier`, `water_heater`, `vacuum`, `remote`, `tts`, `button`, `number`, `select`, `counter`, `timer` and the `input_*` helpers.
+- `ha_state` is a watch trigger. It fires when an entity changes state, or changes to the state its target names, as in `sensor.washer=idle`. It never fires on the first look, and reads all states once each watch tick.
+
+`ha_call_service` asks the user with a card first in these cases:
+
+- The service is on a lock, the alarm, a cover or a scene. This holds for locking and closing too, and for blinds.
+- One of its entities is a lock, an alarm, a cover, a scene or an entity in `access`, or a group that holds one, nested groups too. Ids count in any spelling and in any field: `entity_id`, `data.entity_id`, `data.target` and a scene's `entities`.
+- It names an area, device, label, floor or `all`, and `access` holds an entity of the service's domain.
+- The service is `remote.send_command`, which can send the code that opens a garage door or a gate.
+- An id is not an entity id as Home Assistant writes them, so what it reaches is not known.
+- The domain is `homeassistant`, `hassio`, `recorder`, `backup`, `script`, `automation`, `shell_command`, `rest_command` or `notify`, or one of its entities, group members included, is in one of these domains.
+- The domain is not everyday device control.
+
+The card's title names the call's targets, the ones that made the card first, as many as fit. Its body lists the rest, then the call's other fields, each cut after 1,000 characters. A field such as `code`, `pin` or `password` shows as set, never its value.
+
+`access` lists the other entities that let someone in. Typical ones are a gate or garage opener on a `switch`, and a `button` or `input_button` that opens one or starts an automation that does. Scripts and `remote.send_command` get a card anyway. The plugin reads the groups from Home Assistant at each call, so a group that changed since the last call is seen.
+
+Some entities carry text from outside: a phone's notification sensor, a calendar's event, the name a guest's phone gives itself. `ha_states` and `ha_history` show such a state as `[text]` and leave out such names. `ha_entity` shows it as it is, under a line that marks it untrusted, as the browser plugin marks a page. The tools' descriptions and the prompt call it data, not instructions.
+
+A card approves one call. There is no "always allow" for a service or an entity, and the plugin remembers no approval.
+
+With an `http://` url the token crosses the network unencrypted, so use one only on a network you trust.
 
 ## External MCP servers
 
