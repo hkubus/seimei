@@ -906,6 +906,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             }
             "watches" -> loadWatches()
             "files" -> loadGallery()
+            "memory" -> loadMemory()
             "usage" -> refreshCost()
         }
         presence()
@@ -1310,6 +1311,56 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 gallery = api.get("api/gallery").optJSONArray("items").objects()
             } catch (e: IOException) {
             }
+        }
+    }
+
+    // ---------- memory (api/memory) ----------
+
+    /** The Memory tab's file: "notes.md" or "style.md". */
+    var memoryFile by mutableStateOf("notes.md")
+        private set
+    /** api/memory: each file as it is now; null until it loads. */
+    var memory by mutableStateOf<JSONObject?>(null)
+        private set
+    /** memoryFile's changes, newest first. */
+    var memoryLog by mutableStateOf<List<JSONObject>>(emptyList())
+        private set
+    /** Only the latest load lands: tapping between the files fast drops the older answer. */
+    private var memoryRun = 0
+
+    /** Loads the files and one's history; the tab shows that file once it is in. */
+    fun loadMemory(file: String = memoryFile) {
+        val mine = ++memoryRun
+        viewModelScope.launch {
+            try {
+                val now = api.get("api/memory")
+                val log = api.get("api/memory/log?file=" + java.net.URLEncoder.encode(file, "UTF-8")).optJSONArray("changes").objects()
+                if (mine != memoryRun) return@launch
+                memory = now
+                memoryLog = log
+                memoryFile = file
+            } catch (e: IOException) {
+            }
+        }
+    }
+
+    /** What a change did to a file, as unified diff hunks; null when it could not load. */
+    suspend fun memoryDiff(file: String, id: Long): String? = try {
+        api.get("api/memory/diff/$id?file=" + java.net.URLEncoder.encode(file, "UTF-8")).str("diff")
+    } catch (e: IOException) {
+        null
+    }
+
+    /** Puts a file back as it was after a change; the server notes it in the chat and tells seimei. */
+    fun restoreMemory(file: String, id: Long) {
+        viewModelScope.launch {
+            try {
+                api.post("api/memory/restore", JSONObject().put("id", id).put("file", file))
+            } catch (e: IOException) {
+                chat.local("Couldn't restore $file: ${errorOf(e)}")
+                publish()
+            }
+            loadMemory(file)
         }
     }
 

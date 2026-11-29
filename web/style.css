@@ -850,6 +850,23 @@ mark { background: color-mix(in srgb, var(--primary) 30%, transparent); color: i
 .agent.shit { align-items: flex-start; }
 .agent.shit .sub { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow-wrap: anywhere; }
 .agent.shit .who { color: var(--text-2); font-weight: 500; }
+
+/* Memory: a file as it is now, then its changes; a change's diff in the sheet */
+.mseg { margin: 4px 0 0; }
+.mfile { margin: 12px 0 0; padding: 14px 16px; border-radius: 18px; background: var(--container-high); font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
+.mwhen { padding: 6px 8px 0; }
+.mrow { min-height: 56px; }
+.mrow .sub { display: flex; gap: 8px; font-variant-numeric: tabular-nums; }
+.mrow .add, .mdiff .add::before { color: var(--ok); }
+.mrow .del, .mdiff .del::before { color: var(--error); }
+.mdiff { margin: 12px 0 16px; padding: 8px 0; border-radius: 12px; background: var(--container-high); font: 12.5px/1.5 var(--mono); }
+.mdiff div { padding: 0 12px 0 28px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mdiff .add { background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.mdiff .del { background: color-mix(in srgb, var(--error) 14%, transparent); }
+.mdiff .add::before, .mdiff .del::before { position: absolute; margin-left: -16px; }
+.mdiff .add::before { content: "+"; }
+.mdiff .del::before { content: "-"; }
+.mdiff .gap { height: 1px; margin: 6px 12px; padding: 0; background: var(--outline); }
 .archbar { flex: none; display: flex; align-items: center; gap: 12px; width: calc(100% - 32px); max-width: 720px; margin: 0 auto 4px; padding: 8px 8px 8px 14px; border-radius: 16px; background: var(--container); color: var(--text-2); font-size: 14px; line-height: 1.4; }
 .archbar[hidden] { display: none; }
 .archbar svg { flex: none; color: var(--text-3); }

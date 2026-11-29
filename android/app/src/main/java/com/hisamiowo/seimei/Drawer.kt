@@ -85,7 +85,7 @@ import kotlin.math.abs
 import org.json.JSONObject
 import java.time.LocalDate
 
-// The navigation drawer (M3 modal look, its own swipe): seimei and search, the recent side threads, agents and watches, files; usage and settings at its foot.
+// The navigation drawer (M3 modal look, its own swipe): seimei and search, the recent side threads, agents and watches, files and memory; usage and settings at its foot.
 // And the drawer's quieter pages: watches, files, settings.
 
 /** How many recent rows each section shows; its header opens the rest. */
@@ -172,6 +172,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
             }
             Rule()
             Item("Files", { Ico(Icons.files) }, on = tab == "files") { vm.show("files") }
+            Item("Memory", { Ico(Icons.notebook) }, on = tab == "memory") { vm.show("memory") }
         }
         Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {
             HorizontalDivider(Modifier.padding(horizontal = 28.dp, vertical = 8.dp), color = cs.outlineVariant)

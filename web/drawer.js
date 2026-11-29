@@ -1,4 +1,4 @@
-// The navigation drawer (M3 modal): seimei and search, the recent side threads, agents and watches, files; usage and settings at its foot.
+// The navigation drawer (M3 modal): seimei and search, the recent side threads, agents and watches, files and memory; usage and settings at its foot.
 // The menu icon opens it, and so does a sideways swipe anywhere; the phone's back button closes it.
 import { $, S, hooks, el, svg, short, when } from './util.js';
 import { fromWorker, fromSession, tile, tint, pageOpen } from './agents.js';
@@ -7,6 +7,7 @@ import { WATCH_ICON, due, loadWatches } from './pages.js';
 import { tone, fmtPct } from './usage.js';
 import { sheet } from './sheet.js';
 import { SEARCH } from './search.js';
+import { MEMORY } from './memory.js';
 
 const wrap = $('drawer');
 const list = $('drawer-list');
@@ -110,6 +111,7 @@ export function renderDrawer() {
   }
   parts.push(el('hr'));
   parts.push(item(svg(FILES, 22), 'Files', { on: tab === 'files', run: () => nav.go('files') }));
+  parts.push(item(svg(MEMORY, 22), 'Memory', { on: tab === 'memory', run: () => nav.go('memory') }));
   list.replaceChildren(...parts);
 
   const w = S.usage?.windows?.five_hour;
