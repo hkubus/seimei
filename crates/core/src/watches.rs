@@ -22,7 +22,7 @@ use crate::plugins::Plugins;
 use crate::push::Push;
 use crate::util::{as_text, chars, flag, hex, local_time, now, random_bytes, read_json, save_json, stat_field};
 
-pub const TRIGGERS: [(&str, &str); 10] = [
+pub const TRIGGERS: [(&str, &str); 11] = [
     ("shikigami_done", "a shikigami (target: its name, or * for any) finishes its task"),
     ("shikigami_failed", "a shikigami fails"),
     ("shikigami_asks", "a shikigami asks a question"),
@@ -40,6 +40,10 @@ pub const TRIGGERS: [(&str, &str); 10] = [
     (
         "time",
         "wakes you at target (HH:MM, YYYY-MM-DD HH:MM, a delay like 30m or 2h, or a cron expression like 0 9 * * 1 in local time), and again each every when given; with a title and no note it only pings the user",
+    ),
+    (
+        "weekly_report",
+        "seimei posts the last seven days in the chat and pings the user \"Your week\", with no model, at target (a cron expression, 0 9 * * 1 unless given: Monday 09:00); one is set at the first start",
     ),
     (
         "after_reboot",
@@ -72,6 +76,11 @@ pub const CONDITIONS: [&str; 5] = ["changed", "contains", "missing", "above", "b
 pub const DEFAULT_HOURS: f64 = 24.0;
 pub const MAX_HOURS: f64 = 7.0 * 24.0;
 const TICK: Duration = Duration::from_secs(15);
+/// The weekly report's time unless given, and how late it may come: a report of the last week is no use days later.
+const REPORT_AT: &str = "0 9 * * 1";
+const REPORT_LATE: f64 = 86400.0;
+/// How long watch/fired.json keeps the times rules fired, for the weekly report.
+const KEEP_FIRED: f64 = 8.0 * 86400.0;
 
 /// "40s", "12 min", "3 h 5 min".
 pub fn mins(s: f64) -> String {
@@ -87,6 +96,8 @@ pub fn mins(s: f64) -> String {
 
 /// Where a line for the dispatcher goes.
 pub type Line = Box<dyn Fn(&str) + Send + Sync>;
+/// What makes and sends the weekly report.
+pub type Report = Box<dyn Fn(&Watches) + Send + Sync>;
 
 /// A new rule, as the watch tool asks for it.
 #[derive(Default)]
@@ -320,6 +331,8 @@ pub struct Watches {
     ended: Arc<tokio::sync::Notify>,
     /// poll rules whose command runs now.
     polling: AtomicUsize,
+    /// Sends the weekly report when its rule comes; set by the server.
+    pub report: OnceLock<Report>,
 }
 
 impl Watches {
@@ -337,12 +350,53 @@ impl Watches {
             detach: OnceLock::new(),
             ended: Arc::default(),
             polling: AtomicUsize::new(0),
+            report: OnceLock::new(),
         }
     }
 
-    /// The commands' output and exit files.
+    /// The commands' output and exit files, made when missing.
     fn dir(&self) -> PathBuf {
-        self.path.with_file_name("watch")
+        let dir = self.path.with_file_name("watch");
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+        dir
+    }
+
+    /// A rule fired: its time goes to watch/fired.json.
+    fn fired(&self) {
+        let path = self.dir().join("fired.json");
+        let at = now();
+        let mut times: Vec<f64> = read_json(&path).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        times.retain(|t| at - t < KEEP_FIRED);
+        times.push(at);
+        save_json(&path, &times);
+    }
+
+    /// How many times rules fired since `since`.
+    pub fn fired_since(&self, since: f64) -> usize {
+        let times: Vec<f64> =
+            read_json(&self.dir().join("fired.json")).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        times.iter().filter(|t| **t >= since).count()
+    }
+
+    /// The poll rules that fail now: their title, or their command.
+    pub fn failing_polls(&self) -> Vec<String> {
+        let failing = self.rules().into_iter().filter(|r| r["trigger"] == "poll" && r["error"].is_string());
+        let name = |r: Value| match as_text(&r["title"]) {
+            t if t.is_empty() => format!("`{}`", chars(&as_text(&r["target"]), 80)),
+            t => t,
+        };
+        failing.map(name).collect()
+    }
+
+    /// The weekly report rule, added at the first start only, so one the user removed stays removed.
+    pub fn seed_report(&self, marker: &Path) {
+        if marker.exists() {
+            return;
+        }
+        let rule = NewRule { trigger: "weekly_report".into(), by: "seimei".into(), ..Default::default() };
+        if self.add(rule).is_ok() {
+            save_json(marker, &json!({"added": now()}));
+        }
     }
 
     /// Every trigger: (name, what fires it).
@@ -353,7 +407,18 @@ impl Watches {
     }
 
     /// Adds a rule after checking its trigger and target; Err says what is wrong, for the dispatcher.
-    pub fn add(&self, r: NewRule) -> Result<Value, String> {
+    pub fn add(&self, mut r: NewRule) -> Result<Value, String> {
+        if r.trigger == "weekly_report" {
+            if matches!(r.target.trim(), "" | "*") {
+                r.target = REPORT_AT.into();
+            }
+            if !Cron::looks_like(&r.target) {
+                return Err("weekly_report comes on a cron expression, like 0 9 * * 1 for Monday 09:00".into());
+            }
+            if r.title.is_empty() {
+                r.title = "Your week".into();
+            }
+        }
         let triggers = self.triggers();
         if !triggers.iter().any(|(t, _)| *t == r.trigger) {
             let all: Vec<&str> = triggers.iter().map(|(t, _)| *t).collect();
@@ -418,7 +483,7 @@ impl Watches {
                     rule["checked"] = json!(at);
                 }
             }
-            "time" if Cron::looks_like(target) => {
+            "time" | "weekly_report" if Cron::looks_like(target) => {
                 let cron = Cron::parse(target)?;
                 if !r.every.trim().is_empty() {
                     return Err("a cron expression repeats by itself: leave every out".into());
@@ -452,6 +517,9 @@ impl Watches {
             }
             _ => {}
         }
+        if r.trigger == "weekly_report" {
+            rule["by"] = json!(r.by);
+        }
         let mut rules = self.rules.lock().unwrap();
         rules.push(rule.clone());
         save_json(&self.path, &*rules);
@@ -461,7 +529,6 @@ impl Watches {
     /// Starts a command_exits rule's command: niced, in a session of its own, its output and exit code in files.
     fn start(&self, id: &str, command: &str) -> Result<serde_json::Map<String, Value>, String> {
         let dir = self.dir();
-        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
         let at = now();
         // Old output goes after a week.
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -536,6 +603,7 @@ impl Watches {
             text += &format!("\nPinged the user \"{}\" to {n} phone(s).", fill(&r["title"]));
         }
         text += more;
+        self.fired();
         let quiet = r["trigger"] == "time" || r["trigger"] == "poll";
         let reminder = quiet && note.is_empty() && !as_text(&r["title"]).is_empty();
         match self.wake.get() {
@@ -573,11 +641,11 @@ impl Watches {
         }
     }
 
-    /// Time rules that came: each wakes the dispatcher; one with every comes again.
+    /// Time rules that came: each wakes the dispatcher; one with every comes again. A weekly report is sent instead.
     fn check_times(&self, at: f64) {
-        let due: Vec<Value> = (self.rules().into_iter())
-            .filter(|r| r["trigger"] == "time" && r["due"].as_f64().is_some_and(|d| d <= at))
-            .collect();
+        let timed = |r: &Value| r["trigger"] == "time" || r["trigger"] == "weekly_report";
+        let due: Vec<Value> =
+            (self.rules().into_iter()).filter(|r| timed(r) && r["due"].as_f64().is_some_and(|d| d <= at)).collect();
         for r in due {
             let when = r["due"].as_f64().unwrap_or(at);
             let every = r["every"].as_f64().filter(|e| *e > 0.0);
@@ -596,6 +664,12 @@ impl Watches {
                 }
                 None if !self.take(&r["id"]) => continue,
                 None => {}
+            }
+            if r["trigger"] == "weekly_report" {
+                if let Some(send) = self.report.get().filter(|_| at - when <= REPORT_LATE) {
+                    send(self);
+                }
+                continue;
             }
             let late = if at - when > LATE {
                 format!(" (it was due {}, while seimei was not running)", local_time(when, "%a %H:%M"))
@@ -764,6 +838,7 @@ impl Watches {
             let any = |what: &str| if target == "*" { format!("any {what}") } else { target.clone() };
             let (group, head, sub, at) = match trigger.as_str() {
                 "time" => ("time", or(&note, or(&title, format!("at {target}"))), or(&by, "seimei".into()), &r["due"]),
+                "weekly_report" => ("time", "Weekly report".into(), "the last 7 days, in the chat".into(), &r["due"]),
                 "command_exits" => ("exits", crate::workers::first_line(&target, 120), note.clone(), &r["started"]),
                 "poll" => {
                     let sub = match (r["error"].as_str(), r["last"].as_str()) {
@@ -814,7 +889,10 @@ impl Watches {
         let at = now();
         let lines: Vec<String> = (rules.iter())
             .map(|r| {
-                if WAKES.contains(&as_text(&r["trigger"]).as_str()) || r["trigger"] == "poll" {
+                if WAKES.contains(&as_text(&r["trigger"]).as_str())
+                    || r["trigger"] == "poll"
+                    || r["trigger"] == "weekly_report"
+                {
                     return Watches::wake_line(r, at);
                 }
                 let mut line = format!(
@@ -840,7 +918,7 @@ impl Watches {
         lines.join("\n")
     }
 
-    /// A WAKES or poll rule as a line of the listing.
+    /// A WAKES, poll or weekly_report rule as a line of the listing.
     pub fn wake_line(r: &Value, at: f64) -> String {
         let (id, target) = (as_text(&r["id"]), as_text(&r["target"]));
         let mut line = match as_text(&r["trigger"]).as_str() {
@@ -869,6 +947,12 @@ impl Watches {
                 let every = r["every"].as_f64().map(|e| format!(", then every {}", mins(e))).unwrap_or_default();
                 let cron = if r["cron"].is_string() { " (cron)" } else { "" };
                 format!("{id}: time {target}{cron}, next {due}{every}")
+            }
+            "weekly_report" => {
+                format!(
+                    "{id}: weekly_report {target} (cron), next {}",
+                    local_time(r["due"].as_f64().unwrap_or(0.0), "%a %Y-%m-%d %H:%M")
+                )
             }
             _ => {
                 let by =
@@ -923,6 +1007,7 @@ impl Watches {
             let key = r["key"].as_str().filter(|k| !k.is_empty());
             let n =
                 self.push.ping(&fill(&r["title"]), &fill(&r["body"]), &as_text(&r["level"]), key, r["reply"] == true);
+            self.fired();
             let repeat = crate::util::flag(&r["repeat"]);
             {
                 let mut rules = self.rules.lock().unwrap();

@@ -91,6 +91,7 @@ A watch rule pings the user, or wakes the dispatcher with its own note, when som
 - **command_exits** runs a shell command at nice 19, in a session of its own, with its output in `watch/<id>.out`. The exit code goes to `watch/<id>.exit`, and the dispatcher wakes with it and the last lines. Remove stops the command's process group.
 - **poll** runs a shell command at nice 19 and with no model every 15 minutes, or at its own interval of 5 minutes or more, and fires when its output changes or moves into a condition: it contains or misses a text, or its number goes above or below a value. Its title pings the user with the old and new output, and its note wakes the dispatcher. It fires once unless it repeats. Up to 4 run at a time, each for at most 60 seconds and 256 KB of output. The first run happens when the rule is added, so a broken command fails the add and the dispatcher sees the first output. After 3 failures in a row the rule backs off, up to every 6 hours, and the dispatcher hears at the 5th. A rule that fires more than 12 times in a day is removed. The dispatcher gets the output fenced as data from outside.
 - **time** wakes the dispatcher at a local time, after a delay or on a five-field cron expression, and again every so often when it repeats. Repeats are at least 5 minutes apart. A time that passed while seimei was down fires once at the next start and says it came late. A time rule with a title and no note is a reminder: it pings the user, and the dispatcher hears it at its next turn instead of waking.
+- **weekly_report** posts the last seven days in the chat as a message of seimei's and pings the user "Your week" with a one-line summary, with no model. It says what was done on the board and what is open, the shikigami that finished or failed, the spend at API prices, the weekly limit, the cards answered or left to expire, how often watch rules fired (`watch/fired.json` keeps 8 days of that), and the poll rules that fail. Its cron target is Monday 09:00 unless given. seimei adds the rule at the first start and notes that in `report.json`, so a rule the user removed stays removed. A report more than a day late is skipped. The dispatcher hears a line that it was posted.
 - **after_reboot** holds a note for the first start on a new boot. A shikigami leaves one with its own after_reboot tool.
 
 A command outlives a restart of seimei. Under systemd it runs in a scope of its own. Elsewhere it runs in a cgroup next to seimei's, since the OpenRC service empties seimei's cgroup on stop. A restarted seimei finds it by pid and start time and still sees its exit file. A command that ends without one, after a kill or a reboot, wakes the dispatcher with no exit code. seimei never runs it again by itself.
@@ -137,7 +138,7 @@ seimei keeps its config in `~/.config/seimei/` and its state in `~/.local/share/
 | `~/.local/state/seimei/seimei.log` | the OpenRC service's log |
 | `$XDG_RUNTIME_DIR/seimei/browser.sock` | the browser connector's socket |
 
-The state folder holds the events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds the watch rules, `heartbeat.json` what the heartbeat found, and `boot.json` with `sessions-seen.json` what a start after a reboot reports. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
+The state folder holds the events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds the watch rules, `heartbeat.json` what the heartbeat found, `report.json` when the weekly report rule was added, and `boot.json` with `sessions-seen.json` what a start after a reboot reports. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
 
 ## Themes
 
@@ -205,7 +206,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 - `audit.rs`: the audit log of every tool call.
 - `approvals.rs`: cards that wait for the user.
 
-State and the user live in `crates/core/src` too. `events.rs` is the log, next to `auth.rs`, `push.rs`, `files.rs`, `uploads.rs`, `usage.rs`, `cost.rs`, `metrics.rs`, `watches.rs` with `cron.rs`, `heartbeat.rs`, `boot.rs`, `archive.rs`, `aliases.rs`, `wake.rs`, `deploys.rs` and `util.rs`.
+State and the user live in `crates/core/src` too. `events.rs` is the log, next to `auth.rs`, `push.rs`, `files.rs`, `uploads.rs`, `usage.rs`, `cost.rs`, `metrics.rs`, `watches.rs` with `cron.rs`, `heartbeat.rs`, `report.rs`, `boot.rs`, `archive.rs`, `aliases.rs`, `wake.rs`, `deploys.rs` and `util.rs`.
 
 Dictation, voice and plugins:
 

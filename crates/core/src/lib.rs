@@ -25,6 +25,7 @@ pub mod plan;
 pub mod plugins;
 pub mod push;
 pub mod recall;
+pub mod report;
 pub mod sessions;
 pub mod style;
 pub mod tasks;

@@ -328,3 +328,56 @@ fn poll_rules_fire_on_a_change() {
     assert!(heard.iter().any(|l| l.contains("fired more than 12 times in a day")), "{heard:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_weekly_report_rule_is_set_once_and_sends_on_time() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _rt = rt.enter();
+    let dir = std::env::temp_dir().join(format!("seimei-report-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let w = Watches::new(&dir.join("watches.json"), push, Box::new(|_| {}));
+    let sent = Arc::new(Mutex::new(0));
+    let s = sent.clone();
+    let _ = w.report.set(Box::new(move |_| *s.lock().unwrap() += 1));
+    let marker = dir.join("report.json");
+    w.seed_report(&marker);
+    let rules = w.rules();
+    assert_eq!(rules.len(), 1);
+    let r = &rules[0];
+    assert_eq!(
+        (r["trigger"].as_str(), r["target"].as_str(), r["title"].as_str()),
+        (Some("weekly_report"), Some("0 9 * * 1"), Some("Your week"))
+    );
+    assert!(
+        Watches::wake_line(r, 0.0).contains("weekly_report 0 9 * * 1 (cron), next Mon"),
+        "{}",
+        Watches::wake_line(r, 0.0)
+    );
+    assert_eq!(w.rows()[0]["group"], "time");
+    // Removed, it stays removed at the next start.
+    assert!(w.remove(r["id"].as_str().unwrap()));
+    w.seed_report(&marker);
+    assert!(w.rules().is_empty());
+    let report =
+        |target: &str| NewRule { trigger: "weekly_report".into(), target: target.into(), ..Default::default() };
+    assert!(w.add(report("09:00")).unwrap_err().contains("cron expression"));
+    let due = w.add(report("30 18 * * 0")).unwrap()["due"].as_f64().unwrap();
+    w.tick_at(due + 60.0);
+    assert_eq!(*sent.lock().unwrap(), 1);
+    // A report more than a day late is skipped, and the next one is set.
+    let next = w.rules()[0]["due"].as_f64().unwrap();
+    assert!(next > due + 86400.0);
+    w.tick_at(next + 2.0 * 86400.0);
+    assert_eq!(*sent.lock().unwrap(), 1);
+    assert!(w.rules()[0]["due"].as_f64().unwrap() > next + 2.0 * 86400.0);
+    // A reminder that fires counts for the report.
+    let fired = w.fired_since(0.0);
+    w.add(NewRule { trigger: "time".into(), target: "10m".into(), title: "Stand up".into(), ..Default::default() })
+        .unwrap();
+    w.tick_at(seimei_core::util::now() + 700.0);
+    assert_eq!(w.fired_since(0.0), fired + 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

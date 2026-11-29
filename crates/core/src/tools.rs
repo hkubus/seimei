@@ -940,9 +940,10 @@ impl Tools {
                 };
                 let wakes = WAKES.contains(&rule.trigger.as_str());
                 let poll = rule.trigger == "poll";
+                let report = rule.trigger == "weekly_report";
                 // An unknown trigger is the first thing to hear about, then a missing title.
                 let known = self.watches.triggers().iter().any(|(t, _)| *t == rule.trigger);
-                if !wakes && !poll && rule.title.is_empty() && known {
+                if !wakes && !poll && !report && rule.title.is_empty() && known {
                     return text("A rule needs a title for its ping.", true);
                 }
                 // A poll rule runs once first: a broken command is heard about now, not after five failures.
@@ -967,7 +968,7 @@ impl Tools {
                     Err(e) => return text(&format!("Could not add: {e}"), true),
                 };
                 let id = r["id"].as_str().unwrap_or("");
-                if wakes {
+                if wakes || report {
                     return text(&format!("Added {}.", Watches::wake_line(&r, now())), false);
                 }
                 if poll {

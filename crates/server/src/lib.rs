@@ -242,6 +242,13 @@ impl App {
         let d = dispatcher.clone();
         let _ = watches.wake.set(Box::new(move |line| d.wake(line)));
         let _ = pool.watches.set(watches.clone());
+        let report = Arc::new(seimei_core::report::Report {
+            board: board.clone(),
+            pool: pool.clone(),
+            cost: cost.clone(),
+            usage: usage.clone(),
+        });
+        let _ = watches.report.set(Box::new(move |w| report.send(w)));
         let _ = pool.push.set(push.clone());
         let watcher = Arc::new(Watcher::new(events.clone(), pool.clone()));
         Ok(App {
