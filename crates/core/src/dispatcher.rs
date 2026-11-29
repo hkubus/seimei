@@ -48,6 +48,8 @@ const IDLE_COMPACT: Duration = Duration::from_secs(40 * 60);
 const IDLE_COMPACT_MIN: i64 = 150_000;
 
 const PROMPT: &str = include_str!("dispatcher.md");
+/// How a reply draws charts and maths; the shikigami and side threads get it too.
+pub const FORMAT: &str = include_str!("format.md");
 const CHECKLIST: &str = include_str!("checklist.md");
 /// A planned restart waits this long, at most, for the handoff.
 const HANDOFF_WAIT: Duration = Duration::from_secs(4 * 60);
@@ -452,6 +454,7 @@ impl Dispatcher {
             .replace("{about}", &self.cfg.about)
             .replace("{grants}", &grants)
             .replace("{ask}", if self.cfg.on_acp() { "mcp__seimei__ask" } else { "AskUserQuestion" })
+            .replace("{format}", FORMAT.trim_end())
             .replace("{plugins}", &plugins.prompt(None))
     }
 

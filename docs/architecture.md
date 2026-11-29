@@ -148,7 +148,7 @@ Material You has no fixed colors. The app uses Android's wallpaper scheme and se
 
 ## Charts and maths
 
-A reply draws a chart from a fenced `chart` block holding JSON, and maths from LaTeX. Both stay in the reply's text, so the core and the wire protocol don't change. A client that doesn't know them shows the block as code and the maths as its source.
+A reply draws a chart from a fenced `chart` block holding JSON, and maths from LaTeX. Both stay in the reply's text, so the core and the wire protocol don't change. A client that doesn't know them shows the block as code and the maths as its source. `crates/core/src/format.md` teaches both to the dispatcher, the shikigami and the side threads.
 
 - The types are `line`, `bar` (upright, horizontal or stacked, with up to 3 dashed reference lines), `scatter` and `meter`. A chart holds at most 3 series and 500 values, and horizontal bars and meters at most 40 rows.
 - `web/chart.js` checks a block. One that breaks the rules stays a code block with the reason under it, so the agent can fix it. While a reply streams, an unclosed block shows an empty frame.
@@ -192,7 +192,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 
 `crates/core/src` holds the sessions:
 
-- `dispatcher.rs`: the permanent session and the routing of event turns, on the harness `[dispatcher] harness` names. Its prompt is `dispatcher.md`.
+- `dispatcher.rs`: the permanent session and the routing of event turns, on the harness `[dispatcher] harness` names. Its prompt is `dispatcher.md`, and `format.md` the charts and maths that all prompts share.
 - `harness/`: the `Harness` trait the dispatcher's turns read, as `Ev` events. `harness/claude.rs` is the Claude Code implementation, and `harness/acp.rs` the one for ACP agents and Codex.
 - `workers/`: shikigami, with summon, resume and hand-over. `workers/thread.rs` holds the side threads, which run on the same sessions.
 - `workers/claude.rs`: the Claude Code adapter. It holds the CLI flags and env, the transcript and session-registry layout, hooks, settings paths, tool names and model prices.
