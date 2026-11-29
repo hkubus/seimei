@@ -1,7 +1,5 @@
-//! The Uptime Kuma plugin against a fake Kuma: its metrics with the API key, its status page API, and its
-//! socket.io API as Engine.IO v4 text packets over a WebSocket, all on one port, over http or https.
-//! Each tool's text, the card of every change and what each card outcome does, the login, caps and timeouts,
-//! and the watch.
+//! The Uptime Kuma plugin against a fake Kuma on one port, over http or https: its metrics, its status page API and its socket.io API.
+//! It checks each tool's text, every change's card and what each card outcome does, the login, caps and timeouts, and the watch.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -41,7 +39,11 @@ fn labels(name: &str, kind: &str, url: &str, host: &str, port: &str) -> String {
 }
 
 /// Kuma's metrics: Jellyfin up, NAS ssh down, a keyword monitor pending, a dns one in maintenance.
+/// The two Gateways have Kuma 2's ids and one name: the one that is down comes first, and one that is up after it.
 fn metrics(nas: u8, jellyfin: u8) -> String {
+    let gw_ping = format!("monitor_id=\"11\",{}", labels("Gateway", "ping", "https://", "192.168.55.1", "null"));
+    let gw_web = format!("monitor_id=\"12\",{}", labels("Gateway", "http", "https://gw.home", "null", "null"));
+    let git = labels("Git", "http", "https://ghp_tok3n@git.home/", "null", "null");
     let web = labels("Jellyfin", "http", "https://jf.home", "null", "null");
     let ssh = labels("NAS ssh", "port", "https://", "192.168.55.205", "22");
     let quoted = labels(r#"Say \"hi\" \\ there"#, "keyword", "https://hi.home/a", "null", "null");
@@ -59,6 +61,9 @@ monitor_status{{{ssh}}} {nas}
 monitor_status{{{quoted}}} 2 1760000000000
 monitor_status{{{router}}} 1
 monitor_status{{{two}}} 3
+monitor_status{{{gw_ping}}} {nas}
+monitor_status{{{gw_web}}} 1
+monitor_status{{{git}}} 1
 process_cpu_user_seconds_total 0.5
 not a metric line
 "
@@ -81,6 +86,8 @@ struct World {
     mute: Mutex<bool>,
     /// /metrics takes 3 seconds.
     slow: Mutex<bool>,
+    /// Kuma answers events with a broken packet.
+    garble: Mutex<bool>,
 }
 
 fn monitors() -> BTreeMap<i64, Value> {
@@ -133,6 +140,7 @@ impl Fake {
             two_factor: Mutex::default(),
             mute: Mutex::default(),
             slow: Mutex::default(),
+            garble: Mutex::default(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -243,9 +251,13 @@ async fn socketio<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>,
             if *w.mute.lock().unwrap() {
                 continue;
             }
-            let (pushes, reply) = event(&body, w);
-            out = pushes.into_iter().map(|(name, data)| format!("42{}", json!([name, data]))).collect();
-            out.push(format!("43{}{}", &rest[..digits], json!([reply])));
+            if *w.garble.lock().unwrap() {
+                out = vec!["4\u{e9}".to_string(), "43\u{e9}".into(), "42\u{e9}".into()];
+            } else {
+                let (pushes, reply) = event(&body, w);
+                out = pushes.into_iter().map(|(name, data)| format!("42{}", json!([name, data]))).collect();
+                out.push(format!("43{}{}", &rest[..digits], json!([reply])));
+            }
         }
         for o in out {
             if ws.send(Message::text(o)).await.is_err() {
@@ -265,7 +277,7 @@ fn event(e: &[Value], w: &World) -> (Vec<(&'static str, Value)>, Value) {
     let ok = json!({"ok": true});
     match e[0].as_str().unwrap() {
         "login" if arg(1)["username"] != "kubus" || arg(1)["password"] != "pw" => {
-            (vec![], json!({"ok": false, "msg": "Incorrect username or password."}))
+            (vec![], json!({"ok": false, "msg": "authIncorrectCreds", "msgi18n": true}))
         }
         "login" if *w.two_factor.lock().unwrap() => (vec![], json!({"tokenRequired": true})),
         "login" => (
@@ -324,8 +336,8 @@ fn event(e: &[Value], w: &World) -> (Vec<(&'static str, Value)>, Value) {
     }
 }
 
-/// The user: answers every card the same way, and keeps the cards. An outcome of "error" stands for a card that
-/// could not be shown. `meanwhile` runs while the card waits, as a change in Kuma would.
+/// The user: answers every card the same way, and keeps the cards. An outcome of "error" stands for a card that could not be shown.
+/// `meanwhile` runs while the card waits, as a change in Kuma would.
 struct User {
     outcome: &'static str,
     cards: Mutex<Vec<Value>>,
@@ -406,15 +418,36 @@ async fn reads_the_monitors_with_the_api_key_and_marks_them_untrusted() {
         lines(&t),
         [
             UNTRUSTED,
+            "Gateway (#11): down, ping 192.168.55.1",
             "NAS ssh: down, port 192.168.55.205:22",
             r#"Say "hi" \ there: pending, keyword https://hi.home/a"#,
             "Two lines: maintenance, dns example.com:53",
+            "Gateway (#12): up, http https://gw.home",
+            "Git: up, http https://***@git.home/ (its login set, not shown)",
             "Jellyfin: up, http https://jf.home, 123 ms, cert 41 days left",
-            "Router admin: up, http https://admin@router.home/ (its password set, not shown)",
+            "Router admin: up, http https://***@router.home/ (its login set, not shown)",
         ]
     );
+    assert!(!t.contains("s3cret") && !t.contains("admin@") && !t.contains("ghp_tok3n"), "{t}");
     let (t, _) = call("uptimekuma_monitors", json!({"status": "down"})).await;
-    assert_eq!(lines(&t), [UNTRUSTED, "NAS ssh: down, port 192.168.55.205:22"]);
+    assert_eq!(
+        lines(&t),
+        [UNTRUSTED, "Gateway (#11): down, ping 192.168.55.1", "NAS ssh: down, port 192.168.55.205:22"]
+    );
+    let (t, _) = call("uptimekuma_monitor", json!({"name": "gateway"})).await;
+    assert_eq!(
+        lines(&t),
+        [
+            UNTRUSTED,
+            "Gateway (#11): down",
+            "Type: ping",
+            "Host: 192.168.55.1",
+            "",
+            "Gateway (#12): up",
+            "Type: http",
+            "URL: https://gw.home"
+        ]
+    );
     let (t, _) = call("uptimekuma_monitor", json!({"name": " jellyfin "})).await;
     assert_eq!(
         lines(&t),
@@ -431,11 +464,11 @@ async fn reads_the_monitors_with_the_api_key_and_marks_them_untrusted() {
     let (t, _) = call("uptimekuma_monitor", json!({"name": "nas ssh"})).await;
     assert_eq!(lines(&t), [UNTRUSTED, "NAS ssh: down", "Type: port", "Host: 192.168.55.205", "Port: 22"]);
     for (name, want) in [
-        ("Jelyfin", "No monitor named \"Jelyfin\". Did you mean \"Jellyfin\"?"),
-        ("router", "No monitor named \"router\". Did you mean \"Router admin\"?"),
-        ("zzz", "No monitor named \"zzz\". uptimekuma_monitors lists them all."),
+        ("Jelyfin", format!("{UNTRUSTED}\nNo monitor named \"Jelyfin\". Did you mean \"Jellyfin\"?")),
+        ("router", format!("{UNTRUSTED}\nNo monitor named \"router\". Did you mean \"Router admin\"?")),
+        ("zzz", "No monitor named \"zzz\". uptimekuma_monitors lists them all.".to_string()),
     ] {
-        assert_eq!(call("uptimekuma_monitor", json!({"name": name})).await, (want.to_string(), true));
+        assert_eq!(call("uptimekuma_monitor", json!({"name": name})).await, (want, true));
     }
     *fake.world.metrics.lock().unwrap() = metrics(1, 1);
     assert_eq!(call("uptimekuma_monitors", json!({"status": "down"})).await.0, "No monitors are down.");
@@ -503,8 +536,8 @@ async fn every_change_waits_for_its_card() {
         (
             "uptimekuma_edit_monitor",
             json!({"monitor": "jellyfin", "description": "Media", "url": "https://jf:pass@jf.home/health", "interval": 30}),
-            "change monitor \"Jellyfin\" (#3, https://jf.home)",
-            "url \"https://jf@jf.home/health\" (its password set, not shown), interval 30, description \"Media\".",
+            "change url, interval, description of monitor \"Jellyfin\" (#3, https://jf.home)",
+            "url \"https://***@jf.home/health\" (its login set, not shown), interval 30, description \"Media\".",
         ),
         (
             "uptimekuma_pause_monitor",
@@ -521,8 +554,8 @@ async fn every_change_waits_for_its_card() {
         (
             "uptimekuma_status_page",
             json!({"slug": "home", "add": ["NAS ssh", "Jellyfin"], "remove": ["#5"]}),
-            "change status page home",
-            "adds \"NAS ssh\" (#4, 192.168.55.205) under Services; takes off \"Router\" (#5, 192.168.55.1). Whoever can open the page sees what is on it.",
+            "change status page home: add 1, take off 1",
+            "adds \"NAS ssh\" (#4, 192.168.55.205) under \"Services\"; takes off \"Router\" (#5, 192.168.55.1). Whoever can open the page sees what is on it.",
         ),
         (
             "uptimekuma_delete_monitor",
@@ -558,12 +591,12 @@ async fn every_change_waits_for_its_card() {
     assert_eq!(
         done,
         [
-            "Added SearXNG (#8). Kuma checks it every 30 s.",
-            "Changed Jellyfin.",
-            "Paused Jellyfin.",
-            "Resumed Router.",
-            "On status page home: added NAS ssh; took off Router.",
-            "Deleted NAS ssh.",
+            "Added SearXNG (#8). Kuma checks it every 30 s.".to_string(),
+            format!("{UNTRUSTED}\nChanged Jellyfin."),
+            format!("{UNTRUSTED}\nPaused Jellyfin."),
+            format!("{UNTRUSTED}\nResumed Router."),
+            format!("{UNTRUSTED}\nOn status page home: added NAS ssh; took off Router."),
+            format!("{UNTRUSTED}\nDeleted NAS ssh."),
         ]
     );
     let sent = fake.changes();
@@ -628,7 +661,9 @@ async fn what_kuma_would_refuse_is_refused_before_any_card() {
         (
             "uptimekuma_add_monitor",
             add(json!({"name": "jellyfin", "url": "https://jf2.home"})),
-            "Kuma already has a monitor named \"Jellyfin\" (#3). uptimekuma_edit_monitor changes it.",
+            &*format!(
+                "{UNTRUSTED}\nKuma already has a monitor named \"Jellyfin\" (#3). uptimekuma_edit_monitor changes it."
+            ),
         ),
         ("uptimekuma_add_monitor", add(json!({})), "http monitors need a url."),
         (
@@ -664,7 +699,9 @@ async fn what_kuma_would_refuse_is_refused_before_any_card() {
         (
             "uptimekuma_pause_monitor",
             json!({"monitor": "router"}),
-            "2 monitors are named \"Router\": #5 ping 192.168.55.1, #6 http https://admin@router.home/ (its password set, not shown). Name one by its id, as \"#5\".",
+            &*format!(
+                "{UNTRUSTED}\n2 monitors are named \"Router\": #5 ping 192.168.55.1, #6 http https://***@router.home/ (its login set, not shown). Name one by its id, as \"#5\"."
+            ),
         ),
         (
             "uptimekuma_pause_monitor",
@@ -679,7 +716,7 @@ async fn what_kuma_would_refuse_is_refused_before_any_card() {
         (
             "uptimekuma_status_page",
             json!({"slug": "other", "add": ["Jellyfin"]}),
-            "No status page \"other\". Kuma has home.",
+            &*format!("{UNTRUSTED}\nNo status page \"other\". Kuma has home."),
         ),
         (
             "uptimekuma_status_page",
@@ -698,15 +735,19 @@ async fn what_kuma_would_refuse_is_refused_before_any_card() {
     }
     // What is already so needs no card.
     for (tool, args, want) in [
-        ("uptimekuma_pause_monitor", json!({"monitor": "#5"}), "Router is already paused."),
-        ("uptimekuma_resume_monitor", json!({"monitor": "Jellyfin"}), "Jellyfin is already running."),
+        ("uptimekuma_pause_monitor", json!({"monitor": "#5"}), format!("{UNTRUSTED}\nRouter is already paused.")),
+        (
+            "uptimekuma_resume_monitor",
+            json!({"monitor": "Jellyfin"}),
+            format!("{UNTRUSTED}\nJellyfin is already running."),
+        ),
         (
             "uptimekuma_status_page",
             json!({"slug": "home", "add": ["Jellyfin"], "remove": ["#6"]}),
-            "Status page home already had that.",
+            "Status page home already had that.".to_string(),
         ),
     ] {
-        assert_eq!(said(&kuma.call(tool, &args, &user).await), (want.to_string(), false), "{args}");
+        assert_eq!(said(&kuma.call(tool, &args, &user).await), (want, false), "{args}");
     }
     assert!(user.cards().is_empty());
     // A group's card says what happens to its monitors.
@@ -824,10 +865,12 @@ async fn the_watch_tells_a_monitor_down_once_per_outage() {
         lines.iter().map(|l| l.lines().find_map(|x| x.strip_prefix("ping: ")).unwrap_or("").to_string()).collect()
     };
     let nas = "NAS ssh: NAS ssh is down (port 192.168.55.205:22)".to_string();
+    let gw = "Gateway: Gateway is down (ping 192.168.55.1)".to_string();
+    let jf = "Jellyfin: Jellyfin is down (http https://jf.home)".to_string();
 
     let kuma = Kuma::new(&cfg).unwrap();
     kuma.look(&watches, &dir).await;
-    assert_eq!(fired(), [nas.clone(), nas.clone()], "to both rules");
+    assert_eq!(fired(), [gw.clone(), nas.clone(), nas.clone()], "NAS ssh to both rules");
     // seimei restarted: still down, so nothing.
     let kuma = Kuma::new(&cfg).unwrap();
     kuma.look(&watches, &dir).await;
@@ -837,7 +880,38 @@ async fn the_watch_tells_a_monitor_down_once_per_outage() {
     kuma.look(&watches, &dir).await;
     *fake.world.metrics.lock().unwrap() = metrics(0, 0);
     kuma.look(&watches, &dir).await;
-    assert_eq!(fired(), ["Jellyfin: Jellyfin is down (http https://jf.home)".to_string(), nas.clone(), nas]);
+    let all = [gw.clone(), jf.clone(), nas.clone(), nas.clone()];
+    assert_eq!(fired(), all);
+
+    // Gone from the metrics, as while it is paused, or pending: not up, so not told again.
+    let without_nas =
+        || -> String { metrics(0, 0).lines().filter(|l| !l.contains("NAS ssh")).map(|l| format!("{l}\n")).collect() };
+    for between in [without_nas(), metrics(2, 0), metrics(0, 0)] {
+        *fake.world.metrics.lock().unwrap() = between;
+        kuma.look(&watches, &dir).await;
+        *fake.world.metrics.lock().unwrap() = metrics(0, 0);
+        kuma.look(&watches, &dir).await;
+    }
+    assert_eq!(fired(), Vec::<String>::new());
+    // What it told is kept a day while the monitor is gone, and the state of a watch that stopped looking is not.
+    let state = dir.join("uptimekuma-watch.json");
+    let age = |at: f64, seen: f64| {
+        let mut s: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        s["at"] = json!(s["at"].as_f64().unwrap() - at);
+        for v in s["down"].as_object_mut().unwrap().values_mut() {
+            *v = json!(v.as_f64().unwrap() - seen);
+        }
+        std::fs::write(&state, s.to_string()).unwrap();
+    };
+    age(0.0, 86401.0);
+    *fake.world.metrics.lock().unwrap() = without_nas();
+    kuma.look(&watches, &dir).await;
+    *fake.world.metrics.lock().unwrap() = metrics(0, 0);
+    kuma.look(&watches, &dir).await;
+    assert_eq!(fired(), [nas.clone(), nas.clone()]);
+    age(601.0, 0.0);
+    kuma.look(&watches, &dir).await;
+    assert_eq!(fired(), all);
 
     // As a built-in, it reads Kuma at most every minute.
     let built = (PLUGIN.make)(&cfg, &dir).unwrap();
@@ -853,6 +927,118 @@ async fn the_watch_tells_a_monitor_down_once_per_outage() {
         built.check_trigger("uptimekuma_down", "a\nb").unwrap_err(),
         "uptimekuma_down's target is a monitor's name, or *, not \"a\\nb\""
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_page_saves_only_what_its_card_showed() {
+    let fake = Fake::start(None).await;
+    let dir = scratch("page");
+    let kuma = plugin(&dir, &fake, Some("pw"));
+    // Someone took Jellyfin off the page while the card waited: it stays off.
+    let w = fake.world.clone();
+    let user = User {
+        meanwhile: Some(Box::new(move || w.groups.lock().unwrap()[0]["monitorList"] = json!([]))),
+        ..User::answers("approved")
+    };
+    let change = json!({"slug": "home", "add": ["NAS ssh"], "remove": ["#5"]});
+    let (t, err) = said(&kuma.call("uptimekuma_status_page", &change, &user).await);
+    assert_eq!((t, err), (format!("{UNTRUSTED}\nOn status page home: added NAS ssh; took off Router."), false));
+    assert_eq!(
+        fake.changes(),
+        [
+            json!(["saveStatusPage", "home", {"slug": "home", "title": "Home", "icon": "/icon.svg", "published": true}, "/icon.svg", [
+                {"id": 1, "name": "Services", "monitorList": [{"id": 4}]},
+                {"id": 2, "name": "Network", "monitorList": []},
+            ]])
+        ]
+    );
+    // Someone put Jellyfin on it meanwhile: the card no longer says what the save would do.
+    let w = fake.world.clone();
+    let user = User {
+        meanwhile: Some(Box::new(move || w.groups.lock().unwrap()[1]["monitorList"] = json!([{"id": 3}]))),
+        ..User::answers("approved")
+    };
+    let (t, err) =
+        said(&kuma.call("uptimekuma_status_page", &json!({"slug": "home", "add": ["Jellyfin"]}), &user).await);
+    assert_eq!(
+        (t.as_str(), err),
+        (
+            "Uptime Kuma was not changed: status page home changed while the card waited. Ask again to see it as it is now.",
+            true
+        )
+    );
+    assert_eq!(fake.changes().len(), 1, "only the first save");
+
+    // A section that is not there yet, and a token as a url's user name.
+    let user = User::answers("denied");
+    let to_media = json!({"slug": "home", "add": ["#5"], "group": "Media"});
+    let _ = kuma.call("uptimekuma_status_page", &to_media, &user).await;
+    let git = json!({"type": "http", "name": "Git", "url": "https://ghp_tok3n@git.home/"});
+    let _ = kuma.call("uptimekuma_add_monitor", &git, &user).await;
+    assert_eq!(
+        user.cards(),
+        [
+            json!({"action": "plugin", "target": "change status page home: add 1",
+                "detail": "adds \"Router\" (#5, 192.168.55.1) under a new section \"Media\". Whoever can open the page sees what is on it."}),
+            json!({"action": "plugin", "target": "add http monitor \"Git\"",
+                "detail": "url \"https://***@git.home/\" (its login set, not shown)."}),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn long_cards_are_cut_or_refused() {
+    let fake = Fake::start(None).await;
+    let dir = scratch("long");
+    let kuma = plugin(&dir, &fake, Some("pw"));
+    {
+        let mut all = fake.world.monitors.lock().unwrap();
+        for id in 100..200 {
+            let url = format!("https://{}.home/", "a".repeat(200));
+            let name = format!("{id}{}", "n".repeat(147));
+            all.insert(id, json!({"id": id, "name": name, "type": "http", "url": url, "active": true, "parent": null}));
+        }
+    }
+    let user = User::answers("denied");
+    let _ = kuma.call("uptimekuma_pause_monitor", &json!({"monitor": "#100"}), &user).await;
+    let (name, at) = (format!("100{}...", "n".repeat(74)), format!("https://{}...", "a".repeat(89)));
+    assert_eq!(user.cards()[0]["target"], format!("pause monitor \"{name}\" (#100, {at})"));
+
+    let user = User::answers("approved");
+    let add: Vec<String> = (100..200).map(|id| format!("#{id}")).collect();
+    let (t, err) = said(&kuma.call("uptimekuma_status_page", &json!({"slug": "home", "add": add}), &user).await);
+    assert_eq!(
+        (t.as_str(), err),
+        (
+            "Uptime Kuma was not changed: the card could not show all of it. Change fewer monitors at once, or give shorter values.",
+            true
+        )
+    );
+    assert!(user.cards().is_empty());
+    assert_eq!(fake.changes(), Vec::<Value>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_socket_opens_again_after_kuma_went_quiet_or_garbled() {
+    let fake = Fake::start(None).await;
+    let dir = scratch("again");
+    let kuma = plugin(&dir, &fake, Some("pw")).waiting(Duration::from_millis(500));
+    let user = User::answers("denied");
+    let pause = json!({"monitor": "Jellyfin"});
+    let denied = "Uptime Kuma was not changed: the card was denied.";
+    assert_eq!(said(&kuma.call("uptimekuma_pause_monitor", &pause, &user).await).0, denied);
+    for (what, on) in [("quiet", &fake.world.mute), ("garbled", &fake.world.garble)] {
+        *on.lock().unwrap() = true;
+        // A late answer, not a closed connection: a garbled packet does not end the reader.
+        let (t, err) = said(&kuma.call("uptimekuma_pause_monitor", &pause, &user).await);
+        assert_eq!((t.as_str(), err), ("Uptime Kuma did not answer getMonitorList within 500ms", true), "{what}");
+        *on.lock().unwrap() = false;
+        assert_eq!(said(&kuma.call("uptimekuma_pause_monitor", &pause, &user).await).0, denied, "{what}");
+    }
+    assert_eq!(fake.paths("/socket.io/"), 3, "a new connection after each");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -909,9 +1095,10 @@ async fn https_and_wss_trust_the_ca_file() {
     ));
     let trusting = trusting.unwrap();
     let (t, err) = said(&trusting.call("uptimekuma_monitors", &json!({"status": "down"}), &user).await);
-    assert_eq!((t.as_str(), err), (format!("{UNTRUSTED}\nNAS ssh: down, port 192.168.55.205:22").as_str(), false));
+    let down = format!("{UNTRUSTED}\nGateway (#11): down, ping 192.168.55.1\nNAS ssh: down, port 192.168.55.205:22");
+    assert_eq!((t, err), (down, false));
     let (t, err) = said(&trusting.call("uptimekuma_pause_monitor", &json!({"monitor": "Jellyfin"}), &user).await);
-    assert_eq!((t.as_str(), err), ("Paused Jellyfin.", false));
+    assert_eq!((t, err), (format!("{UNTRUSTED}\nPaused Jellyfin."), false));
 
     let blind = Kuma::new(&config(&dir, &url, "uk_key", Some("pw"), "")).unwrap();
     let (read, err) = said(&blind.call("uptimekuma_monitors", &json!({}), &user).await);

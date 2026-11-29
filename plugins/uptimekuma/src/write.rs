@@ -1,6 +1,5 @@
 //! The changes: adding, editing, pausing, resuming and deleting a monitor, and what a status page shows.
-//! Each reads Kuma's monitor list first, so its card names the monitor, and refuses what it can't do before anyone
-//! is asked. After the card it reads the list again and acts on the monitor by its id.
+//! Each reads Kuma's monitor list before its card and again after it, and acts on the monitor by its id.
 
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
@@ -9,11 +8,12 @@ use regex::Regex;
 use reqwest::Url;
 use serde_json::{Map, Value, json};
 
+use seimei_core::approvals::{DETAIL, TARGET};
 use seimei_core::plugins::{Session, int};
 use seimei_core::util::{as_text, flag};
 
 use crate::socket::{Pushed, Socket};
-use crate::{Kuma, NO_LOGIN, hide, one_line, strip_password};
+use crate::{Kuma, NO_LOGIN, hide, one_line, strip_login, untrusted};
 
 const TYPES: [&str; 5] = ["http", "keyword", "port", "ping", "dns"];
 const WEB: [&str; 2] = ["http", "keyword"];
@@ -112,17 +112,25 @@ fn needs(kind: &str, f: &Fields) -> Result<(), String> {
     }
 }
 
-/// The fields as a card shows them: `url "https://..."`, `interval 30`. A password in a url is not shown.
+/// The fields as a card shows them: `url "https://..."`, `interval 30`. The login in a url is not shown.
 fn changes(f: &Fields) -> Vec<String> {
     (f.iter())
         .map(|(k, v)| match (*k, v.as_str()) {
-            ("url", Some(u)) => match strip_password(u) {
-                (u, true) => format!("url {} (its password set, not shown)", json!(u)),
+            ("url", Some(u)) => match strip_login(u) {
+                (u, true) => format!("url {} (its login set, not shown)", json!(u)),
                 (u, false) => format!("url {}", json!(u)),
             },
             (k, _) => format!("{} {v}", k.replace('_', " ")),
         })
         .collect()
+}
+
+/// At most `n` characters of `s`, with "..." when it is cut.
+fn cut(s: &str, n: usize) -> String {
+    match s.chars().count() > n {
+        true => format!("{}...", s.chars().take(n - 3).collect::<String>()),
+        false => s.to_string(),
+    }
 }
 
 /// A monitor's name as a tool gives it.
@@ -147,10 +155,10 @@ fn at(m: &Value) -> String {
     one_line(&as_text(&m["hostname"]))
 }
 
-/// `"Jellyfin" (#3, https://jf.home)`: which monitor a card is about.
+/// `"Jellyfin" (#3, https://jf.home)`: which monitor a card is about, each part short and the name quoted as JSON.
 fn label(m: &Value) -> String {
-    let at = Some(at(m)).filter(|a| !a.is_empty()).map(|a| format!(", {a}")).unwrap_or_default();
-    format!("\"{}\" (#{}{at})", one_line(&as_text(&m["name"])), m["id"])
+    let at = Some(at(m)).filter(|a| !a.is_empty()).map(|a| format!(", {}", cut(&a, 100))).unwrap_or_default();
+    format!("{} (#{}{at})", json!(cut(&one_line(&as_text(&m["name"])), 80)), m["id"])
 }
 
 /// The monitor `r` names in Kuma's list.
@@ -164,16 +172,18 @@ fn find(p: &Pushed, r: &str) -> Result<Value, String> {
         [] => Err(format!("No monitor named \"{r}\". uptimekuma_monitors lists them all.")),
         [m] => Ok((*m).clone()),
         all => {
-            let each: Vec<String> = (all.iter())
-                .map(|m| format!("#{} {} {}", m["id"], one_line(&as_text(&m["type"])), at(m)).trim().to_string())
+            let each: Vec<String> = (all.iter().take(10))
+                .map(|m| {
+                    format!("#{} {} {}", m["id"], one_line(&as_text(&m["type"])), cut(&at(m), 100)).trim().to_string()
+                })
                 .collect();
-            Err(format!(
-                "{} monitors are named \"{}\": {}. Name one by its id, as \"#{}\".",
+            Err(untrusted(format!(
+                "{} monitors are named {}: {}. Name one by its id, as \"#{}\".",
                 all.len(),
-                one_line(&as_text(&all[0]["name"])),
+                json!(one_line(&as_text(&all[0]["name"]))),
                 each.join(", "),
                 all[0]["id"]
-            ))
+            )))
         }
     }
 }
@@ -274,10 +284,18 @@ fn sections(page: &Value) -> Vec<Value> {
 struct Plan {
     config: Value,
     groups: Vec<Value>,
-    /// The section the new ones go in.
+    /// The section the new ones go in, and whether the save makes it.
     section: String,
+    new: bool,
     fresh: Vec<Value>,
     off: Vec<Value>,
+}
+
+impl Plan {
+    /// What its card shows: the monitors it adds and takes off, and where.
+    fn shown(&self) -> (Vec<i64>, Vec<i64>, &str, bool) {
+        (ids(&self.fresh), ids(&self.off), &self.section, self.new)
+    }
 }
 
 fn ids(list: &[Value]) -> Vec<i64> {
@@ -317,8 +335,11 @@ impl Kuma {
         Ok((s, m))
     }
 
-    /// Asks the user; Ok only when they approve.
+    /// Asks the user; Ok only when they approve. A card too long to show whole is refused before anyone is asked.
     async fn ask(session: &dyn Session, target: String, detail: String) -> Result<(), String> {
+        if target.chars().count() > TARGET || detail.chars().count() > DETAIL {
+            return Err("Uptime Kuma was not changed: the card could not show all of it. Change fewer monitors at once, or give shorter values.".into());
+        }
         let card = json!({"action": "plugin", "target": target, "detail": detail});
         let outcome = session.card(card).await.map_err(|e| format!("Uptime Kuma was not changed: {e}"))?;
         if outcome != "approved" {
@@ -330,11 +351,11 @@ impl Kuma {
     fn same_name(s: &Socket, name: &str) -> Result<(), String> {
         let p = s.pushed.lock().unwrap();
         match p.monitors.values().find(|m| as_text(&m["name"]).to_lowercase() == name.to_lowercase()) {
-            Some(m) => Err(format!(
-                "Kuma already has a monitor named \"{}\" (#{}). uptimekuma_edit_monitor changes it.",
-                one_line(&as_text(&m["name"])),
+            Some(m) => Err(untrusted(format!(
+                "Kuma already has a monitor named {} (#{}). uptimekuma_edit_monitor changes it.",
+                json!(one_line(&as_text(&m["name"]))),
                 m["id"]
-            )),
+            ))),
             None => Ok(()),
         }
     }
@@ -349,7 +370,8 @@ impl Kuma {
         let f = fields(a)?;
         needs(&kind, &f)?;
         Kuma::same_name(&*self.listed().await?, &name)?;
-        Kuma::ask(session, format!("add {kind} monitor \"{name}\""), format!("{}.", changes(&f).join(", "))).await?;
+        let detail = format!("{}.", changes(&f).join(", "));
+        Kuma::ask(session, format!("add {kind} monitor {}", json!(name)), detail).await?;
         let s = self.listed().await?;
         Kuma::same_name(&s, &name)?;
         let body = new_monitor(&s.pushed.lock().unwrap(), &kind, &name, &f);
@@ -369,7 +391,11 @@ impl Kuma {
         let m = find(&self.listed().await?.pushed.lock().unwrap(), &r)?;
         let mut shown: Vec<String> = new_name.iter().map(|n| format!("name {}", json!(n))).collect();
         shown.extend(changes(&f));
-        Kuma::ask(session, format!("change monitor {}", label(&m)), format!("{}.", shown.join(", "))).await?;
+        // Every field comes before the monitor, so a long name or url can't push one that silences alerts off the push.
+        let mut what: Vec<String> = new_name.iter().map(|_| "name".to_string()).collect();
+        what.extend(f.iter().map(|(k, _)| k.replace('_', " ")));
+        let target = format!("change {} of monitor {}", what.join(", "), label(&m));
+        Kuma::ask(session, target, format!("{}.", shown.join(", "))).await?;
         let (s, _) = self.again(&m["id"]).await?;
         let old = s.emit("getMonitor", vec![m["id"].clone()]).await?["monitor"].clone();
         if !old.is_object() {
@@ -395,7 +421,7 @@ impl Kuma {
             }
         }
         s.emit("editMonitor", vec![next.clone()]).await?;
-        Ok(format!("Changed {}.", one_line(&as_text(&next["name"]))))
+        Ok(untrusted(format!("Changed {}.", one_line(&as_text(&next["name"])))))
     }
 
     pub(crate) async fn toggle(&self, a: &Value, session: &dyn Session, pause: bool) -> Result<String, String> {
@@ -404,7 +430,7 @@ impl Kuma {
         let m = find(&self.listed().await?.pushed.lock().unwrap(), &r)?;
         let name = one_line(&as_text(&m["name"]));
         if !m["active"].is_null() && flag(&m["active"]) != pause {
-            return Ok(format!("{name} is already {}.", if pause { "paused" } else { "running" }));
+            return Ok(untrusted(format!("{name} is already {}.", if pause { "paused" } else { "running" })));
         }
         let (verb, detail) = if pause {
             ("pause", "Kuma won't check it or alert on it until it is resumed.")
@@ -414,7 +440,7 @@ impl Kuma {
         Kuma::ask(session, format!("{verb} monitor {}", label(&m)), detail.into()).await?;
         let (s, _) = self.again(&m["id"]).await?;
         s.emit(if pause { "pauseMonitor" } else { "resumeMonitor" }, vec![m["id"].clone()]).await?;
-        Ok(format!("{} {name}.", if pause { "Paused" } else { "Resumed" }))
+        Ok(untrusted(format!("{} {name}.", if pause { "Paused" } else { "Resumed" })))
     }
 
     pub(crate) async fn delete(&self, a: &Value, session: &dyn Session) -> Result<String, String> {
@@ -436,7 +462,7 @@ impl Kuma {
         let (s, _) = self.again(&m["id"]).await?;
         // Without deleteChildren: Kuma 2 deletes a group's monitors only when it is true.
         s.emit("deleteMonitor", vec![m["id"].clone()]).await?;
-        Ok(format!("Deleted {}.", one_line(&as_text(&m["name"]))))
+        Ok(untrusted(format!("Deleted {}.", one_line(&as_text(&m["name"])))))
     }
 
     /// The page's config and sections now, and what adding `adding` and taking off `removing` changes.
@@ -452,8 +478,10 @@ impl Kuma {
             Ok(r) => r["config"].clone(),
             Err(e) if e.contains("No slug") => {
                 let known: Vec<String> = s.pushed.lock().unwrap().pages.iter().map(|p| as_text(&p["slug"])).collect();
-                let known = if known.is_empty() { String::new() } else { format!(" Kuma has {}.", known.join(", ")) };
-                return Err(format!("No status page \"{slug}\".{known}"));
+                return Err(match known.is_empty() {
+                    true => format!("No status page \"{slug}\"."),
+                    false => untrusted(format!("No status page \"{slug}\". Kuma has {}.", one_line(&known.join(", ")))),
+                });
             }
             Err(e) => return Err(e),
         };
@@ -465,7 +493,7 @@ impl Kuma {
         let page: Value =
             serde_json::from_str(&body).map_err(|_| format!("Uptime Kuma's status page {slug} is not JSON."))?;
         let mut groups = sections(&page);
-        // Kuma serves the sections from a cache up to 5 minutes old, which a save clears but a delete does not.
+        // A defence: Kuma may serve the sections from its cache, so one may still list a monitor that is gone.
         let all = s.pushed.lock().unwrap().monitors.clone();
         for g in &mut groups {
             g["monitorList"]
@@ -503,7 +531,7 @@ impl Kuma {
         }
         let off: Vec<Value> =
             (removing.iter()).filter(|id| was.contains(id)).filter_map(|id| all.get(id).cloned()).collect();
-        Ok(Plan { config, groups, section, fresh, off })
+        Ok(Plan { config, groups, section, new: new && !fresh.is_empty(), fresh, off })
     }
 
     pub(crate) async fn status_page(&self, a: &Value, session: &dyn Session) -> Result<String, String> {
@@ -538,30 +566,39 @@ impl Kuma {
         if plan.fresh.is_empty() && plan.off.is_empty() {
             return Ok(format!("Status page {slug} already had that."));
         }
-        let mut parts = vec![];
+        let (mut parts, mut counts) = (vec![], vec![]);
         if !plan.fresh.is_empty() {
             let each: Vec<String> = plan.fresh.iter().map(label).collect();
-            parts.push(format!("adds {} under {}", each.join(", "), plan.section));
+            let section = json!(cut(&plan.section, 100));
+            let under = if plan.new { format!("under a new section {section}") } else { format!("under {section}") };
+            parts.push(format!("adds {} {under}", each.join(", ")));
+            counts.push(format!("add {}", plan.fresh.len()));
         }
         if !plan.off.is_empty() {
             parts.push(format!("takes off {}", plan.off.iter().map(label).collect::<Vec<_>>().join(", ")));
+            counts.push(format!("take off {}", plan.off.len()));
         }
         let detail = format!("{}. Whoever can open the page sees what is on it.", parts.join("; "));
-        Kuma::ask(session, format!("change status page {slug}"), detail).await?;
+        Kuma::ask(session, format!("change status page {slug}: {}", counts.join(", ")), detail).await?;
 
+        // Only what the card showed: a monitor that came or went on the page meanwhile is not saved unseen.
         let s = self.listed().await?;
         let adding: Vec<Value> = {
             let p = s.pushed.lock().unwrap();
-            for id in ids(&adding) {
-                if !p.monitors.contains_key(&id) {
-                    return Err(format!("Monitor #{id} is gone from Kuma: it was deleted while the card waited."));
-                }
+            let mut adding = vec![];
+            for id in ids(&plan.fresh) {
+                let gone = format!("Monitor #{id} is gone from Kuma: it was deleted while the card waited.");
+                adding.push(p.monitors.get(&id).cloned().ok_or(gone)?);
             }
-            ids(&adding).iter().filter_map(|id| p.monitors.get(id).cloned()).collect()
+            adding
         };
-        let plan = self.plan(&s, &slug, &adding, &removing, group.as_deref()).await?;
-        if plan.fresh.is_empty() && plan.off.is_empty() {
-            return Ok(format!("Status page {slug} already had that."));
+        let shown = plan.shown();
+        let (seen_fresh, seen_off, seen_section, seen_new) = (shown.0, shown.1, shown.2.to_string(), shown.3);
+        let plan = self.plan(&s, &slug, &adding, &seen_off, group.as_deref()).await?;
+        if plan.shown() != (seen_fresh, seen_off, seen_section.as_str(), seen_new) {
+            return Err(format!(
+                "Uptime Kuma was not changed: status page {slug} changed while the card waited. Ask again to see it as it is now."
+            ));
         }
         let icon = as_text(&plan.config["icon"]);
         s.emit("saveStatusPage", vec![json!(slug), plan.config.clone(), json!(icon), json!(plan.groups)]).await?;
@@ -572,6 +609,6 @@ impl Kuma {
         if !plan.off.is_empty() {
             done.push(format!("took off {}", names(&plan.off)));
         }
-        Ok(format!("On status page {slug}: {}.", done.join("; ")))
+        Ok(untrusted(format!("On status page {slug}: {}.", done.join("; "))))
     }
 }
