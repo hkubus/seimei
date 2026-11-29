@@ -20,6 +20,10 @@ const MAX_WEEKS = 54;
 const MAX_TILES = 60;
 // Side by side, as many as fit across a phone.
 const MAX_COMPARED = 4;
+// Past this size, spans and sums of numbers lose their digits or overflow, and the axes can't be drawn.
+const MAX_ABS = 1e15;
+// No chart nests deeper than this; the outer object counts as one level.
+const MAX_DEPTH = 8;
 
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 const isText = (v, max, min = 0) => typeof v === 'string' && v.length >= min && v.length <= max;
@@ -38,8 +42,21 @@ export function parseChart(source) {
   } catch (e) {
     return { problem: `it isn't valid JSON (${e.message})` };
   }
-  const problem = check(s);
+  const problem = shapeProblem(s) ?? check(s);
   return problem ? { problem } : { spec: s };
+}
+
+// The problem with the JSON's shape, the same anywhere in it: too deep, or a number too big.
+function shapeProblem(v) {
+  let big = false;
+  // [d] is how many levels hold x; the walk stops past MAX_DEPTH.
+  const fits = (x, d) => {
+    if (typeof x === 'number' && !(Math.abs(x) <= MAX_ABS)) big = true;
+    if (!x || typeof x !== 'object') return true;
+    return d < MAX_DEPTH && Object.values(x).every((y) => fits(y, d + 1));
+  };
+  if (!fits(v, 0)) return `it nests deeper than ${MAX_DEPTH} levels`;
+  return big ? 'each number must be from -1e15 to 1e15' : null;
 }
 
 function check(s) {
@@ -275,12 +292,14 @@ export function niceTicks(lo, hi, count = 4) {
   const raw = (hi - lo) / count;
   const mag = 10 ** Math.floor(Math.log10(raw));
   const step = ([1, 2, 2.5, 5, 10].find((m) => m * mag >= raw) ?? 10) * mag;
+  // A span too thin for a float's digits has no round steps: its ends are the ticks.
+  if (!(step > 0) || !Number.isFinite(step)) return [lo, hi];
   const ticks = [];
   for (let t = Math.floor(lo / step) * step; t < hi + step * 0.999 && ticks.length <= 20; t += step) {
     // Float steps drift (0.30000000000000004): round to the step's precision.
     ticks.push(Number(t.toPrecision(12)));
   }
-  return ticks;
+  return ticks.length > 1 && ticks[0] < ticks.at(-1) ? ticks : [lo, hi];
 }
 
 const seriesNames = (s) => s.series.map((se, i) => se.name || `Series ${i + 1}`);
@@ -340,16 +359,22 @@ const sizes = new ResizeObserver((entries) => {
     const w = Math.floor(e.contentRect.width);
     if (w > 0 && w !== specs.get(box).w) {
       specs.get(box).w = w;
-      draw(box, specs.get(box).spec, w);
+      // One chart that fails to draw must not stop the others in this batch.
+      try {
+        draw(box, specs.get(box).spec, w);
+      } catch (err) {
+        console.error('chart', err);
+      }
     }
   }
 });
 
 // Draws each chart block md() left in [root], at its width, again when the width changes.
+// A drawn one keeps its source, so a reply still streaming can keep it while the text around it grows.
 export function drawCharts(root) {
-  for (const box of root.querySelectorAll('.chart[data-src]')) {
+  for (const box of root.querySelectorAll('.chart[data-src]:not(.drawn)')) {
     const { spec } = parseChart(box.dataset.src);
-    delete box.dataset.src;
+    box.classList.add('drawn');
     if (!spec) continue;
     // Tables and meters take the width they get without drawing to it.
     const fixed = { meter, matrix, compare }[spec.type];
@@ -492,7 +517,7 @@ function columns(box, s, width) {
   const every = bar && room >= 4;
   const cut = every ? Math.min(12, room) : 12;
   const labelW = Math.min(Math.max(...labels.map((l) => l.length)), cut) * CHAR_W + 10;
-  const step = every ? 1 : Math.ceil(n / Math.max(1, Math.floor(plotW / labelW)));
+  const step = every ? 1 : Math.max(1, Math.ceil(n / Math.max(1, Math.floor(plotW / labelW))));
 
   const { svg, tip } = frame(box, s, legendOf(seriesNames(s), bar ? 'swatch' : 'key'), HEIGHT, width, seriesTable(s));
   ticks.forEach((t, i) => {
@@ -1186,7 +1211,6 @@ const TREE_H = 240, TILE_PAD = 6;
 // Squarified treemap (Bruls, Huizing and van Wijk): boxes for [vs], largest first, in a w by h rectangle, as near square as they get.
 function squarify(vs, w, h) {
   const total = vs.reduce((a, b) => a + b, 0);
-  const scale = (w * h) / total;
   const out = [];
   let x = 0, y = 0, rw = w, rh = h;
   // How far the row's worst box is from square, laid along [side].
@@ -1220,7 +1244,8 @@ function squarify(vs, w, h) {
     row = [];
   };
   vs.forEach((v, i) => {
-    const next = { i, area: v * scale };
+    // The share first: w * h / total overflows when the values are tiny.
+    const next = { i, area: (v / total) * w * h };
     const side = Math.min(rw, rh);
     if (row.length && worst([...row.map((r) => r.area), next.area], side) > worst(row.map((r) => r.area), side)) lay();
     row.push(next);

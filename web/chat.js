@@ -262,9 +262,22 @@ const model = (ev) => [ev.model && cap(ev.model), ev.effort].filter(Boolean).joi
 const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 const oneSentence = (t) => (t || '').trim().split(/(?<=[.!?])\s/)[0].replace(/\.$/, '');
 
+// A chart or formula's kind and source, the same before and after it is drawn.
+const drawnKey = (n) => `${n.classList[0]} ${n.tagName} ${n.dataset.src ?? n.textContent}`;
+
 // Markdown into [node], with its charts and maths drawn; [live] is a reply still streaming.
+// Charts and formulas already drawn in [node] stay where the new text has them unchanged: a streaming reply redraws every frame.
 function rich(node, text, live = false) {
+  const drawn = new Map([...node.querySelectorAll('.chart.drawn, .tex[data-src]')].map((n) => [drawnKey(n), n]));
   node.innerHTML = md(text, live);
+  if (drawn.size) {
+    for (const n of node.querySelectorAll('.chart[data-src], .tex')) {
+      const key = drawnKey(n);
+      if (!drawn.has(key)) continue;
+      n.replaceWith(drawn.get(key));
+      drawn.delete(key);
+    }
+  }
   drawCharts(node);
   drawMaths(node);
 }

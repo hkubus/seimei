@@ -8,29 +8,30 @@ const esc = (s) => s.replace(/[&<>"']/g, (c) => ESC[c]);
 
 const link = (href, text) => `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${text}</a>`;
 
-// Pandoc's rule, so "$5 and $10" stays text: no space just inside either dollar, and no digit right after the closing one.
-// Nor code in between: "costs $3, see `$HOME`" is a price and code.
+// Pandoc's rule, so "$5 and $10" stays text: no space just inside either dollar, and no letter or digit right after the closing one.
+// So "$HOME/bin:$PATH" stays text too. Nor code or a link in between: "costs $3, see `$HOME`" is a price and code.
 function closingDollar(s, open) {
   if (/\s/.test(s[open + 1] || ' ')) return -1;
   for (let j = open + 1; j < s.length; j++) {
     const c = s[j];
     if (c === '\\') j++;
     else if (c === '\u0000') return -1;
-    else if (c === '$') return /\s/.test(s[j - 1]) || /[\d$]/.test(s[j + 1] || '') ? -1 : j;
+    else if (c === '$') return /\s/.test(s[j - 1]) || /[\p{L}\p{N}$]/u.test(s[j + 1] || '') ? -1 : j;
   }
   return -1;
 }
 
-// Maths in a line: $...$, $$...$$, \(...\) and \[...\]; a lone $ (a price) and \$ stay dollars.
+// Maths in a line: $...$, $$...$$ and \(...\); a lone $ (a price) and \$ stay dollars.
+// \[ is maths only on lines of its own (display()): in a line, "\[1\]" is an escaped bracket.
 function maths(s, put) {
-  if (!/\$|\\[([]/.test(s)) return s;
+  if (!/\$|\\\(/.test(s)) return s;
   const tex = (t) => put(`<span class="tex">${esc(t)}</span>`);
   let out = '';
   let i = 0;
   while (i < s.length) {
     const c = s[i];
     const two = s.slice(i, i + 2);
-    let close = two === '\\(' ? '\\)' : two === '\\[' ? '\\]' : two === '$$' ? '$$' : null;
+    let close = two === '\\(' ? '\\)' : two === '$$' ? '$$' : null;
     if (close) {
       const end = s.indexOf(close, i + 2);
       const t = end === -1 ? '' : s.slice(i + 2, end);
@@ -60,9 +61,10 @@ function inline(src) {
   const put = (html) => `\u0000${slots.push(html) - 1}\u0000`;
   // NUL marks the slots, so the text itself may hold none.
   let s = src.replace(/\u0000/g, '').replace(/`([^`\n]+)`/g, (_, c) => put(`<code>${esc(c)}</code>`));
-  s = maths(s, put);
+  // Links before maths: a $ in an address ("?$filter=a&$top=10") is part of it.
   s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, t, u) => put(link(u, esc(t))));
   s = s.replace(/https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"]/g, (u) => put(link(u, esc(u))));
+  s = maths(s, put);
   s = esc(s)
     .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
     // Emphasis hugs its text: `a * b * c` stays arithmetic.
@@ -81,13 +83,15 @@ const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
 const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 const indent = (l) => l.match(/^\s*/)[0].length;
 const isTable = (lines, i) => lines[i].includes('|') && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1]);
-const startsBlock = (lines, i) =>
+const startsBlock = (lines, i, live) =>
   FENCE.test(lines[i]) || /^#{1,6}\s/.test(lines[i]) || lines[i].startsWith('>') ||
-  ITEM.test(lines[i]) || RULE.test(lines[i]) || isTable(lines, i) || !!display(lines, i);
+  ITEM.test(lines[i]) || RULE.test(lines[i]) || isTable(lines, i) || !!display(lines, i, live);
+// Only blank lines from i on: a block that reaches here is still streaming in a [live] reply.
+const atEnd = (lines, i) => lines.slice(i).every((l) => !l.trim());
 
 // Display maths from line i: $$ or \[ starting the line and its closing ending it, there or on a later line with no blank one between.
-// Unclosed at the end, it is a reply still streaming.
-function display(lines, i) {
+// Unclosed at the end, it is maths still streaming in a [live] reply, and text in a finished one.
+function display(lines, i, live) {
   const m = lines[i].match(DISPLAY);
   if (!m) return null;
   const close = m[1] === '$$' ? '$$' : '\\]';
@@ -105,7 +109,7 @@ function display(lines, i) {
     if (text.slice(0, at).trim()) body.push(text.slice(0, at).trim());
     return body.length ? { tex: body.join('\n'), end: j } : null;
   }
-  return body.length ? { tex: body.join('\n'), end: lines.length - 1 } : null;
+  return live && body.length ? { tex: body.join('\n'), end: lines.length - 1 } : null;
 }
 
 const texBlock = (t) => `<div class="tex">${esc(t)}</div>`;
@@ -123,7 +127,7 @@ function cells(row) {
   return row.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => inline(c.trim()));
 }
 
-function list(lines, i) {
+function list(lines, i, live) {
   const first = i;
   const base = indent(lines[i]);
   const ordered = (l) => /^\s*\d/.test(l);
@@ -146,7 +150,9 @@ function list(lines, i) {
     }
     i++;
   }
-  const lis = items.map(([first, ...rest]) => `<li>${inline(first)}${rest.length ? md(rest.join('\n')) : ''}</li>`);
+  // Only the last item can still be streaming.
+  const open = live && atEnd(lines, i);
+  const lis = items.map(([first, ...rest], k) => `<li>${inline(first)}${rest.length ? md(rest.join('\n'), open && k === items.length - 1) : ''}</li>`);
   // A list that goes on after a code block keeps its numbers (2. after 1.).
   const start = tag === 'ol' ? parseInt(lines[first].trim(), 10) : 1;
   return [`<${tag}${start > 1 ? ` start="${start}"` : ''}>${lis.join('')}</${tag}>`, i];
@@ -171,7 +177,7 @@ export function md(src, live = false) {
       if (m[2] === 'chart') out.push(chart(text, open));
       else if (m[2] === 'math' && text.trim()) out.push(texBlock(text));
       else out.push(`<pre><code>${esc(text)}</code></pre>`);
-    } else if ((d = display(lines, i))) {
+    } else if ((d = display(lines, i, live))) {
       out.push(texBlock(d.tex));
       i = d.end + 1;
     } else if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
@@ -184,7 +190,7 @@ export function md(src, live = false) {
     } else if (line.startsWith('>')) {
       const body = [];
       while (i < lines.length && lines[i].startsWith('>')) body.push(lines[i++].replace(/^>\s?/, ''));
-      out.push(`<blockquote>${md(body.join('\n'))}</blockquote>`);
+      out.push(`<blockquote>${md(body.join('\n'), live && atEnd(lines, i))}</blockquote>`);
     } else if (isTable(lines, i)) {
       const head = cells(lines[i]);
       const rows = [];
@@ -192,12 +198,12 @@ export function md(src, live = false) {
       const tr = (cs, t) => `<tr>${cs.map((c) => `<${t}>${c}</${t}>`).join('')}</tr>`;
       out.push(`<div class="table"><table><thead>${tr(head, 'th')}</thead><tbody>${rows.map((r) => tr(r, 'td')).join('')}</tbody></table></div>`);
     } else if (ITEM.test(line)) {
-      const [html, next] = list(lines, i);
+      const [html, next] = list(lines, i, live);
       out.push(html);
       i = next;
     } else {
       const para = [line];
-      for (i++; i < lines.length && lines[i].trim() && !startsBlock(lines, i); i++) para.push(lines[i]);
+      for (i++; i < lines.length && lines[i].trim() && !startsBlock(lines, i, live); i++) para.push(lines[i]);
       out.push(`<p>${para.map(inline).join('<br>')}</p>`);
     }
   }

@@ -320,8 +320,10 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .chart-note { font-size: 12px; color: var(--text-3); }
 
 /* Maths (tex.js): its source until KaTeX has drawn it, or when KaTeX can't read it. */
+/* A formula paints only inside its own box, which reaches a little past its text: none can draw over the page around it. */
 .tex:not(.drawn) { font: .9em var(--mono); color: var(--text-2); }
-div.tex { margin: 0 0 .7em; overflow-x: auto; overflow-y: hidden; }
+div.tex { margin: 0 0 .7em; overflow-x: auto; overflow-y: hidden; contain: paint; }
+span.tex.drawn { display: inline-block; max-width: 100%; padding: .2em .1em; margin: -.2em -.1em; contain: paint; }
 div.tex:not(.drawn) { white-space: pre-wrap; }
 div.tex .katex-display { margin: 0; }
 
