@@ -937,14 +937,45 @@ impl Tools {
                     when: arg(a, "when"),
                     value: arg(a, "value"),
                     seen: None,
+                    auth: arg(a, "auth"),
+                    fields: match &a["fields"] {
+                        Value::Array(f) => f.iter().map(|f| as_text(f).trim().to_string()).collect(),
+                        f => as_text(f).split(',').map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect(),
+                    },
                 };
                 let wakes = WAKES.contains(&rule.trigger.as_str());
                 let poll = rule.trigger == "poll";
                 let report = rule.trigger == "weekly_report";
+                let hook = rule.trigger == "webhook";
                 // An unknown trigger is the first thing to hear about, then a missing title.
                 let known = self.watches.triggers().iter().any(|(t, _)| *t == rule.trigger);
-                if !wakes && !poll && !report && rule.title.is_empty() && known {
+                if !wakes && !poll && !report && !hook && rule.title.is_empty() && known {
                     return text("A rule needs a title for its ping.", true);
+                }
+                // A webhook opens a door to the internet: the user approves it on a card.
+                if hook {
+                    let auth = match watches::webhook_check(&rule) {
+                        Ok(auth) => auth,
+                        Err(e) => return text(&format!("Could not add: {e}"), true),
+                    };
+                    let proof = if auth == "token" {
+                        "a secret token in its Authorization header or its URL"
+                    } else {
+                        "a signature of its body made with a secret"
+                    };
+                    let does = if rule.note.trim().is_empty() { "pings you" } else { "wakes seimei with what it says" };
+                    let what = if rule.title.is_empty() { rule.note.trim().to_string() } else { rule.title.clone() };
+                    let detail = format!(
+                        "For: {what}. Anyone on the internet can call its /hooks/ URL; a delivery counts only with {proof}, at most 24 a day, and {does}. The URL and secret show on your Watches page."
+                    );
+                    let card = json!({"action": "command", "target": "open a webhook that senders outside can call",
+                        "detail": detail});
+                    // A blocking thread: it may wait on the runtime.
+                    let outcome =
+                        tokio::runtime::Handle::current().block_on(self.pool.approvals.hold(card, "seimei", None));
+                    if outcome != "approved" {
+                        return text(&format!("Not added: the user {outcome} the card."), false);
+                    }
                 }
                 // A poll rule runs once first: a broken command is heard about now, not after five failures.
                 if poll && rule.target != "*" {
@@ -970,6 +1001,15 @@ impl Tools {
                 let id = r["id"].as_str().unwrap_or("");
                 if wakes || report {
                     return text(&format!("Added {}.", Watches::wake_line(&r, now())), false);
+                }
+                if hook {
+                    return text(
+                        &format!(
+                            "Added {}.\nThe user finds its URL and secret on their Watches page: tell them to set both in the sender, and never ask for the secret.",
+                            Watches::wake_line(&r, now())
+                        ),
+                        false,
+                    );
                 }
                 if poll {
                     let (out, when, want) = (as_text(&r["last"]), as_text(&r["when"]), as_text(&r["value"]));

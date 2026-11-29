@@ -18,6 +18,7 @@ pub mod events;
 pub mod files;
 pub mod harness;
 pub mod heartbeat;
+pub mod hooks;
 pub mod metrics;
 pub mod paths;
 pub mod permissions;

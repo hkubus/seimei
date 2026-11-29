@@ -38,6 +38,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -217,11 +219,18 @@ private fun ahead(t: Double): String {
     }
 }
 
-private val WATCH_GROUPS = listOf("time" to "Timers", "exits" to "When it exits", "poll" to "Polls", "reboot" to "After reboot", "ping" to "Pings")
+private val WATCH_GROUPS = listOf("time" to "Timers", "exits" to "When it exits", "poll" to "Polls", "hook" to "Webhooks", "reboot" to "After reboot", "ping" to "Pings")
 
 @Composable
 fun WatchesTab(vm: Seimei) {
     var menu by remember { mutableStateOf<JSONObject?>(null) }
+    val clip = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    val copy = { label: String, text: String ->
+        menu = null
+        scope.launch { clip.setClipEntry(ClipEntry(android.content.ClipData.newPlainText(label, text))) }
+        vm.snack = "Copied"
+    }
     val scroll = rememberScrollState()
     LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
     if (vm.watches.isEmpty()) return Empty("No watches", "Timers and what seimei waits for show here")
@@ -235,17 +244,36 @@ fun WatchesTab(vm: Seimei) {
     }
     menu?.let { w ->
         Sheet({ menu = null }, w.str("title")) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(16.dp)).clickable {
-                menu = null
-                vm.removeWatch(w.str("id"))
-            }.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.trash, null, Modifier.size(22.dp), tint = LocalExtra.current.text2)
-                Spacer(Modifier.width(16.dp))
-                Column {
-                    Text("Remove", fontSize = 16.sp)
-                    Text("seimei hears that you removed it", fontSize = 13.sp, color = LocalExtra.current.text3)
+            // A webhook's URL and secret: only this page shows the secret, never seimei.
+            w.optJSONObject("hook")?.takeIf { it.str("secret").isNotEmpty() }?.let { h ->
+                val url = vm.prefs.server.trimEnd('/') + h.str("path")
+                val secret = h.str("secret")
+                if (h.str("auth") == "token") {
+                    WatchOpt(Icons.copy, "Copy URL", "send the secret as Authorization: Bearer") { copy("URL", url) }
+                    WatchOpt(Icons.copy, "Copy secret", "the bearer token") { copy("secret", secret) }
+                    WatchOpt(Icons.copy, "Copy URL with token", "for a sender that cannot set a header") { copy("URL", "$url?token=$secret") }
+                } else {
+                    WatchOpt(Icons.copy, "Copy URL", "the payload URL, with content type JSON") { copy("URL", url) }
+                    WatchOpt(Icons.copy, "Copy secret", "the sender signs each delivery with it") { copy("secret", secret) }
                 }
             }
+            WatchOpt(Icons.trash, "Remove", "seimei hears that you removed it") {
+                menu = null
+                vm.removeWatch(w.str("id"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchOpt(icon: ImageVector, label: String, hint: String, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(16.dp)).clickable(onClick = onClick).padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, Modifier.size(22.dp), tint = LocalExtra.current.text2)
+        Spacer(Modifier.width(16.dp))
+        Column {
+            Text(label, fontSize = 16.sp)
+            Text(hint, fontSize = 13.sp, color = LocalExtra.current.text3)
         }
     }
 }
@@ -270,7 +298,7 @@ private fun WatchRow(w: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(w.str("title"), Modifier.weight(1f), fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                // A timer shows when it rings; a command and a reboot note how long ago they were set, a poll when it last ran; a ping has no time of its own
+                // A timer shows when it rings; a command and a reboot note how long ago they were set, a poll when it last ran, a webhook its last delivery; a ping has no time of its own
                 val time = if (g == "time") due(at) else if (at > 0 && g != "ping") short(at) else ""
                 if (time.isNotEmpty()) Text(time, Modifier.padding(start = 8.dp), fontSize = 12.sp, color = x.text3)
             }

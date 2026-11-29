@@ -71,9 +71,10 @@ fn bad_request() -> Response {
     text(StatusCode::BAD_REQUEST, "400: Bad Request")
 }
 
-/// Request body caps: before login, for a message with pictures, and for the rest.
+/// Request body caps: before login, for a message with pictures, for a webhook delivery, and for the rest.
 const PUBLIC_BODY: usize = 64 << 10;
 const SEND_BODY: usize = 40 << 20;
+const HOOK_BODY: usize = 256 << 10;
 const BODY: usize = 1 << 20;
 
 /// Everything else needs a session. The page at / decides between the app and the login screen itself.
@@ -433,6 +434,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/threads/{id}/shikigami", post(threads::shikigami))
         .route("/api/watches", get(threads::watches))
         .route("/api/watches/{id}/remove", post(threads::watch_remove))
+        .route("/hooks/{id}", post(hook))
         .route("/api/gallery", get(threads::gallery))
         .route("/api/sessions/{pid}/adopt", post(session_adopt))
         .route("/api/sessions/{pid}", get(session))
@@ -502,9 +504,12 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     }
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
     let key = (method.as_str(), path.as_str());
+    // A webhook delivery comes from a sender outside with its own proof, which its watch rule checks.
+    let hook = method == Method::POST && path.starts_with("/hooks/");
     // Never trust the peer address: cloudflared connects from localhost too.
     let public = PUBLIC.contains(&key)
         || DEVICE_PUBLIC.contains(&key)
+        || hook
         || (method == Method::GET && path.starts_with("/static/"));
     if let Some(auth) = &app.auth
         && !public
@@ -516,7 +521,7 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     if method == Method::POST {
         let declared: usize =
             req.headers().get(header::CONTENT_LENGTH).and_then(|h| h.to_str().ok()?.parse().ok()).unwrap_or(0);
-        if public && declared > PUBLIC_BODY {
+        if public && declared > if hook { HOOK_BODY } else { PUBLIC_BODY } {
             return text(StatusCode::PAYLOAD_TOO_LARGE, "too large");
         }
         // A bearer token is never sent on its own, so the app's calls need no Origin; cookies do.
@@ -528,12 +533,15 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
             _ => "application/json",
         };
         let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
-        if (!app_call && !app.origins.contains(origin)) || content_type(req.headers()) != body_type {
+        let checked = (app_call || app.origins.contains(origin)) && content_type(req.headers()) == body_type;
+        if !hook && !checked {
             return text(StatusCode::FORBIDDEN, "forbidden");
         }
         // Body caps that also hold for chunked bodies. Uploads cap their own stream.
         if path != "/api/upload" {
-            let cap = if public {
+            let cap = if hook {
+                HOOK_BODY
+            } else if public {
                 PUBLIC_BODY
             } else if path == "/api/send" {
                 SEND_BODY
@@ -561,6 +569,21 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         h.insert("strict-transport-security", HeaderValue::from_static("max-age=31536000"));
     }
     resp
+}
+
+/// A webhook delivery: its watch rule checks the signature or token, and fires.
+async fn hook(
+    State(app): Shared,
+    UrlPath(id): UrlPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let headers: Vec<(String, String)> =
+        headers.iter().filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string()))).collect();
+    let d = seimei_core::hooks::Delivery { headers: &headers, token: q.get("token").map(String::as_str), body: &body };
+    let (status, said) = app.watches.delivery(&id, &d, now());
+    text(StatusCode::from_u16(status).unwrap_or(StatusCode::OK), said)
 }
 
 /// The JSON object of a request body; anything else is a 400.
