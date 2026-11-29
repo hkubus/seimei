@@ -1,0 +1,70 @@
+/* Catppuccin Mocha, like the server's page; Latte when the system is light. */
+:root {
+  color-scheme: dark;
+  --surface: #1e1e2e;
+  --container: #313244;
+  --outline: #6c7086;
+  --text: #cdd6f4;
+  --text-2: #a6adc8;
+  --primary: #cba6f7;
+  --on-primary: #2d1b47;
+  --error: #f38ba8;
+  --note: #fab387;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --surface: #eff1f5;
+    --container: #e6e9ef;
+    --outline: #9ca0b0;
+    --text: #4c4f69;
+    --text-2: #6c6f85;
+    --primary: #8839ef;
+    --on-primary: #ffffff;
+    --error: #d20f39;
+    --note: #fe640b;
+  }
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  background: var(--surface);
+  color: var(--text);
+  font: 15px/1.5 system-ui, sans-serif;
+}
+main { width: min(440px, 100% - 32px); padding: 24px 0; }
+h1 { margin: 0 0 16px; font-size: 28px; font-weight: 500; }
+form { display: grid; gap: 14px; }
+form p { margin: 0; }
+label { display: grid; gap: 4px; color: var(--text-2); font-size: 13px; }
+input {
+  padding: 10px 12px;
+  border: 1px solid var(--outline);
+  border-radius: 8px;
+  background: var(--container);
+  color: var(--text);
+  font: inherit;
+}
+input:focus { outline: 2px solid var(--primary); outline-offset: -1px; border-color: transparent; }
+button {
+  justify-self: start;
+  padding: 10px 24px;
+  border: 0;
+  border-radius: 20px;
+  background: var(--primary);
+  color: var(--on-primary);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+button:disabled { opacity: .6; cursor: default; }
+code { font-family: ui-monospace, monospace; }
+.hint { color: var(--text-2); font-size: 13px; }
+.error { color: var(--error); }
+.note { color: var(--note); }

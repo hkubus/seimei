@@ -1,20 +1,23 @@
 # Security model
 
-Only a logged-in browser or a paired phone reaches seimei, and its agents run as the user under their harness's own permissions. In bypass mode the cards limit mistakes, not a determined agent.
+Only a logged-in browser, a paired phone or a paired desktop app reaches seimei, and its agents run as the user under their harness's own permissions. In bypass mode the cards limit mistakes, not a determined agent.
 
 ## Who can reach seimei
 
 seimei listens on 127.0.0.1 only, and serves only the Host names of its configured origin and localhost. Every route needs a session, except the login routes, the first-run check, the push stream and the page's service worker.
 
-The service worker is `/sw.js`, and it holds no data. There are two kinds of session:
+The service worker is `/sw.js`, and it holds no data. There are three kinds of session:
 
 - **Browsers:** a 30-day `__Host-` cookie after the password or a passkey. The cookie is Lax, HttpOnly and Secure.
 - **Phones:** a 12-hour bearer token after the phone signs a challenge with a key in its keystore. The fingerprint unlocks the key, and the token lives only in the app's memory.
+- **Desktop apps:** a 12-hour bearer token after the app signs a challenge with its device key. The key is a file in the app's local data folder, mode 0600 on macOS and Linux, so whoever can read the user's files on that computer can log in as it until it is unpaired.
+
+A desktop app only connects out: seimei never opens a connection to a computer. An unpair or `seimei lockdown` cuts the computer plugin's socket within 15 seconds, since seimei checks its login that often.
 
 POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB.
 
 - **Password:** scrypt with N=2^17, r=8 and p=1, checked one at a time. After 5 failures a global lockout starts, doubling up to 15 minutes. Passkeys and phones are not throttled, so a guesser cannot lock the owner out.
-- **New passkeys and phones:** adding one needs a browser login from the last 10 minutes, and a phone session cannot add either. Each addition sends an urgent push that names the device.
+- **New passkeys and phones:** adding one needs a browser login from the last 10 minutes, and a paired app's session cannot add either. Each addition sends an urgent push that names the device.
 - **Unpairing:** a browser login may unpair any phone or computer. A paired app may unpair only itself, with its token as a bearer header or as the page's cookie.
 - **Recovery:** `seimei lockdown` on the server ends every session, removes every passkey and unpairs every phone and computer. `seimei passwd` ends every session too.
 

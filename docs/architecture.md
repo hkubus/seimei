@@ -1,6 +1,6 @@
 # Architecture
 
-seimei is one Rust binary that runs a permanent Claude Code session, the dispatcher, with worker sessions, the shikigami, next to it. The web page and the Android app reach it over HTTPS in front of its port on 127.0.0.1, see [reach.md](reach.md).
+seimei is one Rust binary that runs a permanent Claude Code session, the dispatcher, with worker sessions, the shikigami, next to it. The web page, the Android app and the desktop app reach it over HTTPS in front of its port on 127.0.0.1, see [reach.md](reach.md).
 
 ```
 phone app / web page ──https──> proxy ──> 127.0.0.1:8417  seimei
@@ -8,7 +8,7 @@ phone app / web page ──https──> proxy ──> 127.0.0.1:8417  seimei
             ┌──────────────────────────────────┼──────────────────────────────┐
             │ server (HTTP, SSE, the web page) │ events.rs (append-only log)  │
             │ auth.rs (password, passkeys,     │ push.rs (FCM, Web Push,      │
-            │   paired phones)                 │   background stream)         │
+            │   paired phones and computers)   │   background stream)         │
             ├──────────────────────────────────┴──────────────────────────────┤
             │ dispatcher.rs: one session on Claude Code, ACP or Codex         │
             │ workers/:      the shikigami (Claude Code, ACP or Codex)        │
@@ -220,6 +220,7 @@ The binary, the server and the clients:
 - `crates/seimei/src`: `main.rs` for startup and the account commands, `lib.rs` for the list of built-in plugins, `setup.rs` and `update.rs`.
 - `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
 - `android/`: the app, with the same screens in Compose. `Dictate.kt` is the mic.
+- `desktop/`: the desktop app in Tauri, a workspace of its own. It pairs like a phone, shows the web page, and answers the computer plugin's requests.
 
 ## Tests
 

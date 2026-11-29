@@ -1,0 +1,4 @@
+{
+ "about": "A device login, byte for byte: a throwaway P-256 key (PKCS#8 PEM, made for this file only), its SPKI DER, a nonce and the RFC 6979 ECDSA SHA-256 signature over \"seimei device login\\n\" + nonce, DER; base64url without padding. The desktop app must make exactly this signature and the server must accept it.",
+ "login": {"pem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgC+esvS4ajLZZ33nz\nKC7OKyP3QDFbIJghXiTUIta83n2hRANCAAQU3tq1UZ450ePj2NpnyrgnfnfLqYcK\nAKkGr0RpXzbRbOwaOk0b8LvNkoGBXPowOD4a6N0cQmO9e04eUdeNC9jB\n-----END PRIVATE KEY-----\n", "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEFN7atVGeOdHj49jaZ8q4J353y6mHCgCpBq9EaV820WzsGjpNG_C7zZKBgVz6MDg-GujdHEJjvXtOHlHXjQvYwQ", "nonce": "Zm9yIHRoZSBzaGFyZWQgZGV2aWNlIGxvZ2luIHRlc3Q", "signature": "MEUCICIvwtYUg4wnnyfYecUZ_V8DSx19OVMmdS4Fng3wLLxbAiEAk2y3JdhjkV_C__DnimG97qUqQDG_fEVL69yuwEFWbxY"}
+}

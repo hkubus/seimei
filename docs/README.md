@@ -3,7 +3,7 @@
 Start with [install.md](install.md), then [reach.md](reach.md) to bring seimei to the phone. Read [security.md](security.md) before you pick a permission mode.
 
 - [architecture.md](architecture.md): what runs where, sessions, events, cards, files, the code map and the tests.
-- [install.md](install.md): requirements, install from a release or from source, the phone app, removal.
+- [install.md](install.md): requirements, install from a release or from source, the phone app, the desktop app, removal.
 - [reach.md](reach.md): HTTPS in front of seimei with Tailscale, a Cloudflare tunnel or a reverse proxy.
 - [config.md](config.md): every key of `config.toml`, permission modes, denied paths, the command line, the kitty bridge and the environment.
 - [security.md](security.md): who can reach seimei, what the agents can do, the cards, and the limits of bypass mode.

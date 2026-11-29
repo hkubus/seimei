@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The local pairing page may call pair and status. Never add remote URLs here: the server's own page runs in the same window and must get no IPC.",
+  "windows": ["main"],
+  "permissions": ["allow-pair", "allow-status"]
+}

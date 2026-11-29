@@ -1,6 +1,6 @@
 # seimei
 
-seimei runs Claude Code for you on your own Linux machine and puts it on your phone. One permanent Claude Code session, the dispatcher, takes your messages from a web page or the Android app, starts worker sessions (shikigami) for the jobs, keeps a task board, and asks you when something needs a decision: a permission card, a question, a finished report. You answer from the phone; the work stays on your machine.
+seimei runs Claude Code for you on your own Linux machine and puts it on your phone. One permanent Claude Code session, the dispatcher, takes your messages from a web page, the Android app or the desktop app, starts worker sessions (shikigami) for the jobs, keeps a task board, and asks you when something needs a decision: a permission card, a question, a finished report. You answer from the phone; the work stays on your machine.
 
 ## What you need
 
