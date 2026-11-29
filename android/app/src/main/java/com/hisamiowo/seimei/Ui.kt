@@ -535,9 +535,9 @@ fun status(vm: Seimei): Status = when {
     else -> Status("idle", "")
 }
 
-val TABS = listOf("chat", "search", "threads", "agents", "watches", "files", "memory", "usage", "settings")
+val TABS = listOf("chat", "search", "threads", "agents", "watches", "files", "usage", "settings")
 val TITLES = mapOf("chat" to "seimei", "search" to "Search", "threads" to "Side threads", "agents" to "Agents", "watches" to "Watches",
-    "files" to "Files", "memory" to "Memory", "usage" to "Usage", "settings" to "Settings")
+    "files" to "Files", "usage" to "Usage", "settings" to "Settings")
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
@@ -625,7 +625,6 @@ fun AppScreen(vm: Seimei) {
                     "agents" -> AgentsTab(vm)
                     "watches" -> WatchesTab(vm)
                     "files" -> FilesTab(vm)
-                    "memory" -> MemoryTab(vm)
                     "usage" -> UsageTab(vm)
                     "settings" -> SettingsTab(vm)
                 }

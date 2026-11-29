@@ -61,7 +61,6 @@ macro_rules! attempt {
     };
 }
 
-mod memory;
 mod threads;
 
 /// Resolves once `App::shutdown_streams` fires, dropping the `!Send` watch guard immediately.
@@ -132,8 +131,6 @@ pub struct App {
     pub voice: Option<Arc<seimei_core::voice::Voice>>,
     /// The watch's adb relay (docs/watch-adb.md): adb's connections waiting for their watch.
     pub adb: adb::Relay,
-    /// notes.md and style.md under git; None without git.
-    pub memory: Arc<seimei_core::memory::Memory>,
     /// Signals open WebSocket streams to close on graceful server shutdown.
     shutdown: tokio::sync::watch::Sender<bool>,
     /// The secrets the user gave on a card (docs/security.md).
@@ -297,7 +294,6 @@ impl App {
             asr,
             voice,
             adb: Default::default(),
-            memory: Arc::new(seimei_core::memory::Memory::open(state)),
             shutdown: tokio::sync::watch::channel(false).0,
             secrets,
         })
@@ -428,10 +424,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/history", get(history))
         .route("/api/search", get(search))
         .route("/api/export", get(export))
-        .route("/api/memory", get(memory::files))
-        .route("/api/memory/log", get(memory::log))
-        .route("/api/memory/diff/{id}", get(memory::diff))
-        .route("/api/memory/restore", post(memory::restore))
         .route("/api/stream", get(stream))
         .route("/api/auth/me", get(me))
         .route("/api/app", get(app_info))

@@ -1,4 +1,4 @@
-// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei and search, side threads, agents, watches, files and memory; usage and settings at its foot.
+// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei and search, side threads, agents, watches, files; usage and settings at its foot.
 import { $, S, hooks, el, svg, fmtPct, short, when } from './util.js';
 import { fromWorker, fromSession, tile, pageOpen } from './agents.js';
 import { THR } from './threads.js';
@@ -6,7 +6,6 @@ import { WATCH_ICON, due, loadWatches } from './pages.js';
 import { tone } from './usage.js';
 import { sheetOpen } from './sheet.js';
 import { SEARCH } from './search.js';
-import { MEMORY } from './memory.js';
 
 const wrap = $('drawer');
 const panel = $('drawer-nav');
@@ -135,7 +134,6 @@ function ensureUI() {
   const hdWatches = head('Watches', () => nav.go('watches'));
   const search = item(svg(SEARCH, 22), 'Search', { run: () => nav.go('search') });
   const files = item(svg(FILES, 22), 'Files', { run: () => nav.go('files') });
-  const memory = item(svg(MEMORY, 22), 'Memory', { run: () => nav.go('memory') });
 
   const uRing = usageRing(0);
   const uFill = uRing.querySelector('.f');
@@ -145,7 +143,7 @@ function ensureUI() {
   const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
   foot.replaceChildren(usage, settings);
 
-  ui = { seimei, search, hrs, hdThreads, darch, hdAgents, hdWatches, files, memory, usage, uFill, uTime, settings };
+  ui = { seimei, search, hrs, hdThreads, darch, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
   return ui;
 }
 
@@ -231,8 +229,7 @@ export function renderDrawer() {
   for (const k of [...watchNodes.keys()]) if (!liveWatches.has(k)) watchNodes.delete(k);
   parts.push(d.hrs[3]);
   setOn(d.files, tab === 'files');
-  setOn(d.memory, tab === 'memory');
-  parts.push(d.files, d.memory);
+  parts.push(d.files);
   syncChildren(list, parts);
 
   const w = S.usage?.windows?.five_hour;

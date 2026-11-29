@@ -17,7 +17,6 @@ mod fake_queue;
 mod interim;
 mod live_acp;
 mod live_dispatcher;
-mod memory;
 mod orch_tools;
 mod plugin;
 mod relay;

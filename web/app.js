@@ -5,7 +5,6 @@ import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAge
 import { setThreads, showThreads, renderThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
 import { showWatches, showFiles } from './pages.js';
 import { showSearch } from './search.js';
-import { showMemory } from './memory.js';
 import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';
 import { setUsage, renderUsage } from './usage.js';
 import { setTasks, loadTasks, tasksArchOpen, closeTasksArch } from './tasks.js';
@@ -26,10 +25,10 @@ const saveChat = () => keep.later('chat', () => ({ events: raw.slice(-KEEP_CHAT)
 // ---------- pages ----------
 
 // The drawer's destinations; chat is home.
-const TABS = ['chat', 'search', 'threads', 'agents', 'watches', 'files', 'memory', 'usage', 'settings'];
-const TITLES = { chat: 'seimei', search: 'Search', threads: 'Side threads', agents: 'Agents', watches: 'Watches', files: 'Files', memory: 'Memory', usage: 'Usage', settings: 'Settings' };
+const TABS = ['chat', 'search', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
+const TITLES = { chat: 'seimei', search: 'Search', threads: 'Side threads', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
 const pages = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t)]));
-const SHOW = { search: showSearch, threads: showThreads, agents: showAgents, watches: showWatches, files: showFiles, memory: showMemory, usage: renderUsage };
+const SHOW = { search: showSearch, threads: showThreads, agents: showAgents, watches: showWatches, files: showFiles, usage: renderUsage };
 
 function show(tab) {
   if (!TABS.includes(tab)) tab = 'chat';

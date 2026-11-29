@@ -634,19 +634,6 @@ fn main() {
         });
         tokio::spawn(push.run());
         tokio::spawn(app.uploads.clone().run());
-        // Edits by hand, or by anyone but the dispatcher's turns, get a version within a minute.
-        let (m, d) = (app.memory.clone(), app.dispatcher.clone());
-        tokio::spawn(async move {
-            let minute = Duration::from_secs(60);
-            let mut every = tokio::time::interval_at(tokio::time::Instant::now() + minute, minute);
-            loop {
-                every.tick().await;
-                if !d.busy() {
-                    let m = m.clone();
-                    let _ = tokio::task::spawn_blocking(move || m.commit("Changed between turns")).await;
-                }
-            }
-        });
         // Release startup churn right away, again once boot tasks settle, and every minute while idle.
         seimei_core::util::trim_heap();
         let (trim_d, trim_pool, trim_cost, trim_asr) =
@@ -700,7 +687,6 @@ async fn wait_http_ready(addr: std::net::SocketAddr) -> bool {
 }
 
 /// What the dispatcher reads from the rest at the start of a turn: where the task board and the shikigami disagree, and after a compaction the open board items and the shikigami at work.
-/// At a turn's end, memory keeps a version of what it changed.
 fn wire(app: &Arc<seimei_server::App>) {
     let a = app.clone();
     let _ = app.dispatcher.drift.set(Box::new(move || {
@@ -714,11 +700,6 @@ fn wire(app: &Arc<seimei_server::App>) {
         let at = seimei_core::util::now();
         let lines: Vec<String> = [board.drift(&workers, at), board.stale_note(at)].into_iter().flatten().collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
-    }));
-    let (m, events) = (app.memory.clone(), app.events.clone());
-    let _ = app.dispatcher.turn_ended.set(Box::new(move || {
-        let (m, events) = (m.clone(), events.clone());
-        tokio::task::spawn_blocking(move || m.after_turn(&events));
     }));
     let a = app.clone();
     let _ = app.dispatcher.recall.set(Box::new(move || {
