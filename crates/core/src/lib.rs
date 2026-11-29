@@ -30,6 +30,7 @@ pub mod push;
 pub mod recall;
 pub mod report;
 pub mod search;
+pub mod secrets;
 pub mod sessions;
 pub mod style;
 pub mod tasks;

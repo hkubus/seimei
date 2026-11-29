@@ -21,6 +21,7 @@ mod memory;
 mod plugin;
 mod relay;
 mod search;
+mod secrets;
 mod seimei_tools;
 mod setup;
 mod share;

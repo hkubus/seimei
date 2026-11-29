@@ -31,6 +31,7 @@ use seimei_core::events::{Event, EventLog};
 use seimei_core::files::{Files, MAX_MODEL_BYTES};
 use seimei_core::metrics::WorkerEvents;
 use seimei_core::push::{self as push_mod, Push};
+use seimei_core::secrets::{Refused, Secrets};
 use seimei_core::sessions::{self, Live, Watcher};
 use seimei_core::tasks::{self, Board};
 use seimei_core::terminal;
@@ -129,6 +130,8 @@ pub struct App {
     pub adb: adb::Relay,
     /// notes.md and style.md under git; None without git.
     pub memory: Arc<seimei_core::memory::Memory>,
+    /// The secrets the user gave on a card (docs/security.md).
+    pub secrets: Arc<Secrets>,
 }
 
 /// What the server is built from.
@@ -201,7 +204,9 @@ impl App {
         let watches = Arc::new(Watches::new(&state.join("watches.json"), push.clone(), tell));
         let _ = watches.plugins.set(pool.plugins.clone());
         let line = Arc::new(seimei_core::voice::Line::default());
+        let secrets = Arc::new(Secrets::new(state, events.clone(), approvals.clone()));
         let tools = Arc::new(Tools {
+            secrets: secrets.clone(),
             line: line.clone(),
             adopter: adopter.clone(),
             watches: watches.clone(),
@@ -282,6 +287,7 @@ impl App {
             voice,
             adb: Default::default(),
             memory: Arc::new(seimei_core::memory::Memory::open(state)),
+            secrets,
         })
     }
 
@@ -417,6 +423,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/send", post(send))
         .route("/api/interrupt", post(interrupt))
         .route("/api/approvals/{aid}", post(decide))
+        .route("/api/approvals/{aid}/secret", post(secret_give))
+        .route("/api/secrets", get(secrets_list))
+        .route("/api/secrets/{name}/delete", post(secret_delete))
         .route("/api/usage", get(usage_view))
         .route("/api/cost", get(cost_view))
         .route("/api/metrics", get(metrics_view))
@@ -939,12 +948,17 @@ async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) ->
     ok(json!({"hits": hits, "more": more}))
 }
 
+/// A request another site started, by its Sec-Fetch-Site. The app sends none.
+fn other_site(headers: &HeaderMap) -> bool {
+    let site = headers.get("sec-fetch-site").map(|v| v.to_str().unwrap_or(""));
+    site.is_some_and(|s| s != "same-origin" && s != "none")
+}
+
 /// Data export (docs/security.md): the history and lists as gzipped JSON Lines, secrets hidden, streamed as it is written.
 /// The chat notes which device took it.
 async fn export(State(app): Shared, method: Method, headers: HeaderMap) -> Response {
-    // A GET that writes to the chat: no other site may start it. The app sends no Sec-Fetch-Site.
-    let site = headers.get("sec-fetch-site").map(|v| v.to_str().unwrap_or(""));
-    if site.is_some_and(|s| s != "same-origin" && s != "none") {
+    // A GET that writes to the chat: no other site may start it.
+    if other_site(&headers) {
         return json_status(StatusCode::FORBIDDEN, json!({"error": "An export starts on seimei's own page"}));
     }
     let name = format!("seimei-export-{}.jsonl.gz", seimei_core::util::local_time(now(), "%Y-%m-%d"));
@@ -1486,10 +1500,48 @@ async fn decide(State(app): Shared, UrlPath(aid): UrlPath<String>, bytes: Bytes)
     let option =
         Some(seimei_core::util::chars(&as_text(&b["option"]), 40)).filter(|o| !o.is_empty() && b["option"] != false);
     let note = Some(seimei_core::util::chars(as_text(&b["note"]).trim(), 2000)).filter(|n| !n.is_empty());
+    // A secret card is given its value on its own POST: here it can only be refused.
+    if approve && app.secrets.is_open(&aid) {
+        return text(StatusCode::BAD_REQUEST, "a secret card takes its value");
+    }
     if !app.approvals.decide(&aid, approve, option, note) {
         return text(StatusCode::CONFLICT, "already answered or expired");
     }
     ok(json!({"ok": true}))
+}
+
+/// A secret card's value, in a POST of its own: it never goes through the event stream, a card's event or the log.
+async fn secret_give(State(app): Shared, UrlPath(aid): UrlPath<String>, headers: HeaderMap, bytes: Bytes) -> Response {
+    if other_site(&headers) {
+        return text(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let b = attempt!(body(&bytes));
+    let Some(value) = b["value"].as_str() else { return bad_request() };
+    let by = requester(&app, &headers).unwrap_or_default();
+    match app.secrets.give(&aid, value, &by) {
+        Ok(()) => ok(json!({"ok": true})),
+        Err(Refused::Gone) => text(StatusCode::CONFLICT, "already answered or expired"),
+        Err(Refused::Bad(why)) => json_status(StatusCode::BAD_REQUEST, json!({"error": why})),
+        Err(Refused::Failed(why)) => json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": why})),
+    }
+}
+
+/// Settings' list of secrets: names, labels, when and from where; never a value.
+async fn secrets_list(State(app): Shared) -> Response {
+    ok(json!({"secrets": app.secrets.list()}))
+}
+
+/// Settings' Delete: the secret's file goes, and the chat notes it.
+async fn secret_delete(State(app): Shared, UrlPath(name): UrlPath<String>, headers: HeaderMap) -> Response {
+    if other_site(&headers) {
+        return text(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let by = requester(&app, &headers).unwrap_or_default();
+    match app.secrets.delete(&name, &by) {
+        Ok(true) => ok(json!({"ok": true})),
+        Ok(false) => text(StatusCode::NOT_FOUND, "404: Not Found"),
+        Err(e) => json_status(StatusCode::BAD_REQUEST, json!({"error": e})),
+    }
 }
 
 /// What a session or shikigami gets for the user's files after their text; the chat shows chips instead.

@@ -151,6 +151,15 @@ url = "http://homeassistant.local:8123"
 
 Make the token in Home Assistant under your profile, Security, Long-lived access tokens, and save it in the token file. [security.md](security.md#plugin-tokens) says which user to make it on. A missing url or token keeps the plugin off, and seimei's log says why.
 
+Or let seimei ask for it: tell seimei to set up Home Assistant, and it asks for the token on a secret card. You paste it on the card, never in the chat, and seimei saves it in its data folder. Then point the plugin at that file:
+
+```toml
+[plugins.homeassistant]
+token_file = "~/.local/share/seimei/secrets/ha_token"
+```
+
+Any `*_file` setting can point at a secret this way. The file holds the value with no trailing line break, and Delete under Secrets in Settings removes it. [security.md](security.md#secrets-the-user-gives) has the details.
+
 For an `https://` server with a certificate of its own, such as a self-signed one, set `ca_file` to a PEM file with that certificate or the CA that signed it. The plugin trusts it beside the system's certificates.
 
 - `ha_states` lists entities by domain or search, `ha_entity` reads one with its attributes, and `ha_history` shows how states changed.
