@@ -344,6 +344,7 @@ fun SettingsTab(vm: Seimei) {
         if (Delivery.available) add(Triple("Notifications", Icons.bell) { vm.pushTest = null; notifications = true })
         add(Triple("Theme", Icons.palette) { themes = true })
         add(Triple("Activity log", Icons.shield) { audit = true })
+        add(Triple(if (vm.exporting) "Exporting data" else "Export data", Icons.download) { vm.exportData() })
         add(Triple("Log out", Icons.logout) { vm.logOut() })
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 24.dp)) {

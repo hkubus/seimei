@@ -1933,6 +1933,7 @@ name = "seimei"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "flate2",
  "futures-util",
  "libc",
  "mimalloc",
@@ -2045,6 +2046,7 @@ name = "seimei-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "flate2",
  "futures-util",
  "openssl",
  "percent-encoding",

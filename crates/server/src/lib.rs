@@ -385,6 +385,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/hello", get(hello))
         .route("/api/history", get(history))
         .route("/api/search", get(search))
+        .route("/api/export", get(export))
         .route("/api/stream", get(stream))
         .route("/api/auth/me", get(me))
         .route("/api/app", get(app_info))
@@ -898,6 +899,99 @@ async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) ->
     .await
     .unwrap_or_default();
     ok(json!({"hits": hits, "more": more}))
+}
+
+/// Data export (docs/security.md): the history and lists as gzipped JSON Lines, secrets hidden, streamed as it is written.
+/// The chat notes which device took it.
+async fn export(State(app): Shared, method: Method, headers: HeaderMap) -> Response {
+    // A GET that writes to the chat: no other site may start it. The app sends no Sec-Fetch-Site.
+    let site = headers.get("sec-fetch-site").map(|v| v.to_str().unwrap_or(""));
+    if site.is_some_and(|s| s != "same-origin" && s != "none") {
+        return json_status(StatusCode::FORBIDDEN, json!({"error": "An export starts on seimei's own page"}));
+    }
+    let name = format!("seimei-export-{}.jsonl.gz", seimei_core::util::local_time(now(), "%Y-%m-%d"));
+    let head = [
+        (header::CONTENT_TYPE, "application/gzip".to_string()),
+        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+        (header::CACHE_CONTROL, "no-store".to_string()),
+    ];
+    if method == Method::HEAD {
+        return head.into_response();
+    }
+    let state = app.pool.state().to_path_buf();
+    let mut secrets = match seimei_core::export::secrets_here(&state) {
+        Ok(s) => s,
+        Err(e) => return json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e})),
+    };
+    secrets.extend(app.pool.plugins.tokens());
+    let deny = app.pool.denied();
+    let text = match requester(&app, &headers) {
+        Some(who) => format!("Your data was exported from {who}."),
+        None => "Your data was exported.".into(),
+    };
+    app.events.add(json!({"type": "system", "level": "warn", "text": text}));
+    let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(16);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let chunks = std::io::BufWriter::with_capacity(1 << 16, Chunks(tx.clone()));
+        let mut gz = flate2::write::GzEncoder::new(chunks, flate2::Compression::default());
+        let done = seimei_core::export::write(&state, &deny, &secrets, &mut gz).and_then(|_| gz.finish()?.flush());
+        // A failure ends the download with an error, so the file is not taken for whole.
+        if let Err(e) = done {
+            let _ = tx.blocking_send(Err(e));
+        }
+    });
+    (head, Body::from_stream(ReceiverStream::new(rx))).into_response()
+}
+
+/// What the export writes, handed to the response a chunk at a time.
+struct Chunks(mpsc::Sender<std::io::Result<Bytes>>);
+
+impl std::io::Write for Chunks {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let gone = |_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the download stopped");
+        self.0.blocking_send(Ok(Bytes::copy_from_slice(buf))).map_err(gone)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Who a request comes from, for a note in the chat: a paired phone by name, or a browser; None with no login.
+fn requester(app: &App, headers: &HeaderMap) -> Option<String> {
+    let s = app.auth.as_ref()?.current(headers)?;
+    let Some(id) = s.device else { return Some(browser(&s.agent).unwrap_or_else(|| "a browser".into())) };
+    let named = auth(app).devices().into_iter().find(|d| d["id"] == json!(id));
+    Some(format!("the phone {}", named.and_then(|d| d["name"].as_str().map(String::from)).unwrap_or(id)))
+}
+
+/// A browser's name and system from its user agent: "Firefox on Linux".
+fn browser(ua: &str) -> Option<String> {
+    let pick = |list: &[(&str, &'static str)]| list.iter().find(|(m, _)| ua.contains(m)).map(|(_, n)| *n);
+    let name = pick(&[
+        ("Edg/", "Edge"),
+        ("OPR/", "Opera"),
+        ("Firefox/", "Firefox"),
+        ("Chrome/", "Chrome"),
+        ("Safari/", "Safari"),
+    ]);
+    let os = pick(&[
+        ("Android", "Android"),
+        ("iPhone", "iOS"),
+        ("iPad", "iPadOS"),
+        ("Windows", "Windows"),
+        ("Mac OS", "macOS"),
+        ("CrOS", "ChromeOS"),
+        ("Linux", "Linux"),
+    ]);
+    match (name, os) {
+        (Some(n), Some(o)) => Some(format!("{n} on {o}")),
+        (Some(n), None) => Some(n.into()),
+        (None, Some(o)) => Some(format!("a browser on {o}")),
+        (None, None) => None,
+    }
 }
 
 fn sse(ev: &Value) -> Bytes {

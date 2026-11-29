@@ -1,7 +1,7 @@
 //! Small helpers: JSON state files, time, tokens and encodings.
 
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -110,6 +110,16 @@ pub fn save_json(path: &Path, data: &impl Serialize) {
     if let Err(e) = write_json(path, data) {
         eprintln!("seimei: saving {}: {e}", path.display());
     }
+}
+
+/// Opens a file to read only if it is plain: not a link of either kind, a FIFO or a device, checked on the open file itself.
+pub fn open_plain(path: &Path) -> std::io::Result<std::fs::File> {
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let m = f.metadata()?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(std::io::Error::other("not a plain file"));
+    }
+    Ok(f)
 }
 
 /// When a file last changed, as a unix time; 0 when it cannot be read.

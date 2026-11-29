@@ -1,4 +1,4 @@
-// Settings: fingerprint login, the phone app and its pairing, this browser's notifications, the theme, the activity log, and logging out.
+// Settings: fingerprint login, the phone app and its pairing, this browser's notifications, the theme, the activity log, the data export, and logging out.
 import { deviceName, register, supported } from './passkey.js';
 import { $, el, svg, clock, dayLabel, when, post, getJSON, toLogin, snack, ask } from './util.js';
 import { main, toBottom } from './chat.js';
@@ -31,6 +31,7 @@ const ICONS = {
   notify: 'M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16zM10 20.5a2 2 0 0 0 4 0',
   theme: 'M12 21a9 9 0 1 1 0-18c4.97 0 9 3.58 9 8 0 2.76-2.24 4-4.5 4H15a2 2 0 0 0-1.5 3.3A1.6 1.6 0 0 1 12 21zM7.5 11.5v.01M10 7.5v.01M14.5 7.5v.01M17 11v.01',
   audit: 'M12 3 4.5 6v5.5c0 4.4 3.1 8.2 7.5 9.5 4.4-1.3 7.5-5.1 7.5-9.5V6L12 3zM9 12h6M9 15.5h4',
+  export: 'M12 4v11M7 10.5l5 5 5-5M5 19.5h14',
   logout: 'M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11',
 };
 
@@ -48,9 +49,17 @@ export function renderSettings() {
   if (auth && supported()) rows.push(row('passkey', 'Add fingerprint login', addPasskey));
   if (auth) rows.push(row('phone', 'Phone app', openPhones));
   if (auth && canPush()) rows.push(row('notify', 'Notifications', openNotifications));
-  rows.push(row('theme', 'Theme', openThemes), row('audit', 'Activity log', openAudit));
+  rows.push(row('theme', 'Theme', openThemes), row('audit', 'Activity log', openAudit), row('export', 'Export data', exportData));
   if (auth) rows.push(row('logout', 'Log out', () => post('api/auth/logout', {}).finally(toLogin)));
   $('settings').replaceChildren(...rows);
+}
+
+// The server names the file (seimei-export-<date>.jsonl.gz) and leaves a note in the chat.
+function exportData() {
+  const a = el('a');
+  a.href = 'api/export';
+  a.setAttribute('download', '');
+  a.click();
 }
 
 async function addPasskey() {

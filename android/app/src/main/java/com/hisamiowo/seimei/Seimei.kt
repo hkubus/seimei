@@ -1943,6 +1943,43 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
+    /** The data export is on its way into Downloads/seimei. */
+    var exporting by mutableStateOf(false)
+        private set
+
+    /** Saves the data export (docs/security.md) into Downloads/seimei; the server notes it in the chat. */
+    fun exportData() {
+        if (exporting) return
+        exporting = true
+        val cr = getApplication<Application>().contentResolver
+        val name = "seimei-export-${java.time.LocalDate.now()}.jsonl.gz"
+        viewModelScope.launch {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, "application/gzip")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/seimei")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            var uri: Uri? = null
+            try {
+                uri = withContext(Dispatchers.IO) { cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) } ?: throw IOException("no Downloads")
+                val out = withContext(Dispatchers.IO) { cr.openOutputStream(uri) } ?: throw IOException("cannot write")
+                out.use { api.download("api/export", it) }
+                withContext(Dispatchers.IO) { cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null) }
+                chat.local("Saved $name in Downloads/seimei", "")
+                publish()
+            } catch (e: Exception) {
+                uri?.let { withContext(Dispatchers.IO + NonCancellable) { cr.delete(it, null, null) } }
+                if (e !is kotlinx.coroutines.CancellationException) {
+                    chat.local("Couldn't export the data")
+                    publish()
+                }
+            } finally {
+                exporting = false
+            }
+        }
+    }
+
     companion object {
         val OPEN = JSONObject()
         const val GRACE = 8000L

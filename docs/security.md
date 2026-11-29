@@ -57,6 +57,26 @@ This matters because `auth.json` sits in the agents' reach, as the same user, so
 
 The tripwire does not stop an agent that writes the file and then restarts seimei, because startup trusts the file. The restart is the trace.
 
+## Data export
+
+Export data in Settings, on the page and in the app, downloads the history and the lists as one gzipped JSON Lines file with every secret seimei knows shown as `[hidden]`. Any login may take it, and each export leaves a warning in the chat that names the phone or the browser. The app saves it in Downloads/seimei.
+
+- In it: the chat, the side threads and the shikigami with their logs, the board and its archive, the watch rules, `notes.md`, `style.md` and the audit log with its rotated copies. Pictures and files go in by name and size only.
+- Never in it: `auth.json`, `unlock`, the push keys, `kitty-rc.conf`, `signing/`, `firebase/`, the config file, the MCP configs and anything under `deny_paths`. Only the files listed in `export.rs` go in, and a symlink or a hard link is skipped.
+- Hidden wherever it shows:
+  - Any private key block, from `-----BEGIN ... PRIVATE KEY-----` to its end.
+  - The contents of seimei's own secret files above, in the data folder, the dev server's and the state folder: each file whole, each line of 16 or more characters, and in a JSON file each value with a secret name. So a key an agent printed in its tool output is hidden too.
+  - Each config value with a secret name: a word of the name holds key, token, secret, pass, pwd, auth, credential, cookie, session or private, ends in key, or is PAT, in any case and in camelCase too (`PGPASSWORD`, `MYSQL_PWD`, `GITHUB_PAT`, `accessToken`, `X-Api-Key`). That covers headers such as `Authorization` and `Cookie`, but not `Accept`.
+  - Each config value of the form `Bearer <token>`, `Basic <...>` or `Token <...>`, and the token alone.
+  - The login of each URL in the config (`user:password` of `postgres://user:password@host`), and each plugin's whole `url` with its path and query, since an MCP server may take its key there.
+  - The contents of every `key_file`, the kitty remote-control password and the plugin session tokens.
+  - Values shorter than 6 characters are left as they are.
+- A secret seimei does not know, such as a password the user pasted into the chat, goes out as it was.
+- seimei refuses the export while `config.toml` does not parse, since it could not tell which values to hide. The reply says so in plain words, and the log says which line, without quoting it.
+- Only seimei's own page or the app starts an export. A request whose `Sec-Fetch-Site` is not `same-origin` or `none` gets a 403, and a `HEAD` gets the headers without an export or a note.
+
+The first line is `{"export": "seimei", "format": 1, "t"}`. Each line after it names its `file` and holds one of `line` (a line of a JSON Lines log), `data` (a JSON file), `text` (a text file) or `bytes` (the size of a picture or file).
+
 ## The voice partner
 
 The voice partner, when `[voice] on`, never acts: its tools only read, and `ask_seimei` hands actions to the dispatcher as the user's message. What it reads leaves the machine for Phonic as it is, so its file reads are fenced in.

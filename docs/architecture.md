@@ -204,6 +204,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 - `style.rs`: the user's writing style, from `style.md` in the state folder.
 - `recall.rs`: what survives a compaction.
 - `search.rs`: the history search over the chat, side threads and shikigami.
+- `export.rs`: the data export, with its secrets hidden.
 
 `crates/core/src` also holds the checks:
 
