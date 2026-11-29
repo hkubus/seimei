@@ -39,7 +39,7 @@ A side thread can only look things up: web search, web fetch, Read, Grep and Glo
 
 ### Denied paths
 
-`[approvals] deny_paths` in [config.md](config.md) lists the paths no agent may read or edit. By default it holds seimei's own secrets in its data folder and the dev server's: `auth.json`, `unlock`, `push-vapid.pem`, `kitty-rc.conf`, `hooks.json`, `signing/` and `firebase/`.
+No agent may read or edit seimei's own secrets in its data folder and the dev server's: `auth.json`, `unlock`, `push-vapid.pem`, `kitty-rc.conf`, `hooks.json`, `signing/`, `firebase/` and `secrets/`. These are always denied. `[approvals] deny_paths` in [config.md](config.md) adds paths of your own to them.
 
 - seimei turns each path into Claude Code `permissions.deny` rules for Read and Edit. They go into the settings it passes to the dispatcher and to each Claude Code shikigami.
 - These rules stop the file tools, not a Bash command that opens the file.
@@ -50,6 +50,7 @@ A side thread can only look things up: web search, web fetch, Read, Grep and Glo
 Some tools of seimei's ask the user themselves, whatever the permission mode. A card waits for the user's tap on the page or the phone.
 
 - Adopting one of the user's sessions, and handing a shikigami over to the user.
+- Asking the user for a secret: see [Secrets the user gives](#secrets-the-user-gives).
 - Adding a webhook watch rule, which opens a URL to the internet: see [Webhooks](#webhooks).
 - Adding a command_exits or poll watch rule, or any watch rule with a run command. The card shows each command first and whole, then when it runs, its ping title and its note, and a rule too long to show whole is refused. One approval covers a poll or run rule's later runs, until it is removed; a command_exits command runs once. A poll command's first run waits for the card too.
 - The browser plugin acts or navigates in a tab the user opened only after their card, once per tab and site. It never reads or fills password, payment card, one-time code or file fields.
@@ -72,8 +73,25 @@ A plugin that reaches a service, such as homeassistant, reads its API token from
 
 - The cards stop mistakes and casual prompt injection, as in [the bypass caveat](#the-bypass-caveat), not an agent set on getting past them.
 - Give each plugin the narrowest token its service has. For Home Assistant, make the token on a user of its own without administrator rights. Such a user cannot restart Home Assistant or manage its add-ons, but it can still unlock a door.
-- Put the token file in `[approvals] deny_paths` to keep it from the file tools. A Bash command can still read it.
+- Put the token file in `[approvals] deny_paths` to keep it from the file tools. A Bash command can still read it. A token given on a secret card is in `secrets/`, which is denied already.
 - With an `http://` url the Home Assistant token crosses the network unencrypted. Use `https://`, or keep the server on a network you trust.
+
+### Secrets the user gives
+
+An agent that needs a token, password or key asks with the `secret` tool. The user types or pastes it on a card, and it goes to a file. The value never passes through the chat or the model.
+
+- The card has a password field, or a text box for a value of many lines such as a key. The user gives it, refuses it, or lets it expire after 10 minutes. It shows in every permission mode.
+- The page marks the field as a new password, with the opt-outs of the common password managers, so the browser does not fill the seimei login into it. Firefox still shows its key icon in the address bar once a value is typed, offering to store it as the seimei login: leave it. While a secret card waits, the app keeps its screen out of screenshots, screen sharing and the recents list.
+- Only the dispatcher has the tool, on every harness. A shikigami asks seimei with ask, and seimei asks the user. Only one card per name is open at a time.
+- The value goes in a POST of its own to `/api/approvals/<id>/secret`. That needs a login, and seimei's own page or the app. A request from another `Origin`, or whose `Sec-Fetch-Site` is not `same-origin` or `none`, gets a 403. The card must still be open: an unknown, answered or expired card gets a 409. Approve alone does not answer a secret card. The value is never in an event, the events stream or the server log.
+- A notification, on the phone, on the lock screen or on the watch, says only "seimei asks for a secret" and the label. It has no buttons, and the voice partner never reads a value aloud.
+- seimei saves it in `secrets/<name>` in its data folder, mode 600, in a folder of mode 700. A name is 1 to 40 of `a-z`, `0-9`, `_` and `-`, so it cannot leave the folder. seimei refuses to write over a symlink, a hard link or anything that is not a plain file, both when asked and when the value comes.
+- A one-line value loses a trailing line break, and keeps its spaces. A value of many lines has CRLF made LF and ends in exactly one line break. An empty value, a NUL, a line break in a one-line value or more than 16 KB is refused, and the card stays open.
+- The same name replaces the value given before, and the card says so. If the file cannot be written after the user gave the value, the chat says so and the agent is told.
+- The agent gets the file's path, never the value. The advice with it: let the program read the file itself, through a plugin's `*_file` setting, stdin or an option such as `--password-stdin`, or else pass it in an environment variable (`TOKEN="$(cat '<path>')" cmd`). Never put it in a command's arguments, where `ps` shows it to every local user, and never print it. The chat records only "Secret X saved, given from <device>". The audit log has the name, the label and the reason.
+- Settings lists each secret by name, label, time and device, with Delete. Nothing shows a value. Delete removes the file, but a plugin that read it at start keeps the value until seimei restarts, and nothing is revoked at the service. `secrets.json` in the data folder keeps those records, without the values.
+
+The limit: this keeps a secret out of the chat, the logs and the model's context, not out of the agents' reach. The agents run as the user, so a Bash command can still `cat` the file and print it. Claude Code's file tools are stopped by the denied paths, and in Ask mode a Claude Code command that reads it gets a card first, but in the other modes it runs. An ACP agent's or Codex's own permissions decide, so a dispatcher on one of them can read the file with its own file tool, with no card in any mode. If the user pastes a secret into the chat anyway, the dispatcher's prompt has it say that the secret is now in the chat history, offer the card instead, and suggest rotating it.
 
 ### The audit log
 
@@ -94,10 +112,10 @@ The tripwire does not stop an agent that writes the file and then restarts seime
 Export data in Settings, on the page and in the app, downloads the history and the lists as one gzipped JSON Lines file with every secret seimei knows shown as `[hidden]`. Any login may take it, and each export leaves a warning in the chat that names the phone or the browser. The app saves it in Downloads/seimei.
 
 - In it: the chat, the side threads and the shikigami with their logs, the board and its archive, the watch rules, `notes.md`, `style.md` and the audit log with its rotated copies. Pictures and files go in by name and size only.
-- Never in it: `auth.json`, `unlock`, the push keys, `kitty-rc.conf`, `signing/`, `firebase/`, the config file, the MCP configs and anything under `deny_paths`. Only the files listed in `export.rs` go in, and a symlink or a hard link is skipped.
+- Never in it: `auth.json`, `unlock`, the push keys, `kitty-rc.conf`, `signing/`, `firebase/`, `secrets/`, the config file, the MCP configs and anything under `deny_paths`. Only the files listed in `export.rs` go in, and a symlink or a hard link is skipped.
 - Hidden wherever it shows:
   - Any private key block, from `-----BEGIN ... PRIVATE KEY-----` to its end.
-  - The contents of seimei's own secret files above, in the data folder, the dev server's and the state folder: each file whole, each line of 16 or more characters, and in a JSON file each value with a secret name. So a key an agent printed in its tool output is hidden too.
+  - The contents of seimei's own secret files above, in the data folder, the dev server's and the state folder: each file whole, each line of 16 or more characters, and in a JSON file each value with a secret name. So a key an agent printed in its tool output is hidden too, and so is a secret given on a card and later pasted into the chat.
   - Each config value with a secret name: a word of the name holds key, token, secret, pass, pwd, auth, credential, cookie, session or private, ends in key, or is PAT, in any case and in camelCase too (`PGPASSWORD`, `MYSQL_PWD`, `GITHUB_PAT`, `accessToken`, `X-Api-Key`). That covers headers such as `Authorization` and `Cookie`, but not `Accept`.
   - Each config value of the form `Bearer <token>`, `Basic <...>` or `Token <...>`, and the token alone.
   - The login of each URL in the config (`user:password` of `postgres://user:password@host`), and each plugin's whole `url` with its path and query, since an MCP server may take its key there.

@@ -14,7 +14,7 @@ const DB_PW: &str = "db-pw-4417";
 const KEY_LINE: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
 
 /// A chunked body joined back together.
-fn unchunk(mut b: &[u8]) -> Vec<u8> {
+pub(crate) fn unchunk(mut b: &[u8]) -> Vec<u8> {
     let mut out = vec![];
     loop {
         let end = b.windows(2).position(|w| w == b"\r\n").expect("a chunk size");

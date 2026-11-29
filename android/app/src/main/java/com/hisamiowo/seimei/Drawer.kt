@@ -372,6 +372,8 @@ fun SettingsTab(vm: Seimei) {
     if (audit) ActivitySheet(vm) { audit = false }
     var notifications by remember { mutableStateOf(false) }
     if (notifications) NotificationsSheet(vm) { notifications = false }
+    var secrets by remember { mutableStateOf(false) }
+    if (secrets) SecretsSheet(vm) { secrets = false }
     val x = LocalTokens.current
     val cs = MaterialTheme.colorScheme
     val rows = buildList<Triple<String, ImageVector, () -> Unit>> {
@@ -380,6 +382,7 @@ fun SettingsTab(vm: Seimei) {
         if (Delivery.available) add(Triple("Notifications", Icons.bell) { vm.pushTest = null; notifications = true })
         add(Triple("Theme", Icons.palette) { themes = true })
         add(Triple("Activity log", Icons.shield) { audit = true })
+        add(Triple("Secrets", Icons.key) { secrets = true })
         add(Triple(if (vm.exporting) "Exporting data" else "Export data", Icons.download) { vm.exportData() })
         add(Triple("Log out", Icons.logout) { vm.logOut() })
     }

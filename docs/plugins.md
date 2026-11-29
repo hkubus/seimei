@@ -62,7 +62,7 @@ Most distros leave `/dev/uinput` to root. `uaccess` needs systemd-logind or elog
 
 Screen unlock is off until you save the lock screen's password with `seimei screen-password`. `seimei screen-password --clear` removes it.
 
-The password is stored in seimei's data folder with mode 0600, and the default `deny_paths` keeps Claude Code sessions from reading it. `unlock_screen` types it without a card. So once it is saved, any session with the desktop plugin can unlock the screen while you are away. Whoever is at the machine then has your unlocked desktop, so save it only on a machine nobody else can get to.
+The password is stored in seimei's data folder with mode 0600, and seimei always denies Claude Code sessions the file, whatever `deny_paths` holds. `unlock_screen` types it without a card. So once it is saved, any session with the desktop plugin can unlock the screen while you are away. Whoever is at the machine then has your unlocked desktop, so save it only on a machine nobody else can get to.
 
 ### The browser extension
 
@@ -172,6 +172,15 @@ url = "http://homeassistant.local:8123"
 ```
 
 Make the token in Home Assistant under your profile, Security, Long-lived access tokens, and save it in the token file. [security.md](security.md#plugin-tokens) says which user to make it on. A missing url or token keeps the plugin off, and seimei's log says why.
+
+Or let seimei ask for it: tell seimei to set up Home Assistant, and it asks for the token on a secret card. You paste it on the card, never in the chat, and seimei saves it in its data folder. Then point the plugin at that file:
+
+```toml
+[plugins.homeassistant]
+token_file = "~/.local/share/seimei/secrets/ha_token"
+```
+
+Any `*_file` setting can point at a secret this way. The file holds the value with no trailing line break, and Delete under Secrets in Settings removes it. [security.md](security.md#secrets-the-user-gives) has the details.
 
 For an `https://` server with a certificate of its own, such as a self-signed one, set `ca_file` to a PEM file with that certificate or the CA that signed it. The plugin trusts it beside the system's certificates.
 
