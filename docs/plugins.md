@@ -16,7 +16,7 @@ enabled = ["desktop", "music", "mytool"]
 
 ## Built in
 
-seimei has six built-in plugins: desktop, browser, music, queue, homeassistant and proxmox. Each one needs some programs on the server, or a service it reaches.
+seimei has seven built-in plugins: desktop, browser, music, queue, homeassistant, proxmox and pbs. Each one needs some programs on the server, or a service it reaches.
 
 | plugin | what | needs |
 |---|---|---|
@@ -26,6 +26,7 @@ seimei has six built-in plugins: desktop, browser, music, queue, homeassistant a
 | `queue` | GPU turns: one command holds the GPU at a time | claude-queue installed, with its shim and command prefix |
 | `homeassistant` | the house's devices and sensors | a Home Assistant server and a long-lived access token |
 | `proxmox` | the host's VMs and containers | a Proxmox VE server and an API token |
+| `pbs` | the backups and their datastores | a Proxmox Backup Server and an API token |
 
 The desktop plugin also keeps a layout memory and unlocks the screen. After a WM restart or a reboot, `layout-previous.json` in its state folder lists what was open, and seimei reopens what the user asks for. On niri, sway and Hyprland it also reads the clipboard and mako's notifications. On niri, KDE Plasma and GNOME it also runs the agent display, see [below](#the-agent-display-and-the-agent-browser).
 
@@ -43,6 +44,7 @@ The built-in plugins raise cards for actions the user should see first.
 - **browser:** the first action or navigation in a tab the user opened, once per tab and site, and closing a tab the user opened.
 - **homeassistant:** any service on locks, the alarm, covers or scenes, and anything that reaches one of them or an entity in `access`. Also remote commands, scripts, automations, notifications, Home Assistant itself and any service that is not everyday device control. [Home Assistant](#home-assistant) has the full list.
 - **proxmox:** every power action (start, reboot, shutdown and stop) and every snapshot. It never powers the guests seimei runs on, nor templates.
+- **pbs:** every verify, every garbage collection and every deleted backup. It never deletes a protected backup.
 
 seimei's own browser tabs need no card. seimei keeps them in a collapsed "seimei" tab group, and every tab in the agent browser is its own too.
 
@@ -218,6 +220,45 @@ Proxmox ships a self-signed certificate. Put its SHA-256 fingerprint in `fingerp
 Every power action and every snapshot waits for the user's card, which names the action and the guest. The plugin reads the guest again after the card, and refuses what changed meanwhile. It never powers the guests seimei runs on: those in `own`, and any guest tagged `seimei`. A snapshot of one of them gets a card like any other. Templates are never powered or snapshotted.
 
 Guest names, tags, notes and task statuses come from the guests and whoever runs them. The tools that show them mark the result untrusted, as the browser plugin marks a page.
+
+### Proxmox Backup Server
+
+The pbs plugin reads a Proxmox Backup Server's datastores, backups and tasks over the API, with an API token. It shares the proxmox plugin's client, so it checks the certificate the same way before the token goes out.
+
+```toml
+[plugins]
+enabled = ["pbs"]
+
+[plugins.pbs]
+url = "https://pbs.example.lan:8007"
+token_id = "seimei@pbs!seimei"
+fingerprint = "AB:CD:...:EF"
+# token_file = "~/.config/seimei/pbs-token"
+# ca_file = "~/.config/seimei/pbs-ca.pem"
+```
+
+Make a user and a token that can see the backups and tasks but not what is in them, on the Backup Server as root:
+
+```sh
+proxmox-backup-manager user create seimei@pbs --comment "seimei; API token only"
+proxmox-backup-manager user generate-token seimei@pbs seimei
+proxmox-backup-manager acl update /datastore DatastoreAudit --auth-id seimei@pbs
+proxmox-backup-manager acl update /datastore DatastoreAudit --auth-id 'seimei@pbs!seimei'
+proxmox-backup-manager acl update / Audit --auth-id seimei@pbs
+proxmox-backup-manager acl update / Audit --auth-id 'seimei@pbs!seimei'
+```
+
+Save the token's secret, the `value` that `generate-token` shows, in the token file. To start verifies, also grant the DatastoreReader role on the datastores that should have them, like `/datastore/main`. For garbage collection and deleting backups, grant DatastoreAdmin. Both roles also let the token read what is in every backup there. Grant each role to both the user and the token, since a token gets no more than its user. A missing url, token id or token keeps the plugin off, and seimei's log says why.
+
+The Backup Server ships a self-signed certificate too. Put its fingerprint in `fingerprint`, as the dashboard's Show Fingerprint or `proxmox-backup-manager cert info` shows it. A certificate a CA signed for the url's host passes as for [Proxmox](#proxmox).
+
+- `pbs_datastores` shows how full each datastore is and when it should fill up. `pbs_backups` lists a datastore's backup groups, one per guest or host, with the oldest last backup first, so a guest whose backups stopped shows at the top. `pbs_snapshots` lists one group's snapshots, and `pbs_tasks` the last 30 tasks or only the failed ones.
+- `pbs_verify` starts verifying a datastore, a group or one snapshot. `pbs_garbage_collect` starts garbage collection on a datastore. `pbs_delete_snapshot` deletes one snapshot.
+- `pbs_failed` and `pbs_full` are watch triggers. The first fires once for each task that failed in the last 24 hours. The second fires when a datastore is over 90% full, and again only after it was below. The watch reads the Backup Server at most every two minutes, and keeps what it told in `pbs-watch.json` in seimei's state folder.
+
+Every verify, garbage collection and deleted backup waits for the user's card, which names the action and the datastore. The plugin first reads what its token may do on that datastore, and refuses what it may not do before anyone is asked. A delete's card says what is left of the group, such as that it is the guest's only backup. A protected backup is never deleted: unprotect it on the Backup Server first.
+
+Comments, backup ids and task statuses come from the backups and whoever made them. The tools that show them mark the result untrusted.
 
 ## External MCP servers
 

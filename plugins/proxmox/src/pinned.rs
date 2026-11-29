@@ -204,22 +204,35 @@ impl Pinned {
         };
         let too_big = format!("{}'s answer is over {} MB, or broke off", self.name, MAX_BODY >> 20);
         let body = Limited::new(res.into_body(), MAX_BODY).collect().await.map_err(|_| too_big)?.to_bytes();
-        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if status.as_u16() != 200 {
             return Err(format!("{} said {} {}{}", self.name, status.as_u16(), reason.trim(), said(&body)));
         }
+        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         Ok(body["data"].clone())
     }
 }
 
-/// What an error answer adds to its status: Proxmox's message, or which parameters it refused.
-fn said(body: &Value) -> String {
-    let mut out = as_text(&body["message"]).trim().to_string();
-    if let Some(errors) = body["errors"].as_object() {
-        let each: Vec<String> = errors.iter().map(|(k, v)| format!("{k}: {}", as_text(v).trim())).collect();
-        out = if out.is_empty() { each.join("; ") } else { format!("{out} ({})", each.join("; ")) };
-    }
+/// What an error answer adds to its status: Proxmox VE's message or the parameters it refused, in JSON,
+/// or the Backup Server's plain text.
+fn said(body: &[u8]) -> String {
+    let out = match serde_json::from_slice::<Value>(body) {
+        Ok(body) => {
+            let mut out = as_text(&body["message"]).trim().to_string();
+            if let Some(errors) = body["errors"].as_object() {
+                let each: Vec<String> = errors.iter().map(|(k, v)| format!("{k}: {}", as_text(v).trim())).collect();
+                out = if out.is_empty() { each.join("; ") } else { format!("{out} ({})", each.join("; ")) };
+            }
+            out
+        }
+        Err(_) => String::from_utf8_lossy(body).split_whitespace().collect::<Vec<_>>().join(" "),
+    };
+    let out = out.trim();
     if out.is_empty() { String::new() } else { format!(": {}", out.chars().take(300).collect::<String>()) }
+}
+
+/// A query string from its parameters, escaped.
+pub fn query(pairs: &[(&str, String)]) -> String {
+    form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
 }
 
 /// Bytes as Proxmox's page shows them: "1.5 GiB".

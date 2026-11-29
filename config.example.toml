@@ -45,6 +45,7 @@ enabled = []
 #   queue    GPU turns: every session's GPU and NPU commands take turns (claude-queue's shim and prefix).
 #   homeassistant  the house's devices and sensors through Home Assistant's REST API.
 #   proxmox  the host's VMs and containers through Proxmox VE's API.
+#   pbs      the backups and their datastores through Proxmox Backup Server's API.
 
 # [plugins.desktop]
 # backend = "niri"     # niri, sway, hyprland, kde, gnome or x11 (any EWMH window manager); found from the session when left out
@@ -73,6 +74,13 @@ enabled = []
 # fingerprint = "AB:CD:...:EF"   # the SHA-256 fingerprint of its self-signed certificate (pvenode cert info)
 # ca_file = "~/.config/seimei/proxmox-ca.pem"   # or the CA that signed its certificate for the url's host
 # own = [101]   # the guests seimei runs on: never powered from here, nor any guest tagged seimei
+
+# [plugins.pbs]
+# url = "https://pbs.example.lan:8007"   # Proxmox Backup Server's address; the plugin stays off without it
+# token_id = "seimei@pbs!seimei"         # an API token that can see the backups and tasks, see docs/plugins.md
+# token_file = "~/.config/seimei/pbs-token"   # the token's secret
+# fingerprint = "AB:CD:...:EF"   # the SHA-256 fingerprint of its self-signed certificate (proxmox-backup-manager cert info)
+# ca_file = "~/.config/seimei/pbs-ca.pem"   # or the CA that signed its certificate for the url's host
 
 # Anything else in enabled is an external MCP server, as Claude Code's mcpServers takes it (command/args/env, or url/headers), plus the prompt section it brings:
 # [plugins.mytool]

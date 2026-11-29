@@ -1946,6 +1946,7 @@ dependencies = [
  "seimei-plugin-desktop",
  "seimei-plugin-homeassistant",
  "seimei-plugin-music",
+ "seimei-plugin-pbs",
  "seimei-plugin-proxmox",
  "seimei-plugin-queue",
  "seimei-server",
@@ -2030,6 +2031,19 @@ dependencies = [
  "seimei-core",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "seimei-plugin-pbs"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "openssl",
+ "seimei-core",
+ "seimei-plugin-proxmox",
+ "serde_json",
+ "tokio",
+ "toml",
 ]
 
 [[package]]
