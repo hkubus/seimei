@@ -57,19 +57,26 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// An MCP server the agent starts for the session (stdio: the plugins and seimei's own tools).
+/// An MCP server for the session: one the agent starts (stdio: the plugins and seimei's own tools), or one at a `url` (streamable HTTP, sent with `headers`).
 #[derive(Clone, Debug, Default)]
 pub struct McpServer {
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Empty for a stdio server.
+    pub url: String,
+    pub headers: Vec<(String, String)>,
 }
 
 impl McpServer {
     fn to_json(&self) -> Value {
-        let env: Vec<Value> = self.env.iter().map(|(k, v)| json!({"name": k, "value": v})).collect();
-        json!({"name": self.name, "command": self.command, "args": self.args, "env": env})
+        let pairs =
+            |v: &[(String, String)]| -> Vec<Value> { v.iter().map(|(k, v)| json!({"name": k, "value": v})).collect() };
+        if !self.url.is_empty() {
+            return json!({"type": "http", "name": self.name, "url": self.url, "headers": pairs(&self.headers)});
+        }
+        json!({"name": self.name, "command": self.command, "args": self.args, "env": pairs(&self.env)})
     }
 }
 
@@ -316,7 +323,15 @@ impl Client {
         if v != PROTOCOL_VERSION {
             return Err(Error::Unsupported(format!("the agent speaks ACP version {v}, not {PROTOCOL_VERSION}")));
         }
-        let mcp: Vec<Value> = opts.mcp_servers.iter().map(McpServer::to_json).collect();
+        // ACP lets a client send an HTTP server only to an agent that says it takes them.
+        let http = self.init["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true);
+        let (mcp, left): (Vec<&McpServer>, Vec<&McpServer>) =
+            opts.mcp_servers.iter().partition(|m| m.url.is_empty() || http);
+        if !left.is_empty() {
+            let names: Vec<&str> = left.iter().map(|m| m.name.as_str()).collect();
+            eprintln!("seimei: {} takes no HTTP MCP servers; left out: {}", opts.program.display(), names.join(", "));
+        }
+        let mcp: Vec<Value> = mcp.into_iter().map(McpServer::to_json).collect();
         let mut params = json!({"cwd": opts.cwd, "mcpServers": mcp});
         let r = match &opts.load {
             Some(id) => {

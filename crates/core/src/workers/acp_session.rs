@@ -4,7 +4,7 @@ use super::*;
 
 impl Session {
     /// Start its ACP agent: a new session (its id goes on the record), or the one it had, loaded.
-    /// The agent gets the granted plugins as stdio MCP servers and seimei's env for the shikigami, and runs its own login.
+    /// The agent gets the granted plugins as MCP servers (stdio, or HTTP at a `url` when it takes them) and seimei's env for the shikigami, and runs its own login.
     pub(super) async fn connect_acp(&mut self, agent: &str) -> Result<(), String> {
         if self.acp.is_some() {
             return Ok(());
@@ -224,18 +224,30 @@ impl Session {
     }
 }
 
-/// The granted plugins as an ACP agent takes them: stdio servers only (an agent need not speak HTTP MCP).
+/// The granted plugins as an ACP agent or Codex takes them: stdio servers, and streamable HTTP ones (the client sends those only to an agent that takes them).
+/// SSE servers are left out: neither protocol needs to speak them.
 pub(crate) fn acp_servers(servers: Map<String, Value>) -> Vec<acp::McpServer> {
     let strs = |v: &Value| -> Vec<String> {
         v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
     };
+    let pairs = |v: &Value| -> Vec<(String, String)> {
+        (v.as_object().into_iter().flatten())
+            .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+            .collect()
+    };
     (servers.into_iter())
-        .filter_map(|(name, e)| {
-            let command = e["command"].as_str()?.to_string();
-            let env = (e["env"].as_object().into_iter().flatten())
-                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
-                .collect();
-            Some(acp::McpServer { name, command, args: strs(&e["args"]), env })
+        .filter_map(|(name, e)| match (e["command"].as_str(), e["url"].as_str()) {
+            (Some(command), _) => Some(acp::McpServer {
+                name,
+                command: command.into(),
+                args: strs(&e["args"]),
+                env: pairs(&e["env"]),
+                ..Default::default()
+            }),
+            (None, Some(url)) if e["type"].as_str().is_none_or(|t| t == "http") => {
+                Some(acp::McpServer { name, url: url.into(), headers: pairs(&e["headers"]), ..Default::default() })
+            }
+            _ => None,
         })
         .collect()
 }
@@ -411,6 +423,23 @@ pub fn acp_mode(mode: &str, tool: &str, own: &[String]) -> Mode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugins_become_stdio_and_http_servers() {
+        let servers = json!({
+            "deals": {"type": "http", "url": "https://deals.example/mcp", "headers": {"Authorization": "Bearer t"}},
+            "feed": {"type": "sse", "url": "https://feed.example/sse"},
+            "queue": {"command": "/usr/bin/seimei", "args": ["plugin", "queue"], "env": {"SEIMEI_TOKEN": "t"}},
+        });
+        let got = acp_servers(servers.as_object().unwrap().clone());
+        let names: Vec<&str> = got.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["deals", "queue"], "no SSE server");
+        assert_eq!(
+            (got[0].url.as_str(), &got[0].headers[..]),
+            ("https://deals.example/mcp", &[("Authorization".into(), "Bearer t".into())][..])
+        );
+        assert_eq!((got[1].command.as_str(), got[1].url.as_str()), ("/usr/bin/seimei", ""));
+    }
 
     #[test]
     fn single_underscore_mcp_and_pascal_case_inputs_shape_cleanly() {

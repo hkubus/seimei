@@ -245,6 +245,7 @@ async fn modes_mcp_servers_and_refused_requests() {
         command: "/usr/bin/seimei".into(),
         args: vec!["plugin".into(), "queue".into()],
         env: vec![("SEIMEI_TOKEN".into(), "t0k".into()), ("SEIMEI_SOCKET".into(), "/run/x.sock".into())],
+        ..McpServer::default()
     }];
     let mut c = Client::connect(o.clone(), Pick::new(None)).await.unwrap();
     c.set_mode("code").await.unwrap();
@@ -261,6 +262,32 @@ async fn modes_mcp_servers_and_refused_requests() {
     c.prompt_text("!fs").unwrap();
     let want = json!({"code": -32601, "message": "Method not found: fs/read_text_file"});
     assert_eq!(said(turn(&mut c).await.0), want);
+    c.close().await;
+    conform(&o.cwd);
+}
+
+#[tokio::test]
+async fn http_servers_go_only_to_an_agent_that_takes_them() {
+    let mut o = options("http");
+    let stdio = McpServer { name: "queue".into(), command: "/usr/bin/seimei".into(), ..McpServer::default() };
+    let http = McpServer {
+        name: "deals".into(),
+        url: "https://deals.example/mcp".into(),
+        headers: vec![("Authorization".into(), "Bearer t0k".into())],
+        ..McpServer::default()
+    };
+    o.mcp_servers = vec![stdio, http];
+    let mut c = Client::connect(o.clone(), Pick::new(None)).await.unwrap();
+    c.prompt_text("!mcp").unwrap();
+    let got = said(turn(&mut c).await.0);
+    assert_eq!(got.as_array().unwrap().len(), 1, "no HTTP for an agent without mcpCapabilities.http: {got}");
+    c.close().await;
+    o.env.push(("FAKE_ACP_HTTP".into(), "1".into()));
+    let mut c = Client::connect(o.clone(), Pick::new(None)).await.unwrap();
+    c.prompt_text("!mcp").unwrap();
+    let want =
+        json!({"name": "deals", "type": "http", "url": "https://deals.example/mcp", "headers": ["Authorization"]});
+    assert_eq!(said(turn(&mut c).await.0)[1], want);
     c.close().await;
     conform(&o.cwd);
 }
