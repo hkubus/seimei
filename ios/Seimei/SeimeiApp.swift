@@ -11,7 +11,7 @@ struct SeimeiApp: App {
     }
 }
 
-/// The screen for the model's phase: pairing, the lock, or the server's page.
+/// The screen for the model's phase: pairing, the lock, or the native app shell.
 struct RootView: View {
     @Bindable var model: Model
     @Environment(\.scenePhase) private var scenePhase
@@ -26,11 +26,7 @@ struct RootView: View {
             case .locked:
                 LockView(model: model)
             case .open:
-                WebView(
-                    server: model.server, token: model.token ?? "", shown: model.shown, link: model.link,
-                    onLoad: model.checkSession
-                )
-                .ignoresSafeArea()
+                MainView(model: model)
             }
         }
         .onChange(of: scenePhase, initial: true) { _, phase in

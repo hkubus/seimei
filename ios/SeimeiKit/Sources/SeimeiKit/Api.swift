@@ -39,6 +39,11 @@ public enum ApiError: Error, Equatable {
 public struct Post {
     public let path: String
     public let body: [String: Any]
+
+    public init(path: String, body: [String: Any] = [:]) {
+        self.path = path
+        self.body = body
+    }
 }
 
 /// The server's HTTP API as the app calls it: JSON both ways, with the bearer token once logged in.
@@ -61,6 +66,57 @@ public struct Api {
         try await call(path, method: "POST", body: body)
     }
 
+    /// Fetches raw bytes (an image, an uploaded file, or `/api/export`).
+    public func bytes(_ path: String) async throws -> (Data, HTTPURLResponse) {
+        let request = try buildRequest(path, method: "GET", timeout: 60)
+        return try await sendRaw(request)
+    }
+
+    /// Uploads a file's bytes to `api/upload?name=...`, returning its server file metadata.
+    public func upload(name: String, data: Data) async throws -> [String: Any] {
+        var request = try buildRequest("api/upload?name=" + Api.escape(name), method: "POST", timeout: 120)
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        request.httpBody = data
+        let (status, resp) = try await send(request)
+        guard (200..<300).contains(status) else { throw ApiError.of(status: status, body: resp) }
+        guard let object = try? JSONSerialization.jsonObject(with: resp) as? [String: Any] else {
+            throw ApiError.badAnswer
+        }
+        return object
+    }
+
+    /// Reads the server's SSE stream (`api/stream?after=...`) until it closes or the task is cancelled.
+    public func stream(
+        after: Int64,
+        onOpen: @Sendable () -> Void,
+        onEvent: @Sendable ([String: Any]) -> Void
+    ) async throws {
+        var request = try buildRequest("api/stream?after=\(after)", method: "GET", timeout: 45)
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        #if !canImport(FoundationNetworking)
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw ApiError.network("No answer")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw ApiError.of(status: http.statusCode, body: Data())
+        }
+        onOpen()
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            if line.hasPrefix("data:") {
+                let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if let data = payload.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    onEvent(obj)
+                }
+            }
+        }
+        #else
+        throw ApiError.network("SSE streaming requires Apple URLSession")
+        #endif
+    }
+
     /// A path segment with all but the unreserved characters percent-encoded.
     public static func escape(_ segment: String) -> String {
         segment.addingPercentEncoding(withAllowedCharacters: unreserved) ?? segment
@@ -69,13 +125,20 @@ public struct Api {
     private static let unreserved = CharacterSet(
         charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 
-    private func call(_ path: String, method: String, body: [String: Any]?) async throws -> [String: Any] {
-        guard let url = URL(string: server + "/" + path) else { throw ApiError.network("Not an address: \(path)") }
-        var request = URLRequest(url: url, timeoutInterval: 30)
+    private func buildRequest(_ path: String, method: String, timeout: TimeInterval) throws -> URLRequest {
+        guard let url = URL(string: server + "/" + path) else {
+            throw ApiError.network("Not an address: \(path)")
+        }
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = method
         if let token {
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         }
+        return request
+    }
+
+    private func call(_ path: String, method: String, body: [String: Any]?) async throws -> [String: Any] {
+        var request = try buildRequest(path, method: method, timeout: 30)
         if let body {
             // The server takes only JSON in a POST, an empty body included.
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -90,12 +153,17 @@ public struct Api {
     }
 
     private func send(_ request: URLRequest) async throws -> (Int, Data) {
+        let (data, http) = try await sendRaw(request)
+        return (http.statusCode, data)
+    }
+
+    private func sendRaw(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         try await withCheckedThrowingContinuation { done in
             let task = session.dataTask(with: request) { data, response, error in
                 if let error {
                     done.resume(throwing: ApiError.network(error.localizedDescription))
                 } else if let http = response as? HTTPURLResponse {
-                    done.resume(returning: (http.statusCode, data ?? Data()))
+                    done.resume(returning: (data ?? Data(), http))
                 } else {
                     done.resume(throwing: ApiError.network("No answer"))
                 }

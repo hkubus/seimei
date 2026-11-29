@@ -16,7 +16,27 @@ struct Answer {
     let failed: String
 }
 
-/// The app's state: the pairing in UserDefaults, the session token in memory only.
+/// Top-level native destinations in the app's navigation drawer.
+enum Destination: Hashable {
+    case chat
+    case trajectory
+    case agents
+    case threads
+    case tasks
+    case search
+    case usage
+    case watches
+    case settings
+}
+
+/// A pending outgoing message before the server echoes it back on the stream.
+struct PendingMessage: Identifiable {
+    let id: String
+    let text: String
+    var failed = false
+}
+
+/// The app's state: pairing in UserDefaults, session token in memory, live SSE stream and native screen models.
 @MainActor
 @Observable
 final class Model {
@@ -26,6 +46,7 @@ final class Model {
         case unpaired, locked, open
     }
 
+    // Auth & lifecycle
     private(set) var phase: Phase
     private(set) var server: String
     private(set) var name: String
@@ -33,27 +54,60 @@ final class Model {
     private(set) var token: String?
     private(set) var busy = false
     var error: String?
-    /// A notification's answer that did not land, shown over the page.
     var notice: String?
-    /// Drives the notice's alert: dismissing it clears the notice.
     var noticeShown: Bool {
         get { notice != nil }
-        set {
-            if !newValue {
-                notice = nil
-            }
-        }
+        set { if !newValue { notice = nil } }
     }
-    /// False in the background: the page goes blank, so its stream no longer holds this phone's notifications.
-    private(set) var shown = true
-    /// Where the page opens: a side thread after a tap on its notification.
-    private(set) var link = ""
 
+    // Navigation & appearance
+    var destination: Destination = .chat
+    var activeWorkerId: String?
+    var activeThreadId: String?
+    var themeId: String {
+        didSet { UserDefaults.standard.set(themeId, forKey: "themeId") }
+    }
+    var theme: SeimeiTheme { SeimeiTheme.named(themeId) }
+
+    // Live connection & dispatcher state
+    private(set) var online = false
+    private(set) var dispatcherConnected = false
+    private(set) var dispatcherBusy = false
+    private(set) var harness = ""
+    private(set) var liveText = ""
+    private(set) var liveLane = "c"
+
+    // Chat & trajectory feeds
+    private(set) var chatItems: [ChatItem] = []
+    private(set) var trajectoryItems: [ChatItem] = []
+    private(set) var pendingMessages: [PendingMessage] = []
+    private(set) var hasOlder = false
+    private(set) var loadingOlder = false
+    private(set) var waitingApprovals = 0
+    var replyTo: ReplyTo?
+
+    // Secondary screens
+    private(set) var workers: [WorkerInfo] = []
+    private(set) var threads: [ThreadInfo] = []
+    private(set) var tasks: [TaskItem] = []
+    private(set) var watches: [WatchRule] = []
+    private(set) var secrets: [SecretEntry] = []
+    private(set) var usageJSON: [String: Any] = [:]
+    private(set) var searchHits: [SearchHit] = []
+    private(set) var searching = false
+
+    // Internal stream & log state
     private var device: String?
-    private var pending: [Answer] = []
-    /// When the app left the screen; distant past at launch, so the first time on screen unlocks.
+    private var pendingAnswers: [Answer] = []
     private var away: Date? = .distantPast
     private let http = URLSession(configuration: .ephemeral)
+    private var streamTask: Task<Void, Never>?
+    private var rawEvents: [[String: Any]] = []
+    private var lastEventId: Int64 = 0
+    private var firstEventId: Int64 = 0
+    private var chatLog = ChatLog(lane: "c")
+    private var trajLog = ChatLog(lane: "t")
+    private var asks = AsksTracker()
 
     private init() {
         let defaults = UserDefaults.standard
@@ -62,6 +116,7 @@ final class Model {
         server = defaults.string(forKey: "server") ?? ""
         name = defaults.string(forKey: "name") ?? ""
         faceID = defaults.object(forKey: "faceID") as? Bool ?? true
+        themeId = defaults.string(forKey: "themeId") ?? "material-you"
         phase = device == nil ? .unpaired : .locked
     }
 
@@ -69,23 +124,28 @@ final class Model {
         LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
     }
 
-    private var api: Api {
+    var api: Api {
         Api(server: server, token: token, session: http)
     }
+
+    // MARK: - Scene lifecycle
 
     func scene(_ scene: ScenePhase) {
         switch scene {
         case .background:
             away = Date()
-            shown = false
-            link = ""
+            stopStream()
+            sendPresence(here: false)
         case .active:
-            shown = true
             UNUserNotificationCenter.current().removeAllDeliveredNotifications()
             guard away != nil else { return }
             lockIfStale()
             away = nil
-            unlock()
+            if phase == .locked {
+                unlock()
+            } else if phase == .open {
+                startStream()
+            }
         default:
             break
         }
@@ -96,6 +156,8 @@ final class Model {
             lock()
         }
     }
+
+    // MARK: - Pairing, Login, Lock, Unpair
 
     func pair(server typed: String, code: String, name: String, faceID: Bool) {
         guard !busy else { return }
@@ -161,10 +223,8 @@ final class Model {
         }
     }
 
-    /// Logs in with the device key; with Face ID on, signing the server's challenge is what asks for it.
     func unlock() {
         guard phase == .locked, !busy, let device else { return }
-        // The Keychain may be shut in the background, and a missing key would unpair; the next time on screen tries.
         guard UIApplication.shared.applicationState != .background else { return }
         guard let key = PhoneKey.load() else {
             forget(why: "This iPhone's key is gone. Pair it again with a new code.")
@@ -178,7 +238,8 @@ final class Model {
                 busy = false
                 phase = .open
                 registerPush()
-                sendPending()
+                sendPendingAnswers()
+                startStream()
             } catch {
                 busy = false
                 switch error as? ApiError {
@@ -196,41 +257,20 @@ final class Model {
         }
     }
 
-    /// Ends the session on the server too: the page and its cookie go with the web view.
-    private func lock() {
+    func lock() {
+        stopStream()
         if let token {
             let old = Api(server: server, token: token, session: http)
-            // When this does not land, the session expires on its own; nothing on the phone holds it any more.
             Task { _ = try? await old.post("api/auth/logout") }
         }
         token = nil
+        online = false
         phase = .locked
     }
 
-    private func relogin() {
-        lock()
-        unlock()
-    }
-
-    /// After each page load: an expired session logs in again, where the page itself would show its login screen.
-    func checkSession() {
-        guard phase == .open, let token else { return }
-        Task {
-            do {
-                _ = try await api.get("api/auth/me")
-            } catch ApiError.unauthorized {
-                if self.token == token {
-                    relogin()
-                }
-            } catch {
-                // Offline: the page says so itself.
-            }
-        }
-    }
-
-    /// Unpairs from the lock screen. The server forgets the device when a login still works; the phone forgets it all.
     func unpair() {
         guard !busy else { return }
+        stopStream()
         guard let device, let key = PhoneKey.load() else {
             forget(why: nil)
             return
@@ -250,7 +290,13 @@ final class Model {
         PhoneKey.delete()
         remember(server: server, device: nil, name: name, faceID: faceID)
         token = nil
-        pending = []
+        pendingAnswers = []
+        rawEvents = []
+        chatItems = []
+        trajectoryItems = []
+        workers = []
+        threads = []
+        tasks = []
         phase = .unpaired
         error = why
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
@@ -268,73 +314,375 @@ final class Model {
         defaults.set(faceID, forKey: "faceID")
     }
 
+    // MARK: - Live SSE Stream & History
+
+    func startStream() {
+        guard phase == .open, token != nil else { return }
+        stopStream()
+        streamTask = Task { [weak self] in
+            var backoff: UInt64 = 1
+            while !Task.isCancelled {
+                guard let self else { return }
+                do {
+                    try await self.loadHistory()
+                    let after = self.lastEventId
+                    let currentApi = self.api
+                    try await currentApi.stream(
+                        after: after,
+                        onOpen: {
+                            Task { @MainActor [weak self] in
+                                self?.online = true
+                                self?.sendPresence(here: true)
+                                self?.refreshTasks()
+                            }
+                        },
+                        onEvent: { ev in
+                            Task { @MainActor [weak self] in
+                                self?.handleEvent(ev)
+                            }
+                        }
+                    )
+                    backoff = 1
+                } catch ApiError.unauthorized {
+                    self.lock()
+                    self.unlock()
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    self.online = false
+                    try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
+                    backoff = min(backoff * 2, 10)
+                }
+            }
+        }
+    }
+
+    private func stopStream() {
+        streamTask?.cancel()
+        streamTask = nil
+        online = false
+    }
+
+    private func loadHistory() async throws {
+        let r = try await api.get("api/history?limit=200")
+        let evs = (r["events"] as? [[String: Any]]) ?? []
+        rawEvents = evs
+        lastEventId = jsonInt64(r, "last")
+        firstEventId = evs.first.map { jsonInt64($0, "id") } ?? 0
+        hasOlder = firstEventId > 1
+        if let st = r["state"] as? [String: Any] { applyState(st) }
+        if let ws = r["workers"] as? [[String: Any]] { workers = ws.compactMap(WorkerInfo.init) }
+        if let th = r["threads"] as? [String: Any] { applyThreads(th) }
+        let echoed = Set(evs.map { jsonStr($0, "cid") }.filter { !$0.isEmpty })
+        pendingMessages.removeAll { echoed.contains($0.id) }
+        rebuildLogs()
+    }
+
+    func loadOlder() {
+        guard !loadingOlder, hasOlder, firstEventId > 1 else { return }
+        loadingOlder = true
+        Task {
+            defer { loadingOlder = false }
+            if let r = try? await api.get("api/history?before=\(firstEventId)&limit=200"),
+               let evs = r["events"] as? [[String: Any]], !evs.isEmpty {
+                rawEvents.insert(contentsOf: evs, at: 0)
+                firstEventId = jsonInt64(rawEvents[0], "id")
+                hasOlder = firstEventId > 1
+                rebuildLogs()
+            } else {
+                hasOlder = false
+            }
+        }
+    }
+
+    private func rebuildLogs() {
+        asks = AsksTracker()
+        chatLog = ChatLog(lane: "c", asks: asks)
+        trajLog = ChatLog(lane: "t", asks: asks)
+        for ev in rawEvents {
+            routeEvent(ev)
+        }
+        publishLogs()
+    }
+
+    private func routeEvent(_ ev: [String: Any]) {
+        if jsonStr(ev, "lane") == "t" {
+            trajLog.add(ev)
+            chatLog.fold(ev)
+        } else {
+            chatLog.add(ev)
+            trajLog.add(ev)
+        }
+    }
+
+    private func publishLogs() {
+        chatItems = chatLog.items
+        trajectoryItems = trajLog.items
+        waitingApprovals = chatLog.waitingApprovals
+    }
+
+    private func applyState(_ st: [String: Any]) {
+        dispatcherConnected = (st["connected"] as? Bool) ?? false
+        dispatcherBusy = (st["busy"] as? Bool) ?? false
+        harness = jsonStr(st, "harness")
+        if !dispatcherBusy { liveText = "" }
+    }
+
+    private func applyThreads(_ obj: [String: Any]) {
+        let list = (obj["list"] as? [[String: Any]]) ?? (obj["threads"] as? [[String: Any]]) ?? []
+        threads = list.compactMap(ThreadInfo.init)
+    }
+
+    private func handleEvent(_ ev: [String: Any]) {
+        let type = jsonStr(ev, "type")
+        if ev["id"] != nil {
+            let id = jsonInt64(ev, "id")
+            if id <= lastEventId { return }
+            lastEventId = id
+            if type == "assistant" { liveText = "" }
+            if type == "user" {
+                let cid = jsonStr(ev, "cid")
+                if !cid.isEmpty { pendingMessages.removeAll { $0.id == cid } }
+            }
+            rawEvents.append(ev)
+            routeEvent(ev)
+            publishLogs()
+            return
+        }
+        switch type {
+        case "state":
+            applyState(ev)
+        case "delta":
+            if liveText.isEmpty { liveLane = jsonStr(ev, "lane") == "t" ? "t" : "c" }
+            liveText += jsonStr(ev, "text")
+        case "workers":
+            if let list = ev["list"] as? [[String: Any]] {
+                workers = list.compactMap(WorkerInfo.init)
+            }
+        case "threads":
+            applyThreads(ev)
+        case "tasks":
+            if let list = ev["tasks"] as? [[String: Any]] {
+                tasks = list.compactMap(TaskItem.init)
+            }
+        case "usage":
+            usageJSON = ev
+        default:
+            break
+        }
+    }
+
+    private func sendPresence(here: Bool) {
+        guard phase == .open, token != nil else { return }
+        let currentApi = api
+        Task { _ = try? await currentApi.post("api/presence", ["here": here]) }
+    }
+
+    // MARK: - Chat Actions
+
+    func sendMessage(text: String, images: [Data] = [], files: [(name: String, data: Data)] = []) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !images.isEmpty || !files.isEmpty else { return }
+        let cid = UUID().uuidString
+        let reply = replyTo
+        replyTo = nil
+        pendingMessages.append(PendingMessage(id: cid, text: trimmed))
+
+        Task {
+            do {
+                var uploadedIds: [String] = []
+                for f in files {
+                    let res = try await api.upload(name: f.name, data: f.data)
+                    let fid = jsonStr(res, "id")
+                    if !fid.isEmpty { uploadedIds.append(fid) }
+                }
+                let encodedImages: [[String: String]] = images.map { data in
+                    ["data": "data:image/jpeg;base64," + data.base64EncodedString()]
+                }
+                var body: [String: Any] = [
+                    "text": trimmed,
+                    "cid": cid,
+                    "images": encodedImages,
+                    "files": uploadedIds,
+                ]
+                if let reply { body["reply"] = reply.id }
+                _ = try await api.post("api/send", body)
+            } catch {
+                if let idx = pendingMessages.firstIndex(where: { $0.id == cid }) {
+                    pendingMessages[idx].failed = true
+                }
+            }
+        }
+    }
+
+    func interrupt() {
+        Task { _ = try? await api.post("api/interrupt") }
+    }
+
+    func decideApproval(aid: String, approve: Bool, option: String? = nil, note: String? = nil) {
+        var body: [String: Any] = ["decision": approve ? "approve" : "deny"]
+        if let option { body["option"] = option }
+        if let note, !note.isEmpty { body["note"] = note }
+        Task {
+            do {
+                _ = try await api.post("api/approvals/\(Api.escape(aid))", body)
+            } catch {
+                notice = "Couldn't send your answer."
+            }
+        }
+    }
+
+    func submitSecret(aid: String, value: String) {
+        Task {
+            do {
+                _ = try await api.post("api/approvals/\(Api.escape(aid))/secret", ["value": value])
+            } catch {
+                notice = "Couldn't send the secret."
+            }
+        }
+    }
+
+    // MARK: - Secondary Screens
+
+    func refreshTasks() {
+        Task {
+            if let r = try? await api.get("api/tasks"), let list = r["tasks"] as? [[String: Any]] {
+                tasks = list.compactMap(TaskItem.init)
+            }
+        }
+    }
+
+    func toggleTask(_ task: TaskItem) {
+        let nextDone = !task.isDone
+        let cleanId = task.id.hasPrefix("#") ? String(task.id.dropFirst()) : task.id
+        Task {
+            _ = try? await api.post("api/tasks/\(Api.escape(cleanId))/tick", ["done": nextDone])
+            refreshTasks()
+        }
+    }
+
+    func refreshUsage() {
+        Task {
+            if let r = try? await api.get("api/usage") { usageJSON = r }
+        }
+    }
+
+    func refreshWatches() {
+        Task {
+            if let r = try? await api.get("api/watches"), let list = r["watches"] as? [[String: Any]] {
+                watches = list.compactMap(WatchRule.init)
+            }
+        }
+    }
+
+    func removeWatch(_ id: String) {
+        Task {
+            _ = try? await api.post("api/watches/\(Api.escape(id))/remove")
+            refreshWatches()
+        }
+    }
+
+    func refreshSecrets() {
+        Task {
+            if let r = try? await api.get("api/secrets"), let list = r["secrets"] as? [[String: Any]] {
+                secrets = list.compactMap(SecretEntry.init)
+            }
+        }
+    }
+
+    func deleteSecret(_ name: String) {
+        Task {
+            _ = try? await api.post("api/secrets/\(Api.escape(name))/delete")
+            refreshSecrets()
+        }
+    }
+
+    func search(query: String) {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            searchHits = []
+            return
+        }
+        searching = true
+        Task {
+            defer { searching = false }
+            if let r = try? await api.get("api/search?q=" + Api.escape(q)),
+               let list = r["hits"] as? [[String: Any]] ?? r["results"] as? [[String: Any]] {
+                searchHits = list.compactMap(SearchHit.init)
+            }
+        }
+    }
+
+    func downloadExport() async throws -> URL {
+        let (data, response) = try await api.bytes("api/export")
+        let suggested = response.suggestedFilename ?? "seimei-export.jsonl.gz"
+        let url = URL.temporaryDirectory.appendingPathComponent(suggested)
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    // MARK: - Push & Notification Actions
+
     private func registerPush() {
-        // The system asks the user only the first time; later calls return that answer.
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         UIApplication.shared.registerForRemoteNotifications()
     }
 
-    /// The APNs token, which comes after each login's registration.
     func pushToken(_ deviceToken: Data) {
         guard phase == .open else { return }
-        // A debug build is signed for the APNs sandbox; Xcode signs an App Store or Ad Hoc export for production.
         #if DEBUG
         let sandbox = true
         #else
         let sandbox = false
         #endif
         let body = PushNote.registration(deviceToken: deviceToken, sandbox: sandbox)
-        Task {
-            // On failure the server keeps the last token it had; the next login sends it again.
-            _ = try? await api.post("api/devices/push", body)
-        }
+        Task { _ = try? await api.post("api/devices/push", body) }
     }
 
-    /// An action on a notification: Allow or Deny on a card, a reply, or a tap.
     func act(on note: PushNote, action: String, text: String?) {
         switch action {
         case "allow", "deny":
             guard let post = note.decision(action == "allow") else { return }
-            answer(Answer(post: post, failed: "Couldn't send your answer. Answer the card on the page."))
+            answer(Answer(post: post, failed: "Couldn't send your answer. Answer the card in the chat."))
         case "reply":
             let said = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !said.isEmpty {
-                answer(Answer(post: note.replyRequest(text: said), failed: "Couldn't send your reply: \(said)"))
-            }
+            guard !said.isEmpty else { return }
+            answer(Answer(post: note.replyRequest(text: said), failed: "Couldn't send your reply."))
         default:
-            link = note.link
+            if let thread = note.thread {
+                destination = .threads
+                activeThreadId = thread
+            } else {
+                destination = .chat
+            }
         }
     }
 
-    /// While the app is locked a notification's answer waits for the next login, so it never skips the lock.
-    private func answer(_ answer: Answer) {
-        guard phase != .unpaired else { return }
-        lockIfStale()
-        pending.append(answer)
+    private func answer(_ item: Answer) {
+        pendingAnswers.append(item)
         if phase == .open {
-            sendPending()
-        } else if UIApplication.shared.applicationState == .active {
+            sendPendingAnswers()
+        } else {
             unlock()
         }
     }
 
-    /// Sends the answers that waited; a card settled meanwhile (409) counts as answered.
-    private func sendPending() {
-        guard phase == .open, !pending.isEmpty else { return }
-        let list = pending
-        pending = []
+    private func sendPendingAnswers() {
+        guard phase == .open, !pendingAnswers.isEmpty else { return }
+        let items = pendingAnswers
+        pendingAnswers = []
         Task {
-            for (i, answer) in list.enumerated() {
+            for item in items {
                 do {
-                    _ = try await api.post(answer.post.path, answer.post.body)
-                } catch ApiError.status(409, _) {
-                    continue
+                    _ = try await api.post(item.post.path, item.post.body)
                 } catch ApiError.unauthorized {
-                    pending.append(contentsOf: list[i...])
-                    relogin()
+                    pendingAnswers.append(item)
+                    lock()
+                    unlock()
                     return
                 } catch {
-                    notice = answer.failed
+                    notice = item.failed
                 }
             }
         }

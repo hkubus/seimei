@@ -256,7 +256,7 @@ The binary, the server and the clients:
 - `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. `md.js` renders replies, `chart.js` draws their charts and `tex.js` their maths. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
 - `android/`: the app, with the same screens in Compose. `Dictate.kt` is the mic. `shared/` holds what the phone and the watch both use: `Markdown.kt` reads replies, `Chart.kt` checks their charts and `Tex.kt` writes their maths. The phone's `Charts.kt` draws the charts.
 - `desktop/`: the desktop app in Tauri, a workspace of its own. It pairs like a phone, shows the web page, and answers the computer plugin's requests.
-- `ios/`: the iPhone app in SwiftUI. It pairs with a Secure Enclave key, shows the web page, and takes APNs notifications with actions. `ios/SeimeiKit` is its protocol code, a Swift package with tests that also run on Linux.
+- `ios/`: the native iPhone app in SwiftUI. It pairs with a Secure Enclave key, renders chat, trajectory, cards, shikigami, side threads, tasks, search, usage, watches, and settings natively, and takes APNs notifications with actions. `ios/SeimeiKit` is its protocol code, a Swift package with tests that also run on Linux.
 
 ## Tests
 
