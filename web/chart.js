@@ -943,7 +943,7 @@ function matrix(box, s) {
     }
     return td;
   })]);
-  box.append(tableOf(head, rows), el('div', 'chart-note', 'Darker is better in each column.'));
+  box.append(tableOf(head, rows), el('div', 'chart-note', 'A stronger shade is better in each column.'));
 }
 
 // ---------- compare: two to four things side by side, a row per property, in words ----------
