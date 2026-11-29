@@ -116,7 +116,7 @@ final class Model {
         server = defaults.string(forKey: "server") ?? ""
         name = defaults.string(forKey: "name") ?? ""
         faceID = defaults.object(forKey: "faceID") as? Bool ?? true
-        themeId = defaults.string(forKey: "themeId") ?? "material-you"
+        themeId = defaults.string(forKey: "themeId") ?? "catppuccin"
         phase = device == nil ? .unpaired : .locked
     }
 

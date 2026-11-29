@@ -11,12 +11,14 @@ struct SeimeiApp: App {
     }
 }
 
-/// The screen for the model's phase: pairing, the lock, or the native app shell.
+/// Injects the active seimei `Tokens` into the environment and switches between pairing, lock, and the native app.
 struct RootView: View {
     @Bindable var model: Model
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let t = model.theme.tokens(for: colorScheme)
         Group {
             switch model.phase {
             case .unpaired:
@@ -29,6 +31,8 @@ struct RootView: View {
                 MainView(model: model)
             }
         }
+        .environment(\.tokens, t)
+        .tint(t.primary)
         .onChange(of: scenePhase, initial: true) { _, phase in
             model.scene(phase)
         }

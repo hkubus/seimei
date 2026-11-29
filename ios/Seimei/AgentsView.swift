@@ -1,44 +1,60 @@
 import SeimeiKit
 import SwiftUI
 
-/// Lists active and finished shikigami and opens their live transcript.
+/// Lists active and finished shikigami in Android-styled `t.container` cards.
 struct AgentsView: View {
     @Bindable var model: Model
+    @Environment(\.tokens) private var t
 
     var body: some View {
         let active = model.workers.filter { !$0.archived }
-        List {
-            if active.isEmpty {
-                ContentUnavailableView("No shikigami", systemImage: "cpu", description: Text("Workers summoned by seimei show here."))
-            } else {
-                ForEach(active) { worker in
-                    NavigationLink(destination: WorkerDetailView(worker: worker, model: model)) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(worker.name).font(.headline)
-                                Spacer()
-                                Text(worker.state)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(worker.state == "running" ? model.theme.accent : .secondary)
+        ScrollView {
+            LazyVStack(spacing: 10) {
+                if active.isEmpty {
+                    Text("No shikigami yet")
+                        .font(.system(size: 14))
+                        .foregroundStyle(t.text3)
+                        .padding(.top, 48)
+                } else {
+                    ForEach(active) { worker in
+                        NavigationLink(destination: WorkerDetailView(worker: worker, model: model)) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(worker.name)
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(t.text)
+                                    Spacer()
+                                    Text(worker.state)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(worker.state == "running" ? t.onPrimary : t.text2)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(worker.state == "running" ? t.primary : t.containerHigh, in: Capsule())
+                                }
+                                if !worker.summary.isEmpty {
+                                    Text(worker.summary)
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(t.text2)
+                                        .lineLimit(2)
+                                }
+                                HStack(spacing: 8) {
+                                    if !worker.model.isEmpty { Text(worker.model) }
+                                    if !worker.cwd.isEmpty { Text(worker.cwd).lineLimit(1) }
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(t.text3)
                             }
-                            if !worker.summary.isEmpty {
-                                Text(worker.summary)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                            HStack(spacing: 8) {
-                                if !worker.model.isEmpty { Text(worker.model) }
-                                if !worker.cwd.isEmpty { Text(worker.cwd).lineLimit(1) }
-                            }
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(t.container, in: RoundedRectangle(cornerRadius: 16))
                         }
-                        .padding(.vertical, 2)
+                        .buttonStyle(.plain)
                     }
                 }
             }
+            .padding(16)
         }
+        .background(t.surface)
     }
 }
 
@@ -46,33 +62,35 @@ struct AgentsView: View {
 struct WorkerDetailView: View {
     let worker: WorkerInfo
     @Bindable var model: Model
+    @Environment(\.tokens) private var t
 
     @State private var items: [ChatItem] = []
     @State private var draft = ""
     @State private var loading = true
 
     var body: some View {
-        VStack(spacing: 0) {
+        ScrollView {
             if loading {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView().tint(t.primary).padding(.top, 48)
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(items) { item in
-                            ChatRowView(item: item, model: model, lane: "c")
-                        }
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(items) { item in
+                        ChatRowView(item: item, model: model, lane: "c")
                     }
-                    .padding(14)
                 }
+                .padding(16)
             }
-            Divider()
+        }
+        .background(t.surface)
+        .edgeBar(.bottom, fallback: t.surface) {
             HStack(spacing: 8) {
                 TextField("Message \(worker.name)", text: $draft, axis: .vertical)
                     .lineLimit(1...4)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color(.secondarySystemBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 18))
+                    .font(.system(size: 16))
+                    .foregroundStyle(t.text)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .glassSurface(in: RoundedRectangle(cornerRadius: 24), tint: t.containerHigh)
                 Button {
                     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { return }
@@ -82,14 +100,22 @@ struct WorkerDetailView: View {
                         await load()
                     }
                 } label: {
-                    Image(systemName: "arrow.up.circle.fill").font(.title2)
+                    let ready = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(ready ? t.onPrimary : t.text3)
+                        .frame(width: 40, height: 40)
+                        .background(ready ? t.primary : t.containerHigh, in: Circle())
                 }
+                .buttonStyle(.plain)
                 .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
+            .glassGroup(spacing: 8)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
         .navigationTitle(worker.name)
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
             if worker.state == "running" {
                 ToolbarItem(placement: .topBarTrailing) {
