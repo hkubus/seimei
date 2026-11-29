@@ -26,3 +26,4 @@ mod threads;
 mod update;
 mod voice;
 mod voice_direct;
+mod watch_cards;

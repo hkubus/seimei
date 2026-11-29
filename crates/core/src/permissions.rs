@@ -394,6 +394,10 @@ mod tests {
         let got = deny_paths(&toml::Table::new());
         assert_eq!(got.len(), 14);
         assert!(got.contains(&format!("{data}/auth.json")) && got.contains(&format!("{data}/dev/signing/")), "{got:?}");
+        assert!(
+            got.contains(&format!("{data}/hooks.json")) && got.contains(&format!("{data}/dev/hooks.json")),
+            "{got:?}"
+        );
         let cfg: toml::Table = "deny_paths = [\"~/.ssh/\", \"/etc/key\", \"rel/x\"]".parse().unwrap();
         let home = crate::paths::home().display().to_string();
         assert_eq!(deny_paths(&cfg), [format!("{home}/.ssh/"), "/etc/key".to_string()]);

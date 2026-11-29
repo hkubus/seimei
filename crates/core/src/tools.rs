@@ -953,43 +953,6 @@ impl Tools {
                 if !wakes && !poll && !report && !hook && rule.title.is_empty() && known {
                     return text("A rule needs a title for its ping.", true);
                 }
-                // A webhook opens a door to the internet: the user approves it on a card.
-                if hook {
-                    let auth = match watches::webhook_check(&rule) {
-                        Ok(auth) => auth,
-                        Err(e) => return text(&format!("Could not add: {e}"), true),
-                    };
-                    let proof = if auth == "token" {
-                        "a secret token in its Authorization header or its URL"
-                    } else {
-                        "a signature of its body made with a secret"
-                    };
-                    let does = match (rule.run.trim(), rule.note.trim()) {
-                        ("", "") => "pings you".to_string(),
-                        ("", _) => "wakes seimei with what it says".to_string(),
-                        (run, _) => format!("runs `{run}` on the server, with its body in a file"),
-                    };
-                    let what = if rule.title.is_empty() { rule.note.trim().to_string() } else { rule.title.clone() };
-                    let detail = format!(
-                        "For: {what}. Anyone on the internet can call its /hooks/ URL; a delivery counts only with {proof}, at most 24 a day, and {does}. The URL and secret show on your Watches page."
-                    );
-                    let card = json!({"action": "command", "target": "open a webhook that senders outside can call",
-                        "detail": detail});
-                    // A blocking thread: it may wait on the runtime.
-                    let outcome =
-                        tokio::runtime::Handle::current().block_on(self.pool.approvals.hold(card, "seimei", None));
-                    if outcome != "approved" {
-                        return text(&format!("Not added: the user {outcome} the card."), false);
-                    }
-                }
-                // A poll rule runs once first: a broken command is heard about now, not after five failures.
-                if poll && rule.target != "*" {
-                    // A blocking thread: it may wait on the runtime.
-                    match tokio::runtime::Handle::current().block_on(watches::poll_output(&rule.target)) {
-                        Ok(out) => rule.seen = Some(out),
-                        Err(e) => return text(&format!("Could not add: its first run failed: {e}"), true),
-                    }
-                }
                 let session = arg(a, "session");
                 if rule.trigger == "after_reboot" && !session.trim().is_empty() {
                     let own = self.pool.own_sessions();
@@ -998,6 +961,27 @@ impl Tools {
                     };
                     rule.session =
                         json!({"id": s.session_id, "name": s.name, "cwd": s.cwd, "message": arg(a, "message")});
+                }
+                let card = match self.watches.check(&rule).and_then(|r| watches::card(&r)) {
+                    Ok(card) => card,
+                    Err(e) => return text(&format!("Could not add: {e}"), true),
+                };
+                // A shell command or a door to the internet waits for the user's card, whatever the permission mode, as seimei's other cards do.
+                if let Some(card) = card {
+                    // A blocking thread: it may wait on the runtime.
+                    let outcome =
+                        tokio::runtime::Handle::current().block_on(self.pool.approvals.hold(card, "seimei", None));
+                    if outcome != "approved" {
+                        return text(&format!("Not added: the user {outcome} the card."), false);
+                    }
+                }
+                // A poll rule runs once first: a broken command is heard about now, not after five failures.
+                if poll {
+                    // A blocking thread: it may wait on the runtime.
+                    match tokio::runtime::Handle::current().block_on(watches::poll_output(&rule.target)) {
+                        Ok(out) => rule.seen = Some(out),
+                        Err(e) => return text(&format!("Could not add: its first run failed: {e}"), true),
+                    }
                 }
                 let r = match self.watches.add(rule) {
                     Ok(r) => r,
