@@ -57,26 +57,40 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// An MCP server for the session: one the agent starts (stdio: the plugins and seimei's own tools), or one at a `url` (streamable HTTP, sent with `headers`).
-#[derive(Clone, Debug, Default)]
-pub struct McpServer {
-    pub name: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub env: Vec<(String, String)>,
-    /// Empty for a stdio server.
-    pub url: String,
-    pub headers: Vec<(String, String)>,
+/// An MCP server the agent connects to for the session: stdio or Streamable HTTP.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpServer {
+    Stdio {
+        name: String,
+        command: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+    },
+    Http {
+        name: String,
+        url: String,
+        headers: Vec<(String, String)>,
+    },
 }
 
 impl McpServer {
-    fn to_json(&self) -> Value {
-        let pairs =
-            |v: &[(String, String)]| -> Vec<Value> { v.iter().map(|(k, v)| json!({"name": k, "value": v})).collect() };
-        if !self.url.is_empty() {
-            return json!({"type": "http", "name": self.name, "url": self.url, "headers": pairs(&self.headers)});
+    pub fn name(&self) -> &str {
+        match self {
+            McpServer::Stdio { name, .. } | McpServer::Http { name, .. } => name,
         }
-        json!({"name": self.name, "command": self.command, "args": self.args, "env": pairs(&self.env)})
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            McpServer::Stdio { name, command, args, env } => {
+                let env: Vec<Value> = env.iter().map(|(k, v)| json!({"name": k, "value": v})).collect();
+                json!({"name": name, "command": command, "args": args, "env": env})
+            }
+            McpServer::Http { name, url, headers } => {
+                let headers: Vec<Value> = headers.iter().map(|(k, v)| json!({"name": k, "value": v})).collect();
+                json!({"type": "http", "name": name, "url": url, "headers": headers})
+            }
+        }
     }
 }
 
@@ -90,6 +104,8 @@ pub struct Options {
     pub env: Vec<(String, String)>,
     pub env_remove: Vec<String>,
     pub mcp_servers: Vec<McpServer>,
+    /// Preferred MCP servers when the agent advertises `agentCapabilities.mcpCapabilities.http: true`.
+    pub mcp_http_servers: Vec<McpServer>,
     /// Go on with this session (session/load) instead of a new one.
     pub load: Option<String>,
     /// Model to switch the session to once opened (session/set_model).
@@ -323,12 +339,17 @@ impl Client {
         if v != PROTOCOL_VERSION {
             return Err(Error::Unsupported(format!("the agent speaks ACP version {v}, not {PROTOCOL_VERSION}")));
         }
+        let http_ok = self.supports_http_mcp();
+        let servers = if !opts.mcp_http_servers.is_empty() && http_ok {
+            &opts.mcp_http_servers
+        } else {
+            &opts.mcp_servers
+        };
         // ACP lets a client send an HTTP server only to an agent that says it takes them.
-        let http = self.init["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true);
         let (mcp, left): (Vec<&McpServer>, Vec<&McpServer>) =
-            opts.mcp_servers.iter().partition(|m| m.url.is_empty() || http);
+            servers.iter().partition(|s| http_ok || matches!(s, McpServer::Stdio { .. }));
         if !left.is_empty() {
-            let names: Vec<&str> = left.iter().map(|m| m.name.as_str()).collect();
+            let names: Vec<&str> = left.iter().map(|m| m.name()).collect();
             eprintln!("seimei: {} takes no HTTP MCP servers; left out: {}", opts.program.display(), names.join(", "));
         }
         let mcp: Vec<Value> = mcp.into_iter().map(McpServer::to_json).collect();
@@ -395,6 +416,13 @@ impl Client {
     /// Whether a prompt may carry image blocks: an ACP agent that says so.
     pub fn takes_images(&self) -> bool {
         self.codex.is_none() && self.init["agentCapabilities"]["promptCapabilities"]["image"] == json!(true)
+    }
+
+    /// Whether the ACP agent supports HTTP MCP transport (advertised, or Antigravity ACP Server which handles it without advertising).
+    pub fn supports_http_mcp(&self) -> bool {
+        self.codex.is_none()
+            && (self.init["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true)
+                || self.init["agentInfo"]["name"] == json!("Antigravity ACP Server"))
     }
 
     /// Start an ACP turn on content blocks (text, and images if [`Client::takes_images`]).
@@ -633,4 +661,52 @@ fn permission(id: Value, p: &Value, calls: &HashMap<String, ToolCall>, handler: 
         let _ = rpc2.send(json!({"jsonrpc": "2.0", "id": id2, "result": {"outcome": o}}));
     });
     slot.insert(key, (id, task.abort_handle(), json!({"outcome": {"outcome": "cancelled"}})));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_server_http_and_stdio_json_formats() {
+        let http = McpServer::Http {
+            name: "queue".into(),
+            url: "http://127.0.0.1:8417/_mcp/queue".into(),
+            headers: vec![("Authorization".into(), "Bearer tok123".into())],
+        };
+        assert_eq!(
+            http.to_json(),
+            json!({
+                "type": "http",
+                "name": "queue",
+                "url": "http://127.0.0.1:8417/_mcp/queue",
+                "headers": [{"name": "Authorization", "value": "Bearer tok123"}]
+            })
+        );
+        let stdio = McpServer::Stdio {
+            name: "queue".into(),
+            command: "/usr/bin/seimei".into(),
+            args: vec!["plugin".into(), "queue".into()],
+            env: vec![("SEIMEI_TOKEN".into(), "tok123".into())],
+        };
+        assert_eq!(
+            stdio.to_json(),
+            json!({
+                "name": "queue",
+                "command": "/usr/bin/seimei",
+                "args": ["plugin", "queue"],
+                "env": [{"name": "SEIMEI_TOKEN", "value": "tok123"}]
+            })
+        );
+    }
+
+    #[test]
+    fn supports_http_mcp_checks_agent_capabilities() {
+        let check = |init: Value| {
+            init["agentCapabilities"]["mcpCapabilities"]["http"] == json!(true)
+        };
+        assert!(check(json!({"agentCapabilities": {"mcpCapabilities": {"http": true}}})));
+        assert!(!check(json!({"agentCapabilities": {"mcpCapabilities": {"http": false}}})));
+        assert!(!check(json!({"agentCapabilities": {}})));
+    }
 }

@@ -43,6 +43,7 @@ enabled = []
 #   browser  Firefox or a Chromium browser through the extension in plugins/browser/extension/.
 #   music    Quod Libet and the session's media players (MPRIS).
 #   queue    GPU turns: every session's GPU and NPU commands take turns (claude-queue's shim and prefix).
+#   watch    the Wear OS watch over adb: screen, taps, elements, apps, media and volume (the watch app's relay and accessibility service).
 #   homeassistant  the house's devices and sensors through Home Assistant's REST API.
 
 # [plugins.desktop]
@@ -57,6 +58,9 @@ enabled = []
 
 # [plugins.queue]
 # lib = "~/.local/lib/claude-queue"   # where claude-queue's library lives
+
+# [plugins.watch]
+# serial = "127.0.0.1:5590"   # the watch's adb device: the relay's address ([server] adb) when left out
 
 # [plugins.homeassistant]
 # url = "http://homeassistant.local:8123"   # Home Assistant's address; the plugin stays off without it

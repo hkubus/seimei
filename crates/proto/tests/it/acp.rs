@@ -240,12 +240,11 @@ async fn cancel_ends_the_turn_and_answers_an_open_permission() {
 #[tokio::test]
 async fn modes_mcp_servers_and_refused_requests() {
     let mut o = options("modes");
-    o.mcp_servers = vec![McpServer {
+    o.mcp_servers = vec![McpServer::Stdio {
         name: "queue".into(),
         command: "/usr/bin/seimei".into(),
         args: vec!["plugin".into(), "queue".into()],
         env: vec![("SEIMEI_TOKEN".into(), "t0k".into()), ("SEIMEI_SOCKET".into(), "/run/x.sock".into())],
-        ..McpServer::default()
     }];
     let mut c = Client::connect(o.clone(), Pick::new(None)).await.unwrap();
     c.set_mode("code").await.unwrap();
@@ -269,12 +268,11 @@ async fn modes_mcp_servers_and_refused_requests() {
 #[tokio::test]
 async fn http_servers_go_only_to_an_agent_that_takes_them() {
     let mut o = options("http");
-    let stdio = McpServer { name: "queue".into(), command: "/usr/bin/seimei".into(), ..McpServer::default() };
-    let http = McpServer {
+    let stdio = McpServer::Stdio { name: "queue".into(), command: "/usr/bin/seimei".into(), args: vec![], env: vec![] };
+    let http = McpServer::Http {
         name: "deals".into(),
         url: "https://deals.example/mcp".into(),
         headers: vec![("Authorization".into(), "Bearer t0k".into())],
-        ..McpServer::default()
     };
     o.mcp_servers = vec![stdio, http];
     let mut c = Client::connect(o.clone(), Pick::new(None)).await.unwrap();

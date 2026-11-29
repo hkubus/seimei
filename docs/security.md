@@ -9,7 +9,7 @@ seimei listens on 127.0.0.1 only, and serves only the Host names of its configur
 The service worker is `/sw.js`, and it holds no data. There are two kinds of session:
 
 - **Browsers:** a 30-day `__Host-` cookie after the password or a passkey. The cookie is Lax, HttpOnly and Secure.
-- **Phones:** a 12-hour bearer token after the phone signs a challenge with a key in its keystore. The fingerprint unlocks the key, and the token lives only in the app's memory.
+- **Phones:** a 12-hour bearer token after the phone signs a challenge with a key in its keystore. The fingerprint unlocks the key for each login. A phone without one uses its screen lock instead, and a device without a screen lock uses the key unguarded. The token lives only in the app's memory.
 
 POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB. A webhook delivery needs neither: it carries its own proof and reads at most 256 KB.
 
@@ -58,7 +58,9 @@ Some tools of seimei's ask the user themselves, whatever the permission mode. A 
 - The desktop plugin reads the user's clipboard only after their card, once per call.
 - The homeassistant plugin calls a service on a lock, the alarm, a cover or a scene only after the user's card, and the same goes for anything that reaches one of them or an entity in `access`. Remote commands, scripts, automations, notifications, Home Assistant itself and services that are not everyday device control get a card too. [plugins.md](plugins.md#home-assistant) lists every case.
 
-The music and queue plugins have no cards of their own. Writing tags, deleting a playlist and stopping the GPU holder go as the harness's permissions decide.
+The music, queue and watch plugins have no cards of their own. Writing tags, deleting a playlist, stopping the GPU holder and acting on the watch go as the harness's permissions decide.
+
+The watch plugin's accessibility service answers only adb's shell on the watch. It never sends the text of a password field and refuses to fill one.
 
 A homeassistant card approves one call. It offers no "always allow", and the plugin remembers no approval.
 

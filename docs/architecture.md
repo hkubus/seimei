@@ -15,7 +15,8 @@ phone app / web page ──https──> proxy ──> 127.0.0.1:8417  seimei
             │ audit.rs:      every tool call, from the harness's events       │
             │ permissions.rs: Claude Code's permission prompts become cards   │
             │ sessions.rs / adopt.rs: the user's own Claude Code sessions     │
-            │ plugins/: desktop, browser, music, queue, homeassistant (MCP)  │
+            │ plugins/: desktop, browser, music, queue, watch,                │
+            │   homeassistant (MCP servers)                                   │
             └─────────────────────────────────────────────────────────────────┘
                            │ stream-json over stdio (crates/proto)
                            ▼
@@ -26,7 +27,7 @@ The workspace has five parts:
 
 - `crates/proto`: the clients for Claude Code's stream-json protocol, ACP and Codex.
 - `crates/core`: state, sessions, the audit log, push and the plugin host.
-- `plugins/*`: one crate per built-in plugin, for desktop, browser, music, queue and homeassistant.
+- `plugins/*`: one crate per built-in plugin, for desktop, browser, music, queue, watch and homeassistant.
 - `crates/server`: the HTTP routes. The web page in `web/` is built into the binary.
 - `crates/seimei`: the binary, with serve, setup, update and the account commands.
 
@@ -38,6 +39,8 @@ seimei runs three kinds of session: the dispatcher, the shikigami and the user's
 
 - **The dispatcher**, named "seimei", is one session that never ends. It resumes the same session id after every restart and compacts its own context. Its tools are an in-process MCP server, `mcp__seimei__*`: summon, message, tune, notes, tasks, notify, cards, sessions and files.
 - **Shikigami** are worker sessions inside seimei, each with a name, a folder, a model and an effort. Each runs on its own Claude Code process, or on an ACP or Codex agent. Their tools, `mcp__shikigami__*`, let them ask the user, move along the board, and show the user an image or a file. The chat marks those as the shikigami's.
+  - A summon with `worktree` (a branch name) gives the shikigami a git worktree of its own, so two writers never share a checkout. seimei makes it in `worktrees/<id>-<name>` in the state folder, from the HEAD of the checkout that holds its folder. A branch that exists is checked out as it is, never reset. The shikigami works in the same subfolder there, and its record keeps the worktree's path, checkout and branch.
+  - The dispatcher's archive tool archives a shikigami that ended, as the user's Archive action does. With `remove_worktree` it also runs `git worktree remove` on its worktree, and the branch stays. A worktree with changes not committed stays unless `force`.
 - **Side threads** are small chats for tangents, apart from the dispatcher's context. Each runs on its own Claude Code process with look-up tools only, named by its first reply. The user starts one from the top bar or from a message of seimei's, and sends seimei its summary as their own message. The dispatcher lists, reads, starts and messages them, and offers one under a reply. A thread archives itself after a day without activity and keeps its text. It can become a shikigami with its text as context, and is read-only from then on.
 - **The user's own sessions** come from Claude Code's registry in `~/.claude/sessions/*.json` and from the transcripts. The page lists them. A session's page shows its transcript, with the prompts queued mid-turn or relayed by seimei. The server looks at each transcript four times a second. After some compactions Claude Code logs a session's turns only in the API requests it keeps there, so the page reads those as well. When one grows, it tells the clients on the stream, and an open page reads on at once. A background task's end shows as a note. When Claude Code moves a terminal's session to a background job, the job's process is that session's one row. Its messages go there too. The link comes from the parked terminal's record or the job's command line, and seimei keeps it in `moved-sessions.json` once seen, since the terminal may close and a respawned job no longer says. The warm spare kept for the next job is no one's work and is left out. seimei's own sessions are left out by its records. Another seimei's are left out by their names, but only where the SDK drives them. A session in a terminal or a background job is the user's whatever its name. So one handed over lists like any other. Adopting one makes it a shikigami, and stopping, resuming or deleting one takes a card.
 
@@ -96,6 +99,7 @@ A watch rule pings the user, or wakes the dispatcher with its own note, when som
 - **weekly_report** posts the last seven days in the chat as a message of seimei's and pings the user "Your week" with a one-line summary, with no model. It says what was done on the board and what is open, the shikigami that finished or failed, the spend at API prices, the weekly limit, the cards answered or left to expire, how often watch rules fired (`watch/fired.json` keeps 8 days of that), and the poll rules that fail. Its cron target is Monday 09:00 unless given. seimei adds the rule at the first start and notes that in `report.json`, so a rule the user removed stays removed. A report more than a day late is skipped. The dispatcher hears a line that it was posted.
 - **run** on a time, poll or webhook rule is a shell command seimei runs when the rule fires, in place of waking the dispatcher. The user approves it on a card when the rule is added. It runs as a command_exits rule of its own, one at a time per rule, with `SEIMEI_RULE`, a poll's new output in `SEIMEI_OUTPUT`, and a webhook's event in `SEIMEI_EVENT` and its body's file in `SEIMEI_BODY`. An exit of 0 is the job done: the rule keeps the code for the page, and the dispatcher hears nothing. Any other exit wakes the dispatcher with the code, the last lines fenced as data, and what fired the rule.
 - **after_reboot** holds a note for the first start on a new boot. A shikigami leaves one with its own after_reboot tool.
+- **shikigami_all_done** wakes the dispatcher once every shikigami it names has ended: done, failed, stopped or interrupted. The rule keeps each one's last state, so those that ended before it count. When all of them ended already, it fires as it is added. It expires after its hours.
 
 A command outlives a restart of seimei. Under systemd it runs in a scope of its own. Elsewhere it runs in a cgroup next to seimei's, since the OpenRC service empties seimei's cgroup on stop. A restarted seimei finds it by pid and start time and still sees its exit file. A command that ends without one, after a kill or a reboot, wakes the dispatcher with no exit code. seimei never runs it again by itself.
 
@@ -161,7 +165,7 @@ seimei keeps its config in `~/.config/seimei/` and its state in `~/.local/share/
 | `~/.local/state/seimei/seimei.log` | the OpenRC service's log |
 | `$XDG_RUNTIME_DIR/seimei/browser.sock` | the browser connector's socket |
 
-The state folder holds the events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds the watch rules, `hooks.json` the webhooks' secrets, `heartbeat.json` what the heartbeat found, `report.json` when the weekly report rule was added, `memory.json` the versions of the notes and style, and `boot.json` with `sessions-seen.json` what a start after a reboot reports. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
+The state folder holds the events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `watches.json` holds the watch rules, `hooks.json` the webhooks' secrets, `heartbeat.json` what the heartbeat found, `report.json` when the weekly report rule was added, `memory.json` the versions of the notes and style, and `boot.json` with `sessions-seen.json` what a start after a reboot reports. `usage.json` keeps each harness's rate-limit windows under `by_harness`, so one harness's reading never replaces another's. Its top-level `windows`, which the watch reads, are the dispatcher's harness's. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
 
 ## Themes
 
@@ -227,7 +231,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 
 - `dispatcher.rs`: the permanent session and the routing of event turns, on the harness `[dispatcher] harness` names. Its prompt is `dispatcher.md`, and `format.md` the charts and maths that all prompts share.
 - `harness/`: the `Harness` trait the dispatcher's turns read, as `Ev` events. `harness/claude.rs` is the Claude Code implementation, and `harness/acp.rs` the one for ACP agents and Codex.
-- `workers/`: shikigami, with summon, resume and hand-over. `workers/thread.rs` holds the side threads, which run on the same sessions.
+- `workers/`: shikigami, with summon, resume and hand-over. `workers/thread.rs` holds the side threads, which run on the same sessions, and `workers/worktree.rs` a shikigami's own git worktree.
 - `workers/claude.rs`: the Claude Code adapter. It holds the CLI flags and env, the transcript and session-registry layout, hooks, settings paths, tool names and model prices.
 - `workers/acp_session.rs`: the adapter for ACP and Codex agents.
 - `tools.rs`: the dispatcher's MCP tools, with schemas in `data/tools.json`.

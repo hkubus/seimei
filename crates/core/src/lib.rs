@@ -38,6 +38,7 @@ pub mod tools;
 pub mod transcripts;
 pub mod uploads;
 pub mod usage;
+pub mod usage_cache;
 pub mod util;
 pub mod vibe;
 pub mod voice;

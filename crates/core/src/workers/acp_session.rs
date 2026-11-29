@@ -15,10 +15,14 @@ impl Session {
         let (name, started) = (r.name.clone(), r.started);
         let groups = self.w.granted();
         let plugins = &self.pool.plugins;
-        let mut servers = Map::from_iter([("shikigami".into(), json!({}))]);
-        servers.extend(plugins.servers(&name, Some(&self.w.id), Some(&groups)));
-        servers.insert("shikigami".into(), Value::Object(plugins.own_server(&name, Some(&self.w.id))));
-        let mcp = acp_servers(servers);
+        let mut http = Map::from_iter([("shikigami".into(), json!({}))]);
+        http.extend(plugins.servers(&name, Some(&self.w.id), Some(&groups)));
+        http.insert("shikigami".into(), Value::Object(plugins.own_server(&name, Some(&self.w.id))));
+        let mut stdio = Map::from_iter([("shikigami".into(), json!({}))]);
+        stdio.extend(plugins.stdio_servers(&name, Some(&self.w.id), Some(&groups)));
+        stdio.insert("shikigami".into(), Value::Object(plugins.own_stdio_server(&name, Some(&self.w.id))));
+        let mcp = acp_servers(stdio);
+        let mcp_http = acp_servers(http);
         let mut env = self.pool.plugins.env(&name);
         env.extend(a.env);
         let is_agy = crate::agy::is_binary(Path::new(&a.command));
@@ -30,6 +34,7 @@ impl Session {
             env,
             env_remove: vec![],
             mcp_servers: mcp,
+            mcp_http_servers: mcp_http,
             load: started.then(|| r.session_id.clone()),
             model,
             instructions: None,
@@ -69,9 +74,10 @@ impl Session {
         self.stopping = false;
         self.last_text.clear();
         self.message.clear();
+        let prompt = if self.fresh { format!("{}\n{text}", self.w.prompt()) } else { text };
+        self.acp.as_ref().expect("a session").prompt_text(&prompt).map_err(|e| e.to_string())?;
+        self.fresh = false;
         self.w.set("running", |r| r.question = None);
-        let text = if std::mem::take(&mut self.fresh) { format!("{}\n{text}", self.w.prompt()) } else { text };
-        self.acp.as_ref().expect("a session").prompt_text(&text).map_err(|e| e.to_string())?;
         self.turn = true;
         Ok(())
     }
@@ -175,7 +181,8 @@ impl Session {
             None
         };
         if usage.is_some() {
-            self.pool.usage.turn(&label, &r.session_id, usage.as_ref(), fresh);
+            let key = self.pool.harness_key(r.harness.as_deref());
+            self.pool.usage.turn(&label, &key, &r.session_id, usage.as_ref(), fresh);
         }
         if self.acp_agy {
             for text in self.pool.usage.check_agy_cache(None, &r.session_id) {
@@ -224,7 +231,7 @@ impl Session {
     }
 }
 
-/// The granted plugins as an ACP agent or Codex takes them: stdio servers, and streamable HTTP ones (the client sends those only to an agent that takes them).
+/// The granted plugins as an ACP agent or Codex takes them: stdio or streamable HTTP servers.
 /// SSE servers are left out: neither protocol needs to speak them.
 pub(crate) fn acp_servers(servers: Map<String, Value>) -> Vec<acp::McpServer> {
     let strs = |v: &Value| -> Vec<String> {
@@ -236,18 +243,13 @@ pub(crate) fn acp_servers(servers: Map<String, Value>) -> Vec<acp::McpServer> {
             .collect()
     };
     (servers.into_iter())
-        .filter_map(|(name, e)| match (e["command"].as_str(), e["url"].as_str()) {
-            (Some(command), _) => Some(acp::McpServer {
-                name,
-                command: command.into(),
-                args: strs(&e["args"]),
-                env: pairs(&e["env"]),
-                ..Default::default()
-            }),
-            (None, Some(url)) if e["type"].as_str().is_none_or(|t| t == "http") => {
-                Some(acp::McpServer { name, url: url.into(), headers: pairs(&e["headers"]), ..Default::default() })
+        .filter_map(|(name, e)| {
+            if let Some(url) = e["url"].as_str() {
+                return (e["type"].as_str().is_none_or(|t| t == "http"))
+                    .then(|| acp::McpServer::Http { name, url: url.to_string(), headers: pairs(&e["headers"]) });
             }
-            _ => None,
+            let command = e["command"].as_str()?.to_string();
+            Some(acp::McpServer::Stdio { name, command, args: strs(&e["args"]), env: pairs(&e["env"]) })
         })
         .collect()
 }
@@ -339,6 +341,11 @@ struct AcpSide {
 }
 
 impl acp::Handler for AcpSide {
+    /// Registers the subprocess PID immediately so stdio MCP calls during initialization pass process verification.
+    fn spawned(&self, pid: u32) {
+        self.w.pool().plugins.root(&self.w.name(), Some(&self.w.id), Some(pid));
+    }
+
     fn permission(&self, req: acp::PermissionRequest) -> BoxFuture<acp::Outcome> {
         let w = self.w.clone();
         let seq = w.asked.fetch_add(1, Ordering::SeqCst) + 1;
@@ -432,13 +439,11 @@ mod tests {
             "queue": {"command": "/usr/bin/seimei", "args": ["plugin", "queue"], "env": {"SEIMEI_TOKEN": "t"}},
         });
         let got = acp_servers(servers.as_object().unwrap().clone());
-        let names: Vec<&str> = got.iter().map(|m| m.name.as_str()).collect();
+        let names: Vec<&str> = got.iter().map(|m| m.name()).collect();
         assert_eq!(names, ["deals", "queue"], "no SSE server");
-        assert_eq!(
-            (got[0].url.as_str(), &got[0].headers[..]),
-            ("https://deals.example/mcp", &[("Authorization".into(), "Bearer t".into())][..])
-        );
-        assert_eq!((got[1].command.as_str(), got[1].url.as_str()), ("/usr/bin/seimei", ""));
+        let headers = vec![("Authorization".into(), "Bearer t".into())];
+        assert_eq!(got[0], acp::McpServer::Http { name: "deals".into(), url: "https://deals.example/mcp".into(), headers });
+        assert!(matches!(&got[1], acp::McpServer::Stdio { command, .. } if command == "/usr/bin/seimei"));
     }
 
     #[test]
@@ -477,5 +482,40 @@ mod tests {
         };
         assert_eq!(shaped(&edit), ("Write".into(), json!({"file_path": "/tmp/a.rs"})));
         assert_eq!(acp_mode("acceptEdits", "Write", &own), Mode::Allow);
+    }
+
+    #[test]
+    fn acp_side_registers_root_pid_on_spawned() {
+        use seimei_proto::acp::Handler as _;
+        let dir = std::env::temp_dir().join(format!("seimei-acp-spawned-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = json!([{
+            "id": "w1",
+            "name": "acp-worker",
+            "state": "starting",
+            "task": "hello",
+            "cwd": dir.display().to_string(),
+            "session_id": "s1",
+            "started": false,
+            "created": now(),
+            "updated": now()
+        }]);
+        std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins: plugins.clone() };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let w = pool.get("w1").unwrap();
+        let _ = plugins.own_server(&w.name(), Some(&w.id));
+        let pid = std::process::id();
+        assert!(!plugins.root_holds(&w.name(), Some(&w.id), pid));
+        AcpSide { w: w.clone() }.spawned(pid);
+        assert!(plugins.root_holds(&w.name(), Some(&w.id), pid));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

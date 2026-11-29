@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/core", "crates/server", "crates/seimei", "plugins/browser", "plugins/desktop", "plugins/homeassistant", "plugins/music", "plugins/queue"]
+members = ["crates/proto", "crates/core", "crates/server", "crates/seimei", "plugins/browser", "plugins/desktop", "plugins/homeassistant", "plugins/music", "plugins/queue", "plugins/watch"]
 
 [workspace.package]
 edition = "2024"
@@ -26,6 +26,6 @@ debug = false
 # Release binaries are what `seimei update` installs: small and whole-program optimized.
 # Panics still unwind: tokio catches a panicking task or request handler and the server lives on, where abort would end every running shikigami.
 [profile.release]
+opt-level = "s"
 strip = true
-lto = "fat"
-codegen-units = 1
+lto = "thin"

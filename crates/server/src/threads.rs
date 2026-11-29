@@ -49,7 +49,10 @@ pub async fn start(State(app): Shared, bytes: Bytes) -> Response {
     let quote = match b["quote"].as_i64().or_else(|| as_text(&b["quote"]).parse().ok()) {
         None => None,
         Some(id) => {
-            let Some(ev) = app.events.get(id) else { return text(StatusCode::BAD_REQUEST, "no such message") };
+            let ev = app.events.clone();
+            let Some(ev) = tokio::task::spawn_blocking(move || ev.get(id)).await.ok().flatten() else {
+                return text(StatusCode::BAD_REQUEST, "no such message");
+            };
             let quoted = match ev["type"].as_str() {
                 Some("assistant") => as_text(&ev["text"]),
                 _ => seimei_core::dispatcher::quoted(&ev).0,
@@ -75,10 +78,13 @@ pub async fn history(
 ) -> Response {
     let w = attempt!(thread_of(&app, &id));
     let after = q.get("after").and_then(|a| a.parse::<i64>().ok());
-    let (mut events, mut reset) = match after {
-        Some(a) => (w.log.after(a), false),
-        None => (w.log.before(None, PAGE), true),
-    };
+    let w2 = w.clone();
+    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match after {
+        Some(a) if a <= w2.log.last_id() => (w2.log.after(a), false),
+        _ => (w2.log.before(None, PAGE), true),
+    })
+    .await
+    .unwrap_or_else(|_| (vec![], true));
     if events.len() > PAGE {
         events.drain(..events.len() - PAGE);
         reset = true;
@@ -129,7 +135,13 @@ pub async fn post(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes
         return text(StatusCode::BAD_REQUEST, "400: Bad Request");
     }
     let quote = w.rec().thread.and_then(|t| t.quote);
-    let reply = quote.and_then(|q| app.events.get(q.id));
+    let reply = match quote {
+        Some(q) => {
+            let ev = app.events.clone();
+            tokio::task::spawn_blocking(move || ev.get(q.id)).await.ok().flatten()
+        }
+        None => None,
+    };
     app.approvals.chat();
     app.dispatcher.send_from_thread(&said, (&w.id, &w.name()), reply.as_deref());
     app.pool.thread_sent(&w);
@@ -196,6 +208,7 @@ pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: 
         tools: vec![],
         mode: None,
         harness: None,
+        worktree: None,
     };
     match app.pool.thread_to_shikigami(&w, s).await {
         Ok(sw) => ok(json!({"worker": sw.id, "name": sw.name(), "thread": app.pool.thread_row(&w)})),
@@ -224,6 +237,11 @@ const GALLERY: usize = 600;
 
 /// Every picture and file shown or sent in the chat, by seimei, the shikigami, the user's sessions or the user, newest first.
 pub async fn gallery(State(app): Shared) -> Response {
+    let items = tokio::task::spawn_blocking(move || gallery_items(&app)).await.unwrap_or_default();
+    ok(json!({"items": items}))
+}
+
+fn gallery_items(app: &super::App) -> Vec<Value> {
     let mut items = vec![];
     for ev in app.events.before(None, usize::MAX).iter().rev() {
         if items.len() >= GALLERY {
@@ -264,5 +282,5 @@ pub async fn gallery(State(app): Shared) -> Response {
             _ => {}
         }
     }
-    ok(json!({"items": items}))
+    items
 }

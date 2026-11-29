@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::archive::ENDED;
 use crate::boot::{BOOT_ID, boot_id};
 use crate::cron::Cron;
 use crate::events::EventLog;
@@ -24,16 +25,20 @@ use crate::plugins::Plugins;
 use crate::push::Push;
 use crate::util::{as_text, chars, flag, hex, local_time, now, random_bytes, read_json, save_json, stat_field};
 
-pub const TRIGGERS: [(&str, &str); 12] = [
+pub const TRIGGERS: [(&str, &str); 13] = [
     ("shikigami_done", "a shikigami (target: its name, or * for any) finishes its task"),
     ("shikigami_failed", "a shikigami fails"),
     ("shikigami_asks", "a shikigami asks a question"),
     ("shikigami_ends", "a shikigami ends in any way: done, failed, stopped, interrupted"),
+    (
+        "shikigami_all_done",
+        "every shikigami in target (names or ids, comma-separated) has ended in any way, counting those that ended before the rule, and it fires once",
+    ),
     ("session_asks", "one of the user's sessions (target: its name, or *) asks a question or waits on a prompt"),
     ("session_idle", "a session finishes its turn (busy -> idle)"),
     (
         "command_exits",
-        "seimei runs target as a shell command, niced and apart from every session, and wakes you with its exit code and last lines when it ends (remove stops it)",
+        "seimei runs target as a shell command once the user approves it on a card, niced and apart from every session, and wakes you with its exit code and last lines when it ends (remove stops it)",
     ),
     (
         "poll",
@@ -57,7 +62,7 @@ pub const TRIGGERS: [(&str, &str); 12] = [
     ),
 ];
 /// The triggers that wake the dispatcher with its note; a title pings the user too.
-pub const WAKES: [&str; 3] = ["command_exits", "time", "after_reboot"];
+pub const WAKES: [&str; 4] = ["command_exits", "time", "after_reboot", "shikigami_all_done"];
 /// A command's exit code goes to its exit file: the code survives seimei's restarts, unlike a child's status.
 const RUN: &str = "sh -c \"$1\"; echo $? > \"$2\"";
 /// A command's output is kept this long after it ends, for a later look.
@@ -111,6 +116,12 @@ pub fn mins(s: f64) -> String {
 pub type Line = Box<dyn Fn(&str) + Send + Sync>;
 /// What makes and sends the weekly report.
 pub type Report = Box<dyn Fn(&Watches) + Send + Sync>;
+/// Looks up a shikigami's current state by id, including released or aged-out workers omitted from `listing()`.
+pub type WorkerState = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+fn worker_done(state: &str) -> bool {
+    ENDED.contains(&state) || state == "released"
+}
 
 /// A new rule, as the watch tool asks for it.
 #[derive(Default, Clone)]
@@ -141,6 +152,8 @@ pub struct NewRule {
     pub run: String,
     /// Who set it: empty for the dispatcher, else a shikigami's name.
     pub by: String,
+    /// shikigami_all_done: the shikigami target names, as (id, name, state now).
+    pub shikigami: Vec<(String, String, String)>,
 }
 
 /// "30m", "6h", "1d" or "1d12h" for a repeat.
@@ -469,6 +482,8 @@ pub struct Watches {
     pub wake: OnceLock<Line>,
     /// What runs a command apart from seimei's service, so a restart of seimei does not end it; empty runs it as is.
     pub detach: OnceLock<Vec<String>>,
+    /// Looks up a shikigami's live state by id so `shikigami_all_done` observes released workers and add-time races.
+    pub worker_state: OnceLock<WorkerState>,
     /// A command seimei started ended: look now, not at the next tick.
     ended: Arc<tokio::sync::Notify>,
     /// poll rules whose command runs now.
@@ -494,6 +509,7 @@ impl Watches {
             plugins: OnceLock::new(),
             wake: OnceLock::new(),
             detach: OnceLock::new(),
+            worker_state: OnceLock::new(),
             ended: Arc::default(),
             polling: AtomicUsize::new(0),
             report: OnceLock::new(),
@@ -569,9 +585,36 @@ impl Watches {
             "webhook" => _ = self.hooks.make(&id),
             _ => {}
         }
-        let mut rules = self.rules.lock().unwrap();
-        rules.push(rule.clone());
-        save_json(&self.path, &*rules);
+        {
+            let mut rules = self.rules.lock().unwrap();
+            rules.push(rule.clone());
+            save_json(&self.path, &*rules);
+        }
+        // Those it waits on may all have ended already (or ended between snapshotting and adding): refresh and fire now.
+        if r.trigger == "shikigami_all_done" {
+            if let Some(lookup) = self.worker_state.get() {
+                let mut rules = self.rules.lock().unwrap();
+                if let Some(stored) = rules.iter_mut().find(|x| x["id"] == rule["id"]) {
+                    let mut moved = false;
+                    for w in stored["shikigami"].as_array_mut().into_iter().flatten() {
+                        let id = w["id"].as_str().unwrap_or("");
+                        if let Some(state) = lookup(id)
+                            && w["state"].as_str() != Some(state.as_str())
+                        {
+                            w["state"] = json!(state);
+                            moved = true;
+                        }
+                    }
+                    if moved {
+                        rule["shikigami"] = stored["shikigami"].clone();
+                        save_json(&self.path, &*rules);
+                    }
+                }
+            }
+            if self.all_ended(&rule) {
+                rule["fired"] = json!(true);
+            }
+        }
         Ok(rule)
     }
 
@@ -701,6 +744,23 @@ impl Watches {
                 rule["by"] = json!(r.by);
                 rule["session"] = r.session;
             }
+            "shikigami_all_done" => {
+                if r.shikigami.is_empty() {
+                    return Err("shikigami_all_done waits on named shikigami: give their names or ids in target, \
+                                comma-separated"
+                        .into());
+                }
+                if r.note.trim().is_empty() && r.title.trim().is_empty() {
+                    return Err("shikigami_all_done needs a note for you, or a title to ping the user".into());
+                }
+                let names: Vec<&str> = r.shikigami.iter().map(|(_, name, _)| name.as_str()).collect();
+                rule["target"] = json!(names.join(","));
+                rule["shikigami"] = r
+                    .shikigami
+                    .iter()
+                    .map(|(id, name, state)| json!({"id": id, "name": name, "state": state}))
+                    .collect();
+            }
             _ => {}
         }
         if r.trigger == "weekly_report" {
@@ -714,6 +774,61 @@ impl Watches {
             rule["quiet"] = json!(true);
         }
         Ok(rule)
+    }
+
+    /// Fires a shikigami_all_done rule whose shikigami have all ended; false when some still work or it is gone.
+    fn all_ended(&self, r: &Value) -> bool {
+        let them = r["shikigami"].as_array().cloned().unwrap_or_default();
+        if !them.iter().all(|w| worker_done(w["state"].as_str().unwrap_or(""))) || !self.take(&r["id"]) {
+            return false;
+        }
+        let each: Vec<String> =
+            them.iter().map(|w| format!("{} {}", as_text(&w["name"]), as_text(&w["state"]))).collect();
+        let what = format!("every shikigami you listed has ended: {}.", each.join(", "));
+        self.woke(r, &what, &what, "", &[]);
+        true
+    }
+
+    /// A worker listing: each shikigami_all_done rule takes its shikigami's states, and fires once they all ended.
+    fn check_all_done(&self, list: &[Value]) {
+        let mut ready = vec![];
+        let mut any_moved = false;
+        {
+            let mut rules = self.rules.lock().unwrap();
+            for r in rules.iter_mut().filter(|r| r["trigger"] == "shikigami_all_done") {
+                let mut moved = false;
+                for w in r["shikigami"].as_array_mut().into_iter().flatten() {
+                    let id = w["id"].as_str().unwrap_or("");
+                    let state = list
+                        .iter()
+                        .find(|x| x["id"] == w["id"])
+                        .and_then(|x| x["state"].as_str())
+                        .map(String::from)
+                        .or_else(|| self.worker_state.get().and_then(|lookup| lookup(id)));
+                    if let Some(state) = state
+                        && w["state"].as_str() != Some(state.as_str())
+                    {
+                        w["state"] = json!(state);
+                        moved = true;
+                    }
+                }
+                if moved {
+                    any_moved = true;
+                }
+                let done = r["shikigami"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().all(|w| worker_done(w["state"].as_str().unwrap_or(""))));
+                if moved || done {
+                    ready.push(r.clone());
+                }
+            }
+            if any_moved {
+                save_json(&self.path, &*rules);
+            }
+        }
+        for r in ready {
+            self.all_ended(&r);
+        }
     }
 
     /// Starts a command_exits rule's command: niced, in a session of its own, its output and exit code in files.
@@ -1181,12 +1296,13 @@ impl Watches {
                         "shikigami_failed" => format!("when {} fails", any("shikigami")),
                         "shikigami_asks" => format!("when {} asks", any("shikigami")),
                         "shikigami_ends" => format!("when {} ends", any("shikigami")),
+                        "shikigami_all_done" => format!("when {} have all ended", target.replace(',', ", ")),
                         "session_asks" => format!("when {} asks", any("session")),
                         "session_idle" => format!("when {} goes idle", any("session")),
                         _ => format!("{} {target}", t.replace('_', " ")),
                     };
                     // The title is the notification's template: the page says when it pings.
-                    ("ping", when, String::new(), &r["expires"])
+                    ("ping", when, note.clone(), &r["expires"])
                 }
             };
             let sub = match r["run"].as_str() {
@@ -1283,6 +1399,15 @@ impl Watches {
                     (false, None) => "not run yet".into(),
                 };
                 format!("{id}: poll `{}` every {every}, fires when {when}{once}; {now}", chars(&target, 200))
+            }
+            "shikigami_all_done" => {
+                let them = r["shikigami"].as_array().cloned().unwrap_or_default();
+                let left: Vec<String> = (them.iter())
+                    .filter(|w| !worker_done(w["state"].as_str().unwrap_or("")))
+                    .map(|w| format!("{} ({})", as_text(&w["name"]), as_text(&w["state"])))
+                    .collect();
+                let expires = mins(r["expires"].as_f64().unwrap_or(0.0) - at);
+                format!("{id}: shikigami_all_done {target}, waiting on {}, expires in {expires}", left.join(", "))
             }
             "time" => {
                 let due = local_time(r["due"].as_f64().unwrap_or(0.0), "%a %Y-%m-%d %H:%M");
@@ -1416,6 +1541,7 @@ impl Watches {
                         self.fire("shikigami_ends", &name, &what);
                     }
                 }
+                self.check_all_done(ev["list"].as_array().map(Vec::as_slice).unwrap_or_default());
             }
             Some("sessions") => {
                 for x in ev["list"].as_array().into_iter().flatten() {
@@ -1424,11 +1550,16 @@ impl Watches {
                     } else {
                         as_text(&x["pid"])
                     };
-                    let q = x["question"].as_str().unwrap_or("").to_string();
                     let status = as_text(&x["status"]);
+                    let is_question = x["question"].as_bool() == Some(true);
+                    let q = if is_question {
+                        x["ask"].as_str().unwrap_or("").to_string()
+                    } else {
+                        x["question"].as_str().unwrap_or("").to_string()
+                    };
                     let asks = if !q.is_empty() {
                         q
-                    } else if status.starts_with("waiting") {
+                    } else if is_question || status.starts_with("waiting") {
                         Some(as_text(&x["waiting_text"]))
                             .filter(|t| !t.is_empty())
                             .unwrap_or("Waiting on the server".into())
@@ -1459,6 +1590,7 @@ impl Watches {
     pub fn tick_at(&self, at: f64) {
         self.check_times(at);
         self.check_commands();
+        self.check_all_done(&[]);
         // A rule with no expiry (a time or a command) stays until it fires or is removed.
         let past = |r: &Value| r["expires"].as_f64().is_some_and(|e| e <= at);
         let gone: Vec<Value> = {

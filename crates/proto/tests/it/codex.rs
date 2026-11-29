@@ -173,18 +173,16 @@ async fn unasked_calls_and_interrupts() {
 async fn mcp_servers_and_requests_turned_down() {
     let mut o = options("mcp");
     o.mcp_servers = vec![
-        McpServer {
+        McpServer::Stdio {
             name: "shikigami".into(),
             command: "/usr/bin/seimei".into(),
             args: vec!["plugin".into(), "shikigami".into()],
             env: vec![("SEIMEI_TOKEN".into(), "t".into())],
-            ..McpServer::default()
         },
-        McpServer {
+        McpServer::Http {
             name: "deals".into(),
             url: "https://deals.example/mcp".into(),
             headers: vec![("Authorization".into(), "Bearer t".into())],
-            ..McpServer::default()
         },
     ];
     let mut c = codex::connect(o, Pick::new(Some("allow_once"))).await.unwrap();

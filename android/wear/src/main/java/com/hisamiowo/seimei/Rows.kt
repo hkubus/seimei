@@ -53,7 +53,8 @@ fun Md(src: String, color: Color = LocalT.current.text, live: Boolean = false) {
     val t = LocalT.current
     val colors = MdColors(t.primary, t.containerHigh)
     // [live] is a reply still streaming: a chart block not closed yet waits as an empty frame.
-    val blocks = remember(src, colors, live) { Markdown(colors).parse(src, live) }
+    val stream = remember(colors) { MdStream(Markdown(colors)) }
+    val blocks = remember(src, stream, live) { stream.parse(src, live) }
     Blocks(blocks, color)
 }
 
@@ -181,13 +182,15 @@ fun ItemRow(it: Item, vm: Model, lane: String, onFold: (String) -> Unit = {}) {
     }
 }
 
+private val DAY_LABEL_FMT = java.time.format.DateTimeFormatter.ofPattern("EEE d MMM")
+
 private fun dayLabel(t: Double): String {
     val d = dayOf(t)
     val today = java.time.LocalDate.now()
     return when (d) {
         today -> "Today"
         today.minusDays(1) -> "Yesterday"
-        else -> d.format(java.time.format.DateTimeFormatter.ofPattern("EEE d MMM"))
+        else -> d.format(DAY_LABEL_FMT)
     }
 }
 

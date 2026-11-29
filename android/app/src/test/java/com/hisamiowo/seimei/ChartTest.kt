@@ -44,6 +44,16 @@ class ChartTest {
         assertEquals(listOf(Block.Pending), (inQuote[0] as Block.Quote).blocks)
     }
 
+    @Test fun aStreamParsesChartsAndMathsAsAWholeParse() {
+        // Every prefix of a streaming reply, then the finished one: a chart, display maths, and a chart in a list's last item.
+        val doc = "Intro\n\n```chart\n$line\n```\n\ntext\n\$\$\na = b\n\$\$\n\nafter\n- x\n  ```chart\n  $line\n  ```\nend\n"
+        for (text in listOf(doc, doc.replace("\$\$", "``"))) {
+            val stream = MdStream(md)
+            for (n in 0..text.length) assertEquals("prefix $n", md.parse(text.take(n), live = true), stream.parse(text.take(n), live = true))
+            assertEquals(md.parse(text), stream.parse(text))
+        }
+    }
+
     // tests/cases/charts.json: the server's tests run the same file against web/chart.js and web/md.js.
     @Test fun sharedCases() {
         val cases = JSONObject(File("../../tests/cases/charts.json").readText())

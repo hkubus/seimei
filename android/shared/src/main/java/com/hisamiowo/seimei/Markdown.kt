@@ -56,6 +56,8 @@ private val DISPLAY = Regex("""^\s*(\$\$|\\\[)(.*)$""")
 private val ITEM = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
 private val RULE = Regex("^\\s*([-*_])(\\s*\\1){2,}\\s*$")
 private val TABLE_SEP = Regex("^\\s*\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)*\\|?\\s*$")
+private val TABLE_SPLIT = Regex("(?<!\\\\)\\|")
+private val QUOTE_PREFIX = Regex("^>\\s?")
 private val HEADING = Regex("^(#{1,6})\\s+(.*)$")
 
 /** The tag of the maths in a line of text: each holds its formula's source. */
@@ -143,7 +145,7 @@ class Markdown(private val c: MdColors) {
     }
 
     private fun cells(row: String) =
-        row.trim().removePrefix("|").removeSuffix("|").split(Regex("(?<!\\\\)\\|")).map { inline(it.trim()) }
+        row.trim().removePrefix("|").removeSuffix("|").split(TABLE_SPLIT).map { inline(it.trim()) }
 
     private fun list(ls: List<String>, start: Int, live: Boolean): Pair<Block, Int> {
         var i = start
@@ -162,7 +164,10 @@ class Markdown(private val c: MdColors) {
                 val next = ls.getOrNull(i + 1)
                 if (next == null || !(indent(next) > base || same(next))) break
             } else if (indent(l) > base && items.isNotEmpty()) {
-                items.last().add(l.replace(Regex("^\\s{0,${base + 4}}"), ""))
+                var drop = 0
+                val limit = minOf(l.length, base + 4)
+                while (drop < limit && l[drop].isWhitespace()) drop++
+                items.last().add(l.substring(drop))
             } else break
             i++
         }
@@ -177,17 +182,23 @@ class Markdown(private val c: MdColors) {
     }
 
     /** [live] is a reply still streaming. */
-    fun parse(src: String, live: Boolean = false): List<Block> {
-        val ls = src.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+    fun parse(src: String, live: Boolean = false): List<Block> = blocks(norm(src).split('\n'), null, live)
+
+    /** The blocks of [ls]; [starts] gets the line each block starts on. */
+    internal fun blocks(ls: List<String>, starts: MutableList<Int>?, live: Boolean): List<Block> {
         val out = ArrayList<Block>()
         var i = 0
         while (i < ls.size) {
             val line = ls[i]
+            if (line.isBlank()) {
+                i++
+                continue
+            }
+            starts?.add(i)
             val fence = FENCE.find(line)
             val heading = HEADING.matchEntire(line)
             val maths = if (fence == null) display(ls, i, live) else null
             when {
-                line.isBlank() -> i++
                 fence != null -> {
                     val mark = fence.groupValues[1]
                     val body = ArrayList<String>()
@@ -217,7 +228,7 @@ class Markdown(private val c: MdColors) {
                 }
                 line.startsWith(">") -> {
                     val body = ArrayList<String>()
-                    while (i < ls.size && ls[i].startsWith(">")) body.add(ls[i++].replace(Regex("^>\\s?"), ""))
+                    while (i < ls.size && ls[i].startsWith(">")) body.add(ls[i++].replace(QUOTE_PREFIX, ""))
                     out.add(Block.Quote(parse(body.joinToString("\n"), live && atEnd(ls, i))))
                 }
                 isTable(ls, i) -> {
@@ -245,5 +256,51 @@ class Markdown(private val c: MdColors) {
 
     companion object {
         val CODE_EM = androidx.compose.ui.unit.TextUnit(0.9f, androidx.compose.ui.unit.TextUnitType.Em)
+
+        internal fun norm(src: String) = src.replace("\r\n", "\n").replace('\r', '\n')
+    }
+}
+
+/**
+ * Parses a text that grows at its end, like a reply as it streams in, with the same result as [Markdown.parse].
+ * Each call reparses only from the first block that the new text can still change.
+ */
+class MdStream(private val md: Markdown) {
+    private var src = ""
+    private var blocks = emptyList<Block>()
+    // The char offset of each block's first line, and of the second-to-last newline, in the normalized text.
+    private var starts = IntArray(0)
+    private var firm = -1
+
+    private var live = false
+
+    /** [live] is a reply still streaming. */
+    fun parse(src: String, live: Boolean = false): List<Block> {
+        // Where a block ends depends on its own lines and at most the first two lines of the next block.
+        // So the blocks before a block are final once that block's first two lines are complete: it starts at or before firm.
+        // Display maths breaks that: whether a $$ or \[ line starts a block hangs on a closing any number of lines on,
+        // and on [live]. So a text that holds one, or a [live] that changed, is parsed whole.
+        var keep = 0
+        val text = Markdown.norm(src)
+        val whole = live != this.live || "\$\$" in text || "\\[" in text
+        if (!whole && src.startsWith(this.src)) while (keep + 1 < starts.size && starts[keep + 1] <= firm) keep++
+        val from = if (keep > 0) starts[keep] else 0
+        val ls = text.substring(from).split('\n')
+        val at = ArrayList<Int>()
+        val tail = md.blocks(ls, at, live)
+        val offs = IntArray(ls.size)
+        var o = from
+        for (k in ls.indices) {
+            offs[k] = o
+            o += ls[k].length + 1
+        }
+        val old = starts
+        starts = IntArray(keep + at.size) { if (it < keep) old[it] else offs[at[it - keep]] }
+        blocks = blocks.subList(0, keep) + tail
+        val last = text.lastIndexOf('\n')
+        firm = if (last > 0) text.lastIndexOf('\n', last - 1) else -1
+        this.src = src
+        this.live = live
+        return blocks
     }
 }

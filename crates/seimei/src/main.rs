@@ -4,29 +4,44 @@
 mod setup;
 mod update;
 
-#[cfg(target_env = "musl")]
+#[cfg(target_os = "linux")]
 #[global_allocator]
-static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// mimalloc keeps freed memory a second and commits whole arenas up front; with THP on that left the server at 2-3x glibc's RSS.
-/// So give memory back at once and commit as used; turning THP off instead would need a prctl that every child inherits.
-/// The option numbers are mimalloc v3's `mi_option_t`.
-#[cfg(target_env = "musl")]
-fn tune_alloc() {
-    const ARENA_EAGER_COMMIT: std::ffi::c_int = 4;
-    const PURGE_DELAY: std::ffi::c_int = 15;
+/// C-ABI `const char *` wrapper so `_rjem_malloc_conf` exports a thin pointer with Sync.
+#[cfg(target_os = "linux")]
+#[repr(transparent)]
+struct MallocConf(*const std::ffi::c_char);
+
+#[cfg(target_os = "linux")]
+// SAFETY: points to a static NUL-terminated string read only by jemalloc at startup.
+unsafe impl Sync for MallocConf {}
+
+/// Keep jemalloc to one arena, immediate dirty/muzzy decay, no tcache, no THP and no background threads.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+static MALLOC_CONF: MallocConf = MallocConf(
+    c"narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false,thp:never,background_thread:false".as_ptr(),
+);
+
+/// Purges unused dirty pages across all jemalloc arenas (`MALLCTL_ARENAS_ALL` = 4096).
+#[cfg(target_os = "linux")]
+fn purge_jemalloc() {
     unsafe extern "C" {
-        fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+        fn _rjem_mallctl(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut libc::size_t,
+            newp: *mut std::ffi::c_void,
+            newlen: libc::size_t,
+        ) -> libc::c_int;
     }
-    // SAFETY: mi_option_set only stores the value; mimalloc reads its options on use.
+    // SAFETY: arena.4096.purge takes null pointers and is thread-safe in jemalloc.
     unsafe {
-        mi_option_set(ARENA_EAGER_COMMIT, 0);
-        mi_option_set(PURGE_DELAY, 0);
+        _rjem_mallctl(c"arena.4096.purge".as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0);
     }
 }
-
-#[cfg(not(target_env = "musl"))]
-fn tune_alloc() {}
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -171,10 +186,14 @@ fn secret(prompt: &str) -> String {
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
     }
     let mut line = String::new();
-    let _ = std::io::stdin().read_line(&mut line);
+    let read = std::io::stdin().read_line(&mut line).unwrap_or(0);
     if tty {
         unsafe { libc::tcsetattr(fd, libc::TCSANOW, &term) };
         eprintln!();
+    }
+    // A closed stdin ends the command, as setup's other questions do: a loop that asks again would spin.
+    if read == 0 {
+        die("no answer (stdin closed)");
     }
     line.trim_end_matches(['\n', '\r']).to_string()
 }
@@ -344,18 +363,29 @@ struct Sessions {
     terminal: Option<String>,
 }
 
+fn runtime(workers: usize) -> tokio::runtime::Runtime {
+    // Cap async and blocking threads so high-core hosts do not spend tens of MB on idle per-thread heaps.
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()
+        .expect("a runtime")
+}
+
 fn main() {
-    tune_alloc();
+    #[cfg(target_os = "linux")]
+    seimei_core::util::on_trim(purge_jemalloc);
     let a = args();
     if a.command == "plugin" {
         // The agent's CLI starts it for a session: an MCP server on stdin and stdout.
         let name = a.plugin.clone().unwrap_or_else(|| die("usage: seimei plugin NAME"));
-        let rt = tokio::runtime::Runtime::new().expect("a runtime");
+        let rt = runtime(2);
         return rt.block_on(seimei_core::plugins::serve_stdio(&name, &BUILTINS)).unwrap_or_else(|e| die(&e));
     }
     if a.command == "mcp" {
         // One of the user's own agent sessions starts it: its process tree tells seimei which session it is.
-        let rt = tokio::runtime::Runtime::new().expect("a runtime");
+        let rt = runtime(2);
         return rt.block_on(seimei_core::plugins::serve_stdio("session", &BUILTINS)).unwrap_or_else(|e| die(&e));
     }
     if a.command == "browser-host" {
@@ -414,7 +444,7 @@ fn main() {
         ([origin.clone()].into(), Some(auth))
     };
     // Bind the port first: a second server (a respawn while one runs) must stop here, before it replaces the plugin sockets, writes the event log or resumes the running server's shikigami.
-    let rt = tokio::runtime::Runtime::new().expect("a runtime");
+    let rt = runtime(2);
     let listener = web_on.then(|| {
         rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))
             .unwrap_or_else(|e| die(&format!("port {port}: {e}")))
@@ -439,6 +469,12 @@ fn main() {
     let about = cfg.host.about.as_str();
     let disp = dispatcher::Config::new(&disp, &configured(&cfg.approvals, "dispatcher"), about, a.dev);
     let (disp_harness, disp_model) = (disp.harness.clone(), disp.model.clone());
+    let plugins = Arc::new(Plugins::load(&cfg.plugins, &state, &BUILTINS).about(about));
+    if let Some(l) = &listener
+        && let Ok(addr) = l.local_addr()
+    {
+        plugins.set_http_base(format!("http://127.0.0.1:{}", addr.port()));
+    }
     let setup = seimei_server::Setup {
         events: events.clone(),
         auth,
@@ -451,7 +487,7 @@ fn main() {
         terminal: cfg.sessions.terminal.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| {
             setup::terminal_default(std::env::var("TERMINAL").ok().as_deref(), setup::on_path).into()
         }),
-        plugins: Arc::new(Plugins::load(&cfg.plugins, &state, &BUILTINS).about(about)),
+        plugins,
         asr: Some(seimei_core::asr::Asr::new(seimei_core::asr::Config::from_toml(cfg.asr.as_ref()), &state)),
         voice: seimei_core::voice::Config::from_toml(cfg.voice.as_ref()),
     };
@@ -464,6 +500,7 @@ fn main() {
         .and_then(|v| v.as_str())
         .filter(|h| !h.is_empty())
         .map(String::from);
+    app.usage.set_primary(&seimei_core::usage::harness_key(Some(&disp_harness), Some(&agents)));
     if let Some(poll) = seimei_core::agy::quota_config(&disp_harness, &disp_model, worker_harness.as_deref(), &agents) {
         app.usage.enable_agy(poll);
     }
@@ -478,6 +515,61 @@ fn main() {
     rt.block_on(async move {
         app.approvals.startup();
         events.close_open_tools("Interrupted by a restart");
+        // Wire plugins and serve HTTP before launching any agent so `/_mcp/{plugin}` and plugins.sock are live at boot.
+        seimei::link(&app.pool.plugins);
+        let (pool, disp) = (app.pool.clone(), app.dispatcher.clone());
+        app.pool.plugins.start(Arc::new(seimei_core::plugins::Host {
+            state: state.clone(),
+            dev: a.dev,
+            events: events.clone(),
+            approvals: app.approvals.clone(),
+            notify: Box::new(move |line, urgent, key| pool.notify(line, urgent, Some(key))),
+            note: Box::new(move |t| disp.note(t, None)),
+        }));
+        if let Some(sock) = app.pool.plugins.bind_socket() {
+            tokio::spawn(app.pool.plugins.clone().listen_on(sock, app.approvals.clone()));
+        }
+        let stop = {
+            let app = app.clone();
+            let events = events.clone();
+            let dispatcher = app.dispatcher.clone();
+            let pool = app.pool.clone();
+            async move {
+                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+                tokio::select! {
+                    _ = term.recv() => {},
+                    _ = tokio::signal::ctrl_c() => {},
+                }
+                // A reply cut off mid-stream would vanish without a word.
+                if dispatcher.busy() {
+                    let text = "seimei restarted mid-reply; that turn was cut off.";
+                    events.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
+                }
+                // End every open SSE and WebSocket stream so graceful shutdown does not hang on open connections.
+                app.shutdown_streams();
+                // The agents close as on any session end, so they finish their transcripts; dropped, they would be killed.
+                let agents = async { tokio::join!(dispatcher.close(), pool.close_all()) };
+                let _ = tokio::time::timeout(AGENTS_CLOSE, agents).await;
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    std::process::exit(0);
+                });
+            }
+        };
+        let server = match listener {
+            Some(listener) => {
+                let addr = listener.local_addr().ok();
+                let router = seimei_server::router(app.clone());
+                let handle = tokio::spawn(async move {
+                    axum::serve(listener, router).with_graceful_shutdown(stop).await.unwrap();
+                });
+                if let Some(addr) = addr {
+                    wait_http_ready(addr).await;
+                }
+                handle
+            }
+            None => tokio::spawn(stop),
+        };
         let mid_task = seimei_core::boot::mid_task(&app.pool);
         let resumed = app.pool.startup();
         if seimei_core::boot::rebooted(&state, std::path::Path::new(seimei_core::boot::BOOT_ID)) {
@@ -514,17 +606,6 @@ fn main() {
         tokio::spawn(app.watches.clone().run(events.clone()));
         let heartbeat = seimei_core::heartbeat::Heartbeat::new(&state.join("heartbeat.json"));
         tokio::spawn(heartbeat.run(app.pool.clone(), state.clone()));
-        tokio::spawn(app.pool.plugins.clone().listen(app.approvals.clone()));
-        seimei::link(&app.pool.plugins);
-        let (pool, disp) = (app.pool.clone(), app.dispatcher.clone());
-        app.pool.plugins.start(Arc::new(seimei_core::plugins::Host {
-            state: state.clone(),
-            dev: a.dev,
-            events: events.clone(),
-            approvals: app.approvals.clone(),
-            notify: Box::new(move |line, urgent, key| pool.notify(line, urgent, Some(key))),
-            note: Box::new(move |t| disp.note(t, None)),
-        }));
         let wake = seimei_core::wake::WakeWatch::new(events.clone(), app.pool.clone());
         tokio::spawn(wake.run(std::time::Duration::from_secs(10)));
         // `systemctl --user kill -s USR1 seimei` from a key binding: end the turn.
@@ -563,6 +644,26 @@ fn main() {
                 }
             }
         });
+        // Release startup churn right away, again once boot tasks settle, and every minute while idle.
+        seimei_core::util::trim_heap();
+        let (trim_d, trim_pool, trim_cost, trim_asr) =
+            (app.dispatcher.clone(), app.pool.clone(), app.cost.clone(), app.asr.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            seimei_core::util::trim_heap();
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if !trim_d.busy() && trim_pool.running() == 0 {
+                    trim_cost.evict_idle();
+                    if let Some(asr) = &trim_asr {
+                        asr.evict_idle();
+                    }
+                    seimei_core::util::trim_heap();
+                }
+            }
+        });
         let (d, pool, ev) = (app.dispatcher.clone(), app.pool.clone(), events.clone());
         let d2 = d.clone();
         tokio::spawn(update::restart_when_idle(
@@ -575,42 +676,24 @@ fn main() {
                 ev.close();
             },
         ));
-        let stop = {
-            let events = events.clone();
-            let dispatcher = app.dispatcher.clone();
-            let pool = app.pool.clone();
-            async move {
-                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-                tokio::select! {
-                    _ = term.recv() => {},
-                    _ = tokio::signal::ctrl_c() => {},
-                }
-                // A reply cut off mid-stream would vanish without a word.
-                if dispatcher.busy() {
-                    let text = "seimei restarted mid-reply; that turn was cut off.";
-                    events.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
-                }
-                // End every open stream, so clients notice at once and the shutdown is not held up by them.
-                events.close();
-                // The agents close as on any session end, so they finish their transcripts; dropped, they would be killed.
-                let agents = async { tokio::join!(dispatcher.close(), pool.close_all()) };
-                let _ = tokio::time::timeout(AGENTS_CLOSE, agents).await;
-                tokio::spawn(async {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    std::process::exit(0);
-                });
-            }
-        };
-        match listener {
-            Some(listener) => {
-                axum::serve(listener, seimei_server::router(app)).with_graceful_shutdown(stop).await.unwrap()
-            }
-            None => stop.await,
-        }
+        server.await.unwrap();
     });
     // A plain drop waits for every blocking thread, and a plugin's socket reader blocks until the plugin hangs up, so seimei would never exit.
     // Tasks still drop here (their children are killed); stuck readers end with the process.
     rt.shutdown_timeout(Duration::from_secs(5));
+}
+
+/// Waits until the HTTP server accepts and answers a request, so agents started next can reach `/_mcp/{plugin}`.
+async fn wait_http_ready(addr: std::net::SocketAddr) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let probe = async {
+        let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
+        s.write_all(b"GET /api/hello HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await.ok()?;
+        let mut buf = [0u8; 32];
+        let n = s.read(&mut buf).await.ok()?;
+        (n > 0 && buf[..n].starts_with(b"HTTP/1.1 200")).then_some(())
+    };
+    tokio::time::timeout(Duration::from_secs(2), probe).await.ok().flatten().is_some()
 }
 
 /// What the dispatcher reads from the rest at the start of a turn: where the task board and the shikigami disagree, and after a compaction the open board items and the shikigami at work.
@@ -664,5 +747,104 @@ async fn deploy_note(state: std::path::PathBuf, dispatcher: Arc<dispatcher::Disp
     let finished = d["finished"].as_f64().or_else(|| d["finished"].as_str().and_then(|s| s.parse().ok()));
     if d["state"] != "running" && seimei_core::util::now() - finished.unwrap_or(0.0) < 120.0 {
         dispatcher.note(&deploys::note(&state), Some("deploy"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod alloc_tests {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    unsafe extern "C" {
+        fn _rjem_mallctl(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut libc::size_t,
+            newp: *mut c_void,
+            newlen: libc::size_t,
+        ) -> c_int;
+    }
+
+    fn read_opt<T: Default>(name: &CStr) -> T {
+        let mut val = T::default();
+        let mut len = std::mem::size_of::<T>();
+        let rc = unsafe {
+            _rjem_mallctl(
+                name.as_ptr(),
+                (&mut val as *mut T).cast::<c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "mallctl {name:?} failed: {rc}");
+        val
+    }
+
+    #[test]
+    fn jemalloc_conf_takes_effect() {
+        let narenas: u32 = read_opt(c"opt.narenas");
+        let dirty: isize = read_opt(c"opt.dirty_decay_ms");
+        let muzzy: isize = read_opt(c"opt.muzzy_decay_ms");
+        let tcache: bool = read_opt(c"opt.tcache");
+        let bg: bool = read_opt(c"opt.background_thread");
+        let thp_ptr: *const c_char = {
+            let mut p: *const c_char = std::ptr::null();
+            let mut len = std::mem::size_of::<*const c_char>();
+            let rc = unsafe {
+                _rjem_mallctl(
+                    c"opt.thp".as_ptr(),
+                    (&mut p as *mut *const c_char).cast::<c_void>(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert_eq!(rc, 0, "mallctl opt.thp failed: {rc}");
+            p
+        };
+        let thp = unsafe { CStr::from_ptr(thp_ptr) }.to_str().unwrap();
+        assert_eq!(narenas, 1);
+        assert_eq!(dirty, 0);
+        assert_eq!(muzzy, 0);
+        assert!(!tcache);
+        assert_eq!(thp, "never");
+        assert!(!bg);
+        let purge_rc = unsafe {
+            _rjem_mallctl(
+                c"arena.4096.purge".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(purge_rc, 0, "mallctl arena.4096.purge failed: {purge_rc}");
+        // Verify purge_jemalloc runs cleanly without error.
+        super::purge_jemalloc();
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use axum::{Router, routing::get};
+
+    #[tokio::test]
+    async fn wait_http_ready_waits_for_serve_and_shuts_down() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let app = Router::new().route("/api/hello", get(|| async { "{\"seimei\":1}" }));
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await
+                .unwrap();
+        });
+        assert!(super::wait_http_ready(addr).await);
+        let _ = tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), server).await.unwrap().unwrap();
     }
 }

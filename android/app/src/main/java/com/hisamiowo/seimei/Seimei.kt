@@ -14,6 +14,7 @@ import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.security.keystore.UserNotAuthenticatedException
 import android.util.Log
 import android.util.LruCache
 import androidx.compose.runtime.getValue
@@ -39,6 +40,8 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.security.GeneralSecurityException
+import java.security.ProviderException
 import java.util.Base64
 
 enum class Phase { Pair, Locked, Ready }
@@ -91,6 +94,7 @@ class Page(val kind: String, id: String) {
     internal var raw: List<JSONObject> = emptyList()
     internal var next: Long? = null
     internal var last = 0L
+    internal var gapAt = 0L
     internal var poll: Job? = null
     internal var save: Job? = null
     /** The stream says a session's transcript grew: its poll reads at once. */
@@ -101,9 +105,21 @@ class Page(val kind: String, id: String) {
     /** Adds what is new in [evs], or starts over with them ([reset]: the server sent a fresh copy). */
     fun take(evs: List<JSONObject>, reset: Boolean) {
         val fresh = if (reset) evs else Store.fresh(raw, evs)
-        if (reset) chat = Chat()
-        raw = (if (reset) fresh else raw + fresh).takeLast(Store.PAGE_KEEP)
-        fresh.forEach(chat::add)
+        if (reset) {
+            chat = Chat()
+            last = 0L
+            gapAt = 0L
+        }
+        val outOfOrder = !reset && kind != "session" && fresh.any { it.opt("id") is Number && it.getLong("id") < last }
+        if (outOfOrder) {
+            val all = (raw + fresh).sortedBy { if (it.opt("id") is Number) it.getLong("id") else Long.MAX_VALUE }
+            raw = all.takeLast(Store.PAGE_KEEP)
+            chat = Chat()
+            raw.forEach(chat::add)
+        } else {
+            raw = (if (reset) fresh else raw + fresh).takeLast(Store.PAGE_KEEP)
+            fresh.forEach(chat::add)
+        }
         // The sent message arrived: its dimmed copy goes (the oldest, when the transcript's text differs).
         for (e in fresh) if (e.str("type") == "user" && sent.isNotEmpty()) sent.remove(sent.firstOrNull { it.text == e.str("text") } ?: sent.first())
         for (e in fresh) if (e.opt("id") is Number) last = maxOf(last, e.getLong("id"))
@@ -195,6 +211,12 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     var usage by mutableStateOf<JSONObject?>(null)
         private set
     var cost by mutableStateOf<JSONObject?>(null)
+    /** Today per harness and per session, seimei's and the user's own (api/usage/today). */
+    var usageToday by mutableStateOf<JSONObject?>(null)
+        private set
+    /** The Usage tab's harness: "all" or one harness key. */
+    var usageHarness by mutableStateOf(prefs.usageHarness)
+        private set
     /** Each shikigami's run (api/metrics), newest first. */
     var metrics by mutableStateOf<List<JSONObject>?>(null)
         private set
@@ -347,11 +369,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         viewModelScope.launch {
             api = Api(server)
             try {
-                val fp = canFingerprint(activity)
-                if (!fp && !BuildConfig.TEST_KEY) {
-                    authError = "Set up a fingerprint on this phone first (Settings, Security)"
-                    return@launch
-                }
+                val guard = keyGuard(activity)
                 forgetConversations()
                 val claimCode = if (password.isEmpty()) code else {
                     try {
@@ -364,10 +382,10 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                     }
                     api.postAsPage("api/devices/pair").getString("code")
                 }
-                val pub = withContext(Dispatchers.Default) { DeviceKey.create(fp) }
+                val pub = withContext(Dispatchers.Default) { DeviceKey.create(guard) }
                 val r = api.post("api/devices/claim", JSONObject().put("code", claimCode).put("name", name.trim()).put("public_key", pub))
                 prefs.server = server
-                prefs.keyAuth = fp
+                prefs.keyGuard = guard
                 prefs.device = r.getString("device")
                 api.endPageSession()
                 phase = Phase.Locked
@@ -387,6 +405,12 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             } catch (e: IOException) {
                 DeviceKey.delete()
                 authError = "Couldn't reach ${server.substringAfter("://")}"
+            } catch (e: GeneralSecurityException) {
+                DeviceKey.delete()
+                authError = "This phone's keystore couldn't make the key (${e.message})"
+            } catch (e: ProviderException) {
+                DeviceKey.delete()
+                authError = "This phone's keystore couldn't make the key (${e.message})"
             } finally {
                 withContext(NonCancellable) { api.endPageSession() }
                 authBusy = false
@@ -407,21 +431,31 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                     if (e.code == 401) return@launch unpaired("This phone was unpaired on the server. Pair it again with a new code.")
                     throw e
                 }
-                val signer = try {
-                    DeviceKey.signer()
-                } catch (e: KeyPermanentlyInvalidatedException) {
-                    return@launch unpaired("A fingerprint was added or removed on this phone, so it needs pairing again")
-                }
-                val ready = if (prefs.keyAuth) {
-                    when (val u = fingerprint(activity, signer)) {
-                        is Unlock.Ok -> u.signer
-                        Unlock.Cancelled -> return@launch
-                        is Unlock.Failed -> {
-                            authError = u.why
-                            return@launch
+                val guard = prefs.keyGuard
+                val unlocked = try {
+                    when (guard) {
+                        KeyGuard.Fingerprint -> fingerprint(activity, DeviceKey.signer())
+                        KeyGuard.ScreenLock -> {
+                            // Before the prompt, so a removed screen lock leads to pairing again, not to a prompt that cannot work.
+                            try {
+                                DeviceKey.signer()
+                            } catch (e: UserNotAuthenticatedException) {
+                            }
+                            screenLock(activity)
                         }
+                        KeyGuard.Open -> Unlock.Ok(DeviceKey.signer())
                     }
-                } else signer
+                } catch (e: KeyPermanentlyInvalidatedException) {
+                    return@launch unpaired(guard.invalidated)
+                }
+                val ready = when (unlocked) {
+                    is Unlock.Ok -> unlocked.signer
+                    Unlock.Cancelled -> return@launch
+                    is Unlock.Failed -> {
+                        authError = unlocked.why
+                        return@launch
+                    }
+                }
                 val sig = DeviceKey.sign(ready, nonce)
                 val r = api.post("api/devices/login", JSONObject().put("device", device).put("nonce", nonce).put("signature", sig))
                 api.token = r.getString("token")
@@ -435,6 +469,8 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 authError = "Login failed (${e.code})"
             } catch (e: IOException) {
                 authError = "Couldn't reach the server"
+            } catch (e: GeneralSecurityException) {
+                authError = "The key of this phone didn't sign (${e.message})"
             } finally {
                 authBusy = false
             }
@@ -529,11 +565,17 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         viewModelScope.launch(Dispatchers.IO) { store.clear() }
     }
 
-    /** Menu, then Log out: the app locks; the fingerprint or the password lets the user back in. */
-    fun logOut() = lock()
+    /** Logged out from the menu: the lock screen waits for a tap, even for a key that nothing guards. */
+    var loggedOut by mutableStateOf(false)
+        private set
 
-    private fun lock() {
+    /** Menu, then Log out: the app locks; the device key or the password lets the user back in. */
+    fun logOut() = lock(byHand = true)
+
+    private fun lock(byHand: Boolean = false) {
+        loggedOut = byHand
         stream?.cancel()
+        page?.let { it.poll?.cancel(); it.poll = null }
         api.closeStream()
         api.token = null
         viewModelScope.launch(NonCancellable) { api.endPageSession() }
@@ -576,9 +618,10 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         installAllowed = Updater.canInstall(getApplication())
         if (phase != Phase.Ready) return
         if (System.currentTimeMillis() - lastCheck > 60_000) checkUpdate()
-        // Back after a while away: ask for the fingerprint again.
+        // Back after a while away: lock again.
         if (backgroundSince > 0 && System.currentTimeMillis() - backgroundSince > LOCK_AFTER) return lock()
         connect()
+        wakePage()
         sendSeed()
     }
 
@@ -589,6 +632,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         backgroundSince = System.currentTimeMillis()
         Push.lockAt = backgroundSince + LOCK_AFTER
         saveChat(now = true)
+        page?.let { savePage(it, now = true) }
         stream?.cancel()
         stream = null
         api.closeStream()
@@ -596,8 +640,19 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     }
 
     private fun start() {
-        if (foreground) connect()
+        if (foreground) {
+            connect()
+            wakePage()
+        }
         sendSeed()
+    }
+
+    private fun wakePage() {
+        val pg = page ?: return
+        if (pg.kind == "session") {
+            if (pg.poll?.isActive != true) pg.poll = viewModelScope.launch { pollSession(pg) }
+            pg.poke.trySend(Unit)
+        }
     }
 
     /** Try now, on the away block: reconnect at once instead of at the next backoff step. */
@@ -702,10 +757,11 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
-    private fun savePage(pg: Page) {
+    private fun savePage(pg: Page, now: Boolean = false) {
+        if (pg.id.isEmpty()) return
         pg.save?.cancel()
         pg.save = viewModelScope.launch {
-            delay(1000)
+            if (!now) delay(1000)
             val data = JSONObject().put("events", JSONArray(pg.raw)).put("last", pg.last).put("row", pg.row)
                 .put("shape", Store.SESSION_SHAPE).apply { pg.next?.let { put("next", it) } }.toString()
             withContext(Dispatchers.IO + NonCancellable) { store.write(Store.pageKey(pg.kind, pg.id), data) }
@@ -994,7 +1050,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             val kept = withContext(Dispatchers.IO) { store.read(Store.pageKey(kind, id)) }
                 ?.takeIf { kind != "session" || it.optInt("shape") == Store.SESSION_SHAPE }
             if (token != opening) return@launch
-            val listed = when (kind) {
+            fun listedNow() = when (kind) {
                 "worker" -> workers.firstOrNull { it.str("id") == id }
                 "thread" -> threads.firstOrNull { it.str("id") == id } ?: allThreads?.firstOrNull { it.str("id") == id }
                 else -> sessions.firstOrNull { it.optLong("pid").toString() == id }
@@ -1003,33 +1059,35 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 Page(kind, id).also { pg ->
                     pg.take(k.optJSONArray("events").objects(), reset = true)
                     pg.last = k.optLong("last")
-                    if (k.has("next")) pg.next = k.getLong("next")
-                    pg.row = (k.optJSONObject("row") ?: JSONObject()).merged(listed)
-                    // The copy keeps polling, and the stream's reconnect refreshes a worker's page.
-                    if (kind == "session") pg.poll = viewModelScope.launch { pollSession(pg) }
+                    if (k.has("next") && !k.isNull("next")) pg.next = k.getLong("next")
+                    pg.row = (k.optJSONObject("row") ?: JSONObject()).merged(listedNow())
                     page = pg
                     presence()
                 }
             }
+            var activePg = shown
             try {
                 var r = api.get(when {
                     kind == "worker" || kind == "thread" -> "api/${kind}s/$id" + if (shown != null) "?after=${shown.last}" else ""
                     shown?.next != null -> "api/sessions/$id?from=${shown.next}"
                     else -> "api/sessions/$id"
                 })
-                // A pid the system gave to another session since: that one is new to this phone.
+                // A pid reused by another session, or a transcript that shrank: load it fresh.
                 val sid = shown?.row?.str("session_id").orEmpty()
-                if (kind == "session" && shown?.next != null && sid.isNotEmpty() && r.getJSONObject("session").str("session_id") != sid)
+                val sidChanged = kind == "session" && shown?.next != null && sid.isNotEmpty() && r.getJSONObject("session").str("session_id") != sid
+                val shrunk = kind == "session" && shown?.next != null && r.opt("next") is Number && r.getLong("next") < shown.next!!
+                if ((sidChanged || shrunk) && !r.optBoolean("reset"))
                     r = api.get("api/sessions/$id").put("reset", true)
                 if (token != opening) return@launch
                 val pg = shown ?: Page(kind, id)
+                activePg = pg
+                val freshListed = listedNow()
                 pg.take(r.getJSONArray("events").objects(), reset = shown == null || r.optBoolean("reset"))
-                if (kind == "worker") pg.row = r.getJSONObject("worker").merged(listed)
-                else if (kind == "thread") pg.row = listed.merged(r.getJSONObject("thread"))
+                if (kind == "worker") pg.row = pg.row.merged(freshListed).merged(r.getJSONObject("worker"))
+                else if (kind == "thread") pg.row = pg.row.merged(freshListed).merged(r.getJSONObject("thread"))
                 else {
-                    pg.row = listed
+                    pg.row = pg.row.merged(freshListed)
                     takeSession(pg, r)
-                    if (pg.poll == null) pg.poll = viewModelScope.launch { pollSession(pg) }
                 }
                 if (shown == null) {
                     page = pg
@@ -1042,6 +1100,11 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 else if (e.code == 404) shown.note = "Gone from the server: this is the last copy"
             } catch (e: IOException) {
                 snack = if (shown == null) "Couldn't reach the server" else "Offline: this is the last copy"
+            } finally {
+                // Start session polling only after the initial fetch settles, so the two cannot race.
+                if (kind == "session" && token == opening && activePg != null && page === activePg && activePg.poll?.isActive != true) {
+                    activePg.poll = viewModelScope.launch { pollSession(activePg) }
+                }
             }
         }
     }
@@ -1058,7 +1121,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     }
 
     private fun takeSession(pg: Page, r: JSONObject) {
-        pg.next = r.optLong("next")
+        if (r.opt("next") is Number) pg.next = r.getLong("next")
         pg.row = pg.row.merged(r.getJSONObject("session"))
         pg.reach = r.str("reach").ifEmpty { null }
         pg.via = r.str("via").ifEmpty { null }
@@ -1073,14 +1136,19 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     private suspend fun pollSession(pg: Page) {
         while (true) {
             withTimeoutOrNull(if (foreground) 2000L else 10_000L) { pg.poke.receive() }
-            if (!foreground) continue
+            if (!foreground || phase != Phase.Ready) continue
             try {
-                val r = api.get("api/sessions/${pg.id}?from=${pg.next ?: 0}")
-                if (pg.next != null && r.optLong("next") < pg.next!!) {
-                    // The transcript was replaced (compacted or continued): load it again.
-                    openPage("session", pg.id)
-                    return
+                val url = if (pg.next != null) "api/sessions/${pg.id}?from=${pg.next}" else "api/sessions/${pg.id}"
+                var r = api.get(url)
+                val sid = pg.row.str("session_id")
+                val sidChanged = sid.isNotEmpty() && r.getJSONObject("session").str("session_id").let { it.isNotEmpty() && it != sid }
+                val shrunk = pg.next != null && r.opt("next") is Number && r.getLong("next") < pg.next!!
+                if ((sidChanged || shrunk) && !r.optBoolean("reset")) {
+                    // The transcript was replaced or shrank: reload fresh in place so any unsent draft stays intact.
+                    withContext(Dispatchers.IO) { store.drop(Store.pageKey("session", pg.id)) }
+                    r = api.get("api/sessions/${pg.id}").put("reset", true)
                 }
+                if (page !== pg) return
                 pg.take(r.getJSONArray("events").objects(), r.optBoolean("reset"))
                 takeSession(pg, r)
                 savePage(pg)
@@ -1092,15 +1160,21 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     }
 
     /** Back online: the open page fetches what came while the stream was down. */
-    private fun refreshPage() {
-        page?.takeIf { it.kind == "session" }?.poke?.trySend(Unit)
+    private fun refreshPage(after: Long? = null) {
+        if (page?.kind == "session") {
+            wakePage()
+            return
+        }
         val pg = page?.takeIf { (it.kind == "worker" || it.kind == "thread") && it.id.isNotEmpty() } ?: return
         viewModelScope.launch {
             try {
-                val r = api.get("api/${pg.kind}s/${pg.id}?after=${pg.last}")
+                val r = api.get("api/${pg.kind}s/${pg.id}?after=${after ?: pg.last}")
                 if (page !== pg) return@launch
-                pg.take(r.getJSONArray("events").objects(), reset = false)
-                pg.row = pg.row.merged(r.getJSONObject(pg.kind))
+                pg.take(r.getJSONArray("events").objects(), reset = r.optBoolean("reset"))
+                val base = if (pg.kind == "worker")
+                    workers.firstOrNull { it.str("id") == pg.id }?.let { pg.row.merged(it) } ?: pg.row
+                else pg.row
+                pg.row = base.merged(r.getJSONObject(pg.kind))
                 savePage(pg)
                 if (pg.kind == "thread") seenSoon(pg)
             } catch (e: IOException) {
@@ -1115,11 +1189,18 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     private fun workerEvent(ev: JSONObject) {
         val pg = page?.takeIf { (it.kind == "worker" || it.kind == "thread") && it.id == ev.str("worker") } ?: return
         val e = ev.optJSONObject("ev") ?: return
+        val prev = pg.last
+        val id = if (e.opt("id") is Number) e.getLong("id") else null
         // The page loaded the log a moment ago; skip what it already holds.
-        if (e.has("id") && e.getLong("id") <= pg.last) return
+        if (id != null && id <= prev) return
+        val gapped = id != null && prev > 0 && id > prev + 1 && pg.gapAt != id
         pg.take(listOf(e), reset = false)
         savePage(pg)
         if (pg.kind == "thread") seenSoon(pg)
+        if (gapped) {
+            pg.gapAt = id
+            refreshPage(prev)
+        }
     }
 
     fun closePage() {
@@ -1378,15 +1459,24 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         pg.draft = ""
         pg.files = emptyList()
         val ask = pg.ask
-        val shown = if (pg.kind == "thread" || (pg.kind == "session" && ask?.optBoolean("answerable") != true))
+        val shown = if (pg.kind != "session" || ask?.optBoolean("answerable") != true)
             Pending(java.util.UUID.randomUUID().toString().take(12), text.ifEmpty { files.joinToString(", ") { it.name } }, emptyList()).also { pg.sent.add(it) }
         else null
         viewModelScope.launch {
             try {
                 files.forEach { it.job?.join() }
-                val body = JSONObject().put("text", text).put("files", JSONArray(files.mapNotNull { it.id }))
+                val ready = files.mapNotNull { it.id }
+                if (text.isEmpty() && ready.isEmpty()) {
+                    shown?.let { pg.sent.remove(it) }
+                    pg.note = "Couldn't upload the attachment"
+                    return@launch
+                }
+                val body = JSONObject().put("text", text).put("files", JSONArray(ready))
                 when {
-                    pg.kind == "worker" -> api.post("api/workers/${pg.id}/send", body)
+                    pg.kind == "worker" -> {
+                        api.post("api/workers/${pg.id}/send", body)
+                        if (!online) refreshPage()
+                    }
                     pg.kind == "thread" && pg.id.isEmpty() -> {
                         pg.row.optJSONObject("quote")?.let { body.put("quote", it.optLong("id")) }
                         val row = api.post("api/threads", body).getJSONObject("thread")
@@ -1395,16 +1485,30 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                         pg.row = pg.row.merged(row)
                         refreshPage()
                     }
-                    pg.kind == "thread" -> api.post("api/threads/${pg.id}/send", body)
-                    ask != null && ask.optBoolean("answerable") -> api.post("api/sessions/${pg.id}/answer", body.put("tool_id", ask.str("tool_id")))
+                    pg.kind == "thread" -> {
+                        api.post("api/threads/${pg.id}/send", body)
+                        if (!online) refreshPage()
+                    }
+                    ask != null && ask.optBoolean("answerable") -> {
+                        api.post("api/sessions/${pg.id}/answer", body.put("tool_id", ask.str("tool_id")))
+                        viewModelScope.launch { delay(500); if (page === pg) pg.poke.trySend(Unit) }
+                    }
                     else -> {
                         val r = api.post("api/sessions/${pg.id}/send", body)
                         // The session held a relayed message for the user's OK: say where to give it.
                         if (r.optBoolean("held")) snack = r.str("note").ifEmpty { "It waits for your OK in the session" }
                         else if (r.str("via") == "seimei") snack = "seimei passes it on"
+                        viewModelScope.launch { delay(500); if (page === pg) pg.poke.trySend(Unit) }
                     }
                 }
                 pg.note = null
+                // If the stream missed the echo for a worker or thread send, pull its log.
+                if (shown != null && pg.kind != "session") {
+                    viewModelScope.launch {
+                        delay(800)
+                        if (page === pg && shown in pg.sent) refreshPage()
+                    }
+                }
             } catch (e: IOException) {
                 shown?.let { pg.sent.remove(it) }
                 if (pg.draft.isEmpty()) pg.draft = text
@@ -1422,6 +1526,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             try {
                 api.post("api/sessions/${pg.id}/answer", JSONObject().put("tool_id", ask.str("tool_id")).put("option", n))
                 pg.note = null
+                viewModelScope.launch { delay(500); if (page === pg) pg.poke.trySend(Unit) }
                 onDone(true)
             } catch (e: IOException) {
                 pg.note = errorOf(e)
@@ -1594,14 +1699,19 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             try {
                 val u = api.get("api/usage")
                 if (u.optString("type") == "usage") usage = u
-                if (usage?.optString("source") != "agy") {
-                    val r = api.get("api/cost")
-                    if (r.has("all")) cost = r
-                }
+                val r = api.get("api/cost")
+                if (r.has("all")) cost = r
                 metrics = api.get("api/metrics").optJSONArray("workers")?.objects()
+                val t = api.get("api/usage/today")
+                if (t.optString("type") == "usage_today") usageToday = t
             } catch (e: IOException) {
             }
         }
+    }
+
+    fun pickHarness(key: String) {
+        usageHarness = key
+        prefs.usageHarness = key
     }
 
     // ---------- actions ----------
@@ -1788,7 +1898,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
 
     // ---------- sharing from other apps ----------
 
-    /** What another app shared, held until the fingerprint unlock when the app was locked. */
+    /** What another app shared, held until the unlock when the app was locked. */
     private var pendingShare: Shared? = null
 
     /** Shared text joins the draft and shared files the attachments; nothing goes out until the user taps Send. */

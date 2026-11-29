@@ -9,6 +9,7 @@ pub mod link;
 use std::any::Any;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Map, Value, json};
@@ -135,17 +136,27 @@ pub struct Plugin {
     linked: bool,
 }
 
+type HttpInflightKey = (String, String, String);
+type HttpInflight = HashMap<HttpInflightKey, (u64, tokio::task::AbortHandle)>;
+
 /// The enabled plugins, built once from config at startup.
 pub struct Plugins {
     list: Vec<Plugin>,
     /// The enabled built-ins that are Factories, made.
     made: Vec<(&'static str, Arc<dyn Builtin>)>,
+    /// The parsed MCP specs for built-in plugins (variant-resolved), for in-process HTTP MCP.
+    specs: HashMap<String, Value>,
     state: PathBuf,
     socket: PathBuf,
     /// The seimei binary the built-ins run as.
     exe: String,
+    /// Base URL for in-process HTTP MCP (e.g. "http://127.0.0.1:8417"); None uses stdio.
+    http_base: OnceLock<String>,
     /// Session tokens and what each may do.
     tokens: Mutex<HashMap<String, Grant>>,
+    /// In-flight HTTP MCP calls keyed by (token, plugin, requestId) so notifications/cancelled aborts them.
+    http_inflight: Mutex<HttpInflight>,
+    http_seq: AtomicU64,
     /// The shikigami's own tools, for a session that reaches them through the socket; set by the worker pool.
     pub own: OnceLock<OwnTools>,
     /// The dispatcher's own tools, for a harness that cannot serve them in-process; set by the server.
@@ -154,6 +165,17 @@ pub struct Plugins {
     pub share: OnceLock<ShareTools>,
     /// The enabled plugins that could not load, with why; the heartbeat tells of them.
     pub failed: Vec<(String, String)>,
+}
+
+/// Error from an in-process HTTP MCP request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum McpError {
+    /// Missing or unknown session token.
+    Unauthorized,
+    /// Valid token, but this session was not granted the requested plugin.
+    Forbidden,
+    /// No built-in plugin with this name.
+    NotFound,
 }
 
 /// A session token's session: who it is, the plugins it was given, and its agent process.
@@ -250,10 +272,14 @@ impl Plugins {
         let mut out = Plugins {
             list: vec![],
             made: vec![],
+            specs: HashMap::new(),
             state: state.into(),
             socket: state.join("plugins.sock"),
             exe: exe.into(),
+            http_base: OnceLock::new(),
             tokens: Mutex::default(),
+            http_inflight: Mutex::default(),
+            http_seq: AtomicU64::new(0),
             own: OnceLock::new(),
             seimei: OnceLock::new(),
             share: OnceLock::new(),
@@ -288,6 +314,14 @@ impl Plugins {
     fn factory(&mut self, f: &Factory, own: &toml::Table, state: &Path, exe: &str) -> Result<Plugin, String> {
         let (command, args, _, note) = manifest(f.manifest)?;
         let made = (f.make)(own, state)?;
+        if let Ok(mut spec) = serde_json::from_str::<Value>(f.spec) {
+            if let Some(v) = made.variant()
+                && let Some(chosen) = spec.get(&v).cloned()
+            {
+                spec = chosen;
+            }
+            self.specs.insert(f.name.into(), spec);
+        }
         let command = if command == "seimei" { exe.to_string() } else { command };
         let mcp = Map::from_iter([("command".into(), json!(command)), ("args".into(), json!(args))]);
         let p = Plugin {
@@ -419,9 +453,47 @@ impl Plugins {
         self.tokens.lock().unwrap().keys().cloned().collect()
     }
 
-    /// Drop a session's token (a shikigami whose start was taken back).
+    #[cfg(test)]
+    pub(crate) fn root_holds(&self, who: &str, worker: Option<&str>, pid: u32) -> bool {
+        self.tokens
+            .lock()
+            .unwrap()
+            .values()
+            .find(|g| g.who == who && g.worker.as_deref() == worker)
+            .and_then(|g| g.root.as_ref())
+            .is_some_and(|r| r.holds(pid))
+    }
+
+    /// Drop a session's token (a shikigami whose start was taken back) and abort any in-flight HTTP MCP calls made with it.
     pub fn forget(&self, who: &str, worker: Option<&str>) {
-        self.tokens.lock().unwrap().retain(|_, g| !(g.who == who && g.worker.as_deref() == worker));
+        let mut revoked = vec![];
+        self.tokens.lock().unwrap().retain(|t, g| {
+            let matches = match worker {
+                Some(id) => g.worker.as_deref() == Some(id),
+                None => g.who == who && g.worker.is_none(),
+            };
+            if matches {
+                revoked.push(t.clone());
+            }
+            !matches
+        });
+        if revoked.is_empty() {
+            return;
+        }
+        let mut inflight = self.http_inflight.lock().unwrap();
+        let mut handles = vec![];
+        inflight.retain(|(tok, _, _), (_, h)| {
+            if revoked.iter().any(|r| r == tok) {
+                handles.push(h.clone());
+                false
+            } else {
+                true
+            }
+        });
+        drop(inflight);
+        for h in handles {
+            h.abort();
+        }
     }
 
     /// Where a session's MCP config goes (it holds its plugin token): `id` is "seimei" or a shikigami's id.
@@ -429,8 +501,37 @@ impl Plugins {
         self.state.join("mcp").join(format!("{id}.json"))
     }
 
+    /// Enable in-process HTTP MCP serving at `base` (e.g. "http://127.0.0.1:8417").
+    pub fn set_http_base(&self, base: String) {
+        let _ = self.http_base.set(base);
+    }
+
+    fn http_entry(&self, base: &str, name: &str, token: &str) -> Map<String, Value> {
+        Map::from_iter([
+            ("type".into(), json!("http")),
+            ("url".into(), json!(format!("{base}/_mcp/{name}"))),
+            ("headers".into(), json!({"Authorization": format!("Bearer {token}")})),
+        ])
+    }
+
     /// MCP servers for a session: all plugins (seimei, groups None), or the granted groups (a shikigami).
+    /// When `http_base` is set, built-in plugins are served in-process over localhost HTTP MCP.
     pub fn servers(&self, who: &str, worker: Option<&str>, groups: Option<&[String]>) -> Map<String, Value> {
+        self.build_servers(who, worker, groups, self.http_base.get().map(String::as_str))
+    }
+
+    /// The same, always using stdio entries for built-ins (fallback for harnesses without HTTP MCP).
+    pub fn stdio_servers(&self, who: &str, worker: Option<&str>, groups: Option<&[String]>) -> Map<String, Value> {
+        self.build_servers(who, worker, groups, None)
+    }
+
+    fn build_servers(
+        &self,
+        who: &str,
+        worker: Option<&str>,
+        groups: Option<&[String]>,
+        http_base: Option<&str>,
+    ) -> Map<String, Value> {
         let mut out = Map::new();
         let names: Vec<String> = self.wanted(groups).map(|p| p.name.clone()).collect();
         // A session that keeps its token keeps only what it is given now, even when that is no plugin at all.
@@ -440,6 +541,13 @@ impl Plugins {
         }
         drop(tokens);
         for p in self.wanted(groups) {
+            if p.own
+                && let Some(base) = http_base
+            {
+                let token = self.token(who, worker, &names);
+                out.insert(p.name.clone(), Value::Object(self.http_entry(base, &p.name, &token)));
+                continue;
+            }
             let mut entry = p.mcp.clone();
             if p.linked {
                 let mut env = self.link_env(self.token(who, worker, &names));
@@ -454,9 +562,18 @@ impl Plugins {
         out
     }
 
-    /// A session's own tools as a stdio MCP server, for an agent that cannot be served in-process: a shikigami's (ask, board), or the dispatcher's with no worker.
+    /// A session's own tools as an MCP server, for an agent that cannot be served in-process: a shikigami's (ask, board), or the dispatcher's with no worker.
     /// Call after servers(): its token then carries the granted plugins and these.
     pub fn own_server(&self, who: &str, worker: Option<&str>) -> Map<String, Value> {
+        self.build_own_server(who, worker, self.http_base.get().map(String::as_str))
+    }
+
+    /// The same, always as a stdio MCP server (fallback for harnesses without HTTP MCP).
+    pub fn own_stdio_server(&self, who: &str, worker: Option<&str>) -> Map<String, Value> {
+        self.build_own_server(who, worker, None)
+    }
+
+    fn build_own_server(&self, who: &str, worker: Option<&str>, http_base: Option<&str>) -> Map<String, Value> {
         let own = if worker.is_some() { "shikigami" } else { "seimei" };
         let mut names = (self.tokens.lock().unwrap().values())
             .find(|g| g.who == who && g.worker.as_deref() == worker)
@@ -464,12 +581,107 @@ impl Plugins {
             .unwrap_or_default();
         names.retain(|n| n != own);
         names.push(own.into());
-        let env = self.link_env(self.token(who, worker, &names));
+        let token = self.token(who, worker, &names);
+        if let Some(base) = http_base {
+            return self.http_entry(base, own, &token);
+        }
+        let env = self.link_env(token);
         Map::from_iter([
             ("command".into(), json!(self.exe)),
             ("args".into(), json!(["plugin", own])),
             ("env".into(), env),
         ])
+    }
+
+    /// Handle one Streamable HTTP MCP JSON-RPC message in-process, authenticated by the session's bearer token.
+    /// Returns Ok(Some(reply)) for requests, Ok(None) for notifications, or Err(McpError) on auth/plugin failure.
+    pub async fn handle_http_mcp(
+        self: &Arc<Self>,
+        plugin: &str,
+        token: &str,
+        msg: Value,
+        approvals: &Arc<Approvals>,
+    ) -> Result<Option<Value>, McpError> {
+        let grant = self.tokens.lock().unwrap().get(token).cloned().ok_or(McpError::Unauthorized)?;
+        if !grant.plugins.iter().any(|p| p == plugin) {
+            return Err(McpError::Forbidden);
+        }
+        if msg["method"] == "notifications/cancelled" {
+            let key = (token.to_string(), plugin.to_string(), msg["params"]["requestId"].to_string());
+            if let Some((_, h)) = self.http_inflight.lock().unwrap().remove(&key) {
+                h.abort();
+            }
+            return Ok(None);
+        }
+        if plugin == "seimei" {
+            if grant.worker.is_some() {
+                return Err(McpError::Forbidden);
+            }
+            if self.seimei.get().is_none() {
+                return Err(McpError::NotFound);
+            }
+        } else if plugin == "shikigami" {
+            if grant.worker.is_none() {
+                return Err(McpError::Forbidden);
+            }
+        } else if !self.specs.contains_key(plugin) {
+            return Err(McpError::NotFound);
+        }
+        let req_key = msg.get("id").map(|id| (token.to_string(), plugin.to_string(), id.to_string()));
+        let me = self.clone();
+        let plugin_owned = plugin.to_string();
+        let approvals = approvals.clone();
+        let task = tokio::spawn(async move {
+            if plugin_owned == "seimei" {
+                let tools = me.seimei.get()?;
+                return tools(msg).await;
+            }
+            if plugin_owned == "shikigami" {
+                let worker = grant.worker?;
+                let spec = &crate::tools::SERVER["shikigami"];
+                let me2 = me.clone();
+                return crate::tools::serve(spec, msg, move |tool, args| async move {
+                    let run = move || me2.own.get()?(&worker, &tool, &args);
+                    match tokio::task::spawn_blocking(run).await.ok().flatten() {
+                        Some(r) => r,
+                        None => crate::tools::text("this session has no shikigami tools", true),
+                    }
+                })
+                .await;
+            }
+            let spec = me.specs.get(&plugin_owned)?;
+            let session =
+                Local { state: &me.state, approvals: &approvals, who: &grant.who, worker: grant.worker.as_deref() };
+            let (me_ref, plugin_ref, session_ref) = (&me, plugin_owned.as_str(), &session);
+            crate::tools::serve(spec, msg, |tool, args| async move {
+                me_ref.call(plugin_ref, &tool, &args, session_ref).await
+            })
+            .await
+        });
+        struct HttpCallGuard {
+            plugins: Arc<Plugins>,
+            key: Option<(String, String, String)>,
+            seq: u64,
+            handle: tokio::task::AbortHandle,
+        }
+        impl Drop for HttpCallGuard {
+            fn drop(&mut self) {
+                if let Some(key) = &self.key {
+                    let mut inflight = self.plugins.http_inflight.lock().unwrap();
+                    if inflight.get(key).is_some_and(|(s, _)| *s == self.seq) {
+                        inflight.remove(key);
+                    }
+                }
+                self.handle.abort();
+            }
+        }
+        let seq = self.http_seq.fetch_add(1, Ordering::Relaxed);
+        let handle = task.abort_handle();
+        if let Some(key) = &req_key {
+            self.http_inflight.lock().unwrap().insert(key.clone(), (seq, handle.clone()));
+        }
+        let _guard = HttpCallGuard { plugins: self.clone(), key: req_key, seq, handle };
+        Ok(task.await.ok().flatten())
     }
 
     /// What a linked plugin process gets: seimei's socket, its session's token and the state folder.
@@ -536,16 +748,32 @@ impl Plugins {
         }
     }
 
-    /// The socket plugins raise cards through and forward calls to: one JSON line in, one out. {token, op: "card", card} gets {outcome}; {token, op: "call", plugin, tool, args} runs a hosted plugin's tool and gets its result.
-    /// The token must come from its session's process tree, and a call from a session given that plugin.
-    pub async fn listen(self: Arc<Self>, approvals: Arc<Approvals>) {
+    /// Binds the plugin Unix socket before spawning the accept loop, so sessions started next can connect immediately.
+    pub fn bind_socket(&self) -> Option<tokio::net::UnixListener> {
         let _ = std::fs::remove_file(&self.socket);
         let listener = match tokio::net::UnixListener::bind(&self.socket) {
             Ok(l) => l,
-            Err(e) => return eprintln!("seimei: plugin socket {}: {e}", self.socket.display()),
+            Err(e) => {
+                eprintln!("seimei: plugin socket {}: {e}", self.socket.display());
+                return None;
+            }
         };
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&self.socket, std::fs::Permissions::from_mode(0o600));
+        Some(listener)
+    }
+
+    /// The socket plugins raise cards through and forward calls to: one JSON line in, one out. {token, op: "card", card} gets {outcome}; {token, op: "call", plugin, tool, args} runs a hosted plugin's tool and gets its result.
+    /// The token must come from its session's process tree, and a call from a session given that plugin.
+    pub async fn listen(self: Arc<Self>, approvals: Arc<Approvals>) {
+        let Some(listener) = self.bind_socket() else {
+            return;
+        };
+        self.listen_on(listener, approvals).await;
+    }
+
+    /// Serves plugin requests on an already-bound Unix socket.
+    pub async fn listen_on(self: Arc<Self>, listener: tokio::net::UnixListener, approvals: Arc<Approvals>) {
         while let Ok((sock, _)) = listener.accept().await {
             let (me, approvals) = (self.clone(), approvals.clone());
             let pid = sock.peer_cred().ok().and_then(|c| c.pid()).map(|p| p as u32);
@@ -878,6 +1106,34 @@ async fn forward_stdio(remote: Remote) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    struct Dummy;
+    impl Builtin for Dummy {
+        fn call<'a>(&'a self, tool: &'a str, args: &'a Value, session: &'a dyn Session) -> Fut<'a, Value> {
+            if tool == "hold" {
+                return Box::pin(async move {
+                    let out = session.card(json!({"action": "hold", "target": "t", "detail": "d"})).await;
+                    crate::tools::text(&out.unwrap_or_else(|e| e), false)
+                });
+            }
+            let msg = format!("{tool}:{}", args["x"].as_str().unwrap_or(""));
+            Box::pin(async move { crate::tools::text(&msg, false) })
+        }
+    }
+
+    fn dummy_factory() -> Factory {
+        Factory {
+            name: "dummy",
+            what: "test",
+            needs: "",
+            found: || true,
+            manifest: "command = \"seimei\"\nargs = [\"plugin\", \"dummy\"]\n",
+            prompt: "",
+            spec: r#"{"initialize":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"dummy","version":"1"}},"tools":[{"name":"echo","description":"echo","inputSchema":{"type":"object"}},{"name":"hold","description":"hold","inputSchema":{"type":"object"}}]}"#,
+            hosted: true,
+            make: |_, _| Ok(Arc::new(Dummy)),
+        }
+    }
+
     #[test]
     fn a_root_is_its_process_not_its_pid() {
         let me = std::process::id();
@@ -886,5 +1142,154 @@ mod tests {
         let reused = Root { pid: me, start: Some("1".into()) };
         assert!(!reused.holds(me));
         assert!(!Root::of(u32::MAX).holds(me));
+    }
+
+    #[tokio::test]
+    async fn http_mcp_serves_in_process_and_enforces_token_and_grants() {
+        let dir = std::env::temp_dir().join(format!("seimei-http-mcp-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg: toml::Table = "enabled = [\"dummy\"]\n".parse().unwrap();
+        let plugins = Arc::new(Plugins::load_at(&cfg, &dir, "seimei", &[dummy_factory()]));
+        plugins.set_http_base("http://127.0.0.1:8417".into());
+
+        let servers = plugins.servers("seimei", None, None);
+        assert_eq!(servers["dummy"]["type"], "http");
+        assert_eq!(servers["dummy"]["url"], "http://127.0.0.1:8417/_mcp/dummy");
+        let auth = servers["dummy"]["headers"]["Authorization"].as_str().unwrap();
+        let token = auth.strip_prefix("Bearer ").unwrap();
+
+        let stdio = plugins.stdio_servers("seimei", None, None);
+        assert_eq!(stdio["dummy"]["command"], "seimei");
+        assert_eq!(stdio["dummy"]["args"], json!(["plugin", "dummy"]));
+
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let approvals = Arc::new(Approvals::new(events));
+
+        // Bad token -> Unauthorized.
+        let err = plugins.handle_http_mcp("dummy", "wrong", json!({"jsonrpc":"2.0","id":1,"method":"ping"}), &approvals).await;
+        assert_eq!(err, Err(McpError::Unauthorized));
+
+        // Ungranted plugin -> Forbidden.
+        let err = plugins.handle_http_mcp("other", token, json!({"jsonrpc":"2.0","id":1,"method":"ping"}), &approvals).await;
+        assert_eq!(err, Err(McpError::Forbidden));
+
+        // initialize -> tools/list -> notifications/initialized -> tools/call -> ping.
+        let init = plugins
+            .handle_http_mcp("dummy", token, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}), &approvals)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+
+        let notif = plugins
+            .handle_http_mcp("dummy", token, json!({"jsonrpc":"2.0","method":"notifications/initialized"}), &approvals)
+            .await
+            .unwrap();
+        assert!(notif.is_none());
+
+        let list = plugins
+            .handle_http_mcp("dummy", token, json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), &approvals)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(list["result"]["tools"][0]["name"], "echo");
+
+        let call = plugins
+            .handle_http_mcp("dummy", token, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"x":"hi"}}}), &approvals)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call["result"]["content"][0]["text"], "echo:hi");
+
+        let ping = plugins
+            .handle_http_mcp("dummy", token, json!({"jsonrpc":"2.0","id":4,"method":"ping"}), &approvals)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ping["result"], json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn http_mcp_cancels_inflight_cards_and_revokes_worker_tokens() {
+        let dir = std::env::temp_dir().join(format!("seimei-http-mcp-cancel-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg: toml::Table = "enabled = [\"dummy\"]\n".parse().unwrap();
+        let plugins = Arc::new(Plugins::load_at(&cfg, &dir, "seimei", &[dummy_factory()]));
+        plugins.set_http_base("http://127.0.0.1:8417".into());
+
+        let servers = plugins.servers("worker", Some("w1"), None);
+        let token = servers["dummy"]["headers"]["Authorization"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap()
+            .to_string();
+
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let approvals = Arc::new(Approvals::new(events.clone()));
+
+        // Start a tool call that blocks on an approval card.
+        let (p1, t1, a1) = (plugins.clone(), token.clone(), approvals.clone());
+        let call = tokio::spawn(async move {
+            p1.handle_http_mcp(
+                "dummy",
+                &t1,
+                json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"hold","arguments":{}}}),
+                &a1,
+            )
+            .await
+        });
+        // Wait for the approval event to appear.
+        for _ in 0..100 {
+            if events.before(None, 20).iter().any(|e| e["type"] == "approval") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(events.before(None, 20).iter().any(|e| e["type"] == "approval"));
+
+        // Send notifications/cancelled on a separate POST: aborts the call and cancels the card via CardEnd Drop.
+        let cancel = plugins
+            .handle_http_mcp(
+                "dummy",
+                &token,
+                json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9}}),
+                &approvals,
+            )
+            .await;
+        assert_eq!(cancel, Ok(None));
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), call).await.unwrap().unwrap();
+        assert_eq!(res, Ok(None));
+        for _ in 0..50 {
+            if events.before(None, 20).iter().any(|e| e["type"] == "approval_done" && e["outcome"] == "cancelled") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(events.before(None, 20).iter().any(|e| e["type"] == "approval_done" && e["outcome"] == "cancelled"));
+
+        // Revoking the worker's token invalidates it; re-issuing on resume grants a fresh valid token.
+        plugins.forget("worker", Some("w1"));
+        let err = plugins
+            .handle_http_mcp("dummy", &token, json!({"jsonrpc":"2.0","id":10,"method":"ping"}), &approvals)
+            .await;
+        assert_eq!(err, Err(McpError::Unauthorized));
+
+        let next = plugins.servers("worker", Some("w1"), None);
+        let token2 = next["dummy"]["headers"]["Authorization"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap()
+            .to_string();
+        assert_ne!(token, token2);
+        let ok = plugins
+            .handle_http_mcp("dummy", &token2, json!({"jsonrpc":"2.0","id":11,"method":"ping"}), &approvals)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok["result"], json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

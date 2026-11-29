@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 use crate::paths::home;
 use crate::util::{chars, read_tail, uuid4};
 
+/// The harness's key in usage.json and the name the Usage tab shows for it.
+pub const KIND: &str = "claude";
+pub const TITLE: &str = "Claude";
 /// The Claude Code version seimei's protocol client was built against; older ones may lack parts of it.
 pub const TESTED: (u32, u32) = (2, 1);
 /// Built-in tools no session of seimei's has a use for: scheduling, notebooks, worktree switching, remote triggers, design sync, and pushes (seimei pings through notify).
@@ -227,13 +230,18 @@ pub fn jobs_dir() -> PathBuf {
     config_dir().join("jobs")
 }
 
+/// Expected transcript path for a session before its first message creates it.
+pub fn transcript_path(session: &str, cwd: &str) -> PathBuf {
+    let folder: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    projects_dir().join(folder).join(format!("{session}.jsonl"))
+}
+
 /// The session's current transcript; a session can continue into a new one.
 pub fn transcript(session: &str, cwd: &str) -> Option<PathBuf> {
     let projects = projects_dir();
-    let folder: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let mut sid = session.to_string();
     for _ in 0..8 {
-        let mut path = projects.join(&folder).join(format!("{sid}.jsonl"));
+        let mut path = transcript_path(&sid, cwd);
         if !path.exists() {
             let name = format!("{sid}.jsonl");
             path = std::fs::read_dir(&projects).ok()?.flatten().map(|d| d.path().join(&name)).find(|p| p.exists())?;
