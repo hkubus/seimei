@@ -146,6 +146,16 @@ The page sets the tokens as CSS variables in `theme.js`. The app reads the same 
 
 Material You has no fixed colors. The app uses Android's wallpaper scheme and sends its seed to `/api/theme`. The page rebuilds the same M3 scheme from that seed with material-color-utilities, vendored as `mcu.js`. When no phone has sent a seed, the page uses one picked on the page. The server never reads its own wallpaper.
 
+## Charts and maths
+
+A reply draws a chart from a fenced `chart` block holding JSON, and maths from LaTeX. Both stay in the reply's text, so the core and the wire protocol don't change. A client that doesn't know them shows the block as code and the maths as its source.
+
+- The types are `line`, `bar` (upright, horizontal or stacked, with up to 3 dashed reference lines), `scatter` and `meter`. A chart holds at most 3 series and 500 values, and horizontal bars and meters at most 40 rows.
+- `web/chart.js` checks a block. One that breaks the rules stays a code block with the reason under it, so the agent can fix it. While a reply streams, an unclosed block shows an empty frame.
+- The page draws its own SVG at the width it gets. A chart library would bring a second color system and a vendored bundle; with SVG the series colors are CSS variables, so a theme change needs no redraw. A tap, the pointer or the arrow keys show a mark's values, and a hidden table holds them for screen readers.
+- Maths is `$...$`, `$$...$$`, `\(...\)` and `\[...\]` in a line, and a display block from a line that starts with `$$` or `\[`, or a `math` fence. `$` follows Pandoc's rule, so "$5 and $10" stays text, and `\$` is a dollar.
+- The page typesets maths with KaTeX, vendored in `web/katex/` and loaded the first time a reply holds some. To update it, copy `katex.min.js`, `katex.min.css`, `LICENSE` and `fonts/*.woff2` from the npm package's `dist/`. `katex.render` builds DOM nodes, which the page's CSP allows; its HTML string form would not be.
+
 ## Dictation
 
 Dictation takes a 16 kHz WAV and a hint through `POST /api/asr` or the local socket `<state>/asr.sock`. `crates/core/src/asr` builds a word list from live context, calls OpenRouter and fixes misheard terms; [asr.md](asr.md) has the details.
@@ -219,7 +229,7 @@ The binary, the server and the clients:
 
 - `crates/server/src/lib.rs`: every HTTP route. `threads.rs` has the handlers for side threads, watch rules and the files gallery, and `adb.rs` the watch's adb relay.
 - `crates/seimei/src`: `main.rs` for startup and the account commands, `lib.rs` for the list of built-in plugins, `setup.rs` and `update.rs`.
-- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
+- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. `md.js` renders replies, `chart.js` draws their charts and `tex.js` their maths. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
 - `android/`: the app, with the same screens in Compose. `Dictate.kt` is the mic.
 
 ## Tests

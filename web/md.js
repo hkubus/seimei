@@ -1,16 +1,66 @@
 // Small Markdown renderer for seimei's replies.
 // Everything is escaped first; only the tags built here can appear, so raw HTML in a reply never runs.
+// Charts and maths come out as placeholders that chat.js draws (chart.js, tex.js); the app reads the same rules (Markdown.kt).
+import { parseChart } from './chart.js';
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = (s) => s.replace(/[&<>"']/g, (c) => ESC[c]);
 
 const link = (href, text) => `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${text}</a>`;
 
+// Pandoc's rule, so "$5 and $10" stays text: no space just inside either dollar, and no digit right after the closing one.
+// Nor code in between: "costs $3, see `$HOME`" is a price and code.
+function closingDollar(s, open) {
+  if (/\s/.test(s[open + 1] || ' ')) return -1;
+  for (let j = open + 1; j < s.length; j++) {
+    const c = s[j];
+    if (c === '\\') j++;
+    else if (c === '\u0000') return -1;
+    else if (c === '$') return /\s/.test(s[j - 1]) || /[\d$]/.test(s[j + 1] || '') ? -1 : j;
+  }
+  return -1;
+}
+
+// Maths in a line: $...$, $$...$$, \(...\) and \[...\]; a lone $ (a price) and \$ stay dollars.
+function maths(s, put) {
+  if (!/\$|\\[([]/.test(s)) return s;
+  const tex = (t) => put(`<span class="tex">${esc(t)}</span>`);
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    const two = s.slice(i, i + 2);
+    let close = two === '\\(' ? '\\)' : two === '\\[' ? '\\]' : two === '$$' ? '$$' : null;
+    if (close) {
+      const end = s.indexOf(close, i + 2);
+      const t = end === -1 ? '' : s.slice(i + 2, end);
+      if (t.trim() && !t.includes('\u0000')) {
+        out += tex(t);
+        i = end + 2;
+      } else {
+        out += two;
+        i += 2;
+      }
+    } else if (two === '\\$') {
+      out += '$';
+      i += 2;
+    } else if (c === '$' && (close = closingDollar(s, i)) !== -1) {
+      out += tex(s.slice(i + 1, close));
+      i = close + 1;
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
 function inline(src) {
   const slots = [];
   const put = (html) => `\u0000${slots.push(html) - 1}\u0000`;
   // NUL marks the slots, so the text itself may hold none.
   let s = src.replace(/\u0000/g, '').replace(/`([^`\n]+)`/g, (_, c) => put(`<code>${esc(c)}</code>`));
+  s = maths(s, put);
   s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, t, u) => put(link(u, esc(t))));
   s = s.replace(/https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"]/g, (u) => put(link(u, esc(u))));
   s = esc(s)
@@ -24,7 +74,8 @@ function inline(src) {
   return restore(s);
 }
 
-const FENCE = /^\s*(```|~~~)/;
+const FENCE = /^\s*(```|~~~)\s*([\w-]*)/;
+const DISPLAY = /^\s*(\$\$|\\\[)(.*)$/;
 const ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
 const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
@@ -32,7 +83,41 @@ const indent = (l) => l.match(/^\s*/)[0].length;
 const isTable = (lines, i) => lines[i].includes('|') && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1]);
 const startsBlock = (lines, i) =>
   FENCE.test(lines[i]) || /^#{1,6}\s/.test(lines[i]) || lines[i].startsWith('>') ||
-  ITEM.test(lines[i]) || RULE.test(lines[i]) || isTable(lines, i);
+  ITEM.test(lines[i]) || RULE.test(lines[i]) || isTable(lines, i) || !!display(lines, i);
+
+// Display maths from line i: $$ or \[ starting the line and its closing ending it, there or on a later line with no blank one between.
+// Unclosed at the end, it is a reply still streaming.
+function display(lines, i) {
+  const m = lines[i].match(DISPLAY);
+  if (!m) return null;
+  const close = m[1] === '$$' ? '$$' : '\\]';
+  const body = [];
+  for (let j = i; j < lines.length; j++) {
+    const text = (j === i ? m[2] : lines[j]).trimEnd();
+    if (j > i && !text.trim()) return null;
+    const at = text.indexOf(close);
+    if (at === -1) {
+      if (text.trim()) body.push(text.trim());
+      continue;
+    }
+    // A closing before the line's end is maths in the line: "$$a$$ and $$b$$".
+    if (at !== text.length - close.length) return null;
+    if (text.slice(0, at).trim()) body.push(text.slice(0, at).trim());
+    return body.length ? { tex: body.join('\n'), end: j } : null;
+  }
+  return body.length ? { tex: body.join('\n'), end: lines.length - 1 } : null;
+}
+
+const texBlock = (t) => `<div class="tex">${esc(t)}</div>`;
+
+// A chart block: its placeholder for chart.js, or, when it doesn't draw, its source and why.
+// [open] is a block still streaming: it waits as an empty box.
+function chart(src, open) {
+  if (open) return '<div class="chart pending"></div>';
+  const c = parseChart(src);
+  if (c.spec) return `<div class="chart" data-src="${esc(src)}"></div>`;
+  return `<pre><code>${esc(src)}</code></pre><p class="chart-bad">This chart didn't draw: ${esc(c.problem)}.</p>`;
+}
 
 function cells(row) {
   return row.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => inline(c.trim()));
@@ -67,20 +152,28 @@ function list(lines, i) {
   return [`<${tag}${start > 1 ? ` start="${start}"` : ''}>${lis.join('')}</${tag}>`, i];
 }
 
-export function md(src) {
+// [live] is a reply still streaming.
+export function md(src, live = false) {
   const lines = src.replace(/\r\n?/g, '\n').split('\n');
   const out = [];
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
-    let m;
+    let m, d;
     if (!line.trim()) {
       i++;
     } else if ((m = line.match(FENCE))) {
       const body = [];
       for (i++; i < lines.length && !lines[i].trim().startsWith(m[1]); i++) body.push(lines[i]);
+      const open = live && i >= lines.length;
       i++;
-      out.push(`<pre><code>${esc(body.join('\n'))}</code></pre>`);
+      const text = body.join('\n');
+      if (m[2] === 'chart') out.push(chart(text, open));
+      else if (m[2] === 'math' && text.trim()) out.push(texBlock(text));
+      else out.push(`<pre><code>${esc(text)}</code></pre>`);
+    } else if ((d = display(lines, i))) {
+      out.push(texBlock(d.tex));
+      i = d.end + 1;
     } else if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
       const level = Math.min(m[1].length + 2, 6);
       out.push(`<h${level}>${inline(m[2])}</h${level}>`);

@@ -161,6 +161,38 @@ def seed():
          "detail": "niri msg action close-window --id 3", "expires": time.time() + 600}, 12)
     add({"type": "approval_done", "aid": "qa-a1", "outcome": "approved", "chosen": "Allow", "by": "user"}, 11)
     add({"type": "system", "text": "Closed firefox.", "lane": "t"}, 10)
+    # Charts and maths in replies: each kind, one block that doesn't draw, and formulas in a line and on their own.
+    def chart(spec):
+        return "```chart\n" + json.dumps(spec) + "\n```"
+    hours = [f"{h:02d}:00" for h in range(8, 20)]
+    add({"type": "user", "text": "how did the bench do today, and how full are the disks?"}, 9)
+    add({"type": "assistant", "text": "p95 latency peaked at **412 ms** at 14:00, over the 350 ms budget for two hours.\n\n" + chart(
+        {"type": "line", "title": "Request latency", "unit": "ms", "x": hours,
+         "series": [{"name": "p50", "data": [88, 91, 95, 120, 133, 140, 151, 129, 110, None, 97, 90]},
+                    {"name": "p95", "data": [210, 222, 240, 301, 356, 412, 388, 300, 260, None, 231, 215]}],
+         "refs": [{"value": 350, "label": "budget"}]})
+        + "\n\nThe root disk is the one to watch:\n\n" + chart(
+        {"type": "meter", "unit": "GiB", "rows": [{"label": "/", "value": 431, "max": 476, "warn": 420},
+                                                  {"label": "/home", "value": 1210, "max": 1863, "warn": 1700},
+                                                  {"label": "/var/lib/docker", "value": 88.5, "max": 256}]})}, 8)
+    add({"type": "assistant", "text": "Where the build time goes, slowest first:\n\n" + chart(
+        {"type": "bar", "horizontal": True, "title": "Build time by crate", "unit": "s",
+         "x": ["seimei-core", "seimei-server", "seimei-proto", "plugin-desktop", "plugin-browser", "seimei"],
+         "series": [{"data": [61.2, 34.8, 22.1, 12.4, 9.8, 4.1]}]})
+        + "\n\nAnd per day, split by what ran:\n\n" + chart(
+        {"type": "bar", "stacked": True, "title": "GPU hours", "unit": "h", "x": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+         "series": [{"name": "bench", "data": [2.1, 3.4, 1.2, 4.0, 2.2, 0.5, 0]},
+                    {"name": "render", "data": [1.0, 0.4, 2.8, 1.1, 3.3, 5.1, 2.0]},
+                    {"name": "train", "data": [4.2, 3.9, 3.1, 0, 2.4, 1.0, 6.5]}]})}, 7)
+    add({"type": "assistant", "text": "Quantised models, speed against quality:\n\n" + chart(
+        {"type": "scatter", "title": "Speed and perplexity", "xName": "tokens/s", "yName": "perplexity",
+         "series": [{"name": "4-bit", "points": [{"x": 92, "y": 6.9, "label": "q4_0"}, {"x": 85, "y": 6.6, "label": "q4_k_m"}]},
+                    {"name": "5-bit", "points": [{"x": 74, "y": 6.4, "label": "q5_k_m"}]},
+                    {"name": "8-bit", "points": [{"x": 51, "y": 6.2, "label": "q8_0"}]}]})
+        + "\n\nThis one has a value too few:\n\n" + chart({"type": "bar", "x": ["a", "b", "c"], "series": [{"name": "runs", "data": [1, 2]}]})}, 6)
+    add({"type": "assistant", "text": "The fit is $y = ax^2 + bx + c$ with $a \\approx 0.12$, costs stay at $5 and $10, and the error falls as \\(O(1/\\sqrt{n})\\):\n\n"
+         "$$\n\\sigma_{\\bar x} = \\frac{\\sigma}{\\sqrt{n}}, \\qquad \\sum_{i=1}^{n} (x_i - \\bar x)^2 \\le \\varepsilon\n$$\n\n"
+         "```math\n\\begin{pmatrix} 1 & 0 \\\\ 0 & 1 \\end{pmatrix}\n```"}, 5)
     (state / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in ev))
     (state / "threads").mkdir()
     threads = []
