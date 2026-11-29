@@ -1,6 +1,4 @@
-//! What Proxmox VE's tests and the Backup Server's share: a fake Proxmox server over TLS with certificates made here,
-//! and a fake user who answers the cards. The server keeps every request it reads, as JSON with its method,
-//! path (after /api2/json), query, Authorization and body.
+//! What Proxmox VE's tests and the Backup Server's share: a fake Proxmox server over TLS with certificates made here, and a fake user who answers the cards. The server keeps every request it reads, as JSON with its method, path (after /api2/json), query, Host, Authorization and body.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -127,7 +125,7 @@ fn serve(conn: TcpStream, acceptor: &SslAcceptor, seen: &Mutex<Vec<Value>>, answ
     }
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
-    let (mut auth, mut len) = (String::new(), 0);
+    let (mut host, mut auth, mut len) = (String::new(), String::new(), 0);
     loop {
         let mut h = String::new();
         if rd.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
@@ -135,6 +133,7 @@ fn serve(conn: TcpStream, acceptor: &SslAcceptor, seen: &Mutex<Vec<Value>>, answ
         }
         let (k, v) = h.split_once(':').unwrap_or(("", ""));
         match k.to_lowercase().as_str() {
+            "host" => host = v.trim().to_string(),
             "authorization" => auth = v.trim().to_string(),
             "content-length" => len = v.trim().parse().unwrap_or(0),
             _ => {}
@@ -145,7 +144,7 @@ fn serve(conn: TcpStream, acceptor: &SslAcceptor, seen: &Mutex<Vec<Value>>, answ
     let body = String::from_utf8_lossy(&body).into_owned();
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     let path = path.strip_prefix("/api2/json").unwrap_or("").to_string();
-    let request = json!({"method": method, "path": path, "query": query, "auth": auth, "body": body});
+    let request = json!({"method": method, "path": path, "query": query, "host": host, "auth": auth, "body": body});
     seen.lock().unwrap().push(request.clone());
     let Reply { status, body, chunked } = answer(&request);
     let head =
@@ -159,8 +158,7 @@ fn serve(conn: TcpStream, acceptor: &SslAcceptor, seen: &Mutex<Vec<Value>>, answ
     let _ = tls.write_all(out.as_bytes());
 }
 
-/// The user: answers every card the same way, and keeps the cards. An outcome of "error" stands for a card that
-/// could not be shown. `meanwhile` runs while the card waits, as a change on the server would.
+/// The user: answers every card the same way, and keeps the cards. An outcome of "error" stands for a card that could not be shown. `meanwhile` runs while the card waits, as a change on the server would.
 pub struct User {
     pub outcome: &'static str,
     pub cards: Mutex<Vec<Value>>,

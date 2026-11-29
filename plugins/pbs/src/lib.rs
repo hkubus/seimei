@@ -34,6 +34,7 @@ pub const SERVER: Server = Server {
     port: 8007,
     token_file: "~/.config/seimei/pbs-token",
     token_example: "seimei@pbs!seimei",
+    cert_info: "proxmox-backup-manager cert info",
     auth: |id, secret| format!("PBSAPIToken={id}:{secret}"),
 };
 

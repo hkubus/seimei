@@ -196,10 +196,12 @@ url = "https://proxmox.example.lan:8006"
 node = "pve"
 token_id = "seimei@pve!seimei"
 fingerprint = "AB:CD:...:EF"
+own = [101]
 # token_file = "~/.config/seimei/proxmox-token"
 # ca_file = "~/.config/seimei/proxmox-ca.pem"
-# own = [101]
 ```
+
+`own` lists the guests seimei runs on, so that it never powers itself off with nothing left to start it again. Until `own` is set, `proxmox_power` refuses every guest, so set it to `[]` when seimei runs on none of them. Snapshots work without it.
 
 Make a user and a token that can read and power guests but not change, allocate or destroy them, on the Proxmox host as root:
 
@@ -211,15 +213,17 @@ pveum user token add seimei@pve seimei --privsep 1
 pveum acl modify / --tokens 'seimei@pve!seimei' --roles SeimeiOps
 ```
 
-Save the token's secret, the `value` the last but one command shows, in the token file. For snapshots, also grant `VM.Snapshot` on the guests or a pool that should have them, to both the user and the token. A missing url, node, token id or token keeps the plugin off, and seimei's log says why.
+Save the token's secret, the `value` the last but one command shows, in the token file. For snapshots, also grant `VM.Snapshot` on the guests or a pool that should have them, to both the user and the token. `VM.Snapshot` also lets the token delete any snapshot of those guests. A missing url, node, token id or token keeps the plugin off, and seimei's log says why.
 
-Proxmox ships a self-signed certificate. Put its SHA-256 fingerprint in `fingerprint`, as `pvenode cert info` on the host shows it, or as `openssl x509 -in /etc/pve/local/pveproxy-ssl.pem -noout -fingerprint -sha256` does (`pve-ssl.pem` when there is no `pveproxy-ssl.pem`). A certificate a CA signed for the url's host also passes, from the system's CAs or `ca_file`, so one that renews itself keeps working. Any other certificate is refused before the token is sent, and the error shows the fingerprint it saw, to check on the host.
+The ACL on `/` covers every node of the cluster. The plugin lists and powers the guests on all of them, and each card names the guest's node. `node` is the one that `proxmox_node` shows.
 
-- `proxmox_guests` lists every guest, `proxmox_guest` shows one with its configuration, `proxmox_node` shows the host and its storage, and `proxmox_tasks` shows the last 25 tasks and how they ended.
+Proxmox ships a self-signed certificate. Put its SHA-256 fingerprint in `fingerprint`, as `pvenode cert info` on the host shows it, or as `openssl x509 -in /etc/pve/local/pveproxy-ssl.pem -noout -fingerprint -sha256` does (`pve-ssl.pem` when there is no `pveproxy-ssl.pem`). A certificate a CA signed for the url's host also passes, from the system's CAs or `ca_file`, so one that renews itself keeps working. Any other certificate is refused before the token is sent. The error shows the fingerprint it saw and tells the agent to leave `fingerprint` to you: a fingerprint that changed may be an impostor's, so compare it with `pvenode cert info` before you pin it.
+
+- `proxmox_guests` lists every guest of the cluster, `proxmox_guest` shows one with its configuration, `proxmox_node` shows the host and its storage, and `proxmox_tasks` shows the last 25 tasks and how they ended.
 - `proxmox_power` starts, reboots, shuts down or stops a guest, and waits up to 3 minutes for Proxmox's task. `proxmox_snapshot` takes a snapshot.
 - `proxmox_restarted` and `proxmox_stopped` are watch triggers. The first fires once per boot of a node, for 24 hours after it. The second fires when a guest that starts on boot is stopped and its last task was not a stop or shutdown, once its node is up 10 minutes. Guests that Proxmox's high availability manages, and templates, are left out. The watch reads Proxmox at most every two minutes, and keeps what it told in `proxmox-watch.json` in seimei's state folder.
 
-Every power action and every snapshot waits for the user's card, which names the action and the guest. The plugin reads the guest again after the card, and refuses what changed meanwhile. It never powers the guests seimei runs on: those in `own`, and any guest tagged `seimei`. A snapshot of one of them gets a card like any other. Templates are never powered or snapshotted.
+Every power action and every snapshot waits for the user's card, which names the action, the guest and its node. The plugin reads the guest again after the card. It refuses when the guest became one seimei runs on or a template, when its id now names another guest, or when it moved to another node. It never powers the guests seimei runs on: those in `own`, and any guest tagged `seimei` in any case. A snapshot of one of them gets a card like any other. Templates are never powered or snapshotted. When an action was sent but its task can't be read, the result says it was sent, so the agent does not ask again.
 
 Guest names, tags, notes and task statuses come from the guests and whoever runs them. The tools that show them mark the result untrusted, as the browser plugin marks a page.
 
@@ -252,7 +256,7 @@ proxmox-backup-manager acl update / Audit --auth-id 'seimei@pbs!seimei'
 
 Save the token's secret, the `value` that `generate-token` shows, in the token file. To start verifies, also grant the DatastoreReader role on the datastores that should have them, like `/datastore/main`. For garbage collection and deleting backups, grant DatastoreAdmin. Both roles also let the token read what is in every backup there. Grant each role to both the user and the token, since a token gets no more than its user. A missing url, token id or token keeps the plugin off, and seimei's log says why.
 
-The Backup Server ships a self-signed certificate too. Put its fingerprint in `fingerprint`, as the dashboard's Show Fingerprint or `proxmox-backup-manager cert info` shows it. A certificate a CA signed for the url's host passes as for [Proxmox](#proxmox).
+The Backup Server ships a self-signed certificate too. Put its fingerprint in `fingerprint`, as the dashboard's Show Fingerprint or `proxmox-backup-manager cert info` shows it. A certificate a CA signed for the url's host passes as for [Proxmox](#proxmox), and a refused one's error leaves the pin to you as there.
 
 - `pbs_datastores` shows how full each datastore is and when it should fill up. `pbs_backups` lists a datastore's backup groups, one per guest or host, with the oldest last backup first, so a guest whose backups stopped shows at the top. `pbs_snapshots` lists one group's snapshots, and `pbs_tasks` the last 30 tasks or only the failed ones.
 - `pbs_verify` starts verifying a datastore, a group or one snapshot. `pbs_garbage_collect` starts garbage collection on a datastore. `pbs_delete_snapshot` deletes one snapshot.

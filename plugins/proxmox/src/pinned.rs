@@ -29,6 +29,8 @@ pub struct Server {
     pub token_file: &'static str,
     /// The token id as an example, like "seimei@pve!seimei".
     pub token_example: &'static str,
+    /// The command on the server that shows its certificate's fingerprint, like "pvenode cert info".
+    pub cert_info: &'static str,
     /// The Authorization header from the token id and its secret.
     pub auth: fn(&str, &str) -> String,
 }
@@ -36,6 +38,7 @@ pub struct Server {
 pub struct Pinned {
     name: &'static str,
     key: &'static str,
+    cert_info: &'static str,
     host: String,
     port: u16,
     /// The fingerprint as uppercase hex without colons; empty: none pinned.
@@ -55,6 +58,22 @@ pub fn fingerprint(der: &[u8]) -> String {
 
 fn bare(fp: &str) -> String {
     fp.chars().filter(|c| *c != ':' && !c.is_whitespace()).collect::<String>().to_uppercase()
+}
+
+/// The fingerprint of the certificate a connection shows; empty when it shows none.
+fn peer(tls: &TlsStream<TcpStream>) -> String {
+    let cert = tls.get_ref().peer_certificate().ok().flatten().and_then(|c| c.to_der().ok());
+    cert.map(|d| fingerprint(&d)).unwrap_or_default()
+}
+
+/// A host as a URL writes it: an IPv6 address in brackets.
+fn bracketed(host: &str) -> String {
+    if host.contains(':') { format!("[{host}]") } else { host.to_string() }
+}
+
+/// The Host header: the host, and its port unless it is https's own 443.
+fn authority(host: &str, port: u16) -> String {
+    if port == 443 { bracketed(host) } else { format!("{}:{port}", bracketed(host)) }
 }
 
 impl Pinned {
@@ -105,6 +124,7 @@ impl Pinned {
         Ok(Pinned {
             name: s.name,
             key: s.key,
+            cert_info: s.cert_info,
             host,
             port,
             pin,
@@ -116,11 +136,7 @@ impl Pinned {
 
     /// Its address as the prompt shows it: never a user or password.
     pub fn shown(&self) -> String {
-        if self.host.contains(':') {
-            format!("https://[{}]:{}", self.host, self.port)
-        } else {
-            format!("https://{}:{}", self.host, self.port)
-        }
+        format!("https://{}:{}", bracketed(&self.host), self.port)
     }
 
     async fn tcp(&self) -> Result<TcpStream, String> {
@@ -129,30 +145,42 @@ impl Pinned {
             .map_err(|e| format!("Cannot reach {}: {e}", self.name))
     }
 
-    /// A connection to the server, checked before anything is sent on it.
+    /// A connection to the server, checked before anything is sent on it. Without a pin, one handshake does: the trusted one.
     async fn connect(&self) -> Result<TlsStream<TcpStream>, String> {
         let cant = |e: native_tls::Error| format!("Cannot reach {}: {e}", self.name);
-        let tls = self.open.connect(&self.host, self.tcp().await?).await.map_err(cant)?;
-        let cert = tls.get_ref().peer_certificate().ok().flatten().and_then(|c| c.to_der().ok());
-        let seen = cert.map(|d| fingerprint(&d)).unwrap_or_default();
-        if !self.pin.is_empty() && bare(&seen) == self.pin {
-            return Ok(tls);
+        let mut seen = None;
+        if !self.pin.is_empty() {
+            let tls = self.open.connect(&self.host, self.tcp().await?).await.map_err(cant)?;
+            let fp = peer(&tls);
+            if bare(&fp) == self.pin {
+                return Ok(tls);
+            }
+            seen = Some(fp);
         }
-        drop(tls);
         // A certificate a trusted CA signed for the host's name: one that renews itself keeps working.
         if let Ok(tls) = self.trusted.connect(&self.host, self.tcp().await?).await {
             return Ok(tls);
         }
+        // Refused: what the server shows, for the error, read on a connection nothing is sent on.
+        let seen = match seen {
+            Some(fp) => fp,
+            None => peer(&self.open.connect(&self.host, self.tcp().await?).await.map_err(cant)?),
+        };
         let seen = if seen.is_empty() { "no certificate".to_string() } else { seen };
+        // Worded for the user: the agent that reads it is not to pin what it saw, which could be an impostor's.
+        let check = format!(
+            "Ask the user to compare it with `{}` on the server; only the user changes [plugins.{}] fingerprint.",
+            self.cert_info, self.key
+        );
         Err(if self.pin.is_empty() {
             format!(
-                "{}'s certificate is not one a trusted CA signed for {}, and no fingerprint is pinned. It shows {seen}: check that on the server, then put it in [plugins.{}] fingerprint.",
-                self.name, self.host, self.key
+                "{}'s certificate is not one a trusted CA signed for {}, and no fingerprint is pinned, so the token was not sent. It shows {seen}. {check}",
+                self.name, self.host
             )
         } else {
             format!(
-                "{}'s certificate does not match the pinned fingerprint. It now shows {seen}. If its certificate was renewed, put that in [plugins.{}] fingerprint; if not, something else may be answering in its place.",
-                self.name, self.key
+                "{}'s certificate does not match the pinned fingerprint, so the token was not sent. It now shows {seen}: its certificate was renewed, or something else is answering in its place. {check}",
+                self.name
             )
         })
     }
@@ -186,7 +214,7 @@ impl Pinned {
         let mut req = Request::builder()
             .method(method)
             .uri(format!("/api2/json{path}"))
-            .header("host", &self.host)
+            .header("host", authority(&self.host, self.port))
             .header("authorization", &self.auth)
             .header("accept", "application/json")
             .header("connection", "close");
@@ -199,7 +227,7 @@ impl Pinned {
         let res = send.send_request(req).await.map_err(failed)?;
         let status = res.status();
         let reason = match res.extensions().get::<hyper::ext::ReasonPhrase>() {
-            Some(r) => String::from_utf8_lossy(r.as_bytes()).into_owned(),
+            Some(r) => String::from_utf8_lossy(r.as_bytes()).chars().filter(|c| !c.is_control()).take(100).collect(),
             None => status.canonical_reason().unwrap_or("").to_string(),
         };
         let too_big = format!("{}'s answer is over {} MB, or broke off", self.name, MAX_BODY >> 20);
@@ -212,8 +240,7 @@ impl Pinned {
     }
 }
 
-/// What an error answer adds to its status: Proxmox VE's message or the parameters it refused, in JSON,
-/// or the Backup Server's plain text.
+/// What an error answer adds to its status: Proxmox VE's message or the parameters it refused, in JSON, or the Backup Server's plain text.
 fn said(body: &[u8]) -> String {
     let out = match serde_json::from_slice::<Value>(body) {
         Ok(body) => {
@@ -269,4 +296,18 @@ pub fn stamp(unix: i64) -> String {
 /// A fraction as a percentage: 0.25 as "25%".
 pub fn pct(n: &Value) -> String {
     format!("{}%", (n.as_f64().unwrap_or(0.0) * 100.0).round())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::authority;
+
+    #[test]
+    fn the_host_header_brackets_ipv6_and_names_the_port() {
+        assert_eq!(authority("pve.example.lan", 8006), "pve.example.lan:8006");
+        assert_eq!(authority("10.0.0.2", 8007), "10.0.0.2:8007");
+        assert_eq!(authority("fd00::5", 8006), "[fd00::5]:8006");
+        assert_eq!(authority("pve.example.lan", 443), "pve.example.lan");
+        assert_eq!(authority("fd00::5", 443), "[fd00::5]");
+    }
 }

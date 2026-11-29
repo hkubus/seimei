@@ -38,6 +38,7 @@ pub const SERVER: Server = Server {
     port: 8006,
     token_file: "~/.config/seimei/proxmox-token",
     token_example: "seimei@pve!seimei",
+    cert_info: "pvenode cert info",
     auth: |id, secret| format!("PVEAPIToken={id}={secret}"),
 };
 
@@ -50,6 +51,10 @@ pub const TRIGGERS: [(&str, &str); 2] = [
 const POWER_WAIT: Duration = Duration::from_secs(180);
 /// A watch request's wait: the watch loop waits for this tick.
 const WATCH_WAIT: Duration = Duration::from_secs(5);
+/// A look's reads end by then, within the watch loop's 10 seconds: the guests left are read the next time, and what was read is kept.
+const WATCH_FOR: Duration = Duration::from_secs(8);
+/// How many stopped guests a look reads at once.
+const READ_AT_ONCE: usize = 4;
 /// The watch reads Proxmox at most this often, in seconds.
 const LOOK_EVERY: f64 = 120.0;
 /// A stopped guest found not to tell about is read again after this long, in seconds, while it stays stopped.
@@ -106,9 +111,14 @@ fn label(r: &Value) -> String {
     if name.is_empty() { format!("{kind} {}", r["vmid"]) } else { format!("{kind} {} ({name})", r["vmid"]) }
 }
 
-/// Proxmox keeps tags as "a;b".
+/// "CT 105 (jellyfin) on pve", as a card names it: the token reaches every node of the cluster.
+fn named(r: &Value) -> String {
+    format!("{} on {}", label(r), as_text(&r["node"]))
+}
+
+/// Proxmox keeps tags as "a;b", in lowercase or as written, by version.
 fn tagged(r: &Value, tag: &str) -> bool {
-    as_text(&r["tags"]).split([';', ',', ' ']).any(|t| t == tag)
+    as_text(&r["tags"]).split([';', ',', ' ']).any(|t| t.eq_ignore_ascii_case(tag))
 }
 
 fn guest_line(r: &Value) -> String {
@@ -168,8 +178,10 @@ fn check_target(trigger: &str, target: &str) -> Result<(), String> {
 pub struct Pve {
     api: Pinned,
     node: String,
-    /// The guests seimei runs on: never powered from here.
-    own: Vec<i64>,
+    /// The guests seimei runs on: never powered from here. None: not set, so nothing is powered.
+    own: Option<Vec<i64>>,
+    /// How long a look reads.
+    watch_for: Duration,
     /// When the watch last read Proxmox.
     looked: Mutex<f64>,
     /// Stopped guests the watch found not to tell about (they do not start on boot, or were stopped on purpose), and when.
@@ -196,9 +208,12 @@ impl Builtin for Pve {
     }
 
     fn prompt(&self, _about: &str) -> Option<String> {
-        let own = match &self.own[..] {
-            [] => format!("A guest tagged {OWN_TAG} runs seimei itself: it is never powered from here."),
-            ids => {
+        let own = match self.own.as_deref() {
+            None => format!(
+                "Powering guests is off until the user sets own in [plugins.proxmox] to the guests seimei runs on, or to [] for none; snapshots work. A guest tagged {OWN_TAG} runs seimei itself."
+            ),
+            Some([]) => format!("A guest tagged {OWN_TAG} runs seimei itself: it is never powered from here."),
+            Some(ids) => {
                 let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
                 format!(
                     "Guests {} run seimei itself, as does any guest tagged {OWN_TAG}: they are never powered from here.",
@@ -243,14 +258,27 @@ impl Pve {
             return Err("its node is not set: the Proxmox node's name, like pve".into());
         }
         let api = Pinned::new(cfg, &SERVER)?;
-        let mut own = vec![];
-        for v in cfg.get("own").and_then(|a| a.as_array()).into_iter().flatten() {
-            match v.as_integer().filter(|i| *i > 0) {
-                Some(i) => own.push(i),
-                None => return Err(format!("own: {v} is not a guest's id like 105")),
+        let own = match cfg.get("own") {
+            None => None,
+            Some(list) => {
+                let list =
+                    list.as_array().ok_or("own is a list of the guests seimei runs on, like [105], or [] for none")?;
+                let mut own = vec![];
+                for v in list {
+                    match v.as_integer().filter(|i| *i > 0) {
+                        Some(i) => own.push(i),
+                        None => return Err(format!("own: {v} is not a guest's id like 105")),
+                    }
+                }
+                Some(own)
             }
-        }
-        Ok(Pve { api, node, own, looked: Mutex::new(0.0), quiet: Mutex::default() })
+        };
+        Ok(Pve { api, node, own, watch_for: WATCH_FOR, looked: Mutex::new(0.0), quiet: Mutex::default() })
+    }
+
+    /// The same, with a look that reads for `d`: for tests of a slow Proxmox.
+    pub fn watching_for(self, d: Duration) -> Pve {
+        Pve { watch_for: d, ..self }
     }
 
     /// Every guest, by id.
@@ -273,7 +301,8 @@ impl Pve {
 
     /// Why this guest is never powered from here, if it is one seimei runs on.
     fn refused(&self, r: &Value) -> Option<String> {
-        let how = if r["vmid"].as_i64().is_some_and(|i| self.own.contains(&i)) {
+        let own = self.own.as_deref().unwrap_or_default();
+        let how = if r["vmid"].as_i64().is_some_and(|i| own.contains(&i)) {
             "in [plugins.proxmox] own"
         } else if tagged(r, OWN_TAG) {
             "tagged seimei"
@@ -398,8 +427,7 @@ impl Pve {
         Ok(())
     }
 
-    /// The guest as Proxmox lists it now, if it may get `done` to it. Only power is refused on seimei's own guests:
-    /// a snapshot of one is what to take before a risky change to it.
+    /// The guest as Proxmox lists it now, if it may get `done` to it. Only power is refused on seimei's own guests: a snapshot of one is what to take before a risky change to it.
     async fn may(&self, vmid: i64, done: &str) -> Result<Value, String> {
         let r = self.find(vmid).await?;
         if done != "snapshotted"
@@ -413,24 +441,44 @@ impl Pve {
         Ok(r)
     }
 
+    /// The guest read again after the card, if it may still get `done` and is still the one the card named: its id may have gone to another guest, or it moved to another node, while the card waited.
+    async fn again(&self, card: &Value, done: &str) -> Result<Value, String> {
+        let r = self.may(card["vmid"].as_i64().unwrap_or(0), done).await?;
+        if named(&r) != named(card) {
+            return Err(format!(
+                "Proxmox was not called: the card named {}, and while it waited that became {}.",
+                named(card),
+                named(&r)
+            ));
+        }
+        Ok(r)
+    }
+
     async fn power(&self, a: &Value, session: &dyn Session) -> Result<String, String> {
         let id = vmid(a)?;
         let action = as_text(&a["action"]);
         let Some(&(name, verb, did, done, why)) = ACTIONS.iter().find(|x| x.0 == action) else {
             return Err("action is start, reboot, shutdown or stop".into());
         };
+        // Until own is set, seimei could power off the guest it runs on, with nothing left to start it again.
+        if self.own.is_none() {
+            return Err("Powering guests is off until own in [plugins.proxmox] names the guests seimei runs on, or is [] for none. Ask the user to set it.".into());
+        }
         let r = self.may(id, done).await?;
-        Pve::ask(session, format!("{verb} {}", label(&r)), why.into()).await?;
-        // Read again: the guest may have changed while the card waited.
-        let r = self.may(id, done).await?;
+        Pve::ask(session, format!("{verb} {}", named(&r)), why.into()).await?;
+        let r = self.again(&r, done).await?;
         let upid = as_text(&self.api.post(&format!("{}/status/{name}", Pve::path(&r)), &[]).await?);
-        let exit = self.wait_task(&upid, POWER_WAIT).await?;
+        let sent = |e: String| {
+            format!("{did} {} was sent, but how it went could not be read: {e}. proxmox_tasks shows it.", label(&r))
+        };
+        let exit = self.wait_task(&upid, POWER_WAIT).await.map_err(sent)?;
         let now = self.api.get(&format!("{}/status/current", Pve::path(&r))).await.unwrap_or_default();
-        let now = as_text(&now["status"]);
+        let now = Some(as_text(&now["status"])).filter(|s| !s.is_empty()).map(|s| format!(" It is {s} now."));
+        let now = now.unwrap_or_default();
         match exit.as_deref() {
-            None => Ok(format!("{did} {} is still going after 3 minutes; it is {now} now.", label(&r))),
-            Some("OK") => Ok(format!("{did} {}: done. It is {now} now.", label(&r))),
-            Some(e) => Err(format!("{did} {} failed: {e}. It is {now}.", label(&r))),
+            None => Ok(format!("{did} {} is still going after 3 minutes.{now}", label(&r))),
+            Some("OK") => Ok(format!("{did} {}: done.{now}", label(&r))),
+            Some(e) => Err(format!("{did} {} failed: {e}.{now}", label(&r))),
         }
     }
 
@@ -450,13 +498,18 @@ impl Pve {
         }
         let r = self.may(id, "snapshotted").await?;
         let why = "A snapshot stays until someone deletes it, and it fills the storage.";
-        Pve::ask(session, format!("snapshot {} as {name}", label(&r)), format!("{why}\ndescription: {about}")).await?;
-        let r = self.may(id, "snapshotted").await?;
+        Pve::ask(session, format!("snapshot {} as {name}", named(&r)), format!("{why}\ndescription: {about}")).await?;
+        let r = self.again(&r, "snapshotted").await?;
         let form = [("snapname", name.clone()), ("description", about)];
         let upid = as_text(&self.api.post(&format!("{}/snapshot", Pve::path(&r)), &form).await?);
-        match self.wait_task(&upid, POWER_WAIT).await?.as_deref() {
-            Some("OK") => Ok(format!("Took snapshot {name} of {}.", label(&r))),
-            e => Err(format!("The snapshot of {} failed: {}.", label(&r), e.unwrap_or("it timed out"))),
+        let label = label(&r);
+        match self.wait_task(&upid, POWER_WAIT).await {
+            Ok(Some(e)) if e == "OK" => Ok(format!("Took snapshot {name} of {label}.")),
+            Ok(Some(e)) => Err(format!("The snapshot of {label} failed: {e}.")),
+            Ok(None) => Ok(format!("The snapshot {name} of {label} is still running after 3 minutes.")),
+            Err(e) => Err(format!(
+                "The snapshot {name} of {label} was sent, but how it went could not be read: {e}. proxmox_tasks shows it."
+            )),
         }
     }
 
@@ -479,10 +532,12 @@ impl Pve {
     }
 
     /// One watch look: restarted nodes once per boot, and guests that should be up but are not.
-    /// What it told is kept in the state folder, so a restart of seimei tells nothing twice.
+    /// It reads first, within `watch_for`, then keeps what it found in the state folder, then tells: a look cut short or a restart of seimei tells nothing twice.
     pub async fn look(&self, watches: &Watches, state: &Path) {
         let at = now();
-        let Ok(all) = self.api.call("GET", "/cluster/resources", &[], WATCH_WAIT).await else { return };
+        let deadline = tokio::time::Instant::now() + self.watch_for;
+        let listed = tokio::time::timeout_at(deadline, self.api.call("GET", "/cluster/resources", &[], WATCH_WAIT));
+        let Ok(Ok(all)) = listed.await else { return };
         let all = all.as_array().cloned().unwrap_or_default();
         let file = state.join("proxmox-watch.json");
         let mut kept = read_json(&file).filter(|v| v.is_object()).unwrap_or(json!({}));
@@ -492,6 +547,7 @@ impl Pve {
             .collect();
         let up = |node: &str| ups.iter().find(|(n, _)| n == node).map_or(0, |(_, u)| *u);
         let now_s = at as i64;
+        let mut tell: Vec<(&str, String, String)> = vec![];
 
         if wanted("proxmox_restarted") {
             // Now minus uptime drifts by seconds between looks: the first boot time seen is kept.
@@ -512,7 +568,7 @@ impl Pve {
                 } else {
                     plural((*uptime as f64 / 60.0).round().max(1.0) as i64, "minute")
                 };
-                watches.fire("proxmox_restarted", node, &format!("{node} restarted {ago} ago"));
+                tell.push(("proxmox_restarted", node.clone(), format!("{node} restarted {ago} ago")));
             }
             kept["boots"] = Value::Object(boots);
         }
@@ -527,39 +583,47 @@ impl Pve {
             let was: HashSet<i64> = kept["down"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
             let ids: HashSet<i64> = stopped.iter().filter_map(|r| r["vmid"].as_i64()).collect();
             self.quiet.lock().unwrap().retain(|id, _| ids.contains(id));
-            let mut down = vec![];
-            for r in stopped {
-                let id = r["vmid"].as_i64().unwrap_or(0);
-                if was.contains(&id) {
-                    down.push(id);
-                    continue;
+            let id = |r: &Value| r["vmid"].as_i64().unwrap_or(0);
+            let mut down: Vec<i64> = stopped.iter().map(|r| id(r)).filter(|i| was.contains(i)).collect();
+            let quiet = |i: i64| self.quiet.lock().unwrap().get(&i).is_some_and(|t| at - t < QUIET);
+            let unread: Vec<&Value> = stopped.into_iter().filter(|r| !was.contains(&id(r)) && !quiet(id(r))).collect();
+            for some in unread.chunks(READ_AT_ONCE) {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
                 }
-                if self.quiet.lock().unwrap().get(&id).is_some_and(|t| at - t < QUIET) {
-                    continue;
+                let reads = some.iter().map(|r| tokio::time::timeout_at(deadline, self.should_tell(r)));
+                for (r, read) in some.iter().zip(futures_util::future::join_all(reads).await) {
+                    match read {
+                        Ok(Some(true)) => {
+                            down.push(id(r));
+                            let what = format!("{} is stopped, though it starts on boot", label(r));
+                            tell.push(("proxmox_stopped", id(r).to_string(), what));
+                        }
+                        Ok(Some(false)) => {
+                            self.quiet.lock().unwrap().insert(id(r), at);
+                        }
+                        // Not read in time, or not at all: the next look reads it again.
+                        _ => {}
+                    }
                 }
-                // The listing does not say which start on boot: only stopped guests' configs are read.
-                let Ok(cfg) = self.api.call("GET", &format!("{}/config", Pve::path(r)), &[], WATCH_WAIT).await else {
-                    continue;
-                };
-                let tell = as_text(&cfg["onboot"]) == "1" && {
-                    // A task list that could not be read tells nothing yet: the next look reads it again.
-                    let Some(on_purpose) = self.stopped_on_purpose(r).await else { continue };
-                    !on_purpose
-                };
-                if !tell {
-                    self.quiet.lock().unwrap().insert(id, at);
-                    continue;
-                }
-                down.push(id);
-                watches.fire(
-                    "proxmox_stopped",
-                    &id.to_string(),
-                    &format!("{} is stopped, though it starts on boot", label(r)),
-                );
             }
+            down.sort();
             kept["down"] = json!(down);
         }
         save_json(&file, &kept);
+        for (trigger, target, detail) in tell {
+            watches.fire(trigger, &target, &detail);
+        }
+    }
+
+    /// Whether a stopped guest is one to tell about: it starts on boot and was not stopped on purpose. None: Proxmox could not be read.
+    async fn should_tell(&self, r: &Value) -> Option<bool> {
+        // The listing does not say which start on boot: only stopped guests' configs are read.
+        let cfg = self.api.call("GET", &format!("{}/config", Pve::path(r)), &[], WATCH_WAIT).await.ok()?;
+        if as_text(&cfg["onboot"]) != "1" {
+            return Some(false);
+        }
+        Some(!self.stopped_on_purpose(r).await?)
     }
 
     /// Stopped on purpose, from Proxmox or here: its last task is a stop that ended OK. None: the tasks could not be read.
