@@ -226,9 +226,12 @@ fun WatchesTab(vm: Seimei) {
     var menu by remember { mutableStateOf<JSONObject?>(null) }
     val clip = LocalClipboard.current
     val scope = rememberCoroutineScope()
-    val copy = { label: String, text: String ->
+    val copy = { label: String, text: String, secret: Boolean ->
         menu = null
-        scope.launch { clip.setClipEntry(ClipEntry(android.content.ClipData.newPlainText(label, text))) }
+        val data = android.content.ClipData.newPlainText(label, text)
+        // ClipDescription.EXTRA_IS_SENSITIVE: Android 13 and later keep a secret out of the clipboard preview.
+        if (secret) data.description.extras = android.os.PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+        scope.launch { clip.setClipEntry(ClipEntry(data)) }
         vm.snack = "Copied"
     }
     val scroll = rememberScrollState()
@@ -249,12 +252,12 @@ fun WatchesTab(vm: Seimei) {
                 val url = vm.prefs.server.trimEnd('/') + h.str("path")
                 val secret = h.str("secret")
                 if (h.str("auth") == "token") {
-                    WatchOpt(Icons.copy, "Copy URL", "send the secret as Authorization: Bearer") { copy("URL", url) }
-                    WatchOpt(Icons.copy, "Copy secret", "the bearer token") { copy("secret", secret) }
-                    WatchOpt(Icons.copy, "Copy URL with token", "for a sender that cannot set a header") { copy("URL", "$url?token=$secret") }
+                    WatchOpt(Icons.copy, "Copy URL", "send the secret as Authorization: Bearer") { copy("URL", url, false) }
+                    WatchOpt(Icons.copy, "Copy secret", "the bearer token") { copy("secret", secret, true) }
+                    WatchOpt(Icons.copy, "Copy URL with token", "for a sender that cannot set a header") { copy("URL", "$url?token=$secret", true) }
                 } else {
-                    WatchOpt(Icons.copy, "Copy URL", "the payload URL, with content type JSON") { copy("URL", url) }
-                    WatchOpt(Icons.copy, "Copy secret", "the sender signs each delivery with it") { copy("secret", secret) }
+                    WatchOpt(Icons.copy, "Copy URL", "the payload URL, with content type JSON") { copy("URL", url, false) }
+                    WatchOpt(Icons.copy, "Copy secret", "the sender signs each delivery with it") { copy("secret", secret, true) }
                 }
             }
             WatchOpt(Icons.trash, "Remove", "seimei hears that you removed it") {
