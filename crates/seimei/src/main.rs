@@ -39,7 +39,7 @@ use seimei_core::dispatcher;
 use seimei_core::events::EventLog;
 use seimei_core::permissions::configured;
 use seimei_core::plugins::Plugins;
-use seimei_core::push::{Fcm, Push, WebPush};
+use seimei_core::push::{Apns, Fcm, Push, WebPush};
 use seimei_core::util::{config_file, data_dir};
 
 /// How long a stop waits for the agents to close: each gets 5 s after its stdin closes, then 5 s after a SIGTERM.
@@ -425,6 +425,7 @@ fn main() {
         auth.clone(),
         Fcm::new(data_dir().join("firebase/service-account.json")),
         WebPush::new(state.join("push-vapid.pem"), &origin),
+        Apns::new(data_dir().join("apns")),
     );
     if let Some(auth) = &auth {
         let (ev, p) = (events.clone(), push.clone());

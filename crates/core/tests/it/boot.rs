@@ -8,7 +8,7 @@ use seimei_core::audit::Audit;
 use seimei_core::boot;
 use seimei_core::events::EventLog;
 use seimei_core::plugins::Plugins;
-use seimei_core::push::{Fcm, Push, WebPush};
+use seimei_core::push::{Apns, Fcm, Push, WebPush};
 use seimei_core::tasks::Board;
 use seimei_core::usage::Usage;
 use seimei_core::watches::{NewRule, Watches};
@@ -83,8 +83,13 @@ async fn a_new_boot_wakes_and_resumes() {
     let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
     let heard = Arc::new(Heard::default());
     let _ = pool.dispatcher.set(heard.clone());
-    let push =
-        Push::new(events.clone(), None, Fcm::new(state.join("fcm.json")), WebPush::new(state.join("v.pem"), "x"));
+    let push = Push::new(
+        events.clone(),
+        None,
+        Fcm::new(state.join("fcm.json")),
+        WebPush::new(state.join("v.pem"), "x"),
+        Apns::new(state.join("apns")),
+    );
     let watches = Arc::new(Watches::new(&state.join("watches.json"), push, Box::new(|_| {})));
 
     // Before the reboot: the user's sessions as the page saw them, and two notes.

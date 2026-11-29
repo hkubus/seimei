@@ -1,4 +1,4 @@
-# The offline checks a contributor runs (CONTRIBUTING.md): Rust tests and clippy, the desktop app's on Linux, macOS and Windows, the Android app's unit tests and build, and a syntax check of the web page.
+# The offline checks a contributor runs (CONTRIBUTING.md): Rust tests and clippy, the desktop app's on Linux, macOS and Windows, the Android app's unit tests and build, the iPhone app's Simulator build and package tests, and a syntax check of the web page.
 # The live tests (tests/live.sh) need an agent login and stay local.
 name: ci
 
@@ -71,3 +71,15 @@ jobs:
         with:
           node-version: 22
       - run: for f in web/*.js; do node --check "$f"; done
+
+  # The iPhone app: the project from XcodeGen, an unsigned Simulator build, and the tests of its Foundation-only package.
+  ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: xcodegen
+        working-directory: ios
+      - run: xcodebuild -project Seimei.xcodeproj -scheme Seimei -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+        working-directory: ios
+      - run: swift test --package-path ios/SeimeiKit

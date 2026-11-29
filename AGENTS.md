@@ -4,7 +4,7 @@ These are the conventions for anyone, human or agent, who changes this repo. Rea
 
 ## The project
 
-seimei runs a coding agent from a phone. One permanent dispatcher session and worker sessions, the shikigami, run on the server; a web page, the Android app and the desktop app talk to it over HTTP.
+seimei runs a coding agent from a phone. One permanent dispatcher session and worker sessions, the shikigami, run on the server; a web page, the Android and iPhone apps and the desktop app talk to it over HTTP.
 
 The server is one Rust binary. The default harness is Claude Code; ACP agents and Codex are the others.
 
@@ -16,6 +16,7 @@ The server is one Rust binary. The default harness is Claude Code; ACP agents an
 - `plugins/`: the plugins. Each holds its crate, manifest, prompt, tools, tests and connector: `desktop`, `browser`, `computer`, `music`, `queue`, and `template` to copy for a plugin of your own. The browser extension is in `plugins/browser/extension/`.
 - `web/`: the web page, built into the binary. Plain JS and CSS, no build step.
 - `android/`: the Android app, in Kotlin.
+- `ios/`: the iPhone app, in SwiftUI, with its protocol code in the `SeimeiKit` package.
 - `desktop/`: the desktop app, in Tauri 2, a Rust workspace of its own. It is the other end of the `computer` plugin.
 - `contrib/`: the release script and its minisign key, the theme generator and the dsh profile. `contrib/maintainer/` is one maintainer's deploy.
 - `tests/`: `cases/` holds the case files the Rust tests run, `fakes/` a fake Claude Code CLI, ACP agent and Codex, and `qa/` the QA server. `live.sh` runs the live tests.
@@ -35,6 +36,7 @@ Keep it simple: a simpler change that does 90% of the job beats a complex one th
 - Python, for the test fakes and the connectors' helpers: 4-space indent, the existing style.
 - Case files in `tests/cases/` and `plugins/*/tests/cases.json` hold one case per line, as `json.dumps(case, ensure_ascii=False, separators=(", ", ": "))` writes it.
 - Kotlin: the app's existing style. Web: plain JS and CSS, with colors only through the theme tokens.
+- Swift: SwiftUI on iOS 17 with `@Observable`. `ios/SeimeiKit` uses Foundation only, so its tests run on Linux too.
 - The desktop app follows the Rust rules, in its own workspace with its own lock file.
 - No dead code: git keeps the code if it is ever needed again.
 - Config switches are for real modes only, not for parked experiments.
@@ -114,7 +116,7 @@ Docs live in `docs/`, indexed in `docs/README.md`. `SECURITY.md` and `CONTRIBUTI
 
 - `tests/live.sh NAME` runs the ignored live tests in a scrubbed environment: the dispatcher on haiku and a shikigami on dsh.
 - `tests/qa/start.sh` starts the QA server on :8431 for checking the web page by hand.
-- The desktop app has its own offline suite: `cargo test` in `desktop/src-tauri`.
+- The apps have their own offline suites: `cargo test` in `desktop/src-tauri`, and `swift test --package-path ios/SeimeiKit`.
 - A crate's integration tests are one binary, `tests/it/main.rs`, with a module per file. A new file is a new `mod` line there.
 - A test that needs a process of its own has its own main, like `crates/seimei/tests/desktop.rs`. One that stands alone sits in `crates/server/tests/`.
 - A test that sets environment variables does it through `env::Env::lock()`, which holds the lock and puts them back.

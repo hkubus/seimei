@@ -11,7 +11,7 @@ use crate::live::{self, Checks, until, work};
 use seimei_core::dispatcher;
 use seimei_core::events::EventLog;
 use seimei_core::plugins::Plugins;
-use seimei_core::push::{Fcm, Push, WebPush};
+use seimei_core::push::{Apns, Fcm, Push, WebPush};
 use serde_json::{Value, json};
 
 /// A connector at a link (the browser extension, the Vesktop plugin): answers each op as answer says, and keeps them.
@@ -98,6 +98,7 @@ async fn run(work: std::path::PathBuf, state: std::path::PathBuf) {
         None,
         Fcm::new(state.join("nofcm.json")),
         WebPush::new(state.join("vapid.pem"), "http://localhost"),
+        Apns::new(state.join("noapns")),
     );
     let cfg: toml::Table = format!(
         "enabled = [\"queue\", \"music\", \"browser\"]\nqueue = {{ lib = \"{}\" }}",

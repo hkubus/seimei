@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use seimei_core::events::EventLog;
-use seimei_core::push::{Fcm, Push, WebPush};
+use seimei_core::push::{Apns, Fcm, Push, WebPush};
 use seimei_core::watches::{NewRule, Watches};
 use serde_json::{Value, json};
 
@@ -18,7 +18,13 @@ fn watch_cases() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("watches.json"), doc["start"].to_string()).unwrap();
     let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let push = Push::new(
+        events,
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
     let told = Arc::new(Mutex::new(Vec::<String>::new()));
     let t = told.clone();
     let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
@@ -134,7 +140,13 @@ fn a_command_outlives_a_restart_and_remove_stops_it() {
     let dir = std::env::temp_dir().join(format!("seimei-watchcmd-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let push = Push::new(
+        events,
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
     let told = Arc::new(Mutex::new(Vec::<String>::new()));
     let watches = |told: &Arc<Mutex<Vec<String>>>| {
         let t = told.clone();

@@ -1,6 +1,6 @@
 # seimei
 
-seimei runs Claude Code for you on your own Linux machine and puts it on your phone. One permanent Claude Code session, the dispatcher, takes your messages from a web page, the Android app or the desktop app, starts worker sessions (shikigami) for the jobs, keeps a task board, and asks you when something needs a decision: a permission card, a question, a finished report. You answer from the phone; the work stays on your machine.
+seimei runs Claude Code for you on your own Linux machine and puts it on your phone. One permanent Claude Code session, the dispatcher, takes your messages from a web page, the Android or iPhone app, or the desktop app, starts worker sessions (shikigami) for the jobs, keeps a task board, and asks you when something needs a decision: a permission card, a question, a finished report. You answer from the phone; the work stays on your machine.
 
 ## What you need
 
@@ -22,7 +22,7 @@ Open the address it prints and log in. From the page's menu you can add a finger
 
 seimei listens on 127.0.0.1 only. To reach it from the phone, put it behind HTTPS (passkeys and notifications need it): `tailscale serve`, a Cloudflare tunnel or a reverse proxy, and give that address as the origin in setup.
 
-The Android app is `seimei.apk` on the release page; on first run it asks for your seimei's address. An iPhone uses the web page: add it to the Home Screen to get notifications.
+The Android app is `seimei.apk` on the release page; on first run it asks for your seimei's address. The iPhone app you build in Xcode, see [docs/install.md](docs/install.md#the-iphone-app); without it, an iPhone uses the web page, added to the Home Screen for notifications.
 
 ## Plugins
 

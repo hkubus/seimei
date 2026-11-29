@@ -1,14 +1,14 @@
 # Architecture
 
-seimei is one Rust binary that runs a permanent Claude Code session, the dispatcher, with worker sessions, the shikigami, next to it. The web page, the Android app and the desktop app reach it over HTTPS in front of its port on 127.0.0.1, see [reach.md](reach.md).
+seimei is one Rust binary that runs a permanent Claude Code session, the dispatcher, with worker sessions, the shikigami, next to it. The web page, the Android and iPhone apps and the desktop app reach it over HTTPS in front of its port on 127.0.0.1, see [reach.md](reach.md).
 
 ```
 phone app / web page ──https──> proxy ──> 127.0.0.1:8417  seimei
                                                │
             ┌──────────────────────────────────┼──────────────────────────────┐
             │ server (HTTP, SSE, the web page) │ events.rs (append-only log)  │
-            │ auth.rs (password, passkeys,     │ push.rs (FCM, Web Push,      │
-            │   paired phones and computers)   │   background stream)         │
+            │ auth.rs (password, passkeys,     │ push.rs (FCM, APNs, Web      │
+            │   paired phones and computers)   │   Push, background stream)   │
             ├──────────────────────────────────┴──────────────────────────────┤
             │ dispatcher.rs: one session on Claude Code, ACP or Codex         │
             │ workers/:      the shikigami (Claude Code, ACP or Codex)        │
@@ -102,9 +102,10 @@ Everything the page shows is an event in `events.jsonl` in the state folder. Cli
 
 Event ids are dense. They start from 1, or from the old last id after the log is cleared. Transient events, `events.flash`, are sent but never stored. The server sends a data ping every 15 seconds, and a client that hears nothing for 40 seconds shows "away". This matters because a suspended server never closes the socket.
 
-Push goes to phones only while they are away, so the server holds pushes while the app is open. There are three ways to deliver:
+Push goes to phones only while they are away, so the server holds pushes while the app is open. There are four ways to deliver:
 
 - FCM, for builds with a Firebase config.
+- APNs, for the iPhone app. iOS shows the notification from the `aps` part, and a take-back is a background push the app acts on.
 - Web Push (RFC 8291) through a UnifiedPush distributor.
 - seimei's own background stream, when the phone has neither.
 
@@ -221,6 +222,7 @@ The binary, the server and the clients:
 - `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
 - `android/`: the app, with the same screens in Compose. `Dictate.kt` is the mic.
 - `desktop/`: the desktop app in Tauri, a workspace of its own. It pairs like a phone, shows the web page, and answers the computer plugin's requests.
+- `ios/`: the iPhone app in SwiftUI. It pairs with a Secure Enclave key, shows the web page, and takes APNs notifications with actions. `ios/SeimeiKit` is its protocol code, a Swift package with tests that also run on Linux.
 
 ## Tests
 

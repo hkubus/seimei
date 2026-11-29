@@ -169,6 +169,23 @@ include ~/.local/share/seimei/kitty-rc.conf
 
 Without the bridge, seimei's server writes a message from the page to the session's Claude Code inbox, as SendMessage would. A session in another permission mode than the dispatcher's holds it until you allow it in its terminal. The session's questions are then answered on the server.
 
+## Notification keys
+
+seimei pushes to the iPhone app, and to an Android build with Firebase, only with the push service's key in its data folder, `~/.local/share/seimei`. No config key names these files.
+
+| file | what |
+|---|---|
+| `apns/key.p8` | the APNs auth key, as Apple gives it |
+| `apns/apns.json` | the team, the key and the iPhone app it sends to |
+| `firebase/service-account.json` | the Firebase service account, see [install.md](install.md#your-own-build-with-firebase-fcm) |
+
+- `apns.json` is `{"team_id": "...", "key_id": "...", "topic": "..."}`, where `topic` is the app's bundle id.
+- The APNs key is made in the Apple Developer account under Certificates, Identifiers & Profiles, then Keys, with Apple Push Notifications service (APNs) on. The Key ID is shown with the key and the Team ID under Membership.
+- `chmod 600` the key files. The default `deny_paths` holds `apns/` and `firebase/`.
+- A development build of the iPhone app registers with Apple's sandbox, and seimei sends to it there.
+- Without both `apns/` files, iPhones get no pushes.
+- Apple and Google see the title and body of each push they carry. Web Push encrypts them for the phone.
+
 ## Environment
 
 The sessions get seimei's environment as is, so seimei uses your Claude Code login however you set it up. That can be `claude login`, an API key or `apiKeyHelper`.

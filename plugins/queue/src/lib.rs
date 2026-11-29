@@ -349,14 +349,20 @@ mod tests {
     #[tokio::test]
     async fn queue_free_needs_the_gate_on_the_socket() {
         use seimei_core::events::EventLog;
-        use seimei_core::push::{Fcm, Push, WebPush};
+        use seimei_core::push::{Apns, Fcm, Push, WebPush};
         let dir = std::env::temp_dir().join(format!("seimei-queue-free-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let rule = json!([{"id": "w1", "trigger": "queue_free", "target": "", "title": "t", "body": "", "level": "normal",
             "key": null, "reply": false, "repeat": true, "created": 1, "expires": 9e12}]);
         std::fs::write(dir.join("watches.json"), rule.to_string()).unwrap();
         let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+        let push = Push::new(
+            events,
+            None,
+            Fcm::new(dir.join("fcm.json")),
+            WebPush::new(dir.join("vapid.pem"), "x"),
+            Apns::new(dir.join("apns")),
+        );
         let told = Arc::new(Mutex::new(0));
         let t = told.clone();
         let watches = Watches::new(&dir.join("watches.json"), push, Box::new(move |_| *t.lock().unwrap() += 1));

@@ -257,6 +257,37 @@ fn a_phone_unpairs_only_itself() {
     assert_eq!(revoke(&b, &format!("Authorization: Bearer {token_b}")), 200);
 }
 
+/// The iPhone app registers its APNs token; seimei sends to it only once Apple's key files are in its data folder.
+#[test]
+fn an_iphone_registers_for_apns() {
+    let srv = start("apns");
+    let p = srv.port;
+    let cookie = login(p);
+    let (dev, key) = pair_phone(p, &cookie, "iphone");
+    let bearer = format!("Authorization: Bearer {}", device_token(p, &dev, &key));
+    let register = |body: &str| post_json(p, "/api/devices/push", &[&bearer], body);
+    let info = || serde_json::from_str::<Value>(&call(p, "GET", "/api/devices/push", &[&bearer], b"").body).unwrap();
+    let long = format!("{{\"apns\": \"{}\"}}", "a".repeat(202));
+    for bad in [r#"{"apns": "a token, not hex!"}"#, r#"{"apns": "abcdef"}"#, r#"{"apns": 1234567890123456}"#, &long] {
+        assert_eq!(register(bad).status, 400, "{bad}");
+    }
+    let r = register(&serde_json::json!({"apns": "AB".repeat(32), "sandbox": true}).to_string());
+    assert_eq!((r.status, serde_json::from_str::<Value>(&r.body).unwrap()["sending"].as_bool()), (200, Some(false)));
+    assert_eq!((&info()["way"], &info()["sending"]), (&Value::from("apns"), &Value::from(false)));
+    let auth: Value =
+        serde_json::from_slice(&std::fs::read(srv.home.join("data/seimei/dev/auth.json")).unwrap()).unwrap();
+    let stored = auth["devices"].as_array().unwrap().iter().find(|d| d["id"] == dev.as_str()).unwrap()["push"].clone();
+    assert_eq!(stored, serde_json::json!({"apns": "ab".repeat(32), "sandbox": true}));
+    let apns = srv.home.join("data/seimei/apns");
+    std::fs::create_dir_all(&apns).unwrap();
+    std::fs::write(apns.join("apns.json"), r#"{"team_id": "TEAM123456", "key_id": "KEY1234567", "topic": "x"}"#)
+        .unwrap();
+    std::fs::write(apns.join("key.p8"), "a key").unwrap();
+    assert_eq!(info()["sending"], true, "Apple's key files are read as they come");
+    // A browser has notifications of its own.
+    assert_eq!(post_json(p, "/api/devices/push", &[&cookie], r#"{"apns": "ab"}"#).status, 403);
+}
+
 /// A file from the phone streams to disk and comes back as a download.
 #[test]
 fn an_upload_is_stored_and_served() {

@@ -1060,7 +1060,7 @@ async fn push_info(State(app): Shared, headers: HeaderMap) -> Response {
               "sending": rec.as_ref().is_some_and(|r| app.push.can_send(r))}))
 }
 
-/// The app registers after each login: {"token"} from Firebase, {"up": {endpoint, p256dh, auth}} from a UnifiedPush app, or {"ws": true} for the background connection (the answer carries its secret).
+/// The app registers after each login: {"token"} from Firebase, {"apns": hex, "sandbox"} from the iPhone, {"up": {endpoint, p256dh, auth}} from a UnifiedPush app, or {"ws": true} for the background connection (the answer carries its secret).
 /// Nothing turns them off.
 async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
     let dev = attempt!(this_phone(&app, &headers));
@@ -1073,6 +1073,12 @@ async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Res
             return text(StatusCode::BAD_REQUEST, "not a push endpoint");
         }
         Some(rec)
+    } else if let Some(token) = b.get("apns") {
+        let token = token.as_str().unwrap_or("").to_lowercase();
+        if !(16..=200).contains(&token.len()) || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return text(StatusCode::BAD_REQUEST, "not an APNs device token");
+        }
+        Some(json!({"apns": token, "sandbox": flag(&b["sandbox"])}))
     } else if b.get("ws").is_some_and(|w| w.as_bool() == Some(true) || w.as_i64().is_some_and(|n| n != 0)) {
         let secret = seimei_core::util::token_urlsafe(32);
         out["ws"] = json!(secret);
