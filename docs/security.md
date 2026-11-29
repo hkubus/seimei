@@ -58,23 +58,28 @@ Some tools of seimei's ask the user themselves, whatever the permission mode. A 
 - The desktop plugin closes a window seimei did not open, or ends the desktop session, only after the user's card.
 - The desktop plugin reads the user's clipboard only after their card, once per call.
 - The homeassistant plugin calls a service on a lock, the alarm, a cover or a scene only after the user's card, and the same goes for anything that reaches one of them or an entity in `access`. Remote commands, scripts, automations, notifications, Home Assistant itself and services that are not everyday device control get a card too. [plugins.md](plugins.md#home-assistant) lists every case.
+- The proxmox plugin starts, reboots, shuts down or stops a guest, or takes a snapshot, only after the user's card. It never powers the guests seimei runs on, those in `own` or tagged `seimei`.
+- The pbs plugin verifies backups, collects garbage or deletes a backup only after the user's card. It never deletes a protected backup.
+- The uptimekuma plugin adds, changes, pauses, resumes or deletes a monitor, or changes a status page, only after the user's card.
 
 The music, queue and watch plugins have no cards of their own. Writing tags, deleting a playlist, stopping the GPU holder and acting on the watch go as the harness's permissions decide.
 
 The watch plugin's accessibility service answers only adb's shell on the watch. It never sends the text of a password field and refuses to fill one.
 
-A homeassistant card approves one call. It offers no "always allow", and the plugin remembers no approval.
+A homeassistant, proxmox, pbs or uptimekuma card approves one call. It offers no "always allow", and the plugin remembers no approval.
 
 Everyday device control runs without a card, also after the agent read text from outside, such as a phone notification that says to turn off the freezer. `ha_entity` marks such text untrusted, but a fooled agent can still switch a light or a switch. Put what must not change unseen in `access`.
 
 ### Plugin tokens
 
-A plugin that reaches a service, such as homeassistant, reads its API token from a file the user owns. The agents run as the same user with Bash, so an agent can read the token and call the service itself, past the plugin's cards.
+A plugin that reaches a service, such as homeassistant, proxmox, pbs or uptimekuma, reads its API token from a file the user owns. The agents run as the same user with Bash, so an agent can read the token and call the service itself, past the plugin's cards.
 
 - The cards stop mistakes and casual prompt injection, as in [the bypass caveat](#the-bypass-caveat), not an agent set on getting past them.
-- Give each plugin the narrowest token its service has. For Home Assistant, make the token on a user of its own without administrator rights. Such a user cannot restart Home Assistant or manage its add-ons, but it can still unlock a door.
+- Give each plugin the narrowest token its service has. For Home Assistant, make the token on a user of its own without administrator rights. Such a user cannot restart Home Assistant or manage its add-ons, but it can still unlock a door. For Proxmox, give the token only `VM.Audit`, `VM.PowerMgmt`, `Sys.Audit` and `Datastore.Audit`, and `VM.Snapshot` only where snapshots are wanted, as [plugins.md](plugins.md#proxmox) shows. Such a token cannot change, allocate or destroy a guest, but it can still stop one, and with `VM.Snapshot` delete the guest's snapshots. The plugin powers nothing until `own` names the guests seimei runs on. For the Backup Server, give the token only the DatastoreAudit and Audit roles, as [plugins.md](plugins.md#proxmox-backup-server) shows. Add DatastoreReader or DatastoreAdmin only on the datastores where verifies, garbage collection or deletes are wanted, since both roles can also read what is in every backup there. DatastoreAdmin can also prune backups, change their protection and edit the datastore's settings.
+- Uptime Kuma's API key only reads the metrics. Its login, which the uptimekuma plugin needs to change monitors, is Kuma's one administrator: whoever has the password file can change Kuma's notifications, settings and API keys too. Leave `username` out for a plugin that only reads.
 - Put the token file in `[approvals] deny_paths` to keep it from the file tools. A Bash command can still read it. A token given on a secret card is in `secrets/`, which is denied already.
-- With an `http://` url the Home Assistant token crosses the network unencrypted. Use `https://`, or keep the server on a network you trust.
+- With an `http://` url the Home Assistant token, and Uptime Kuma's key and password, cross the network unencrypted. Use `https://`, or keep the server on a network you trust.
+- The proxmox and pbs plugins speak only `https://` and check the certificate before they send the token: its SHA-256 fingerprint matches `fingerprint`, or a CA the system or `ca_file` trusts signed it for the url's host. A refused certificate's error tells the agent to leave `fingerprint` to the user. `config.toml` is not in `deny_paths`, so an agent that ignores that can still pin an impostor's fingerprint. Before you pin a fingerprint that changed, compare it with `pvenode cert info` or `proxmox-backup-manager cert info` on the server.
 
 ### Secrets the user gives
 
@@ -119,7 +124,8 @@ Export data in Settings, on the page and in the app, downloads the history and t
   - Each config value with a secret name: a word of the name holds key, token, secret, pass, pwd, auth, credential, cookie, session or private, ends in key, or is PAT, in any case and in camelCase too (`PGPASSWORD`, `MYSQL_PWD`, `GITHUB_PAT`, `accessToken`, `X-Api-Key`). That covers headers such as `Authorization` and `Cookie`, but not `Accept`.
   - Each config value of the form `Bearer <token>`, `Basic <...>` or `Token <...>`, and the token alone.
   - The login of each URL in the config (`user:password` of `postgres://user:password@host`), and each plugin's whole `url` with its path and query, since an MCP server may take its key there.
-  - The contents of every `key_file`, the kitty remote-control password and the plugin session tokens.
+  - The contents of each file named by a config key that ends in `_file` and has a secret name, such as `key_file`, `token_file` and `password_file`. The same goes for each file with a secret name beside `config.toml` and in `~/.config/seimei`, such as a plugin's token at its default path (`proxmox-token`, `pbs-token`, `uptimekuma-token`). A `ca_file` is no secret and stays.
+  - The kitty remote-control password and the plugin session tokens.
   - Values shorter than 6 characters are left as they are.
 - A secret seimei does not know, such as a password the user pasted into the chat, goes out as it was.
 - seimei refuses the export while `config.toml` does not parse, since it could not tell which values to hide. The reply says so in plain words, and the log says which line, without quoting it.
@@ -155,6 +161,8 @@ The agents are told that pages, files, messages and tool output from outside are
 Uploads from the phone come with an "untrusted files" note.
 
 A poll watch rule's output reaches the dispatcher only fenced and marked as data from outside: on the first run, when it fires, in the watch listing, and in the error it hears after five failures in a row. A ping title's `{detail}` is filled on the phone only, and the dispatcher hears the title as it was set.
+
+When a plugin's watch trigger fires, such as `uptimekuma_down` or `ha_state`, the dispatcher hears the name and the ping only on one line each, fenced and marked as data from outside, since a device, a guest or a monitor names itself.
 
 A command_exits or poll command, and the run command of a time, poll or webhook rule, runs as the user at nice 19 once the user approves its card, see [Cards of seimei's own tools](#cards-of-seimeis-own-tools). A run gets a poll's output in `SEIMEI_OUTPUT`, with no NUL bytes.
 

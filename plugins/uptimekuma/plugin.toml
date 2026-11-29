@@ -1,0 +1,4 @@
+# The Uptime Kuma plugin, built into seimei: the harness starts `seimei plugin uptimekuma` for each session that has it.
+name = "uptimekuma"
+command = "seimei"
+args = ["plugin", "uptimekuma"]

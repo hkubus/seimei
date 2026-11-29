@@ -33,6 +33,23 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `token_file` | `~/.config/seimei/homeassistant-token` | its long-lived access token |
 | | `ca_file` | none | a PEM file of certificates to trust for it |
 | | `access` | `[]` | more entities that let someone in, such as `switch.gate` |
+| `[plugins.proxmox]` | `url` | none | Proxmox VE's `https://` address |
+| | `node` | none | the node's name, such as `pve` |
+| | `token_id` | none | the API token's id, such as `seimei@pve!seimei` |
+| | `token_file` | `~/.config/seimei/proxmox-token` | the API token's secret |
+| | `fingerprint` | none | the SHA-256 fingerprint of its certificate |
+| | `ca_file` | none | a PEM file of certificates to trust for it |
+| | `own` | `[]` | the ids of the guests seimei runs on, never powered |
+| `[plugins.pbs]` | `url` | none | Proxmox Backup Server's `https://` address |
+| | `token_id` | none | the API token's id, such as `seimei@pbs!seimei` |
+| | `token_file` | `~/.config/seimei/pbs-token` | the API token's secret |
+| | `fingerprint` | none | the SHA-256 fingerprint of its certificate |
+| | `ca_file` | none | a PEM file of certificates to trust for it |
+| `[plugins.uptimekuma]` | `url` | none | Uptime Kuma's address |
+| | `token_file` | `~/.config/seimei/uptimekuma-token` | an API key, which reads the metrics |
+| | `username` | none | Kuma's login, without 2FA, to change monitors |
+| | `password_file` | `~/.config/seimei/uptimekuma-password` | that login's password |
+| | `ca_file` | none | a PEM file of certificates to trust for it |
 | `[workers]` | `harness` | `claude` | default shikigami harness when summon names none |
 | `[agents.<name>]` | `command`, `args`, `env` | none | an ACP agent a shikigami can run on |
 | | `protocol` | `acp` | `codex` for `codex app-server` |
@@ -102,6 +119,7 @@ Notes on the keys:
 - `deny_paths` takes absolute paths or paths under `~`, with a trailing `/` for a folder. seimei's own secrets, which [security.md](security.md) lists, are always denied, and the list adds to them. Claude Code sessions get them all as Read and Edit deny rules.
 - `[plugins.<name>]` tables configure each plugin, see [plugins.md](plugins.md).
 - `[plugins.homeassistant] access` takes entity ids. A service on one of them, or on a group that holds one, waits for the user's card.
+- `fingerprint` in `[plugins.proxmox]` and `[plugins.pbs]` takes the fingerprint as Proxmox shows it, `AB:CD:...:EF`, in either case and with or without the colons. Without it, only a certificate a trusted CA signed for the url's host passes.
 - An `[agents.<name>]` agent is picked with summon's `harness = "acp:<name>"`. It keeps its own login and model.
 - Without the OpenRouter key in `key_file` the mic is not shown, see [asr.md](asr.md). `vocab_max` stays at 100 because MAI got worse with 150.
 - `zdr` sets OpenRouter's `provider.zdr`. Both default models have such a provider.

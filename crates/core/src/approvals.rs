@@ -15,6 +15,8 @@ use crate::util::{chars, hex, now, random_bytes};
 pub const WAIT: Duration = Duration::from_secs(600);
 /// A card shows the whole thing it asks about (an edit has the old and the new text).
 pub const DETAIL: usize = 6000;
+/// The most of a card's target and other text fields that is shown.
+pub const TARGET: usize = 2000;
 
 /// How a card ended: approved, denied, expired, cancelled (its session went away first).
 pub struct Answer {
@@ -113,7 +115,7 @@ impl Approvals {
         let mut ev = json!({"type": "approval", "aid": aid, "who": who, "worker": worker});
         for (k, v) in what.as_object().into_iter().flatten() {
             ev[k] = match v.as_str() {
-                Some(s) => json!(chars(s, if k == "detail" { DETAIL } else { 2000 })),
+                Some(s) => json!(chars(s, if k == "detail" { DETAIL } else { TARGET })),
                 None => v.clone(),
             };
         }

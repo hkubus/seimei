@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/core", "crates/server", "crates/seimei", "plugins/browser", "plugins/desktop", "plugins/homeassistant", "plugins/music", "plugins/queue", "plugins/watch"]
+members = ["crates/proto", "crates/core", "crates/server", "crates/seimei", "plugins/browser", "plugins/desktop", "plugins/homeassistant", "plugins/music", "plugins/pbs", "plugins/proxmox", "plugins/queue", "plugins/uptimekuma", "plugins/watch"]
 
 [workspace.package]
 edition = "2024"
