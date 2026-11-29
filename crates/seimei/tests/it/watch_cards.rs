@@ -1,4 +1,4 @@
-//! The watch tool's cards: a rule that runs a shell command or opens a webhook is added only once the user approves it.
+//! The watch tool's cards: a rule that runs a shell command (command_exits, poll, run) or opens a webhook is added only once the user approves it.
 //! A denied or expired card leaves no rule, no webhook secret, and no first run of a poll command.
 
 use std::time::Duration;
@@ -102,6 +102,29 @@ async fn a_rule_that_runs_a_command_or_opens_a_webhook_waits_for_its_card() {
     let (said, card) = add(&app, json!({"trigger": "time", "target": "10m", "note": "look"}), None).await;
     assert!(said.starts_with("Added w") && card.is_none(), "{said}");
     assert_eq!(rules("time"), 2);
+
+    // A command_exits command runs once, and only after its card.
+    let once = base.join("once");
+    let exits = json!({"trigger": "command_exits", "target": format!("touch {}", once.display()), "note": "check it"});
+    let (said, card) = add(&app, exits.clone(), Some(false)).await;
+    assert_eq!(said, "Not added: the user denied the card.");
+    let card = card.unwrap();
+    assert_eq!(card["target"], "run a command once");
+    let detail = card["detail"].as_str().unwrap();
+    assert!(detail.starts_with(&format!("It runs `touch {}` once, on the server as you", once.display())), "{detail}");
+    assert!(!detail.contains("every later run"), "{detail}");
+    wait(short);
+    assert_eq!(add(&app, exits.clone(), None).await.0, "Not added: the user expired the card.");
+    wait(usual);
+    assert_eq!((rules("command_exits"), once.exists()), (0, false));
+    assert!(add(&app, exits, Some(true)).await.0.starts_with("Added w"));
+    for _ in 0..200 {
+        if once.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(once.exists(), "the approved command ran");
 
     // A long note cannot push the command off the card: it is cut to what is kept, after the command.
     let long = json!({"trigger": "webhook", "run": "true", "note": "n".repeat(5900)});

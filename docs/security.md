@@ -51,7 +51,7 @@ Some tools of seimei's ask the user themselves, whatever the permission mode. A 
 
 - Adopting one of the user's sessions, and handing a shikigami over to the user.
 - Adding a webhook watch rule, which opens a URL to the internet: see [Webhooks](#webhooks).
-- Adding a poll watch rule, or any watch rule with a run command. The card shows each command first and whole, then when it runs, its ping title and its note, and a rule too long to show whole is refused. One approval covers the rule's later runs, until it is removed. A poll command's first run waits for the card too.
+- Adding a command_exits or poll watch rule, or any watch rule with a run command. The card shows each command first and whole, then when it runs, its ping title and its note, and a rule too long to show whole is refused. One approval covers a poll or run rule's later runs, until it is removed; a command_exits command runs once. A poll command's first run waits for the card too.
 - The browser plugin acts or navigates in a tab the user opened only after their card, once per tab and site. It never reads or fills password, payment card, one-time code or file fields.
 - The browser plugin closes a tab the user opened only after their card.
 - The desktop plugin closes a window seimei did not open, or ends the desktop session, only after the user's card.
@@ -122,7 +122,7 @@ The voice partner, when `[voice] on`, never acts: its tools only read, and `ask_
 
 In bypass mode, approval cards protect against mistakes and casual prompt injection, not against a determined agent with a shell. A real boundary needs a sandbox or a separate user for the agents, which seimei does not set up.
 
-Such an agent runs as the user and can reach what the user can: seimei's state, its sockets and the local port. Ask mode, `default`, puts shell commands behind cards. The watch tool's poll and run commands have a card of their own in every mode; a command_exits rule's command runs once and has none.
+Such an agent runs as the user and can reach what the user can: seimei's state, its sockets and the local port. Ask mode, `default`, puts shell commands behind cards. The watch tool's command_exits, poll and run commands have a card of their own in every mode.
 
 seimei's server reads dsh web's cookie secret from dsh's `.credentials.yaml` to read and message the user's dsh sessions, see [architecture.md](architecture.md). It keeps the secret only for the call, and sends the cookie only to 127.0.0.1.
 
@@ -136,6 +136,6 @@ Uploads from the phone come with an "untrusted files" note.
 
 A poll watch rule's output reaches the dispatcher only fenced and marked as data from outside: on the first run, when it fires, in the watch listing, and in the error it hears after five failures in a row. A ping title's `{detail}` is filled on the phone only, and the dispatcher hears the title as it was set.
 
-A poll command, and the run command of a time, poll or webhook rule, runs as the user at nice 19 once the user approves its card, see [Cards of seimei's own tools](#cards-of-seimeis-own-tools). A run gets a poll's output in `SEIMEI_OUTPUT`, with no NUL bytes.
+A command_exits or poll command, and the run command of a time, poll or webhook rule, runs as the user at nice 19 once the user approves its card, see [Cards of seimei's own tools](#cards-of-seimeis-own-tools). A run gets a poll's output in `SEIMEI_OUTPUT`, with no NUL bytes.
 
 A webhook delivery is untrusted as a whole, from its headers to its body: see [Webhooks](#webhooks).

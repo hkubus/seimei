@@ -353,6 +353,12 @@ pub fn card(rule: &Value) -> Result<Option<Value>, String> {
     let (target, run) = (as_text(&rule["target"]), as_text(&rule["run"]));
     let mut says = vec![];
     let ask = match trigger.as_str() {
+        "command_exits" => {
+            says.push(format!(
+                "It runs `{target}` once, on the server as you, niced and apart from every session, and wakes seimei with its exit code and last lines."
+            ));
+            "run a command once".into()
+        }
         "poll" => {
             let every = mins(rule["every"].as_f64().unwrap_or(POLL_EVERY));
             let when = condition(&as_text(&rule["when"]), &as_text(&rule["value"]));
@@ -405,7 +411,9 @@ pub fn card(rule: &Value) -> Result<Option<Value>, String> {
     if trigger == "webhook" {
         says.push("The URL and secret show on your Watches page.".into());
     }
-    says.push("This approval covers every later run, until the rule is removed.".into());
+    if trigger != "command_exits" {
+        says.push("This approval covers every later run, until the rule is removed.".into());
+    }
     let detail = says.join("\n");
     if detail.chars().count() > crate::approvals::DETAIL {
         return Err("the card could not show all of it: shorten the command, the title or the note".into());
