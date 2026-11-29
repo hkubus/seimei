@@ -169,7 +169,25 @@ A theme is one token file in `web/themes/`, built by `contrib/themes.py` from a 
 
 The page sets the tokens as CSS variables in `theme.js`. The app reads the same files as assets in `Theme.kt`.
 
+`chart-1` to `chart-3` are a chart's series colors: the same blue, orange and aqua in every theme, one set for dark and one for light. Each set was checked as a whole with a color-blind simulation, so any two series stay apart. Material You takes them from its file, as it does `ok` and `warn`.
+
 Material You has no fixed colors. The app uses Android's wallpaper scheme and sends its seed to `/api/theme`. The page rebuilds the same M3 scheme from that seed with material-color-utilities, vendored as `mcu.js`. When no phone has sent a seed, the page uses one picked on the page. The server never reads its own wallpaper.
+
+## Charts and maths
+
+A reply draws a chart from a fenced `chart` block holding JSON, and maths from LaTeX. Both stay in the reply's text, so the core and the wire protocol don't change. A client that doesn't know them shows the block as code and the maths as its source. `crates/core/src/format.md` teaches both to the dispatcher, the shikigami and the side threads.
+
+- The types are `line`, `bar` (upright, horizontal or stacked, with up to 3 dashed reference lines), `scatter`, `range`, `matrix`, `timeline`, `meter`, `calendar`, `treemap` and `compare`. A chart holds at most 3 series of 500 values each, or 500 points in a scatter. Horizontal bars, ranges, meters, and a matrix's or a comparison's rows stop at 40, and a matrix has at most 8 columns; a timeline holds 60 events in 8 lanes, a calendar a year of days and a treemap 60 boxes. Every number is from -1e15 to 1e15, where sums and spans still have their digits, and the JSON nests at most 8 levels.
+- The page checks a block in `web/chart.js` and the app in `Chart.kt`, with the same rules and messages. One that breaks the rules stays a code block with the reason under it, so the agent can fix it. While a reply streams, an unclosed block shows an empty frame, in a list or a quote too.
+- The JSON is strict, as `JSON.parse` reads it. The app reads it with its own small parser: Android's `org.json` takes trailing commas, comments and single quotes, and the JVM's version differs again. A number label reads as JavaScript writes it, so 1e-7 and not 1.0E-7.
+- `tests/cases/charts.json` holds the cases both must agree on: the rules and their messages, number labels, axis ticks and the maths found in a line. `ChartTest.kt` runs it in the app's tests, and `crates/server/tests/charts.rs` runs it against the page's scripts with node, 22.15 or later. Without node that test only says it skipped.
+- The page draws its own SVG at the width it gets, and a matrix or a comparison as a table. A chart library would bring a second color system and a vendored bundle; with SVG the series colors are CSS variables, so a theme change needs no redraw. A tap, the pointer or the arrow keys show a mark's values, and a hidden table holds them for screen readers. While a reply streams, its text redraws on each delta, but a chart or a formula already drawn is kept, matched by its source.
+- The app draws on a Compose canvas with the page's geometry, and a matrix or a comparison as a table. A tap or a drag shows a mark's values. TalkBack reads the values as sentences. The watch has no room for a plot, so it shows the title and the values as a table of a dozen rows at most.
+- Maths is `$...$`, `$$...$$` and `\(...\)` in a line, and a display block from a line that starts with `$$` or `\[`, or a `math` fence. `$` follows Pandoc's rule, so "$5 and $10" and "$HOME/bin:$PATH" stay text, and `\$` is a dollar. In a line, `\[1\]` is an escaped bracket. Maths never holds code or a link, and a display left unclosed stays text once the reply is done.
+- A formula draws only inside its own box: the page clips each one and caps KaTeX's sizes at 5em, and the app clips each paragraph, heading or cell that holds some, and each display block. So `\raisebox`, `\smash` or a big `\rule` can't paint over the page, such as an approval card below.
+- The page typesets maths with KaTeX, vendored in `web/katex/` and loaded the first time a reply holds some. To update it, copy `katex.min.js`, `katex.min.css`, `LICENSE` and `fonts/*.woff2` from the npm package's `dist/`. `katex.render` builds DOM nodes, which the page's CSP allows; its HTML string form would not be.
+- The app has no KaTeX. `Tex.kt` writes the common LaTeX as text, with Unicode symbols, italic letters and super- and subscripts. A fraction reads (a + b)/2 and a matrix (1 0; 0 1), and an unknown command stays as written, as does what nests more than 20 deep.
+- A reply that is heard has neither: `format.md` asks for none in voice replies, and the speech splitter (`voice/speech.rs`) drops fenced blocks and maths anyway.
 
 ## Dictation
 
@@ -207,7 +225,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 
 `crates/core/src` holds the sessions:
 
-- `dispatcher.rs`: the permanent session and the routing of event turns, on the harness `[dispatcher] harness` names. Its prompt is `dispatcher.md`.
+- `dispatcher.rs`: the permanent session and the routing of event turns, on the harness `[dispatcher] harness` names. Its prompt is `dispatcher.md`, and `format.md` the charts and maths that all prompts share.
 - `harness/`: the `Harness` trait the dispatcher's turns read, as `Ev` events. `harness/claude.rs` is the Claude Code implementation, and `harness/acp.rs` the one for ACP agents and Codex.
 - `workers/`: shikigami, with summon, resume and hand-over. `workers/thread.rs` holds the side threads, which run on the same sessions.
 - `workers/claude.rs`: the Claude Code adapter. It holds the CLI flags and env, the transcript and session-registry layout, hooks, settings paths, tool names and model prices.
@@ -247,8 +265,8 @@ The binary, the server and the clients:
 
 - `crates/server/src/lib.rs`: every HTTP route. `threads.rs` has the handlers for side threads, watch rules and the files gallery, `memory.rs` the Memory page's, and `adb.rs` the watch's adb relay.
 - `crates/seimei/src`: `main.rs` for startup and the account commands, `lib.rs` for the list of built-in plugins, `setup.rs` and `update.rs`.
-- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `memory.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
-- `android/`: the app, with the same screens in Compose. `Dictate.kt` is the mic.
+- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `memory.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. `md.js` renders replies, `chart.js` draws their charts and `tex.js` their maths. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
+- `android/`: the app, with the same screens in Compose. `Dictate.kt` is the mic. `shared/` holds what the phone and the watch both use: `Markdown.kt` reads replies, `Chart.kt` checks their charts and `Tex.kt` writes their maths. The phone's `Charts.kt` draws the charts.
 
 ## Tests
 

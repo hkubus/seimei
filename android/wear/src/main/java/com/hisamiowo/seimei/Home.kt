@@ -179,7 +179,7 @@ fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
         Column(Modifier.fillMaxSize().padding(bottom = PILL_BOTTOM), horizontalAlignment = Alignment.CenterHorizontally) {
             Box(Modifier.weight(1f)) {
                 Log(list, lift, active = active) {
-                    if (liveHere) item("live") { Md(vm.live) }
+                    if (liveHere) item("live") { Md(vm.live, live = true) }
                     items(vm.pending.reversed(), key = { "p" + it.cid }) { p ->
                         Bubble(p.text, dim = !p.failed, failed = p.failed, onClick = if (p.failed) ({ vm.retrySend(p) }) else null)
                     }
@@ -214,7 +214,7 @@ fun TrajectoryPage(vm: Model, active: Boolean, goto: String?, done: () -> Unit) 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Box(Modifier.padding(bottom = PILL_BOTTOM + 4.dp)) {
             Log(list, lift, room = 30.dp, active = active) {
-                if (liveHere) item("live") { Md(vm.live) }
+                if (liveHere) item("live") { Md(vm.live, live = true) }
                 items(rows, key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "t") }
             }
             JumpDown(list, follow)

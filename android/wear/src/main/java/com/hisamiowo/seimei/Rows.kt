@@ -30,10 +30,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -47,10 +49,11 @@ import kotlinx.coroutines.withContext
 // ---------- markdown ----------
 
 @Composable
-fun Md(src: String, color: Color = LocalT.current.text) {
+fun Md(src: String, color: Color = LocalT.current.text, live: Boolean = false) {
     val t = LocalT.current
     val colors = MdColors(t.primary, t.containerHigh)
-    val blocks = remember(src, colors) { Markdown(colors).parse(src) }
+    // [live] is a reply still streaming: a chart block not closed yet waits as an empty frame.
+    val blocks = remember(src, colors, live) { Markdown(colors).parse(src, live) }
     Blocks(blocks, color)
 }
 
@@ -59,9 +62,9 @@ private fun Blocks(blocks: List<Block>, color: Color) {
     val t = LocalT.current
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         for (b in blocks) when (b) {
-            is Block.Para -> Text(b.text, color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = Sans)
+            is Block.Para -> Text(b.text, color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = Sans, modifier = Modifier.clipMaths(b.text))
             is Block.Heading -> Text(b.text, color = color, fontSize = if (b.level <= 2) TITLE else BODY, lineHeight = BODY_LH,
-                fontWeight = FontWeight.SemiBold, fontFamily = Sans)
+                fontWeight = FontWeight.SemiBold, fontFamily = Sans, modifier = Modifier.clipMaths(b.text))
             is Block.Code -> Text(b.text, color = color, fontSize = 10.5.sp, lineHeight = 14.sp, fontFamily = FontFamily.Monospace, softWrap = false,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(t.surfaceLowest)
                     .horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp))
@@ -80,10 +83,24 @@ private fun Blocks(blocks: List<Block>, color: Color) {
                 }
             }
             Block.Rule -> Box(Modifier.fillMaxWidth().padding(vertical = 3.dp).height(1.dp).background(t.containerHigh))
+            // No room to draw a chart: its title and values as a table, a dozen rows at most (a line's latest).
+            is Block.Chart -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val c = b.chart
+                c.title?.let { Text(it, color = color, fontSize = SMALL, fontWeight = FontWeight.SemiBold, fontFamily = Sans) }
+                val rows = c.table()
+                // The latest of a line or a calendar, the first (the largest) of the rest.
+                val body = rows.drop(1).let { if ((c is Chart.Columns && !c.bar) || c is Chart.Calendar) it.takeLast(12) else it.take(12) }
+                Blocks(listOf(Block.Table(rows.first().map { AnnotatedString(it) }, body.map { r -> r.map { AnnotatedString(it) } })), color)
+                if (rows.size - 1 > body.size) Text("${rows.size - 1 - body.size} more on the phone", color = t.text3, fontSize = SMALL, fontFamily = Sans)
+            }
+            Block.Pending -> Box(Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(8.dp)).background(t.container))
+            is Block.Note -> Text(b.text, color = t.text3, fontSize = SMALL, fontFamily = Sans)
+            is Block.Maths -> Text(b.text, color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = Sans, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().clipToBounds())
             is Block.Table -> Column(Modifier.clip(RoundedCornerShape(8.dp)).background(t.container).horizontalScroll(rememberScrollState())) {
                 for ((i, r) in (listOf(b.head) + b.rows).withIndex()) Row {
                     for (c in r) Text(c, color = if (i == 0) t.text2 else color, fontSize = SMALL, fontFamily = Sans,
-                        fontWeight = if (i == 0) FontWeight.SemiBold else null, modifier = Modifier.width(90.dp).padding(6.dp))
+                        fontWeight = if (i == 0) FontWeight.SemiBold else null, modifier = Modifier.width(90.dp).clipMaths(c).padding(6.dp))
                 }
             }
         }

@@ -1,5 +1,7 @@
 // The conversation with seimei: rendering events, live text, approval cards, and the composer.
 import { md } from './md.js';
+import { drawCharts } from './chart.js';
+import { drawMaths } from './tex.js';
 import { $, S, hooks, el, svg, clock, dayKey, dayLabel, home, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, flash } from './util.js';
 import { openWorker, openThread, openDraft } from './agents.js';
 import { THR } from './threads.js';
@@ -260,6 +262,26 @@ const model = (ev) => [ev.model && cap(ev.model), ev.effort].filter(Boolean).joi
 const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 const oneSentence = (t) => (t || '').trim().split(/(?<=[.!?])\s/)[0].replace(/\.$/, '');
 
+// A chart or formula's kind and source, the same before and after it is drawn.
+const drawnKey = (n) => `${n.classList[0]} ${n.tagName} ${n.dataset.src ?? n.textContent}`;
+
+// Markdown into [node], with its charts and maths drawn; [live] is a reply still streaming.
+// Charts and formulas already drawn in [node] stay where the new text has them unchanged: a streaming reply redraws every frame.
+function rich(node, text, live = false) {
+  const drawn = new Map([...node.querySelectorAll('.chart.drawn, .tex[data-src]')].map((n) => [drawnKey(n), n]));
+  node.innerHTML = md(text, live);
+  if (drawn.size) {
+    for (const n of node.querySelectorAll('.chart[data-src], .tex')) {
+      const key = drawnKey(n);
+      if (!drawn.has(key)) continue;
+      n.replaceWith(drawn.get(key));
+      drawn.delete(key);
+    }
+  }
+  drawCharts(node);
+  drawMaths(node);
+}
+
 // A quiet line naming a shikigami, one tap from its page: what seimei's own sentence above didn't say.
 function evline(ev, cls, ...parts) {
   const b = el('button', `evline ${cls}sl`);
@@ -294,7 +316,7 @@ function workerCard(ev) {
     report.append(evline(ev, '', name, ' finished'));
     if (ev.text) {
       const body = el('div', 'rbody');
-      body.innerHTML = md(ev.text);
+      rich(body, ev.text);
       report.append(body);
       clipWatch.observe(body);
     }
@@ -321,7 +343,7 @@ function workerCard(ev) {
   card.append(head);
   if (ev.text) {
     const body = el('div', 'body');
-    body.innerHTML = md(ev.text);
+    rich(body, ev.text);
     card.append(body);
     clipWatch.observe(body);
   }
@@ -424,7 +446,7 @@ function approvalCard(ev) {
   if (perm && ev.action === 'edit') body = diffBody(ev.detail);
   else if (perm && ev.action === 'plan') {
     body = el('div', 'body plan');
-    body.innerHTML = md(ev.detail || '');
+    rich(body, ev.detail || '');
   } else body = el('div', `body ${question ? 'task' : 'cmd'}`, ev.detail);
   card.append(head, body);
 
@@ -607,7 +629,7 @@ function sentFile(ev) {
 
 function message(ev) {
   const node = el('div', `msg ${ev.type}`);
-  if (ev.type === 'assistant') node.innerHTML = md(ev.text);
+  if (ev.type === 'assistant') rich(node, ev.text);
   else {
     if (ev.quote) node.append(anchor(ev.quote, ev.quote_id, ev.quote_lane || 't'));
     if (ev.images?.length) {
@@ -1002,7 +1024,7 @@ export function onDelta(text, lane) {
   if (!frame) {
     frame = requestAnimationFrame(() => {
       frame = 0;
-      if (live) live.innerHTML = md(liveText);
+      if (live) rich(live, liveText, true);
       if (stick) toBottom();
     });
   }

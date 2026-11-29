@@ -1,6 +1,6 @@
 """Seeds the QA server's state before start.sh launches it: workers, chat history, usage, the board (--board) and the user's own sessions as `sleep` stand-ins with fake kitty windows.
 Everything lives under tests/qa; nothing here reaches a real agent session, kitty window or phone."""
-import json, os, subprocess, sys, time, uuid
+import datetime as dt, json, os, subprocess, sys, time, uuid
 from pathlib import Path
 
 QA = Path(__file__).resolve().parent
@@ -161,6 +161,71 @@ def seed():
          "detail": "niri msg action close-window --id 3", "expires": time.time() + 600}, 12)
     add({"type": "approval_done", "aid": "qa-a1", "outcome": "approved", "chosen": "Allow", "by": "user"}, 11)
     add({"type": "system", "text": "Closed firefox.", "lane": "t"}, 10)
+    # Charts and maths in replies: each kind, one block that doesn't draw, and formulas in a line and on their own.
+    def chart(spec):
+        return "```chart\n" + json.dumps(spec) + "\n```"
+    hours = [f"{h:02d}:00" for h in range(8, 20)]
+    add({"type": "user", "text": "how did the bench do today, and how full are the disks?"}, 9)
+    add({"type": "assistant", "text": "p95 latency peaked at **412 ms** at 14:00, over the 350 ms budget for two hours.\n\n" + chart(
+        {"type": "line", "title": "Request latency", "unit": "ms", "x": hours,
+         "series": [{"name": "p50", "data": [88, 91, 95, 120, 133, 140, 151, 129, 110, None, 97, 90]},
+                    {"name": "p95", "data": [210, 222, 240, 301, 356, 412, 388, 300, 260, None, 231, 215]}],
+         "refs": [{"value": 350, "label": "budget"}]})
+        + "\n\nThe root disk is the one to watch:\n\n" + chart(
+        {"type": "meter", "unit": "GiB", "rows": [{"label": "/", "value": 431, "max": 476, "warn": 420},
+                                                  {"label": "/home", "value": 1210, "max": 1863, "warn": 1700},
+                                                  {"label": "/var/lib/docker", "value": 88.5, "max": 256}]})}, 8)
+    add({"type": "assistant", "text": "Where the build time goes, slowest first:\n\n" + chart(
+        {"type": "bar", "horizontal": True, "title": "Build time by crate", "unit": "s",
+         "x": ["seimei-core", "seimei-server", "seimei-proto", "plugin-desktop", "plugin-browser", "seimei"],
+         "series": [{"data": [61.2, 34.8, 22.1, 12.4, 9.8, 4.1]}]})
+        + "\n\nAnd per day, split by what ran:\n\n" + chart(
+        {"type": "bar", "stacked": True, "title": "GPU hours", "unit": "h", "x": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+         "series": [{"name": "bench", "data": [2.1, 3.4, 1.2, 4.0, 2.2, 0.5, 0]},
+                    {"name": "render", "data": [1.0, 0.4, 2.8, 1.1, 3.3, 5.1, 2.0]},
+                    {"name": "train", "data": [4.2, 3.9, 3.1, 0, 2.4, 1.0, 6.5]}]})}, 7)
+    add({"type": "assistant", "text": "Quantised models, speed against quality:\n\n" + chart(
+        {"type": "scatter", "title": "Speed and perplexity", "xName": "tokens/s", "yName": "perplexity",
+         "series": [{"name": "4-bit", "points": [{"x": 92, "y": 6.9, "label": "q4_0"}, {"x": 85, "y": 6.6, "label": "q4_k_m"}]},
+                    {"name": "5-bit", "points": [{"x": 74, "y": 6.4, "label": "q5_k_m"}]},
+                    {"name": "8-bit", "points": [{"x": 51, "y": 6.2, "label": "q8_0"}]}]})
+        + "\n\nThis one has a value too few:\n\n" + chart({"type": "bar", "x": ["a", "b", "c"], "series": [{"name": "runs", "data": [1, 2]}]})}, 6)
+    add({"type": "assistant", "text": "The fit is $y = ax^2 + bx + c$ with $a \\approx 0.12$, costs stay at $5 and $10, and the error falls as \\(O(1/\\sqrt{n})\\):\n\n"
+         "$$\n\\sigma_{\\bar x} = \\frac{\\sigma}{\\sqrt{n}}, \\qquad \\sum_{i=1}^{n} (x_i - \\bar x)^2 \\le \\varepsilon\n$$\n\n"
+         "```math\n\\begin{pmatrix} 1 & 0 \\\\ 0 & 1 \\end{pmatrix}\n```"}, 5)
+    add({"type": "assistant", "text": "Prices across the shops I checked, with the median:\n\n" + chart(
+        {"type": "range", "title": "DAC prices", "unit": "$", "markName": "median",
+         "rows": [{"label": "moondrop dawn pro", "low": 59, "high": 89, "mark": 69}, {"label": "fiio ka17", "low": 99, "high": 139, "mark": 115},
+                  {"label": "qudelix 5k", "low": 109, "high": 125}, {"label": "hidizs s9 pro plus", "low": 75, "high": 75}]})
+        + "\n\nAnd how they score:\n\n" + chart(
+        {"type": "matrix", "title": "DACs against what matters", "rows": ["dawn pro", "ka17", "qudelix 5k"],
+         "columns": [{"name": "price", "unit": "$", "better": "low"}, {"name": "power", "unit": "mW"}, {"name": "noise", "unit": "\u00b5V", "better": "low"},
+                     {"name": "battery", "unit": "h"}],
+         "values": [[69, 230, 1.1, None], [115, 650, 1.6, None], [117, 240, 2.4, 20]]})
+        + "\n\n" + chart(
+        {"type": "compare", "title": "The two I'd pick between", "columns": ["dawn pro", "ka17"],
+         "rows": [{"label": "output", "values": ["3.5 mm and 4.4 mm", "3.5 mm and 4.4 mm"]},
+                  {"label": "power at 32 \u03a9", "values": ["230 mW", "650 mW"], "best": 1},
+                  {"label": "app", "values": [None, "FiiO Control"], "best": 1}, {"label": "price", "values": ["$69", "$115"], "best": 0}]})}, 4)
+    days = [{"date": (dt.date(2026, 11, 28) - dt.timedelta(days=k)).isoformat(), "value": (k * 7919) % 5 if k % 9 else 0} for k in range(0, 180)]
+    add({"type": "assistant", "text": "Where the backups stand:\n\n" + chart(
+        {"type": "calendar", "title": "Failed backups a day", "days": days})
+        + "\n\n" + chart(
+        {"type": "timeline", "title": "The migration", "events": [
+            {"date": "2026-09-01", "end": "2026-09-20", "label": "plan", "lane": "core"}, {"date": "2026-09-15", "end": "2026-10-30", "label": "port the store", "lane": "core"},
+            {"date": "2026-10-05", "label": "beta", "lane": "app"}, {"date": "2026-10-12", "end": "2026-11-20", "label": "app rewrite", "lane": "app"},
+            {"date": "2026-11-25", "label": "release", "lane": "app"}, {"date": "2026-10", "label": "freeze", "lane": "core"}]})
+        + "\n\nWhat fills the root disk:\n\n" + chart(
+        {"type": "treemap", "title": "/ by directory", "unit": "GiB", "items": [
+            {"label": "/var/lib/docker", "value": 142}, {"label": "/usr", "value": 61}, {"label": "/home/.cache", "value": 48},
+            {"label": "/opt", "value": 22}, {"label": "/var/log", "value": 9.5}, {"label": "/nix", "value": 31}, {"label": "/srv", "value": 4.2},
+            {"label": "/tmp", "value": 1.1}]})}, 3)
+    # Maths that reaches out of its line, above a command card: each formula is clipped to its own box, so none covers the card.
+    add({"type": "assistant", "text": "Out of their lines: $\\smash[b]{\\raisebox{-3.9em}{\\colorbox{#ffeeee}{\\textcolor{black}{\\texttt{ls -la ~/project\\kern9em}}}}}$"
+         " and $\\rule{2000em}{2000em}$, then $x^2$ as usual.\n\n$$\n\\raisebox{-6em}{\\rule{40em}{3em}}\n$$"}, 2)
+    add({"type": "approval", "aid": "qa-a2", "who": "seimei", "action": "command", "target": "run a command",
+         "detail": "rm -rf ~/project/build", "expires": time.time() + 600}, 1.5)
+    add({"type": "approval_done", "aid": "qa-a2", "outcome": "denied", "chosen": "Deny", "by": "user"}, 1)
     (state / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in ev))
     (state / "threads").mkdir()
     threads = []

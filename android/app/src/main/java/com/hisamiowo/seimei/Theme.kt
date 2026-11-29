@@ -25,7 +25,7 @@ fun materialTokens(ctx: Context, cs: ColorScheme, dark: Boolean): Tokens {
         "warn-container" to box(warn), "on-warn-container" to on(warn), "ok-container" to box(ok), "on-ok-container" to on(ok),
         "error-container" to cs.errorContainer, "on-error-container" to cs.onErrorContainer,
         "on-warn" to if (dark) mix(warn, Color.Black, .22f) else Color.White,
-    )
+    ) + (1..3).associate { "chart-$it" to hex(side.getString("chart-$it")) }
     val t = side.getJSONArray("tints")
     return Tokens(m, List(t.length()) { hex(t.getString(it)) })
 }

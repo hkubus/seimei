@@ -66,6 +66,9 @@
   --on-ok-container: #c8f3c3;
   --error-container: #45293a;
   --on-error-container: #ffd0dc;
+  --chart-1: #3987e5;
+  --chart-2: #d95926;
+  --chart-3: #199e70;
   --sans: 'Google Sans Flex', 'Roboto Flex', system-ui, sans-serif;
   --mono: 'Roboto Mono', ui-monospace, monospace;
   --ease: cubic-bezier(.05, .7, .1, 1);
@@ -250,6 +253,79 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .msg.assistant th { font-weight: 600; color: var(--text-2); white-space: nowrap; }
 .msg.assistant td { min-width: 7ch; }
 .msg.assistant tr + tr td, .msg.assistant tbody tr:first-child td { box-shadow: inset 0 1px var(--container-highest); }
+
+/* Charts in replies (chart.js). --chart-bg is what the chart sits on: the ring around a dot takes its color. */
+.chart { position: relative; display: grid; gap: 8px; max-width: 560px; margin: 0 0 .7em; --chart-bg: var(--surface); }
+.report .rbody .chart { --chart-bg: var(--container); }
+.chart.pending { height: 180px; border-radius: 16px; background: var(--container); }
+.chart-title { font-size: 14px; font-weight: 600; }
+.chart-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; color: var(--text-2); }
+.chart-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.chart i.key { width: 12px; height: 2px; border-radius: 1px; }
+.chart i.swatch { width: 8px; height: 8px; border-radius: 2px; }
+.chart i.point { width: 8px; height: 8px; border-radius: 50%; }
+.chart i.s1 { background: var(--chart-1); }
+.chart i.s2 { background: var(--chart-2); }
+.chart i.s3 { background: var(--chart-3); }
+.chart-plot { position: relative; min-width: 0; }
+.chart svg { display: block; overflow: visible; touch-action: pan-y; outline: none; }
+.chart svg:focus-visible { outline: 2px solid var(--primary); outline-offset: 4px; border-radius: 4px; }
+.chart text { font: 11.5px var(--sans); font-variant-numeric: tabular-nums; fill: var(--text-3); }
+.chart .tick.y { text-anchor: end; dominant-baseline: middle; }
+.chart .tick.row, .chart .tick.name, .chart .end { fill: var(--text-2); dominant-baseline: middle; }
+.chart .grid { stroke: var(--container-high); }
+.chart .baseline, .chart .crosshair { stroke: var(--outline); }
+.chart line.ref { stroke: var(--text-3); stroke-dasharray: 4 3; }
+.chart text.ref { fill: var(--text-2); }
+.chart .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .line.s1 { stroke: var(--chart-1); }
+.chart .line.s2 { stroke: var(--chart-2); }
+.chart .line.s3 { stroke: var(--chart-3); }
+.chart .s1:is(.bar, .dot, .fill) { fill: var(--chart-1); }
+.chart .s2:is(.bar, .dot, .fill) { fill: var(--chart-2); }
+.chart .s3:is(.bar, .dot, .fill) { fill: var(--chart-3); }
+.chart .dot { stroke: var(--chart-bg); stroke-width: 2; }
+.chart-tip {
+  position: absolute; top: 0; z-index: 1; pointer-events: none; display: grid; gap: 2px; padding: 8px 12px;
+  border-radius: 12px; background: var(--container-highest); color: var(--text); font-size: 12px; white-space: nowrap;
+}
+.chart-tip-x { color: var(--text-3); }
+.chart-tip-row { display: flex; align-items: center; gap: 6px; }
+.chart-tip-row strong { font-weight: 600; font-variant-numeric: tabular-nums; }
+.chart-tip-row span { color: var(--text-3); }
+.chart-tip-row.total { padding-left: 18px; }
+.chart .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.chart-meters { display: grid; gap: 12px; }
+.chart-meter { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; font-size: 14px; }
+.meter-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meter-value { color: var(--text-2); font-variant-numeric: tabular-nums; }
+.meter-track { grid-column: 1 / -1; height: 8px; border-radius: 4px; background: var(--container-high); overflow: hidden; }
+.meter-track i { display: block; height: 100%; border-radius: inherit; background: var(--primary); }
+.meter-track i.over { background: var(--error); }
+.chart-bad { margin: -.3em 0 .7em; font-size: 13px; color: var(--text-3); }
+.chart i.ink, .chart .dot.ink { background: var(--text); fill: var(--text); }
+.chart .tick.lane { fill: var(--text-2); font-weight: 600; dominant-baseline: middle; }
+/* A rect takes its size from CSS too, so the page's own .bar and .tile would resize one: chart rects are .fill, .day and .part. */
+.chart .day, .chart .part { fill: var(--chart-1); }
+.chart .day.none { fill: var(--container-high); }
+.chart .day.on, .chart .part.on { stroke: var(--text); stroke-width: 1.5; }
+.chart text.part-label { fill: var(--text); font-weight: 600; }
+.chart text.part-value { fill: var(--text-2); }
+/* Matrix and compare: the reply's table, with each column's best marked. */
+.chart .table { margin: 0; }
+.chart th .unit { font-weight: 400; color: var(--text-3); }
+.chart td { font-variant-numeric: tabular-nums; }
+.chart td.none, .chart tr.same :is(th, td) { color: var(--text-3); }
+.chart td.best { font-weight: 600; background: color-mix(in srgb, var(--chart-1) 22%, transparent); }
+.chart-note { font-size: 12px; color: var(--text-3); }
+
+/* Maths (tex.js): its source until KaTeX has drawn it, or when KaTeX can't read it. */
+/* A formula paints only inside its own box, which reaches a little past its text: none can draw over the page around it. */
+.tex:not(.drawn) { font: .9em var(--mono); color: var(--text-2); }
+div.tex { margin: 0 0 .7em; overflow-x: auto; overflow-y: hidden; contain: paint; }
+span.tex.drawn { display: inline-block; max-width: 100%; padding: .2em .1em; margin: -.2em -.1em; contain: paint; }
+div.tex:not(.drawn) { white-space: pre-wrap; }
+div.tex .katex-display { margin: 0; }
 
 /* Collapsed tool activity: one assist chip per run of tool calls */
 .activity { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }

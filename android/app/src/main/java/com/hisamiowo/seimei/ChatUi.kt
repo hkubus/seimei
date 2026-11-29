@@ -226,7 +226,7 @@ fun ChatTab(vm: Seimei, lane: String) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (!vm.online && vm.awaySince != null) item(key = "away") { Away(vm) }
-        if (liveHere) item(key = "live") { Md(vm.live) }
+        if (liveHere) item(key = "live") { Md(vm.live, live = true) }
         else if (vm.online && vm.busy && vm.waiting == 0) item(key = "working") { Working() }
         if (!traj) items(vm.pending.asReversed(), key = { "p" + it.cid }) { PendingMsg(it, vm) }
         items(rows, key = { it.key }, contentType = { it::class }) { row ->
@@ -642,9 +642,10 @@ fun MsgMenu(vm: Seimei, m: Item.Msg, id: Long, done: () -> Unit) {
 // ---------- markdown ----------
 
 @Composable
-fun Md(src: String, size: Int = 16, color: Color = MaterialTheme.colorScheme.onSurface, select: Boolean = true) {
+fun Md(src: String, size: Int = 16, color: Color = MaterialTheme.colorScheme.onSurface, select: Boolean = true, live: Boolean = false) {
     val colors = MdColors(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.surfaceContainerHigh)
-    val blocks = remember(src, colors) { Markdown(colors).parse(src) }
+    // [live] is a reply still streaming: a chart block not closed yet waits as an empty frame.
+    val blocks = remember(src, colors, live) { Markdown(colors).parse(src, live) }
     if (select) SelectionContainer { Blocks(blocks, size, color) } else Blocks(blocks, size, color)
 }
 
@@ -652,10 +653,10 @@ fun Md(src: String, size: Int = 16, color: Color = MaterialTheme.colorScheme.onS
 fun Blocks(blocks: List<Block>, size: Int, color: Color) {
     Column(verticalArrangement = Arrangement.spacedBy((size * 0.6f).dp)) {
         for (b in blocks) when (b) {
-            is Block.Para -> Text(b.text, fontSize = size.sp, lineHeight = (size * 1.5f).sp, color = color)
+            is Block.Para -> Text(b.text, fontSize = size.sp, lineHeight = (size * 1.5f).sp, color = color, modifier = Modifier.clipMaths(b.text))
             // ### and below at the text's own size ("Plan" at 16 / 600 / 24)
             is Block.Heading -> Text(b.text, fontSize = (when (b.level) { 1 -> size + 4; 2 -> size + 2; else -> size }).sp,
-                lineHeight = (size * 1.5f).sp, fontWeight = FontWeight.SemiBold, color = color, modifier = Modifier.padding(top = 6.dp))
+                lineHeight = (size * 1.5f).sp, fontWeight = FontWeight.SemiBold, color = color, modifier = Modifier.padding(top = 6.dp).clipMaths(b.text))
             is Block.Code -> Text(
                 b.text, fontFamily = FontFamily.Monospace, fontSize = (size - 2).sp, lineHeight = ((size - 2) * 1.55f).sp,
                 color = color, softWrap = false,
@@ -678,6 +679,12 @@ fun Blocks(blocks: List<Block>, size: Int, color: Color) {
                 }
             }
             Block.Rule -> Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).size(1.dp).background(MaterialTheme.colorScheme.surfaceContainerHigh))
+            is Block.Chart -> ChartView(b.chart, color)
+            Block.Pending -> Box(Modifier.widthIn(max = 560.dp).fillMaxWidth().height(180.dp).clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainer))
+            is Block.Note -> Text(b.text, fontSize = (size - 3).sp, lineHeight = ((size - 3) * 1.4f).sp, color = LocalExtra.current.text3)
+            is Block.Maths -> Text(b.text, fontSize = (size + 1).sp, lineHeight = ((size + 1) * 1.6f).sp, color = color,
+                textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().clipToBounds())
             is Block.Table -> androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val scroll = rememberScrollState()
                 // At least the width of the text: the columns share it, 140dp each at the least
@@ -712,7 +719,7 @@ fun TableRow(cells: List<androidx.compose.ui.text.AnnotatedString>, head: Boolea
         for (c in cells) Text(
             c, fontSize = (size - 2).sp, lineHeight = 20.sp, fontWeight = if (head) FontWeight.SemiBold else null,
             color = if (head) LocalExtra.current.text2 else MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.width(cell).padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.width(cell).clipMaths(c).padding(horizontal = 12.dp, vertical = 10.dp),
         )
     }
 }

@@ -30,6 +30,9 @@
   "error-container": "#45293a",
   "on-error-container": "#ffd0dc",
   "on-warn": "#3b2313",
+  "chart-1": "#3987e5",
+  "chart-2": "#d95926",
+  "chart-3": "#199e70",
   "tints": [
    "#89b4fa",
    "#a6e3a1",
@@ -73,6 +76,9 @@
   "error-container": "#ebd1db",
   "on-error-container": "#69081c",
   "on-warn": "#ffffff",
+  "chart-1": "#2a78d6",
+  "chart-2": "#c85a22",
+  "chart-3": "#138a60",
   "tints": [
    "#1e66f5",
    "#40a02b",

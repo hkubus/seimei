@@ -476,7 +476,8 @@ impl Worker {
         }
         let subagents = if r.subagents.is_empty() { &crate::plan::get().quick } else { &r.subagents };
         let mut text =
-            PROMPT.replace("{name}", &r.name).replace("{subagents}", subagents).replace("{about}", &pool.about);
+            PROMPT.replace("{name}", &r.name).replace("{subagents}", subagents).replace("{about}", &pool.about)
+                + crate::dispatcher::FORMAT;
         let notes = pool.plugins.worker_notes();
         if !notes.is_empty() {
             text += &format!("{notes}\n");
