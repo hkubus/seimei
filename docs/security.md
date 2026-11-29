@@ -104,7 +104,8 @@ Export data in Settings, on the page and in the app, downloads the history and t
   - Each config value with a secret name: a word of the name holds key, token, secret, pass, pwd, auth, credential, cookie, session or private, ends in key, or is PAT, in any case and in camelCase too (`PGPASSWORD`, `MYSQL_PWD`, `GITHUB_PAT`, `accessToken`, `X-Api-Key`). That covers headers such as `Authorization` and `Cookie`, but not `Accept`.
   - Each config value of the form `Bearer <token>`, `Basic <...>` or `Token <...>`, and the token alone.
   - The login of each URL in the config (`user:password` of `postgres://user:password@host`), and each plugin's whole `url` with its path and query, since an MCP server may take its key there.
-  - The contents of every `key_file`, the kitty remote-control password and the plugin session tokens.
+  - The contents of each file named by a config key that ends in `_file` and has a secret name, such as `key_file`, `token_file` and `password_file`. The same goes for each file beside `config.toml` with a secret name, such as a plugin's token at its default path (`uptimekuma-token`). A `ca_file` is no secret and stays.
+  - The kitty remote-control password and the plugin session tokens.
   - Values shorter than 6 characters are left as they are.
 - A secret seimei does not know, such as a password the user pasted into the chat, goes out as it was.
 - seimei refuses the export while `config.toml` does not parse, since it could not tell which values to hide. The reply says so in plain words, and the log says which line, without quoting it.
