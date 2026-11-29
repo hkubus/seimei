@@ -458,7 +458,7 @@ async fn ha_state_fires_on_a_change_never_on_first_sight() {
         Watches::new(&dir.join("watches.json"), push, Box::new(move |l| t.lock().unwrap().push(l.to_string())));
     let fired = || -> Vec<String> {
         let lines = std::mem::take(&mut *told.lock().unwrap());
-        lines.iter().map(|l| l.split('"').nth(1).unwrap_or("").to_string()).collect()
+        lines.iter().map(|l| l.lines().find_map(|x| x.strip_prefix("ping: ")).unwrap_or("").to_string()).collect()
     };
 
     ha.watch(&watches, &dir).await;

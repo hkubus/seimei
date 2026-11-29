@@ -821,7 +821,7 @@ async fn the_watch_tells_a_monitor_down_once_per_outage() {
         Watches::new(&dir.join("watches.json"), push, Box::new(move |l| t.lock().unwrap().push(l.to_string())));
     let fired = || -> Vec<String> {
         let lines = std::mem::take(&mut *told.lock().unwrap());
-        lines.iter().map(|l| l.split('"').nth(1).unwrap_or("").to_string()).collect()
+        lines.iter().map(|l| l.lines().find_map(|x| x.strip_prefix("ping: ")).unwrap_or("").to_string()).collect()
     };
     let nas = "NAS ssh: NAS ssh is down (port 192.168.55.205:22)".to_string();
 

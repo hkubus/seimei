@@ -663,7 +663,7 @@ async fn the_watch_tells_a_restart_once_per_boot_and_a_guest_that_should_be_up()
         Watches::new(&dir.join("watches.json"), push, Box::new(move |l| t.lock().unwrap().push(l.to_string())));
     let fired = || -> Vec<String> {
         let lines = std::mem::take(&mut *told.lock().unwrap());
-        lines.iter().map(|l| l.split('"').nth(1).unwrap_or("").to_string()).collect()
+        lines.iter().map(|l| l.lines().find_map(|x| x.strip_prefix("ping: ")).unwrap_or("").to_string()).collect()
     };
 
     // 113 was shut down on purpose, 114 is HA's, 112 does not start on boot, 900 is a template.

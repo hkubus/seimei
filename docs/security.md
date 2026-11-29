@@ -141,6 +141,8 @@ Uploads from the phone come with an "untrusted files" note.
 
 A poll watch rule's output reaches the dispatcher only fenced and marked as data from outside: on the first run, when it fires, in the watch listing, and in the error it hears after five failures in a row. A ping title's `{detail}` is filled on the phone only, and the dispatcher hears the title as it was set.
 
+When a plugin's watch trigger fires, such as `uptimekuma_down` or `ha_state`, the dispatcher hears the name and the ping only on one line each, fenced and marked as data from outside, since a device, a guest or a monitor names itself.
+
 A poll command, and the run command of a time, poll or webhook rule, runs as the user at nice 19 once the user approves its card, see [Cards of seimei's own tools](#cards-of-seimeis-own-tools). A run gets a poll's output in `SEIMEI_OUTPUT`, with no NUL bytes.
 
 A webhook delivery is untrusted as a whole, from its headers to its body: see [Webhooks](#webhooks).
