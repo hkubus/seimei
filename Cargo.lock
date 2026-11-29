@@ -1949,6 +1949,7 @@ dependencies = [
  "seimei-plugin-pbs",
  "seimei-plugin-proxmox",
  "seimei-plugin-queue",
+ "seimei-plugin-uptimekuma",
  "seimei-server",
  "serde",
  "serde_json",
@@ -2074,6 +2075,23 @@ dependencies = [
  "seimei-core",
  "serde_json",
  "tokio",
+ "toml",
+]
+
+[[package]]
+name = "seimei-plugin-uptimekuma"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "native-tls",
+ "openssl",
+ "regex",
+ "reqwest",
+ "seimei-core",
+ "serde_json",
+ "tokio",
+ "tokio-native-tls",
+ "tokio-tungstenite",
  "toml",
 ]
 

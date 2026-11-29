@@ -16,7 +16,7 @@ enabled = ["desktop", "music", "mytool"]
 
 ## Built in
 
-seimei has seven built-in plugins: desktop, browser, music, queue, homeassistant, proxmox and pbs. Each one needs some programs on the server, or a service it reaches.
+seimei has eight built-in plugins: desktop, browser, music, queue, homeassistant, proxmox, pbs and uptimekuma. Each one needs some programs on the server, or a service it reaches.
 
 | plugin | what | needs |
 |---|---|---|
@@ -27,6 +27,7 @@ seimei has seven built-in plugins: desktop, browser, music, queue, homeassistant
 | `homeassistant` | the house's devices and sensors | a Home Assistant server and a long-lived access token |
 | `proxmox` | the host's VMs and containers | a Proxmox VE server and an API token |
 | `pbs` | the backups and their datastores | a Proxmox Backup Server and an API token |
+| `uptimekuma` | the monitors on the user's services | an Uptime Kuma server and an API key, and its login to change monitors |
 
 The desktop plugin also keeps a layout memory and unlocks the screen. After a WM restart or a reboot, `layout-previous.json` in its state folder lists what was open, and seimei reopens what the user asks for. On niri, sway and Hyprland it also reads the clipboard and mako's notifications. On niri, KDE Plasma and GNOME it also runs the agent display, see [below](#the-agent-display-and-the-agent-browser).
 
@@ -45,6 +46,7 @@ The built-in plugins raise cards for actions the user should see first.
 - **homeassistant:** any service on locks, the alarm, covers or scenes, and anything that reaches one of them or an entity in `access`. Also remote commands, scripts, automations, notifications, Home Assistant itself and any service that is not everyday device control. [Home Assistant](#home-assistant) has the full list.
 - **proxmox:** every power action (start, reboot, shutdown and stop) and every snapshot. It never powers the guests seimei runs on, nor templates.
 - **pbs:** every verify, every garbage collection and every deleted backup. It never deletes a protected backup.
+- **uptimekuma:** every added, changed, paused, resumed and deleted monitor, and every status page change.
 
 seimei's own browser tabs need no card. seimei keeps them in a collapsed "seimei" tab group, and every tab in the agent browser is its own too.
 
@@ -259,6 +261,37 @@ The Backup Server ships a self-signed certificate too. Put its fingerprint in `f
 Every verify, garbage collection and deleted backup waits for the user's card, which names the action and the datastore. The plugin first reads what its token may do on that datastore, and refuses what it may not do before anyone is asked. A delete's card says what is left of the group, such as that it is the guest's only backup. A protected backup is never deleted: unprotect it on the Backup Server first.
 
 Comments, backup ids and task statuses come from the backups and whoever made them. The tools that show them mark the result untrusted.
+
+### Uptime Kuma
+
+The uptimekuma plugin reads Uptime Kuma's monitors from its metrics, with an API key. With Kuma's login it also adds, changes, pauses, resumes and deletes monitors, and puts them on status pages, over the socket.io API that Kuma's own page uses. It speaks to Uptime Kuma 1.23 and 2.0.
+
+```toml
+[plugins]
+enabled = ["uptimekuma"]
+
+[plugins.uptimekuma]
+url = "http://uptime.lan:3001"
+# token_file = "~/.config/seimei/uptimekuma-token"
+# username = "admin"
+# password_file = "~/.config/seimei/uptimekuma-password"
+# ca_file = "~/.config/seimei/uptimekuma-ca.pem"
+```
+
+Make the API key in Kuma under Settings, API Keys, and save it in the token file. The key only reads the metrics. A missing url or key keeps the plugin off, and seimei's log says why.
+
+To change monitors, set `username` to Kuma's login and save its password in the password file. Kuma has one login, so this is its administrator: [security.md](security.md#plugin-tokens) says what that means. seimei can't give a 2FA code, so the login must have 2FA off. Without `username`, the plugin only reads, and its changing tools say what is missing. For an `https://` server with a certificate of its own, set `ca_file` as for [Home Assistant](#home-assistant).
+
+- `uptimekuma_monitors` lists every monitor with its status, the down ones first, what it checks, its response time and the days left on its certificate. `uptimekuma_monitor` shows one.
+- `uptimekuma_add_monitor` adds an http, keyword, port, ping or dns monitor, with the defaults of Kuma's own form and its default notifications. `uptimekuma_edit_monitor` changes the fields it is given. `uptimekuma_pause_monitor`, `uptimekuma_resume_monitor` and `uptimekuma_delete_monitor` do what they say.
+- `uptimekuma_status_page` puts monitors on a status page or takes them off. New ones go in the section it names, made when the page has none by that name, or else in the first section.
+- `uptimekuma_down` is a watch trigger. It fires once when a monitor goes down, and again only after the monitor was up. Its target is a monitor's name, or `*` for any. The watch reads Kuma at most every minute, and keeps what it told in `uptimekuma-watch.json` in seimei's state folder.
+
+Every change waits for the user's card, which names the action and the monitor, with its id and address. The plugin reads the monitor again after the card, and refuses one that was deleted meanwhile. A delete's card says that the history goes too, and for a group, that its monitors stay. A status page's card names each monitor it adds or takes off. Pausing a monitor that is already paused, or resuming one that is running, needs no card. Two monitors with the same name are named by id, as `#12`.
+
+Monitor names and addresses come from Kuma and whoever set the monitors up. The tools that show them mark the result untrusted. A password in a monitor's url shows as set, never its value.
+
+With an `http://` url, the API key and the password cross the network unencrypted, so use one only on a network you trust.
 
 ## External MCP servers
 

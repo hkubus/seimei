@@ -45,6 +45,11 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `token_file` | `~/.config/seimei/pbs-token` | the API token's secret |
 | | `fingerprint` | none | the SHA-256 fingerprint of its certificate |
 | | `ca_file` | none | a PEM file of certificates to trust for it |
+| `[plugins.uptimekuma]` | `url` | none | Uptime Kuma's address |
+| | `token_file` | `~/.config/seimei/uptimekuma-token` | an API key, which reads the metrics |
+| | `username` | none | Kuma's login, without 2FA, to change monitors |
+| | `password_file` | `~/.config/seimei/uptimekuma-password` | that login's password |
+| | `ca_file` | none | a PEM file of certificates to trust for it |
 | `[workers]` | `harness` | `claude` | default shikigami harness when summon names none |
 | `[agents.<name>]` | `command`, `args`, `env` | none | an ACP agent a shikigami can run on |
 | | `protocol` | `acp` | `codex` for `codex app-server` |

@@ -46,6 +46,7 @@ enabled = []
 #   homeassistant  the house's devices and sensors through Home Assistant's REST API.
 #   proxmox  the host's VMs and containers through Proxmox VE's API.
 #   pbs      the backups and their datastores through Proxmox Backup Server's API.
+#   uptimekuma  the monitors on the user's services through Uptime Kuma's metrics and socket.io API.
 
 # [plugins.desktop]
 # backend = "niri"     # niri, sway, hyprland, kde, gnome or x11 (any EWMH window manager); found from the session when left out
@@ -81,6 +82,13 @@ enabled = []
 # token_file = "~/.config/seimei/pbs-token"   # the token's secret
 # fingerprint = "AB:CD:...:EF"   # the SHA-256 fingerprint of its self-signed certificate (proxmox-backup-manager cert info)
 # ca_file = "~/.config/seimei/pbs-ca.pem"   # or the CA that signed its certificate for the url's host
+
+# [plugins.uptimekuma]
+# url = "http://uptime.lan:3001"   # Uptime Kuma's address; the plugin stays off without it
+# token_file = "~/.config/seimei/uptimekuma-token"   # an API key from Kuma's Settings, API Keys: it reads the monitors
+# username = "admin"   # Kuma's login, with 2FA off, to change monitors; leave it out to only read
+# password_file = "~/.config/seimei/uptimekuma-password"   # that login's password
+# ca_file = "~/.config/seimei/uptimekuma-ca.pem"   # for a self-signed https: its certificate, or the CA that signed it
 
 # Anything else in enabled is an external MCP server, as Claude Code's mcpServers takes it (command/args/env, or url/headers), plus the prompt section it brings:
 # [plugins.mytool]
