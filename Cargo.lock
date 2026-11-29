@@ -1946,6 +1946,7 @@ dependencies = [
  "seimei-plugin-desktop",
  "seimei-plugin-homeassistant",
  "seimei-plugin-music",
+ "seimei-plugin-proxmox",
  "seimei-plugin-queue",
  "seimei-server",
  "serde",
@@ -2029,6 +2030,25 @@ dependencies = [
  "seimei-core",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "seimei-plugin-proxmox"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "form_urlencoded",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "native-tls",
+ "openssl",
+ "seimei-core",
+ "serde_json",
+ "tokio",
+ "tokio-native-tls",
+ "toml",
 ]
 
 [[package]]

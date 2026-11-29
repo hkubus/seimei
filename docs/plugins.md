@@ -16,7 +16,7 @@ enabled = ["desktop", "music", "mytool"]
 
 ## Built in
 
-seimei has five built-in plugins: desktop, browser, music, queue and homeassistant. Each one needs some programs on the server, or a service it reaches.
+seimei has six built-in plugins: desktop, browser, music, queue, homeassistant and proxmox. Each one needs some programs on the server, or a service it reaches.
 
 | plugin | what | needs |
 |---|---|---|
@@ -25,6 +25,7 @@ seimei has five built-in plugins: desktop, browser, music, queue and homeassista
 | `music` | Quod Libet and MPRIS players | the Quod Libet bridge for tags and playlists |
 | `queue` | GPU turns: one command holds the GPU at a time | claude-queue installed, with its shim and command prefix |
 | `homeassistant` | the house's devices and sensors | a Home Assistant server and a long-lived access token |
+| `proxmox` | the host's VMs and containers | a Proxmox VE server and an API token |
 
 The desktop plugin also keeps a layout memory and unlocks the screen. After a WM restart or a reboot, `layout-previous.json` in its state folder lists what was open, and seimei reopens what the user asks for. On niri, sway and Hyprland it also reads the clipboard and mako's notifications. On niri, KDE Plasma and GNOME it also runs the agent display, see [below](#the-agent-display-and-the-agent-browser).
 
@@ -41,6 +42,7 @@ The built-in plugins raise cards for actions the user should see first.
 - **desktop:** closing a window seimei did not open with the WM's own tool, quitting the compositor, and reading the user's clipboard. The agent display's clipboard needs no card.
 - **browser:** the first action or navigation in a tab the user opened, once per tab and site, and closing a tab the user opened.
 - **homeassistant:** any service on locks, the alarm, covers or scenes, and anything that reaches one of them or an entity in `access`. Also remote commands, scripts, automations, notifications, Home Assistant itself and any service that is not everyday device control. [Home Assistant](#home-assistant) has the full list.
+- **proxmox:** every power action (start, reboot, shutdown and stop) and every snapshot. It never powers the guests seimei runs on, nor templates.
 
 seimei's own browser tabs need no card. seimei keeps them in a collapsed "seimei" tab group, and every tab in the agent browser is its own too.
 
@@ -176,6 +178,46 @@ Some entities carry text from outside: a phone's notification sensor, a calendar
 A card approves one call. There is no "always allow" for a service or an entity, and the plugin remembers no approval.
 
 With an `http://` url the token crosses the network unencrypted, so use one only on a network you trust.
+
+### Proxmox
+
+The proxmox plugin reads a Proxmox VE host and powers its guests over the API, with an API token. It checks the server's certificate before the token goes out.
+
+```toml
+[plugins]
+enabled = ["proxmox"]
+
+[plugins.proxmox]
+url = "https://proxmox.example.lan:8006"
+node = "pve"
+token_id = "seimei@pve!seimei"
+fingerprint = "AB:CD:...:EF"
+# token_file = "~/.config/seimei/proxmox-token"
+# ca_file = "~/.config/seimei/proxmox-ca.pem"
+# own = [101]
+```
+
+Make a user and a token that can read and power guests but not change, allocate or destroy them, on the Proxmox host as root:
+
+```sh
+pveum user add seimei@pve --comment "seimei; API token only"
+pveum role add SeimeiOps --privs "VM.Audit,VM.PowerMgmt,Sys.Audit,Datastore.Audit"
+pveum acl modify / --users seimei@pve --roles SeimeiOps
+pveum user token add seimei@pve seimei --privsep 1
+pveum acl modify / --tokens 'seimei@pve!seimei' --roles SeimeiOps
+```
+
+Save the token's secret, the `value` the last but one command shows, in the token file. For snapshots, also grant `VM.Snapshot` on the guests or a pool that should have them, to both the user and the token. A missing url, node, token id or token keeps the plugin off, and seimei's log says why.
+
+Proxmox ships a self-signed certificate. Put its SHA-256 fingerprint in `fingerprint`, as `pvenode cert info` on the host shows it, or as `openssl x509 -in /etc/pve/local/pveproxy-ssl.pem -noout -fingerprint -sha256` does (`pve-ssl.pem` when there is no `pveproxy-ssl.pem`). A certificate a CA signed for the url's host also passes, from the system's CAs or `ca_file`, so one that renews itself keeps working. Any other certificate is refused before the token is sent, and the error shows the fingerprint it saw, to check on the host.
+
+- `proxmox_guests` lists every guest, `proxmox_guest` shows one with its configuration, `proxmox_node` shows the host and its storage, and `proxmox_tasks` shows the last 25 tasks and how they ended.
+- `proxmox_power` starts, reboots, shuts down or stops a guest, and waits up to 3 minutes for Proxmox's task. `proxmox_snapshot` takes a snapshot.
+- `proxmox_restarted` and `proxmox_stopped` are watch triggers. The first fires once per boot of a node, for 24 hours after it. The second fires when a guest that starts on boot is stopped and its last task was not a stop or shutdown, once its node is up 10 minutes. Guests that Proxmox's high availability manages, and templates, are left out. The watch reads Proxmox at most every two minutes, and keeps what it told in `proxmox-watch.json` in seimei's state folder.
+
+Every power action and every snapshot waits for the user's card, which names the action and the guest. The plugin reads the guest again after the card, and refuses what changed meanwhile. It never powers the guests seimei runs on: those in `own`, and any guest tagged `seimei`. A snapshot of one of them gets a card like any other. Templates are never powered or snapshotted.
+
+Guest names, tags, notes and task statuses come from the guests and whoever runs them. The tools that show them mark the result untrusted, as the browser plugin marks a page.
 
 ## External MCP servers
 

@@ -15,7 +15,8 @@ phone app / web page ──https──> proxy ──> 127.0.0.1:8417  seimei
             │ audit.rs:      every tool call, from the harness's events       │
             │ permissions.rs: Claude Code's permission prompts become cards   │
             │ sessions.rs / adopt.rs: the user's own Claude Code sessions     │
-            │ plugins/: desktop, browser, music, queue, homeassistant (MCP)  │
+            │ plugins/: desktop, browser, music, queue, homeassistant,        │
+            │   proxmox (MCP)                                                 │
             └─────────────────────────────────────────────────────────────────┘
                            │ stream-json over stdio (crates/proto)
                            ▼
@@ -26,7 +27,7 @@ The workspace has five parts:
 
 - `crates/proto`: the clients for Claude Code's stream-json protocol, ACP and Codex.
 - `crates/core`: state, sessions, the audit log, push and the plugin host.
-- `plugins/*`: one crate per built-in plugin, for desktop, browser, music, queue and homeassistant.
+- `plugins/*`: one crate per built-in plugin, for desktop, browser, music, queue, homeassistant and proxmox.
 - `crates/server`: the HTTP routes. The web page in `web/` is built into the binary.
 - `crates/seimei`: the binary, with serve, setup, update and the account commands.
 

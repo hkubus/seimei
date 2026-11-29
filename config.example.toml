@@ -44,6 +44,7 @@ enabled = []
 #   music    Quod Libet and the session's media players (MPRIS).
 #   queue    GPU turns: every session's GPU and NPU commands take turns (claude-queue's shim and prefix).
 #   homeassistant  the house's devices and sensors through Home Assistant's REST API.
+#   proxmox  the host's VMs and containers through Proxmox VE's API.
 
 # [plugins.desktop]
 # backend = "niri"     # niri, sway, hyprland, kde, gnome or x11 (any EWMH window manager); found from the session when left out
@@ -63,6 +64,15 @@ enabled = []
 # token_file = "~/.config/seimei/homeassistant-token"   # a long-lived access token, from your Home Assistant profile's Security tab
 # ca_file = "~/.config/seimei/homeassistant-ca.pem"   # for a self-signed https: its certificate, or the CA that signed it
 # access = ["switch.gate"]   # more entities that let someone in, besides locks, the alarm and covers: they always get a card
+
+# [plugins.proxmox]
+# url = "https://proxmox.example.lan:8006"   # Proxmox VE's address; the plugin stays off without it
+# node = "pve"                               # the node's name
+# token_id = "seimei@pve!seimei"             # an API token that can read and power guests, see docs/plugins.md
+# token_file = "~/.config/seimei/proxmox-token"   # the token's secret
+# fingerprint = "AB:CD:...:EF"   # the SHA-256 fingerprint of its self-signed certificate (pvenode cert info)
+# ca_file = "~/.config/seimei/proxmox-ca.pem"   # or the CA that signed its certificate for the url's host
+# own = [101]   # the guests seimei runs on: never powered from here, nor any guest tagged seimei
 
 # Anything else in enabled is an external MCP server, as Claude Code's mcpServers takes it (command/args/env, or url/headers), plus the prompt section it brings:
 # [plugins.mytool]
