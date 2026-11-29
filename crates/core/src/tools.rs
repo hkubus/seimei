@@ -942,6 +942,7 @@ impl Tools {
                         Value::Array(f) => f.iter().map(|f| as_text(f).trim().to_string()).collect(),
                         f => as_text(f).split(',').map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect(),
                     },
+                    run: arg(a, "run"),
                 };
                 let wakes = WAKES.contains(&rule.trigger.as_str());
                 let poll = rule.trigger == "poll";
@@ -963,7 +964,11 @@ impl Tools {
                     } else {
                         "a signature of its body made with a secret"
                     };
-                    let does = if rule.note.trim().is_empty() { "pings you" } else { "wakes seimei with what it says" };
+                    let does = match (rule.run.trim(), rule.note.trim()) {
+                        ("", "") => "pings you".to_string(),
+                        ("", _) => "wakes seimei with what it says".to_string(),
+                        (run, _) => format!("runs `{run}` on the server, with its body in a file"),
+                    };
                     let what = if rule.title.is_empty() { rule.note.trim().to_string() } else { rule.title.clone() };
                     let detail = format!(
                         "For: {what}. Anyone on the internet can call its /hooks/ URL; a delivery counts only with {proof}, at most 24 a day, and {does}. The URL and secret show on your Watches page."

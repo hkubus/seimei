@@ -27,6 +27,7 @@ A webhook watch rule opens `POST /hooks/<id>` to anyone on the internet, and a d
 - **Replays:** a signature and a delivery id (`X-GitHub-Delivery`, `X-Gitea-Delivery`, `X-Forgejo-Delivery` or `X-Seimei-Delivery`) are kept for 30 days. A delivery that repeats one gets a 200 and is dropped. A token rule's delivery without an id has only the rate cap against a replay.
 - **Rate cap:** a rule takes at most 24 deliveries in 24 hours. Past that it answers 429, and the dispatcher hears it once a day.
 - **Payloads:** the dispatcher hears only the event header and the JSON fields the rule names, 200 characters each, fenced and marked as data from outside. The ping a title sends may show up to 500 characters of them, since it reaches no model. The whole body goes to `watch/<id>-<time>-<random>.body`, mode 600, for a week, and the dispatcher gets its path.
+- **Run commands:** a webhook rule's run command is on its card, and a delivery reaches it only as the body's file in `SEIMEI_BODY` and the event, cut to letters, digits and `_.:-`, in `SEIMEI_EVENT`.
 - Removing the rule removes its secret, and its URL answers 404.
 
 ## What the agents can do
@@ -96,6 +97,6 @@ The agents are told that pages, files, messages and tool output from outside are
 
 Uploads from the phone come with an "untrusted files" note.
 
-A poll watch rule's output reaches the dispatcher fenced and marked as data from outside, both on the first run and when it fires. Its command runs as the user at nice 19, like a command_exits rule, and the dispatcher's watch tool adds it without a card of its own.
+A poll watch rule's output reaches the dispatcher fenced and marked as data from outside, both on the first run and when it fires. Its command runs as the user at nice 19, like a command_exits rule, and the dispatcher's watch tool adds it without a card of its own. So does the run command of a time or poll rule.
 
 A webhook delivery is untrusted as a whole, from its headers to its body: see [Webhooks](#webhooks).

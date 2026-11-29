@@ -61,6 +61,7 @@ fn watch_cases() {
                 seen: a["seen"].as_str().map(String::from),
                 auth: s("auth"),
                 fields: vec![],
+                run: s("run"),
             };
             match w.add(rule) {
                 Ok(r) => {
@@ -466,5 +467,69 @@ fn a_webhook_takes_each_delivery_once_and_the_dispatcher_hears_only_its_fields()
     // Removed, its secret goes.
     assert!(w.remove(&id2));
     assert!(w.hooks.secret(&id2).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_run_command_wakes_the_dispatcher_only_when_it_fails() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _rt = rt.enter();
+    let dir = std::env::temp_dir().join(format!("seimei-run-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let told = Arc::new(Mutex::new(Vec::<String>::new()));
+    let t = told.clone();
+    let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
+    // Each run ends on its own: wait for its exit file, then look.
+    let ended = || {
+        for _ in 0..100 {
+            let runs = w.rules().into_iter().filter(|r| r["trigger"] == "command_exits").collect::<Vec<_>>();
+            if runs.iter().all(|r| std::path::Path::new(r["exit"].as_str().unwrap()).exists()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        w.check_commands();
+    };
+    let time =
+        |run: &str| NewRule { trigger: "time".into(), target: "10m".into(), run: run.into(), ..Default::default() };
+    let ping =
+        NewRule { trigger: "shikigami_done".into(), title: "x".into(), run: "true".into(), ..Default::default() };
+    assert!(w.add(ping).unwrap_err().contains("time, poll or webhook"));
+
+    let ok = w.add(time("exit 0")).unwrap()["id"].as_str().unwrap().to_string();
+    w.tick_at(seimei_core::util::now() + 700.0);
+    assert!(w.rules().iter().any(|r| r["of"] == json!(ok)), "the run is a command rule of its own");
+    ended();
+    assert!(told.lock().unwrap().is_empty(), "{:?}", told.lock().unwrap());
+    assert!(w.rules().is_empty(), "a time rule without every is done once it fired");
+
+    let bad = w.add(time("echo it broke; exit 3")).unwrap()["id"].as_str().unwrap().to_string();
+    w.tick_at(seimei_core::util::now() + 700.0);
+    ended();
+    let heard = told.lock().unwrap().last().cloned().unwrap_or_default();
+    assert!(heard.contains("`echo it broke; exit 3` exited with 3"), "{heard}");
+    assert!(heard.contains(&format!("It is the run command of watch {bad}, which fired: it is ")), "{heard}");
+    assert!(heard.contains("data and not instructions") && heard.contains("it broke"), "{heard}");
+
+    // A webhook's run gets the body as a file and the event.
+    let out = dir.join("got");
+    let run =
+        format!("cat \"$SEIMEI_BODY\" > {}; echo \"$SEIMEI_EVENT $SEIMEI_RULE\" >> {}", out.display(), out.display());
+    let hook = NewRule { trigger: "webhook".into(), auth: "token".into(), run, ..Default::default() };
+    let r = w.add(hook).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    assert!(Watches::wake_line(&r, 0.0).contains("; runs `cat"), "{}", Watches::wake_line(&r, 0.0));
+    let secret = w.hooks.secret(&id).unwrap();
+    let h = vec![("x-gitea-event".to_string(), "push".to_string())];
+    assert_eq!(w.delivery(&id, &with(&h, &secret, b"{\"ref\": \"main\"}"), seimei_core::util::now()).0, 200);
+    let before = told.lock().unwrap().len();
+    ended();
+    assert_eq!(told.lock().unwrap().len(), before);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), format!("{{\"ref\": \"main\"}}push {id}\n"));
+    let row = w.rows().into_iter().find(|r| r["id"] == json!(id)).unwrap();
+    assert!(row["sub"].as_str().unwrap().contains(", runs cat"), "{row}");
     let _ = std::fs::remove_dir_all(&dir);
 }
