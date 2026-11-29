@@ -12,6 +12,7 @@ minisign-verify = "0.3.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "native-tls-vendored"] }
 seimei-core = { path = "../core" }
 seimei-plugin-browser = { path = "../../plugins/browser" }
+seimei-plugin-computer = { path = "../../plugins/computer" }
 seimei-plugin-desktop = { path = "../../plugins/desktop" }
 seimei-plugin-homeassistant = { path = "../../plugins/homeassistant" }
 seimei-plugin-music = { path = "../../plugins/music" }

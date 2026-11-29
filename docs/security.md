@@ -1,21 +1,25 @@
 # Security model
 
-Only a logged-in browser or a paired phone reaches seimei, besides webhook senders that hold their rule's secret, and its agents run as the user under their harness's own permissions. In bypass mode the cards limit mistakes, not a determined agent.
+Only a logged-in browser, a paired phone or a paired desktop app reaches seimei, besides webhook senders that hold their rule's secret, and its agents run as the user under their harness's own permissions. In bypass mode the cards limit mistakes, not a determined agent.
 
 ## Who can reach seimei
 
 seimei listens on 127.0.0.1 only, and serves only the Host names of its configured origin and localhost. Every route needs a session, except the login routes, the first-run check, the push stream, the page's service worker and webhook deliveries.
 
-The service worker is `/sw.js`, and it holds no data. There are two kinds of session:
+The service worker is `/sw.js`, and it holds no data. There are three kinds of session:
 
 - **Browsers:** a 30-day `__Host-` cookie after the password or a passkey. The cookie is Lax, HttpOnly and Secure.
-- **Phones:** a 12-hour bearer token after the phone signs a challenge with a key in its keystore. The fingerprint unlocks the key for each login. A phone without one uses its screen lock instead, and a device without a screen lock uses the key unguarded. The token lives only in the app's memory.
+- **Phones:** a 12-hour bearer token after the phone signs a challenge with a key in its secure hardware, the Android keystore or the iPhone's Secure Enclave. The fingerprint or Face ID unlocks the key for each login. An Android phone without a fingerprint uses its screen lock instead, and a device without a screen lock uses the key unguarded. On the iPhone, Face ID is a choice at pairing: without it, the key signs whenever the iPhone is unlocked. The token lives only in the app's memory, and locking the iPhone app ends the session on the server too.
+- **Desktop apps:** a 12-hour bearer token after the app signs a challenge with its device key. The key is a file in the app's local data folder, mode 0600 on macOS and Linux, so whoever can read the user's files on that computer can log in as it until it is unpaired.
+
+A desktop app only connects out: seimei never opens a connection to a computer. An unpair or `seimei lockdown` cuts the computer plugin's socket within 15 seconds, since seimei checks its login that often.
 
 POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB. A webhook delivery needs neither: it carries its own proof and reads at most 256 KB.
 
 - **Password:** scrypt with N=2^17, r=8 and p=1, checked one at a time. After 5 failures a global lockout starts, doubling up to 15 minutes. Passkeys and phones are not throttled, so a guesser cannot lock the owner out.
-- **New passkeys and phones:** adding one needs a browser login from the last 10 minutes, and a phone session cannot add either. Each addition sends an urgent push that names the device.
-- **Recovery:** `seimei lockdown` on the server ends every session, removes every passkey and unpairs every phone. `seimei passwd` ends every session too.
+- **New passkeys and phones:** adding one needs a browser login from the last 10 minutes, and a paired app's session cannot add either. Each addition sends an urgent push that names the device.
+- **Unpairing:** a browser login may unpair any phone or computer. A paired app may unpair only itself, with its token as a bearer header or as the page's cookie.
+- **Recovery:** `seimei lockdown` on the server ends every session, removes every passkey and unpairs every phone and computer. `seimei passwd` ends every session too.
 
 ### Webhooks
 
@@ -38,7 +42,7 @@ A side thread can only look things up: web search, web fetch, Read, Grep and Glo
 
 ### Denied paths
 
-No agent may read or edit seimei's own secrets in its data folder and the dev server's: `auth.json`, `unlock`, `push-vapid.pem`, `kitty-rc.conf`, `hooks.json`, `signing/`, `firebase/` and `secrets/`. These are always denied. `[approvals] deny_paths` in [config.md](config.md) adds paths of your own to them.
+No agent may read or edit seimei's own secrets in its data folder and the dev server's: `auth.json`, `unlock`, `push-vapid.pem`, `kitty-rc.conf`, `hooks.json`, `signing/`, `firebase/`, `apns/` and `secrets/`. These are always denied. `[approvals] deny_paths` in [config.md](config.md) adds paths of your own to them.
 
 - seimei turns each path into Claude Code `permissions.deny` rules for Read and Edit. They go into the settings it passes to the dispatcher and to each Claude Code shikigami.
 - These rules stop the file tools, not a Bash command that opens the file.
@@ -56,6 +60,8 @@ Some tools of seimei's ask the user themselves, whatever the permission mode. A 
 - The browser plugin closes a tab the user opened only after their card.
 - The desktop plugin closes a window seimei did not open, or ends the desktop session, only after the user's card.
 - The desktop plugin reads the user's clipboard only after their card, once per call.
+- The computer plugin runs a command on another computer only after the user's card, every time.
+- The computer plugin reads another computer's clipboard only after the user's card, once per call.
 - The homeassistant plugin calls a service on a lock, the alarm, a cover or a scene only after the user's card, and the same goes for anything that reaches one of them or an entity in `access`. Remote commands, scripts, automations, notifications, Home Assistant itself and services that are not everyday device control get a card too. [plugins.md](plugins.md#home-assistant) lists every case.
 - The proxmox plugin starts, reboots, shuts down or stops a guest, or takes a snapshot, only after the user's card. It never powers the guests seimei runs on, those in `own` or tagged `seimei`.
 - The pbs plugin verifies backups, collects garbage or deletes a backup only after the user's card. It never deletes a protected backup.
@@ -96,6 +102,19 @@ An agent that needs a token, password or key asks with the `secret` tool. The us
 - Settings lists each secret by name, label, time and device, with Delete. Nothing shows a value. Delete removes the file, but a plugin that read it at start keeps the value until seimei restarts, and nothing is revoked at the service. `secrets.json` in the data folder keeps those records, without the values.
 
 The limit: this keeps a secret out of the chat, the logs and the model's context, not out of the agents' reach. The agents run as the user, so a Bash command can still `cat` the file and print it. Claude Code's file tools are stopped by the denied paths, and in Ask mode a Claude Code command that reads it gets a card first, but in the other modes it runs. An ACP agent's or Codex's own permissions decide, so a dispatcher on one of them can read the file with its own file tool, with no card in any mode. If the user pastes a secret into the chat anyway, the dispatcher's prompt has it say that the secret is now in the chat history, offer the card instead, and suggest rotating it.
+
+### Other computers
+
+With the computer plugin on, the agent drives each connected computer as the user at its screen. Neither the denied paths nor the harness's permissions reach that computer, because a click or a typed key there is not a tool call the harness checks.
+
+- Screenshots and clipboard text leave the computer for seimei, and from there for the agent's model provider.
+- `run` needs the user's card every time, and also the app's Allow commands switch, which is off by default.
+- The input tools need no card. With control on, the agent can type a command into a terminal, or paste the clipboard and take a screenshot of it.
+- With the app's Allow control switch off, the app answers only the `computer` list. The app enforces its switches whatever seimei sends.
+- The stop key on any computer or on the server ends the dispatcher's turn and blocks input on every computer for a minute. A shikigami's turn goes on, and its input tools on the computers fail for that minute.
+- Only a paired app's bearer token opens the plugin's socket. A cookie session cannot, so a page on seimei's origin cannot pose as a computer.
+
+Text on a computer's screen is untrusted, like a web page.
 
 ### The audit log
 

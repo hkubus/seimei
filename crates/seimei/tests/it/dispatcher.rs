@@ -8,7 +8,7 @@ use std::time::Duration;
 use seimei_core::dispatcher;
 use seimei_core::events::EventLog;
 use seimei_core::plugins::Plugins;
-use seimei_core::push::{Fcm, Push, WebPush};
+use seimei_core::push::{Apns, Fcm, Push, WebPush};
 use serde_json::{Value, json};
 
 pub(crate) async fn until(secs: u64, f: impl Fn() -> bool) -> bool {
@@ -50,6 +50,7 @@ pub(crate) fn app_full(
         None,
         Fcm::new(state.join("nofcm.json")),
         WebPush::new(state.join("vapid.pem"), "http://localhost"),
+        Apns::new(state.join("noapns")),
     );
     let plugins =
         Arc::new(Plugins::load_at(&toml::Table::new(), state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));

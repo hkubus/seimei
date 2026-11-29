@@ -1,6 +1,6 @@
-//! Push against local fakes of Google's token and send endpoints and of a UnifiedPush server: the rules (who gets what, when), FCM's JWT and messages, and Web Push sends a phone can read.
+//! Push against local fakes of Google's token and send endpoints, of APNs and of a UnifiedPush server: the rules (who gets what, when), FCM's JWT and messages, APNs requests, and Web Push sends a phone can read.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,15 +8,16 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Version};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use openssl::hash::MessageDigest;
 use openssl::pkey::PKey;
 use openssl::rsa::Rsa;
 use seimei_core::auth::Auth;
 use seimei_core::events::EventLog;
-use seimei_core::push::{Fcm, Push, WebPush};
-use seimei_core::util::{b64url, b64url_decode};
+use seimei_core::push::{Apns, Data, Fcm, Push, WebPush};
+use seimei_core::util::{b64url, b64url_decode, now};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -25,6 +26,9 @@ struct Fake {
     sent: Mutex<Vec<(String, Value)>>,
     gone: Mutex<HashSet<String>>,
     up: Mutex<Vec<(String, HeaderMap, Bytes)>>,
+    apns: Mutex<Vec<(String, Version, HeaderMap, Bytes)>>,
+    /// An iPhone's token -> the status and reason APNs answers it with instead of 200.
+    apns_answers: Mutex<HashMap<String, (u16, &'static str)>>,
 }
 
 async fn token(State(f): State<Arc<Fake>>, body: String) -> axum::Json<Value> {
@@ -44,12 +48,29 @@ async fn up(State(f): State<Arc<Fake>>, Path(which): Path<String>, headers: Head
     if which == "old" { StatusCode::GONE } else { StatusCode::CREATED }
 }
 
+async fn apns(
+    State(f): State<Arc<Fake>>,
+    Path((base, token)): Path<(String, String)>,
+    version: Version,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    f.apns.lock().unwrap().push((format!("/apns/{base}/3/device/{token}"), version, headers, body));
+    match f.apns_answers.lock().unwrap().get(&token) {
+        Some((status, reason)) => {
+            (StatusCode::from_u16(*status).unwrap(), axum::Json(json!({"reason": reason}))).into_response()
+        }
+        None => StatusCode::OK.into_response(),
+    }
+}
+
 async fn fake() -> (Arc<Fake>, SocketAddr) {
     let f = Arc::new(Fake::default());
     let app = Router::new()
         .route("/token", post(token))
         .route("/v1/projects/qa/messages:send", post(send))
         .route("/up/{which}", post(up))
+        .route("/apns/{base}/3/device/{token}", post(apns))
         .with_state(f.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -75,17 +96,24 @@ fn service_account(d: &std::path::Path, addr: SocketAddr) -> (std::path::PathBuf
     (p, key)
 }
 
+fn p256() -> openssl::ec::EcGroup {
+    openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap()
+}
+
+/// A paired phone's id.
+fn pair(auth: &Auth, name: &str) -> String {
+    let public = b64url(
+        &PKey::from_ec_key(openssl::ec::EcKey::generate(&p256()).unwrap()).unwrap().public_key_to_der().unwrap(),
+    );
+    let (code, _) = auth.pair_code();
+    auth.claim(&code, name, &public).unwrap()
+}
+
 /// Two phones with Firebase tokens: (A's id, B's id).
 fn phones(auth: &Auth) -> (String, String) {
     let mut ids = vec![];
     for tok in ["tokA", "tokB"] {
-        let ec = openssl::ec::EcKey::generate(
-            &openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap(),
-        )
-        .unwrap();
-        let public = b64url(&PKey::from_ec_key(ec).unwrap().public_key_to_der().unwrap());
-        let (code, _) = auth.pair_code();
-        let dev = auth.claim(&code, tok, &public).unwrap();
+        let dev = pair(auth, tok);
         auth.set_push(&dev, Some(json!(tok)));
         ids.push(dev);
     }
@@ -120,7 +148,13 @@ async fn rules_who_gets_what_when() {
     let (a, _b) = phones(&auth);
     let mut fcm = Fcm::new(sa);
     fcm.base = format!("http://{addr}");
-    let p = Push::new(events.clone(), Some(auth.clone()), fcm, WebPush::new(d.join("vapid.pem"), "x"));
+    let p = Push::new(
+        events.clone(),
+        Some(auth.clone()),
+        fcm,
+        WebPush::new(d.join("vapid.pem"), "x"),
+        Apns::new(d.join("apns")),
+    );
     tokio::spawn(p.clone().run());
     settle().await;
 
@@ -147,6 +181,18 @@ async fn rules_who_gets_what_when() {
     // A title past 28 characters keeps the verb; the target leads the body
     assert_eq!(n["title"], "lapdog wants to edit");
     assert_eq!(n["body"], "~/Development/Projects/seimei/web/chat.js\na diff");
+    events.add(json!({"type": "approval", "aid": "a3", "who": "seimei", "action": "computer",
+                      "target": "run a command on desk", "detail": "rm -r build"}));
+    settle().await;
+    let out = took(&f);
+    assert_eq!(
+        (&out[0].1["title"], &out[0].1["body"]),
+        (&json!("seimei wants to run"), &json!("a command on desk\nrm -r build")),
+        "the body keeps the machine a command runs on"
+    );
+    events.add(json!({"type": "approval_done", "aid": "a3", "outcome": "denied"}));
+    settle().await;
+    took(&f);
     events.add(json!({"type": "approval_done", "aid": "a1", "outcome": "approved"}));
     settle().await;
     let out = took(&f);
@@ -376,6 +422,7 @@ async fn a_browser_gets_pushes_while_its_page_is_away() {
         Some(auth.clone()),
         Fcm::new(d.join("none.json")),
         WebPush::new(d.join("vapid.pem"), "x"),
+        Apns::new(d.join("apns")),
     );
     tokio::spawn(p.clone().run());
     settle().await;
@@ -408,5 +455,189 @@ async fn a_browser_gets_pushes_while_its_page_is_away() {
     p.test(&b);
     settle().await;
     assert!(auth.push_devices().is_empty(), "the gone subscription is dropped");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// Apple's key files for a made-up team in d/apns, and the key to check its JWTs with.
+fn apns_keys(d: &std::path::Path) -> openssl::ec::EcKey<openssl::pkey::Private> {
+    let key = openssl::ec::EcKey::generate(&p256()).unwrap();
+    std::fs::create_dir_all(d.join("apns")).unwrap();
+    std::fs::write(d.join("apns/key.p8"), PKey::from_ec_key(key.clone()).unwrap().private_key_to_pem_pkcs8().unwrap())
+        .unwrap();
+    let conf = json!({"team_id": "TEAM123456", "key_id": "KEY1234567", "topic": "com.example.seimei"});
+    std::fs::write(d.join("apns/apns.json"), conf.to_string()).unwrap();
+    key
+}
+
+/// An APNs sender whose production and sandbox endpoints are the fake.
+fn apns_at(d: &std::path::Path, addr: SocketAddr) -> Apns {
+    let mut a = Apns::new(d.join("apns"));
+    a.base = format!("http://{addr}/apns/prod");
+    a.sandbox = format!("http://{addr}/apns/sandbox");
+    a
+}
+
+fn msg(v: Value) -> Data {
+    let Value::Object(m) = v else { unreachable!() };
+    m
+}
+
+/// (path, the headers asked for, body) of the one request APNs got since the last call.
+fn took_apns(f: &Fake, keys: &[&str]) -> (String, Vec<String>, Value) {
+    let mut got = std::mem::take(&mut *f.apns.lock().unwrap());
+    assert_eq!(got.len(), 1);
+    let (path, version, headers, body) = got.remove(0);
+    assert_eq!(version, Version::HTTP_2, "APNs speaks only HTTP/2");
+    assert!(body.len() <= 4096);
+    let h = keys.iter().map(|k| headers[*k].to_str().unwrap().to_string()).collect();
+    (path, h, serde_json::from_slice(&body).unwrap())
+}
+
+const HEADERS: [&str; 4] = ["apns-push-type", "apns-priority", "apns-collapse-id", "apns-topic"];
+
+#[tokio::test]
+async fn apns_sends_what_ios_shows() {
+    let (f, addr) = fake().await;
+    let d = dir("apns");
+    let key = apns_keys(&d);
+    let a = apns_at(&d, addr);
+    let phone = json!({"apns": "ab01", "sandbox": false});
+    let with_aps = |m: &Data, aps: Value| {
+        let mut m = m.clone();
+        m.insert("aps".into(), aps);
+        Value::Object(m)
+    };
+
+    // A card: Allow and Deny on it, and it breaks through a Focus.
+    let card = msg(json!({"kind": "approval", "tag": "approval:a1", "group": "approvals", "alert": "1", "tab": "chat",
+                          "title": "seimei wants to run", "body": "ls", "aid": "a1", "perm": "1"}));
+    assert_eq!(a.send(&phone, &card, 600).await, "ok");
+    let t = now();
+    let (path, h, body) = took_apns(&f, &[&HEADERS[..], &["apns-expiration", "authorization"]].concat());
+    assert_eq!(path, "/apns/prod/3/device/ab01");
+    assert_eq!(h[..4], ["alert", "10", "approval:a1", "com.example.seimei"]);
+    assert!((h[4].parse::<f64>().unwrap() - (t + 600.0)).abs() < 5.0, "expires with the ttl: {}", h[4]);
+    let aps = json!({"alert": {"title": "seimei wants to run", "body": "ls"}, "thread-id": "approvals",
+                     "category": "approval", "sound": "default", "interruption-level": "time-sensitive"});
+    assert_eq!(body, with_aps(&card, aps));
+    let jwt = h[5].strip_prefix("bearer ").unwrap().to_string();
+
+    // A reply, to a development build: the sandbox, and Reply on it.
+    let reply = msg(json!({"kind": "ping", "tag": "reply", "title": "seimei replied", "body": "the build is green",
+                           "alert": "1", "event": "42", "tab": "chat"}));
+    assert_eq!(a.send(&json!({"apns": "ab02", "sandbox": true}), &reply, 3600).await, "ok");
+    let (path, h, body) = took_apns(&f, &[&HEADERS[..], &["authorization"]].concat());
+    assert_eq!(path, "/apns/sandbox/3/device/ab02");
+    assert_eq!(h[..4], ["alert", "10", "reply", "com.example.seimei"]);
+    let aps = json!({"alert": {"title": "seimei replied", "body": "the build is green"}, "thread-id": "ping",
+                     "category": "reply", "sound": "default", "interruption-level": "active"});
+    assert_eq!(body, with_aps(&reply, aps));
+    assert_eq!(h[4], format!("bearer {jwt}"), "one JWT for every send");
+
+    // A quiet ping: no sound, no buzz, low priority.
+    let quiet =
+        msg(json!({"kind": "quiet", "tag": "quiet", "title": "backup done", "body": "", "alert": "0", "tab": "chat"}));
+    assert_eq!(a.send(&phone, &quiet, 3600).await, "ok");
+    let (_, h, body) = took_apns(&f, &HEADERS);
+    assert_eq!(h[..3], ["alert", "5", "quiet"]);
+    let aps =
+        json!({"alert": {"title": "backup done", "body": ""}, "thread-id": "quiet", "interruption-level": "passive"});
+    assert_eq!(body, with_aps(&quiet, aps));
+
+    // A take-back shows nothing: it wakes the app to remove the card's notification.
+    let back = msg(json!({"kind": "approval", "tag": "approval:a1", "cancel": "1"}));
+    assert_eq!(a.send(&phone, &back, 3600).await, "ok");
+    let (_, h, body) = took_apns(&f, &HEADERS);
+    assert_eq!(h[..3], ["background", "5", "approval:a1"]);
+    assert_eq!(body, json!({"aps": {"content-available": 1}, "kind": "approval", "tag": "approval:a1", "cancel": "1"}));
+
+    // A collapse id holds 64 bytes: a longer tag, or one that is not plain ASCII, goes as its hash.
+    for tag in [format!("k:{}", "x".repeat(70)), "k:nightly build".into(), "k:ビルド".into()] {
+        let ping = msg(json!({"kind": "ping", "tag": tag, "title": "t", "body": "b", "alert": "1"}));
+        assert_eq!(a.send(&phone, &ping, 60).await, "ok");
+        let (_, h, _) = took_apns(&f, &HEADERS);
+        let hash: String = b64url(&openssl::sha::sha256(tag.as_bytes())).chars().take(32).collect();
+        assert_eq!(h[2], hash, "{tag}");
+    }
+
+    // A long body in a wide script is cut to fit the 4096 bytes, the same in both places.
+    let long = msg(json!({"kind": "ping", "tag": "ping", "title": "t", "body": "😀".repeat(900), "alert": "1"}));
+    assert_eq!(a.send(&phone, &long, 60).await, "ok");
+    let (_, _, body) = took_apns(&f, &[]);
+    assert!(body["body"].as_str().unwrap().ends_with('…'));
+    assert_eq!(body["aps"]["alert"]["body"], body["body"]);
+
+    // The JWT is Apple's provider token, signed with the .p8 key.
+    let parts: Vec<&str> = jwt.split('.').collect();
+    let part = |i: usize| serde_json::from_slice::<Value>(&b64url_decode(parts[i]).unwrap()).unwrap();
+    assert_eq!(part(0), json!({"alg": "ES256", "kid": "KEY1234567"}));
+    assert_eq!(part(1)["iss"], "TEAM123456");
+    assert!((part(1)["iat"].as_f64().unwrap() - t).abs() < 60.0);
+    let sig = b64url_decode(parts[2]).unwrap();
+    let sig = openssl::ecdsa::EcdsaSig::from_private_components(
+        openssl::bn::BigNum::from_slice(&sig[..32]).unwrap(),
+        openssl::bn::BigNum::from_slice(&sig[32..]).unwrap(),
+    )
+    .unwrap();
+    assert!(sig.verify(&openssl::sha::sha256(format!("{}.{}", parts[0], parts[1]).as_bytes()), &key).unwrap());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apns_drops_only_tokens_apple_no_longer_takes() {
+    let (f, addr) = fake().await;
+    let d = dir("apns-gone");
+    apns_keys(&d);
+    let a = apns_at(&d, addr);
+    let ping = msg(json!({"kind": "ping", "tag": "ping", "title": "t", "body": "b", "alert": "1"}));
+    let answers = [
+        (410, "Unregistered", "gone"),
+        (400, "BadDeviceToken", "gone"),
+        (400, "Unregistered", "gone"),
+        (400, "DeviceTokenNotForTopic", "gone"),
+        (400, "BadCollapseId", "error"),
+        (403, "ExpiredProviderToken", "error"),
+        (429, "TooManyRequests", "error"),
+        (500, "InternalServerError", "error"),
+    ];
+    for (i, (status, reason, out)) in answers.into_iter().enumerate() {
+        let token = format!("cd{i:02}");
+        f.apns_answers.lock().unwrap().insert(token.clone(), (status, reason));
+        assert_eq!(a.send(&json!({"apns": token, "sandbox": false}), &ping, 60).await, out, "{status} {reason}");
+    }
+    f.apns.lock().unwrap().clear();
+    assert!(a.ready());
+    std::fs::remove_file(d.join("apns/apns.json")).unwrap();
+    assert!(!a.ready(), "both files are needed");
+    apns_keys(&d);
+
+    // Through Push: an iPhone gets the card and its take-back, and a token Apple dropped ends the registration.
+    let events = Arc::new(EventLog::open(&d.join("e.jsonl")).unwrap());
+    let auth = Arc::new(Auth::new(&d, "http://localhost:8417"));
+    let iphone = pair(&auth, "iPhone");
+    auth.set_push(&iphone, Some(json!({"apns": "ef01", "sandbox": false})));
+    let p = Push::new(
+        events.clone(),
+        Some(auth.clone()),
+        Fcm::new(d.join("none.json")),
+        WebPush::new(d.join("vapid.pem"), "x"),
+        apns_at(&d, addr),
+    );
+    assert!(p.can_send(&json!({"apns": "ef01"})));
+    tokio::spawn(p.clone().run());
+    settle().await;
+    events
+        .add(json!({"type": "approval", "aid": "a1", "who": "seimei", "action": "command", "target": "run a command",
+                      "detail": "ls"}));
+    settle().await;
+    let (path, h, body) = took_apns(&f, &HEADERS);
+    assert_eq!((path.as_str(), h[0].as_str()), ("/apns/prod/3/device/ef01", "alert"));
+    assert_eq!((&body["aid"], &body["aps"]["category"]), (&json!("a1"), &json!("approval")));
+    f.apns_answers.lock().unwrap().insert("ef01".into(), (410, "Unregistered"));
+    events.add(json!({"type": "approval_done", "aid": "a1", "outcome": "approved"}));
+    settle().await;
+    let (_, h, _) = took_apns(&f, &HEADERS);
+    assert_eq!(h[..2], ["background", "5"]);
+    assert!(auth.push_devices().is_empty(), "the dropped token is dropped here too");
     std::fs::remove_dir_all(&d).unwrap();
 }

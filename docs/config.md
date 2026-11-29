@@ -117,6 +117,7 @@ Notes on the keys:
 - `[sessions] terminal` opens a session the user takes over, as with "Open on server". It is a command line such as `foot -D {cwd} --title {title}`, and the session's command follows it. The default is `$TERMINAL`'s, else the first one installed of kitty, foot, alacritty, ghostty, wezterm, gnome-terminal, konsole and xfce4-terminal.
 - `[approvals]` takes Claude Code's mode names, see [Permission modes](#permission-modes).
 - `deny_paths` takes absolute paths or paths under `~`, with a trailing `/` for a folder. seimei's own secrets, which [security.md](security.md) lists, are always denied, and the list adds to them. Claude Code sessions get them all as Read and Edit deny rules.
+- `[plugins] enabled` takes the built-in plugins `desktop`, `browser`, `computer`, `music`, `queue`, `watch`, `homeassistant`, `proxmox`, `pbs` and `uptimekuma`, and the names of external servers. `computer` drives other computers through the seimei desktop app, see [plugins.md](plugins.md#other-computers).
 - `[plugins.<name>]` tables configure each plugin, see [plugins.md](plugins.md).
 - `[plugins.homeassistant] access` takes entity ids. A service on one of them, or on a group that holds one, waits for the user's card.
 - `fingerprint` in `[plugins.proxmox]` and `[plugins.pbs]` takes the fingerprint as Proxmox shows it, `AB:CD:...:EF`, in either case and with or without the colons. Without it, only a certificate a trusted CA signed for the url's host passes.
@@ -158,10 +159,10 @@ seimei version
 seimei --dev [--no-login]    local testing on port + 1 with its own state in ~/.local/share/seimei/dev
 seimei passwd [--keep-sessions]   set the password; ends every session unless --keep-sessions
 seimei passkeys [--clear]    list or remove passkeys
-seimei pair                  a pairing code for the app
-seimei devices [--revoke ID] list or unpair phones
+seimei pair                  a pairing code for the phone or desktop app
+seimei devices [--revoke ID] list or unpair phones and computers
 seimei logout-all            end every session
-seimei lockdown              end every session, remove every passkey, unpair every phone
+seimei lockdown              end every session, remove every passkey, unpair every phone and computer
 seimei screen-password [--clear]  the screen lock password the desktop plugin types
 seimei mcp                   an MCP server for your own sessions: show_image and send_file to the chat
 ```
@@ -191,6 +192,23 @@ include ~/.local/share/seimei/kitty-rc.conf
 ```
 
 Without the bridge, seimei's server writes a message from the page to the session's Claude Code inbox, as SendMessage would. A session in another permission mode than the dispatcher's holds it until you allow it in its terminal. The session's questions are then answered on the server.
+
+## Notification keys
+
+seimei pushes to the iPhone app, and to an Android build with Firebase, only with the push service's key in its data folder, `~/.local/share/seimei`. No config key names these files.
+
+| file | what |
+|---|---|
+| `apns/key.p8` | the APNs auth key, as Apple gives it |
+| `apns/apns.json` | the team, the key and the iPhone app it sends to |
+| `firebase/service-account.json` | the Firebase service account, see [install.md](install.md#your-own-build-with-firebase-fcm) |
+
+- `apns.json` is `{"team_id": "...", "key_id": "...", "topic": "..."}`, where `topic` is the app's bundle id.
+- The APNs key is made in the Apple Developer account under Certificates, Identifiers & Profiles, then Keys, with Apple Push Notifications service (APNs) on. The Key ID is shown with the key and the Team ID under Membership.
+- `chmod 600` the key files. The default `deny_paths` holds `apns/` and `firebase/`.
+- A development build of the iPhone app registers with Apple's sandbox, and seimei sends to it there.
+- Without both `apns/` files, iPhones get no pushes.
+- Apple and Google see the title and body of each push they carry. Web Push encrypts them for the phone.
 
 ## Environment
 

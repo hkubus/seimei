@@ -1147,7 +1147,11 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
             vm.sessions.firstOrNull { it.str("name").isNotEmpty() && it.str("name") in words }
                 ?.let { s -> "session ${s.str("name")}" + s.str("project").let { if (it.isEmpty()) "" else " · $it" } }
         }
-        else -> if (a.action == "desktop") "a desktop action" else null
+        else -> when (a.action) {
+            "desktop" -> "a desktop action"
+            "computer" -> "a computer action"
+            else -> null
+        }
     }
     val (bg, fg) = when (a.outcome) {
         null -> cs.primaryContainer to cs.onPrimaryContainer

@@ -10,7 +10,7 @@ use seimei_core::approvals::Approvals;
 use seimei_core::audit::Audit;
 use seimei_core::events::EventLog;
 use seimei_core::plugins::Plugins;
-use seimei_core::push::{Fcm, Push, WebPush};
+use seimei_core::push::{Apns, Fcm, Push, WebPush};
 use seimei_core::tasks::Board;
 use seimei_core::usage::Usage;
 use seimei_core::watches::Watches;
@@ -136,8 +136,13 @@ async fn acp_own_tools() {
     );
 
     // after_reboot: a note seimei hears after the next reboot, marked as this shikigami's.
-    let push =
-        Push::new(events.clone(), None, Fcm::new(state.join("fcm.json")), WebPush::new(state.join("v.pem"), "x"));
+    let push = Push::new(
+        events.clone(),
+        None,
+        Fcm::new(state.join("fcm.json")),
+        WebPush::new(state.join("v.pem"), "x"),
+        Apns::new(state.join("apns")),
+    );
     let watches = Arc::new(Watches::new(&state.join("watches.json"), push, Box::new(|_| {})));
     let _ = pool.watches.set(watches.clone());
     w.send("!call shikigami after_reboot {\"note\": \"rerun the GPU checks\"}", None, vec![]).await.unwrap();

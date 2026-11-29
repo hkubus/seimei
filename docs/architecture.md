@@ -1,21 +1,21 @@
 # Architecture
 
-seimei is one Rust binary that runs a permanent Claude Code session, the dispatcher, with worker sessions, the shikigami, next to it. The web page and the Android app reach it over HTTPS in front of its port on 127.0.0.1, see [reach.md](reach.md).
+seimei is one Rust binary that runs a permanent Claude Code session, the dispatcher, with worker sessions, the shikigami, next to it. The web page, the Android and iPhone apps and the desktop app reach it over HTTPS in front of its port on 127.0.0.1, see [reach.md](reach.md).
 
 ```
 phone app / web page ──https──> proxy ──> 127.0.0.1:8417  seimei
                                                │
             ┌──────────────────────────────────┼──────────────────────────────┐
             │ server (HTTP, SSE, the web page) │ events.rs (append-only log)  │
-            │ auth.rs (password, passkeys,     │ push.rs (FCM, Web Push,      │
-            │   paired phones)                 │   background stream)         │
+            │ auth.rs (password, passkeys,     │ push.rs (FCM, APNs, Web      │
+            │   paired phones and computers)   │   Push, background stream)   │
             ├──────────────────────────────────┴──────────────────────────────┤
             │ dispatcher.rs: one session on Claude Code, ACP or Codex         │
             │ workers/:      the shikigami (Claude Code, ACP or Codex)        │
             │ audit.rs:      every tool call, from the harness's events       │
             │ permissions.rs: Claude Code's permission prompts become cards   │
             │ sessions.rs / adopt.rs: the user's own Claude Code sessions     │
-            │ plugins/: desktop, browser, music, queue, watch,                │
+            │ plugins/: desktop, browser, computer, music, queue, watch,      │
             │   homeassistant, proxmox, pbs, uptimekuma (MCP)                 │
             └─────────────────────────────────────────────────────────────────┘
                            │ stream-json over stdio (crates/proto)
@@ -27,7 +27,7 @@ The workspace has five parts:
 
 - `crates/proto`: the clients for Claude Code's stream-json protocol, ACP and Codex.
 - `crates/core`: state, sessions, the audit log, push and the plugin host.
-- `plugins/*`: one crate per built-in plugin, for desktop, browser, music, queue, watch, homeassistant, proxmox, pbs and uptimekuma.
+- `plugins/*`: one crate per built-in plugin, for desktop, browser, computer, music, queue, watch, homeassistant, proxmox, pbs and uptimekuma.
 - `crates/server`: the HTTP routes. The web page in `web/` is built into the binary.
 - `crates/seimei`: the binary, with serve, setup, update and the account commands.
 
@@ -107,9 +107,10 @@ Everything the page shows is an event in `events.jsonl` in the state folder. Cli
 
 Event ids are dense. They start from 1, or from the old last id after the log is cleared. Transient events, `events.flash`, are sent but never stored. The server sends a data ping every 15 seconds, and a client that hears nothing for 40 seconds shows "away". This matters because a suspended server never closes the socket.
 
-Push goes to phones only while they are away, so the server holds pushes while the app is open. There are three ways to deliver:
+Push goes to phones only while they are away, so the server holds pushes while the app is open. There are four ways to deliver:
 
 - FCM, for builds with a Firebase config.
+- APNs, for the iPhone app. iOS shows the notification from the `aps` part, and a take-back is a background push the app acts on.
 - Web Push (RFC 8291) through a UnifiedPush distributor.
 - seimei's own background stream, when the phone has neither.
 
@@ -245,6 +246,7 @@ Dictation, voice and plugins:
 - `crates/core/src/plugins/mod.rs`: the host, with the `Builtin` trait, `Factory`, enabling, the plugin socket and prompt sections. It also serves a session's own tools over stdio for agents that cannot take them in-process: `seimei plugin shikigami` and `seimei plugin seimei`.
 - `crates/core/src/plugins/link.rs`: a connector's socket.
 - `plugins/<name>`: a built-in plugin's crate. `src/lib.rs` exports its `PLUGIN: Factory`, next to `plugin.toml`, `prompt.md`, `tools.json`, tests and connector.
+- `plugins/computer`: the user's other computers, through each desktop app's connection. The server hands a paired app's `GET /api/plugins/{name}/ws` socket to that plugin's `attach` as a `Peer`, and checks the app's login on it every 15 seconds.
 - `plugins/template`: a user plugin in Python to copy, with no build.
 
 The binary, the server and the clients:
@@ -253,6 +255,8 @@ The binary, the server and the clients:
 - `crates/seimei/src`: `main.rs` for startup and the account commands, `lib.rs` for the list of built-in plugins, `setup.rs` and `update.rs`.
 - `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. `md.js` renders replies, `chart.js` draws their charts and `tex.js` their maths. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
 - `android/`: the app, with the same screens in Compose. `Dictate.kt` is the mic. `shared/` holds what the phone and the watch both use: `Markdown.kt` reads replies, `Chart.kt` checks their charts and `Tex.kt` writes their maths. The phone's `Charts.kt` draws the charts.
+- `desktop/`: the desktop app in Tauri, a workspace of its own. It pairs like a phone, shows the web page, and answers the computer plugin's requests.
+- `ios/`: the native iPhone app in SwiftUI. It pairs with a Secure Enclave key, renders chat, trajectory, cards, shikigami, side threads, tasks, search, usage, watches, and settings natively, and takes APNs notifications with actions. `ios/SeimeiKit` is its protocol code, a Swift package with tests that also run on Linux.
 
 ## Tests
 

@@ -719,7 +719,7 @@ fn config_names_what_is_missing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_watch_tells_a_restart_once_per_boot_and_a_guest_that_should_be_up() {
     use seimei_core::events::EventLog;
-    use seimei_core::push::{Fcm, Push, WebPush};
+    use seimei_core::push::{Apns, Fcm, Push, WebPush};
     use seimei_core::watches::Watches;
 
     let (c, k) = self_signed();
@@ -741,7 +741,13 @@ async fn the_watch_tells_a_restart_once_per_boot_and_a_guest_that_should_be_up()
     ]);
     std::fs::write(dir.join("watches.json"), rules.to_string()).unwrap();
     let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let push = Push::new(
+        events,
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
     let told = Arc::new(Mutex::new(vec![]));
     let t = told.clone();
     let watches =

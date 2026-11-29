@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use seimei_core::events::EventLog;
 use seimei_core::hooks::Delivery;
-use seimei_core::push::{Fcm, Push, WebPush};
+use seimei_core::push::{Apns, Fcm, Push, WebPush};
 use seimei_core::watches::{NewRule, TRIGGERS, Watches};
 use serde_json::{Value, json};
 
@@ -19,7 +19,13 @@ fn watch_cases() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("watches.json"), doc["start"].to_string()).unwrap();
     let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let push = Push::new(
+        events,
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
     let told = Arc::new(Mutex::new(Vec::<String>::new()));
     let t = told.clone();
     let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
@@ -138,7 +144,13 @@ fn a_command_outlives_a_restart_and_remove_stops_it() {
     let dir = std::env::temp_dir().join(format!("seimei-watchcmd-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let push = Push::new(
+        events,
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
     let told = Arc::new(Mutex::new(Vec::<String>::new()));
     let watches = |told: &Arc<Mutex<Vec<String>>>| {
         let t = told.clone();
@@ -197,7 +209,13 @@ fn a_plugin_trigger_tells_what_fired_it_fenced() {
     let rules = json!([rule("w1", "kuma_down"), rule("w2", "shikigami_done")]);
     std::fs::write(dir.join("watches.json"), rules.to_string()).unwrap();
     let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let push = Push::new(
+        events,
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
     let told = Arc::new(Mutex::new(Vec::<String>::new()));
     let t = told.clone();
     let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
@@ -229,7 +247,13 @@ fn a_webhook_takes_each_delivery_once_and_the_dispatcher_hears_only_its_fields()
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let push = Push::new(
+        events,
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
     let told = Arc::new(Mutex::new(Vec::<String>::new()));
     let t = told.clone();
     let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
@@ -309,7 +333,13 @@ fn deliveries_at_once_fire_once() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let push = Push::new(
+        events,
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
     let told = Arc::new(Mutex::new(Vec::<String>::new()));
     let t = told.clone();
     let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
@@ -341,7 +371,13 @@ fn all_done_fires_once_when_every_listed_shikigami_ended() {
     let dir = std::env::temp_dir().join(format!("seimei-alldone-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let push = Push::new(
+        events,
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
     let told = Arc::new(Mutex::new(Vec::<String>::new()));
     let t = told.clone();
     let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
@@ -416,6 +452,7 @@ fn all_done_fires_once_when_every_listed_shikigami_ended() {
         None,
         Fcm::new(dir.join("fcm.json")),
         WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
     );
     let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
     w.handle(&list(&[("i1", "alpha", "done")]));
@@ -445,6 +482,7 @@ async fn session_asks_reads_bool_question_and_ask_text() {
         None,
         Fcm::new(dir.join("fcm.json")),
         WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
     );
     let told: Arc<Mutex<Vec<String>>> = Arc::default();
     let t = told.clone();
@@ -495,6 +533,7 @@ fn shikigami_all_done_observes_released_and_add_race() {
         None,
         Fcm::new(dir.join("fcm.json")),
         WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
     );
     let states: Arc<Mutex<std::collections::HashMap<String, String>>> = Arc::default();
     states.lock().unwrap().insert("i1".into(), "running".into());

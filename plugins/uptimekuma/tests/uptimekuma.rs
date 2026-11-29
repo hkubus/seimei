@@ -842,7 +842,7 @@ async fn the_login_and_errors_that_hold_no_secret() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_watch_tells_a_monitor_down_once_per_outage() {
     use seimei_core::events::EventLog;
-    use seimei_core::push::{Fcm, Push, WebPush};
+    use seimei_core::push::{Apns, Fcm, Push, WebPush};
     use seimei_core::watches::Watches;
 
     let fake = Fake::start(None).await;
@@ -855,7 +855,13 @@ async fn the_watch_tells_a_monitor_down_once_per_outage() {
     };
     std::fs::write(dir.join("watches.json"), json!([rule("w1", "*"), rule("w2", "nas ssh")]).to_string()).unwrap();
     let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let push = Push::new(
+        events,
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
     let told = Arc::new(Mutex::new(vec![]));
     let t = told.clone();
     let watches =

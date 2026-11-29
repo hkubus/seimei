@@ -1,0 +1,497 @@
+//! The computer plugin: the user's other computers through the seimei desktop app, which connects to GET /api/plugins/computer/ws with its device login.
+//! Its tools run inside seimei, which holds each computer's connection; `seimei plugin computer` forwards each call.
+//! run and clipboard_read need the user's card each time. The app enforces its own switches and stop key whatever seimei sends.
+//!
+//! Frames are JSON text: {"id", "op", "args"} to the app and {"id", "ok", "result" | "error"} back, {"event": "halt"} out and {"event": "stop"} in.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use seimei_core::approvals::DETAIL;
+use seimei_core::files::{Files, sniff};
+use seimei_core::plugins::{Builtin, Factory, Fut, Host, Peer, Session, int, shot_file, strip};
+use seimei_core::tools::text;
+use seimei_core::util::{as_text, b64, b64_decode, chars, flag, now};
+
+/// What the input tools say while the stop key holds them back, and what the dispatcher hears.
+pub const BLOCKED: &str = "Computer input is blocked for a minute: do not drive the computers again until they say so.";
+pub const NONE: &str =
+    "No computer is connected. Install the seimei desktop app on one and pair it with a code from `seimei pair`.";
+/// The tools that drive a computer: the stop key blocks them.
+const INPUT: [&str; 8] = ["click", "drag", "scroll", "type_text", "press_keys", "clipboard_write", "open_url", "run"];
+/// run's text is cut to this many characters.
+const RUN_MAX: usize = 30000;
+
+pub const PLUGIN: Factory = Factory {
+    name: "computer",
+    what: "other computers through the seimei desktop app: screen, mouse, keyboard, windows, clipboard, commands",
+    needs: "the seimei desktop app, paired, on each computer",
+    // What it needs is on the other computers, not here.
+    found: || false,
+    manifest: include_str!("../plugin.toml"),
+    prompt: include_str!("../prompt.md"),
+    spec: include_str!("../tools.json"),
+    hosted: true,
+    make: |_, state| Ok(Arc::new(Computer::new(state))),
+};
+
+type Pending = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
+
+/// A connected computer.
+struct Machine {
+    name: String,
+    /// Which connection this is: the reader of an older one leaves it alone.
+    conn: u64,
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    /// Calls waiting for their reply: dropping one fails it as gone away.
+    pending: Pending,
+}
+
+/// The computer a call goes to.
+struct Target {
+    device: String,
+    name: String,
+}
+
+pub struct Computer {
+    state: PathBuf,
+    host: OnceLock<Arc<Host>>,
+    /// By device id: a newer connection of a device replaces its older one.
+    machines: Mutex<HashMap<String, Machine>>,
+    conns: AtomicU64,
+    ids: AtomicU64,
+    /// The stop key: the input tools refuse until then.
+    halted_until: Mutex<f64>,
+}
+
+impl Builtin for Computer {
+    fn call<'a>(&'a self, tool: &'a str, args: &'a Value, session: &'a dyn Session) -> Fut<'a, Value> {
+        Box::pin(Computer::call(self, tool, args, session))
+    }
+
+    /// Its stop key and its pictures in the chat go through seimei.
+    fn start(self: Arc<Self>, host: Arc<Host>) {
+        let _ = self.host.set(host);
+    }
+
+    fn halt(&self) -> String {
+        Computer::halt(self)
+    }
+
+    fn attach(self: Arc<Self>, peer: Peer) -> Result<(), String> {
+        self.connect(peer);
+        Ok(())
+    }
+}
+
+/// One computer in the computer tool's list, from its app's about.
+pub fn about_text(name: &str, r: &Value) -> String {
+    let on = |k: &str| if r[k] == true { "on" } else { "off" };
+    let (os, version) = (as_text(&r["os"]), as_text(&r["version"]));
+    let mut out = format!("{name}: {os}, seimei app {version}, control {}, commands {}", on("control"), on("commands"));
+    for s in r["screens"].as_array().into_iter().flatten() {
+        let primary = if s["primary"] == true { " (primary)" } else { "" };
+        let (id, label, w, h) = (as_text(&s["id"]), as_text(&s["name"]), as_text(&s["width"]), as_text(&s["height"]));
+        out += &format!("\n  screen {id} \"{label}\" {w}x{h}{primary}");
+    }
+    out
+}
+
+/// The windows tool's text: one line per window, its bounds in pixels of its screen's full screenshot.
+pub fn windows_text(r: &Value) -> String {
+    let ws = r.as_array().map_or(&[][..], |v| v);
+    if ws.is_empty() {
+        return "No windows.".into();
+    }
+    let line = |w: &Value| {
+        let s = |k: &str| as_text(&w[k]);
+        let mut l = format!(
+            "{} {} \"{}\" screen {} at {},{} {}x{}",
+            s("id"),
+            s("app"),
+            s("title"),
+            s("screen"),
+            s("x"),
+            s("y"),
+            s("width"),
+            s("height")
+        );
+        if w["focused"] == true {
+            l += " focused";
+        }
+        if w["minimized"] == true {
+            l += " minimized";
+        }
+        l
+    };
+    ws.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// run's text: how the command ended, then its output, cut to RUN_MAX characters in all.
+pub fn run_text(r: &Value, timeout: i64) -> String {
+    let mut out = if r["timed_out"] == true {
+        format!("timed out after {timeout} s")
+    } else if r["code"].is_null() {
+        "ended by a signal".into()
+    } else {
+        format!("exit {}", as_text(&r["code"]))
+    };
+    for k in ["stdout", "stderr"] {
+        let s = as_text(&r[k]);
+        let s = s.trim_end_matches(['\n', '\r']);
+        if !s.is_empty() {
+            out += &format!("\n[{k}]\n{s}");
+        }
+    }
+    if out.chars().count() > RUN_MAX {
+        return chars(&out, RUN_MAX) + &format!("\n[Cut: the output is longer than {RUN_MAX} characters.]");
+    }
+    out
+}
+
+/// A required number, kept as given; a string that reads as one counts.
+fn number(a: &Value, k: &str) -> Result<Value, String> {
+    let bad = || format!("{k} must be a number");
+    match &a[k] {
+        Value::Number(_) => Ok(a[k].clone()),
+        Value::String(s) => match (strip(s).parse::<i64>(), strip(s).parse::<f64>()) {
+            (Ok(i), _) => Ok(json!(i)),
+            (_, Ok(f)) if f.is_finite() => Ok(json!(f)),
+            _ => Err(bad()),
+        },
+        Value::Null => Err(format!("{k} is missing")),
+        _ => Err(bad()),
+    }
+}
+
+/// An op's args: these numbers, all required, and the screen when one is given.
+fn point(a: &Value, keys: &[&str]) -> Result<Value, String> {
+    let mut out = json!({});
+    if !a["screen"].is_null() {
+        out["screen"] = json!(int(&a["screen"])?);
+    }
+    for k in keys {
+        out[*k] = number(a, k)?;
+    }
+    Ok(out)
+}
+
+fn button(a: &Value) -> Result<Value, String> {
+    let b = if a["button"].is_null() { "left".into() } else { as_text(&a["button"]) };
+    if !["left", "right", "middle"].contains(&b.as_str()) {
+        return Err("button is left, right or middle".into());
+    }
+    Ok(json!(b))
+}
+
+/// A required string argument.
+fn string(a: &Value, k: &str) -> Result<String, String> {
+    a[k].as_str().map(String::from).ok_or_else(|| format!("{k} is missing"))
+}
+
+impl Computer {
+    /// The plugin, with nothing connected yet; screenshots go to state/shots and shown ones to state/files.
+    pub fn new(state: &Path) -> Computer {
+        Computer {
+            state: state.into(),
+            host: OnceLock::new(),
+            machines: Mutex::default(),
+            conns: AtomicU64::new(0),
+            ids: AtomicU64::new(0),
+            halted_until: Mutex::new(0.0),
+        }
+    }
+
+    /// A computer's app connected. It replaces an older connection of the same device, whose calls then fail.
+    pub fn connect(self: Arc<Self>, peer: Peer) {
+        let Peer { device, name, tx, mut rx } = peer;
+        let conn = self.conns.fetch_add(1, Ordering::Relaxed) + 1;
+        let m = Machine { name: name.clone(), conn, tx, pending: Pending::new() };
+        self.machines.lock().unwrap().insert(device.clone(), m);
+        eprintln!("seimei: computer {name} connected");
+        tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                self.read(&device, conn, &name, &line);
+            }
+            let mut machines = self.machines.lock().unwrap();
+            if machines.get(&device).is_some_and(|m| m.conn == conn) {
+                machines.remove(&device);
+            }
+            drop(machines);
+            eprintln!("seimei: computer {name} disconnected");
+        });
+    }
+
+    /// One message from a computer's app: a reply to a call, or its stop key.
+    fn read(&self, device: &str, conn: u64, name: &str, line: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(line) else { return };
+        if msg["event"] == "stop" {
+            if let Some(h) = self.host.get() {
+                (h.stop)(&format!("on {name}"));
+            }
+            return;
+        }
+        let Some(id) = msg["id"].as_u64() else { return };
+        let waiting = {
+            let mut machines = self.machines.lock().unwrap();
+            machines.get_mut(device).filter(|m| m.conn == conn).and_then(|m| m.pending.remove(&id))
+        };
+        let Some(tx) = waiting else { return };
+        let _ = tx.send(if msg["ok"] == true {
+            Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+        } else {
+            Err(msg
+                .get("error")
+                .filter(|e| !e.is_null())
+                .map_or("failed".into(), |e| e.as_str().map_or(e.to_string(), String::from)))
+        });
+    }
+
+    /// The stop key: no input on any computer for a minute, and each app blocks its own input too.
+    /// The dispatcher's line, "" with no computer connected.
+    pub fn halt(&self) -> String {
+        *self.halted_until.lock().unwrap() = now() + 60.0;
+        let machines = self.machines.lock().unwrap();
+        for m in machines.values() {
+            let _ = m.tx.send(json!({"event": "halt"}).to_string());
+        }
+        if machines.is_empty() { String::new() } else { BLOCKED.into() }
+    }
+
+    /// The connected computers, by name.
+    fn all(&self) -> Vec<Target> {
+        let machines = self.machines.lock().unwrap();
+        let mut all: Vec<Target> =
+            machines.iter().map(|(d, m)| Target { device: d.clone(), name: m.name.clone() }).collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all
+    }
+
+    /// The computer a call names in machine, or the only one connected.
+    fn pick(&self, a: &Value) -> Result<Target, String> {
+        let mut all = self.all();
+        let names = all.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ");
+        let want = strip(&as_text(&a["machine"])).to_lowercase();
+        if all.is_empty() {
+            return Err(NONE.into());
+        }
+        if !want.is_empty() {
+            let mut found: Vec<Target> = all.into_iter().filter(|t| t.name.to_lowercase() == want).collect();
+            // Pairing keeps any name: a card "on laptop" must not stand for either of two.
+            if found.len() > 1 {
+                return Err(format!(
+                    "Several computers are named {}: unpair one in its seimei tray menu and pair it again under another name.",
+                    found[0].name
+                ));
+            }
+            return found
+                .pop()
+                .ok_or(format!("No computer named {} is connected; connected: {names}.", as_text(&a["machine"])));
+        }
+        if all.len() > 1 {
+            return Err(format!("Several computers are connected ({names}): name one with machine."));
+        }
+        Ok(all.remove(0))
+    }
+
+    /// One request to a computer's app: its result, or the error to show.
+    async fn ask(&self, t: &Target, op: &str, timeout: u64, args: Value) -> Result<Value, String> {
+        let id = self.ids.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+        let conn = {
+            let mut machines = self.machines.lock().unwrap();
+            let Some(m) = machines.get_mut(&t.device) else { return Err(format!("{} went away", t.name)) };
+            if m.tx.send(json!({"id": id, "op": op, "args": args}).to_string()).is_err() {
+                return Err(format!("{} went away", t.name));
+            }
+            m.pending.insert(id, tx);
+            m.conn
+        };
+        let got = tokio::time::timeout(Duration::from_secs(timeout), rx).await;
+        if let Some(m) = self.machines.lock().unwrap().get_mut(&t.device).filter(|m| m.conn == conn) {
+            m.pending.remove(&id);
+        }
+        match got {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err(format!("{} went away", t.name)),
+            Err(_) => Err(format!("{} did not answer in time", t.name)),
+        }
+    }
+
+    /// One tool call, for the session that makes it.
+    pub async fn call(&self, tool: &str, a: &Value, session: &dyn Session) -> Value {
+        if INPUT.contains(&tool) && now() < *self.halted_until.lock().unwrap() {
+            return text(BLOCKED, true);
+        }
+        self.tool(tool, a, session).await.unwrap_or_else(|e| text(&e, true))
+    }
+
+    async fn tool(&self, tool: &str, a: &Value, session: &dyn Session) -> Result<Value, String> {
+        let ok = |t: String| Ok(text(&t, false));
+        let said = |r: Value| Ok(text(&as_text(&r), false));
+        match tool {
+            "computer" => ok(self.list(a).await?),
+            "screenshot" => self.screenshot(a).await,
+            "click" => {
+                let mut args = point(a, &["x", "y"])?;
+                let count = if a["count"].is_null() { 1 } else { int(&a["count"])? };
+                if !(0..=3).contains(&count) {
+                    return Err("count is 0 to 3".into());
+                }
+                args["button"] = button(a)?;
+                args["count"] = json!(count);
+                said(self.ask(&self.pick(a)?, "click", 30, args).await?)
+            }
+            "drag" => {
+                let mut args = point(a, &["x", "y", "to_x", "to_y"])?;
+                args["button"] = button(a)?;
+                said(self.ask(&self.pick(a)?, "drag", 30, args).await?)
+            }
+            "scroll" => {
+                let mut args = point(a, &["x", "y"])?;
+                args["amount"] = json!(int(&a["amount"])?);
+                args["horizontal"] = json!(flag(&a["horizontal"]));
+                said(self.ask(&self.pick(a)?, "scroll", 30, args).await?)
+            }
+            "type_text" => {
+                let args = json!({"text": string(a, "text")?});
+                said(self.ask(&self.pick(a)?, "type", 60, args).await?)
+            }
+            "press_keys" => {
+                let keys = a["keys"].as_array().filter(|k| !k.is_empty() && k.iter().all(Value::is_string));
+                let keys = keys.ok_or("keys is a list of key names, like [\"ctrl+c\"]")?;
+                said(self.ask(&self.pick(a)?, "keys", 30, json!({"keys": keys})).await?)
+            }
+            "windows" => ok(windows_text(&self.ask(&self.pick(a)?, "windows", 15, json!({})).await?)),
+            "clipboard_read" => {
+                let t = self.pick(a)?;
+                let card = json!({
+                    "action": "computer",
+                    "target": format!("read the clipboard on {}", t.name),
+                    "detail": format!("seimei reads what was copied last on {}, once. It may be a password: deny if so.", t.name),
+                });
+                match session.card(card).await? {
+                    o if o == "approved" => {}
+                    o => return Ok(text(&format!("The user {o} it; the clipboard was not read."), true)),
+                }
+                let r = self.ask(&t, "clipboard_read", 10, json!({})).await?;
+                let clip = as_text(&r["text"]);
+                ok(if clip.is_empty() { "The clipboard holds no text.".into() } else { clip })
+            }
+            "clipboard_write" => {
+                let args = json!({"text": string(a, "text")?});
+                said(self.ask(&self.pick(a)?, "clipboard_write", 10, args).await?)
+            }
+            "open_url" => {
+                let url = strip(&string(a, "url")?).to_string();
+                let low = url.to_ascii_lowercase();
+                if !low.starts_with("http://") && !low.starts_with("https://") {
+                    return Err("open_url opens only http and https links.".into());
+                }
+                said(self.ask(&self.pick(a)?, "open_url", 15, json!({"url": url})).await?)
+            }
+            "run" => self.run(a, session).await,
+            _ => Err(format!("no such tool: {tool}")),
+        }
+    }
+
+    /// The computer tool's text: each connected computer as its app describes itself.
+    async fn list(&self, a: &Value) -> Result<String, String> {
+        let targets = if strip(&as_text(&a["machine"])).is_empty() { self.all() } else { vec![self.pick(a)?] };
+        if targets.is_empty() {
+            return Ok(NONE.into());
+        }
+        let mut out = vec![];
+        for t in &targets {
+            match self.ask(t, "about", 10, json!({})).await {
+                Ok(r) => out.push(about_text(&t.name, &r)),
+                Err(e) => out.push(format!("{}: {e}", t.name)),
+            }
+        }
+        Ok(out.join("\n"))
+    }
+
+    async fn screenshot(&self, a: &Value) -> Result<Value, String> {
+        let mut args = json!({});
+        for k in ["screen", "window"] {
+            if !a[k].is_null() {
+                args[k] = json!(int(&a[k])?);
+            }
+        }
+        let mut region = None;
+        if !a["region"].is_null() {
+            let r = a["region"].as_array().filter(|r| r.len() == 4);
+            let nums: Option<Vec<f64>> = r.and_then(|r| r.iter().map(Value::as_f64).collect());
+            region = Some(nums.ok_or("region is [x, y, width, height]")?);
+            args["region"] = a["region"].clone();
+        }
+        let window = args["window"].clone();
+        let t = self.pick(a)?;
+        let r = self.ask(&t, "screenshot", 30, args).await?;
+        let data = b64_decode(&as_text(&r["data"])).ok_or(format!("{} sent a broken image", t.name))?;
+        let mime = sniff(&data).ok_or(format!("{} sent no image", t.name))?;
+        let screen = as_text(&r["screen"]);
+        let note = if !window.is_null() {
+            format!("Window {window} of {}; not for click coordinates.", t.name)
+        } else if let Some([x, y, w, h]) = region.as_deref() {
+            format!("Region {x},{y} {w}x{h} of screen {screen} at full resolution; not for click coordinates.")
+        } else {
+            let (w, h) = (as_text(&r["width"]), as_text(&r["height"]));
+            format!("Screen {screen} of {}, {w}x{h}; click coordinates are pixels of this image.", t.name)
+        };
+        self.deliver(&data, mime, note, a)
+    }
+
+    /// A screenshot as the tool returns it: a path to Read, or with show=true the image in the chat and in the result.
+    fn deliver(&self, data: &[u8], mime: &str, note: String, a: &Value) -> Result<Value, String> {
+        if flag(&a["show"]) {
+            let (name, _) = Files::new(&self.state).save(data)?;
+            let caption = chars(&as_text(&a["caption"]), 300);
+            if let Some(h) = self.host.get() {
+                h.events.add(json!({"type": "image", "file": name, "caption": caption}));
+            }
+            return Ok(json!({"content": [{"type": "image", "data": b64(data), "mimeType": mime},
+                                         {"type": "text", "text": format!("{note} Shown to the user.")}]}));
+        }
+        // A path, not the pixels: an image in every result would fill the agent's context.
+        let path = shot_file(&self.state.join("shots"), data, mime)?;
+        Ok(text(&format!("{}\n{note}", path.display()), false))
+    }
+
+    /// The run tool: the user's card every time, then the command on the computer.
+    async fn run(&self, a: &Value, session: &dyn Session) -> Result<Value, String> {
+        let command = string(a, "command")?;
+        if strip(&command).is_empty() {
+            return Err("command is empty".into());
+        }
+        let cwd = strip(&as_text(&a["cwd"])).to_string();
+        if cwd.chars().any(char::is_control) {
+            return Err("cwd holds a control character".into());
+        }
+        let timeout = if a["timeout"].is_null() { 60 } else { int(&a["timeout"])? }.clamp(1, 600);
+        // The folder line comes first, so no line of the command can pose as it. Without cwd the app runs in the home folder.
+        let detail = format!("in {}\n{command}", if cwd.is_empty() { "~" } else { &cwd });
+        // The card cuts a longer detail: the user must see the whole command they approve.
+        if detail.chars().count() > DETAIL {
+            return Err("The command is too long for its card: write it to a script and run that.".into());
+        }
+        let t = self.pick(a)?;
+        let card = json!({"action": "computer", "target": format!("run a command on {}", t.name), "detail": detail});
+        match session.card(card).await? {
+            o if o == "approved" => {}
+            o => return Ok(text(&format!("The user {o} it; nothing ran."), true)),
+        }
+        let mut args = json!({"command": command, "timeout": timeout});
+        if !cwd.is_empty() {
+            args["cwd"] = json!(cwd);
+        }
+        let r = self.ask(&t, "run", timeout as u64 + 15, args).await?;
+        Ok(text(&run_text(&r, timeout), false))
+    }
+}

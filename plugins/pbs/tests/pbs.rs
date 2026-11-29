@@ -442,7 +442,7 @@ async fn what_the_token_may_not_do_is_refused_before_anyone_is_asked() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_watch_tells_each_failed_task_once_and_a_full_datastore() {
     use seimei_core::events::EventLog;
-    use seimei_core::push::{Fcm, Push, WebPush};
+    use seimei_core::push::{Apns, Fcm, Push, WebPush};
     use seimei_core::watches::Watches;
 
     let (fake, pin) = start();
@@ -455,7 +455,13 @@ async fn the_watch_tells_each_failed_task_once_and_a_full_datastore() {
     let rules = json!([rule("w1", "pbs_failed", "*"), rule("w2", "pbs_full", ""), rule("w3", "pbs_failed", "verify")]);
     std::fs::write(dir.join("watches.json"), rules.to_string()).unwrap();
     let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let push = Push::new(
+        events,
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
     let told = Arc::new(Mutex::new(vec![]));
     let t = told.clone();
     let watches =

@@ -1,6 +1,6 @@
 # seimei
 
-seimei runs Claude Code for you on your own Linux machine and puts it on your phone. One permanent Claude Code session, the dispatcher, takes your messages from a web page or the Android app, starts worker sessions (shikigami) for the jobs, keeps a task board, and asks you when something needs a decision: a permission card, a question, a finished report. You answer from the phone; the work stays on your machine.
+seimei runs Claude Code for you on your own Linux machine and puts it on your phone. One permanent Claude Code session, the dispatcher, takes your messages from a web page, the Android or iPhone app, or the desktop app, starts worker sessions (shikigami) for the jobs, keeps a task board, and asks you when something needs a decision: a permission card, a question, a finished report. You answer from the phone; the work stays on your machine.
 
 ## What you need
 
@@ -22,11 +22,11 @@ Open the address it prints and log in. From the page's menu you can add a finger
 
 seimei listens on 127.0.0.1 only. To reach it from the phone, put it behind HTTPS (passkeys and notifications need it): `tailscale serve`, a Cloudflare tunnel or a reverse proxy, and give that address as the origin in setup.
 
-The Android app is `seimei.apk` on the release page; on first run it asks for your seimei's address. An iPhone uses the web page: add it to the Home Screen to get notifications.
+The Android app is `seimei.apk` on the release page; on first run it asks for your seimei's address. The iPhone app you build in Xcode, see [docs/install.md](docs/install.md#the-iphone-app); without it, an iPhone uses the web page, added to the Home Screen for notifications.
 
 ## Plugins
 
-Off until you enable them in setup or config: the desktop (windows, screenshots, keyboard and mouse), music, the browser (an extension for Firefox and Chromium browsers) and claude-queue. Each has its own cards. See [docs/plugins.md](docs/plugins.md).
+Off until you enable them in setup or config: the desktop (windows, screenshots, keyboard and mouse), music, the browser (an extension for Firefox and Chromium browsers), other computers (through the desktop app for Linux, macOS and Windows) and claude-queue. Each has its own cards. See [docs/plugins.md](docs/plugins.md).
 
 ## Safety
 
@@ -38,9 +38,9 @@ In bypass mode the cards protect against mistakes, not against a determined agen
 
 ```
 seimei passwd        # a new password (ends every session)
-seimei lockdown      # after a leak: ends every session, removes every passkey, unpairs every phone
-seimei pair          # a pairing code for the phone app
-seimei devices       # the paired phones (--revoke ID)
+seimei lockdown      # after a leak: ends every session, removes every passkey, unpairs every phone and computer
+seimei pair          # a pairing code for the phone or desktop app
+seimei devices       # the paired phones and computers (--revoke ID)
 seimei passkeys      # the passkeys (--clear)
 seimei --dev         # a second instance on port + 1 with its own state, for trying changes
 ```

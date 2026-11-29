@@ -1136,6 +1136,25 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn the_shared_device_login_vector_logs_in() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/cases/device-login.json");
+        let case: Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+        let s = |k: &str| case["login"][k].as_str().unwrap().to_string();
+        let pk = PKey::private_key_from_pem(s("pem").as_bytes()).unwrap();
+        assert_eq!(b64url(&pk.public_key_to_der().unwrap()), s("public_key"), "the same SPKI DER as the app's");
+        let (a, dir) = auth("vector");
+        let (code, _) = a.pair_code();
+        let dev = a.claim(&code, "desk", &s("public_key")).unwrap();
+        let other = format!("{}x", s("nonce"));
+        for nonce in [s("nonce"), other.clone()] {
+            a.lock().nonces.put(nonce, dev.clone(), CHALLENGE_SECONDS);
+        }
+        assert!(a.device_login(&dev, &other, &s("signature"), "t").is_err(), "the signature covers its nonce");
+        assert!(a.device_login(&dev, &s("nonce"), &s("signature"), "t").is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn an_old_file_loads_and_keeps_its_fields() {
         let dir = std::env::temp_dir().join(format!("seimei-auth-{}-old", std::process::id()));

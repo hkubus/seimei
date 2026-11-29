@@ -19,6 +19,7 @@ mod live_acp;
 mod live_dispatcher;
 mod orch_tools;
 mod plugin;
+mod plugin_ws;
 mod relay;
 mod search;
 mod secrets;

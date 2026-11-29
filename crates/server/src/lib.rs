@@ -495,7 +495,8 @@ pub fn router(app: Arc<App>) -> Router {
             .route("/api/adb/ready", post(adb::ready))
             .route("/api/adb/ws", get(adb::ws))
             .route("/api/push/ws", get(push_ws))
-            .route("/api/push/web", get(web_push_info).post(web_push_set));
+            .route("/api/push/web", get(web_push_info).post(web_push_set))
+            .route("/api/plugins/{name}/ws", get(plugin_ws));
     }
     r.fallback(not_found).layer(middleware::from_fn_with_state(app.clone(), gate)).with_state(app)
 }
@@ -843,15 +844,98 @@ async fn devices(State(app): Shared, headers: HeaderMap) -> Response {
 }
 
 async fn revoke(State(app): Shared, headers: HeaderMap, UrlPath(id): UrlPath<String>) -> Response {
-    // A phone may unpair itself; the others only from the web page.
-    if Auth::bearer(&headers).is_some() && auth(&app).device_of(&headers).as_deref() != Some(id.as_str()) {
-        return json_status(StatusCode::FORBIDDEN, json!({"error": "unpair other phones from the web page"}));
+    // A paired app may unpair only itself, also with its token as the page's cookie in its own webview.
+    if auth(&app).device_of(&headers).is_some_and(|d| d != id) {
+        return json_status(StatusCode::FORBIDDEN, json!({"error": "unpair other devices from a browser's login"}));
     }
     if !auth(&app).revoke(&id) {
         return not_found().await;
     }
     app.push.stream.drop_device(&id);
     ok(json!({"ok": true}))
+}
+
+/// A plugin's socket pings its app this often, so a proxy keeps a quiet socket open.
+/// An app that sends nothing back for three pings is gone, though TCP may take minutes to notice.
+const PLUGIN_PING: Duration = Duration::from_secs(30);
+
+/// GET /api/plugins/{name}/ws: a paired app's connection to a plugin (the desktop app's to the computer plugin), one JSON text frame per message.
+async fn plugin_ws(
+    State(app): Shared,
+    headers: HeaderMap,
+    UrlPath(name): UrlPath<String>,
+    ws: Result<axum::extract::WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    // Only the app's bearer token: a browser sends the cookie with a WebSocket from any page on the origin.
+    let device = auth(&app).device_of(&headers).filter(|_| Auth::bearer(&headers).is_some());
+    let Some(device) = device else {
+        return json_status(StatusCode::FORBIDDEN, json!({"error": "only a paired app connects"}));
+    };
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(e) => return e.into_response(),
+    };
+    let device_name = auth(&app).device(&device).map(|d| d.name).unwrap_or_default();
+    let (to_plugin, rx) = mpsc::unbounded_channel();
+    let (tx, from_plugin) = mpsc::unbounded_channel();
+    let peer = seimei_core::plugins::Peer { device, name: device_name, tx, rx };
+    // Refused before the upgrade, so the app gets a plain status it can tell apart from a lost link.
+    if let Err(e) = app.pool.plugins.attach(&name, peer) {
+        return json_status(StatusCode::NOT_FOUND, json!({"error": e}));
+    }
+    ws.on_upgrade(move |sock| plugin_bridge(app, headers, sock, to_plugin, from_plugin))
+}
+
+/// Carries a plugin's messages to its app and back until either side ends or the app's login does.
+/// Dropping to_plugin when it ends tells the plugin the app went away.
+async fn plugin_bridge(
+    app: Arc<App>,
+    headers: HeaderMap,
+    mut sock: axum::extract::ws::WebSocket,
+    to_plugin: mpsc::UnboundedSender<String>,
+    mut from_plugin: mpsc::UnboundedReceiver<String>,
+) {
+    use axum::extract::ws::Message;
+    let (mut check, mut ping) = (tokio::time::interval(HEARTBEAT), tokio::time::interval(PLUGIN_PING));
+    check.tick().await;
+    ping.tick().await;
+    let mut heard = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            incoming = sock.recv() => {
+                heard = tokio::time::Instant::now();
+                match incoming {
+                    Some(Ok(Message::Text(t))) => {
+                        if to_plugin.send(t.to_string()).is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+            out = from_plugin.recv() => match out {
+                Some(t) => {
+                    if sock.send(Message::Text(t.into())).await.is_err() {
+                        return;
+                    }
+                }
+                None => break,
+            },
+            // As the event stream does: an unpaired computer, an expired login or a lockdown cuts it within the check.
+            _ = check.tick() => {
+                if !auth(&app).session(&headers) {
+                    break;
+                }
+            }
+            _ = ping.tick() => {
+                if heard.elapsed() > 3 * PLUGIN_PING || sock.send(Message::Ping(Bytes::new())).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    let _ = sock.send(Message::Close(None)).await;
 }
 
 async fn logout(State(app): Shared, headers: HeaderMap) -> Response {
@@ -1195,7 +1279,7 @@ async fn push_info(State(app): Shared, headers: HeaderMap) -> Response {
               "sending": rec.as_ref().is_some_and(|r| app.push.can_send(r))}))
 }
 
-/// The app registers after each login: {"token"} from Firebase, {"up": {endpoint, p256dh, auth}} from a UnifiedPush app, or {"ws": true} for the background connection (the answer carries its secret).
+/// The app registers after each login: {"token"} from Firebase, {"apns": hex, "sandbox"} from the iPhone, {"up": {endpoint, p256dh, auth}} from a UnifiedPush app, or {"ws": true} for the background connection (the answer carries its secret).
 /// Nothing turns them off.
 async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
     let dev = attempt!(this_phone(&app, &headers));
@@ -1208,6 +1292,12 @@ async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Res
             return text(StatusCode::BAD_REQUEST, "not a push endpoint");
         }
         Some(rec)
+    } else if let Some(token) = b.get("apns") {
+        let token = token.as_str().unwrap_or("").to_lowercase();
+        if !(16..=200).contains(&token.len()) || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return text(StatusCode::BAD_REQUEST, "not an APNs device token");
+        }
+        Some(json!({"apns": token, "sandbox": flag(&b["sandbox"])}))
     } else if b.get("ws").is_some_and(|w| w.as_bool() == Some(true) || w.as_i64().is_some_and(|n| n != 0)) {
         let secret = seimei_core::util::token_urlsafe(32);
         out["ws"] = json!(secret);
@@ -2150,6 +2240,7 @@ mod tests {
             None,
             seimei_core::push::Fcm::new(dir.join("fcm.json")),
             seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            seimei_core::push::Apns::new(dir.join("apns")),
         );
         let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -2260,6 +2351,7 @@ mod tests {
             None,
             seimei_core::push::Fcm::new(dir.join("fcm.json")),
             seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            seimei_core::push::Apns::new(dir.join("apns")),
         );
         let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
         let wdir = dir.join("workers");
@@ -2325,6 +2417,7 @@ mod tests {
             None,
             seimei_core::push::Fcm::new(dir.join("fcm.json")),
             seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            seimei_core::push::Apns::new(dir.join("apns")),
         );
         let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
         let app = Arc::new(
@@ -2367,6 +2460,7 @@ mod tests {
             None,
             seimei_core::push::Fcm::new(dir.join("fcm.json")),
             seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            seimei_core::push::Apns::new(dir.join("apns")),
         );
         let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
         let app = Arc::new(

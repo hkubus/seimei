@@ -104,7 +104,7 @@ const ICONS = {
 };
 
 // The built-in plugins' tools (mcp__browser__browser_tabs) read like seimei's own, as they were named before them.
-const ours = name => name.replace(/^mcp__(desktop|browser|music|queue)__/, 'mcp__seimei__');
+const ours = name => name.replace(/^mcp__(desktop|browser|computer|music|queue)__/, 'mcp__seimei__');
 
 function phrase(name, n) {
   name = ours(name);
@@ -464,7 +464,7 @@ const ALLOW = 'M5 12.5l4.5 4.5L19 7.5';
 const ASKS = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1';
 const KEY = 'M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0 1 14.5 3.5zM16.5 7.5h.01';
 
-const SUB = { desktop: 'a desktop action' };
+const SUB = { desktop: 'a desktop action', computer: 'a computer action' };
 
 function approvalSub(ev) {
   if (ev.options) return ev.sub || (ev.action === 'edit' ? home((ev.detail || '').split('\n')[0]).split('/').pop() : '');

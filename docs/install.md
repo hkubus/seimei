@@ -8,7 +8,8 @@ seimei needs Linux on x86_64 and a logged-in Claude Code 2.1 or later. The phone
 
 - Claude Code is installed and logged in as the user seimei runs as: run `claude`, then `/login`. seimei drives that installation with its login and settings, so it needs no API key.
 - HTTPS in front of seimei lets the phone reach it. [reach.md](reach.md) has recipes for Tailscale and a Cloudflare tunnel. Without it, seimei works only in the server's own browser.
-- The phone app needs Android 11 or later. An iPhone uses the web page, added to the Home Screen for notifications.
+- The Android app needs Android 11 or later. The iPhone app needs iOS 17 or later, a paid Apple Developer Program membership and a Mac with Xcode 16 or later to build it. Without the app, an iPhone uses the web page, added to the Home Screen for notifications.
+- The desktop app runs on Linux, macOS 11 or later and Windows 10 or later. A build needs Rust 1.92 or later and the packages in [The desktop app](#the-desktop-app).
 - Each plugin needs its own programs, such as a supported window manager, playerctl or the browser extension. See [plugins.md](plugins.md).
 - A build from source needs Rust 1.86 or later (edition 2024) and a C compiler. openssl is vendored.
 - seimei runs as a systemd or OpenRC user service. Without either, start `seimei serve` at login yourself.
@@ -38,7 +39,7 @@ target/release/seimei setup
 
 A build from source does not update itself. Pull and build again.
 
-## The phone app
+## The Android app
 
 The release page has `seimei.apk`, the foss build. On first run it asks for seimei's address, and `seimei pair` gives the code to pair it.
 
@@ -55,6 +56,82 @@ FCM delivers through Google Play services, with no distributor app and no backgr
 5. Restart seimei so it picks up the service account.
 
 `publish.sh` signs the APK with a key it makes once in `~/.local/share/seimei/signing/`. Back that folder up, because updates install only over the same key. The release APK has another key, so uninstall it from the phone before your build installs.
+
+## The iPhone app
+
+There is no App Store build: you build the iPhone app on a Mac with Xcode 16 or later and install it from Xcode. It needs a paid Apple Developer Program membership even to install, because its entitlements always include push and a free Apple ID can't sign them.
+
+1. Install XcodeGen with `brew install xcodegen`.
+2. Make `ios/Local.xcconfig` with your team id and a bundle id of your own. The team id is under Membership in your Apple Developer account, and git ignores this file.
+
+   ```
+   DEVELOPMENT_TEAM = ABCDE12345
+   SEIMEI_BUNDLE_ID = org.example.seimei
+   ```
+
+3. Run `cd ios && xcodegen`, open `Seimei.xcodeproj`, pick your iPhone and press Run. Xcode signs the app and turns on push and time-sensitive notifications for the bundle id.
+4. Give seimei an APNs key for that bundle id, as [Notification keys](config.md#notification-keys) says. seimei reads it at the next push, with no restart.
+5. On the iPhone, open seimei, type the server's address and the code that `seimei pair` prints, and tap Pair. Allow notifications when it asks.
+
+The app shows seimei's web page, logged in with its own session. It keeps its key in the iPhone's Secure Enclave and its session token in memory only. With Unlock with Face ID on, the key signs each login only after Face ID: when the app opens, and when it comes back after 5 minutes in the background.
+
+Allow, Deny and Reply on a notification open the app. While it is locked, the answer waits for that login and then goes to seimei.
+
+A build that Xcode runs gets its notifications through Apple's sandbox, and a build exported for the App Store or Ad Hoc through production. The app tells seimei which one when it registers.
+
+## The desktop app
+
+The desktop app pairs a Linux, macOS or Windows computer with seimei. It shows seimei's web page in its own window, and lets the agent see the screen and use the mouse, keyboard, windows and clipboard of that computer through the `computer` plugin. Enable `computer` in `[plugins] enabled` on the server, see [plugins.md](plugins.md#other-computers).
+
+### Build
+
+The app is a Tauri 2 crate in `desktop/src-tauri`, with its own workspace and lock file.
+
+```
+cd desktop/src-tauri
+cargo install tauri-cli --version "^2" --locked
+cargo tauri build
+```
+
+`cargo tauri build` makes the installers in `desktop/src-tauri/target/release/bundle/`: a .deb, .rpm and AppImage on Linux, a .app and .dmg on macOS, an .msi and setup .exe on Windows. `cargo build --release` makes only the program, `target/release/seimei-desktop`, with the pairing page built in.
+
+On Debian or Ubuntu, the build needs these packages:
+
+```
+sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxcb1-dev libclang-dev
+```
+
+macOS needs the Xcode command line tools. Windows needs the MSVC build tools and the WebView2 runtime, which Windows 11 has.
+
+### Pair
+
+1. Run `seimei pair` on the server, or press Pair a phone in the web page's settings. Either gives a code that works for 5 minutes.
+2. Start the app. Type seimei's address, the code and a name for this computer, then press Pair. The address is https, or http for the server's own computer only.
+3. The window shows seimei's page, logged in as this computer. Closing the window hides it to the tray and lets notifications through.
+
+The app keeps its device key in `device.pem` (mode 0600 on macOS and Linux) and the pairing in `seimei.json`, in its data folder: `~/.local/share/com.hisamiowo.seimei.desktop/` on Linux, `~/Library/Application Support/com.hisamiowo.seimei.desktop/` on macOS, `%LOCALAPPDATA%\com.hisamiowo.seimei.desktop\` on Windows, which does not roam with the profile. It logs in with the key, and a login lasts 12 hours.
+
+### The tray
+
+The tray menu holds the app's switches. The app keeps them whatever the server asks.
+
+- **Open seimei** shows the window.
+- **Allow control** lets the agent see and use this computer. It is on by default.
+- **Allow commands** lets the agent run shell commands, each after your OK on a card. It is off until you turn it on.
+- **Start at login** starts the app hidden in the tray when you log in.
+- **Stop the agent** ends the dispatcher's turn, ends what the agent is doing on this computer and blocks input on every computer for a minute. A shikigami's turn goes on, but its input tools on the computers fail for that minute. The stop key Ctrl+Alt+Shift+Esc does the same where the desktop lets the app have it.
+- **Unpair** removes this computer from seimei and deletes its key.
+- **Quit** ends the app.
+
+The first line of the tray menu says when the agent used this computer in the last 10 seconds, and so does the tray's tooltip on macOS and Windows. Turning Allow control or Allow commands off also ends what the agent is doing that the switch no longer allows, such as a running command.
+
+### Permissions
+
+Each OS asks for its own permissions before the agent can see or use the screen.
+
+- **macOS:** allow seimei in System Settings > Privacy & Security > Screen Recording and > Accessibility, then start the app again. Until Screen Recording is allowed, a screenshot fails with that advice, and the first one asks macOS to show its prompt.
+- **Windows:** input does not reach the windows of programs that run as administrator.
+- **Linux:** X11 works. On Wayland, capture depends on the compositor and its screenshot portal, input reaches only apps that run on XWayland, and the stop key works only while an XWayland window has focus. GNOME shows the tray only with an AppIndicator extension.
 
 ## Remove
 

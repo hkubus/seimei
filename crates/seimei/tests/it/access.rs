@@ -227,7 +227,7 @@ fn a_refused_image_leaves_no_file_behind() {
 }
 
 /// A paired phone: (its id, its signing key).
-fn pair_phone(p: u16, cookie: &str, name: &str) -> (String, openssl::pkey::PKey<openssl::pkey::Private>) {
+pub(crate) fn pair_phone(p: u16, cookie: &str, name: &str) -> (String, openssl::pkey::PKey<openssl::pkey::Private>) {
     use openssl::{ec, nid::Nid, pkey::PKey};
     let r = post_json(p, "/api/devices/pair", &[cookie], "{}");
     let code: Value = serde_json::from_str(&r.body).unwrap();
@@ -240,26 +240,67 @@ fn pair_phone(p: u16, cookie: &str, name: &str) -> (String, openssl::pkey::PKey<
     (dev["device"].as_str().unwrap().to_string(), key)
 }
 
-/// A phone's session may unpair that phone, not the others; the web page may unpair any.
+/// A paired phone's login, as its app makes it: the token of its new session.
+pub(crate) fn device_token(p: u16, device: &str, key: &openssl::pkey::PKey<openssl::pkey::Private>) -> String {
+    let r = post_json(p, "/api/devices/challenge", &[], &serde_json::json!({"device": device}).to_string());
+    let nonce = serde_json::from_str::<Value>(&r.body).unwrap()["nonce"].as_str().unwrap().to_string();
+    let mut s = openssl::sign::Signer::new(openssl::hash::MessageDigest::sha256(), key).unwrap();
+    let sig = s.sign_oneshot_to_vec(format!("seimei device login\n{nonce}").as_bytes()).unwrap();
+    let body = serde_json::json!({"device": device, "nonce": nonce, "signature": seimei_core::util::b64url(&sig)});
+    let r = post_json(p, "/api/devices/login", &[], &body.to_string());
+    serde_json::from_str::<Value>(&r.body).unwrap()["token"].as_str().unwrap().to_string()
+}
+
+/// A phone's session may unpair that phone, not the others, also with its token as a cookie; the web page may unpair any.
 #[test]
 fn a_phone_unpairs_only_itself() {
     let srv = start("unpair");
     let p = srv.port;
     let cookie = login(p);
-    let (a, key) = pair_phone(p, &cookie, "a");
-    let (b, _) = pair_phone(p, &cookie, "b");
+    let (a, key_a) = pair_phone(p, &cookie, "a");
+    let (b, key_b) = pair_phone(p, &cookie, "b");
     let (c, _) = pair_phone(p, &cookie, "c");
-    let r = post_json(p, "/api/devices/challenge", &[], &serde_json::json!({"device": a}).to_string());
-    let nonce = serde_json::from_str::<Value>(&r.body).unwrap()["nonce"].as_str().unwrap().to_string();
-    let mut s = openssl::sign::Signer::new(openssl::hash::MessageDigest::sha256(), &key).unwrap();
-    let sig = s.sign_oneshot_to_vec(format!("seimei device login\n{nonce}").as_bytes()).unwrap();
-    let body = serde_json::json!({"device": a, "nonce": nonce, "signature": seimei_core::util::b64url(&sig)});
-    let r = post_json(p, "/api/devices/login", &[], &body.to_string());
-    let token = serde_json::from_str::<Value>(&r.body).unwrap()["token"].as_str().unwrap().to_string();
-    let bearer = format!("Authorization: Bearer {token}");
-    assert_eq!(post_json(p, &format!("/api/devices/{b}/revoke"), &[bearer.as_str()], "{}").status, 403);
-    assert_eq!(post_json(p, &format!("/api/devices/{c}/revoke"), &[cookie.as_str()], "{}").status, 200);
-    assert_eq!(post_json(p, &format!("/api/devices/{a}/revoke"), &[bearer.as_str()], "{}").status, 200);
+    let (token_a, token_b) = (device_token(p, &a, &key_a), device_token(p, &b, &key_b));
+    let bearer = format!("Authorization: Bearer {token_a}");
+    // The app's own webview logs in with its token as the page's cookie.
+    let as_cookie = format!("{}={token_a}", cookie.split('=').next().unwrap());
+    let revoke = |id: &str, who: &str| post_json(p, &format!("/api/devices/{id}/revoke"), &[who], "{}").status;
+    assert_eq!(revoke(&b, &bearer), 403);
+    assert_eq!(revoke(&b, &as_cookie), 403);
+    assert_eq!(revoke(&c, &cookie), 200);
+    assert_eq!(revoke(&a, &as_cookie), 200);
+    assert_eq!(revoke(&b, &format!("Authorization: Bearer {token_b}")), 200);
+}
+
+/// The iPhone app registers its APNs token; seimei sends to it only once Apple's key files are in its data folder.
+#[test]
+fn an_iphone_registers_for_apns() {
+    let srv = start("apns");
+    let p = srv.port;
+    let cookie = login(p);
+    let (dev, key) = pair_phone(p, &cookie, "iphone");
+    let bearer = format!("Authorization: Bearer {}", device_token(p, &dev, &key));
+    let register = |body: &str| post_json(p, "/api/devices/push", &[&bearer], body);
+    let info = || serde_json::from_str::<Value>(&call(p, "GET", "/api/devices/push", &[&bearer], b"").body).unwrap();
+    let long = format!("{{\"apns\": \"{}\"}}", "a".repeat(202));
+    for bad in [r#"{"apns": "a token, not hex!"}"#, r#"{"apns": "abcdef"}"#, r#"{"apns": 1234567890123456}"#, &long] {
+        assert_eq!(register(bad).status, 400, "{bad}");
+    }
+    let r = register(&serde_json::json!({"apns": "AB".repeat(32), "sandbox": true}).to_string());
+    assert_eq!((r.status, serde_json::from_str::<Value>(&r.body).unwrap()["sending"].as_bool()), (200, Some(false)));
+    assert_eq!((&info()["way"], &info()["sending"]), (&Value::from("apns"), &Value::from(false)));
+    let auth: Value =
+        serde_json::from_slice(&std::fs::read(srv.home.join("data/seimei/dev/auth.json")).unwrap()).unwrap();
+    let stored = auth["devices"].as_array().unwrap().iter().find(|d| d["id"] == dev.as_str()).unwrap()["push"].clone();
+    assert_eq!(stored, serde_json::json!({"apns": "ab".repeat(32), "sandbox": true}));
+    let apns = srv.home.join("data/seimei/apns");
+    std::fs::create_dir_all(&apns).unwrap();
+    std::fs::write(apns.join("apns.json"), r#"{"team_id": "TEAM123456", "key_id": "KEY1234567", "topic": "x"}"#)
+        .unwrap();
+    std::fs::write(apns.join("key.p8"), "a key").unwrap();
+    assert_eq!(info()["sending"], true, "Apple's key files are read as they come");
+    // A browser has notifications of its own.
+    assert_eq!(post_json(p, "/api/devices/push", &[&cookie], r#"{"apns": "ab"}"#).status, 403);
 }
 
 /// A file from the phone streams to disk and comes back as a download.

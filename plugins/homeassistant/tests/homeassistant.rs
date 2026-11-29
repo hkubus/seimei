@@ -436,7 +436,7 @@ async fn caps_keep_results_short() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ha_state_fires_on_a_change_never_on_first_sight() {
     use seimei_core::events::EventLog;
-    use seimei_core::push::{Fcm, Push, WebPush};
+    use seimei_core::push::{Apns, Fcm, Push, WebPush};
     use seimei_core::watches::Watches;
 
     let doc = cases();
@@ -451,7 +451,13 @@ async fn ha_state_fires_on_a_change_never_on_first_sight() {
         json!([rule("w1", "lock.front_door"), rule("w2", "light.hall=on"), rule("w3", "sensor.pixel_notification")]);
     std::fs::write(dir.join("watches.json"), rules.to_string()).unwrap();
     let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let push = Push::new(
+        events,
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
     let told = Arc::new(Mutex::new(vec![]));
     let t = told.clone();
     let watches =

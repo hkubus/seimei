@@ -242,6 +242,7 @@ mod tests {
             None,
             crate::push::Fcm::new(dir.join("fcm.json")),
             crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            crate::push::Apns::new(dir.join("apns")),
         );
         let tools = Arc::new(crate::tools::Tools {
             line: Default::default(),

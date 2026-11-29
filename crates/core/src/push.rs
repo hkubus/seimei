@@ -1,7 +1,7 @@
 //! Phone notifications: approval cards waiting (withdrawn once decided) and the dispatcher's pings, which skip a phone with the app open.
-//! Messages are data-only, so the app builds every notification itself.
+//! Messages are data-only, so the app builds every notification itself. On an iPhone, iOS shows it from the "aps" part seimei adds.
 //!
-//! A phone is reached the way its app registered: Firebase Cloud Messaging, UnifiedPush (Web Push, RFC 8291 and VAPID) or the background websocket.
+//! A phone is reached the way its app registered: Firebase Cloud Messaging, APNs, UnifiedPush (Web Push, RFC 8291 and VAPID) or the background websocket.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -32,6 +32,8 @@ pub const LEVELS: [(&str, &str); 3] = [("silent", "quiet"), ("normal", "ping"), 
 const SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 /// Web Push carries at most 4096 bytes; encryption adds 103 (header and tag).
 pub const MAX_PLAIN: usize = 3993;
+/// The most an APNs payload may hold.
+const MAX_APNS: usize = 4096;
 
 /// One push as the phone gets it: flat string fields (kind, title, body, tag, tab, ...).
 pub type Data = Map<String, Value>;
@@ -101,16 +103,35 @@ pub fn encrypt(
 
 /// The message as UTF-8 JSON, its body shortened when a long one in a wide script would not fit.
 pub fn fit(data: &Data) -> Vec<u8> {
+    shorten(data, MAX_PLAIN, |d| serde_json::to_vec(d).unwrap())
+}
+
+/// `encode` of the message, its body cut until the result is at most `max` bytes or the body is too short to cut.
+fn shorten(data: &Data, max: usize, encode: impl Fn(&Data) -> Vec<u8>) -> Vec<u8> {
     let mut data = data.clone();
-    let mut out = serde_json::to_vec(&data).unwrap();
-    while out.len() > MAX_PLAIN {
+    let mut out = encode(&data);
+    while out.len() > max {
         let Some(body) = data.get("body").and_then(Value::as_str).filter(|b| !b.is_empty()) else { break };
         let n = body.chars().count();
         let short = format!("{}…", chars(body, n * 4 / 5).trim_end());
+        if short == body {
+            break;
+        }
         data.insert("body".into(), json!(short));
-        out = serde_json::to_vec(&data).unwrap();
+        out = encode(&data);
     }
     out
+}
+
+/// A JWT's ES256 signature: raw r||s, 32 bytes each, as JOSE wants it.
+fn es256(input: &str, key: &EcKey<Private>) -> String {
+    let sig = EcdsaSig::sign(&openssl::sha::sha256(input.as_bytes()), key).expect("sign");
+    b64url(&[sig.r().to_vec_padded(32).unwrap(), sig.s().to_vec_padded(32).unwrap()].concat())
+}
+
+/// A short url-safe stand-in for a tag as a collapse key: 32 characters of its hash.
+fn tag_hash(tag: &str) -> String {
+    b64url(&openssl::sha::sha256(tag.as_bytes())).chars().take(32).collect()
 }
 
 /// A push app's endpoint: https, or http on this machine (a push server for tests).
@@ -218,6 +239,139 @@ impl Fcm {
     }
 }
 
+/// Apple's push service for the iPhone app, with the token-based key from the developer account.
+/// `apns/key.p8` is that key, and `apns/apns.json` names it: {"team_id", "key_id", "topic": the app's bundle id}.
+pub struct Apns {
+    dir: PathBuf,
+    pub base: String,
+    /// Where development builds of the app are reached: their tokens are only good there.
+    pub sandbox: String,
+    /// (team and key id, the JWT, when it was made).
+    jwt: Mutex<(String, String, f64)>,
+    http: reqwest::Client,
+}
+
+impl Apns {
+    pub fn new(dir: PathBuf) -> Apns {
+        // APNs speaks only HTTP/2: TLS offers just h2 by ALPN, and a plain-http test server gets it by prior knowledge.
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .http2_prior_knowledge()
+            .build()
+            .expect("an HTTP client");
+        Apns {
+            dir,
+            base: "https://api.push.apple.com".into(),
+            sandbox: "https://api.sandbox.push.apple.com".into(),
+            jwt: Mutex::new((String::new(), String::new(), 0.0)),
+            http,
+        }
+    }
+
+    /// False until both files are there: iPhones get nothing then.
+    pub fn ready(&self) -> bool {
+        self.dir.join("apns.json").exists() && self.dir.join("key.p8").exists()
+    }
+
+    /// Apple refuses a token older than an hour, and new ones more often than every 20 minutes.
+    fn jwt(&self, team: &str, key_id: &str) -> Result<String, String> {
+        let who = format!("{team} {key_id}");
+        {
+            let t = self.jwt.lock().unwrap();
+            if t.0 == who && now() < t.2 + 40.0 * 60.0 {
+                return Ok(t.1.clone());
+            }
+        }
+        let pem = std::fs::read(self.dir.join("key.p8")).map_err(|e| format!("key.p8: {e}"))?;
+        let key = PKey::private_key_from_pem(&pem).and_then(|p| p.ec_key()).map_err(|e| format!("key.p8: {e}"))?;
+        let t = now();
+        let head = b64url(json!({"alg": "ES256", "kid": key_id}).to_string().as_bytes());
+        let claims = b64url(json!({"iss": team, "iat": t as i64}).to_string().as_bytes());
+        let input = format!("{head}.{claims}");
+        let jwt = format!("{input}.{}", es256(&input, &key));
+        *self.jwt.lock().unwrap() = (who, jwt.clone(), t);
+        Ok(jwt)
+    }
+
+    /// "ok", "gone" when Apple no longer takes the iPhone's token, or "error".
+    pub async fn send(&self, rec: &Value, data: &Data, ttl: u64) -> &'static str {
+        let res = async {
+            let conf = read_json(&self.dir.join("apns.json")).ok_or("no apns.json")?;
+            let field = |k: &str| conf[k].as_str().map(String::from).ok_or(format!("apns.json has no {k}"));
+            let jwt = self.jwt(&field("team_id")?, &field("key_id")?)?;
+            let s = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
+            let cancel = s("cancel") == "1";
+            let tag = s("tag");
+            // A collapse id holds at most 64 bytes; the hash also keeps any other tag a plain header value.
+            let collapse = if tag.len() <= 64 && tag.bytes().all(|b| b.is_ascii_graphic()) {
+                tag.to_string()
+            } else {
+                tag_hash(tag)
+            };
+            let base = if rec["sandbox"] == true { &self.sandbox } else { &self.base };
+            let r = self
+                .http
+                .post(format!("{base}/3/device/{}", rec["apns"].as_str().unwrap_or("")))
+                .header("authorization", format!("bearer {jwt}"))
+                .header("apns-topic", field("topic")?)
+                .header("apns-push-type", if cancel { "background" } else { "alert" })
+                .header("apns-priority", if cancel || s("alert") == "0" { "5" } else { "10" })
+                .header("apns-expiration", (now() as u64 + ttl).to_string())
+                .header("apns-collapse-id", collapse)
+                .header("content-type", "application/json")
+                .body(shorten(data, MAX_APNS, |d| serde_json::to_vec(&apns_payload(d)).unwrap()))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = r.status().as_u16();
+            if status == 200 {
+                return Ok("ok");
+            }
+            let body: Value = r.json().await.unwrap_or_default();
+            let reason = body["reason"].as_str().unwrap_or("");
+            if status == 410
+                || (status == 400 && matches!(reason, "BadDeviceToken" | "Unregistered" | "DeviceTokenNotForTopic"))
+            {
+                return Ok("gone");
+            }
+            Err(format!("{status} {reason}"))
+        }
+        .await;
+        res.unwrap_or_else(|e: String| {
+            eprintln!("WARNING seimei.push: apns send: {e}");
+            "error"
+        })
+    }
+}
+
+/// What an iPhone gets: the message's fields for the app, beside the "aps" that tells iOS how to show it.
+/// A take-back shows nothing: it wakes the app, which removes the notification with that tag.
+fn apns_payload(data: &Data) -> Value {
+    let s = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
+    if s("cancel") == "1" {
+        return json!({"aps": {"content-available": 1}, "kind": s("kind"), "tag": s("tag"), "cancel": "1"});
+    }
+    let thread = [s("group"), s("kind"), s("tag")].into_iter().find(|v| !v.is_empty()).unwrap_or("");
+    let mut aps = json!({"alert": {"title": s("title"), "body": s("body")}, "thread-id": thread});
+    // The app's categories hold the actions: Allow and Deny on a card, Reply on a reply.
+    if !s("aid").is_empty() {
+        aps["category"] = json!("approval");
+    } else if s("tag") == "reply" || s("tag").starts_with("thread:") {
+        aps["category"] = json!("reply");
+    }
+    if s("alert") == "1" {
+        aps["sound"] = json!("default");
+    }
+    aps["interruption-level"] = json!(match (s("kind"), s("alert")) {
+        ("approval" | "urgent", _) => "time-sensitive",
+        (_, "0") => "passive",
+        _ => "active",
+    });
+    let mut out = data.clone();
+    out.insert("aps".into(), aps);
+    Value::Object(out)
+}
+
 /// UnifiedPush through each phone's push app: Web Push with VAPID. The key is made once and kept in state.
 pub struct WebPush {
     key_path: PathBuf,
@@ -281,10 +435,7 @@ impl WebPush {
         let head = b64url(br#"{"typ": "JWT", "alg": "ES256"}"#);
         let claims = b64url(json!({"aud": audience, "exp": exp, "sub": self.contact}).to_string().as_bytes());
         let input = format!("{head}.{claims}");
-        let digest = openssl::sha::sha256(input.as_bytes());
-        let sig = EcdsaSig::sign(&digest, &self.key()).expect("sign");
-        let raw = [sig.r().to_vec_padded(32).unwrap(), sig.s().to_vec_padded(32).unwrap()].concat();
-        let jwt = format!("{input}.{}", b64url(&raw));
+        let jwt = format!("{input}.{}", es256(&input, &self.key()));
         self.jwts.lock().unwrap().insert(audience.into(), (jwt.clone(), exp as f64));
         jwt
     }
@@ -306,7 +457,7 @@ impl WebPush {
             let urgent = matches!(data.get("kind").and_then(Value::as_str), Some("approval" | "urgent"));
             let tag = data.get("tag").and_then(Value::as_str).unwrap_or("");
             // A later message on the same topic replaces one still waiting (Topic allows 32 url-safe chars).
-            let topic: String = b64url(&openssl::sha::sha256(tag.as_bytes())).chars().take(32).collect();
+            let topic = tag_hash(tag);
             let r = crate::util::http_client()
                 .post(endpoint)
                 .timeout(PUSH_TIMEOUT)
@@ -429,6 +580,7 @@ pub struct Push {
     auth: Option<Arc<Auth>>,
     pub fcm: Fcm,
     pub webpush: WebPush,
+    pub apns: Apns,
     pub stream: Stream,
     st: Mutex<State>,
 }
@@ -479,8 +631,8 @@ enum Only {
 }
 
 impl Push {
-    pub fn new(events: Arc<EventLog>, auth: Option<Arc<Auth>>, fcm: Fcm, webpush: WebPush) -> Arc<Push> {
-        Arc::new(Push { events, auth, fcm, webpush, stream: Stream::default(), st: Mutex::default() })
+    pub fn new(events: Arc<EventLog>, auth: Option<Arc<Auth>>, fcm: Fcm, webpush: WebPush, apns: Apns) -> Arc<Push> {
+        Arc::new(Push { events, auth, fcm, webpush, apns, stream: Stream::default(), st: Mutex::default() })
     }
 
     // ---------- which phones have the app open ----------
@@ -545,19 +697,21 @@ impl Push {
             .collect()
     }
 
-    /// How a phone's registration is reached: fcm (a token), up (an endpoint) or ws (the background connection).
+    /// How a phone's registration is reached: fcm (a token), up (an endpoint), apns (an iPhone's token) or ws (the background connection).
     pub fn way(rec: &Value) -> &'static str {
         match rec {
             Value::String(_) => "fcm",
             Value::Object(o) if o.contains_key("up") => "up",
+            Value::Object(o) if o.contains_key("apns") => "apns",
             _ => "ws",
         }
     }
 
-    /// Whether this phone's push route can work now (FCM needs the service account).
+    /// Whether this phone's push route can work now (FCM and APNs need their keys).
     pub fn can_send(&self, rec: &Value) -> bool {
         match Self::way(rec) {
             "fcm" => self.fcm.ready(),
+            "apns" => self.apns.ready(),
             _ => true,
         }
     }
@@ -595,6 +749,7 @@ impl Push {
             let out = match Self::way(&rec) {
                 "fcm" => self.fcm.send(rec.as_str().unwrap_or(""), &data, ttl).await,
                 "up" => self.webpush.send(&rec, &data, ttl).await,
+                "apns" => self.apns.send(&rec, &data, ttl).await,
                 _ => self.stream.send(&dev, &data, ttl),
             };
             if out == "gone"
@@ -812,8 +967,9 @@ fn approval_note(a: &Value) -> Value {
         Some((verb, rest)) if whole.chars().count() > 28 => (format!("{who} wants to {verb}"), rest.to_string()),
         _ => (whole, String::new()),
     };
-    // "run a command": the command in the body says it, "a command" adds nothing
-    let lead = if lead.starts_with("a ") || lead.starts_with("an ") { String::new() } else { lead };
+    // "a command" or "a web page" adds nothing to the detail, but "a command on desk" names the machine
+    let generic = (lead.starts_with("a ") || lead.starts_with("an ")) && lead.split_whitespace().count() <= 3;
+    let lead = if generic { String::new() } else { lead };
     let body = match (lead.is_empty(), detail.is_empty()) {
         (true, _) => detail.to_string(),
         (false, true) => lead,
@@ -917,6 +1073,22 @@ mod tests {
         let mut small = Data::new();
         small.insert("body".into(), json!("hi ü"));
         assert_eq!(fit(&small), "{\"body\":\"hi ü\"}".as_bytes());
+        // A body too short to cut ends the cutting, whatever the rest weighs.
+        let mut heavy = Data::new();
+        heavy.insert("title".into(), json!("x".repeat(5000)));
+        heavy.insert("body".into(), json!("short"));
+        assert!(fit(&heavy).len() > MAX_PLAIN);
+    }
+
+    #[test]
+    fn an_approval_names_the_machine_but_not_a_generic_target() {
+        let note =
+            |target: &str| approval_note(&json!({"who": "seimei", "aid": "a1", "target": target, "detail": "ls -la"}));
+        let (here, there) = (note("run a command"), note("run a command on desk"));
+        assert_eq!((&here["title"], &here["body"]), (&json!("seimei wants to run"), &json!("ls -la")));
+        assert_eq!(there["body"], "a command on desk\nls -la", "the machine leads the body");
+        let page = note("open a web page");
+        assert_eq!((&page["title"], &page["body"]), (&json!("seimei wants to open"), &json!("ls -la")));
     }
 
     #[test]
@@ -936,10 +1108,8 @@ mod tests {
         assert!(valid_endpoint("http://localhost:8080/up"));
         assert!(!valid_endpoint("http://192.168.1.5/up"));
         assert!(!valid_endpoint("ftp://x/y"));
-        assert_eq!(
-            [json!("t"), json!({"up": "x"}), json!({"ws": "h"})].iter().map(Push::way).collect::<Vec<_>>(),
-            ["fcm", "up", "ws"]
-        );
+        let recs = [json!("t"), json!({"up": "x"}), json!({"apns": "ab", "sandbox": true}), json!({"ws": "h"})];
+        assert_eq!(recs.iter().map(Push::way).collect::<Vec<_>>(), ["fcm", "up", "apns", "ws"]);
     }
 
     #[test]
