@@ -160,6 +160,7 @@ A reply draws a chart from a fenced `chart` block holding JSON, and maths from L
 - A formula draws only inside its own box: the page clips each one and caps KaTeX's sizes at 5em, and the app clips each paragraph, heading or cell that holds some, and each display block. So `\raisebox`, `\smash` or a big `\rule` can't paint over the page, such as an approval card below.
 - The page typesets maths with KaTeX, vendored in `web/katex/` and loaded the first time a reply holds some. To update it, copy `katex.min.js`, `katex.min.css`, `LICENSE` and `fonts/*.woff2` from the npm package's `dist/`. `katex.render` builds DOM nodes, which the page's CSP allows; its HTML string form would not be.
 - The app has no KaTeX. `Tex.kt` writes the common LaTeX as text, with Unicode symbols, italic letters and super- and subscripts. A fraction reads (a + b)/2 and a matrix (1 0; 0 1), and an unknown command stays as written, as does what nests more than 20 deep.
+- A reply that is heard has neither: `format.md` asks for none in voice replies, and the speech splitter (`voice/speech.rs`) drops fenced blocks and maths anyway.
 
 ## Dictation
 
