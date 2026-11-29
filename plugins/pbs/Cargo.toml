@@ -12,7 +12,7 @@ seimei-core = { path = "../../crates/core" }
 # The pinned client and its config keys are Proxmox VE's: the Backup Server speaks the same API.
 seimei-plugin-proxmox = { path = "../proxmox" }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["macros", "time"] }
 toml = "1.1.8"
 
 [dev-dependencies]

@@ -35,7 +35,7 @@
     "properties": {
      "store": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.-]+$",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
       "maxLength": 128,
       "description": "The datastore, as pbs_datastores lists it"
      }
@@ -53,7 +53,7 @@
     "properties": {
      "store": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.-]+$",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
       "maxLength": 128,
       "description": "The datastore, as pbs_datastores lists it"
      },
@@ -68,7 +68,7 @@
      },
      "id": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.-]+$",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
       "maxLength": 128,
       "description": "The backup id: the guest's id for vm and ct, e.g. \"105\""
      }
@@ -108,7 +108,7 @@
     "properties": {
      "store": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.-]+$",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
       "maxLength": 128,
       "description": "The datastore, as pbs_datastores lists it"
      },
@@ -123,7 +123,7 @@
      },
      "id": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.-]+$",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
       "maxLength": 128,
       "description": "The backup id: the guest's id for vm and ct, e.g. \"105\""
      },
@@ -146,7 +146,7 @@
     "properties": {
      "store": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.-]+$",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
       "maxLength": 128,
       "description": "The datastore, as pbs_datastores lists it"
      }
@@ -164,7 +164,7 @@
     "properties": {
      "store": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.-]+$",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
       "maxLength": 128,
       "description": "The datastore, as pbs_datastores lists it"
      },
@@ -179,7 +179,7 @@
      },
      "id": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.-]+$",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
       "maxLength": 128,
       "description": "The backup id: the guest's id for vm and ct, e.g. \"105\""
      },
