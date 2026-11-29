@@ -2,14 +2,19 @@
 //!
 //! The fields take *, numbers, a-b ranges, lists and /steps, with jan-dec and sun-sat names; 7 is Sunday too.
 //! As in Vixie cron, a day matches by its date or by its weekday when both fields are set, and by the set one alone otherwise.
-//! A local time that does not exist (the hour skipped in spring) never runs, and one that comes twice runs once.
+//! Across a DST change it does as cronie: a rule with * in its minute or hour runs by the clock, so through both passes of a repeated hour and not in a skipped one.
+//! A rule at set times runs once in a repeated hour, at the first pass, and a time in a skipped hour runs when the jump ends.
 
-use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
+use chrono::{Datelike, Days, Duration, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 
 const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 const DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 /// How far ahead the next run is looked for: a 29 February on a set weekday can be years away.
-const SEARCH_DAYS: u32 = 366 * 8;
+const SEARCH_DAYS: u64 = 366 * 8;
+/// Hours a DST change may shift the clock by, at most.
+const LOOK_AROUND: i64 = 3;
+/// How far past a skipped local time the end of the jump is looked for: a zone has skipped a whole day.
+const SKIP_MINUTES: i64 = 26 * 60;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cron {
@@ -23,6 +28,8 @@ pub struct Cron {
     weekdays: u8,
     any_day: bool,
     any_weekday: bool,
+    /// A * in the minute or the hour: cronie's wildcard rule.
+    wild: bool,
 }
 
 /// One field as a bit set over lo..=hi; names count from `base`.
@@ -87,6 +94,7 @@ impl Cron {
             weekdays: weekdays as u8,
             any_day: f[2].starts_with('*'),
             any_weekday: f[4].starts_with('*'),
+            wild: f[0].starts_with('*') || f[1].starts_with('*'),
         })
     }
 
@@ -108,26 +116,53 @@ impl Cron {
         day && self.months & (1 << d.month()) != 0
     }
 
+    /// The unix times a matching local time runs at, a repeated time's two readings sorted: chrono's own order is not to be trusted.
+    fn runs_at(&self, local: NaiveDateTime) -> Vec<i64> {
+        match Local.from_local_datetime(&local) {
+            LocalResult::Single(t) => vec![t.timestamp()],
+            LocalResult::Ambiguous(a, b) => {
+                let (a, b) = (a.timestamp().min(b.timestamp()), a.timestamp().max(b.timestamp()));
+                if self.wild { vec![a, b] } else { vec![a] }
+            }
+            LocalResult::None if self.wild => vec![],
+            LocalResult::None => (1..=SKIP_MINUTES)
+                .find_map(|m| Local.from_local_datetime(&(local + Duration::minutes(m))).earliest())
+                .map(|t| t.timestamp())
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// The local times that match, from `from` on and in order.
+    fn locals(&self, from: NaiveDateTime) -> impl Iterator<Item = NaiveDateTime> + '_ {
+        let first = from.date();
+        (0..SEARCH_DAYS)
+            .map_while(move |i| first.checked_add_days(Days::new(i)))
+            .filter(|d| self.runs_on(*d))
+            .flat_map(move |d| {
+                (0..24).filter(|h| self.hours & (1 << h) != 0).flat_map(move |h| {
+                    (0..60).filter(|m| self.minutes & (1 << m) != 0).filter_map(move |m| d.and_hms_opt(h, m, 0))
+                })
+            })
+            .filter(move |t| *t >= from)
+    }
+
     /// The first run after `after`, a unix time; None when it never runs again.
     pub fn next(&self, after: f64) -> Option<f64> {
-        let from = Local.timestamp_opt((after / 60.0).floor() as i64 * 60 + 60, 0).earliest()?.naive_local();
-        let mut day = from.date();
-        for _ in 0..SEARCH_DAYS {
-            if self.runs_on(day) {
-                let start = if day == from.date() { (from.hour(), from.minute()) } else { (0, 0) };
-                for h in (start.0..24).filter(|h| self.hours & (1 << h) != 0) {
-                    let m0 = if h == start.0 { start.1 } else { 0 };
-                    for m in (m0..60).filter(|m| self.minutes & (1 << m) != 0) {
-                        let local = Local.from_local_datetime(&day.and_hms_opt(h, m, 0)?).earliest();
-                        if let Some(t) = local.map(|t| t.timestamp() as f64).filter(|t| *t > after) {
-                            return Some(t);
-                        }
-                    }
+        let now = Local.timestamp_opt(after.floor() as i64, 0).single()?.naive_local();
+        // A repeated hour's second pass comes after later local times, so the look starts back and goes on past the first run found.
+        let mut best: Option<(i64, NaiveDateTime)> = None;
+        for local in self.locals(now - Duration::hours(LOOK_AROUND)) {
+            if best.is_some_and(|(_, at)| local > at + Duration::hours(LOOK_AROUND)) {
+                break;
+            }
+            for t in self.runs_at(local) {
+                if t as f64 > after && best.is_none_or(|(b, _)| t < b) {
+                    best = Some((t, local));
                 }
             }
-            day = day.succ_opt()?;
         }
-        None
+        best.map(|(b, _)| b as f64)
     }
 
     /// The shortest wait between two runs in a day, in seconds, the wait from the last run to the next day's first included.

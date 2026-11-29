@@ -30,3 +30,7 @@ url = "2.5.8"
 webauthn-rs = { version = "0.5.5", features = ["danger-credential-internals", "danger-allow-state-serialisation", "conditional-ui"] }
 webauthn-rs-proto = "0.5.5"
 webp = "0.3.1"
+
+[[test]]
+name = "dst"
+harness = false
