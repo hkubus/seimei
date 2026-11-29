@@ -303,6 +303,21 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .meter-track i { display: block; height: 100%; border-radius: inherit; background: var(--primary); }
 .meter-track i.over { background: var(--error); }
 .chart-bad { margin: -.3em 0 .7em; font-size: 13px; color: var(--text-3); }
+.chart i.ink, .chart .dot.ink { background: var(--text); fill: var(--text); }
+.chart .tick.lane { fill: var(--text-2); font-weight: 600; dominant-baseline: middle; }
+/* A rect takes its size from CSS too, so the page's own .bar and .tile would resize one: chart rects are .fill, .day and .part. */
+.chart .day, .chart .part { fill: var(--chart-1); }
+.chart .day.none { fill: var(--container-high); }
+.chart .day.on, .chart .part.on { stroke: var(--text); stroke-width: 1.5; }
+.chart text.part-label { fill: var(--text); font-weight: 600; }
+.chart text.part-value { fill: var(--text-2); }
+/* Matrix and compare: the reply's table, with each column's best marked. */
+.chart .table { margin: 0; }
+.chart th .unit { font-weight: 400; color: var(--text-3); }
+.chart td { font-variant-numeric: tabular-nums; }
+.chart td.none, .chart tr.same :is(th, td) { color: var(--text-3); }
+.chart td.best { font-weight: 600; background: color-mix(in srgb, var(--chart-1) 22%, transparent); }
+.chart-note { font-size: 12px; color: var(--text-3); }
 
 /* Maths (tex.js): its source until KaTeX has drawn it, or when KaTeX can't read it. */
 .tex:not(.drawn) { font: .9em var(--mono); color: var(--text-2); }

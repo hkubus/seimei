@@ -1,6 +1,6 @@
 """Seeds the QA server's state before start.sh launches it: workers, chat history, usage, the board (--board) and the user's own sessions as `sleep` stand-ins with fake kitty windows.
 Everything lives under tests/qa; nothing here reaches a real agent session, kitty window or phone."""
-import json, os, subprocess, sys, time, uuid
+import datetime as dt, json, os, subprocess, sys, time, uuid
 from pathlib import Path
 
 QA = Path(__file__).resolve().parent
@@ -193,6 +193,33 @@ def seed():
     add({"type": "assistant", "text": "The fit is $y = ax^2 + bx + c$ with $a \\approx 0.12$, costs stay at $5 and $10, and the error falls as \\(O(1/\\sqrt{n})\\):\n\n"
          "$$\n\\sigma_{\\bar x} = \\frac{\\sigma}{\\sqrt{n}}, \\qquad \\sum_{i=1}^{n} (x_i - \\bar x)^2 \\le \\varepsilon\n$$\n\n"
          "```math\n\\begin{pmatrix} 1 & 0 \\\\ 0 & 1 \\end{pmatrix}\n```"}, 5)
+    add({"type": "assistant", "text": "Prices across the shops I checked, with the median:\n\n" + chart(
+        {"type": "range", "title": "DAC prices", "unit": "$", "markName": "median",
+         "rows": [{"label": "moondrop dawn pro", "low": 59, "high": 89, "mark": 69}, {"label": "fiio ka17", "low": 99, "high": 139, "mark": 115},
+                  {"label": "qudelix 5k", "low": 109, "high": 125}, {"label": "hidizs s9 pro plus", "low": 75, "high": 75}]})
+        + "\n\nAnd how they score:\n\n" + chart(
+        {"type": "matrix", "title": "DACs against what matters", "rows": ["dawn pro", "ka17", "qudelix 5k"],
+         "columns": [{"name": "price", "unit": "$", "better": "low"}, {"name": "power", "unit": "mW"}, {"name": "noise", "unit": "\u00b5V", "better": "low"},
+                     {"name": "battery", "unit": "h"}],
+         "values": [[69, 230, 1.1, None], [115, 650, 1.6, None], [117, 240, 2.4, 20]]})
+        + "\n\n" + chart(
+        {"type": "compare", "title": "The two I'd pick between", "columns": ["dawn pro", "ka17"],
+         "rows": [{"label": "output", "values": ["3.5 mm and 4.4 mm", "3.5 mm and 4.4 mm"]},
+                  {"label": "power at 32 \u03a9", "values": ["230 mW", "650 mW"], "best": 1},
+                  {"label": "app", "values": [None, "FiiO Control"], "best": 1}, {"label": "price", "values": ["$69", "$115"], "best": 0}]})}, 4)
+    days = [{"date": (dt.date(2026, 11, 28) - dt.timedelta(days=k)).isoformat(), "value": (k * 7919) % 5 if k % 9 else 0} for k in range(0, 180)]
+    add({"type": "assistant", "text": "Where the backups stand:\n\n" + chart(
+        {"type": "calendar", "title": "Failed backups a day", "days": days})
+        + "\n\n" + chart(
+        {"type": "timeline", "title": "The migration", "events": [
+            {"date": "2026-09-01", "end": "2026-09-20", "label": "plan", "lane": "core"}, {"date": "2026-09-15", "end": "2026-10-30", "label": "port the store", "lane": "core"},
+            {"date": "2026-10-05", "label": "beta", "lane": "app"}, {"date": "2026-10-12", "end": "2026-11-20", "label": "app rewrite", "lane": "app"},
+            {"date": "2026-11-25", "label": "release", "lane": "app"}, {"date": "2026-10", "label": "freeze", "lane": "core"}]})
+        + "\n\nWhat fills the root disk:\n\n" + chart(
+        {"type": "treemap", "title": "/ by directory", "unit": "GiB", "items": [
+            {"label": "/var/lib/docker", "value": 142}, {"label": "/usr", "value": 61}, {"label": "/home/.cache", "value": 48},
+            {"label": "/opt", "value": 22}, {"label": "/var/log", "value": 9.5}, {"label": "/nix", "value": 31}, {"label": "/srv", "value": 4.2},
+            {"label": "/tmp", "value": 1.1}]})}, 3)
     (state / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in ev))
     (state / "threads").mkdir()
     threads = []
