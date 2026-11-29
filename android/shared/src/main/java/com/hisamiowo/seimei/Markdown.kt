@@ -15,6 +15,14 @@ import androidx.compose.ui.text.withStyle
 
 /** The small Markdown dialect of seimei's replies, as the web page's md.js reads it. Text is never run as markup. */
 sealed interface Block {
+    /** A chart block that passed Chart.kt's checks. */
+    data class Chart(val chart: com.hisamiowo.seimei.Chart) : Block
+    /** A chart block still streaming: an empty frame until it closes. */
+    data object Pending : Block
+    /** A line under a block, such as why a chart didn't draw. */
+    data class Note(val text: String) : Block
+    /** Maths on lines of its own, as text. */
+    data class Maths(val text: AnnotatedString) : Block
     data class Para(val text: AnnotatedString) : Block
     data class Heading(val level: Int, val text: AnnotatedString) : Block
     data class Code(val text: String) : Block
@@ -33,9 +41,16 @@ private val INLINE = Regex(
         "|\\*\\*([^*\\n]+)\\*\\*" +
         "|~~([^~\\n]+)~~" +
         "|(?<![\\w*])\\*([^*\\s](?:[^*\\n]*[^*\\s])?)\\*(?![\\w*])" +
-        "|(?<!\\w)_([^_\\n]+)_(?!\\w)"
+        "|(?<!\\w)_([^_\\n]+)_(?!\\w)" +
+        // Maths: \$ is a dollar; $$...$$, \(...\), \[...\], and $...$ by Pandoc's rule, so "$5 and $10" stays text.
+        """|\\\$""" +
+        """|\$\$([^`]+?)\$\$""" +
+        """|\\\((.+?)\\\)""" +
+        """|\\\[(.+?)\\\]""" +
+        """|\$(?![\s$])((?:\\.|[^$\\`])*?[^\s\\`$])\$(?![\d$])"""
 )
-private val FENCE = Regex("^\\s*(```|~~~)")
+private val FENCE = Regex("^\\s*(```|~~~)\\s*([\\w-]*)")
+private val DISPLAY = Regex("""^\s*(\$\$|\\\[)(.*)$""")
 private val ITEM = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
 private val RULE = Regex("^\\s*([-*_])(\\s*\\1){2,}\\s*$")
 private val TABLE_SEP = Regex("^\\s*\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)*\\|?\\s*$")
@@ -56,6 +71,8 @@ class Markdown(private val c: MdColors) {
                 g[6].isNotEmpty() -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { inline(g[6]) }
                 g[7].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[7]) }
                 g[8].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[8]) }
+                m.value == "\\$" -> append('$')
+                else -> g.subList(9, 13).firstOrNull { it.isNotEmpty() }.let { if (it.isNullOrBlank()) append(m.value) else appendTex(it) }
             }
         }
         append(src.substring(at))
@@ -78,7 +95,36 @@ class Markdown(private val c: MdColors) {
     private fun indent(l: String) = l.length - l.trimStart().length
     private fun isTable(ls: List<String>, i: Int) = '|' in ls[i] && i + 1 < ls.size && TABLE_SEP.matches(ls[i + 1])
     private fun startsBlock(ls: List<String>, i: Int) = FENCE.containsMatchIn(ls[i]) || HEADING.matches(ls[i]) ||
-        ls[i].startsWith(">") || ITEM.matches(ls[i]) || RULE.matches(ls[i]) || isTable(ls, i)
+        ls[i].startsWith(">") || ITEM.matches(ls[i]) || RULE.matches(ls[i]) || isTable(ls, i) || display(ls, i) != null
+
+    // Display maths from line i: $$ or \[ starting the line and its closing ending it, there or on a later line with no blank one
+    // between; the maths and its last line. Unclosed at the end, it is a reply still streaming.
+    private fun display(ls: List<String>, i: Int): Pair<String, Int>? {
+        val m = DISPLAY.find(ls[i]) ?: return null
+        val close = if (m.groupValues[1] == "\$\$") "\$\$" else "\\]"
+        val body = ArrayList<String>()
+        for (j in i until ls.size) {
+            val text = (if (j == i) m.groupValues[2] else ls[j]).trimEnd()
+            if (j > i && text.isBlank()) return null
+            val at = text.indexOf(close)
+            if (at == -1) {
+                if (text.isNotBlank()) body.add(text.trim())
+                continue
+            }
+            // A closing before the line's end is maths in the line: "$$a$$ and $$b$$".
+            if (at != text.length - close.length) return null
+            text.substring(0, at).trim().let { if (it.isNotEmpty()) body.add(it) }
+            return if (body.isEmpty()) null else body.joinToString("\n") to j
+        }
+        return if (body.isEmpty()) null else body.joinToString("\n") to ls.size - 1
+    }
+
+    // A chart block, or its source and why it didn't draw; [open] is a block still streaming.
+    private fun chart(src: String, open: Boolean): List<Block> {
+        if (open) return listOf(Block.Pending)
+        val c = parseChart(src)
+        return if (c.chart != null) listOf(Block.Chart(c.chart)) else listOf(Block.Code(src), Block.Note("This chart didn't draw: ${c.problem}."))
+    }
 
     private fun cells(row: String) =
         row.trim().removePrefix("|").removeSuffix("|").split(Regex("(?<!\\\\)\\|")).map { inline(it.trim()) }
@@ -112,7 +158,8 @@ class Markdown(private val c: MdColors) {
         return Block.Bullets(isOrdered, first, blocks) to i
     }
 
-    fun parse(src: String): List<Block> {
+    /** [live] is a reply still streaming. */
+    fun parse(src: String, live: Boolean = false): List<Block> {
         val ls = src.replace("\r\n", "\n").replace('\r', '\n').split('\n')
         val out = ArrayList<Block>()
         var i = 0
@@ -120,6 +167,7 @@ class Markdown(private val c: MdColors) {
             val line = ls[i]
             val fence = FENCE.find(line)
             val heading = HEADING.matchEntire(line)
+            val maths = if (fence == null) display(ls, i) else null
             when {
                 line.isBlank() -> i++
                 fence != null -> {
@@ -127,8 +175,19 @@ class Markdown(private val c: MdColors) {
                     val body = ArrayList<String>()
                     i++
                     while (i < ls.size && !ls[i].trim().startsWith(mark)) body.add(ls[i++])
+                    val open = live && i >= ls.size
                     i++
-                    out.add(Block.Code(body.joinToString("\n")))
+                    val text = body.joinToString("\n")
+                    val lang = fence.groupValues[2]
+                    when {
+                        lang == "chart" -> out.addAll(chart(text, open))
+                        lang == "math" && text.isNotBlank() -> out.add(Block.Maths(tex(text, display = true)))
+                        else -> out.add(Block.Code(text))
+                    }
+                }
+                maths != null -> {
+                    out.add(Block.Maths(tex(maths.first, display = true)))
+                    i = maths.second + 1
                 }
                 heading != null -> {
                     out.add(Block.Heading(heading.groupValues[1].length, inline(heading.groupValues[2])))

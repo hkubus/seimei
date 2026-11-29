@@ -151,10 +151,12 @@ Material You has no fixed colors. The app uses Android's wallpaper scheme and se
 A reply draws a chart from a fenced `chart` block holding JSON, and maths from LaTeX. Both stay in the reply's text, so the core and the wire protocol don't change. A client that doesn't know them shows the block as code and the maths as its source. `crates/core/src/format.md` teaches both to the dispatcher, the shikigami and the side threads.
 
 - The types are `line`, `bar` (upright, horizontal or stacked, with up to 3 dashed reference lines), `scatter` and `meter`. A chart holds at most 3 series and 500 values, and horizontal bars and meters at most 40 rows.
-- `web/chart.js` checks a block. One that breaks the rules stays a code block with the reason under it, so the agent can fix it. While a reply streams, an unclosed block shows an empty frame.
+- The page checks a block in `web/chart.js` and the app in `Chart.kt`, with the same rules and messages. One that breaks the rules stays a code block with the reason under it, so the agent can fix it. While a reply streams, an unclosed block shows an empty frame.
 - The page draws its own SVG at the width it gets. A chart library would bring a second color system and a vendored bundle; with SVG the series colors are CSS variables, so a theme change needs no redraw. A tap, the pointer or the arrow keys show a mark's values, and a hidden table holds them for screen readers.
+- The app draws on a Compose canvas with the page's geometry, and a tap or a drag shows a mark's values. TalkBack reads the values as sentences. The watch has no room for a plot, so it shows the title and the values as a table of a dozen rows at most.
 - Maths is `$...$`, `$$...$$`, `\(...\)` and `\[...\]` in a line, and a display block from a line that starts with `$$` or `\[`, or a `math` fence. `$` follows Pandoc's rule, so "$5 and $10" stays text, and `\$` is a dollar.
 - The page typesets maths with KaTeX, vendored in `web/katex/` and loaded the first time a reply holds some. To update it, copy `katex.min.js`, `katex.min.css`, `LICENSE` and `fonts/*.woff2` from the npm package's `dist/`. `katex.render` builds DOM nodes, which the page's CSP allows; its HTML string form would not be.
+- The app has no KaTeX. `Tex.kt` writes the common LaTeX as text, with Unicode symbols, italic letters and super- and subscripts. A fraction reads (a + b)/2 and a matrix (1 0; 0 1), and an unknown command stays as written.
 
 ## Dictation
 
@@ -230,7 +232,7 @@ The binary, the server and the clients:
 - `crates/server/src/lib.rs`: every HTTP route. `threads.rs` has the handlers for side threads, watch rules and the files gallery, and `adb.rs` the watch's adb relay.
 - `crates/seimei/src`: `main.rs` for startup and the account commands, `lib.rs` for the list of built-in plugins, `setup.rs` and `update.rs`.
 - `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer. Then `chat.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. `md.js` renders replies, `chart.js` draws their charts and `tex.js` their maths. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
-- `android/`: the app, with the same screens in Compose. `Dictate.kt` is the mic.
+- `android/`: the app, with the same screens in Compose. `Dictate.kt` is the mic. `shared/` holds what the phone and the watch both use: `Markdown.kt` reads replies, `Chart.kt` checks their charts and `Tex.kt` writes their maths. The phone's `Charts.kt` draws the charts.
 
 ## Tests
 
