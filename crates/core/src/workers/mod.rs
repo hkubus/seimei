@@ -74,6 +74,14 @@ pub const CONTEXTS: [(&str, f64); 4] =
     [("200k", 200_000.0), ("256k", 256_000.0), ("400k", 400_000.0), ("1m", 1_000_000.0)];
 /// The states in which a shikigami counts as working.
 pub const ACTIVE: [&str; 2] = ["running", "asking"];
+
+/// Whether a worker or side thread in `state` can be stopped.
+pub fn stoppable(state: &str) -> bool {
+    ACTIVE.contains(&state) || state == "starting"
+}
+
+/// How long stop waits for a cancelled turn to end before closing a hung session.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a started process must stay up before adopt ends the user's session.
 const START_SETTLE: Duration = Duration::from_secs(1);
 /// A shikigami's process is closed this soon after its turn ends (each idle one holds about 330 MB); the next message resumes the session, a cold start of about 3 s.
@@ -905,11 +913,14 @@ struct Session {
     /// The agent's text so far, said in chunks: one assistant event once something else comes, or a pause.
     chunk: String,
     chunk_until: Option<Instant>,
+    /// The agent's thought so far, said in chunks: one update event once something else comes.
+    thought: String,
     /// The message the chunks make so far (a pause may say it in parts): its report is all of it.
     message: String,
     /// A new ACP session: its first prompt carries the shikigami prompt.
     fresh: bool,
     stopping: bool,
+    stop_due: Option<Instant>,
     /// The user's message cut into the running turn: that turn's end is not the task's end.
     cut: bool,
     last_text: String,
@@ -951,9 +962,11 @@ impl Session {
             queued: vec![],
             chunk: String::new(),
             chunk_until: None,
+            thought: String::new(),
             message: String::new(),
             fresh: false,
             stopping: false,
+            stop_due: None,
             cut: false,
             last_text: String::new(),
             turn_text: false,
@@ -970,7 +983,7 @@ impl Session {
 
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         loop {
-            let (grace, idle, chunk) = (self.grace, self.idle, self.chunk_until);
+            let (grace, idle, chunk, stop_due) = (self.grace, self.idle, self.chunk_until, self.stop_due);
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(c) => self.command(c).await,
@@ -986,6 +999,7 @@ impl Session {
                 },
                 _ = sleep_until(grace.unwrap_or_else(far)), if grace.is_some() => self.settle(),
                 _ = sleep_until(chunk.unwrap_or_else(far)), if chunk.is_some() => self.said(),
+                _ = sleep_until(stop_due.unwrap_or_else(far)), if stop_due.is_some() => self.stop_timed_out().await,
                 _ = sleep_until(idle.unwrap_or_else(far)), if idle.is_some() => {
                     // Close an idle session's process; the next message resumes it.
                     self.idle = None;
@@ -1006,13 +1020,19 @@ impl Session {
         }
         self.pool.plugins.forget(&self.w.name(), Some(&self.w.id));
         self.turn = false;
+        self.stopping = false;
+        self.stop_due = None;
         self.queued.clear();
+        self.chunk.clear();
+        self.chunk_until = None;
+        self.thought.clear();
         self.shells.clear();
         self.shell_wait = false;
     }
 
     /// The stream ended: the agent process is gone.
     async fn ended(&mut self) {
+        let stopping = self.stopping;
         let dropped = self.queued.len();
         self.close().await;
         if let Some(done) = self.aside.take() {
@@ -1026,12 +1046,30 @@ impl Session {
             };
             self.w.add(json!({"type": "system", "text": text}));
         }
-        if self.w.is_thread() && ACTIVE.contains(&self.w.state().as_str()) {
+        if stopping && stoppable(&self.w.state()) {
+            self.stopped();
+        } else if self.w.is_thread() && stoppable(&self.w.state()) {
             self.w.add(json!({"type": "system", "level": "error", "text": "Its process exited mid-turn"}));
             self.w.set("idle", |_| {});
-        } else if ACTIVE.contains(&self.w.state().as_str()) {
+        } else if stoppable(&self.w.state()) {
             self.w.set("failed", |r| r.summary = "The session's process exited.".into());
             self.pool.report(&self.w, "failed", "The session's process exited mid-turn (crashed or killed).");
+        }
+    }
+
+    /// A cancelled turn did not end in time: close the hung session and settle as stopped.
+    async fn stop_timed_out(&mut self) {
+        self.stop_due = None;
+        if !self.stopping {
+            return;
+        }
+        self.tasks.clear();
+        self.grace = None;
+        self.shell_wait = false;
+        self.drop_queued();
+        self.close().await;
+        if stoppable(&self.w.state()) {
+            self.stopped();
         }
     }
 
@@ -1110,6 +1148,7 @@ impl Session {
             return Ok(());
         }
         self.stopping = false;
+        self.stop_due = None;
         let sent = {
             let client = self.client.as_ref().expect("a session");
             if running { client.steer(json!(&styled)) } else { client.query(&styled) }
@@ -1128,6 +1167,7 @@ impl Session {
         sent.map_err(|e| e.to_string())?;
         self.w.add(ev);
         self.w.set("running", |r| r.question = None);
+        self.turn = true;
         self.cut |= cut;
         Ok(())
     }
@@ -1149,42 +1189,61 @@ impl Session {
 
     async fn stop(&mut self) {
         let state = self.w.state();
-        if self.w.agent().is_some() && !self.turn {
-            // No turn runs (it asked, then ended its turn; or a restart): stopping only ends the wait.
-            if ACTIVE.contains(&state.as_str()) {
-                self.queued.clear();
+        if !stoppable(&state) {
+            return;
+        }
+        // Clear any steer marker and queued messages right away so nothing starts a new turn after cancel.
+        self.cut = false;
+        self.drop_queued();
+        if self.w.agent().is_some() {
+            if !self.turn {
+                self.stopping = false;
+                self.stop_due = None;
                 self.stopped();
+                return;
+            }
+            if let Some(c) = &self.acp {
+                self.stopping = true;
+                if let Err(e) = c.cancel() {
+                    eprintln!("seimei: cancelling {}: {e}", self.w.name());
+                    self.stopped();
+                    self.go_idle();
+                } else {
+                    self.stop_due = Some(Instant::now() + STOP_TIMEOUT);
+                }
+            } else {
+                self.stopped();
+                self.go_idle();
             }
             return;
         }
-        if let Some(c) = &self.acp {
-            self.stopping = true;
-            if let Err(e) = c.cancel() {
-                eprintln!("seimei: cancelling {}: {e}", self.w.name());
-            }
-            return;
-        }
-        if self.client.is_none() && state == "asking" {
-            // Asking after a restart: no process runs, so stopping only ends the wait.
+        let Some(client) = &self.client else {
             self.stopped();
+            self.go_idle();
             return;
-        }
-        let Some(client) = &self.client else { return };
-        if !ACTIVE.contains(&state.as_str()) {
+        };
+        if !self.turn {
+            // No turn runs (asking after turn end, or waiting on subagents/shells/grace): no result will follow.
+            if (!self.tasks.is_empty() || self.shell_wait)
+                && let Err(e) = client.interrupt().await
+            {
+                eprintln!("seimei: interrupting {}: {e}", self.w.name());
+            }
+            self.tasks.clear();
+            self.grace = None;
+            self.shell_wait = false;
+            self.stopped();
+            self.go_idle();
             return;
         }
         self.stopping = true;
         if let Err(e) = client.interrupt().await {
             eprintln!("seimei: interrupting {}: {e}", self.w.name());
-        }
-        if (!self.tasks.is_empty() || self.grace.is_some() || self.shell_wait) && self.w.state() == "running" {
-            // No turn runs while it only waits for subagents (or after a trivial turn), so no result will say it stopped.
-            self.tasks.clear();
-            self.grace = None;
-            self.shell_wait = false;
-            self.stopping = false;
             self.stopped();
+            self.go_idle();
+            return;
         }
+        self.stop_due = Some(Instant::now() + STOP_TIMEOUT);
     }
 
     async fn tune(&mut self, effort: Option<String>, model: Option<String>, by: &str) -> Result<Vec<String>, String> {
@@ -1339,7 +1398,11 @@ impl Session {
                 ContentBlock::ToolUse { id, name, input } => {
                     self.step(id, name, input);
                     let summary = summarize(input);
-                    self.w.add(json!({"type": "tool", "tool_id": id, "name": name, "summary": summary}));
+                    let mut ev = json!({"type": "tool", "tool_id": id, "name": name, "summary": summary});
+                    if let Some(cmd) = crate::transcripts::full_command(input, &summary) {
+                        ev["command"] = json!(cmd);
+                    }
+                    self.w.add(ev);
                     self.w.doing(json!({"name": name, "summary": summary}));
                 }
                 _ => {}
@@ -1384,6 +1447,7 @@ impl Session {
 
     /// A new turn after the worker settled (its queued message, a subagent's report): it runs again.
     fn turn_goes_on(&mut self) {
+        self.turn = true;
         self.grace = None;
         self.shell_wait = false;
         if matches!(self.w.state().as_str(), "done" | "failed") {
@@ -1421,7 +1485,9 @@ impl Session {
         }
         let text = if said.is_empty() { self.last_text.trim().to_string() } else { said };
         let state = self.w.state();
-        if state == "asking" || trivial && matches!(state.as_str(), "done" | "failed" | "stopped") {
+        if (state == "asking" && !self.stopping)
+            || (trivial && matches!(state.as_str(), "done" | "failed" | "stopped"))
+        {
         } else if self.stopping {
             self.stopped();
         } else if !self.tasks.is_empty() && !msg.is_error {
@@ -1429,6 +1495,7 @@ impl Session {
             let n = self.tasks.len();
             let doing = format!("Waiting for {n} subagent{}", if n > 1 { "s" } else { "" });
             self.w.set("running", |r| r.doing = json!({"text": doing}));
+            self.turn = false;
             return;
         } else if !self.shells.is_empty() && !msg.is_error {
             // Its background commands still run: reporting now would drop their result.
@@ -1436,6 +1503,7 @@ impl Session {
             let doing = format!("Waiting for {n} background command{}", if n > 1 { "s" } else { "" });
             self.w.set("running", |r| r.doing = json!({"text": doing}));
             self.shell_wait = true;
+            self.turn = false;
             return;
         } else if msg.is_error {
             let said = crate::util::turn_error(if text.is_empty() { &msg.subtype } else { &text });
@@ -1444,6 +1512,7 @@ impl Session {
         } else if trivial && state == "running" {
             // Nothing said: most likely a replayed notification ahead of the user's message, so no report yet.
             self.grace = Some(Instant::now() + TRIVIAL_GRACE);
+            self.turn = false;
             return;
         } else {
             self.done(&text);
@@ -1460,6 +1529,7 @@ impl Session {
             && let Some(c) = &self.client
             && c.query(SHELLS_DONE).is_ok()
         {
+            self.turn = true;
             return;
         }
         if self.w.state() == "running" && self.tasks.is_empty() {
@@ -1492,7 +1562,9 @@ impl Session {
     }
 
     fn go_idle(&mut self) {
+        self.turn = false;
         self.stopping = false;
+        self.stop_due = None;
         self.idle = Some(Instant::now() + IDLE_DISCONNECT);
     }
 }
@@ -1728,6 +1800,8 @@ pub struct Pool {
     terminal: String,
     /// The enabled plugins: their env, the groups summon grants, and how a session opens in a terminal.
     pub plugins: Arc<Plugins>,
+    /// Shared ACP process pool, reused across the dispatcher and every shikigami on a multiplexing agent.
+    pub acp: Arc<acp::Pool>,
     /// The ACP agents a shikigami can run on (config [agents]), set once at startup.
     pub agents: OnceLock<BTreeMap<String, Agent>>,
     /// The default harness for shikigami when summon names none (config [workers] harness), set once at startup.
@@ -1776,6 +1850,7 @@ impl Pool {
                 push: OnceLock::new(),
                 terminal: parts.terminal,
                 plugins: parts.plugins,
+                acp: Arc::new(acp::Pool::new().with_cwd(home())),
                 agents: OnceLock::new(),
                 default_harness: OnceLock::new(),
                 deny_paths: OnceLock::new(),
@@ -1982,10 +2057,14 @@ impl Pool {
         }
     }
 
-    /// Metrics for every shikigami (or one), newest first. Blocking: it prices transcripts.
+    /// Metrics for every shikigami (or one), newest first. Blocking: it prices transcripts across all harnesses.
     pub fn metrics(&self, cost: &Cost, events: &WorkerEvents, only: Option<&str>) -> Vec<Value> {
         cost.refresh();
-        let spend = cost.sessions(0.0, f64::INFINITY);
+        let mut spend = cost.sessions(0.0, f64::INFINITY);
+        let extra = self.usage.extra_sessions(&crate::agy::default_root(), &crate::usage_cache::default_codex_root());
+        for (sid, s) in extra {
+            spend.entry(sid).or_default().merge(&s);
+        }
         let by_worker = events.get();
         let at = now();
         let mut out = vec![];
@@ -1997,6 +2076,70 @@ impl Pool {
             let mut m = metrics::worker(&rec, &log, evs, s, at);
             m["harness"] = json!(self.harness_key(rec.harness.as_deref()));
             out.push(m);
+        }
+        out
+    }
+
+    /// Per-session metadata for all shikigami and side threads, keyed by session id, for Usage enrichment.
+    pub fn session_meta(&self, events: &WorkerEvents) -> HashMap<String, crate::usage::SessionMeta> {
+        let by_worker = events.get();
+        let at = now();
+        let mut out = HashMap::new();
+        for w in self.all() {
+            let rec = w.rec();
+            if rec.state == "released" || rec.session_id.is_empty() {
+                continue;
+            }
+            let log = w.log.scan_user_events();
+            let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
+            let m = metrics::worker(&rec, &log, evs, None, at);
+            out.insert(
+                rec.session_id,
+                crate::usage::SessionMeta {
+                    worker_id: Some(rec.id),
+                    thread_id: None,
+                    state: rec.state,
+                    model: rec.model,
+                    effort: rec.effort.unwrap_or_default(),
+                    context: rec.context_cap,
+                    cwd: rec.cwd,
+                    wall_sec: m["wall"].as_f64().unwrap_or(0.0),
+                    busy_sec: m["busy"].as_f64().unwrap_or(0.0),
+                    reopened: m["reopened"] == true,
+                    followups: m["followups"].as_u64().unwrap_or(0) as usize,
+                    followups_seimei: m["followups_by"]["seimei"].as_u64().unwrap_or(0) as usize,
+                    followups_user: m["followups_by"]["user"].as_u64().unwrap_or(0) as usize,
+                    asks: m["asks"].as_u64().unwrap_or(0) as usize,
+                },
+            );
+        }
+        for w in self.threads() {
+            let rec = w.rec();
+            if rec.session_id.is_empty() {
+                continue;
+            }
+            let log = w.log.scan_user_events();
+            let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
+            let m = metrics::worker(&rec, &log, evs, None, at);
+            out.insert(
+                rec.session_id,
+                crate::usage::SessionMeta {
+                    worker_id: None,
+                    thread_id: Some(rec.id),
+                    state: rec.state,
+                    model: rec.model,
+                    effort: rec.effort.unwrap_or_default(),
+                    context: rec.context_cap,
+                    cwd: rec.cwd,
+                    wall_sec: m["wall"].as_f64().unwrap_or(0.0),
+                    busy_sec: m["busy"].as_f64().unwrap_or(0.0),
+                    reopened: false,
+                    followups: 0,
+                    followups_seimei: 0,
+                    followups_user: 0,
+                    asks: 0,
+                },
+            );
         }
         out
     }

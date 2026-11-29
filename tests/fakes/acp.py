@@ -24,8 +24,10 @@ DSH_OPTIONS = [{"optionId": "allow-once", "name": "Allow once", "kind": "allow_o
                {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}]
 
 out_lock = threading.Lock()
+state_lock = threading.Lock()
 waiting: dict = {}  # id of a request to the client -> queue for its answer
 cancelled: set = set()  # sessions whose turn the client cancelled
+steerable: dict = {}  # sid -> {"steered": Event, "tool_done": Event} for an active steerable turn
 sessions: dict = {}  # id -> {"cwd", "mcp", "mode", "history"}
 next_id = [0]
 
@@ -46,9 +48,10 @@ def send(msg: dict):
 
 def ask(method: str, params: dict) -> dict:
     """A request to the client; its answer (result or error)."""
-    next_id[0] += 1
-    i, q = next_id[0], queue.Queue()
-    waiting[i] = q
+    with state_lock:
+        next_id[0] += 1
+        i, q = next_id[0], queue.Queue()
+        waiting[i] = q
     send({"id": i, "method": method, "params": params})
     return q.get()
 
@@ -60,21 +63,69 @@ def update(sid: str, u: dict):
 def say(sid: str, text: str, kind: str = "agent_message_chunk"):
     update(sid, {"sessionUpdate": kind, "content": {"type": "text", "text": text}})
     if kind != "agent_thought_chunk":
-        sessions[sid]["history"].append([kind, text])
+        with state_lock:
+            s = sessions.get(sid)
+            if s is not None:
+                s["history"].append([kind, text])
 
 
 def save(sid: str):
-    s = sessions[sid]
+    with state_lock:
+        s = sessions.get(sid)
+        if s is None:
+            return
+        data = {"cwd": s["cwd"], "history": list(s["history"])}
     (DIR / "sessions").mkdir(parents=True, exist_ok=True)
-    (DIR / "sessions" / f"{sid}.json").write_text(json.dumps({"cwd": s["cwd"], "history": s["history"]}))
+    (DIR / "sessions" / f"{sid}.json").write_text(json.dumps(data))
 
 
-def turn(sid: str, text: str) -> str:
+def turn(sid: str, text: str, req_id: int) -> str:
     """Plays one prompt; its stop reason."""
     cmd, _, rest = next((ln for ln in text.splitlines() if ln.startswith("!")), "").partition(" ")
+    if cmd == "!steertool":
+        st = {"steered": threading.Event(), "tool_done": threading.Event()}
+        steerable[sid] = st
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_s1", "title": "Run make", "kind": "execute",
+                     "status": "in_progress", "rawInput": {"command": "make"}})
+        for _ in range(500):
+            if st["steered"].is_set():
+                send({"id": req_id, "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 120, "outputTokens": 15, "totalTokens": 135},
+                }})
+                time.sleep(0.05)
+                update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_s1", "status": "completed",
+                             "content": [{"type": "content", "content": {"type": "text", "text": "ran make"}}]})
+                st["tool_done"].set()
+                return "superseded"
+            if sid in cancelled:
+                steerable.pop(sid, None)
+                update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_s1", "status": "failed"})
+                return "cancelled"
+            time.sleep(0.02)
+        steerable.pop(sid, None)
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_s1", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "ran make"}}]})
+        say(sid, "Old reply.")
+        return "end_turn"
     if cmd == "!think":
         say(sid, "Thinking it over.", "agent_thought_chunk")
         say(sid, "Done thinking.")
+    elif cmd == "!thinksteps":
+        for part in ["Checking ", "the files."]:
+            say(sid, part, "agent_thought_chunk")
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_t1", "title": "Run ls", "kind": "execute",
+                     "status": "in_progress", "rawInput": {"command": "ls"}})
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_t1", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "a.rs"}}]})
+        say(sid, "   \n  ", "agent_thought_chunk")
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_t2", "title": "Run pwd", "kind": "execute",
+                     "status": "in_progress", "rawInput": {"command": "pwd"}})
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_t2", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "/work"}}]})
+        for part in ["Wrapping ", "up."]:
+            say(sid, part, "agent_thought_chunk")
+        say(sid, "All set.")
     elif cmd == "!chunks":
         for part in ["one ", "two ", "three"]:
             say(sid, part)
@@ -166,6 +217,8 @@ def turn(sid: str, text: str) -> str:
         say(sid, json.dumps(r.get("error") or r.get("result")))
     elif cmd == "!mode":
         say(sid, f"mode {sessions[sid]['mode']}")
+    elif cmd == "!cwd":
+        say(sid, sessions[sid]["cwd"])
     else:
         say(sid, f"You said: {text}")
     return "end_turn"
@@ -207,9 +260,23 @@ def prompt(i, p: dict):
         return
     text = "".join(b.get("text", "") for b in p["prompt"] if b.get("type") == "text")
     sessions[sid]["history"].append(["user_message_chunk", text])
-    cancelled.discard(sid)
-    stop = turn(sid, text)
+    prev = steerable.pop(sid, None)
+    if prev is not None:
+        prev["steered"].set()
+        prev["tool_done"].wait(timeout=5)
+        if sid in cancelled:
+            stop = "cancelled"
+        elif text.strip() == "!wait":
+            stop = turn(sid, text, i)
+        else:
+            say(sid, f"Steered: {text.strip()}")
+            stop = "end_turn"
+    else:
+        cancelled.discard(sid)
+        stop = turn(sid, text, i)
     save(sid)
+    if stop == "superseded":
+        return
     if stop.startswith("error:"):
         send({"id": i, "error": {"code": -32603, "message": stop.removeprefix("error:")}})
     else:
@@ -219,17 +286,24 @@ def prompt(i, p: dict):
 def handle(msg: dict):
     i, method, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
     if method is None:  # an answer to one of ours
-        q = waiting.pop(msg.get("id"), None)
+        with state_lock:
+            q = waiting.pop(msg.get("id"), None)
         if q:
             q.put(msg)
         return
     if method == "initialize":
         caps = {"loadSession": not os.environ.get("FAKE_ACP_NO_LOAD"), "promptCapabilities": {"image": True},
                 "mcpCapabilities": {"http": bool(os.environ.get("FAKE_ACP_HTTP")), "sse": False}}
+        scaps = {}
         if os.environ.get("FAKE_ACP_RESUME"):
-            caps["sessionCapabilities"] = {"resume": {}}
+            scaps["resume"] = {}
+        if os.environ.get("FAKE_ACP_MUX"):
+            scaps["close"] = {}
+        if scaps:
+            caps["sessionCapabilities"] = scaps
+        name = "Antigravity ACP Server" if os.environ.get("FAKE_ACP_STEER") else "fake-acp"
         send({"id": i, "result": {"protocolVersion": 1, "agentCapabilities": caps, "authMethods": [],
-                                  "agentInfo": {"name": "fake-acp", "version": "0.1.0"}}})
+                                  "agentInfo": {"name": name, "version": "0.1.0"}}})
     elif method in ("session/new", "session/load", "session/resume"):
         if not Path(p.get("cwd", "")).is_dir():
             send({"id": i, "error": {"code": -32602, "message": f"no folder {p.get('cwd')}"}})
@@ -248,7 +322,8 @@ def handle(msg: dict):
                     crash.unlink()
                     os._exit(3)
                 history = json.loads(f.read_text())["history"]
-        sessions[sid] = {"cwd": p["cwd"], "mcp": p.get("mcpServers") or [], "mode": "ask", "history": []}
+        with state_lock:
+            sessions[sid] = {"cwd": p["cwd"], "mcp": p.get("mcpServers") or [], "mode": "ask", "history": []}
         if os.environ.get("FAKE_ACP_EARLY_MCP"):
             sessions[sid]["early"] = mcp_call(sid, os.environ["FAKE_ACP_EARLY_MCP"], "tools/list", {})
         for kind, text in history:
@@ -258,6 +333,15 @@ def handle(msg: dict):
             res["sessionId"] = sid
             save(sid)
         send({"id": i, "result": res})
+    elif method == "session/close":
+        sid = p.get("sessionId")
+        cancelled.add(sid)
+        with state_lock:
+            st = steerable.pop(sid, None)
+            sessions.pop(sid, None)
+        if st is not None:
+            st["steered"].set()
+        send({"id": i, "result": {}})
     elif method == "session/prompt":
         threading.Thread(target=prompt, args=(i, p), daemon=True).start()
     elif method == "session/cancel":

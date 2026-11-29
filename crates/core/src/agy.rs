@@ -409,6 +409,12 @@ pub async fn send(row: &Live, text: &str) -> Result<(), String> {
     crate::terminal::type_plain(pid, text, &[]).await
 }
 
+/// Press Escape in the session's terminal window to interrupt its active turn.
+pub async fn stop(row: &Live) -> Result<(), String> {
+    let pid = row.rec["agy"]["screen"].as_i64().ok_or("not an agy session")?;
+    crate::terminal::interrupt(pid, None).await
+}
+
 /// Last prompts and assistant texts, open questions and tool calls still running, in the shape of `sessions::peek`.
 pub fn peek(row: &Live, count: usize) -> Result<Value, String> {
     let path = transcript_of(row)?;
@@ -469,8 +475,13 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
                     open.push_back(tid.clone());
                     if emit {
                         let args = decode_args(&tc["args"]);
-                        out.push(json!({"id": tid, "type": "tool", "name": tc["name"], "tool_id": tid,
-                            "summary": call_summary(&args), "t": t}));
+                        let sum = call_summary(&args);
+                        let mut ev = json!({"id": tid, "type": "tool", "name": tc["name"], "tool_id": tid,
+                            "summary": sum, "t": t});
+                        if let Some(cmd) = crate::transcripts::full_command(&args, &sum) {
+                            ev["command"] = json!(cmd);
+                        }
+                        out.push(ev);
                     }
                 }
             }
@@ -579,6 +590,11 @@ impl SessionSource for Source {
             send(&row, &text).await?;
             Ok(SendOutcome { via: None, note: None })
         })
+    }
+
+    fn stop(&self, row: &Live) -> BoxFuture<Result<(), String>> {
+        let row = row.clone();
+        Box::pin(async move { stop(&row).await })
     }
 
     fn fingerprint(&self, row: &Live, _tick: u64) -> Option<u64> {
@@ -1273,6 +1289,15 @@ mod tests {
         assert_eq!(evs[5]["text"].as_str().unwrap().len(), 25_000);
         assert_eq!(evs[6]["type"], "tool");
         assert_eq!(evs[6]["summary"], "foo");
+        assert!(evs[6].get("command").is_none());
+        // Multi-line CommandLine keeps a one-line summary and attaches the full command.
+        let run = page_events(
+            &[json!({"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-11-28T12:00:06Z",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"echo one\\necho two\""}}]})],
+            None,
+        );
+        assert_eq!((run[0]["summary"].as_str(), run[0]["command"].as_str()), (Some("echo one"), Some("echo one\necho two")));
     }
 
     #[test]

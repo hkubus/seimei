@@ -1,0 +1,41 @@
+package com.hisamiowo.seimei
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class NumbersTest {
+    @Test fun pctFormatsWholeAndFractionalNumbers() {
+        assertEquals("0%", pct(0.0))
+        assertEquals("0%", pct(-0.05))
+        assertEquals("0%", pct(0.00001))
+        assertEquals("0.4%", pct(0.004))
+        assertEquals("0.45%", pct(0.0045))
+        assertEquals("1.5%", pct(0.015))
+        assertEquals("10%", pct(0.10))
+        assertEquals("13.7%", pct(0.137))
+        assertEquals("18%", pct(0.18))
+        assertEquals("42%", pct(0.42))
+        assertEquals("42.6%", pct(0.426))
+        assertEquals("100%", pct(1.0))
+    }
+
+    @Test fun spanFormatsCompactDurations() {
+        assertEquals("0s", span(0.0))
+        assertEquals("12s", span(12.0))
+        assertEquals("1m", span(60.0))
+        assertEquals("40m", span(40 * 60.0))
+        assertEquals("2h", span(2 * 3600.0))
+        assertEquals("1h 5m", span(65 * 60.0))
+        assertEquals("1h 52m", span(112 * 60.0))
+        assertEquals("3d", span(3 * 86400.0))
+    }
+
+    @Test fun resetTextUsesCompactDurations() {
+        val nowMs = 1_800_000_000_000L
+        assertTrue(resetText((nowMs + 40 * 60_000L) / 1000.0, nowMs).endsWith(", in 40m"))
+        assertTrue(resetText((nowMs + 120 * 60_000L) / 1000.0, nowMs).endsWith(", in 2h"))
+        assertTrue(resetText((nowMs + 112 * 60_000L) / 1000.0, nowMs).endsWith(", in 1h 52m"))
+        assertTrue(resetText((nowMs + 3 * 86_400_000L) / 1000.0, nowMs).endsWith(", in 3d"))
+    }
+}

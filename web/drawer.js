@@ -1,17 +1,21 @@
-// The navigation drawer (M3 modal): seimei and search, the recent side threads, agents and watches, files and memory; usage and settings at its foot.
-// The menu icon opens it, and so does a sideways swipe anywhere; the phone's back button closes it.
-import { $, S, hooks, el, svg, short, when } from './util.js';
-import { fromWorker, fromSession, tile, tint, pageOpen } from './agents.js';
+// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei and search, side threads, agents, watches, files and memory; usage and settings at its foot.
+import { $, S, hooks, el, svg, fmtPct, short, when } from './util.js';
+import { fromWorker, fromSession, tile, pageOpen } from './agents.js';
 import { THR } from './threads.js';
 import { WATCH_ICON, due, loadWatches } from './pages.js';
-import { tone, fmtPct } from './usage.js';
-import { sheet } from './sheet.js';
+import { tone } from './usage.js';
+import { sheetOpen } from './sheet.js';
 import { SEARCH } from './search.js';
 import { MEMORY } from './memory.js';
 
 const wrap = $('drawer');
+const panel = $('drawer-nav');
 const list = $('drawer-list');
 const foot = $('drawer-foot');
+const desktop = matchMedia('(min-width: 1080px)');
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const isRail = () => desktop.matches;
+const CLOSE_FALLBACK_MS = 220;
 const CHEV = 'm9 6 6 6-6 6';
 const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
 const FILES = 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 16l4.5-4.5 4 4 2.5-2.5L20 18M15.5 8.5v.01';
@@ -22,7 +26,14 @@ const RECENT = { threads: 3, agents: 4, watches: 3 };
 // Set by app.js: where a pick goes (a page, a thread, the threads archive, a search hit in the chat).
 export const nav = { go: () => {}, thread: () => {}, agent: () => {}, threadsArchive: () => {}, chatEvent: () => {} };
 
-export const drawerOpen = () => !wrap.hidden;
+// What a pick does once the drawer's history entry is gone (app.js runs it from popstate).
+let after = null;
+let backing = false;
+let reopen = false;
+let closeTimer = null;
+let onEnd = null;
+
+export const drawerOpen = () => !isRail() && !wrap.hidden && !wrap.classList.contains('closing') && (!backing || reopen);
 
 function item(icon, label, { trail = null, on = false, cls = '', run }) {
   const b = el('button', `ditem sl${on ? ' on' : ''}${cls ? ` ${cls}` : ''}`);
@@ -35,6 +46,37 @@ function item(icon, label, { trail = null, on = false, cls = '', run }) {
   if (on) b.setAttribute('aria-current', 'page');
   b.addEventListener('click', () => pick(run));
   return b;
+}
+
+function setOn(b, on) {
+  b.classList.toggle('on', on);
+  if (on) b.setAttribute('aria-current', 'page');
+  else b.removeAttribute('aria-current');
+}
+
+function setBadge(b, n) {
+  let badge = b.querySelector(':scope > .nbadge');
+  if (!n) {
+    badge?.remove();
+    return;
+  }
+  const text = n > 99 ? '99+' : String(n);
+  if (!badge) {
+    badge = el('i', 'nbadge', text);
+    b.append(badge);
+  } else if (badge.textContent !== text) {
+    badge.textContent = text;
+  }
+}
+
+function syncChildren(parent, next) {
+  const keep = new Set(next);
+  for (const child of [...parent.children]) {
+    if (!keep.has(child)) child.remove();
+  }
+  for (let i = 0; i < next.length; i++) {
+    if (parent.children[i] !== next[i]) parent.insertBefore(next[i], parent.children[i] || null);
+  }
 }
 
 function head(label, run) {
@@ -77,94 +119,262 @@ function recentAgents() {
   return items.sort((a, b) => (rank[a.state] ?? 2) - (rank[b.state] ?? 2) || b.since - a.since).slice(0, RECENT.agents);
 }
 
+// Persistent drawer nodes so SSE ticks patch in place without dropping focus or restarting animations.
+let ui = null;
+const threadNodes = new Map();
+const agentNodes = new Map();
+const watchNodes = new Map();
+
+function ensureUI() {
+  if (ui) return ui;
+  const seimei = item(glyph(), 'seimei', { run: () => nav.go('chat') });
+  const hrs = [el('hr'), el('hr'), el('hr'), el('hr')];
+  const hdThreads = head('Side threads', () => nav.go('threads'));
+  const darch = item(svg(ARCH, 22), 'Archived', { cls: 'darch', run: () => nav.threadsArchive() });
+  const hdAgents = head('Agents', () => nav.go('agents'));
+  const hdWatches = head('Watches', () => nav.go('watches'));
+  const search = item(svg(SEARCH, 22), 'Search', { run: () => nav.go('search') });
+  const files = item(svg(FILES, 22), 'Files', { run: () => nav.go('files') });
+  const memory = item(svg(MEMORY, 22), 'Memory', { run: () => nav.go('memory') });
+
+  const uRing = usageRing(0);
+  const uFill = uRing.querySelector('.f');
+  const uTime = el('time');
+  uTime.hidden = true;
+  const usage = item(uRing, 'Usage', { trail: uTime, run: () => nav.go('usage') });
+  const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
+  foot.replaceChildren(usage, settings);
+
+  ui = { seimei, search, hrs, hdThreads, darch, hdAgents, hdWatches, files, memory, usage, uFill, uTime, settings };
+  return ui;
+}
+
 export function renderDrawer() {
-  if (wrap.hidden) return;
+  if (!drawerOpen() && !isRail()) return;
+  const d = ensureUI();
   const tab = S.tab;
   const parts = [];
-  const n = S.unread || 0;
-  parts.push(item(glyph(), 'seimei', { on: tab === 'chat', run: () => nav.go('chat'),
-    trail: n ? el('i', 'nbadge', n > 99 ? '99+' : String(n)) : null }));
-  parts.push(item(svg(SEARCH, 22), 'Search', { on: tab === 'search', run: () => nav.go('search') }));
-  parts.push(el('hr'));
+  setOn(d.seimei, tab === 'chat');
+  setBadge(d.seimei, S.unread || 0);
+  setOn(d.search, tab === 'search');
+  parts.push(d.seimei, d.search, d.hrs[0], d.hdThreads);
 
-  parts.push(head('Side threads', () => nav.go('threads')));
+  const liveThreads = new Set();
   for (const t of S.threads.slice(0, RECENT.threads)) {
-    parts.push(item(svg(THR, 22), t.name, { run: () => nav.thread(t.id), trail: t.unread ? el('i', 'ndot') : null }));
+    liveThreads.add(t.id);
+    let rec = threadNodes.get(t.id);
+    if (!rec) {
+      const node = item(svg(THR, 22), t.name, { run: () => nav.thread(t.id) });
+      rec = { el: node, lbl: node.querySelector('.lbl') };
+      threadNodes.set(t.id, rec);
+    }
+    if (rec.lbl.textContent !== t.name) rec.lbl.textContent = t.name;
+    setBadge(rec.el, t.unread || 0);
+    parts.push(rec.el);
   }
-  if (S.threadsArchived) parts.push(item(svg(ARCH, 22), 'Archived', { cls: 'darch', run: () => nav.threadsArchive() }));
-  parts.push(el('hr'));
+  for (const k of [...threadNodes.keys()]) if (!liveThreads.has(k)) threadNodes.delete(k);
+  if (S.threadsArchived) parts.push(d.darch);
+  parts.push(d.hrs[1], d.hdAgents);
 
-  parts.push(head('Agents', () => nav.go('agents')));
+  const liveAgents = new Set();
   for (const x of recentAgents()) {
-    const name = el('b', null, x.name);
-    const proj = el('small', null, x.project && x.project !== x.name ? x.project : '');
-    if (x.project) proj.style.color = tint(x.project);
-    parts.push(item(miniTile(x), [name, proj], { cls: `ag ${x.state}`, run: () => nav.agent(x.kind, x.id),
-      trail: el('time', null, x.state === 'done' ? when(x.since) : short(x.since)) }));
+    const key = `${x.kind}:${x.id}`;
+    liveAgents.add(key);
+    const tileKey = `${x.state}:${!!x.bad}:${x.end || ''}:${x.name}:${x.project || ''}`;
+    const projText = x.project && x.project !== x.name ? x.project : '';
+    const timeText = x.state === 'done' ? when(x.since) : short(x.since);
+    let rec = agentNodes.get(key);
+    if (!rec) {
+      const nameEl = el('b', null, x.name);
+      const projEl = el('small', null, projText);
+      const timeEl = el('time', null, timeText);
+      const tEl = miniTile(x);
+      const node = item(tEl, [nameEl, projEl], { cls: `ag ${x.state}`, run: () => nav.agent(x.kind, x.id), trail: timeEl });
+      rec = { el: node, tile: tEl, tileKey, nameEl, projEl, timeEl };
+      agentNodes.set(key, rec);
+    } else {
+      const cls = `ditem sl ag ${x.state}`;
+      if (rec.el.className !== cls) rec.el.className = cls;
+      if (rec.nameEl.textContent !== x.name) rec.nameEl.textContent = x.name;
+      if (rec.projEl.textContent !== projText) rec.projEl.textContent = projText;
+      if (rec.timeEl.textContent !== timeText) rec.timeEl.textContent = timeText;
+      if (rec.tileKey !== tileKey) {
+        const nextTile = miniTile(x);
+        rec.tile.replaceWith(nextTile);
+        rec.tile = nextTile;
+        rec.tileKey = tileKey;
+      }
+    }
+    parts.push(rec.el);
   }
-  parts.push(el('hr'));
+  for (const k of [...agentNodes.keys()]) if (!liveAgents.has(k)) agentNodes.delete(k);
+  parts.push(d.hrs[2], d.hdWatches);
 
-  parts.push(head('Watches', () => nav.go('watches')));
+  const liveWatches = new Set();
   for (const w of S.watches.slice(0, RECENT.watches)) {
-    parts.push(item(svg(WATCH_ICON[w.group] || WATCH_ICON.ping, 22), w.title, { run: () => nav.go('watches'),
-      trail: w.group === 'time' ? el('time', null, due(w.at)) : null }));
+    const key = `${w.group || 'ping'}:${w.title}`;
+    liveWatches.add(key);
+    const dueText = w.group === 'time' ? due(w.at) : '';
+    let rec = watchNodes.get(key);
+    if (!rec) {
+      const timeEl = el('time', null, dueText);
+      timeEl.hidden = !dueText;
+      const node = item(svg(WATCH_ICON[w.group] || WATCH_ICON.ping, 22), w.title, { run: () => nav.go('watches'), trail: timeEl });
+      rec = { el: node, timeEl };
+      watchNodes.set(key, rec);
+    } else {
+      if (rec.timeEl.textContent !== dueText) rec.timeEl.textContent = dueText;
+      rec.timeEl.hidden = !dueText;
+    }
+    parts.push(rec.el);
   }
-  parts.push(el('hr'));
-  parts.push(item(svg(FILES, 22), 'Files', { on: tab === 'files', run: () => nav.go('files') }));
-  parts.push(item(svg(MEMORY, 22), 'Memory', { on: tab === 'memory', run: () => nav.go('memory') }));
-  list.replaceChildren(...parts);
+  for (const k of [...watchNodes.keys()]) if (!liveWatches.has(k)) watchNodes.delete(k);
+  parts.push(d.hrs[3]);
+  setOn(d.files, tab === 'files');
+  setOn(d.memory, tab === 'memory');
+  parts.push(d.files, d.memory);
+  syncChildren(list, parts);
 
   const w = S.usage?.windows?.five_hour;
   const pct = w ? Math.min(Math.max(Number(w.utilization || 0) * 100, 0), 100) : 0;
   const pctText = w ? fmtPct(w.utilization) : '';
   const label = w?.label || '5-hour window';
   const t = !w ? '' : S.usage.status === 'rejected' ? 'bad' : tone(w.utilization);
-  const usage = item(usageRing(pct), 'Usage', { on: tab === 'usage', cls: t === 'ok' ? '' : t, run: () => nav.go('usage'),
-    trail: w ? el('time', null, pctText) : null });
-  usage.dataset.tone = t;
-  if (w) usage.setAttribute('aria-label', `Usage, ${label} ${pctText} used`);
-  foot.replaceChildren(usage, item(svg(TUNE, 22), 'Settings', { on: tab === 'settings', run: () => nav.go('settings') }));
+  setOn(d.usage, tab === 'usage');
+  d.usage.classList.toggle('warn', t === 'warn');
+  d.usage.classList.toggle('bad', t === 'bad');
+  d.usage.dataset.tone = t;
+  const dash = `${pct.toFixed(2)} 100`;
+  if (d.uFill.getAttribute('stroke-dasharray') !== dash) d.uFill.setAttribute('stroke-dasharray', dash);
+  d.uTime.hidden = !w;
+  if (w && d.uTime.textContent !== pctText) d.uTime.textContent = pctText;
+  if (w) d.usage.setAttribute('aria-label', `Usage, ${label} ${pctText} used`);
+  else d.usage.removeAttribute('aria-label');
+  setOn(d.settings, tab === 'settings');
 }
 hooks.drawer = renderDrawer;
 
 // ---------- open and close ----------
 
-// What a pick does once the drawer's history entry is gone (app.js runs it from popstate).
-let after = null;
+function cancelClose() {
+  if (onEnd) {
+    panel.removeEventListener('animationend', onEnd);
+    onEnd = null;
+  }
+  if (closeTimer) {
+    clearTimeout(closeTimer);
+    closeTimer = null;
+  }
+  wrap.classList.remove('closing');
+}
+
+function finishClose() {
+  cancelClose();
+  wrap.hidden = true;
+}
 
 export function openDrawer() {
-  if (!wrap.hidden || pageOpen() || !sheet.wrap.hidden) return;
+  if (isRail() || pageOpen() || sheetOpen()) return;
+  if (backing) {
+    // A close's history.back() is still in flight; keep the drawer open and re-push once popstate settles.
+    reopen = true;
+    after = null;
+    cancelClose();
+    wrap.hidden = false;
+    renderDrawer();
+    loadWatches();
+    list.querySelector('.ditem.on, .ditem')?.focus({ preventScroll: true });
+    return;
+  }
+  if (drawerOpen()) return;
+  reopen = false;
+  cancelClose();
   wrap.hidden = false;
-  history.pushState({ drawer: true }, '');
+  if (!history.state?.drawer) history.pushState({ drawer: true }, '');
   renderDrawer();
   loadWatches();
   list.querySelector('.ditem.on, .ditem')?.focus({ preventScroll: true });
 }
 
 function pick(run) {
+  if (isRail()) return run();
   after = run;
   closeDrawer();
 }
 
 export function closeDrawer() {
-  if (wrap.hidden) return;
-  if (history.state?.drawer) history.back();
-  else drawerGone();
+  if (isRail()) return;
+  if (backing) {
+    reopen = false;
+    return;
+  }
+  if (!drawerOpen()) return;
+  if (history.state?.drawer) {
+    backing = true;
+    history.back();
+  } else {
+    drawerGone();
+  }
 }
+
+desktop.addEventListener('change', () => {
+  if (isRail()) {
+    const hadBack = backing;
+    reopen = false;
+    after = null;
+    finishClose();
+    if (!hadBack && history.state?.drawer) {
+      backing = true;
+      history.back();
+    }
+    renderDrawer();
+    loadWatches();
+  }
+});
+if (isRail()) requestAnimationFrame(() => { renderDrawer(); loadWatches(); });
 
 // popstate: the drawer's entry is gone; then the pick, if any.
 export function drawerGone() {
-  wrap.hidden = true;
+  backing = false;
   const run = after;
   after = null;
+  if (isRail() || wrap.hidden || reducedMotion.matches) {
+    finishClose();
+  } else {
+    cancelClose();
+    wrap.classList.add('closing');
+    onEnd = (e) => {
+      if (e.target === panel && e.animationName === 'drawerOut') finishClose();
+    };
+    panel.addEventListener('animationend', onEnd);
+    closeTimer = setTimeout(finishClose, CLOSE_FALLBACK_MS);
+  }
   // Closed without a pick: focus goes back to the menu icon
   if (run) run();
-  else $('drawer-btn').focus({ preventScroll: true });
+  else if (!isRail()) $('drawer-btn').focus({ preventScroll: true });
+}
+
+// Handles popstate for drawer closes, preserving a 0ms reopen.
+export function drawerPop() {
+  if (backing) {
+    backing = false;
+    if (reopen) {
+      reopen = false;
+      if (!isRail() && !wrap.hidden && !history.state?.drawer) history.pushState({ drawer: true }, '');
+      return true;
+    }
+    drawerGone();
+    return true;
+  }
+  if (drawerOpen() && !history.state?.drawer) {
+    drawerGone();
+    return true;
+  }
+  return false;
 }
 
 $('drawer-btn').addEventListener('click', openDrawer);
 $('drawer-scrim').addEventListener('click', closeDrawer);
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !wrap.hidden) closeDrawer(); });
 
 // A sideways swipe anywhere opens it, and one back to the left closes it.
 // The screen's edges belong to the phone's back gesture, so the swipe cannot wait for an edge.
@@ -187,9 +397,9 @@ function takes(el, right) {
 
 document.addEventListener('touchstart', (e) => {
   swipe = null;
-  if (e.touches.length !== 1) return;
-  const open = !wrap.hidden;
-  if (!open && (pageOpen() || !sheet.wrap.hidden)) return;
+  if (isRail() || e.touches.length !== 1) return;
+  const open = drawerOpen();
+  if (!open && (pageOpen() || sheetOpen())) return;
   const p = e.touches[0];
   swipe = { x: p.clientX, y: p.clientY, t: e.timeStamp, el: e.target, open, ours: false };
 }, { passive: true });

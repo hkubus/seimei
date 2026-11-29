@@ -483,6 +483,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/sessions/{pid}/adopt", post(session_adopt))
         .route("/api/sessions/{pid}", get(session))
         .route("/api/sessions/{pid}/send", post(session_send))
+        .route("/api/sessions/{pid}/stop", post(session_stop))
         .route("/api/sessions/{pid}/archive", post(session_archive))
         .route("/api/sessions/{pid}/answer", post(session_answer))
         .route("/api/asr", get(asr::status).post(asr::transcribe))
@@ -1414,11 +1415,29 @@ async fn usage_view(State(app): Shared) -> Response {
     resp
 }
 
-/// Today's tokens per harness and per session, seimei's and the user's own: kept off /api/usage, since it reads transcripts.
+/// Today and weekly sessions per harness, seimei's and the user's own: kept off /api/usage, since it reads transcripts.
 async fn usage_today(State(app): Shared) -> Response {
     let today = tokio::task::spawn_blocking(move || {
         let own = app.pool.own_sessions();
-        app.usage.today(&app.cost, &seimei_core::agy::default_root(), &own)
+        let mut meta = app.pool.session_meta(&app.worker_events);
+        if let Some(sid) = app.dispatcher.session_id() {
+            let ds = app.dispatcher.state();
+            let busy = ds["busy"] == true;
+            meta.entry(sid).or_insert_with(|| seimei_core::usage::SessionMeta {
+                state: if busy { "working".into() } else { "idle".into() },
+                model: ds["model"].as_str().unwrap_or("").to_string(),
+                effort: ds["effort"].as_str().unwrap_or("").to_string(),
+                cwd: ds["cwd"].as_str().unwrap_or("").to_string(),
+                ..seimei_core::usage::SessionMeta::default()
+            });
+        }
+        app.usage.today_enriched(
+            &app.cost,
+            &seimei_core::agy::default_root(),
+            &seimei_core::usage_cache::default_codex_root(),
+            &own,
+            &meta,
+        )
     });
     let resp = ok(today.await.unwrap_or_else(|_| json!({})));
     seimei_core::util::trim_heap();
@@ -1428,8 +1447,13 @@ async fn usage_today(State(app): Shared) -> Response {
 async fn cost_view(State(app): Shared) -> Response {
     let me = app.clone();
     let summary = tokio::task::spawn_blocking(move || {
-        me.cost.refresh();
-        me.cost.summary(me.usage.week_resets())
+        let own = me.pool.own_sessions();
+        me.usage.cost_all(
+            &me.cost,
+            &seimei_core::agy::default_root(),
+            &seimei_core::usage_cache::default_codex_root(),
+            &own,
+        )
     });
     let resp = ok(summary.await.unwrap_or_else(|_| json!({})));
     seimei_core::util::trim_heap();
@@ -1848,6 +1872,8 @@ async fn session(
         Ok(Err(e)) => return text(StatusCode::INTERNAL_SERVER_ERROR, &e),
         Err(e) => return text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
+    let mut info = info;
+    info["stoppable"] = json!(reach.is_none() && (sess.rec["kind"] != "bg" || sess.elsewhere()));
     unattach(&app, &mut tl["events"]);
     let mut out = json!({"session": info});
     for (k, v) in tl.as_object().into_iter().flatten() {
@@ -1899,6 +1925,31 @@ async fn session_archive(State(app): Shared, UrlPath(pid): UrlPath<String>, byte
         return text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
     ok(json!({"archived": on}))
+}
+
+/// Interrupt the active turn of one of the user's own sessions without closing it.
+async fn session_stop(State(app): Shared, UrlPath(pid): UrlPath<String>) -> Response {
+    let (sess, _) = attempt!(user_session(&app, &pid).await);
+    if let Some(src) = sessions::source_for(&sess) {
+        return match src.stop(&sess).await {
+            Ok(()) => {
+                app.watcher.nudge();
+                ok(json!({"ok": true}))
+            }
+            Err(e) => conflict(e),
+        };
+    }
+    let (spid, elsewhere, name) = (sess.screen_pid(), sess.elsewhere(), sess.name.clone());
+    if sess.rec["kind"] == "bg" && !elsewhere {
+        return conflict("Cannot interrupt a background session without an open terminal.");
+    }
+    match terminal::interrupt(spid, elsewhere.then_some(name.as_str())).await {
+        Ok(()) => {
+            app.watcher.nudge();
+            ok(json!({"ok": true}))
+        }
+        Err(e) => conflict(e),
+    }
 }
 
 /// Type the user's message into the session's own terminal window; without one, write it to the session's inbox.
@@ -2318,6 +2369,42 @@ mod tests {
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["items"].as_array().unwrap().len(), 1);
         assert_eq!(v["items"][0]["file"], "f1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_stop_route_returns_404_for_missing_or_invalid_pid() {
+        let dir = std::env::temp_dir().join(format!("seimei-server-sstop-{}", seimei_core::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let push = Push::new(
+            events.clone(),
+            None,
+            seimei_core::push::Fcm::new(dir.join("fcm.json")),
+            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+        );
+        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth: None,
+                origins: ["https://example.test".into()].into(),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                shikigami: "default".into(),
+                terminal: "sh".into(),
+                plugins,
+                asr: None,
+                voice: seimei_core::voice::Config::from_toml(None),
+            })
+            .unwrap(),
+        );
+        let resp = session_stop(State(app.clone()), UrlPath("not-a-pid".into())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = session_stop(State(app), UrlPath("999999999".into())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

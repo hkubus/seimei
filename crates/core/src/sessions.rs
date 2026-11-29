@@ -200,6 +200,14 @@ pub trait SessionSource: Sync {
     fn page(&self, row: &Live, from: Option<u64>) -> Result<(Value, Value), String>;
     /// Deliver a user message to the session.
     fn send(&self, row: &Live, text: &str) -> BoxFuture<Result<SendOutcome, String>>;
+    /// Whether this session's active turn can be interrupted from seimei.
+    fn can_stop(&self, row: &Live) -> bool {
+        row.rec["reach"].is_null()
+    }
+    /// Interrupt the session's active turn without closing it.
+    fn stop(&self, _row: &Live) -> BoxFuture<Result<(), String>> {
+        Box::pin(async { Err("This session cannot be interrupted from here.".into()) })
+    }
     /// Lightweight fingerprint for `Watcher::follow` (changes whenever new steps appear).
     fn fingerprint(&self, row: &Live, tick: u64) -> Option<u64>;
 }
@@ -778,8 +786,13 @@ pub fn timeline(path: &Path, start: Option<u64>, events: usize) -> Value {
             } else if b["type"] == "tool_use" {
                 let inp = input_of(b);
                 let id = b["id"].as_str().map_or_else(|| format!("{uid}:{i}"), String::from);
-                out.push(json!({"id": id, "type": "tool", "name": b["name"], "tool_id": b["id"],
-                    "summary": summary(&inp), "t": t}));
+                let sum = summary(&inp);
+                let mut ev = json!({"id": id, "type": "tool", "name": b["name"], "tool_id": b["id"],
+                    "summary": sum, "t": t});
+                if let Some(cmd) = transcripts::full_command(&inp, &sum) {
+                    ev["command"] = json!(cmd);
+                }
+                out.push(ev);
             }
         }
     }
@@ -931,6 +944,8 @@ fn listing_with_targets(own: &Own) -> (Vec<Value>, Vec<FollowTarget>) {
         let model = b["model"].as_str().map(|m| m.strip_prefix("claude-").unwrap_or(m)).filter(|m| !m.is_empty());
         let waiting = rec["waitingFor"].as_str();
         let watch = path.unwrap_or_else(|| harness::transcript_path(&s.session_id, &s.cwd));
+        let reach = terminal::reachable(s.screen_pid());
+        let stoppable = reach.is_none() && (rec["kind"] != "bg" || s.elsewhere());
         targets.push(FollowTarget::File { pid: s.pid, path: watch });
         out.push(json!({"pid": s.pid, "name": s.name, "session_id": s.session_id,
             "status": rec["status"].as_str().unwrap_or("?"), "waiting_for": rec["waitingFor"],
@@ -943,7 +958,7 @@ fn listing_with_targets(own: &Own) -> (Vec<Value>, Vec<FollowTarget>) {
             // The session it continues, when the harness moved a terminal's session to this job.
             "moved_from": if s.origin.is_empty() { Value::Null } else { json!({"session_id": s.origin, "pid": s.origin_pid}) },
             // The process whose window shows it: its own, or a parked terminal's.
-            "screen": s.screen_pid(), "proc_start": rec["procStart"], "reach": terminal::reachable(s.screen_pid())}));
+            "screen": s.screen_pid(), "proc_start": rec["procStart"], "reach": reach, "stoppable": stoppable}));
     }
     for src in sources() {
         for s in src.scan(own) {
@@ -982,12 +997,13 @@ pub fn outside_row(s: &Live, project: Value) -> Value {
         None => String::new(),
     };
     let inbox = source_for(s).map_or(Value::Null, |src| src.inbox_path(s));
+    let stoppable = source_for(s).is_some_and(|src| src.can_stop(s));
     json!({"pid": s.pid, "name": s.name, "session_id": s.session_id, "status": status, "waiting_for": waiting,
         "waiting_text": waiting_text, "since": s.since, "active": s.active, "cwd": s.cwd, "kind": s.kind,
         "question": !ask.is_null(), "ask": if ask.is_null() { Value::Null } else { first },
         "project": project, "line": line, "context": null, "doing": s.rec["doing"], "model": s.rec["model"],
         "effort": null, "ask_detail": ask, "job": null, "moved_from": null, "screen": s.pid, "proc_start": null,
-        "reach": s.rec["reach"], "inbox": inbox})
+        "reach": s.rec["reach"], "stoppable": stoppable, "inbox": inbox})
 }
 
 /// What the scan knows about one session.
@@ -1234,6 +1250,7 @@ fn list_sig(rows: &[Value]) -> Vec<Value> {
                 r["context"],
                 r["doing"]["tool_id"],
                 r["reach"],
+                r["stoppable"],
                 active,
                 r["archived"]
             ])
@@ -1673,5 +1690,26 @@ mod tests {
         next_ask[0]["ask_detail"]["tool_id"] = json!("t2");
         assert_ne!(list_sig(&base), list_sig(&renamed_sid));
         assert_ne!(list_sig(&base), list_sig(&next_ask));
+    }
+
+    #[test]
+    fn timeline_attaches_full_command_only_when_it_differs_from_summary() {
+        let dir = std::env::temp_dir().join(format!("seimei-tl-cmd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let rows = [
+            json!({"type": "assistant", "uuid": "u1", "timestamp": "2026-11-28T12:00:00Z", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}},
+                {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "echo hi\necho bye"}}
+            ]}}),
+        ];
+        std::fs::write(&path, rows.iter().map(|r| r.to_string() + "\n").collect::<String>()).unwrap();
+        let evs = timeline(&path, None, 20)["events"].as_array().unwrap().clone();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0]["summary"], "ls");
+        assert!(evs[0].get("command").is_none());
+        assert_eq!(evs[1]["summary"], "echo hi");
+        assert_eq!(evs[1]["command"], "echo hi\necho bye");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

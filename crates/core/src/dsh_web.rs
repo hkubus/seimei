@@ -388,7 +388,13 @@ fn page_events(evs: &[Value]) -> Vec<Value> {
             }
             "tool/call" => {
                 let id = as_text(&d["callId"]);
-                out.push(json!({"id": id, "type": "tool", "name": d["name"], "tool_id": id, "summary": summary(&input(e)), "t": t}));
+                let inp = input(e);
+                let sum = summary(&inp);
+                let mut ev = json!({"id": id, "type": "tool", "name": d["name"], "tool_id": id, "summary": sum, "t": t});
+                if let Some(cmd) = crate::transcripts::full_command(&inp, &sum) {
+                    ev["command"] = json!(cmd);
+                }
+                out.push(ev);
             }
             "tool/result" => {
                 let (id, text) = (as_text(&d["message"]["toolCallId"]), text_parts(&d["message"]["content"]));
@@ -453,6 +459,13 @@ pub fn send(row: &Live, text: &str) -> Result<String, String> {
         ("steer", _) => "into its running turn, at its next step".into(),
         _ => "as a new turn".into(),
     })
+}
+
+/// Interrupt the session's running turn through dsh web's cancel endpoint.
+pub fn cancel(row: &Live) -> Result<(), String> {
+    let s = server_of(row)?;
+    call(&s, "session/cancel", json!({"request": {"sessionId": row.session_id}}))?;
+    Ok(())
 }
 
 /// Lightweight API state fingerprint for `follow`, throttled to every 4th tick (~1 s).
@@ -529,6 +542,17 @@ impl SessionSource for Source {
         Box::pin(async move {
             let how = tokio::task::spawn_blocking(move || send(&row, &text)).await.map_err(|e| e.to_string())??;
             Ok(SendOutcome { via: Some("dsh"), note: Some(how) })
+        })
+    }
+
+    fn can_stop(&self, _row: &Live) -> bool {
+        true
+    }
+
+    fn stop(&self, row: &Live) -> BoxFuture<Result<(), String>> {
+        let row = row.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || cancel(&row)).await.map_err(|e| e.to_string())?
         })
     }
 
@@ -684,7 +708,8 @@ mod tests {
             ev(6, "turn/end", json!({"reason": {"kind": "completed"}})),
             ev(7, "turn/end", json!({"reason": {"kind": "error", "error": {"message": "400"}}})),
         ];
-        let kinds: Vec<(String, String)> = page_events(&evs)
+        let rendered = page_events(&evs);
+        let kinds: Vec<(String, String)> = rendered
             .iter()
             .map(|e| (as_text(&e["type"]), as_text(e.get("text").unwrap_or(&e["summary"]))))
             .collect();
@@ -697,6 +722,14 @@ mod tests {
             ("system", "Failed: 400"),
         ];
         assert_eq!(kinds, want.map(|(a, b)| (a.to_string(), b.to_string())));
+        // Short single-line command omits the command field; multi-line keeps the full script.
+        assert!(rendered[3].get("command").is_none());
+        let multi = page_events(&[ev(
+            8,
+            "tool/call",
+            json!({"callId": "c2", "name": "bash", "arguments": "{\"command\":\"cd /tmp\\nls -la\"}"}),
+        )]);
+        assert_eq!((multi[0]["summary"].as_str(), multi[0]["command"].as_str()), (Some("cd /tmp"), Some("cd /tmp\nls -la")));
         let b = brief(&evs[..4]);
         assert_eq!(
             (b["line"].as_str(), b["doing"]["tool"].as_str(), b["doing"]["since"].as_f64()),
@@ -717,5 +750,40 @@ mod tests {
         assert_eq!(status(&st(false, json!([])), &failed), "failed: 400: bad");
         assert_eq!(status(&st(false, json!([])), &done), "idle");
         assert_eq!(status(&json!({}), &[]), "idle");
+    }
+
+    #[test]
+    fn cancel_posts_session_cancel_with_cookie_and_source_is_stoppable() {
+        use std::net::TcpListener;
+        let dir = std::env::temp_dir().join(format!("seimei-dsh-cancel-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret_b64 = b64url(&[9u8; 32]);
+        std::fs::write(
+            dir.join(".credentials.yaml"),
+            format!("client-connection/browser-session:\n  secret: \"{secret_b64}\"\n"),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"result":{"ok":true,"value":{"accepted":true}}}"#;
+            let resp = format!(
+                "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            req
+        });
+        let r = row("busy", json!({"dsh": {"port": port, "home": dir, "server": 1}}));
+        assert!(SOURCE.can_stop(&r));
+        assert_eq!(cancel(&r), Ok(()));
+        let req = srv.join().unwrap();
+        assert!(req.starts_with("POST /api/session/cancel HTTP/1.0\r\n"));
+        assert!(req.contains("\"sessionId\":\"session-a\""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

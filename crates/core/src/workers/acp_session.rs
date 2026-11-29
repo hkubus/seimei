@@ -23,7 +23,8 @@ impl Session {
         stdio.insert("shikigami".into(), Value::Object(plugins.own_stdio_server(&name, Some(&self.w.id))));
         let mcp = acp_servers(stdio);
         let mcp_http = acp_servers(http);
-        let mut env = self.pool.plugins.env(&name);
+        // ACP sessions share one process per agent config, so their process env stays session-neutral.
+        let mut env = self.pool.plugins.env(if a.protocol == "codex" { &name } else { "seimei" });
         env.extend(a.env);
         let is_agy = crate::agy::is_binary(Path::new(&a.command));
         let model = Some(r.model.clone()).filter(|m| !m.is_empty() && !m.starts_with("acp:")).or(a.model);
@@ -42,7 +43,7 @@ impl Session {
         let handler: Arc<dyn acp::Handler> = Arc::new(AcpSide { w: self.w.clone() });
         let c = match a.protocol.as_str() {
             "codex" => codex::connect(opts, handler).await,
-            _ => acp::Client::connect(opts, handler).await,
+            _ => self.pool.acp.connect(opts, handler).await,
         };
         let mut c = c.map_err(|e| format!("{agent}: {e}"))?;
         // Its log has the history a loaded session replays.
@@ -65,13 +66,26 @@ impl Session {
         Ok(())
     }
 
-    /// A message for the agent: a new turn, or the next one when a turn runs (ACP has no message into a turn).
+    /// Whether a message sent mid-turn can steer the running ACP turn directly.
+    fn can_steer_acp(&self) -> bool {
+        self.acp_agy || self.acp.as_ref().is_some_and(acp::Client::supports_steer)
+    }
+
+    /// A message for the agent: a new turn, a mid-turn steer when supported, or queued for the next turn.
     pub(super) fn prompt_acp(&mut self, text: String) -> Result<(), String> {
-        if self.turn {
+        let steer = self.turn && self.can_steer_acp();
+        if self.turn && !steer {
             self.queued.push(text);
             return Ok(());
         }
+        if steer {
+            self.said();
+            self.flush_thought();
+        } else {
+            self.thought.clear();
+        }
         self.stopping = false;
+        self.stop_due = None;
         self.last_text.clear();
         self.message.clear();
         let prompt = if self.fresh { format!("{}\n{text}", self.w.prompt()) } else { text };
@@ -95,20 +109,37 @@ impl Session {
         self.last_text = self.message.clone();
     }
 
+    /// Its thought so far, as one update event.
+    pub(super) fn flush_thought(&mut self) {
+        let text = std::mem::take(&mut self.thought);
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.w.add(json!({"type": "update", "text": text}));
+    }
+
     pub(super) fn acp_event(&mut self, ev: acp::Event) {
         use acp::{Event, Update};
         match ev {
             Event::Update(Update::Text(t)) => {
+                self.flush_thought();
                 self.chunk.push_str(&t);
                 self.chunk_until = Some(Instant::now() + CHUNK_PAUSE);
             }
-            // Its thinking stays out of the log, as the default harness's does.
-            Event::Update(Update::Thought(_)) => {}
+            Event::Update(Update::Thought(t)) => {
+                if !t.trim().is_empty() && !self.chunk.is_empty() {
+                    self.said();
+                    self.message.clear();
+                }
+                self.thought.push_str(&t);
+            }
             // Codex's own bookkeeping: no break in what it says.
             Event::Update(Update::Usage(u)) => self.acp_usage = Some(u),
             Event::Update(Update::RateLimits(_) | Update::Compacted) => {}
             Event::Update(u) => {
                 self.said();
+                self.flush_thought();
                 self.message.clear();
                 match u {
                     Update::ToolCall(t) => {
@@ -118,7 +149,11 @@ impl Session {
                         let call = Call { who, worker, session, agent: None, id: &t.id, tool: &tool, input: &input };
                         self.pool.audit.call(call);
                         let (name, summary) = tool_line(&t);
-                        self.w.add(json!({"type": "tool", "tool_id": t.id, "name": name, "summary": summary}));
+                        let mut ev = json!({"type": "tool", "tool_id": t.id, "name": name, "summary": summary});
+                        if let Some(cmd) = crate::transcripts::full_command(&input, &summary) {
+                            ev["command"] = json!(cmd);
+                        }
+                        self.w.add(ev);
                         self.w.doing(json!({"name": name, "summary": summary}));
                     }
                     Update::ToolCallUpdate(t) if matches!(t.status.as_str(), "completed" | "failed") => {
@@ -132,6 +167,7 @@ impl Session {
             }
             Event::TurnEnd(end) => {
                 self.said();
+                self.flush_thought();
                 self.turn = false;
                 self.turn_ended(end);
             }
@@ -157,26 +193,43 @@ impl Session {
         }
     }
 
+    /// Drops queued ACP messages and records a system note so nothing disappears silently.
+    pub(super) fn drop_queued(&mut self) -> String {
+        let n = self.queued.len();
+        self.queued.clear();
+        let unsent = match n {
+            0 => return String::new(),
+            1 => " The message sent during the turn did not go.".to_string(),
+            n => format!(" The {n} messages sent during the turn did not go."),
+        };
+        self.w.add(json!({"type": "system", "text": unsent.trim()}));
+        unsent
+    }
+
     /// A turn ended with its stop reason (or the agent failed): the next queued message goes on, else it reports.
     pub(super) fn turn_ended(&mut self, end: Result<String, String>) {
+        self.stop_due = None;
         let fresh = self.w.edit(|r| {
             r.turns += 1;
             r.turns == 1
         });
         let r = self.w.rec();
         let label = format!("{} {}", if self.w.is_thread() { "side thread" } else { "shikigami" }, r.name);
-        let usage = if let Some(u) = self.acp_usage.take() {
-            let t = &u["total"];
+        let usage = if self.acp_agy {
+            self.acp_usage = None;
+            crate::agy::session_usage(None, &r.session_id)
+        } else if let Some(u) = self.acp_usage.take() {
+            let t = if u["total"].is_object() { &u["total"] } else { &u };
             let n = |k: &str| t[k].as_i64().unwrap_or(0);
+            let cached = t["cachedInputTokens"].as_i64().or_else(|| t["cachedReadTokens"].as_i64()).unwrap_or(0);
+            let write = t["cacheWriteInputTokens"].as_i64().or_else(|| t["cachedWriteTokens"].as_i64()).unwrap_or(0);
             let model = if r.model.is_empty() { "acp" } else { r.model.as_str() };
             Some(json!({model: {
-                "inputTokens": n("inputTokens") - n("cachedInputTokens"),
+                "inputTokens": (n("inputTokens") - cached).max(0),
                 "outputTokens": n("outputTokens"),
-                "cacheReadInputTokens": n("cachedInputTokens"),
-                "cacheCreationInputTokens": n("cacheWriteInputTokens"),
+                "cacheReadInputTokens": cached,
+                "cacheCreationInputTokens": write,
             }}))
-        } else if self.acp_agy {
-            crate::agy::session_usage(None, &r.session_id)
         } else {
             None
         };
@@ -191,19 +244,14 @@ impl Session {
             self.pool.usage.nudge();
         }
         let stopped = self.stopping || end.as_deref() == Ok("cancelled");
-        let queued = std::mem::take(&mut self.queued);
-        if !stopped && end.is_ok() && !queued.is_empty() && self.prompt_acp(queued.join("\n\n")).is_ok() {
-            return;
+        if !stopped && end.is_ok() && !self.queued.is_empty() {
+            let queued = std::mem::take(&mut self.queued);
+            if self.prompt_acp(queued.join("\n\n")).is_ok() {
+                return;
+            }
+            self.queued = queued;
         }
-        // Messages that came during the turn and cannot go on: said, never dropped quietly.
-        let unsent = match queued.len() {
-            0 => String::new(),
-            1 => " The message sent during the turn did not go.".to_string(),
-            n => format!(" The {n} messages sent during the turn did not go."),
-        };
-        if !unsent.is_empty() {
-            self.w.add(json!({"type": "system", "text": unsent.trim()}));
-        }
+        let unsent = self.drop_queued();
         let text = self.last_text.trim().to_string();
         let state = self.w.state();
         if state == "asking" && !stopped {
