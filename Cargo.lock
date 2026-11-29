@@ -1943,6 +1943,7 @@ dependencies = [
  "seimei-core",
  "seimei-plugin-browser",
  "seimei-plugin-desktop",
+ "seimei-plugin-homeassistant",
  "seimei-plugin-music",
  "seimei-plugin-queue",
  "seimei-server",
@@ -2004,6 +2005,19 @@ dependencies = [
  "seimei-core",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "seimei-plugin-homeassistant"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "regex",
+ "reqwest",
+ "seimei-core",
+ "serde_json",
+ "tokio",
+ "toml",
 ]
 
 [[package]]

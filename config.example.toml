@@ -43,6 +43,7 @@ enabled = []
 #   browser  Firefox or a Chromium browser through the extension in plugins/browser/extension/.
 #   music    Quod Libet and the session's media players (MPRIS).
 #   queue    GPU turns: every session's GPU and NPU commands take turns (claude-queue's shim and prefix).
+#   homeassistant  the house's devices and sensors through Home Assistant's REST API.
 
 # [plugins.desktop]
 # backend = "niri"     # niri, sway, hyprland, kde, gnome or x11 (any EWMH window manager); found from the session when left out
@@ -56,6 +57,12 @@ enabled = []
 
 # [plugins.queue]
 # lib = "~/.local/lib/claude-queue"   # where claude-queue's library lives
+
+# [plugins.homeassistant]
+# url = "http://homeassistant.local:8123"   # Home Assistant's address; the plugin stays off without it
+# token_file = "~/.config/seimei/homeassistant-token"   # a long-lived access token, from your Home Assistant profile's Security tab
+# ca_file = "~/.config/seimei/homeassistant-ca.pem"   # for a self-signed https: its certificate, or the CA that signed it
+# access = ["switch.gate"]   # more entities that let someone in, besides locks, the alarm and covers: they always get a card
 
 # Anything else in enabled is an external MCP server, as Claude Code's mcpServers takes it (command/args/env, or url/headers), plus the prompt section it brings:
 # [plugins.mytool]

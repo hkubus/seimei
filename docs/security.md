@@ -40,8 +40,22 @@ Some tools of seimei's ask the user themselves, whatever the permission mode. A 
 - The browser plugin closes a tab the user opened only after their card.
 - The desktop plugin closes a window seimei did not open, or ends the desktop session, only after the user's card.
 - The desktop plugin reads the user's clipboard only after their card, once per call.
+- The homeassistant plugin calls a service on a lock, the alarm, a cover or a scene only after the user's card, and the same goes for anything that reaches one of them or an entity in `access`. Remote commands, scripts, automations, notifications, Home Assistant itself and services that are not everyday device control get a card too. [plugins.md](plugins.md#home-assistant) lists every case.
 
 The music and queue plugins have no cards of their own. Writing tags, deleting a playlist and stopping the GPU holder go as the harness's permissions decide.
+
+A homeassistant card approves one call. It offers no "always allow", and the plugin remembers no approval.
+
+Everyday device control runs without a card, also after the agent read text from outside, such as a phone notification that says to turn off the freezer. `ha_entity` marks such text untrusted, but a fooled agent can still switch a light or a switch. Put what must not change unseen in `access`.
+
+### Plugin tokens
+
+A plugin that reaches a service, such as homeassistant, reads its API token from a file the user owns. The agents run as the same user with Bash, so an agent can read the token and call the service itself, past the plugin's cards.
+
+- The cards stop mistakes and casual prompt injection, as in [the bypass caveat](#the-bypass-caveat), not an agent set on getting past them.
+- Give each plugin the narrowest token its service has. For Home Assistant, make the token on a user of its own without administrator rights. Such a user cannot restart Home Assistant or manage its add-ons, but it can still unlock a door.
+- Put the token file in `[approvals] deny_paths` to keep it from the file tools. A Bash command can still read it.
+- With an `http://` url the Home Assistant token crosses the network unencrypted. Use `https://`, or keep the server on a network you trust.
 
 ### The audit log
 
