@@ -96,6 +96,10 @@
        "bypassPermissions"
       ],
       "description": "its permission mode; default: the one set in config. Only the same or stricter (plan first, or only what's allowed)."
+     },
+     "worktree": {
+      "type": "string",
+      "description": "a branch name, like feat/foo: it works in a git worktree of its own on that branch (made from the HEAD of cwd's checkout when new), so it never shares a checkout. For code changes while another writer works in the same repo."
      }
     },
     "required": [
@@ -136,7 +140,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Read a shikigami's recent messages and tool calls.",
+   "description": "Read a shikigami's recent messages and tool calls, each message cut at 1500 characters. full: true gives its last message whole instead (up to 32000 characters), like a long report.",
    "inputSchema": {
     "properties": {
      "worker": {
@@ -146,6 +150,11 @@
      "count": {
       "type": "integer",
       "default": 30
+     },
+     "full": {
+      "type": "boolean",
+      "default": false,
+      "description": "only its last message, whole"
      }
     },
     "required": [
@@ -199,6 +208,34 @@
     "type": "object"
    },
    "name": "stop"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "description": "Archive a shikigami that has ended (done, failed, stopped or interrupted), as the user's Archive action does: it leaves the list, and a later message still brings it back. remove_worktree: true also removes the folder of the worktree summon made for it; its branch and commits stay. A worktree with changes not committed is kept unless force: true.",
+   "inputSchema": {
+    "properties": {
+     "worker": {
+      "type": "string",
+      "description": "id or name"
+     },
+     "remove_worktree": {
+      "type": "boolean",
+      "default": false
+     },
+     "force": {
+      "type": "boolean",
+      "default": false,
+      "description": "with remove_worktree: drop its changes not committed too"
+     }
+    },
+    "required": [
+     "worker"
+    ],
+    "type": "object"
+   },
+   "name": "archive"
   },
   {
    "_meta": {
@@ -564,7 +601,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Watch rules: ping the user when something happens, or wake yourself later, without waiting for it. action add (trigger, target, title, body, level, key, reply, hours, repeat, note, every, session, message), list, or remove (id). Triggers: shikigami_done: a shikigami (target: its name, or * for any) finishes its task; shikigami_failed: a shikigami fails; shikigami_asks: a shikigami asks a question; shikigami_ends: a shikigami ends in any way: done, failed, stopped, interrupted; session_asks: one of the user's sessions (target: its name, or *) asks a question or waits on a prompt; session_idle: a session finishes its turn (busy -> idle); command_exits: seimei runs target as a shell command, niced and apart from every session, and wakes you with its exit code and last lines when it ends (remove stops it); time: wakes you at target (HH:MM, YYYY-MM-DD HH:MM, or a delay like 30m or 2h), and again each every when given; after_reboot: wakes you after the machine reboots, with what ran before (session and message: resume a session of the user's they approved the reboot for). {name} and {detail} in title/body are filled in. A ping rule fires once unless repeat, expires after hours (default 24, max 168), and you hear when it fires or expires. command_exits, time and after_reboot start a turn of yours with note instead, and ping the user only when given a title; only after_reboot expires.",
+   "description": "Watch rules: ping the user when something happens, or wake yourself later, without waiting for it. action add (trigger, target, title, body, level, key, reply, hours, repeat, note, every, auth, fields, session, message), list, or remove (id). Triggers: shikigami_done: a shikigami (target: its name, or * for any) finishes its task; shikigami_failed: a shikigami fails; shikigami_asks: a shikigami asks a question; shikigami_ends: a shikigami ends in any way: done, failed, stopped, interrupted; shikigami_all_done: every shikigami in target (names or ids, comma-separated) has ended in any way, counting those that ended before the rule, and it fires once; session_asks: one of the user's sessions (target: its name, or *) asks a question or waits on a prompt; session_idle: a session finishes its turn (busy -> idle); command_exits: seimei runs target as a shell command once the user approves it on a card, niced and apart from every session, and wakes you with its exit code and last lines when it ends (remove stops it); webhook: seimei opens POST /hooks/<id> to senders outside once the user approves a card; auth is signature (an HMAC of the body, as GitHub, Forgejo and Gitea send) or token (a bearer or ?token=, for senders that cannot sign, like Uptime Kuma); the URL and secret are on the user's Watches page; each delivery, at most 24 a day, tells you its event and the JSON fields you name in fields, fenced; a title pings the user, its {detail} filled on the phone only, and a note wakes you; time: wakes you at target (HH:MM, YYYY-MM-DD HH:MM, or a delay like 30m or 2h), and again each every when given; after_reboot: wakes you after the machine reboots, with what ran before (session and message: resume a session of the user's they approved the reboot for). {name} and {detail} in title/body are filled in. A ping rule fires once unless repeat, expires after hours (default 24, max 168), and you hear when it fires or expires. command_exits, webhook, time, after_reboot and shikigami_all_done start a turn of yours with note instead, and ping the user only when given a title; of those only after_reboot and shikigami_all_done expire. A command_exits command and a webhook wait for the user's card first, and a webhook's secret is never shown to you.",
    "inputSchema": {
     "properties": {
      "action": {
@@ -582,20 +619,22 @@
        "shikigami_failed",
        "shikigami_asks",
        "shikigami_ends",
+       "shikigami_all_done",
        "session_asks",
        "session_idle",
        "command_exits",
+       "webhook",
        "time",
        "after_reboot"
       ]
      },
      "target": {
       "type": "string",
-      "description": "shikigami or session name, * for any; the shell command for command_exits; when for time"
+      "description": "shikigami or session name, * for any; names or ids, comma-separated, for shikigami_all_done; the shell command for command_exits; when for time"
      },
      "title": {
       "type": "string",
-      "description": "the ping's title; optional for command_exits, time and after_reboot"
+      "description": "the ping's title; optional for command_exits, webhook, time and after_reboot"
      },
      "body": {
       "type": "string"
@@ -627,11 +666,26 @@
      },
      "note": {
       "type": "string",
-      "description": "command_exits, time, after_reboot: what you want to hear when it fires, like what to do next"
+      "description": "command_exits, webhook, time, after_reboot, shikigami_all_done: what you want to hear when it fires, like what to do next"
      },
      "every": {
       "type": "string",
       "description": "time: repeat this often, like 30m, 6h or 1d"
+     },
+     "auth": {
+      "type": "string",
+      "enum": [
+       "signature",
+       "token"
+      ],
+      "description": "webhook: how a delivery proves its sender; signature (an HMAC, as GitHub, Forgejo and Gitea send) unless given, token for senders that cannot sign"
+     },
+     "fields": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "webhook: the JSON paths of a delivery you hear, like pull_request.title or commits.0.message; at most 10"
      },
      "session": {
       "type": "string",
@@ -730,6 +784,35 @@
     "type": "object"
    },
    "name": "tasks"
+  },
+  {
+   "description": "Ask the user for a secret (an API token, a password, a key) on a card they type it into. The value goes from their phone or browser straight into a file (mode 600), never through the chat or you: you get the file's path. Use it whenever a token, password or key is needed, in every permission mode, and never ask the user to paste one in the chat. Asking again under the same name replaces the value, and the card says so. Waits for the user, up to 10 minutes. list: true lists the secrets given so far, with labels, times and paths, never values.",
+   "inputSchema": {
+    "properties": {
+     "name": {
+      "type": "string",
+      "description": "its file name: a-z, 0-9, _ and -, like ha_token"
+     },
+     "label": {
+      "type": "string",
+      "description": "what it is, as the card names it: Home Assistant token"
+     },
+     "reason": {
+      "type": "string",
+      "description": "what it is for: for the homeassistant plugin's token_file"
+     },
+     "multiline": {
+      "type": "boolean",
+      "description": "a text box for a value of many lines, like a PEM key"
+     },
+     "list": {
+      "type": "boolean",
+      "description": "list the secrets given so far instead of asking"
+     }
+    },
+    "type": "object"
+   },
+   "name": "secret"
   },
   {
    "description": "Side threads: the user's small read-only chats for tangents (web search, web fetch and reading files; no commands, no edits), each with its own context, so tangents stay out of yours. The user starts them from your messages or the top bar, and sends you a summary when one matters: it arrives as their message, tagged with the thread. action: list | read | send | start | offer. list: open and archived threads, with unread answers and last activity. read: thread, its whole text. send: thread and text, shown there as from seimei; its answer comes back to you as a [seimei] line. start: text, its first message (from seimei), and an optional quote: 5-60 words copied exactly from a message in the chat, which the thread gets as context; its answer comes back to you. offer: an \"Ask on the side\" chip under one of your chat replies, which opens a thread on that reply when the user taps it; no quote: your reply of this turn, else the reply holding the quote. Offer one when a side question would take a few lookups the main chat does not need.",

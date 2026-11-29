@@ -245,6 +245,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf, agent: PathBuf) {
             tools: vec![],
             mode: None,
             harness: None,
+            worktree: None,
         })
         .await
         .unwrap();

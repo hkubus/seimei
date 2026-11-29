@@ -33,7 +33,6 @@ pub struct Tts {
     url: String,
     key_file: PathBuf,
     zdr: bool,
-    http: reqwest::Client,
     heygen: Option<HeyGen>,
     /// OpenRouter speaks when HeyGen fails.
     fallback: bool,
@@ -67,17 +66,12 @@ fn rest_for(status: Option<u16>, retry_after: Option<u64>) -> Duration {
     }
 }
 
-/// One client for the call's requests: the warm-up at the call's start opens the connections that pre-think and speech then find warm.
-pub fn client() -> reqwest::Client {
-    reqwest::Client::builder().pool_idle_timeout(Duration::from_secs(300)).build().expect("an http client")
-}
-
 impl Tts {
     /// `api` is OpenRouter's API base.
-    pub fn new(model: &str, voice: &str, api: &str, key_file: PathBuf, zdr: bool, http: reqwest::Client) -> Tts {
+    pub fn new(model: &str, voice: &str, api: &str, key_file: PathBuf, zdr: bool) -> Tts {
         let url = format!("{api}/audio/speech");
         let (model, voice) = (model.into(), voice.into());
-        Tts { model, voice, url, key_file, zdr, http, heygen: None, fallback: true, rest: Mutex::new(None) }
+        Tts { model, voice, url, key_file, zdr, heygen: None, fallback: true, rest: Mutex::new(None) }
     }
 
     /// Speaks with a HeyGen account's voice first; `fallback` lets OpenRouter's voice speak when HeyGen fails.
@@ -92,9 +86,8 @@ impl Tts {
         let mut urls = vec![self.url.clone()];
         urls.extend(self.heygen.as_ref().map(|h| h.url.clone()));
         for url in urls {
-            let http = self.http.clone();
             tokio::spawn(async move {
-                let _ = http.get(url).timeout(Duration::from_secs(5)).send().await;
+                let _ = crate::util::http_client().get(url).timeout(Duration::from_secs(5)).send().await;
             });
         }
     }
@@ -129,8 +122,7 @@ impl Tts {
         let key = std::fs::read_to_string(&h.key_file).map_err(|e| (format!("no HeyGen key: {e}"), REST_REFUSED))?;
         let body = json!({"model": h.model, "voice_id": h.voice, "text": text,
             "output_format": {"encoding": "pcm", "sample_rate_hertz": RATE}});
-        let send = self
-            .http
+        let send = crate::util::http_client()
             .post(format!("{}/v3/models/audio/tts/stream", h.url))
             .header("X-Api-Key", key.trim())
             .json(&body)
@@ -168,8 +160,7 @@ impl Tts {
         if self.zdr {
             body["provider"] = json!({"zdr": true});
         }
-        let r = (self
-            .http
+        let r = (crate::util::http_client()
             .post(&self.url)
             .timeout(Duration::from_secs(20))
             .bearer_auth(key.trim())
@@ -268,16 +259,20 @@ pub fn stretch(pcm: &[u8], speed: f64) -> Vec<u8> {
 }
 
 /// Cuts a streaming reply into pieces to speak: whole sentences, and the first piece from a clause of FIRST_WORDS.
-/// Markdown is dropped: the reply is heard.
+/// Markdown is dropped: the reply is heard. So are fenced blocks (code, a chart) and maths, which the chat shows.
 #[derive(Default)]
 pub struct Splitter {
     buf: String,
     first: bool,
+    /// In a block that is not said: the line that ends it.
+    skip: Option<&'static str>,
+    /// The text so far ends inside a line.
+    mid: bool,
 }
 
 impl Splitter {
     pub fn new() -> Splitter {
-        Splitter { buf: String::new(), first: true }
+        Splitter { first: true, ..Splitter::default() }
     }
 
     /// More text; the pieces it completes.
@@ -286,7 +281,7 @@ impl Splitter {
         let mut out = vec![];
         while let Some(at) = self.cut() {
             let piece: String = self.buf.drain(..at).collect();
-            if let Some(p) = clean(&piece) {
+            if let Some(p) = self.said(&piece) {
                 out.push(p);
                 self.first = false;
             }
@@ -296,12 +291,43 @@ impl Splitter {
 
     /// The reply ended: what is left.
     pub fn end(&mut self) -> Option<String> {
-        self.first = true;
-        clean(&std::mem::take(&mut self.buf))
+        let rest = std::mem::take(&mut self.buf);
+        let said = self.said(&rest);
+        *self = Splitter::new();
+        said
+    }
+
+    /// [piece] as it is said, if it is: not in a fenced block or display maths, which go by whole lines (cut()).
+    fn said(&mut self, piece: &str) -> Option<String> {
+        let line = !std::mem::replace(&mut self.mid, !piece.ends_with('\n'));
+        let t = piece.trim();
+        if let Some(close) = self.skip {
+            // As the chat has it: a fence ends at its own marker, display maths at its closing or a blank line.
+            let fence = close == "```" || close == "~~~";
+            let ends = if fence { t.starts_with(close) } else { t.is_empty() || t.ends_with(close) };
+            if ends {
+                self.skip = None;
+            }
+            return None;
+        }
+        if line && let Some(open) = opens(piece) {
+            let close = if open == "\\[" { "\\]" } else { open };
+            let rest = t[open.len()..].trim();
+            // "$$x^2$$" closes on its own line.
+            if open.starts_with(['`', '~']) || !(rest.len() > close.len() && rest.ends_with(close)) {
+                self.skip = Some(close);
+            }
+            return None;
+        }
+        clean(piece)
     }
 
     /// Where the next piece ends: after a sentence's stop and its space, or a line break.
     fn cut(&self) -> Option<usize> {
+        // A block that is not said goes by whole lines, so the line that ends it is found.
+        if self.skip.is_some() || (!self.mid && opens(&self.buf).is_some()) {
+            return self.buf.find('\n').map(|i| i + 1);
+        }
         let b = self.buf.as_bytes();
         for i in 0..b.len() {
             let next = b.get(i + 1);
@@ -332,8 +358,76 @@ impl Splitter {
     }
 }
 
-/// A piece as it is said: no markdown marks, links as their text, at least one letter.
+/// What opens a block at the start of [line] that is not said: a fence (code or a chart), or display maths.
+fn opens(line: &str) -> Option<&'static str> {
+    let t = line.trim_start();
+    ["```", "~~~", "$$", "\\["].into_iter().find(|o| t.starts_with(o))
+}
+
+/// [s] without its maths, found as the chat finds it: $$...$$, \(...\) and $...$ by Pandoc's rule, so "$5 and $10" and
+/// "$HOME/bin:$PATH" stay; \$ is a dollar. Nor does maths hold code.
+fn without_maths(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find(['$', '\\']) {
+        out.push_str(&rest[..i]);
+        let r = &rest[i..];
+        let pair = |open: &str, close: &str| {
+            let body = r.strip_prefix(open)?;
+            let end = body.find(close)?;
+            (!body[..end].trim().is_empty() && !body[..end].contains('`')).then_some(open.len() + end + close.len())
+        };
+        let end = if r.starts_with("\\$") {
+            out.push('$');
+            Some(2)
+        } else if r.starts_with("$$") {
+            pair("$$", "$$")
+        } else if r.starts_with("\\(") {
+            pair("\\(", "\\)")
+        } else if r.starts_with('$') {
+            closing_dollar(r).map(|j| j + 1)
+        } else {
+            None
+        };
+        // Not maths: the character as it is.
+        let end = end.unwrap_or_else(|| {
+            let n = if r.starts_with("$$") { 2 } else { 1 };
+            out.push_str(&r[..n]);
+            n
+        });
+        rest = &r[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where the maths that [s]'s first $ opens ends, by Pandoc's rule (md.js's closingDollar): no space just inside either
+/// dollar, and no letter, digit or dollar right after the closing one.
+fn closing_dollar(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.get(1).is_none_or(|c| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let mut j = 1;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 1,
+            b'`' => return None,
+            b'$' => {
+                let after = s[j + 1..].chars().next();
+                let shut = !b[j - 1].is_ascii_whitespace() && !after.is_some_and(|c| c.is_alphanumeric() || c == '$');
+                return shut.then_some(j);
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// A piece as it is said: no maths or markdown marks, links as their text, at least one letter.
 fn clean(piece: &str) -> Option<String> {
+    let piece = without_maths(piece);
     let mut s = String::new();
     let mut chars = piece.chars();
     let mut link = false;
@@ -393,6 +487,38 @@ mod tests {
         let mut s = Splitter::new();
         let got = s.push("**Done.** See [the doc](https://x.y/z) now.\n- `cargo test` passes\n");
         assert_eq!(got, ["Done.", "See the doc now.", "cargo test passes"]);
+    }
+
+    #[test]
+    fn drops_charts_and_maths() {
+        let mut s = Splitter::new();
+        let mut got = vec![];
+        for piece in [
+            "Disk use is up. Here:\n```ch",
+            "art\n{\"type\": \"line\", \"title\": \"Disk. Used\", ",
+            "\"x\": [\"a\"]}\n```\nSo $x^2$ grows, and \\(y\\) too.\n$$\n",
+            "\\frac{a}{b}. Done\n$$\nIt costs $5 and $10, \\$3 off, and $$e$$ is it.\n",
+            "$$a = b$$\nMind $HOME/bin:$PATH.\n\\[\nx\n\n",
+            "After.",
+        ] {
+            got.extend(s.push(piece));
+        }
+        got.extend(s.end());
+        assert_eq!(
+            got,
+            [
+                "Disk use is up.",
+                "Here:",
+                "So grows, and too.",
+                "It costs $5 and $10, $3 off, and is it.",
+                "Mind $HOME/bin:$PATH.",
+                "After."
+            ]
+        );
+        // A reply that ends in a block starts the next one fresh.
+        assert_eq!(s.push("```\nHi.\n"), Vec::<String>::new());
+        assert_eq!(s.end(), None);
+        assert_eq!(s.push("Hi. "), ["Hi."]);
     }
 
     #[test]

@@ -38,6 +38,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -85,7 +87,7 @@ import kotlin.math.abs
 import org.json.JSONObject
 import java.time.LocalDate
 
-// The navigation drawer (M3 modal look, its own swipe): seimei, the recent side threads, agents and watches, files; usage and settings at its foot.
+// The navigation drawer (M3 modal look, its own swipe): seimei and search, the recent side threads, agents and watches, files; usage and settings at its foot.
 // And the drawer's quieter pages: watches, files, settings.
 
 /** How many recent rows each section shows; its header opens the rest. */
@@ -93,9 +95,12 @@ private const val RECENT_THREADS = 3
 private const val RECENT_AGENTS = 4
 private const val RECENT_WATCHES = 3
 
-/** Whether the menu icon wears its dot: a thread or an agent has news, or seimei does while its chat is out of view. */
-fun drawerNews(vm: Seimei): Boolean =
-    vm.threads.any { it.optInt("unread") > 0 } || agentCounts(vm).second > 0 || (!vm.chatInView && vm.unread > 0)
+/** Whether the menu icon has news: a thread or an agent needs attention, or seimei has unread messages out of view. */
+fun drawerNews(vm: Seimei): Boolean = drawerNewsCount(vm) > 0
+
+/** Total waiting items shown on the menu badge: unread threads, agents waiting on the user, and unread chat messages. */
+fun drawerNewsCount(vm: Seimei): Int =
+    vm.threads.sumOf { maxOf(0, it.optInt("unread")) } + agentCounts(vm).second + if (!vm.chatInView) vm.unread else 0
 
 /** The agents the user last heard from: what asks and works first, then the newest. */
 private fun recentAgents(vm: Seimei): List<Agent> {
@@ -109,15 +114,33 @@ private fun recentAgents(vm: Seimei): List<Agent> {
 fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
     val cs = MaterialTheme.colorScheme
     val x = LocalExtra.current
-    val colors = NavigationDrawerItemDefaults.colors(selectedContainerColor = cs.secondaryContainer, unselectedContainerColor = cs.surfaceContainerLow)
+    val colors = NavigationDrawerItemDefaults.colors(
+        selectedContainerColor = cs.primaryContainer,
+        selectedIconColor = cs.onPrimaryContainer,
+        selectedTextColor = cs.onPrimaryContainer,
+        selectedBadgeColor = cs.onPrimaryContainer,
+        unselectedContainerColor = cs.surfaceContainer,
+    )
     val tab = if (vm.page == null) vm.tab else ""
 
     @Composable
-    fun Item(label: String, icon: @Composable () -> Unit, on: Boolean = false, trail: (@Composable () -> Unit)? = null, run: () -> Unit) =
+    fun Item(
+        label: String,
+        icon: @Composable () -> Unit,
+        on: Boolean = false,
+        sub: String = "",
+        trail: (@Composable () -> Unit)? = null,
+        run: () -> Unit,
+    ) =
         NavigationDrawerItem(
-            label = { Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            label = {
+                Column {
+                    Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.bodySmall, color = x.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            },
             selected = on, onClick = { pick(run) }, icon = icon, badge = trail, colors = colors,
-            modifier = Modifier.padding(horizontal = 12.dp).height(52.dp),
+            modifier = Modifier.padding(horizontal = 12.dp).height(56.dp),
         )
 
     @Composable
@@ -129,27 +152,31 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
             .padding(start = 16.dp, end = 12.dp).semantics { heading() },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = x.text2)
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = x.text2)
         Icon(Icons.chev, null, Modifier.size(18.dp), tint = x.text3)
     }
 
     @Composable
-    fun Dot() = Box(Modifier.size(8.dp).clip(CircleShape).background(cs.primary))
-
-    @Composable
     fun Rule() = HorizontalDivider(Modifier.padding(horizontal = 28.dp, vertical = 8.dp), color = cs.outlineVariant)
 
-    ModalDrawerSheet(drawerContainerColor = cs.surfaceContainerLow, drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp)) {
+    val numStyle = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum")
+
+    ModalDrawerSheet(drawerContainerColor = cs.surfaceContainer, drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp)) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
             val n = vm.unread
             Item("seimei", { Box(Modifier.size(24.dp).clip(CircleShape).background(cs.primaryContainer), contentAlignment = Alignment.Center) { Glyph(16.dp) } },
-                on = tab == "chat", trail = if (n > 0) ({ Text(if (n > 99) "99+" else "$n", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.primary) }) else null) {
+                on = tab == "chat", trail = if (n > 0) ({ Text(if (n > 99) "99+" else "$n", style = numStyle, fontWeight = FontWeight.SemiBold, color = cs.primary) }) else null) {
                 vm.show("chat")
             }
+            Item("Search", { Ico(Icons.search) }, on = tab == "search") { vm.show("search") }
             Rule()
             Head("Side threads") { vm.show("threads") }
             for (t in vm.threads.take(RECENT_THREADS)) {
-                Item(t.str("name"), { Ico(Icons.thread) }, trail = if (t.optInt("unread") > 0) ({ Dot() }) else null) { vm.openThread(t.str("id")) }
+                val u = t.optInt("unread")
+                Item(t.str("name"), { Ico(Icons.thread) },
+                    trail = if (u > 0) ({ Text(if (u > 99) "99+" else "$u", style = numStyle, fontWeight = FontWeight.SemiBold, color = cs.primary) }) else null) {
+                    vm.openThread(t.str("id"))
+                }
             }
             if (vm.threadsArchived > 0) Item("Archived", { Ico(Icons.shelf) }) {
                 vm.show("threads")
@@ -159,7 +186,12 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
             Rule()
             Head("Agents") { vm.show("agents") }
             for (a in recentAgents(vm)) {
-                Item(a.name, { MiniTile(a) }, trail = { Text(if (a.state == "done") whenText(a.since) else short(a.since), fontSize = 12.sp, color = x.text3) }) {
+                Item(
+                    a.name,
+                    { MiniTile(a) },
+                    sub = if (a.project.isNotEmpty() && a.project != a.name) a.project else "",
+                    trail = { Text(if (a.state == "done") whenText(a.since) else short(a.since), style = numStyle, color = x.text3) },
+                ) {
                     vm.open(a)
                 }
             }
@@ -167,7 +199,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
             Head("Watches") { vm.show("watches") }
             for (w in vm.watches.take(RECENT_WATCHES)) {
                 Item(w.str("title"), { Ico(Icons.watch[w.str("group")] ?: Icons.watch.getValue("ping")) },
-                    trail = if (w.str("group") == "time") ({ Text(due(w.optDouble("at")), fontSize = 12.sp, color = x.text3) }) else null) { vm.show("watches") }
+                    trail = if (w.str("group") == "time") ({ Text(due(w.optDouble("at")), style = numStyle, color = x.text3) }) else null) { vm.show("watches") }
             }
             Rule()
             Item("Files", { Ico(Icons.files) }, on = tab == "files") { vm.show("files") }
@@ -176,25 +208,42 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
             HorizontalDivider(Modifier.padding(horizontal = 28.dp, vertical = 8.dp), color = cs.outlineVariant)
             val w = vm.usage?.optJSONObject("windows")?.optJSONObject("five_hour")
             Item("Usage", { UsageRing(vm) }, on = tab == "usage",
-                trail = w?.let { { Text(pct(it.optDouble("utilization")), fontSize = 12.sp, color = x.text3) } }) { vm.show("usage") }
-            Item("Settings", { Ico(Icons.tune) }, on = tab == "settings") { vm.show("settings") }
+                trail = w?.let { { Text(pct(it.optDouble("utilization")), style = numStyle, color = x.text3) } }) { vm.show("usage") }
+            Item("Settings", { Ico(Icons.tune) }, on = tab == "settings",
+                trail = if (vm.release != null) ({ Text("Update", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = cs.primary) }) else null) {
+                vm.show("settings")
+            }
         }
     }
 }
 
-/** An agent's tile at drawer size: its state's shape and tone, no icon. */
+/** An agent's tile at drawer size: its state's shape, tone, and centered glyph. */
 @Composable
 private fun MiniTile(a: Agent) {
     val t = LocalTokens.current
     val cs = MaterialTheme.colorScheme
-    val bg = when (a.state) {
-        "ask" -> t.warn
-        "work" -> cs.primary
-        "idle" -> t.containerHighest
-        else -> cs.surfaceContainerHigh
+    val (bg, fg) = when (a.state) {
+        "ask" -> t.warn to t.onWarn
+        "work" -> cs.primary to cs.onPrimary
+        "idle" -> t.containerHighest to LocalExtra.current.text2
+        else -> cs.surfaceContainerHigh to if (a.bad) cs.error else LocalExtra.current.text2
     }
-    if (a.state == "done") Box(Modifier.size(24.dp).clip(CircleShape).background(bg))
-    else ShapeTile(a.name, 24.dp, bg, a.state == "work") {}
+    val glyph = when (a.state) {
+        "ask" -> Icons.question
+        "work" -> a.icon ?: if (a.kind == "session") Icons.bash else Icons.spark
+        "idle" -> a.icon ?: Icons.clock
+        else -> when {
+            a.bad -> Icons.alert
+            a.end == "stopped" -> Icons.stopped
+            a.end == "interrupted" -> Icons.restarted
+            else -> Icons.check
+        }
+    }
+    if (a.state == "done") Box(Modifier.size(24.dp).clip(CircleShape).background(bg), contentAlignment = Alignment.Center) {
+        Icon(glyph, null, Modifier.size(14.dp), tint = fg)
+    } else ShapeTile(a.name, 24.dp, bg, a.state == "work") {
+        Icon(glyph, null, Modifier.size(14.dp), tint = fg)
+    }
 }
 
 // ---------- watches (crates/core/src/watches.rs rows) ----------
@@ -217,11 +266,21 @@ private fun ahead(t: Double): String {
     }
 }
 
-private val WATCH_GROUPS = listOf("time" to "Timers", "exits" to "When it exits", "reboot" to "After reboot", "ping" to "Pings")
+private val WATCH_GROUPS = listOf("time" to "Timers", "exits" to "When it exits", "hook" to "Webhooks", "reboot" to "After reboot", "ping" to "Pings")
 
 @Composable
 fun WatchesTab(vm: Seimei) {
     var menu by remember { mutableStateOf<JSONObject?>(null) }
+    val clip = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    val copy = { label: String, text: String, secret: Boolean ->
+        menu = null
+        val data = android.content.ClipData.newPlainText(label, text)
+        // ClipDescription.EXTRA_IS_SENSITIVE: Android 13 and later keep a secret out of the clipboard preview.
+        if (secret) data.description.extras = android.os.PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+        scope.launch { clip.setClipEntry(ClipEntry(data)) }
+        vm.snack = "Copied"
+    }
     val scroll = rememberScrollState()
     LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
     if (vm.watches.isEmpty()) return Empty("No watches", "Timers and what seimei waits for show here")
@@ -235,17 +294,36 @@ fun WatchesTab(vm: Seimei) {
     }
     menu?.let { w ->
         Sheet({ menu = null }, w.str("title")) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(16.dp)).clickable {
-                menu = null
-                vm.removeWatch(w.str("id"))
-            }.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.trash, null, Modifier.size(22.dp), tint = LocalExtra.current.text2)
-                Spacer(Modifier.width(16.dp))
-                Column {
-                    Text("Remove", fontSize = 16.sp)
-                    Text("seimei hears that you removed it", fontSize = 13.sp, color = LocalExtra.current.text3)
+            // A webhook's URL and secret: only this page shows the secret, never seimei.
+            w.optJSONObject("hook")?.takeIf { it.str("secret").isNotEmpty() }?.let { h ->
+                val url = vm.prefs.server.trimEnd('/') + h.str("path")
+                val secret = h.str("secret")
+                if (h.str("auth") == "token") {
+                    WatchOpt(Icons.copy, "Copy URL", "send the secret as Authorization: Bearer") { copy("URL", url, false) }
+                    WatchOpt(Icons.copy, "Copy secret", "the bearer token") { copy("secret", secret, true) }
+                    WatchOpt(Icons.copy, "Copy URL with token", "for a sender that cannot set a header") { copy("URL", "$url?token=$secret", true) }
+                } else {
+                    WatchOpt(Icons.copy, "Copy URL", "the payload URL, with content type JSON") { copy("URL", url, false) }
+                    WatchOpt(Icons.copy, "Copy secret", "the sender signs each delivery with it") { copy("secret", secret, true) }
                 }
             }
+            WatchOpt(Icons.trash, "Remove", "seimei hears that you removed it") {
+                menu = null
+                vm.removeWatch(w.str("id"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchOpt(icon: ImageVector, label: String, hint: String, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(16.dp)).clickable(onClick = onClick).padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, Modifier.size(22.dp), tint = LocalExtra.current.text2)
+        Spacer(Modifier.width(16.dp))
+        Column {
+            Text(label, fontSize = 16.sp)
+            Text(hint, fontSize = 13.sp, color = LocalExtra.current.text3)
         }
     }
 }
@@ -262,17 +340,20 @@ private fun WatchRow(w: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
             .padding(start = 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (running) ShapeTile("watch-" + w.str("id"), 44.dp, cs.primary, true) {}
-        else Box(Modifier.size(44.dp).clip(CircleShape).background(cs.surfaceContainerHigh), contentAlignment = Alignment.Center) {
-            Icon(Icons.watch[g] ?: Icons.watch.getValue("ping"), null, Modifier.size(20.dp), tint = x.text2)
+        val glyph = Icons.watch[g] ?: Icons.watch.getValue("ping")
+        if (running) ShapeTile("watch-" + w.str("id"), 44.dp, cs.primary, true) {
+            Icon(glyph, null, Modifier.size(20.dp), tint = cs.onPrimary)
+        } else Box(Modifier.size(44.dp).clip(CircleShape).background(cs.surfaceContainerHigh), contentAlignment = Alignment.Center) {
+            Icon(glyph, null, Modifier.size(20.dp), tint = x.text2)
         }
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(w.str("title"), Modifier.weight(1f), fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                // A timer shows when it rings; a command and a reboot note how long ago they were set; a ping has no time of its own
+                Text(w.str("title"), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                // A timer shows when it rings; a command and a reboot note how long ago they were set, a webhook its last delivery; a ping has no time of its own
                 val time = if (g == "time") due(at) else if (at > 0 && g != "ping") short(at) else ""
-                if (time.isNotEmpty()) Text(time, Modifier.padding(start = 8.dp), fontSize = 12.sp, color = x.text3)
+                if (time.isNotEmpty()) Text(time, Modifier.padding(start = 8.dp),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = x.text3)
             }
             val sub = if (g == "time") listOf(w.str("sub"), if (at > 0) ahead(at) else "", w.str("every").let { if (it.isEmpty()) "" else "every $it" })
                 .filter { it.isNotEmpty() }.joinToString(" · ") else w.str("sub")
@@ -307,7 +388,7 @@ fun FilesTab(vm: Seimei) {
             for (row in images.chunked(3)) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 for (it in row) {
                     val name = it.str("file")
-                    Box(Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(8.dp)).clickable { zoom = name }) {
+                    Box(Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(12.dp)).clickable { zoom = name }) {
                         Picture(vm, name, Modifier.fillMaxSize(), crop = true)
                     }
                 }
@@ -317,7 +398,8 @@ fun FilesTab(vm: Seimei) {
             for (f in files) {
                 Column {
                     FileChip(vm, FileRef(f.str("file"), f.str("name"), f.optLong("bytes"), f.str("kind")), Modifier.fillMaxWidth(), expired = expired(f.optDouble("t")))
-                    Text(f.str("from"), Modifier.padding(start = 12.dp, top = 2.dp), fontSize = 12.sp, color = LocalExtra.current.text3)
+                    val from = f.str("from")
+                    if (from.isNotEmpty()) Text(from, Modifier.padding(start = 12.dp, top = 2.dp), style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)
                 }
             }
         }
@@ -329,12 +411,16 @@ fun FilesTab(vm: Seimei) {
 
 @Composable
 fun SettingsTab(vm: Seimei) {
+    val scroll = rememberScrollState()
+    LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
     var themes by remember { mutableStateOf(false) }
     if (themes) ThemeSheet(vm) { themes = false }
     var audit by remember { mutableStateOf(false) }
     if (audit) ActivitySheet(vm) { audit = false }
     var notifications by remember { mutableStateOf(false) }
     if (notifications) NotificationsSheet(vm) { notifications = false }
+    var secrets by remember { mutableStateOf(false) }
+    if (secrets) SecretsSheet(vm) { secrets = false }
     val x = LocalTokens.current
     val cs = MaterialTheme.colorScheme
     val rows = buildList<Triple<String, ImageVector, () -> Unit>> {
@@ -343,9 +429,11 @@ fun SettingsTab(vm: Seimei) {
         if (Delivery.available) add(Triple("Notifications", Icons.bell) { vm.pushTest = null; notifications = true })
         add(Triple("Theme", Icons.palette) { themes = true })
         add(Triple("Activity log", Icons.shield) { audit = true })
+        add(Triple("Secrets", Icons.key) { secrets = true })
+        add(Triple(if (vm.exporting) "Exporting data" else "Export data", Icons.download) { vm.exportData() })
         add(Triple("Log out", Icons.logout) { vm.logOut() })
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 24.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 24.dp)) {
         for ((i, row) in rows.withIndex()) {
             val (label, icon, run) = row
             val update = i == 0 && vm.release != null
@@ -353,8 +441,8 @@ fun SettingsTab(vm: Seimei) {
                 .clickable(onClick = run).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(icon, null, Modifier.size(22.dp), tint = if (update) cs.primary else x.text3)
                 Spacer(Modifier.width(16.dp))
-                Text(label, Modifier.weight(1f), fontSize = 16.sp, color = if (update) cs.primary else x.text)
-                if (update) Box(Modifier.size(8.dp).clip(CircleShape).background(cs.primary))
+                Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = if (update) cs.primary else x.text)
+                if (update) Text("Update available", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, color = cs.primary)
             }
         }
     }

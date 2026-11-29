@@ -69,7 +69,7 @@ async function material(f, isDark, seed) {
     primary: c('primary'), 'on-primary': c('onPrimary'), 'primary-container': c('primaryContainer'),
     'on-primary-container': c('onPrimaryContainer'), 'inverse-primary': c('inversePrimary'),
     tonal: c('secondaryContainer'), 'on-tonal': c('onSecondaryContainer'),
-    ok: side.ok, warn: side.warn, error: c('error'),
+    ok: side.ok, warn: side.warn, error: c('error'), 'chart-1': side['chart-1'], 'chart-2': side['chart-2'], 'chart-3': side['chart-3'],
     text: c('onSurface'), 'text-2': c('onSurfaceVariant'), 'text-3': mix(c('onSurfaceVariant'), c('surface'), .78), outline: c('outline'),
   };
   t.tint = mix(t.primary, t.surface, .07);

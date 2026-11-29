@@ -48,6 +48,8 @@ const IDLE_COMPACT: Duration = Duration::from_secs(40 * 60);
 const IDLE_COMPACT_MIN: i64 = 150_000;
 
 const PROMPT: &str = include_str!("dispatcher.md");
+/// How a reply draws charts and maths; the shikigami and side threads get it too.
+pub const FORMAT: &str = include_str!("format.md");
 const CHECKLIST: &str = include_str!("checklist.md");
 /// A planned restart waits this long, at most, for the handoff.
 const HANDOFF_WAIT: Duration = Duration::from_secs(4 * 60);
@@ -110,6 +112,186 @@ mod tests {
         assert!(asks("Built it.\n\nShould I deploy, or wait for the review? Either works."));
         assert!(!asks("Why did it fail? The cache was stale.\n\nFixed and deployed."));
         assert!(!asks("Noted."));
+    }
+
+    struct FailingHarness {
+        fail_on: usize,
+        sent: Vec<String>,
+    }
+
+    impl super::Harness for FailingHarness {
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+        fn session_id(&self) -> String {
+            "s".into()
+        }
+        fn resumes(&self) -> bool {
+            true
+        }
+        fn send(&mut self, text: &str, _images: &[(String, String)]) -> Result<(), String> {
+            if self.sent.len() == self.fail_on {
+                return Err("broken pipe".into());
+            }
+            self.sent.push(text.into());
+            Ok(())
+        }
+        fn recv(&mut self) -> crate::harness::Fut<'_, Option<super::Ev>> {
+            Box::pin(async { None })
+        }
+        fn interrupt(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn compact(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn context_used(&mut self) -> crate::harness::Fut<'_, Result<i64, String>> {
+            Box::pin(async { Ok(0) })
+        }
+        fn close(&mut self) -> crate::harness::Fut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[test]
+    fn failed_send_preserves_message_and_unsent_pending_order() {
+        let msg = |t: &str| super::Content { text: t.into(), images: vec![] };
+        let mut pending = vec![msg("m1"), msg("m2"), msg("m3")];
+        let mut h = FailingHarness { fail_on: 1, sent: vec![] };
+        assert_eq!(super::flush_pending(&mut pending, &mut h), Err("broken pipe".into()));
+        assert_eq!(h.sent, ["m1"]);
+        let left: Vec<&str> = pending.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(left, ["m2", "m3"]);
+
+        // A live send failure also re-queues at the front ahead of any older pending items.
+        let mut h2 = FailingHarness { fail_on: 0, sent: vec![] };
+        assert_eq!(super::send_or_requeue(&mut pending, msg("m0"), &mut h2), Err("broken pipe".into()));
+        let left: Vec<&str> = pending.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(left, ["m0", "m2", "m3"]);
+
+        // Reconnected harness delivers all preserved items in exact order.
+        let mut ok = FailingHarness { fail_on: 99, sent: vec![] };
+        assert_eq!(super::flush_pending(&mut pending, &mut ok), Ok(()));
+        assert_eq!(ok.sent, ["m0", "m2", "m3"]);
+        assert!(pending.is_empty());
+    }
+
+    struct MockHarness {
+        sent: Vec<String>,
+        interrupted: usize,
+        rx: tokio::sync::mpsc::UnboundedReceiver<super::Ev>,
+        tx: tokio::sync::mpsc::UnboundedSender<super::Ev>,
+    }
+
+    impl super::Harness for MockHarness {
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+        fn session_id(&self) -> String {
+            "mock".into()
+        }
+        fn resumes(&self) -> bool {
+            true
+        }
+        fn send(&mut self, text: &str, _images: &[(String, String)]) -> Result<(), String> {
+            self.sent.push(text.into());
+            Ok(())
+        }
+        fn recv(&mut self) -> crate::harness::Fut<'_, Option<super::Ev>> {
+            Box::pin(async { self.rx.recv().await })
+        }
+        fn interrupt(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
+            self.interrupted += 1;
+            let _ = self.tx.send(super::Ev::End(Some("cancelled".into())));
+            Box::pin(async { Ok(()) })
+        }
+        fn compact(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn context_used(&mut self) -> crate::harness::Fut<'_, Result<i64, String>> {
+            Box::pin(async { Ok(0) })
+        }
+        fn close(&mut self) -> crate::harness::Fut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_clears_pending_messages_online_and_offline() {
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("seimei-disp-stop-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(&dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit: audit.clone(),
+            terminal: String::new(),
+            plugins,
+        };
+        let pool = crate::workers::Pool::new(&dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            crate::push::Apns::new(dir.join("apns")),
+        );
+        let tools = Arc::new(crate::tools::Tools {
+            line: Default::default(),
+            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), &dir),
+            watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            pool,
+            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
+            events: events.clone(),
+            board,
+            usage: usage.clone(),
+            cost: Arc::new(crate::cost::Cost::new(&dir)),
+            push,
+            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
+            ask: false,
+            offer: Default::default(),
+        });
+        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
+        let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
+        let mut t = super::Turns::new(d.clone());
+
+        // Offline: a queued message sets busy, and Interrupt drops pending and clears busy.
+        t.offline(super::Cmd::Deliver { text: "queued offline".into(), images: vec![], src: Some(super::Source::User(1)) });
+        assert!(t.busy && !t.pending.is_empty());
+        t.offline(super::Cmd::Interrupt);
+        assert!(!t.busy && t.pending.is_empty() && t.inputs.is_empty());
+
+        // Online: Interrupt clears any queued pending item and settles the cancelled turn as Stopped.
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut h = MockHarness { sent: vec![], interrupted: 0, rx: ev_rx, tx: ev_tx };
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Deliver { text: "run".into(), images: vec![], src: Some(super::Source::User(2)) }).unwrap();
+        cmd_tx.send(super::Cmd::Interrupt).unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+            (t.busy, t.pending.len(), t.stopping, h.sent, h.interrupted)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        let (busy, pending_len, stopping, sent, interrupted) = handle.await.unwrap();
+        assert!(!busy && pending_len == 0 && !stopping);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(interrupted, 1);
+        assert!(events.after(0).iter().any(|e| e["type"] == "system" && e["text"] == "Stopped"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -279,8 +461,8 @@ enum Cmd {
     Interrupt,
     /// A planned restart: a session the harness cannot resume writes its handoff, then the sender hears back.
     Handoff(oneshot::Sender<()>),
-    /// A shikigami's rate limit event: limits are shared by the dispatcher and every worker (one account).
-    RateLimit(Value, String, String),
+    /// A shikigami's rate limit event (info, harness key, from, session): each harness keeps its own windows.
+    RateLimit(Value, String, String, String),
     /// seimei stops: the session closes for good, then the sender hears back.
     Close(oneshot::Sender<()>),
 }
@@ -372,8 +554,8 @@ impl crate::workers::Listener for Dispatcher {
     fn session_id(&self) -> Option<String> {
         Dispatcher::session_id(self)
     }
-    fn rate_limit(&self, info: &Value, from: &str, session: &str) {
-        Dispatcher::rate_limit(self, info, from, session)
+    fn rate_limit(&self, info: &Value, harness: &str, from: &str, session: &str) {
+        Dispatcher::rate_limit(self, info, harness, from, session)
     }
 }
 
@@ -452,6 +634,7 @@ impl Dispatcher {
             .replace("{about}", &self.cfg.about)
             .replace("{grants}", &grants)
             .replace("{ask}", if self.cfg.on_acp() { "mcp__seimei__ask" } else { "AskUserQuestion" })
+            .replace("{format}", FORMAT.trim_end())
             .replace("{plugins}", &plugins.prompt(None))
     }
 
@@ -651,19 +834,13 @@ impl Dispatcher {
         }
     }
 
-    pub fn rate_limit(&self, info: &Value, from: &str, session: &str) {
-        let _ = self.tx.send(Cmd::RateLimit(info.clone(), from.into(), session.into()));
+    pub fn rate_limit(&self, info: &Value, harness: &str, from: &str, session: &str) {
+        let _ = self.tx.send(Cmd::RateLimit(info.clone(), harness.into(), from.into(), session.into()));
     }
 
-    /// Whether the dispatcher runs on Antigravity (`agy`).
-    fn is_agy(&self) -> bool {
-        let Some(name) = self.cfg.harness.strip_prefix("acp:") else { return false };
-        self.tools
-            .pool
-            .agents
-            .get()
-            .and_then(|m| m.get(name))
-            .is_some_and(|a| crate::agy::is_binary(Path::new(&a.command)))
+    /// Its harness's key in usage.json.
+    fn harness_key(&self) -> String {
+        crate::usage::harness_key(Some(&self.cfg.harness), self.tools.pool.agents.get())
     }
 
     /// What its session starts from: the saved session on the same harness, or a new id.
@@ -692,9 +869,12 @@ impl Dispatcher {
             session,
             fresh,
             agent,
+            acp: self.tools.pool.acp.clone(),
             mcp_servers: plugins.servers("seimei", None, None),
+            mcp_stdio_servers: plugins.stdio_servers("seimei", None, None),
             mcp_config_file: plugins.config_file("seimei"),
             own_server: plugins.own_server("seimei", None),
+            own_stdio_server: plugins.own_stdio_server("seimei", None),
             allowed_tools: plugins.allowed(None),
             deny: self.tools.pool.denied(),
             checklist: self.state.join("compact-checklist.md"),
@@ -730,8 +910,8 @@ impl Dispatcher {
                     let id = session.session_id();
                     save_json(&self.state.join("session.json"), &json!({"harness": self.cfg.harness, "session": id}));
                     t.rolled(before.as_deref().is_some_and(|b| b != id));
-                    if self.is_agy() && before.as_deref() == Some(id.as_str()) {
-                        self.usage.seed_agy_cache(None, &id);
+                    if before.as_deref() == Some(id.as_str()) {
+                        self.usage.on_session_resume(&self.harness_key(), &id);
                     }
                     t.session = id;
                     // Its plugins run under this process: their session token is good only from there.
@@ -743,6 +923,7 @@ impl Dispatcher {
                     (delay, failures) = (Duration::from_secs(1), 0);
                     let why = t.session(&mut *session, &mut rx).await;
                     session.close().await;
+                    t.cancel_handoff();
                     if let Some(done) = t.closing.take() {
                         t.set(Some(false), Some(false));
                         let _ = done.send(());
@@ -881,6 +1062,8 @@ struct Turns {
     handoff: Option<(oneshot::Sender<()>, String)>,
     /// A handoff asked for during a turn: it is asked once the turn ends.
     handoff_later: Option<oneshot::Sender<()>>,
+    /// Whether `handoff: "start"` was already emitted for the pending or active handoff.
+    handoff_marked: bool,
     /// The connected session's id, for the audit and rate limits.
     session: String,
     /// seimei stops: who waits for the session to close.
@@ -892,6 +1075,31 @@ enum After {
     Nothing,
     /// The turn is over.
     Idle,
+}
+
+/// Sends queued messages in order; on error, restores the failed item and any unsent tail at the front.
+fn flush_pending(pending: &mut Vec<Content>, h: &mut dyn Harness) -> Result<(), String> {
+    let mut drained = std::mem::take(pending).into_iter();
+    while let Some(c) = drained.next() {
+        if let Err(e) = h.send(&c.text, &c.images) {
+            let mut retry = Vec::with_capacity(1 + drained.len() + pending.len());
+            retry.push(c);
+            retry.extend(drained);
+            retry.append(pending);
+            *pending = retry;
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Sends one message; on error, places it at the front of `pending` so the next session delivers it.
+fn send_or_requeue(pending: &mut Vec<Content>, c: Content, h: &mut dyn Harness) -> Result<(), String> {
+    if let Err(e) = h.send(&c.text, &c.images) {
+        pending.insert(0, c);
+        return Err(e);
+    }
+    Ok(())
 }
 
 impl Turns {
@@ -917,6 +1125,7 @@ impl Turns {
             seed: false,
             handoff: None,
             handoff_later: None,
+            handoff_marked: false,
             session: String::new(),
             closing: None,
         }
@@ -924,8 +1133,8 @@ impl Turns {
 
     /// A session connected: when it is new in place of one that could not be resumed, its first message is seeded with the handoff and the After compaction block.
     fn rolled(&mut self, new: bool) {
-        // A handoff turn the last session did not finish: its waiter hears back now.
-        (self.handoff, self.handoff_later) = (None, None);
+        // A handoff turn the last session did not finish: close its marker and release any waiter.
+        self.cancel_handoff();
         let handoff = self.d.state.join("handoff.md");
         if !new {
             let _ = std::fs::remove_file(&handoff);
@@ -943,17 +1152,37 @@ impl Turns {
         }
     }
 
+    /// Marks a handoff as started once so deploy.sh holds off even if the current turn is silent.
+    fn mark_handoff_start(&mut self) {
+        if !self.handoff_marked {
+            self.handoff_marked = true;
+            let text = "Writing a handoff: this harness cannot resume the session after the restart.";
+            self.events.add(json!({"type": "system", "lane": "t", "handoff": "start", "text": text}));
+        }
+    }
+
+    /// Closes an unfinished or deferred handoff when the session exits before handed_off() runs.
+    fn cancel_handoff(&mut self) {
+        (self.handoff, self.handoff_later) = (None, None);
+        if std::mem::take(&mut self.handoff_marked) {
+            let text = "Handoff interrupted; the next session goes on from the notes.";
+            self.events.add(json!({"type": "system", "lane": "t", "handoff": "done", "text": text}));
+        }
+    }
+
     /// A planned restart on a harness that cannot resume: a turn of its own asks for the Must survive section.
     fn ask_handoff(&mut self, tx: oneshot::Sender<()>, h: &mut dyn Harness) -> Result<(), String> {
         if h.resumes() || !self.connected {
             return Ok(());
         }
         if self.busy {
-            self.handoff_later = Some(tx);
+            if self.handoff.is_none() {
+                self.mark_handoff_start();
+                self.handoff_later = Some(tx);
+            }
             return Ok(());
         }
-        let text = "Writing a handoff: this harness cannot resume the session after the restart.";
-        self.events.add(json!({"type": "system", "lane": "t", "handoff": "start", "text": text}));
+        self.mark_handoff_start();
         self.handoff = Some((tx, String::new()));
         let ask = format!(
             "[seimei] seimei restarts now, and this harness cannot resume your session. The next session starts from your \
@@ -970,6 +1199,7 @@ impl Turns {
     /// The handoff turn ended: what it said is handoff.md.
     fn handed_off(&mut self) {
         let Some((tx, said)) = self.handoff.take() else { return };
+        self.handoff_marked = false;
         let text = if said.trim().is_empty() {
             "The handoff turn said nothing; the next session goes on from the notes."
         } else {
@@ -993,10 +1223,8 @@ impl Turns {
 
     /// A connected session until the agent exits; returns why it ended.
     async fn session(&mut self, h: &mut dyn Harness, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> String {
-        for c in std::mem::take(&mut self.pending) {
-            if let Err(e) = h.send(&c.text, &c.images) {
-                return e;
-            }
+        if let Err(e) = flush_pending(&mut self.pending, h) {
+            return e;
         }
         loop {
             let notes_due = self.notes_due;
@@ -1004,11 +1232,18 @@ impl Turns {
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(Cmd::Interrupt) => {
+                        self.pending.clear();
                         if self.connected && self.busy {
                             self.stopping = true;
                             if let Err(e) = h.interrupt().await {
+                                self.stopping = false;
                                 eprintln!("seimei: interrupt: {e}");
                             }
+                        } else if self.busy {
+                            self.inputs.clear();
+                            self.stopping = false;
+                            self.events.set_turn(Map::new());
+                            self.set(None, Some(false));
                         }
                     }
                     Some(Cmd::Handoff(tx)) => {
@@ -1022,7 +1257,7 @@ impl Turns {
                     }
                     Some(cmd) => {
                         if let Some(c) = self.command(cmd)
-                            && let Err(e) = h.send(&c.text, &c.images)
+                            && let Err(e) = send_or_requeue(&mut self.pending, c, h)
                         {
                             return e;
                         }
@@ -1050,7 +1285,7 @@ impl Turns {
                         let notes: Vec<&str> = self.notes.iter().map(|n| n.rsplit('\0').next().unwrap_or(n)).collect();
                         let src = Some(Source::Event("notes waited 30 min".into(), class(&notes.join("\n"))));
                         if let Some(c) = self.deliver(String::new(), vec![], src)
-                            && let Err(e) = h.send(&c.text, &c.images)
+                            && let Err(e) = send_or_requeue(&mut self.pending, c, h)
                         {
                             return e;
                         }
@@ -1066,6 +1301,17 @@ impl Turns {
 
     /// A command while there is no session: messages wait for the next one.
     fn offline(&mut self, cmd: Cmd) {
+        if matches!(cmd, Cmd::Interrupt) {
+            self.pending.clear();
+            self.inputs.clear();
+            self.stopping = false;
+            if self.busy {
+                self.events.add(json!({"type": "system", "text": "Stopped", "lane": "c"}));
+                self.events.set_turn(Map::new());
+                self.set(None, Some(false));
+            }
+            return;
+        }
         if let Some(c) = self.command(cmd) {
             self.pending.push(c);
         }
@@ -1095,8 +1341,8 @@ impl Turns {
             }
             // No session to hand off.
             Cmd::Interrupt | Cmd::Handoff(_) | Cmd::Close(_) => None,
-            Cmd::RateLimit(info, from, session) => {
-                self.rate_limit(&info, &from, &session);
+            Cmd::RateLimit(info, harness, from, session) => {
+                self.rate_limit(&info, &harness, &from, &session);
                 None
             }
         }
@@ -1106,6 +1352,7 @@ impl Turns {
     /// Returns the message to write.
     fn deliver(&mut self, mut text: String, images: Vec<(String, String)>, src: Option<Source>) -> Option<Content> {
         self.idle_due = None;
+        self.stopping = false;
         if !self.notes.is_empty() {
             let notes: Vec<String> =
                 self.notes.drain(..).map(|n| format!("- {}", n.rsplit('\0').next().unwrap_or(""))).collect();
@@ -1228,7 +1475,11 @@ impl Turns {
                 if agent.is_none() {
                     self.route_held(false);
                     let summary = summarize(&input);
-                    self.events.add(json!({"type": "tool", "tool_id": id, "name": name, "summary": summary}));
+                    let mut ev = json!({"type": "tool", "tool_id": id, "name": name, "summary": summary});
+                    if let Some(cmd) = crate::transcripts::full_command(&input, &summary) {
+                        ev["command"] = json!(cmd);
+                    }
+                    self.events.add(ev);
                 }
             }
             Ev::Result { id, text, error } => {
@@ -1240,16 +1491,15 @@ impl Turns {
                 self.events.add(json!({"type": "system", "text": "Older context was compacted"}));
             }
             Ev::Usage(session, usage) => {
-                self.d.usage.turn("seimei", &session, usage.as_ref(), false);
-                if self.d.is_agy() {
-                    for text in self.d.usage.check_agy_cache(None, &session) {
-                        self.events.add(json!({"type": "system", "level": "warn", "text": text}));
-                    }
+                let key = self.d.harness_key();
+                self.d.usage.turn("seimei", &key, &session, usage.as_ref(), false);
+                for text in self.d.usage.check_prompt_cache(&key, &session) {
+                    self.events.add(json!({"type": "system", "level": "warn", "text": text}));
                 }
             }
             Ev::RateLimit(info) => {
                 let session = self.session.clone();
-                self.rate_limit(&info, "seimei", &session)
+                self.rate_limit(&info, &self.d.harness_key(), "seimei", &session)
             }
             Ev::End(failed) => {
                 self.d.usage.nudge();
@@ -1335,9 +1585,14 @@ impl Turns {
         if self.d.tools.offer.swap(false, Ordering::SeqCst) {
             let _ = self.d.tools.offer_on(None);
         }
+        let cancelled = self.stopping || failed.as_deref() == Some("cancelled");
+        if cancelled {
+            self.pending.clear();
+            self.inputs.clear();
+        }
         if let Some(why) = failed {
             let lane = self.events.turn().get("lane").cloned().unwrap_or(json!("c"));
-            if self.stopping {
+            if cancelled {
                 self.events.add(json!({"type": "system", "text": "Stopped", "lane": lane}));
             } else {
                 let text = format!("Turn failed: {}", crate::util::turn_error(&why));
@@ -1465,15 +1720,16 @@ impl Turns {
         out
     }
 
-    /// Limits are shared by the dispatcher and every worker: one account.
-    fn rate_limit(&mut self, info: &Value, from: &str, session: &str) {
-        self.d.usage.limit(info, from, session);
+    /// Limits are shared by the dispatcher and every worker on the same harness: one account each.
+    fn rate_limit(&mut self, info: &Value, harness: &str, from: &str, session: &str) {
+        self.d.usage.limit(info, harness, from, session);
         let window = info["rateLimitType"].as_str().filter(|w| !w.is_empty()).unwrap_or("unknown").to_string();
-        let prev = self.rate_limits.get(&window).and_then(|w| w["status"].as_str().map(String::from));
+        let key = format!("{harness}/{window}");
+        let prev = self.rate_limits.get(&key).and_then(|w| w["status"].as_str().map(String::from));
         let now = json!({"status": info["status"], "resets_at": info["resetsAt"], "utilization": info["utilization"]});
-        self.rate_limits.insert(window.clone(), now.clone());
+        self.rate_limits.insert(key, now.clone());
         if info["status"].as_str() != Some(prev.as_deref().unwrap_or("allowed")) {
-            let mut ev = json!({"type": "rate_limit", "window": window});
+            let mut ev = json!({"type": "rate_limit", "window": window, "harness": harness});
             for (k, v) in now.as_object().into_iter().flatten() {
                 ev[k] = v.clone();
             }

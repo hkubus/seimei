@@ -35,7 +35,8 @@ LEGIBLE = ([(t, SURFACES, 4.5) for t in ("text", "text-2")] + [("text-3", ["surf
            + [(f"on-{r}", [r], 4.5) for r in ("primary", "primary-container", "tonal", "warn", "warn-container",
                                                 "ok-container", "error-container")]
            + [("primary", ["surface", "surface-low"], 3), ("outline", ["surface"], 3)]
-           + [(r, ["surface-low"], 3) for r in ("warn", "error", "ok")])
+           + [(r, ["surface-low"], 3) for r in ("warn", "error", "ok")]
+           + [(f"chart-{i}", ["surface", "surface-low"], 3) for i in (1, 2, 3)])
 
 
 def legible(t):
@@ -86,8 +87,18 @@ def side(p, dark):
          "text": p["text"], "text-2": p["text2"], "text-3": p["text3"], "outline": p["outline"]}
     t.update(extras(t, dark))
     t.update(p.get("exact", {}))
+    t.update(chart(dark))
     t["tints"] = p["tints"]
     return legible(t)
+
+
+# A chart's series colors: blue, orange and aqua, the same in every theme.
+# Each set was checked as a whole with a color-blind simulation: any two stay apart, even in a scatter.
+CHART = {"dark": ["#3987e5", "#d95926", "#199e70"], "light": ["#2a78d6", "#c85a22", "#138a60"]}
+
+
+def chart(dark):
+    return {f"chart-{i + 1}": c for i, c in enumerate(CHART["dark" if dark else "light"])}
 
 
 MOCHA_TINTS = ["#89b4fa", "#a6e3a1", "#94e2d5", "#cba6f7", "#f5c2e7", "#b4befe", "#f9e2af", "#74c7ec", "#eba0ac", "#fab387"]
@@ -179,8 +190,8 @@ def build() -> dict[str, dict]:
         out[key] = f
     # Material You: the tokens come from an M3 scheme; the file names it and lends the fixed tones M3 has no role for.
     out["material-you"] = {"name": "Material You", "dynamic": True, "seed": "#6750a4",
-                           "dark": {"ok": "#9cd67d", "warn": "#ffb68a", "tints": MOCHA_TINTS},
-                           "light": {"ok": "#386a20", "warn": "#8b5000", "tints": LATTE_TINTS}}
+                           "dark": {"ok": "#9cd67d", "warn": "#ffb68a", **chart(True), "tints": MOCHA_TINTS},
+                           "light": {"ok": "#386a20", "warn": "#8b5000", **chart(False), "tints": LATTE_TINTS}}
     return out
 
 

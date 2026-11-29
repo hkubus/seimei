@@ -30,25 +30,33 @@ class ChatTest {
         assertEquals(2, c.items.filterIsInstance<Item.Activity>().size)
     }
 
-    @Test fun updatesAndTextsComeBetweenToolGroups() {
+    @Test fun updatesAndReasoningFoldInsideActivity() {
         val c = Chat(utc)
         c.add(ev("update", kv = arrayOf("text" to "Checking which frames are there.")))
-        c.add(ev("tool", kv = arrayOf("name" to "Bash", "tool_id" to "a", "summary" to "ls frames")))
+        c.add(ev("tool", kv = arrayOf("name" to "Bash", "tool_id" to "a", "summary" to "ls frames", "command" to "ls frames\nwc -l")))
+        c.add(ev("tool_result", kv = arrayOf("tool_id" to "a", "text" to "", "error" to false)))
         c.add(ev("tool", kv = arrayOf("name" to "Bash", "tool_id" to "b", "summary" to "ls old")))
         c.add(ev("update", kv = arrayOf("text" to "Both are there.")))
         c.add(ev("tool", kv = arrayOf("name" to "Bash", "tool_id" to "c", "summary" to "mv a b")))
         c.add(ev("reasoning", kv = arrayOf("text" to "Rename done, say so.")))
         c.add(ev("assistant", kv = arrayOf("text" to "Renamed.")))
-        val rows = c.items.filter { it !is Item.Day }.map {
+        c.add(ev("reasoning", kv = arrayOf("text" to "Only thinking here.")))
+        val rows = c.items.filter { it !is Item.Day }
+        assertEquals(3, rows.size)
+        val first = rows[0] as Item.Activity
+        assertEquals(listOf("thought", "tool", "tool", "thought", "tool", "thought"), first.steps.map {
             when (it) {
-                is Item.Update -> "update ${it.text}"
-                is Item.Thought -> "thought ${it.text}"
-                is Item.Activity -> "tools ${it.calls.size}"
-                is Item.Msg -> "${it.role} ${it.text}"
-                else -> it.toString()
+                is ActivityStep.Thought -> "thought"
+                is ActivityStep.Tool -> "tool"
             }
-        }
-        assertEquals(listOf("update Checking which frames are there.", "tools 2", "update Both are there.", "tools 1", "thought Rename done, say so.", "assistant Renamed."), rows)
+        })
+        assertEquals("ls frames\nwc -l", first.calls[0].command)
+        assertEquals("", first.calls[0].out)
+        assertEquals("Ran 2 commands, running a command", activityLabel(first.calls))
+        assertEquals("Renamed.", (rows[1] as Item.Msg).text)
+        val thoughtOnly = rows[2] as Item.Activity
+        assertTrue(thoughtOnly.calls.isEmpty())
+        assertEquals("Thought", activityLabel(thoughtOnly.calls))
     }
 
     @Test fun threadTagsSenderAndOffer() {
@@ -83,6 +91,19 @@ class ChatTest {
         c.add(JSONObject().put("id", ++id).put("type", "approval_done").put("aid", "q2").put("outcome", "approved"))
         assertEquals("approved", c.items.filterIsInstance<Item.Approval>().last().outcome)
         assertEquals(0, c.waiting)
+    }
+
+    @Test fun secretCardCarriesWhatItAsksFor() {
+        val c = Chat(utc)
+        val secret = JSONObject().put("name", "ha_token").put("label", "Home Assistant token").put("reason", "for the plugin")
+            .put("multiline", false).put("replaces", true)
+        c.add(ev("approval", kv = arrayOf("aid" to "s1", "who" to "seimei", "action" to "secret", "target" to "ask you for a secret",
+            "detail" to "Home Assistant token", "expires" to 1e10, "secret" to secret)))
+        c.add(ev("approval", kv = arrayOf("aid" to "s2", "who" to "seimei", "action" to "desktop", "target" to "x", "detail" to "d", "expires" to 1e10)))
+        val (s1, s2) = c.items.filterIsInstance<Item.Approval>()
+        assertEquals(Secret("ha_token", "Home Assistant token", "for the plugin", false, true), s1.secret)
+        assertNull(s2.secret)
+        assertEquals(2, c.waiting)
     }
 
     @Test fun settledCardHasNoFollowUp() {
@@ -299,10 +320,11 @@ class ChatTest {
         assertEquals("e7", a[0].goto)
     }
 
-    @Test fun headerNamesAnAcpHarness() {
+    @Test fun headerNamesActiveHarness() {
         assertEquals("on codex", harnessLabel("acp:codex"))
-        // The default harness, and a server from before the field, go without saying.
-        assertNull(harnessLabel("claude"))
+        assertEquals("on agy", harnessLabel("acp:agy"))
+        assertEquals("on claude", harnessLabel("claude"))
+        assertEquals("on vibe", harnessLabel("vibe"))
         assertNull(harnessLabel(""))
     }
 
@@ -326,6 +348,16 @@ class MarkdownTest {
         val t = b[7] as Block.Table
         assertEquals(listOf("a", "b"), t.head.map { it.text })
         assertEquals(listOf("1", "2"), t.rows[0].map { it.text })
+    }
+
+    @Test fun streamMatchesWholeParse() {
+        // Every prefix, as a reply streams in char by char: lists over blank lines, a table under a paragraph, an open fence, CRLF.
+        val doc = "# Plan\r\n\nintro **bold** and a | pipe\n|---|---|\n| 1 | 2 |\n\n- one\n\n  more of one\n- two\n  1. sub\n\n" +
+            "after the list\n> quote\n> on\n\n```kotlin\nval x = 1\n\nval y = 2\n```\n---\nsee [docs](https://x.org/a) *end*\n\n- a\n\n- b\n\ntext\na | b\n|-x is no table\n"
+        val stream = MdStream(md)
+        for (n in 0..doc.length) assertEquals("prefix $n", md.parse(doc.take(n)), stream.parse(doc.take(n)))
+        // A new text that does not extend the old one starts over.
+        assertEquals(md.parse("other\n\n- x"), stream.parse("other\n\n- x"))
     }
 
     @Test fun inlineLinks() {

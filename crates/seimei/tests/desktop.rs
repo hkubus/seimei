@@ -268,7 +268,8 @@ fn layout_aside(t: &mut T, rt: &tokio::runtime::Runtime) {
     let state = t.root.join("layout");
     std::fs::create_dir_all(&state).unwrap();
     let term = json!({"app_id": "kitty", "workspace": 1, "claude": {"session_id": "s1", "cwd": "/tmp", "args": []}}); // lint: allow scoped-name
-    let old = json!({"session": "niri.wayland-1.1.sock", "time": seimei_core::util::now(), "windows": [term]});
+    // A time serde_json reads 1 ULP low without float_roundtrip, as it read about one now() in eight.
+    let old = json!({"session": "niri.wayland-1.1.sock", "time": 1795962411.2634377, "windows": [term]});
     std::fs::write(state.join("layout.json"), old.to_string()).unwrap();
     let (ctx, sink) = (t.ctx(), t.sink.clone());
     let desk = || {
@@ -279,7 +280,7 @@ fn layout_aside(t: &mut T, rt: &tokio::runtime::Runtime) {
     let first = desk();
     t.check("a new WM session: set aside", rt.block_on(first.tick()) == Ok(true), &json!(null));
     let previous = seimei_core::util::read_json(&first.previous_path()).unwrap_or_default();
-    t.check("the old layout kept", previous == old, &previous);
+    t.check("the old layout kept", previous == old, &json!({"got": previous, "want": old}));
     let now = seimei_core::util::read_json(&state.join("layout.json")).unwrap_or_default();
     t.check("layout.json follows the new session", now["session"] != old["session"], &now);
     t.check("then nothing more", rt.block_on(first.tick()) == Ok(false), &json!(null));

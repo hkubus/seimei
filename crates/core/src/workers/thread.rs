@@ -66,6 +66,7 @@ pub struct NewThread {
 /// A thread's system prompt.
 pub fn prompt(about: &str) -> String {
     PROMPT.replace("{about}", about).replace("{today}", &crate::util::local_time(now(), "%A %Y-%m-%d"))
+        + crate::dispatcher::FORMAT
 }
 
 /// A thread's name before its first reply titles it: its first message's first line, cut at a word near 40 chars.

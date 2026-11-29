@@ -30,10 +30,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -47,10 +49,12 @@ import kotlinx.coroutines.withContext
 // ---------- markdown ----------
 
 @Composable
-fun Md(src: String, color: Color = LocalT.current.text) {
+fun Md(src: String, color: Color = LocalT.current.text, live: Boolean = false) {
     val t = LocalT.current
     val colors = MdColors(t.primary, t.containerHigh)
-    val blocks = remember(src, colors) { Markdown(colors).parse(src) }
+    // [live] is a reply still streaming: a chart block not closed yet waits as an empty frame.
+    val stream = remember(colors) { MdStream(Markdown(colors)) }
+    val blocks = remember(src, stream, live) { stream.parse(src, live) }
     Blocks(blocks, color)
 }
 
@@ -59,10 +63,10 @@ private fun Blocks(blocks: List<Block>, color: Color) {
     val t = LocalT.current
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         for (b in blocks) when (b) {
-            is Block.Para -> Text(b.text, color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = Sans)
+            is Block.Para -> Text(b.text, color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = Sans, modifier = Modifier.clipMaths(b.text))
             is Block.Heading -> Text(b.text, color = color, fontSize = if (b.level <= 2) TITLE else BODY, lineHeight = BODY_LH,
-                fontWeight = FontWeight.SemiBold, fontFamily = Sans)
-            is Block.Code -> Text(b.text, color = color, fontSize = 10.5.sp, lineHeight = 14.sp, fontFamily = FontFamily.Monospace, softWrap = false,
+                fontWeight = FontWeight.SemiBold, fontFamily = Sans, modifier = Modifier.clipMaths(b.text))
+            is Block.Code -> Text(b.text, color = color, fontSize = SMALL0, lineHeight = 14.sp, fontFamily = FontFamily.Monospace, softWrap = false,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(t.surfaceLowest)
                     .horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp))
             is Block.Quote -> Row {
@@ -80,10 +84,24 @@ private fun Blocks(blocks: List<Block>, color: Color) {
                 }
             }
             Block.Rule -> Box(Modifier.fillMaxWidth().padding(vertical = 3.dp).height(1.dp).background(t.containerHigh))
+            // No room to draw a chart: its title and values as a table, a dozen rows at most (a line's latest).
+            is Block.Chart -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val c = b.chart
+                c.title?.let { Text(it, color = color, fontSize = SMALL, fontWeight = FontWeight.SemiBold, fontFamily = Sans) }
+                val rows = c.table()
+                // The latest of a line or a calendar, the first (the largest) of the rest.
+                val body = rows.drop(1).let { if ((c is Chart.Columns && !c.bar) || c is Chart.Calendar) it.takeLast(12) else it.take(12) }
+                Blocks(listOf(Block.Table(rows.first().map { AnnotatedString(it) }, body.map { r -> r.map { AnnotatedString(it) } })), color)
+                if (rows.size - 1 > body.size) Text("${rows.size - 1 - body.size} more on the phone", color = t.text3, fontSize = SMALL, fontFamily = Sans)
+            }
+            Block.Pending -> Box(Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(8.dp)).background(t.container))
+            is Block.Note -> Text(b.text, color = t.text3, fontSize = SMALL, fontFamily = Sans)
+            is Block.Maths -> Text(b.text, color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = Sans, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().clipToBounds())
             is Block.Table -> Column(Modifier.clip(RoundedCornerShape(8.dp)).background(t.container).horizontalScroll(rememberScrollState())) {
                 for ((i, r) in (listOf(b.head) + b.rows).withIndex()) Row {
                     for (c in r) Text(c, color = if (i == 0) t.text2 else color, fontSize = SMALL, fontFamily = Sans,
-                        fontWeight = if (i == 0) FontWeight.SemiBold else null, modifier = Modifier.width(90.dp).padding(6.dp))
+                        fontWeight = if (i == 0) FontWeight.SemiBold else null, modifier = Modifier.width(90.dp).clipMaths(c).padding(6.dp))
                 }
             }
         }
@@ -97,14 +115,15 @@ private fun Blocks(blocks: List<Block>, color: Color) {
 fun Chip(text: String, icon: androidx.compose.ui.graphics.vector.ImageVector? = null, bold: String = "", onClick: (() -> Unit)? = null) {
     val t = LocalT.current
     Row(
-        Modifier.heightIn(min = 30.dp).clip(RoundedCornerShape(8.dp)).background(t.container)
-            .let { if (onClick != null) it.clickable(onClick = onClick) else it }.padding(start = 8.dp, end = 5.dp),
+        Modifier.heightIn(min = if (onClick != null) 44.dp else 32.dp)
+            .clip(RoundedCornerShape(if (onClick != null) 14.dp else 8.dp)).background(t.container)
+            .let { if (onClick != null) it.clickable(onClick = onClick) else it }.padding(start = 10.dp, end = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (icon != null) Ico(icon, 13.dp, t.text2)
+        if (icon != null) Ico(icon, 14.dp, t.text2)
         if (bold.isNotEmpty()) T(bold, size = BODY, weight = FontWeight.Medium, lines = 1)
         T(text, Modifier.weight(1f, fill = false), SMALL, if (bold.isEmpty()) t.text2 else t.text3, lines = 1)
-        if (onClick != null) Ico(Icons.chev, 15.dp, t.text3)
+        if (onClick != null) Ico(Icons.chev, 16.dp, t.text3)
     }
 }
 
@@ -140,11 +159,9 @@ fun ItemRow(it: Item, vm: Model, lane: String, onFold: (String) -> Unit = {}) {
             else Md(it.text)
         is Item.Fold -> if (it.text.isNotEmpty()) Chip(it.text.cap(), Icons.list) { onFold(it.goto) }
         is Item.Trig -> T(it.text, size = LABEL, color = t.text3, lines = 1)
-        is Item.Update -> T(it.text, size = SMALL, color = t.text2, lines = 4)
         is Item.Note -> T(it.text + if (it.n > 1) " (${it.n}x)" else "", size = SMALL, lines = 3,
             color = when (it.level) { "error" -> t.error; "warn" -> t.warn; else -> t.text3 })
-        is Item.Activity -> Chip(activityLabel(it.calls), iconFor(it.calls.lastOrNull()?.name ?: ""))
-        is Item.Thought -> Chip("Thought", Icons.think)
+        is Item.Activity -> Chip(activityLabel(it.calls), it.calls.lastOrNull()?.let { c -> iconFor(c.name) } ?: Icons.think)
         is Item.Worker -> {
             val open = { vm.push(Screen.Agent("worker", it.worker)) }
             if (it.event == "asking" && it.settled == null && it.text.isNotEmpty()) Column(
@@ -164,13 +181,15 @@ fun ItemRow(it: Item, vm: Model, lane: String, onFold: (String) -> Unit = {}) {
     }
 }
 
+private val DAY_LABEL_FMT = java.time.format.DateTimeFormatter.ofPattern("EEE d MMM")
+
 private fun dayLabel(t: Double): String {
     val d = dayOf(t)
     val today = java.time.LocalDate.now()
     return when (d) {
         today -> "Today"
         today.minusDays(1) -> "Yesterday"
-        else -> d.format(java.time.format.DateTimeFormatter.ofPattern("EEE d MMM"))
+        else -> d.format(DAY_LABEL_FMT)
     }
 }
 
@@ -187,23 +206,28 @@ fun Bubble(text: String, dim: Boolean = false, failed: Boolean = false, onClick:
     }
 }
 
-/** A card the user answers: what wants to happen, the command, Deny and Allow. A settled one says how it went. */
+/** A card the user answers: what wants to happen, the command, Deny and Allow. A settled one says how it went.
+ * A secret card is only named here: its value is typed on the phone or the web, never on the watch. */
 @Composable
 fun ApprovalCard(a: Item.Approval, vm: Model) {
     val t = LocalT.current
     var sent by remember(a.aid) { mutableStateOf<Boolean?>(null) }
     val open = a.outcome == null && sent == null
-    val title = "${a.who.ifEmpty { "seimei" }} wants to ${a.target.ifEmpty { a.action }}"
+    val secret = a.secret
+    val title = if (secret != null) "${a.who.ifEmpty { "seimei" }} asks for a secret: ${secret.label}"
+        else "${a.who.ifEmpty { "seimei" }} wants to ${a.target.ifEmpty { a.action }}"
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(t.container)
             .let { if (open) it.border(1.5.dp, t.primary, RoundedCornerShape(16.dp)) else it }.padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         T(title, Modifier.padding(horizontal = 2.dp), BODY, if (open) t.text else t.text2, FontWeight.SemiBold, 4, BODY_LH)
-        if (a.detail.isNotEmpty()) Text(a.detail.take(400), color = if (open) t.text else t.text2, fontSize = 10.5.sp, lineHeight = 14.sp,
+        if (a.detail.isNotEmpty() && secret == null) Text(a.detail.take(400), color = if (open) t.text else t.text2, fontSize = SMALL0, lineHeight = 14.sp,
             fontFamily = FontFamily.Monospace, maxLines = 6,
             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(t.surface).padding(horizontal = 6.dp, vertical = 3.dp))
-        if (open) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (open && secret != null) {
+            T("Give it on your phone or the web", Modifier.padding(horizontal = 2.dp), SMALL, t.text3, FontWeight.Medium, 2)
+        } else if (open) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Pill("Deny", t.tonal, t.onTonal, Modifier.weight(1f)) {
                 sent = false
                 vm.decide(a, false) { sent = null }
@@ -213,23 +237,38 @@ fun ApprovalCard(a: Item.Approval, vm: Model) {
                 vm.decide(a, true) { sent = null }
             }
         } else {
-            val word = when (a.outcome ?: if (sent == true) "approved" else "denied") {
-                "approved" -> "Allowed"
-                "denied" -> "Denied"
+            val outcome = a.outcome ?: if (sent == true) "approved" else "denied"
+            val word = when (outcome) {
+                "approved" -> if (secret != null) "Given" else "Allowed"
+                "denied" -> if (secret != null) "Refused" else "Denied"
                 "expired" -> "Expired"
                 else -> "Canceled"
             }
-            T(word + if (a.outcome == null) "…" else "", Modifier.padding(horizontal = 2.dp), SMALL, t.text3, FontWeight.Medium, 1)
+            val tone = when (outcome) {
+                "approved" -> t.ok
+                "denied", "expired" -> t.error
+                else -> t.text3
+            }
+            T(word + if (a.outcome == null) "…" else "", Modifier.padding(horizontal = 2.dp), SMALL, tone, FontWeight.Medium, 1)
         }
     }
 }
 
 @Composable
-fun Pill(label: String, bg: Color, fg: Color, modifier: Modifier = Modifier, icon: androidx.compose.ui.graphics.vector.ImageVector? = null, onClick: () -> Unit) =
-    Row(modifier.height(30.dp).clip(RoundedCornerShape(15.dp)).background(bg).clickable(onClick = onClick),
+fun Pill(
+    label: String,
+    bg: Color,
+    fg: Color,
+    modifier: Modifier = Modifier,
+    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    minHeight: Dp = 44.dp,
+    onClick: () -> Unit,
+) =
+    Row(modifier.heightIn(min = minHeight).clip(RoundedCornerShape(minHeight / 2)).background(bg).clickable(onClick = onClick)
+        .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
         if (icon != null) {
-            Ico(icon, 15.dp, fg)
+            Ico(icon, 16.dp, fg)
             Box(Modifier.width(5.dp))
         }
         T(label, size = SMALL1, color = fg, weight = FontWeight.Medium, lines = 1)

@@ -1,7 +1,7 @@
 //! Small helpers: JSON state files, time, tokens and encodings.
 
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -80,16 +80,22 @@ pub fn read_state(path: &Path) -> Option<Value> {
 }
 
 /// Atomic write, 600: state is the user's only.
-/// Each write has its own tmp file: two writers of one file must not write into the same one.
 pub fn write_json(path: &Path, data: &impl Serialize) -> std::io::Result<()> {
+    write_file(path, &serde_json::to_vec_pretty(data)?)
+}
+
+/// Atomic write of any file, 600; a link at `path` is replaced, never followed.
+/// Each write has its own tmp file: two writers of one file must not write into the same one.
+pub fn write_file(path: &Path, buf: &[u8]) -> std::io::Result<()> {
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
-    let buf = serde_json::to_vec_pretty(data)?;
     let wrote = (|| {
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        // A new file only: a link planted at the tmp name is removed, not written through.
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(&buf)?;
+        f.write_all(buf)?;
         // Data on disk before the rename: after a crash, an unsynced rename can leave the file empty.
         f.sync_all()?;
         drop(f);
@@ -110,6 +116,16 @@ pub fn save_json(path: &Path, data: &impl Serialize) {
     if let Err(e) = write_json(path, data) {
         eprintln!("seimei: saving {}: {e}", path.display());
     }
+}
+
+/// Opens a file to read only if it is plain: not a link of either kind, a FIFO or a device, checked on the open file itself.
+pub fn open_plain(path: &Path) -> std::io::Result<std::fs::File> {
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let m = f.metadata()?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(std::io::Error::other("not a plain file"));
+    }
+    Ok(f)
 }
 
 /// When a file last changed, as a unix time; 0 when it cannot be read.
@@ -299,6 +315,41 @@ pub fn truthy(v: &serde_json::Value) -> bool {
 /// A shell word, quoted only when it needs to be. A NUL byte, which no shell word can hold, quotes as an empty word.
 pub fn sh_quote(s: &str) -> String {
     shlex::try_quote(s).map_or_else(|_| "''".into(), |q| q.into_owned())
+}
+
+static TRIM_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers an extra allocator purge callback invoked by `trim_heap` (e.g. jemalloc arena purge).
+pub fn on_trim(f: fn()) {
+    let _ = TRIM_HOOK.set(f);
+}
+
+/// Returns unused 4 KB pages from the allocator and glibc's C heap to the OS; a no-op elsewhere.
+pub fn trim_heap() {
+    if let Some(f) = TRIM_HOOK.get() {
+        f();
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        // SAFETY: malloc_trim(0) is thread-safe in glibc and releases free interior pages.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
+/// Shared lazy HTTP client: one TLS trust store across push, ASR and voice, built on first outbound request.
+pub fn http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .pool_idle_timeout(std::time::Duration::from_secs(300))
+            .build()
+            .expect("an HTTP client")
+    })
 }
 
 #[cfg(test)]

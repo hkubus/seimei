@@ -39,7 +39,8 @@ class Listen : Service() {
 
     // Pings every 30 s find a dead link (a network switch, a sleeping server); no read timeout between messages.
     private val client = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS)
-        .pingInterval(30, TimeUnit.SECONDS).build()
+        // Stay under reverse-proxy idle timeouts (e.g. Cloudflare Tunnel's 100s) while limiting radio wakeups.
+        .pingInterval(75, TimeUnit.SECONDS).build()
     private val main = Handler(Looper.getMainLooper())
     private var socket: WebSocket? = null
     private var open = false
@@ -68,7 +69,7 @@ class Listen : Service() {
 
     private fun notice(text: String): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        return Notification.Builder(this, "listen").setSmallIcon(R.drawable.ic_notify).setColor(Push.MAUVE)
+        return Notification.Builder(this, "listen").setSmallIcon(R.drawable.ic_notify).setColor(Push.accent(this))
             .setContentTitle("seimei").setContentText(text).setContentIntent(open).setOngoing(true).build()
     }
 

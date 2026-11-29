@@ -70,11 +70,17 @@ pub struct Spec {
     pub fresh: bool,
     /// The ACP agent to run on; None for the default harness.
     pub agent: Option<Agent>,
+    /// Shared ACP process pool, shared with the shikigami pool.
+    pub acp: Arc<seimei_proto::acp::Pool>,
     /// The plugins' MCP servers, their config file and the tools allowed without a card.
     pub mcp_servers: Map<String, Value>,
+    /// The plugins' stdio MCP servers (fallback for ACP agents without HTTP MCP).
+    pub mcp_stdio_servers: Map<String, Value>,
     pub mcp_config_file: PathBuf,
-    /// seimei's own tools as a stdio server, for a harness that cannot serve them in-process.
+    /// seimei's own tools as an MCP server, for a harness that cannot serve them in-process.
     pub own_server: Map<String, Value>,
+    /// seimei's own tools as a stdio MCP server (fallback for ACP agents without HTTP MCP).
+    pub own_stdio_server: Map<String, Value>,
     pub allowed_tools: Vec<String>,
     /// Paths no agent may read or edit.
     pub deny: Vec<String>,

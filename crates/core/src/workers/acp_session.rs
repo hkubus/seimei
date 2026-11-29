@@ -4,7 +4,7 @@ use super::*;
 
 impl Session {
     /// Start its ACP agent: a new session (its id goes on the record), or the one it had, loaded.
-    /// The agent gets the granted plugins as stdio MCP servers and seimei's env for the shikigami, and runs its own login.
+    /// The agent gets the granted plugins as MCP servers (stdio, or HTTP at a `url` when it takes them) and seimei's env for the shikigami, and runs its own login.
     pub(super) async fn connect_acp(&mut self, agent: &str) -> Result<(), String> {
         if self.acp.is_some() {
             return Ok(());
@@ -15,11 +15,16 @@ impl Session {
         let (name, started) = (r.name.clone(), r.started);
         let groups = self.w.granted();
         let plugins = &self.pool.plugins;
-        let mut servers = Map::from_iter([("shikigami".into(), json!({}))]);
-        servers.extend(plugins.servers(&name, Some(&self.w.id), Some(&groups)));
-        servers.insert("shikigami".into(), Value::Object(plugins.own_server(&name, Some(&self.w.id))));
-        let mcp = acp_servers(servers);
-        let mut env = self.pool.plugins.env(&name);
+        let mut http = Map::from_iter([("shikigami".into(), json!({}))]);
+        http.extend(plugins.servers(&name, Some(&self.w.id), Some(&groups)));
+        http.insert("shikigami".into(), Value::Object(plugins.own_server(&name, Some(&self.w.id))));
+        let mut stdio = Map::from_iter([("shikigami".into(), json!({}))]);
+        stdio.extend(plugins.stdio_servers(&name, Some(&self.w.id), Some(&groups)));
+        stdio.insert("shikigami".into(), Value::Object(plugins.own_stdio_server(&name, Some(&self.w.id))));
+        let mcp = acp_servers(stdio);
+        let mcp_http = acp_servers(http);
+        // ACP sessions share one process per agent config, so their process env stays session-neutral.
+        let mut env = self.pool.plugins.env(if a.protocol == "codex" { &name } else { "seimei" });
         env.extend(a.env);
         let is_agy = crate::agy::is_binary(Path::new(&a.command));
         let model = Some(r.model.clone()).filter(|m| !m.is_empty() && !m.starts_with("acp:")).or(a.model);
@@ -30,6 +35,7 @@ impl Session {
             env,
             env_remove: vec![],
             mcp_servers: mcp,
+            mcp_http_servers: mcp_http,
             load: started.then(|| r.session_id.clone()),
             model,
             instructions: None,
@@ -37,7 +43,7 @@ impl Session {
         let handler: Arc<dyn acp::Handler> = Arc::new(AcpSide { w: self.w.clone() });
         let c = match a.protocol.as_str() {
             "codex" => codex::connect(opts, handler).await,
-            _ => acp::Client::connect(opts, handler).await,
+            _ => self.pool.acp.connect(opts, handler).await,
         };
         let mut c = c.map_err(|e| format!("{agent}: {e}"))?;
         // Its log has the history a loaded session replays.
@@ -60,18 +66,32 @@ impl Session {
         Ok(())
     }
 
-    /// A message for the agent: a new turn, or the next one when a turn runs (ACP has no message into a turn).
+    /// Whether a message sent mid-turn can steer the running ACP turn directly.
+    fn can_steer_acp(&self) -> bool {
+        self.acp_agy || self.acp.as_ref().is_some_and(acp::Client::supports_steer)
+    }
+
+    /// A message for the agent: a new turn, a mid-turn steer when supported, or queued for the next turn.
     pub(super) fn prompt_acp(&mut self, text: String) -> Result<(), String> {
-        if self.turn {
+        let steer = self.turn && self.can_steer_acp();
+        if self.turn && !steer {
             self.queued.push(text);
             return Ok(());
         }
+        if steer {
+            self.said();
+            self.flush_thought();
+        } else {
+            self.thought.clear();
+        }
         self.stopping = false;
+        self.stop_due = None;
         self.last_text.clear();
         self.message.clear();
+        let prompt = if self.fresh { format!("{}\n{text}", self.w.prompt()) } else { text };
+        self.acp.as_ref().expect("a session").prompt_text(&prompt).map_err(|e| e.to_string())?;
+        self.fresh = false;
         self.w.set("running", |r| r.question = None);
-        let text = if std::mem::take(&mut self.fresh) { format!("{}\n{text}", self.w.prompt()) } else { text };
-        self.acp.as_ref().expect("a session").prompt_text(&text).map_err(|e| e.to_string())?;
         self.turn = true;
         Ok(())
     }
@@ -89,20 +109,37 @@ impl Session {
         self.last_text = self.message.clone();
     }
 
+    /// Its thought so far, as one update event.
+    pub(super) fn flush_thought(&mut self) {
+        let text = std::mem::take(&mut self.thought);
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.w.add(json!({"type": "update", "text": text}));
+    }
+
     pub(super) fn acp_event(&mut self, ev: acp::Event) {
         use acp::{Event, Update};
         match ev {
             Event::Update(Update::Text(t)) => {
+                self.flush_thought();
                 self.chunk.push_str(&t);
                 self.chunk_until = Some(Instant::now() + CHUNK_PAUSE);
             }
-            // Its thinking stays out of the log, as the default harness's does.
-            Event::Update(Update::Thought(_)) => {}
+            Event::Update(Update::Thought(t)) => {
+                if !t.trim().is_empty() && !self.chunk.is_empty() {
+                    self.said();
+                    self.message.clear();
+                }
+                self.thought.push_str(&t);
+            }
             // Codex's own bookkeeping: no break in what it says.
             Event::Update(Update::Usage(u)) => self.acp_usage = Some(u),
             Event::Update(Update::RateLimits(_) | Update::Compacted) => {}
             Event::Update(u) => {
                 self.said();
+                self.flush_thought();
                 self.message.clear();
                 match u {
                     Update::ToolCall(t) => {
@@ -112,7 +149,11 @@ impl Session {
                         let call = Call { who, worker, session, agent: None, id: &t.id, tool: &tool, input: &input };
                         self.pool.audit.call(call);
                         let (name, summary) = tool_line(&t);
-                        self.w.add(json!({"type": "tool", "tool_id": t.id, "name": name, "summary": summary}));
+                        let mut ev = json!({"type": "tool", "tool_id": t.id, "name": name, "summary": summary});
+                        if let Some(cmd) = crate::transcripts::full_command(&input, &summary) {
+                            ev["command"] = json!(cmd);
+                        }
+                        self.w.add(ev);
                         self.w.doing(json!({"name": name, "summary": summary}));
                     }
                     Update::ToolCallUpdate(t) if matches!(t.status.as_str(), "completed" | "failed") => {
@@ -126,6 +167,7 @@ impl Session {
             }
             Event::TurnEnd(end) => {
                 self.said();
+                self.flush_thought();
                 self.turn = false;
                 self.turn_ended(end);
             }
@@ -151,31 +193,49 @@ impl Session {
         }
     }
 
+    /// Drops queued ACP messages and records a system note so nothing disappears silently.
+    pub(super) fn drop_queued(&mut self) -> String {
+        let n = self.queued.len();
+        self.queued.clear();
+        let unsent = match n {
+            0 => return String::new(),
+            1 => " The message sent during the turn did not go.".to_string(),
+            n => format!(" The {n} messages sent during the turn did not go."),
+        };
+        self.w.add(json!({"type": "system", "text": unsent.trim()}));
+        unsent
+    }
+
     /// A turn ended with its stop reason (or the agent failed): the next queued message goes on, else it reports.
     pub(super) fn turn_ended(&mut self, end: Result<String, String>) {
+        self.stop_due = None;
         let fresh = self.w.edit(|r| {
             r.turns += 1;
             r.turns == 1
         });
         let r = self.w.rec();
         let label = format!("{} {}", if self.w.is_thread() { "side thread" } else { "shikigami" }, r.name);
-        let usage = if let Some(u) = self.acp_usage.take() {
-            let t = &u["total"];
+        let usage = if self.acp_agy {
+            self.acp_usage = None;
+            crate::agy::session_usage(None, &r.session_id)
+        } else if let Some(u) = self.acp_usage.take() {
+            let t = if u["total"].is_object() { &u["total"] } else { &u };
             let n = |k: &str| t[k].as_i64().unwrap_or(0);
+            let cached = t["cachedInputTokens"].as_i64().or_else(|| t["cachedReadTokens"].as_i64()).unwrap_or(0);
+            let write = t["cacheWriteInputTokens"].as_i64().or_else(|| t["cachedWriteTokens"].as_i64()).unwrap_or(0);
             let model = if r.model.is_empty() { "acp" } else { r.model.as_str() };
             Some(json!({model: {
-                "inputTokens": n("inputTokens") - n("cachedInputTokens"),
+                "inputTokens": (n("inputTokens") - cached).max(0),
                 "outputTokens": n("outputTokens"),
-                "cacheReadInputTokens": n("cachedInputTokens"),
-                "cacheCreationInputTokens": n("cacheWriteInputTokens"),
+                "cacheReadInputTokens": cached,
+                "cacheCreationInputTokens": write,
             }}))
-        } else if self.acp_agy {
-            crate::agy::session_usage(None, &r.session_id)
         } else {
             None
         };
         if usage.is_some() {
-            self.pool.usage.turn(&label, &r.session_id, usage.as_ref(), fresh);
+            let key = self.pool.harness_key(r.harness.as_deref());
+            self.pool.usage.turn(&label, &key, &r.session_id, usage.as_ref(), fresh);
         }
         if self.acp_agy {
             for text in self.pool.usage.check_agy_cache(None, &r.session_id) {
@@ -184,19 +244,14 @@ impl Session {
             self.pool.usage.nudge();
         }
         let stopped = self.stopping || end.as_deref() == Ok("cancelled");
-        let queued = std::mem::take(&mut self.queued);
-        if !stopped && end.is_ok() && !queued.is_empty() && self.prompt_acp(queued.join("\n\n")).is_ok() {
-            return;
+        if !stopped && end.is_ok() && !self.queued.is_empty() {
+            let queued = std::mem::take(&mut self.queued);
+            if self.prompt_acp(queued.join("\n\n")).is_ok() {
+                return;
+            }
+            self.queued = queued;
         }
-        // Messages that came during the turn and cannot go on: said, never dropped quietly.
-        let unsent = match queued.len() {
-            0 => String::new(),
-            1 => " The message sent during the turn did not go.".to_string(),
-            n => format!(" The {n} messages sent during the turn did not go."),
-        };
-        if !unsent.is_empty() {
-            self.w.add(json!({"type": "system", "text": unsent.trim()}));
-        }
+        let unsent = self.drop_queued();
         let text = self.last_text.trim().to_string();
         let state = self.w.state();
         if state == "asking" && !stopped {
@@ -224,18 +279,25 @@ impl Session {
     }
 }
 
-/// The granted plugins as an ACP agent takes them: stdio servers only (an agent need not speak HTTP MCP).
+/// The granted plugins as an ACP agent or Codex takes them: stdio or streamable HTTP servers.
+/// SSE servers are left out: neither protocol needs to speak them.
 pub(crate) fn acp_servers(servers: Map<String, Value>) -> Vec<acp::McpServer> {
     let strs = |v: &Value| -> Vec<String> {
         v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
     };
+    let pairs = |v: &Value| -> Vec<(String, String)> {
+        (v.as_object().into_iter().flatten())
+            .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+            .collect()
+    };
     (servers.into_iter())
         .filter_map(|(name, e)| {
+            if let Some(url) = e["url"].as_str() {
+                return (e["type"].as_str().is_none_or(|t| t == "http"))
+                    .then(|| acp::McpServer::Http { name, url: url.to_string(), headers: pairs(&e["headers"]) });
+            }
             let command = e["command"].as_str()?.to_string();
-            let env = (e["env"].as_object().into_iter().flatten())
-                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
-                .collect();
-            Some(acp::McpServer { name, command, args: strs(&e["args"]), env })
+            Some(acp::McpServer::Stdio { name, command, args: strs(&e["args"]), env: pairs(&e["env"]) })
         })
         .collect()
 }
@@ -327,6 +389,11 @@ struct AcpSide {
 }
 
 impl acp::Handler for AcpSide {
+    /// Registers the subprocess PID immediately so stdio MCP calls during initialization pass process verification.
+    fn spawned(&self, pid: u32) {
+        self.w.pool().plugins.root(&self.w.name(), Some(&self.w.id), Some(pid));
+    }
+
     fn permission(&self, req: acp::PermissionRequest) -> BoxFuture<acp::Outcome> {
         let w = self.w.clone();
         let seq = w.asked.fetch_add(1, Ordering::SeqCst) + 1;
@@ -413,6 +480,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plugins_become_stdio_and_http_servers() {
+        let servers = json!({
+            "deals": {"type": "http", "url": "https://deals.example/mcp", "headers": {"Authorization": "Bearer t"}},
+            "feed": {"type": "sse", "url": "https://feed.example/sse"},
+            "queue": {"command": "/usr/bin/seimei", "args": ["plugin", "queue"], "env": {"SEIMEI_TOKEN": "t"}},
+        });
+        let got = acp_servers(servers.as_object().unwrap().clone());
+        let names: Vec<&str> = got.iter().map(|m| m.name()).collect();
+        assert_eq!(names, ["deals", "queue"], "no SSE server");
+        let headers = vec![("Authorization".into(), "Bearer t".into())];
+        assert_eq!(got[0], acp::McpServer::Http { name: "deals".into(), url: "https://deals.example/mcp".into(), headers });
+        assert!(matches!(&got[1], acp::McpServer::Stdio { command, .. } if command == "/usr/bin/seimei"));
+    }
+
+    #[test]
     fn single_underscore_mcp_and_pascal_case_inputs_shape_cleanly() {
         let own = vec!["mcp__seimei".into(), "mcp__desktop".into()];
         let mcp = acp::ToolCall {
@@ -448,5 +530,40 @@ mod tests {
         };
         assert_eq!(shaped(&edit), ("Write".into(), json!({"file_path": "/tmp/a.rs"})));
         assert_eq!(acp_mode("acceptEdits", "Write", &own), Mode::Allow);
+    }
+
+    #[test]
+    fn acp_side_registers_root_pid_on_spawned() {
+        use seimei_proto::acp::Handler as _;
+        let dir = std::env::temp_dir().join(format!("seimei-acp-spawned-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = json!([{
+            "id": "w1",
+            "name": "acp-worker",
+            "state": "starting",
+            "task": "hello",
+            "cwd": dir.display().to_string(),
+            "session_id": "s1",
+            "started": false,
+            "created": now(),
+            "updated": now()
+        }]);
+        std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins: plugins.clone() };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let w = pool.get("w1").unwrap();
+        let _ = plugins.own_server(&w.name(), Some(&w.id));
+        let pid = std::process::id();
+        assert!(!plugins.root_holds(&w.name(), Some(&w.id), pid));
+        AcpSide { w: w.clone() }.spawned(pid);
+        assert!(plugins.root_holds(&w.name(), Some(&w.id), pid));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

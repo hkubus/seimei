@@ -172,16 +172,24 @@ async fn unasked_calls_and_interrupts() {
 #[tokio::test]
 async fn mcp_servers_and_requests_turned_down() {
     let mut o = options("mcp");
-    o.mcp_servers = vec![McpServer {
-        name: "shikigami".into(),
-        command: "/usr/bin/seimei".into(),
-        args: vec!["plugin".into(), "shikigami".into()],
-        env: vec![("SEIMEI_TOKEN".into(), "t".into())],
-    }];
+    o.mcp_servers = vec![
+        McpServer::Stdio {
+            name: "shikigami".into(),
+            command: "/usr/bin/seimei".into(),
+            args: vec!["plugin".into(), "shikigami".into()],
+            env: vec![("SEIMEI_TOKEN".into(), "t".into())],
+        },
+        McpServer::Http {
+            name: "deals".into(),
+            url: "https://deals.example/mcp".into(),
+            headers: vec![("Authorization".into(), "Bearer t".into())],
+        },
+    ];
     let mut c = codex::connect(o, Pick::new(Some("allow_once"))).await.unwrap();
     c.prompt_text("!mcp").unwrap();
     let (ups, _) = turn(&mut c).await;
-    let want = json!([{"name": "shikigami", "command": "/usr/bin/seimei", "args": ["plugin", "shikigami"],
+    let want = json!([{"name": "deals", "url": "https://deals.example/mcp", "headers": ["Authorization"], "approval": "approve"},
+                      {"name": "shikigami", "command": "/usr/bin/seimei", "args": ["plugin", "shikigami"],
                        "env": ["SEIMEI_TOKEN"], "approval": "approve"}]);
     assert_eq!(last_text(&ups), want);
     c.prompt_text("!ask").unwrap();

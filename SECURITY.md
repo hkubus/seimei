@@ -18,6 +18,7 @@ These are in scope:
 - A card that shows one thing and approves another.
 - A computer action without its card: the `run` or `clipboard_read` tool acting on a paired computer without the card it raises.
 - A computer that keeps acting after unpair or lockdown: its socket still open, or its requests still served, past the 15-second check.
+- A value given on a secret card that reaches the chat, the events, a notification, the server log or the export, or a secret file another local user can read.
 - Another local user reading seimei's state, tokens or sockets.
 - A signature check in `seimei update` that accepts a binary not signed with `contrib/minisign.pub`.
 

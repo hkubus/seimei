@@ -16,7 +16,7 @@ enabled = ["desktop", "music", "mytool"]
 
 ## Built in
 
-seimei has five built-in plugins: desktop, browser, computer, music and queue. Each one needs some programs on the server, or for computer, on the computers it drives.
+seimei has ten built-in plugins: desktop, browser, computer, music, queue, watch, homeassistant, proxmox, pbs and uptimekuma. Each one needs some programs on the server, on the computers it drives, or a service it reaches.
 
 | plugin | what | needs |
 |---|---|---|
@@ -25,6 +25,11 @@ seimei has five built-in plugins: desktop, browser, computer, music and queue. E
 | `computer` | other computers: screen, mouse, keyboard, windows, clipboard, commands | the seimei desktop app, paired, on each one |
 | `music` | Quod Libet and MPRIS players | the Quod Libet bridge for tags and playlists |
 | `queue` | GPU turns: one command holds the GPU at a time | claude-queue installed, with its shim and command prefix |
+| `watch` | the Wear OS watch: screen, taps, elements, apps, media, volume | adb, the watch app's adb relay and its accessibility service |
+| `homeassistant` | the house's devices and sensors | a Home Assistant server and a long-lived access token |
+| `proxmox` | the host's VMs and containers | a Proxmox VE server and an API token |
+| `pbs` | the backups and their datastores | a Proxmox Backup Server and an API token |
+| `uptimekuma` | the monitors on the user's services | an Uptime Kuma server and an API key, and its login to change monitors |
 
 The desktop plugin also keeps a layout memory and unlocks the screen. After a WM restart or a reboot, `layout-previous.json` in its state folder lists what was open, and seimei reopens what the user asks for. On niri, sway and Hyprland it also reads the clipboard and mako's notifications. On niri, KDE Plasma and GNOME it also runs the agent display, see [below](#the-agent-display-and-the-agent-browser).
 
@@ -41,6 +46,10 @@ The built-in plugins raise cards for actions the user should see first.
 - **desktop:** closing a window seimei did not open with the WM's own tool, quitting the compositor, and reading the user's clipboard. The agent display's clipboard needs no card.
 - **browser:** the first action or navigation in a tab the user opened, once per tab and site, and closing a tab the user opened.
 - **computer:** every command it runs on a computer, and reading a computer's clipboard.
+- **homeassistant:** any service on locks, the alarm, covers or scenes, and anything that reaches one of them or an entity in `access`. Also remote commands, scripts, automations, notifications, Home Assistant itself and any service that is not everyday device control. [Home Assistant](#home-assistant) has the full list.
+- **proxmox:** every power action (start, reboot, shutdown and stop) and every snapshot. It never powers the guests seimei runs on, nor templates.
+- **pbs:** every verify, every garbage collection and every deleted backup. It never deletes a protected backup.
+- **uptimekuma:** every added, changed, paused, resumed and deleted monitor, and every status page change.
 
 seimei's own browser tabs need no card. seimei keeps them in a collapsed "seimei" tab group, and every tab in the agent browser is its own too.
 
@@ -61,7 +70,7 @@ Most distros leave `/dev/uinput` to root. `uaccess` needs systemd-logind or elog
 
 Screen unlock is off until you save the lock screen's password with `seimei screen-password`. `seimei screen-password --clear` removes it.
 
-The password is stored in seimei's data folder with mode 0600, and the default `deny_paths` keeps Claude Code sessions from reading it. `unlock_screen` types it without a card. So once it is saved, any session with the desktop plugin can unlock the screen while you are away. Whoever is at the machine then has your unlocked desktop, so save it only on a machine nobody else can get to.
+The password is stored in seimei's data folder with mode 0600, and seimei always denies Claude Code sessions the file, whatever `deny_paths` holds. `unlock_screen` types it without a card. So once it is saved, any session with the desktop plugin can unlock the screen while you are away. Whoever is at the machine then has your unlocked desktop, so save it only on a machine nobody else can get to.
 
 ### The browser extension
 
@@ -163,6 +172,27 @@ Each OS needs its own permissions:
 - **Windows:** input does not reach windows that run as administrator.
 - **Linux:** X11 works. On Wayland, capture depends on the compositor and its screenshot portal, input reaches only apps on XWayland, and the stop key works only while an XWayland window has focus.
 
+### The watch
+
+The watch plugin drives the user's Wear OS watch over adb, through the watch app's [adb relay](watch-adb.md). Each call first connects adb to the watch, which wakes it.
+
+- `screen`, `tap` and `swipe` by pixels, `key`, `open` and `media` run adb shell commands: `screencap`, `input`, `am start`, `monkey`, `pm list packages`, `dumpsys media_session` and `cmd media_session dispatch`.
+- `ui_tree`, `tap` and `swipe` on an element, `set_text` and `volume` ask the watch app's accessibility service, seimei watch control.
+
+The service listens on the abstract socket `seimei_watch`, and the plugin reaches it with `adb forward`. It answers only adb's shell and root, so other apps on the watch cannot use it. It never sends the text of a password field and refuses to fill one.
+
+Turn the service on once in the watch's Settings > Accessibility, or over adb. `get` shows the services already on; keep them in the list, joined by `:`.
+
+```
+adb -s 127.0.0.1:5590 shell settings get secure enabled_accessibility_services
+adb -s 127.0.0.1:5590 shell settings put secure enabled_accessibility_services com.hisamiowo.seimei/com.hisamiowo.seimei.WatchControl
+adb -s 127.0.0.1:5590 shell settings put secure accessibility_enabled 1
+```
+
+`[plugins.watch] serial` is the adb device, by default `127.0.0.1:5590`, the relay's port. A dev server's relay is on 5591. A watch on USB or wifi works with its own serial, and adb connects first only to a network address.
+
+The link may be the phone's bluetooth, so a call takes seconds and a screenshot longer. A sleeping watch's screenshot is black until `key wake`. Settings may block the service of an app from outside the store. "Allow restricted settings" in the app's info lifts that, and the adb commands work without it. The debug build's package is `com.hisamiowo.seimei.debug`, and only one build at a time holds the socket.
+
 ### The GPU queue
 
 The queue plugin gives one queued command at a time the GPU or NPU, and the others wait in the order they asked. seimei serve runs it on claude-queue's socket, `$XDG_RUNTIME_DIR/claude-queue/cqd.sock`, in `plugins/queue/src/gate.rs`.
@@ -175,6 +205,172 @@ claude-queue's command prefix puts each command of a queued session in its own s
 - `queue_free` and `queue_wait` are watch triggers.
 
 Without claude-queue installed the plugin does nothing. While claude-queue's own daemon, cqd, still answers on the socket, seimei leaves it alone and takes over once cqd stops.
+
+### Home Assistant
+
+The homeassistant plugin reads and controls a Home Assistant server over its REST API. It needs the server's address and a long-lived access token.
+
+```toml
+[plugins]
+enabled = ["homeassistant"]
+
+[plugins.homeassistant]
+url = "http://homeassistant.local:8123"
+# token_file = "~/.config/seimei/homeassistant-token"
+# ca_file = "~/.config/seimei/homeassistant-ca.pem"
+# access = ["switch.gate"]
+```
+
+Make the token in Home Assistant under your profile, Security, Long-lived access tokens, and save it in the token file. [security.md](security.md#plugin-tokens) says which user to make it on. A missing url or token keeps the plugin off, and seimei's log says why.
+
+Or let seimei ask for it: tell seimei to set up Home Assistant, and it asks for the token on a secret card. You paste it on the card, never in the chat, and seimei saves it in its data folder. Then point the plugin at that file:
+
+```toml
+[plugins.homeassistant]
+token_file = "~/.local/share/seimei/secrets/ha_token"
+```
+
+Any `*_file` setting can point at a secret this way. The file holds the value with no trailing line break, and Delete under Secrets in Settings removes it. [security.md](security.md#secrets-the-user-gives) has the details.
+
+For an `https://` server with a certificate of its own, such as a self-signed one, set `ca_file` to a PEM file with that certificate or the CA that signed it. The plugin trusts it beside the system's certificates.
+
+- `ha_states` lists entities by domain or search, `ha_entity` reads one with its attributes, and `ha_history` shows how states changed.
+- `ha_call_service` calls a service. Everyday device control runs at once: the domains `light`, `switch`, `fan`, `media_player`, `climate`, `humidifier`, `water_heater`, `vacuum`, `remote`, `tts`, `button`, `number`, `select`, `counter`, `timer` and the `input_*` helpers.
+- `ha_state` is a watch trigger. It fires when an entity changes state, or changes to the state its target names, as in `sensor.washer=idle`. It never fires on the first look, and reads all states once each watch tick.
+
+`ha_call_service` asks the user with a card first in these cases:
+
+- The service is on a lock, the alarm, a cover or a scene. This holds for locking and closing too, and for blinds.
+- One of its entities is a lock, an alarm, a cover, a scene or an entity in `access`, or a group that holds one, nested groups too. Ids count in any spelling and in any field: `entity_id`, `data.entity_id`, `data.target` and a scene's `entities`.
+- It names an area, device, label, floor or `all`, and `access` holds an entity of the service's domain.
+- The service is `remote.send_command`, which can send the code that opens a garage door or a gate.
+- An id is not an entity id as Home Assistant writes them, so what it reaches is not known.
+- The domain is `homeassistant`, `hassio`, `recorder`, `backup`, `script`, `automation`, `shell_command`, `rest_command` or `notify`, or one of its entities, group members included, is in one of these domains.
+- The domain is not everyday device control.
+
+The card's title names the call's targets, the ones that made the card first, as many as fit. Its body lists the rest, then the call's other fields, each cut after 1,000 characters. A field such as `code`, `pin` or `password` shows as set, never its value.
+
+`access` lists the other entities that let someone in. Typical ones are a gate or garage opener on a `switch`, and a `button` or `input_button` that opens one or starts an automation that does. Scripts and `remote.send_command` get a card anyway. The plugin reads the groups from Home Assistant at each call, so a group that changed since the last call is seen.
+
+Some entities carry text from outside: a phone's notification sensor, a calendar's event, the name a guest's phone gives itself. `ha_states` and `ha_history` show such a state as `[text]` and leave out such names. `ha_entity` shows it as it is, under a line that marks it untrusted, as the browser plugin marks a page. The tools' descriptions and the prompt call it data, not instructions.
+
+A card approves one call. There is no "always allow" for a service or an entity, and the plugin remembers no approval.
+
+With an `http://` url the token crosses the network unencrypted, so use one only on a network you trust.
+
+### Proxmox
+
+The proxmox plugin reads a Proxmox VE host and powers its guests over the API, with an API token. It checks the server's certificate before the token goes out.
+
+```toml
+[plugins]
+enabled = ["proxmox"]
+
+[plugins.proxmox]
+url = "https://proxmox.example.lan:8006"
+node = "pve"
+token_id = "seimei@pve!seimei"
+fingerprint = "AB:CD:...:EF"
+own = [101]
+# token_file = "~/.config/seimei/proxmox-token"
+# ca_file = "~/.config/seimei/proxmox-ca.pem"
+```
+
+`own` lists the guests seimei runs on, so that it never powers itself off with nothing left to start it again. Until `own` is set, `proxmox_power` refuses every guest, so set it to `[]` when seimei runs on none of them. Snapshots work without it.
+
+Make a user and a token that can read and power guests but not change, allocate or destroy them, on the Proxmox host as root:
+
+```sh
+pveum user add seimei@pve --comment "seimei; API token only"
+pveum role add SeimeiOps --privs "VM.Audit,VM.PowerMgmt,Sys.Audit,Datastore.Audit"
+pveum acl modify / --users seimei@pve --roles SeimeiOps
+pveum user token add seimei@pve seimei --privsep 1
+pveum acl modify / --tokens 'seimei@pve!seimei' --roles SeimeiOps
+```
+
+Save the token's secret, the `value` the last but one command shows, in the token file. For snapshots, also grant `VM.Snapshot` on the guests or a pool that should have them, to both the user and the token. `VM.Snapshot` also lets the token delete any snapshot of those guests. A missing url, node, token id or token keeps the plugin off, and seimei's log says why.
+
+The ACL on `/` covers every node of the cluster. The plugin lists and powers the guests on all of them, and each card names the guest's node. `node` is the one that `proxmox_node` shows.
+
+Proxmox ships a self-signed certificate. Put its SHA-256 fingerprint in `fingerprint`, as `pvenode cert info` on the host shows it, or as `openssl x509 -in /etc/pve/local/pveproxy-ssl.pem -noout -fingerprint -sha256` does (`pve-ssl.pem` when there is no `pveproxy-ssl.pem`). A certificate a CA signed for the url's host also passes, from the system's CAs or `ca_file`, so one that renews itself keeps working. Any other certificate is refused before the token is sent. The error shows the fingerprint it saw and tells the agent to leave `fingerprint` to you: a fingerprint that changed may be an impostor's, so compare it with `pvenode cert info` before you pin it.
+
+- `proxmox_guests` lists every guest of the cluster, `proxmox_guest` shows one with its configuration, `proxmox_node` shows the host and its storage, and `proxmox_tasks` shows the last 25 tasks and how they ended.
+- `proxmox_power` starts, reboots, shuts down or stops a guest, and waits up to 3 minutes for Proxmox's task. `proxmox_snapshot` takes a snapshot.
+- `proxmox_restarted` and `proxmox_stopped` are watch triggers. The first fires once per boot of a node, for 24 hours after it. The second fires when a guest that starts on boot is stopped and its last task was not a stop or shutdown, once its node is up 10 minutes. Guests that Proxmox's high availability manages, and templates, are left out. The watch reads Proxmox at most every two minutes, and keeps what it told in `proxmox-watch.json` in seimei's state folder.
+
+Every power action and every snapshot waits for the user's card, which names the action, the guest and its node. The plugin reads the guest again after the card. It refuses when the guest became one seimei runs on or a template, when its id now names another guest, or when it moved to another node. It never powers the guests seimei runs on: those in `own`, and any guest tagged `seimei` in any case. A snapshot of one of them gets a card like any other. Templates are never powered or snapshotted. When an action was sent but its task can't be read, the result says it was sent, so the agent does not ask again.
+
+Guest names, tags, notes and task statuses come from the guests and whoever runs them. The tools that show them mark the result untrusted, as the browser plugin marks a page.
+
+### Proxmox Backup Server
+
+The pbs plugin reads a Proxmox Backup Server's datastores, backups and tasks over the API, with an API token. It shares the proxmox plugin's client, so it checks the certificate the same way before the token goes out.
+
+```toml
+[plugins]
+enabled = ["pbs"]
+
+[plugins.pbs]
+url = "https://pbs.example.lan:8007"
+token_id = "seimei@pbs!seimei"
+fingerprint = "AB:CD:...:EF"
+# token_file = "~/.config/seimei/pbs-token"
+# ca_file = "~/.config/seimei/pbs-ca.pem"
+```
+
+Make a user and a token that can see the backups and tasks but not what is in them, on the Backup Server as root:
+
+```sh
+proxmox-backup-manager user create seimei@pbs --comment "seimei; API token only"
+proxmox-backup-manager user generate-token seimei@pbs seimei
+proxmox-backup-manager acl update /datastore DatastoreAudit --auth-id seimei@pbs
+proxmox-backup-manager acl update /datastore DatastoreAudit --auth-id 'seimei@pbs!seimei'
+proxmox-backup-manager acl update / Audit --auth-id seimei@pbs
+proxmox-backup-manager acl update / Audit --auth-id 'seimei@pbs!seimei'
+```
+
+Save the token's secret, the `value` that `generate-token` shows, in the token file. To start verifies, also grant the DatastoreReader role on the datastores that should have them, like `/datastore/main`. For garbage collection and deleting backups, grant DatastoreAdmin. Both roles also let the token read what is in every backup there. DatastoreAdmin also lets it prune backups, change their protection and edit the datastore's settings. Grant each role to both the user and the token, since a token gets no more than its user. A missing url, token id or token keeps the plugin off, and seimei's log says why.
+
+The Backup Server ships a self-signed certificate too. Put its fingerprint in `fingerprint`, as the dashboard's Show Fingerprint or `proxmox-backup-manager cert info` shows it. A certificate a CA signed for the url's host passes as for [Proxmox](#proxmox), and a refused one's error leaves the pin to you as there.
+
+- `pbs_datastores` shows how full each datastore is and when it should fill up, if the Backup Server expects that within 50 years. `pbs_backups` lists a datastore's backup groups, one per guest or host, with the oldest last backup first, so a guest whose backups stopped shows at the top. The plugin reads only a datastore's root namespace: backups that Proxmox VE keeps in a namespace below it are not listed, verified or deleted here. `pbs_snapshots` lists one group's snapshots, and `pbs_tasks` the last 30 tasks or only the failed ones.
+- `pbs_verify` starts verifying a datastore, a group or one snapshot. `pbs_garbage_collect` starts garbage collection on a datastore. `pbs_delete_snapshot` deletes one snapshot.
+- `pbs_failed` and `pbs_full` are watch triggers. The first fires once for each task that failed in the last 24 hours. The second fires when a datastore is over 90% full, and again only after it was below. The watch reads the Backup Server at most every two minutes, and keeps what it told in `pbs-watch.json` in seimei's state folder.
+
+Every verify, garbage collection and deleted backup waits for the user's card, which names the action and the datastore. The plugin first reads what its token may do on that datastore, and refuses what it may not do before anyone is asked. A delete's card says what is left of the group, such as that it is the guest's only backup. A protected backup is never deleted: unprotect it on the Backup Server first.
+
+Comments, backup ids and task statuses come from the backups and whoever made them. The tools that show them mark the result untrusted.
+
+### Uptime Kuma
+
+The uptimekuma plugin reads Uptime Kuma's monitors from its metrics, with an API key. With Kuma's login it also adds, changes, pauses, resumes and deletes monitors, and puts them on status pages, over the socket.io API that Kuma's own page uses. It speaks to Uptime Kuma 1.23 and 2.0.
+
+```toml
+[plugins]
+enabled = ["uptimekuma"]
+
+[plugins.uptimekuma]
+url = "http://uptime.lan:3001"
+# token_file = "~/.config/seimei/uptimekuma-token"
+# username = "admin"
+# password_file = "~/.config/seimei/uptimekuma-password"
+# ca_file = "~/.config/seimei/uptimekuma-ca.pem"
+```
+
+Make the API key in Kuma under Settings, API Keys, and save it in the token file. The key only reads the metrics. A missing url or key keeps the plugin off, and seimei's log says why.
+
+To change monitors, set `username` to Kuma's login and save its password in the password file. Kuma has one login, so this is its administrator: [security.md](security.md#plugin-tokens) says what that means. seimei can't give a 2FA code, so the login must have 2FA off. Without `username`, the plugin only reads, and its changing tools say what is missing. For an `https://` server with a certificate of its own, set `ca_file` as for [Home Assistant](#home-assistant).
+
+- `uptimekuma_monitors` lists every monitor with its status, the down ones first, what it checks, its response time and the days left on its certificate. `uptimekuma_monitor` shows one, or each one with that name. On Kuma 2, monitors with the same name show their ids.
+- `uptimekuma_add_monitor` adds an http, keyword, port, ping or dns monitor, with the defaults of Kuma's own form and its default notifications. `uptimekuma_edit_monitor` changes the fields it is given. `uptimekuma_pause_monitor`, `uptimekuma_resume_monitor` and `uptimekuma_delete_monitor` do what they say.
+- `uptimekuma_status_page` puts monitors on a status page or takes them off. New ones go in the section it names, made when the page has none by that name, or else in the first section.
+- `uptimekuma_down` is a watch trigger. It fires once when a monitor goes down, and again only after Kuma saw the monitor up. Pending, in maintenance or gone from the metrics, as while it is paused, does not count as up, and a monitor that stays gone is forgotten after a day. Its target is a monitor's name, or `*` for any. The watch reads Kuma at most every minute, and keeps what it told in `uptimekuma-watch.json` in seimei's state folder. After 10 minutes without a look, as when seimei was off or no rule wanted it, it starts again and tells each monitor that is down.
+
+Every change waits for the user's card, which names the action and the monitor, with its id and address. The plugin reads the monitor again after the card, and refuses one that was deleted meanwhile. An edit's card names each field it changes before the monitor, and a delete's card says that the history goes too, and for a group, that its monitors stay. A status page's card counts what it adds and takes off, names each monitor and the section, and says when the section is new. When the page changed while the card waited, so that the save would do other than the card said, nothing is saved. A card too long to show whole is refused before anyone is asked: change fewer monitors at once. Pausing a monitor that is already paused, or resuming one that is running, needs no card. Two monitors with the same name are named by id, as `#12`.
+
+Monitor names and addresses come from Kuma and whoever set the monitors up. The tools that show them mark the result untrusted, their errors too, and a card quotes each name. The login in a monitor's url, a password or a token as the user name, shows as set, never its value.
+
+With an `http://` url, the API key and the password cross the network unencrypted, so use one only on a network you trust.
 
 ## External MCP servers
 
@@ -190,6 +386,25 @@ What it is for and its rules."""
 ```
 
 External servers get no cards of their own. Their calls go through Claude Code's permission prompts like any other tool, so "Always allow" works for them.
+
+### Remote servers
+
+A server at a `url` speaks streamable HTTP, and its login goes in `headers`. Claude Code and Codex always get it, and an ACP agent gets it when its `initialize` says it takes HTTP servers, with `mcpCapabilities.http`.
+
+```toml
+[plugins.deals]
+url = "https://deals.example/mcp"
+headers = { Authorization = "Bearer <token>" }
+prompt = """## Deals
+What it is for and its rules."""
+```
+
+seimei runs no sign-in for a server. Its sessions have no terminal, so no harness can open an OAuth login in them.
+
+- A server that takes a bearer token gets it in `headers`.
+- A server that signs in only with OAuth needs a token got once by hand, then put in `headers`. This holds only while the token does not expire, since nothing refreshes it.
+
+An ACP agent that takes no HTTP servers starts without the server, and seimei's log names it. An SSE server, `type = "sse"`, reaches Claude Code only. The token is plain text in config.toml, which the agents can read, since they run as the user.
 
 ## Writing a plugin
 

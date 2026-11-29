@@ -5,6 +5,9 @@
  "dark": {
   "ok": "#9cd67d",
   "warn": "#ffb68a",
+  "chart-1": "#3987e5",
+  "chart-2": "#d95926",
+  "chart-3": "#199e70",
   "tints": [
    "#89b4fa",
    "#a6e3a1",
@@ -21,6 +24,9 @@
  "light": {
   "ok": "#386a20",
   "warn": "#8b5000",
+  "chart-1": "#2a78d6",
+  "chart-2": "#c85a22",
+  "chart-3": "#138a60",
   "tints": [
    "#1e66f5",
    "#40a02b",

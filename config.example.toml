@@ -44,6 +44,11 @@ enabled = []
 #   computer the user's other computers (macOS, Windows, Linux) through the seimei desktop app: screen, mouse, keyboard, windows, clipboard, commands.
 #   music    Quod Libet and the session's media players (MPRIS).
 #   queue    GPU turns: every session's GPU and NPU commands take turns (claude-queue's shim and prefix).
+#   watch    the Wear OS watch over adb: screen, taps, elements, apps, media and volume (the watch app's relay and accessibility service).
+#   homeassistant  the house's devices and sensors through Home Assistant's REST API.
+#   proxmox  the host's VMs and containers through Proxmox VE's API.
+#   pbs      the backups and their datastores through Proxmox Backup Server's API.
+#   uptimekuma  the monitors on the user's services through Uptime Kuma's metrics and socket.io API.
 
 # [plugins.desktop]
 # backend = "niri"     # niri, sway, hyprland, kde, gnome or x11 (any EWMH window manager); found from the session when left out
@@ -57,6 +62,38 @@ enabled = []
 
 # [plugins.queue]
 # lib = "~/.local/lib/claude-queue"   # where claude-queue's library lives
+
+# [plugins.watch]
+# serial = "127.0.0.1:5590"   # the watch's adb device: the relay's address ([server] adb) when left out
+
+# [plugins.homeassistant]
+# url = "http://homeassistant.local:8123"   # Home Assistant's address; the plugin stays off without it
+# token_file = "~/.config/seimei/homeassistant-token"   # a long-lived access token, from your Home Assistant profile's Security tab
+# ca_file = "~/.config/seimei/homeassistant-ca.pem"   # for a self-signed https: its certificate, or the CA that signed it
+# access = ["switch.gate"]   # more entities that let someone in, besides locks, the alarm and covers: they always get a card
+
+# [plugins.proxmox]
+# url = "https://proxmox.example.lan:8006"   # Proxmox VE's address; the plugin stays off without it
+# node = "pve"                               # the node's name
+# token_id = "seimei@pve!seimei"             # an API token that can read and power guests, see docs/plugins.md
+# token_file = "~/.config/seimei/proxmox-token"   # the token's secret
+# fingerprint = "AB:CD:...:EF"   # the SHA-256 fingerprint of its self-signed certificate (pvenode cert info)
+# ca_file = "~/.config/seimei/proxmox-ca.pem"   # or the CA that signed its certificate for the url's host
+# own = [101]   # the guests seimei runs on, never powered from here, nor any guest tagged seimei; [] for none. Unset, nothing is powered
+
+# [plugins.pbs]
+# url = "https://pbs.example.lan:8007"   # Proxmox Backup Server's address; the plugin stays off without it
+# token_id = "seimei@pbs!seimei"         # an API token that can see the backups and tasks, see docs/plugins.md
+# token_file = "~/.config/seimei/pbs-token"   # the token's secret
+# fingerprint = "AB:CD:...:EF"   # the SHA-256 fingerprint of its self-signed certificate (proxmox-backup-manager cert info)
+# ca_file = "~/.config/seimei/pbs-ca.pem"   # or the CA that signed its certificate for the url's host
+
+# [plugins.uptimekuma]
+# url = "http://uptime.lan:3001"   # Uptime Kuma's address; the plugin stays off without it
+# token_file = "~/.config/seimei/uptimekuma-token"   # an API key from Kuma's Settings, API Keys: it reads the monitors
+# username = "admin"   # Kuma's login, with 2FA off, to change monitors; leave it out to only read
+# password_file = "~/.config/seimei/uptimekuma-password"   # that login's password
+# ca_file = "~/.config/seimei/uptimekuma-ca.pem"   # for a self-signed https: its certificate, or the CA that signed it
 
 # Anything else in enabled is an external MCP server, as Claude Code's mcpServers takes it (command/args/env, or url/headers), plus the prompt section it brings:
 # [plugins.mytool]

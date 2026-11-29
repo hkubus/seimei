@@ -58,6 +58,7 @@ object Icons {
     val shelf = icon("M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4", stroke = 1.8f)
     val web = icon("M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18")
     val tool = icon("M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-2.4z")
+    val spark = icon("M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z", stroke = 1.8f)
     val think = icon("M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z")
     val laptop = icon("M5 6.5A1.5 1.5 0 0 1 6.5 5h11A1.5 1.5 0 0 1 19 6.5V15H5zM3 18h18")
     val list = icon("M8 7h11M8 12h11M8 17h7M4.5 7h.01M4.5 12h.01M4.5 17h.01")
@@ -73,6 +74,8 @@ object Icons {
     val shield = icon("M12 3 4.5 6v5.5c0 4.4 3.1 8.2 7.5 9.5 4.4-1.3 7.5-5.1 7.5-9.5V6L12 3z", "M9 12h6M9 15.5h4", stroke = 1.8f)
     val logout = icon("M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11", stroke = 1.8f)
     val question = icon("M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1")
+    /** A secret card, and the secrets in Settings. */
+    val key = icon("M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0 1 14.5 3.5zM16.5 7.5h.01")
     val menu = icon("M4 7h16M4 12h16M4 17h16")
     /** A new side thread: a pen on a square. */
     val compose = icon("M12 4H6.5A2.5 2.5 0 0 0 4 6.5v11A2.5 2.5 0 0 0 6.5 20h11a2.5 2.5 0 0 0 2.5-2.5V12M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.5 14.4 9 15l.6-3.5z", stroke = 1.8f)
@@ -92,10 +95,11 @@ object Icons {
             "3.7-.5 5.4 0v1.7c0 .6.4 1.1 1 1.2l3.1.6c.7.1 1.3-.4 1.3-1.1v-2.3c0-.7-.3-1.3-.9-1.6A16 16 0 0 0 12 9.5z").toNodes(), fill = SolidColor(Color.Black))
         clearGroup()
     }.build()
-    /** Watch rules by group (watches.rs): a timer, a command's exit, a reboot, a ping. */
+    /** Watch rules by group (watches.rs): a timer, a command's exit, a webhook, a reboot, a ping. */
     val watch = mapOf(
         "time" to icon("M10 2.5h4M12 14.5V10M12 6.5a7.5 7.5 0 1 1 0 15 7.5 7.5 0 0 1 0-15z", stroke = 1.8f),
         "exits" to icon("M4 5h16v14H4zM7.5 9.5 10 12l-2.5 2.5M12.5 15H16", stroke = 1.8f),
+        "hook" to icon("M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1", stroke = 1.8f),
         "reboot" to icon("M12 3v8M7 6.5a7 7 0 1 0 10 0", stroke = 1.8f),
         "ping" to icon("M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16zM10 20.5a2 2 0 0 0 4 0", stroke = 1.8f),
     )

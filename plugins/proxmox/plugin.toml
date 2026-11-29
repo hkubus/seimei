@@ -1,0 +1,4 @@
+# The Proxmox plugin, built into seimei: the harness starts `seimei plugin proxmox` for each session that has it.
+name = "proxmox"
+command = "seimei"
+args = ["plugin", "proxmox"]

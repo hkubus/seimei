@@ -1,5 +1,7 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -15,6 +17,14 @@ import androidx.compose.ui.text.withStyle
 
 /** The small Markdown dialect of seimei's replies, as the web page's md.js reads it. Text is never run as markup. */
 sealed interface Block {
+    /** A chart block that passed Chart.kt's checks. */
+    data class Chart(val chart: com.hisamiowo.seimei.Chart) : Block
+    /** A chart block still streaming: an empty frame until it closes. */
+    data object Pending : Block
+    /** A line under a block, such as why a chart didn't draw. */
+    data class Note(val text: String) : Block
+    /** Maths on lines of its own, as text. */
+    data class Maths(val text: AnnotatedString) : Block
     data class Para(val text: AnnotatedString) : Block
     data class Heading(val level: Int, val text: AnnotatedString) : Block
     data class Code(val text: String) : Block
@@ -33,13 +43,28 @@ private val INLINE = Regex(
         "|\\*\\*([^*\\n]+)\\*\\*" +
         "|~~([^~\\n]+)~~" +
         "|(?<![\\w*])\\*([^*\\s](?:[^*\\n]*[^*\\s])?)\\*(?![\\w*])" +
-        "|(?<!\\w)_([^_\\n]+)_(?!\\w)"
+        "|(?<!\\w)_([^_\\n]+)_(?!\\w)" +
+        // Maths: \$ is a dollar; $$...$$, \(...\), and $...$ by Pandoc's rule, so "$5 and $10" and "$HOME/bin:$PATH" stay text.
+        // None holds code or a link, as in md.js. \[ is maths only on lines of its own: in a line, "\[1\]" is an escaped bracket.
+        """|\\\$""" +
+        """|\$\$((?:(?!https?://)[^`])+?)\$\$""" +
+        """|\\\(((?:(?!https?://)[^`])+?)\\\)""" +
+        """|\$(?![\s$])((?:(?!https?://)(?:\\.|[^$\\`]))*?[^\s\\`$])\$(?![\p{L}\p{N}$])"""
 )
-private val FENCE = Regex("^\\s*(```|~~~)")
+private val FENCE = Regex("^\\s*(```|~~~)\\s*([\\w-]*)")
+private val DISPLAY = Regex("""^\s*(\$\$|\\\[)(.*)$""")
 private val ITEM = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
 private val RULE = Regex("^\\s*([-*_])(\\s*\\1){2,}\\s*$")
 private val TABLE_SEP = Regex("^\\s*\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)*\\|?\\s*$")
+private val TABLE_SPLIT = Regex("(?<!\\\\)\\|")
+private val QUOTE_PREFIX = Regex("^>\\s?")
 private val HEADING = Regex("^(#{1,6})\\s+(.*)$")
+
+/** The tag of the maths in a line of text: each holds its formula's source. */
+const val TEX = "tex"
+
+/** Maths drawn as text can reach past its line, with scripts on scripts: a Text that holds some clips to its own box. */
+fun Modifier.clipMaths(t: AnnotatedString) = if (t.hasStringAnnotations(TEX, 0, t.length)) clipToBounds() else this
 
 class Markdown(private val c: MdColors) {
     private fun AnnotatedString.Builder.inline(src: String) {
@@ -56,6 +81,14 @@ class Markdown(private val c: MdColors) {
                 g[6].isNotEmpty() -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { inline(g[6]) }
                 g[7].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[7]) }
                 g[8].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[8]) }
+                m.value == "\\$" -> append('$')
+                else -> g.subList(9, 12).firstOrNull { it.isNotEmpty() }.let {
+                    if (it.isNullOrBlank()) append(m.value) else {
+                        pushStringAnnotation(TEX, it)
+                        appendTex(it)
+                        pop()
+                    }
+                }
             }
         }
         append(src.substring(at))
@@ -77,13 +110,44 @@ class Markdown(private val c: MdColors) {
 
     private fun indent(l: String) = l.length - l.trimStart().length
     private fun isTable(ls: List<String>, i: Int) = '|' in ls[i] && i + 1 < ls.size && TABLE_SEP.matches(ls[i + 1])
-    private fun startsBlock(ls: List<String>, i: Int) = FENCE.containsMatchIn(ls[i]) || HEADING.matches(ls[i]) ||
-        ls[i].startsWith(">") || ITEM.matches(ls[i]) || RULE.matches(ls[i]) || isTable(ls, i)
+    private fun startsBlock(ls: List<String>, i: Int, live: Boolean) = FENCE.containsMatchIn(ls[i]) || HEADING.matches(ls[i]) ||
+        ls[i].startsWith(">") || ITEM.matches(ls[i]) || RULE.matches(ls[i]) || isTable(ls, i) || display(ls, i, live) != null
+    // Only blank lines from i on: a block that reaches here is still streaming in a [live] reply.
+    private fun atEnd(ls: List<String>, i: Int) = ls.subList(minOf(i, ls.size), ls.size).all { it.isBlank() }
+
+    // Display maths from line i: $$ or \[ starting the line and its closing ending it, there or on a later line with no blank one
+    // between; the maths and its last line. Unclosed at the end, it is maths still streaming in a [live] reply, and text in a finished one.
+    private fun display(ls: List<String>, i: Int, live: Boolean): Pair<String, Int>? {
+        val m = DISPLAY.find(ls[i]) ?: return null
+        val close = if (m.groupValues[1] == "\$\$") "\$\$" else "\\]"
+        val body = ArrayList<String>()
+        for (j in i until ls.size) {
+            val text = (if (j == i) m.groupValues[2] else ls[j]).trimEnd()
+            if (j > i && text.isBlank()) return null
+            val at = text.indexOf(close)
+            if (at == -1) {
+                if (text.isNotBlank()) body.add(text.trim())
+                continue
+            }
+            // A closing before the line's end is maths in the line: "$$a$$ and $$b$$".
+            if (at != text.length - close.length) return null
+            text.substring(0, at).trim().let { if (it.isNotEmpty()) body.add(it) }
+            return if (body.isEmpty()) null else body.joinToString("\n") to j
+        }
+        return if (!live || body.isEmpty()) null else body.joinToString("\n") to ls.size - 1
+    }
+
+    // A chart block, or its source and why it didn't draw; [open] is a block still streaming.
+    private fun chart(src: String, open: Boolean): List<Block> {
+        if (open) return listOf(Block.Pending)
+        val c = parseChart(src)
+        return if (c.chart != null) listOf(Block.Chart(c.chart)) else listOf(Block.Code(src), Block.Note("This chart didn't draw: ${c.problem}."))
+    }
 
     private fun cells(row: String) =
-        row.trim().removePrefix("|").removeSuffix("|").split(Regex("(?<!\\\\)\\|")).map { inline(it.trim()) }
+        row.trim().removePrefix("|").removeSuffix("|").split(TABLE_SPLIT).map { inline(it.trim()) }
 
-    private fun list(ls: List<String>, start: Int): Pair<Block, Int> {
+    private fun list(ls: List<String>, start: Int, live: Boolean): Pair<Block, Int> {
         var i = start
         val base = indent(ls[i])
         fun ordered(l: String) = l.trimStart().firstOrNull()?.isDigit() == true
@@ -100,35 +164,59 @@ class Markdown(private val c: MdColors) {
                 val next = ls.getOrNull(i + 1)
                 if (next == null || !(indent(next) > base || same(next))) break
             } else if (indent(l) > base && items.isNotEmpty()) {
-                items.last().add(l.replace(Regex("^\\s{0,${base + 4}}"), ""))
+                var drop = 0
+                val limit = minOf(l.length, base + 4)
+                while (drop < limit && l[drop].isWhitespace()) drop++
+                items.last().add(l.substring(drop))
             } else break
             i++
         }
         val first = ITEM.find(ls[start])!!.groupValues[2].takeWhile { it.isDigit() }.toIntOrNull() ?: 1
-        val blocks = items.map { item ->
+        // Only the last item can still be streaming.
+        val open = live && atEnd(ls, i)
+        val blocks = items.mapIndexed { k, item ->
             val rest = item.drop(1)
-            listOf<Block>(Block.Para(inline(item[0]))) + if (rest.isEmpty()) emptyList() else parse(rest.joinToString("\n"))
+            listOf<Block>(Block.Para(inline(item[0]))) + if (rest.isEmpty()) emptyList() else parse(rest.joinToString("\n"), open && k == items.size - 1)
         }
         return Block.Bullets(isOrdered, first, blocks) to i
     }
 
-    fun parse(src: String): List<Block> {
-        val ls = src.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+    /** [live] is a reply still streaming. */
+    fun parse(src: String, live: Boolean = false): List<Block> = blocks(norm(src).split('\n'), null, live)
+
+    /** The blocks of [ls]; [starts] gets the line each block starts on. */
+    internal fun blocks(ls: List<String>, starts: MutableList<Int>?, live: Boolean): List<Block> {
         val out = ArrayList<Block>()
         var i = 0
         while (i < ls.size) {
             val line = ls[i]
+            if (line.isBlank()) {
+                i++
+                continue
+            }
+            starts?.add(i)
             val fence = FENCE.find(line)
             val heading = HEADING.matchEntire(line)
+            val maths = if (fence == null) display(ls, i, live) else null
             when {
-                line.isBlank() -> i++
                 fence != null -> {
                     val mark = fence.groupValues[1]
                     val body = ArrayList<String>()
                     i++
                     while (i < ls.size && !ls[i].trim().startsWith(mark)) body.add(ls[i++])
+                    val open = live && i >= ls.size
                     i++
-                    out.add(Block.Code(body.joinToString("\n")))
+                    val text = body.joinToString("\n")
+                    val lang = fence.groupValues[2]
+                    when {
+                        lang == "chart" -> out.addAll(chart(text, open))
+                        lang == "math" && text.isNotBlank() -> out.add(Block.Maths(tex(text, display = true)))
+                        else -> out.add(Block.Code(text))
+                    }
+                }
+                maths != null -> {
+                    out.add(Block.Maths(tex(maths.first, display = true)))
+                    i = maths.second + 1
                 }
                 heading != null -> {
                     out.add(Block.Heading(heading.groupValues[1].length, inline(heading.groupValues[2])))
@@ -140,8 +228,8 @@ class Markdown(private val c: MdColors) {
                 }
                 line.startsWith(">") -> {
                     val body = ArrayList<String>()
-                    while (i < ls.size && ls[i].startsWith(">")) body.add(ls[i++].replace(Regex("^>\\s?"), ""))
-                    out.add(Block.Quote(parse(body.joinToString("\n"))))
+                    while (i < ls.size && ls[i].startsWith(">")) body.add(ls[i++].replace(QUOTE_PREFIX, ""))
+                    out.add(Block.Quote(parse(body.joinToString("\n"), live && atEnd(ls, i))))
                 }
                 isTable(ls, i) -> {
                     val head = cells(ls[i])
@@ -151,14 +239,14 @@ class Markdown(private val c: MdColors) {
                     out.add(Block.Table(head, rows))
                 }
                 ITEM.matches(line) -> {
-                    val (b, next) = list(ls, i)
+                    val (b, next) = list(ls, i, live)
                     out.add(b)
                     i = next
                 }
                 else -> {
                     val para = arrayListOf(line)
                     i++
-                    while (i < ls.size && ls[i].isNotBlank() && !startsBlock(ls, i)) para.add(ls[i++])
+                    while (i < ls.size && ls[i].isNotBlank() && !startsBlock(ls, i, live)) para.add(ls[i++])
                     out.add(Block.Para(lines(para)))
                 }
             }
@@ -168,5 +256,51 @@ class Markdown(private val c: MdColors) {
 
     companion object {
         val CODE_EM = androidx.compose.ui.unit.TextUnit(0.9f, androidx.compose.ui.unit.TextUnitType.Em)
+
+        internal fun norm(src: String) = src.replace("\r\n", "\n").replace('\r', '\n')
+    }
+}
+
+/**
+ * Parses a text that grows at its end, like a reply as it streams in, with the same result as [Markdown.parse].
+ * Each call reparses only from the first block that the new text can still change.
+ */
+class MdStream(private val md: Markdown) {
+    private var src = ""
+    private var blocks = emptyList<Block>()
+    // The char offset of each block's first line, and of the second-to-last newline, in the normalized text.
+    private var starts = IntArray(0)
+    private var firm = -1
+
+    private var live = false
+
+    /** [live] is a reply still streaming. */
+    fun parse(src: String, live: Boolean = false): List<Block> {
+        // Where a block ends depends on its own lines and at most the first two lines of the next block.
+        // So the blocks before a block are final once that block's first two lines are complete: it starts at or before firm.
+        // Display maths breaks that: whether a $$ or \[ line starts a block hangs on a closing any number of lines on,
+        // and on [live]. So a text that holds one, or a [live] that changed, is parsed whole.
+        var keep = 0
+        val text = Markdown.norm(src)
+        val whole = live != this.live || "\$\$" in text || "\\[" in text
+        if (!whole && src.startsWith(this.src)) while (keep + 1 < starts.size && starts[keep + 1] <= firm) keep++
+        val from = if (keep > 0) starts[keep] else 0
+        val ls = text.substring(from).split('\n')
+        val at = ArrayList<Int>()
+        val tail = md.blocks(ls, at, live)
+        val offs = IntArray(ls.size)
+        var o = from
+        for (k in ls.indices) {
+            offs[k] = o
+            o += ls[k].length + 1
+        }
+        val old = starts
+        starts = IntArray(keep + at.size) { if (it < keep) old[it] else offs[at[it - keep]] }
+        blocks = blocks.subList(0, keep) + tail
+        val last = text.lastIndexOf('\n')
+        firm = if (last > 0) text.lastIndexOf('\n', last - 1) else -1
+        this.src = src
+        this.live = live
+        return blocks
     }
 }

@@ -1,16 +1,18 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
 import { $, S, hooks, clock, finePointer, viewing, closeView, keep, reduced } from './util.js';
-import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom } from './chat.js';
+import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
 import { setThreads, showThreads, renderThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
 import { showWatches, showFiles } from './pages.js';
-import { nav, renderDrawer, drawerOpen, drawerGone } from './drawer.js';
+import { showSearch } from './search.js';
+import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';
 import { setUsage, renderUsage } from './usage.js';
 import { setTasks, loadTasks, tasksArchOpen, closeTasksArch } from './tasks.js';
 import { account } from './account.js';
 import './voice.js';
-import { sheet, closeSheet } from './sheet.js';
+import { sheetOpen, closeSheet, sheetPop } from './sheet.js';
 import { init as initTheme, phone as phoneTheme } from './theme.js';
+import { initLoader } from './loader.js';
 
 let lastId = 0;
 // The chat's events as they came (the last KEEP_CHAT), kept in this browser for the next visit.
@@ -23,13 +25,14 @@ const saveChat = () => keep.later('chat', () => ({ events: raw.slice(-KEEP_CHAT)
 // ---------- pages ----------
 
 // The drawer's destinations; chat is home.
-const TABS = ['chat', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
-const TITLES = { chat: 'seimei', threads: 'Side threads', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
+const TABS = ['chat', 'search', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
+const TITLES = { chat: 'seimei', search: 'Search', threads: 'Side threads', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
 const pages = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t)]));
-const SHOW = { threads: showThreads, agents: showAgents, watches: showWatches, files: showFiles, usage: renderUsage };
+const SHOW = { search: showSearch, threads: showThreads, agents: showAgents, watches: showWatches, files: showFiles, usage: renderUsage };
 
 function show(tab) {
   if (!TABS.includes(tab)) tab = 'chat';
+  if (pageOpen()) closePage();
   const was = S.tab;
   S.tab = tab;
   for (const t of TABS) pages[t].hidden = t !== tab;
@@ -47,12 +50,17 @@ function show(tab) {
 
 // The top bar fills with surface-container once its screen has moved off its rest (M3 app bars on scroll).
 // The chat rests at its end; the other pages at their top.
+let liftFrame = 0;
 function lift() {
   const sc = pages[S.tab];
   const off = S.tab === 'chat' && S.lane !== 'k' ? !nearBottom() : sc.scrollTop > 0;
   document.body.classList.toggle('lifted', off);
 }
-for (const t of TABS) pages[t].addEventListener('scroll', lift, { passive: true });
+hooks.lift = lift;
+function liftSoon() {
+  if (!liftFrame) liftFrame = requestAnimationFrame(() => { liftFrame = 0; lift(); });
+}
+for (const t of TABS) pages[t].addEventListener('scroll', liftSoon, { passive: true });
 
 // Chat is home: other pages sit one step of history above it, so the phone's back button returns to the chat.
 function go(tab) {
@@ -81,12 +89,23 @@ function thenGo(run) {
 }
 
 // Where the drawer's picks go.
-nav.go = go;
+nav.go = (tab) => (pageOpen() ? thenGo(() => go(tab)) : go(tab));
 nav.thread = openThread;
 nav.agent = openPage;
 nav.threadsArchive = () => {
-  go('threads');
-  openThreadsArch();
+  const openArch = () => {
+    go('threads');
+    openThreadsArch();
+  };
+  if (pageOpen()) thenGo(openArch);
+  else openArch();
+};
+// A search hit in the chat: back to the chat, then to the message once the chat has scrolled to where it was.
+nav.chatEvent = (lane, id) => {
+  const jump = () => requestAnimationFrame(() => goToEvent(lane, id));
+  if (history.state?.tab) return thenGo(jump);
+  go('chat');
+  jump();
 };
 // The send sheet's Show: from a thread's page back to the chat.
 hooks.home = () => (pageOpen() ? thenGo(() => go('chat')) : go('chat'));
@@ -96,11 +115,15 @@ window.addEventListener('popstate', () => {
   const run = afterPop;
   afterPop = null;
   if (viewing()) closeView(true);
-  else if (!sheet.wrap.hidden) closeSheet(true);
-  else if (drawerOpen() && !history.state?.drawer) drawerGone();
+  else if (sheetPop()) {}
+  else if (sheetOpen()) closeSheet(true);
+  else if (drawerPop()) {}
   // Closing a sheet over the page goes back to the page's own entry: the page stays.
-  else if (pageOpen() && !history.state?.spage) closePage();
-  else if (pageOpen()) {}
+  else if (pageOpen() && !history.state?.spage) {
+    closePage();
+    const tab = location.hash.slice(1) || 'chat';
+    if (TABS.includes(tab) && tab !== S.tab) show(tab);
+  } else if (pageOpen()) {}
   else if (archOpen() && !history.state?.arch) closeArch();
   else if (tasksArchOpen() && !history.state?.tarch) closeTasksArch();
   else if (threadsArchOpen() && !history.state?.tarchive) closeThreadsArch();
@@ -109,11 +132,20 @@ window.addEventListener('popstate', () => {
   run?.();
 });
 
+// Single Escape dispatcher in z-order so stacked overlays close one layer at a time.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (viewing()) closeView();
+  else if (sheetOpen()) closeSheet();
+  else if (drawerOpen()) closeDrawer();
+});
+
 // ---------- header and drawer ----------
 
-// News for the user in seimei's chat while it is out of view: the drawer's seimei count, and the dot on a thread page's back button.
+// News for the user in seimei's chat while it is out of view: the drawer's seimei count, and the badge on a thread page's back button.
 const chatInView = () => S.tab === 'chat' && !pageOpen() && !document.hidden;
-hooks.seimeiNews = () => !chatInView() && (S.unread > 0 || waitingApprovals().length > 0);
+hooks.seimeiNewsCount = () => (chatInView() ? 0 : (S.unread || 0) + waitingApprovals().length);
+hooks.seimeiNews = () => hooks.seimeiNewsCount() > 0;
 
 function chrome() {
   const { asks } = agentCounts();
@@ -126,19 +158,24 @@ function chrome() {
   }
   if (chatInView()) S.unread = 0;
   $('title').textContent = TITLES[S.tab];
-  // The dispatcher on an ACP agent or Codex says which; the default harness goes without saying.
-  const harness = S.session.harness || '';
-  $('harness').hidden = S.tab !== 'chat' || !harness.startsWith('acp:');
-  $('harness').textContent = harness.replace(/^acp:/, 'on ');
+  // Show the active harness on the chat tab whenever the server reports one.
+  const harness = (S.session.harness || '').replace(/^acp:/, '').trim();
+  $('harness').hidden = S.tab !== 'chat' || !harness;
+  $('harness').textContent = harness ? `on ${harness}` : '';
   $('status').dataset.s = s;
   $('status-text').textContent = text;
   // Idle and working go without saying in the chat (its working line shows a turn); only problems and asks show.
   $('status').hidden = !text || (S.tab === 'chat' && (s === 'idle' || s === 'working'));
 
-  // The menu icon's dot: a thread answered, an agent asks, or seimei said something while the chat is out of view.
-  const news = S.threads.some((t) => t.unread > 0) || asks > 0 || (S.tab !== 'chat' && hooks.seimeiNews());
-  $('drawer-dot').hidden = !news;
-  $('drawer-btn').setAttribute('aria-label', news ? 'Open the menu, news' : 'Open the menu');
+  // The menu icon's count badge: unread threads, agents asking, or chat news while out of view.
+  const threadUnread = S.threads.reduce((a, t) => a + (t.unread || 0), 0);
+  const chatNews = S.tab !== 'chat' ? hooks.seimeiNewsCount() : 0;
+  const newsCount = asks + threadUnread + chatNews;
+  const badge = $('drawer-badge');
+  badge.hidden = !newsCount;
+  badge.textContent = newsCount > 99 ? '99+' : String(newsCount);
+  badge.classList.toggle('attn', asks > 0);
+  $('drawer-btn').setAttribute('aria-label', newsCount ? `Open the menu, ${newsCount} new` : 'Open the menu');
   if (S.tab === 'threads') renderThreads();
   renderDrawer();
 }
@@ -195,6 +232,8 @@ function handle(ev) {
 // ---------- connection ----------
 
 let source = null;
+let retryTimer = 0;
+let connGen = 0;
 // Set once the page has its history (or the kept chat): before that, a stream from id 0 would replay the whole log.
 let ready = false;
 let awayTimer = 0;
@@ -215,10 +254,15 @@ function lost() {
 
 function connect() {
   if (!ready) return;
+  clearTimeout(retryTimer);
+  retryTimer = 0;
+  const gen = ++connGen;
   source?.close();
   lastSeen = Date.now();
-  source = new EventSource(`api/stream?after=${lastId}`);
-  source.onopen = () => {
+  const es = new EventSource(`api/stream?after=${lastId}`);
+  source = es;
+  es.onopen = () => {
+    if (gen !== connGen) return;
     // The board's changes while away went by on the stream: fetch it whole.
     loadTasks();
     refreshPage();
@@ -227,17 +271,28 @@ function connect() {
     lastSeen = Date.now();
     render();
   };
-  source.onmessage = (e) => {
+  es.onmessage = (e) => {
+    if (gen !== connGen) return;
     lastSeen = Date.now();
     handle(JSON.parse(e.data));
   };
-  source.onerror = () => {
+  es.onerror = () => {
+    if (gen !== connGen) return;
     lost();
     // The browser retries unless the server refused outright, and EventSource cannot see why: ask whether the session is still valid.
-    if (source.readyState === EventSource.CLOSED) {
+    if (es.readyState === EventSource.CLOSED) {
+      const again = () => {
+        if (gen !== connGen) return;
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(connect, 10000);
+      };
       fetch('api/auth/me')
-        .then((r) => (r.status === 401 ? location.reload() : setTimeout(connect, 10000)))
-        .catch(() => setTimeout(connect, 10000));
+        .then((r) => {
+          if (gen !== connGen) return;
+          if (r.status === 401) location.reload();
+          else again();
+        })
+        .catch(again);
     }
   };
 }
@@ -268,7 +323,10 @@ function resume() {
     }
   }, GRACE);
 }
+const syncHidden = () => document.documentElement.classList.toggle('doc-hidden', document.hidden);
+syncHidden();
 document.addEventListener('visibilitychange', () => {
+  syncHidden();
   // A hidden page is away: this browser's notifications (if on) take over until it shows again.
   fetch('api/presence', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ view: document.hidden ? 'hidden' : 'chat' }) }).catch(() => null);
   if (document.hidden) return;
@@ -331,4 +389,5 @@ async function start() {
 }
 
 initTheme();
+initLoader();
 start();

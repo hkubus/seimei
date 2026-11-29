@@ -1,7 +1,6 @@
 //! The dispatcher's own tools, served in-process as the `seimei` MCP server: the harness sends each JSON-RPC message as an `mcp_message` control request.
 //! data/tools.json is the server the harness sees (initialize and tools/list, the descriptions being prompt text).
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +10,7 @@ use seimei_proto::Permission;
 use serde_json::{Value, json};
 
 use crate::adopt::{Adopter, Wish};
+use crate::archive::ENDED;
 use crate::cost::Cost;
 use crate::events::EventLog;
 use crate::files::{Files, MAX_BYTES};
@@ -23,7 +23,7 @@ use crate::transcripts::project_of;
 use crate::uploads::Uploads;
 use crate::usage::Usage;
 use crate::util::{as_text, chars, flag, now, truthy};
-use crate::watches::{DEFAULT_HOURS, NewRule, TRIGGERS, WAKES, Watches, mins};
+use crate::watches::{self, DEFAULT_HOURS, NewRule, TRIGGERS, WAKES, Watches, mins};
 use crate::workers::harness::transcript;
 use crate::workers::{ACTIVE, EFFORTS, MODELS, NewThread, Pool, Quote, Summon, Worker};
 
@@ -35,6 +35,8 @@ pub(crate) static SERVER: LazyLock<Value> =
 const MAX_RUNNING: usize = 5;
 /// A peek's text, at most: it lands in the dispatcher's context and stays there until a compaction.
 const PEEK_MAX: usize = 6000;
+/// A full peek's last message, at most: a whole report, still bounded.
+pub const PEEK_FULL_MAX: usize = 32_000;
 /// What summon must be told each time (rules.md: the sizing rule lives in the schema, not in memory).
 const SUMMON_PICKS: [&str; 4] = ["cwd", "model", "effort", "context"];
 const EFFORT_GUIDE: &str = "reasoning effort, picked per task: low (or the haiku model) for lookups; medium for \
@@ -60,6 +62,8 @@ pub struct Tools {
     pub offer: AtomicBool,
     /// The direct voice calls that are on, for end_call.
     pub line: Arc<crate::voice::Line>,
+    /// The secrets the user gave on a card, for the secret tool.
+    pub secrets: Arc<crate::secrets::Secrets>,
 }
 
 pub fn text(t: &str, error: bool) -> Value {
@@ -218,6 +222,17 @@ pub fn capped(head: &str, lines: &[String], full: &str) -> String {
     all.join("\n")
 }
 
+/// head, then a shikigami's last message whole up to PEEK_FULL_MAX, saying where the rest is when it is longer.
+pub fn whole(head: &str, last: Option<&str>, full: &str) -> String {
+    let Some(last) = last else { return format!("{head}\nIt has sent no message yet.") };
+    let n = last.chars().count();
+    let mut out = format!("{head}\nIts last message, in full:\n{}", chars(last, PEEK_FULL_MAX));
+    if n > PEEK_FULL_MAX {
+        out += &format!("\n[... {} more characters left out; all of it is in {full}]", n - PEEK_FULL_MAX);
+    }
+    out
+}
+
 /// "12 min ago", "3 h ago", "2 d ago".
 fn since(t: f64) -> String {
     let s = (now() - t) as i64;
@@ -277,7 +292,8 @@ fn writers(pool: &Pool, w: &Worker) -> Option<String> {
     let base = Path::new(&root).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     Some(format!(
         "Heads-up: {} also {} in {short}. Two writers in one checkout can overwrite each other's changes. If both edit \
-         files there, stop this one and summon it in its own worktree (git -C {short} worktree add ../{base}-{}).",
+         files there, stop this one and summon it again with a worktree (a branch name, like {base}-{}): it then \
+         works in a checkout of its own.",
         busy.join(", "),
         if busy.len() == 1 { "works" } else { "work" },
         w.name()
@@ -421,6 +437,7 @@ impl Tools {
         match name {
             "summon" => self.summon(a).await,
             "ask" => self.ask(a).await,
+            "secret" => self.secrets.tool(a).await,
             "threads" => self.threads(a).await,
             "message" => {
                 let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
@@ -448,7 +465,7 @@ impl Tools {
             "stop" => {
                 let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
                 let state = w.state();
-                if !ACTIVE.contains(&state.as_str()) {
+                if !crate::workers::stoppable(&state) {
                     return text(&format!("{} is not running ({state}).", w.name()), false);
                 }
                 w.stop().await;
@@ -472,6 +489,26 @@ impl Tools {
                 match self.adopter.request(&arg(a, "session"), &when, wish).await {
                     Ok(said) => text(&upper_first(&said), false),
                     Err(e) => text(&format!("Adopting failed: {e}"), true),
+                }
+            }
+            "archive" => {
+                let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
+                let state = w.state();
+                if !ENDED.contains(&state.as_str()) {
+                    return text(&format!("Not archived: {} has not ended ({state}); stop it first.", w.name()), true);
+                }
+                let mut said = format!("Archived {}.", w.name());
+                if flag(&a["remove_worktree"]) {
+                    match self.pool.remove_worktree(&w, flag(&a["force"])).await {
+                        Ok(done) => said += &format!(" {}.", upper_first(&done)),
+                        Err(e) => return text(&format!("Not archived: {e}"), true),
+                    }
+                } else if let Some(t) = w.rec().worktree.filter(|t| !t.removed) {
+                    said += &format!(" Its worktree {} stays; remove_worktree removes it.", t.path);
+                }
+                match self.pool.set_archived(&w, true) {
+                    Ok(()) => text(&said, false),
+                    Err(e) => text(&format!("Not archived: {e}"), true),
                 }
             }
             "release" => {
@@ -499,9 +536,11 @@ impl Tools {
             "usage" => {
                 let _ = self.usage.refresh_agy(15.0).await;
                 let me = self.clone();
-                tokio::task::spawn_blocking(move || text(&me.usage.report(Some(&me.cost), &HashMap::new()), false))
-                    .await
-                    .unwrap_or_else(|e| text(&format!("The tool failed: {e}"), true))
+                tokio::task::spawn_blocking(move || {
+                    text(&me.usage.report(Some(&me.cost), &me.pool.own_sessions()), false)
+                })
+                .await
+                .unwrap_or_else(|e| text(&format!("The tool failed: {e}"), true))
             }
             _ => {
                 let (me, name, a) = (self.clone(), name.to_string(), a.clone());
@@ -559,6 +598,7 @@ impl Tools {
             tools,
             mode: opt("mode"),
             harness: opt("harness"),
+            worktree: opt("worktree"),
         };
         let w = match self.pool.summon(s).await {
             Ok(w) => w,
@@ -576,6 +616,9 @@ impl Tools {
             r.context_cap,
             r.subagents
         );
+        if let Some(t) = &r.worktree {
+            said += &format!(" It works in its own worktree on branch {}, made from {}.", t.branch, t.repo);
+        }
         if let Some((t, _)) = self.pool.current(&w.id) {
             said += &format!(" On the board as {t}.");
         }
@@ -631,6 +674,23 @@ impl Tools {
             "workers" => self.workers(a),
             "peek" => {
                 let Some(w) = self.pool.find(&s("worker")) else { return text("No such shikigami.", true) };
+                let r = w.rec();
+                let path = r.started.then(|| transcript(&r.session_id, &r.cwd)).flatten();
+                let full = match path {
+                    Some(p) => format!("its transcript: {}", p.display()),
+                    None => format!("its log: {}", w.log.path().display()),
+                };
+                let task = chars(&r.task, 500);
+                let head = match self.pool.current(&w.id) {
+                    Some((id, title)) => {
+                        format!("{} ({}) is {}. Now on {id} {title}. First task: {task}", w.name(), w.id, w.state())
+                    }
+                    None => format!("{} ({}) is {}. Task: {task}", w.name(), w.id, w.state()),
+                };
+                if flag(&a["full"]) {
+                    let last = w.log.before(None, 500).into_iter().rev().find(|e| e["type"] == "assistant");
+                    return text(&whole(&head, last.map(|e| as_text(&e["text"])).as_deref(), &full), false);
+                }
                 let count = a["count"].as_i64().or_else(|| s("count").parse().ok()).unwrap_or(30).max(0) as usize;
                 let mut lines = vec![];
                 for ev in w.log.before(None, count) {
@@ -646,19 +706,6 @@ impl Tools {
                         _ => {}
                     }
                 }
-                let r = w.rec();
-                let path = r.started.then(|| transcript(&r.session_id, &r.cwd)).flatten();
-                let full = match path {
-                    Some(p) => format!("its transcript: {}", p.display()),
-                    None => format!("its log: {}", w.log.path().display()),
-                };
-                let task = chars(&r.task, 500);
-                let head = match self.pool.current(&w.id) {
-                    Some((id, title)) => {
-                        format!("{} ({}) is {}. Now on {id} {title}. First task: {task}", w.name(), w.id, w.state())
-                    }
-                    None => format!("{} ({}) is {}. Task: {task}", w.name(), w.id, w.state()),
-                };
                 text(&capped(&head, &lines, &full), false)
             }
             "show_image" | "send_file" => share(&self.events, &self.files, &self.uploads, name, a, json!({})),
@@ -666,7 +713,7 @@ impl Tools {
                 let (t, error) = self.board.lock().unwrap().tool(a);
                 text(&t, error)
             }
-            "usage" => text(&self.usage.report(Some(&self.cost), &HashMap::new()), false),
+            "usage" => text(&self.usage.report(Some(&self.cost), &self.pool.own_sessions()), false),
             "notify" => {
                 let level = Some(s("level")).filter(|l| !l.is_empty()).unwrap_or("normal".into());
                 let key = Some(s("key")).filter(|k| !k.is_empty());
@@ -934,10 +981,18 @@ impl Tools {
                     every: arg(a, "every"),
                     session: Value::Null,
                     by: String::new(),
+                    auth: arg(a, "auth"),
+                    fields: match &a["fields"] {
+                        Value::Array(f) => f.iter().map(|f| as_text(f).trim().to_string()).collect(),
+                        f => as_text(f).split(',').map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect(),
+                    },
+                    shikigami: vec![],
                 };
                 let wakes = WAKES.contains(&rule.trigger.as_str());
+                let hook = rule.trigger == "webhook";
                 // An unknown trigger is the first thing to hear about, then a missing title.
-                if !wakes && rule.title.is_empty() && self.watches.triggers().iter().any(|(t, _)| *t == rule.trigger) {
+                let known = self.watches.triggers().iter().any(|(t, _)| *t == rule.trigger);
+                if !wakes && !hook && rule.title.is_empty() && known {
                     return text("A rule needs a title for its ping.", true);
                 }
                 let session = arg(a, "session");
@@ -949,13 +1004,48 @@ impl Tools {
                     rule.session =
                         json!({"id": s.session_id, "name": s.name, "cwd": s.cwd, "message": arg(a, "message")});
                 }
+                if rule.trigger == "shikigami_all_done" && rule.target != "*" {
+                    for key in rule.target.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+                        let Some(w) = self.pool.find(key) else {
+                            return text(&format!("Could not add: no shikigami \"{key}\"."), true);
+                        };
+                        if !rule.shikigami.iter().any(|(id, _, _)| *id == w.id) {
+                            rule.shikigami.push((w.id.clone(), w.name(), w.state()));
+                        }
+                    }
+                }
+                let card = match self.watches.check(&rule).and_then(|r| watches::card(&r)) {
+                    Ok(card) => card,
+                    Err(e) => return text(&format!("Could not add: {e}"), true),
+                };
+                // A shell command or a door to the internet waits for the user's card, whatever the permission mode, as seimei's other cards do.
+                if let Some(card) = card {
+                    // A blocking thread: it may wait on the runtime.
+                    let outcome =
+                        tokio::runtime::Handle::current().block_on(self.pool.approvals.hold(card, "seimei", None));
+                    if outcome != "approved" {
+                        return text(&format!("Not added: the user {outcome} the card."), false);
+                    }
+                }
                 let r = match self.watches.add(rule) {
                     Ok(r) => r,
                     Err(e) => return text(&format!("Could not add: {e}"), true),
                 };
                 let id = r["id"].as_str().unwrap_or("");
+                if r["fired"] == true {
+                    return text(&format!("Added {id}: they have all ended already, so it fired now."), false);
+                }
                 if wakes {
                     return text(&format!("Added {}.", Watches::wake_line(&r, now())), false);
+                }
+                if hook {
+                    return text(
+                        &format!(
+                            "Added {}.\nThe user finds its URL and secret on their Watches page: tell them to set both in the sender, and never ask for the secret.",
+                            Watches::wake_line(&r, now())
+                        ),
+                        false,
+                    );
                 }
                 text(
                     &format!(
@@ -1011,7 +1101,7 @@ impl Tools {
         text(&format!("{name} = \"{}\" [{}], {}.", s.name, s.pid_text(), s.send_hint()), false)
     }
 
-    /// A message to one of the user's dsh web sessions, as their own prompt.
+    /// A message to one of the user's external sessions, as their own prompt.
     fn session_message(&self, a: &Value) -> Value {
         let said = arg(a, "text").trim().to_string();
         if said.is_empty() {
@@ -1021,23 +1111,15 @@ impl Tools {
         let Some(s) = sessions::find_any(&arg(a, "session"), &own, Some(&self.pool.aliases)) else {
             return text("No single running session matches.", true);
         };
-        if s.in_vibe() || s.in_agy() {
-            // Tools run on a blocking thread, which may wait on the runtime.
-            let sent = if s.in_vibe() {
-                tokio::runtime::Handle::current().block_on(crate::vibe::send(&s, &said))
-            } else {
-                tokio::runtime::Handle::current().block_on(crate::agy::send(&s, &said))
-            };
-            return match sent {
-                Ok(()) => text(&format!("Typed into {}'s window and sent.", s.name), false),
-                Err(e) => text(&format!("Not sent to {}: {e}", s.name), true),
-            };
-        }
-        if !s.in_dsh_web() {
-            return text(&format!("{} is not in dsh web: {}.", s.name, s.send_hint()), true);
-        }
-        match crate::dsh_web::send(&s, &said) {
-            Ok(how) => text(&format!("Sent to {}, {how}.", s.name), false),
+        let Some(src) = sessions::source_for(&s) else {
+            return text(&format!("{} is not in an external app: {}.", s.name, s.send_hint()), true);
+        };
+        // Tools run on a blocking thread, which may wait on the runtime.
+        match tokio::runtime::Handle::current().block_on(src.send(&s, &said)) {
+            Ok(outcome) => match outcome.note {
+                Some(how) => text(&format!("Sent to {}, {how}.", s.name), false),
+                None => text(&format!("Typed into {}'s window and sent.", s.name), false),
+            },
             Err(e) => text(&format!("Not sent to {}: {e}", s.name), true),
         }
     }
@@ -1052,16 +1134,9 @@ impl Tools {
         let count = a.get("count").map_or(Some(3), |c| c.as_i64().or_else(|| arg(a, "count").trim().parse().ok()));
         let Some(count) = count else { return text("count is a number", true) };
         let count = count.clamp(1, 20) as usize;
-        let (p, mode, full) = if s.in_dsh_web() || s.in_vibe() || s.in_agy() {
-            let read = if s.in_vibe() {
-                crate::vibe::peek(&s, count)
-            } else if s.in_agy() {
-                crate::agy::peek(&s, count)
-            } else {
-                crate::dsh_web::peek(&s, count)
-            };
-            match read {
-                Ok(p) => (p, String::new(), format!("its page in {}", s.app().unwrap_or("its app"))),
+        let (p, mode, full) = if let Some(src) = sessions::source_for(&s) {
+            match src.peek(&s, count) {
+                Ok(p) => (p, String::new(), format!("its page in {}", src.app())),
                 Err(e) => return text(&format!("Could not read {}: {e}", s.name), true),
             }
         } else {
@@ -1159,6 +1234,9 @@ impl Tools {
                     since(w["updated"].as_f64().unwrap_or(0.0)),
                     s("cwd")
                 );
+                if let Some(t) = w["worktree"].as_object().filter(|t| t["removed"] != true) {
+                    line += &format!(" (worktree on {} of {})", as_text(&t["branch"]), as_text(&t["repo"]));
+                }
                 if !s("summary").is_empty() {
                     line += &format!(": {}", s("summary"));
                 }

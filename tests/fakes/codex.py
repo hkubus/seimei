@@ -211,6 +211,9 @@ def open_thread(i, p: dict, method: str):
     cfg = p.get("config") or {}
     mcp = [{"name": k.split(".", 1)[1], "command": v.get("command"), "args": v.get("args"),
             "env": sorted((v.get("env") or {}).keys()), "approval": v.get("default_tools_approval_mode")}
+           if "url" not in v else
+           {"name": k.split(".", 1)[1], "url": v["url"], "headers": sorted((v.get("http_headers") or {}).keys()),
+            "approval": v.get("default_tools_approval_mode")}
            for k, v in sorted(cfg.items()) if k.startswith("mcp_servers.")]
     threads[tid] = {"cwd": cwd, "mcp": mcp}
     (DIR / "threads").mkdir(parents=True, exist_ok=True)

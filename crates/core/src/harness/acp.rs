@@ -19,9 +19,13 @@ pub struct Session {
     prompt: Option<String>,
     /// A prompt runs: what is sent meanwhile waits for its end.
     turn: bool,
+    /// Interrupt was requested for the active turn; waiting messages are dropped on turn end.
+    stopping: bool,
     waiting: Vec<(String, Vec<(String, String)>)>,
     /// The reply so far, whole once something else comes.
     reply: String,
+    /// The thought so far, whole once something else comes.
+    thought: String,
     thinking: bool,
     /// Codex's latest token use of the thread, for the turn's end, and the model it runs.
     usage: Option<Value>,
@@ -34,8 +38,10 @@ impl Session {
     /// Load the session it had, or start a new one when there is none or the agent cannot load it.
     pub async fn connect(spec: Spec) -> Result<Session, String> {
         let a = spec.agent.clone().expect("an ACP agent");
-        let mut servers = spec.mcp_servers.clone();
-        servers.insert("seimei".into(), Value::Object(spec.own_server.clone()));
+        let mut http = spec.mcp_servers.clone();
+        http.insert("seimei".into(), Value::Object(spec.own_server.clone()));
+        let mut stdio = spec.mcp_stdio_servers.clone();
+        stdio.insert("seimei".into(), Value::Object(spec.own_stdio_server.clone()));
         let mut env = spec.env.clone();
         env.extend(a.env);
         let model = match (spec.explicit_model.as_ref(), a.model.as_ref()) {
@@ -50,7 +56,8 @@ impl Session {
             cwd: spec.cwd.clone(),
             env,
             env_remove: vec![],
-            mcp_servers: acp_servers(servers),
+            mcp_servers: acp_servers(stdio),
+            mcp_http_servers: acp_servers(http),
             load: (!spec.fresh).then(|| spec.session.clone()),
             model: model.clone(),
             // Codex takes the system prompt as the thread's developer instructions, on a resumed thread too.
@@ -59,7 +66,7 @@ impl Session {
         let side = || -> Arc<dyn acp::Handler> { Arc::new(Side { seimei: spec.handler.clone(), own: own(&spec) }) };
         let open = async |opts: &acp::Options| match a.protocol.as_str() {
             "codex" => codex::connect(opts.clone(), side()).await,
-            _ => acp::Client::connect(opts.clone(), side()).await,
+            _ => spec.acp.connect(opts.clone(), side()).await,
         };
         let mut client = match open(&opts).await {
             Ok(c) => c,
@@ -83,8 +90,10 @@ impl Session {
             queue: VecDeque::new(),
             prompt,
             turn: false,
+            stopping: false,
             waiting: vec![],
             reply: String::new(),
+            thought: String::new(),
             thinking: false,
             usage: None,
             model,
@@ -92,7 +101,12 @@ impl Session {
         })
     }
 
-    /// A new turn on a message: its text, and its images as blocks where the agent takes them.
+    /// Whether a message sent mid-turn can steer the running turn directly.
+    fn can_steer(&self) -> bool {
+        self.is_agy || self.client.supports_steer()
+    }
+
+    /// A new turn (or a mid-turn steer) on a message: its text, and its images as blocks where the agent takes them.
     fn start(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
         let mut text = match self.prompt.take() {
             Some(p) => format!("{p}\n\n{text}"),
@@ -110,6 +124,9 @@ impl Session {
             self.client.prompt_text(&text)
         };
         sent.map_err(|e| e.to_string())?;
+        self.said();
+        self.flush_thought();
+        self.stopping = false;
         self.turn = true;
         self.queue.push_back(Ev::Step);
         Ok(())
@@ -117,39 +134,55 @@ impl Session {
 
     /// The reply that streamed, as a whole, once something else comes.
     fn said(&mut self) {
-        self.thinking = false;
         let text = std::mem::take(&mut self.reply);
         if !text.trim().is_empty() {
             self.queue.push_back(Ev::Reply(text));
         }
     }
 
+    /// The thought that streamed, as one update once something else comes.
+    fn flush_thought(&mut self) {
+        self.thinking = false;
+        let text = std::mem::take(&mut self.thought);
+        let text = text.trim();
+        if !text.is_empty() {
+            self.queue.push_back(Ev::Update(text.to_string()));
+        }
+    }
+
     fn read(&mut self, ev: Event) {
         match ev {
             Event::Update(Update::Text(t)) => {
-                self.thinking = false;
+                self.flush_thought();
                 self.reply.push_str(&t);
                 self.queue.push_back(Ev::Text(t));
             }
-            Event::Update(Update::Thought(_)) => {
+            Event::Update(Update::Thought(t)) => {
                 if !self.thinking {
+                    if t.trim().is_empty() {
+                        return;
+                    }
                     self.said();
                     self.thinking = true;
                     self.queue.push_back(Ev::Thinking);
                 }
+                self.thought.push_str(&t);
             }
             Event::Update(Update::ToolCall(t)) => {
                 self.said();
+                self.flush_thought();
                 let (name, input) = shaped(&t);
                 self.queue.push_back(Ev::Tool { id: t.id, name, input, agent: None });
             }
             Event::Update(Update::ToolCallUpdate(t)) if matches!(t.status.as_str(), "completed" | "failed") => {
                 self.said();
+                self.flush_thought();
                 let error = t.status == "failed";
                 self.queue.push_back(Ev::Result { id: t.id, text: t.content.join("\n"), error });
             }
             Event::Update(Update::Compacted) => {
                 self.said();
+                self.flush_thought();
                 self.queue.push_back(Ev::Compacted);
             }
             Event::Update(Update::Usage(u)) => self.usage = Some(u),
@@ -157,23 +190,28 @@ impl Session {
             Event::Update(_) => {}
             Event::TurnEnd(end) => {
                 self.said();
+                self.flush_thought();
                 self.turn = false;
-                if let Some(u) = self.usage.take() {
-                    let session = self.client.session_id.clone();
-                    self.queue.push_back(Ev::Usage(session, Some(model_usage(&u, &self.model))));
-                } else if self.is_agy {
+                if self.is_agy {
+                    self.usage = None;
                     let session = self.client.session_id.clone();
                     if let Some(u) = crate::agy::session_usage(None, &session) {
                         self.queue.push_back(Ev::Usage(session, Some(u)));
                     }
+                } else if let Some(u) = self.usage.take() {
+                    let session = self.client.session_id.clone();
+                    self.queue.push_back(Ev::Usage(session, Some(model_usage(&u, &self.model))));
                 }
+                let cancelled = std::mem::take(&mut self.stopping) || end.as_deref() == Ok("cancelled");
                 let failed = match end {
                     Ok(r) if r == "end_turn" => None,
                     Ok(r) | Err(r) => Some(r),
                 };
                 self.queue.push_back(Ev::End(failed));
-                // What came during the turn goes on as the next one.
-                if !self.waiting.is_empty() {
+                if cancelled {
+                    self.waiting.clear();
+                } else if !self.waiting.is_empty() {
+                    // What came during the turn goes on as the next one.
                     let waiting = std::mem::take(&mut self.waiting);
                     let waiting_n = waiting.len();
                     let text = waiting.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n\n");
@@ -206,7 +244,7 @@ impl Harness for Session {
     }
 
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
-        if self.turn {
+        if self.turn && !self.can_steer() {
             self.waiting.push((text.to_string(), images.to_vec()));
             return Ok(());
         }
@@ -226,6 +264,8 @@ impl Harness for Session {
     }
 
     fn interrupt(&mut self) -> Fut<'_, Result<(), String>> {
+        self.stopping = self.turn;
+        self.waiting.clear();
         Box::pin(async move { self.client.cancel().map_err(|e| e.to_string()) })
     }
 
@@ -245,15 +285,17 @@ impl Harness for Session {
     }
 }
 
-/// Codex's token use as the default harness counts it per model: the thread's totals, cache reads apart from the input.
+/// Token use as the default harness counts it per model: cache reads apart from input.
 fn model_usage(u: &Value, model: &str) -> Value {
-    let t = &u["total"];
+    let t = if u["total"].is_object() { &u["total"] } else { u };
     let n = |k: &str| t[k].as_i64().unwrap_or(0);
+    let cached = t["cachedInputTokens"].as_i64().or_else(|| t["cachedReadTokens"].as_i64()).unwrap_or(0);
+    let write = t["cacheWriteInputTokens"].as_i64().or_else(|| t["cachedWriteTokens"].as_i64()).unwrap_or(0);
     json!({model: {
-        "inputTokens": n("inputTokens") - n("cachedInputTokens"),
+        "inputTokens": (n("inputTokens") - cached).max(0),
         "outputTokens": n("outputTokens"),
-        "cacheReadInputTokens": n("cachedInputTokens"),
-        "cacheCreationInputTokens": n("cacheWriteInputTokens"),
+        "cacheReadInputTokens": cached,
+        "cacheCreationInputTokens": write,
     }})
 }
 
@@ -342,5 +384,72 @@ impl acp::Handler for Side {
                 .filter_map(|q| Some((q.id, vec![got["answers"][&q.question].as_str()?.to_string()])))
                 .collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct DummyHandler;
+    impl acp::Handler for DummyHandler {}
+
+    #[tokio::test]
+    async fn cancel_clears_waiting_messages_and_skips_next_turn() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+        let dir = std::env::temp_dir().join(format!("seimei-acp-cancel-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = acp::Options {
+            program: root.join("tests/fakes/acp.py"),
+            cwd: dir.clone(),
+            env: vec![("FAKE_ACP_DIR".into(), dir.display().to_string())],
+            ..acp::Options::default()
+        };
+        let client = acp::Client::connect(opts, Arc::new(DummyHandler)).await.unwrap();
+        let mut sess = Session {
+            client,
+            queue: VecDeque::new(),
+            prompt: None,
+            turn: false,
+            stopping: false,
+            waiting: vec![],
+            reply: String::new(),
+            thought: String::new(),
+            thinking: false,
+            usage: None,
+            model: "fake".into(),
+            is_agy: false,
+        };
+        sess.send("!wait", &[]).unwrap();
+        // Wait for the agent's initial chunk so the turn is actively running.
+        loop {
+            match sess.recv().await.unwrap() {
+                Ev::Text(t) if t.contains("Working") => break,
+                _ => {}
+            }
+        }
+        // Queue a follow-up message while the turn runs (non-steerable agent stores it in `waiting`).
+        sess.send("must not start after cancel", &[]).unwrap();
+        assert_eq!(sess.waiting.len(), 1);
+        // Interrupt clears waiting messages and cancels the active turn.
+        sess.interrupt().await.unwrap();
+        assert!(sess.waiting.is_empty());
+        // Even if a message sneaks into `waiting` before TurnEnd("cancelled"), TurnEnd must discard it.
+        sess.waiting.push(("late message".into(), vec![]));
+        let mut ended = false;
+        while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(5), sess.recv()).await.unwrap() {
+            if let Ev::End(why) = ev {
+                assert_eq!(why.as_deref(), Some("cancelled"));
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended);
+        assert!(sess.waiting.is_empty());
+        assert!(!sess.turn);
+        assert!(sess.queue.is_empty(), "no follow-up Ev::Step should be queued after cancel");
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

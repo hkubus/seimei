@@ -6,9 +6,13 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -37,6 +41,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,13 +51,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -124,31 +133,41 @@ fun rememberLift(shown: Boolean): Lift {
     return remember { Lift(shown, h) }
 }
 
-/** The header row: the menu (with its dot when something waits), and the title. */
+/** The header row: the menu (with a numeric badge when something waits), and the title. */
 @Composable
 fun BoxScope.Header(vm: Model, lift: Lift, title: @Composable () -> Unit) {
     val t = LocalT.current
-    val f = lift.fraction()
-    if (f <= 0f) return
+    val visible by remember(lift) { derivedStateOf { lift.fraction() > 0f } }
+    if (!visible) return
+    val clickable by remember(lift) { derivedStateOf { lift.fraction() > .5f } }
+    val fade = remember(t.surface) { Brush.verticalGradient(0f to t.surface, .8f to t.surface, 1f to t.surface.copy(alpha = 0f)) }
     Box(
-        Modifier.align(Alignment.TopCenter).fillMaxWidth().height(LOG_TOP + 34.dp)
-            .background(Brush.verticalGradient(0f to t.surface, .8f to t.surface, 1f to t.surface.copy(alpha = 0f))).alpha(f),
+        Modifier.align(Alignment.TopCenter).fillMaxWidth().height(LOG_TOP + 40.dp)
+            .graphicsLayer { alpha = lift.fraction() }
+            .background(fade),
     )
+    val count = newsCount(vm)
     Row(
-        Modifier.align(Alignment.TopCenter).padding(top = LOG_TOP - 2.dp).offset(y = (-12).dp * (1 - f)).alpha(f).height(28.dp)
-            .clip(RoundedCornerShape(14.dp)).clickable(enabled = f > .5f) { vm.push(Screen.Drawer) }.padding(horizontal = 8.dp),
+        Modifier.align(Alignment.TopCenter).padding(top = LOG_TOP - 6.dp)
+            .graphicsLayer {
+                val f = lift.fraction()
+                alpha = f
+                translationY = (-12).dp.toPx() * (1f - f)
+            }
+            .heightIn(min = 44.dp)
+            .clip(CircleShape).clickable(enabled = clickable) { vm.push(Screen.Drawer) }.padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Box(Modifier.semantics { contentDescription = "Menu" }) {
-            Ico(Icons.menu, 16.dp, t.text)
-            if (news(vm)) Box(Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-1).dp).size(5.dp).clip(CircleShape).background(t.primary))
-        }
+        Ico(Icons.menu, 18.dp, if (count > 0) t.primary else t.text, desc = if (count > 0) "Menu, $count waiting" else "Menu")
         title()
+        if (count > 0) CountBadge(count)
     }
 }
 
-/** The menu's dot: a thread or an agent has news. */
-fun news(vm: Model) = vm.threads.any { it.optInt("unread") > 0 } || vm.agents().any { it.state == "ask" }
+/** Total waiting items shown on the menu badge: unread threads and agents asking. */
+fun newsCount(vm: Model): Int = vm.threads.sumOf { maxOf(0, it.optInt("unread")) } + vm.agents().count { it.state == "ask" }
+
+fun news(vm: Model) = newsCount(vm) > 0
 
 /** A log that ends at the bottom (the newest last), cut and faded under the clock; [room] keeps its oldest row clear of the header. */
 @Composable
@@ -169,7 +188,7 @@ fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
     val list = rememberLazyListState()
     val lift = rememberLift(false)
     val rows = vm.items.asReversed()
-    val liveHere = vm.live.isNotEmpty() && vm.liveLane == "c"
+    val liveHere by remember { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == "c" } }
     val lead = (if (liveHere) 1 else 0) + vm.pending.size
     val newest = rows.firstOrNull()
     val follow = rememberFollow(list, if (liveHere) "live" else vm.pending.lastOrNull()?.cid ?: newest?.key, vm.sent,
@@ -179,7 +198,7 @@ fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
         Column(Modifier.fillMaxSize().padding(bottom = PILL_BOTTOM), horizontalAlignment = Alignment.CenterHorizontally) {
             Box(Modifier.weight(1f)) {
                 Log(list, lift, active = active) {
-                    if (liveHere) item("live") { Md(vm.live) }
+                    if (liveHere) item("live") { Md(vm.live, live = true) }
                     items(vm.pending.reversed(), key = { "p" + it.cid }) { p ->
                         Bubble(p.text, dim = !p.failed, failed = p.failed, onClick = if (p.failed) ({ vm.retrySend(p) }) else null)
                     }
@@ -209,12 +228,12 @@ fun TrajectoryPage(vm: Model, active: Boolean, goto: String?, done: () -> Unit) 
         if (i >= 0) list.scrollToItem(i)
         done()
     }
-    val liveHere = vm.live.isNotEmpty() && vm.liveLane == "t"
+    val liveHere by remember { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == "t" } }
     val follow = rememberFollow(list, if (liveHere) "live" else rows.firstOrNull()?.key, 0)
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Box(Modifier.padding(bottom = PILL_BOTTOM + 4.dp)) {
             Log(list, lift, room = 30.dp, active = active) {
-                if (liveHere) item("live") { Md(vm.live) }
+                if (liveHere) item("live") { Md(vm.live, live = true) }
                 items(rows, key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "t") }
             }
             JumpDown(list, follow)
@@ -270,9 +289,9 @@ fun BoxScope.JumpDown(state: LazyListState, f: Follow, open: Int = -1) {
     if (f.on) return
     val t = LocalT.current
     val scope = rememberCoroutineScope()
-    // A 26dp circle in a 40dp touch area.
+    // A 28dp circle in a 48dp touch area.
     Box(
-        Modifier.align(Alignment.BottomCenter).size(40.dp).clip(CircleShape)
+        Modifier.align(Alignment.BottomCenter).size(48.dp).clip(CircleShape)
             .clickable {
                 scope.launch {
                     val last = state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -286,7 +305,7 @@ fun BoxScope.JumpDown(state: LazyListState, f: Follow, open: Int = -1) {
             .semantics { contentDescription = "Jump to latest" },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(26.dp).clip(CircleShape).background(t.containerHighest), contentAlignment = Alignment.Center) { Ico(Icons.down, 14.dp, t.text) }
+        Box(Modifier.size(28.dp).clip(CircleShape).background(t.containerHighest), contentAlignment = Alignment.Center) { Ico(Icons.down, 14.dp, t.text) }
     }
 }
 
@@ -355,12 +374,16 @@ fun Composer(
     val shape = RoundedCornerShape(15.dp)
     Column(
         Modifier.width(PILL_W).heightIn(min = 30.dp).clip(shape).background(t.containerHigh)
-            .let { if (recording) it.border(1.5.dp, t.primary, shape) else it }
-            .padding(start = if (grown) 10.dp else 12.dp, end = 4.dp, top = if (grown) 5.dp else 0.dp, bottom = if (grown) 4.dp else 0.dp),
+            .let { if (recording) it.border(1.5.dp, t.primary, shape) else it },
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             BasicTextField(
-                text, onChange, Modifier.weight(1f).focusRequester(focus).let { if (!grown) it.height(30.dp).padding(top = 7.dp) else it },
+                text, onChange,
+                Modifier.weight(1f).focusRequester(focus)
+                    .let {
+                        if (!grown) it.height(30.dp).padding(start = 11.dp, top = 7.dp)
+                        else it.padding(start = 10.dp, end = 10.dp, top = 5.dp)
+                    },
                 textStyle = TextStyle(color = t.text, fontSize = if (grown) BODY else SMALL1, lineHeight = BODY_LH, fontFamily = Sans),
                 cursorBrush = SolidColor(t.primary), maxLines = if (grown) 4 else 1,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
@@ -372,33 +395,69 @@ fun Composer(
                     }
                 },
             )
-            if (!grown) Buttons(vm, text, target, mic, onSend, stop, call)
+            if (!grown) Buttons(vm, text, target, mic, onSend, stop, call, grown = false)
         }
         if (recording) RecordingRow(d)
-        else if (grown) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { Buttons(vm, text, target, mic, onSend, stop, call) }
+        else if (grown) Row(Modifier.fillMaxWidth().padding(end = 1.dp, bottom = 1.dp), horizontalArrangement = Arrangement.End) {
+            Buttons(vm, text, target, mic, onSend, stop, call, grown = true)
+        }
     }
 }
 
 @Composable
-private fun Buttons(vm: Model, text: String, target: String, mic: () -> Unit, onSend: () -> Unit, stop: (() -> Unit)?, call: (() -> Unit)?) {
+private fun PillAction(
+    desc: String,
+    width: Dp,
+    enabled: Boolean = true,
+    shape: Shape = CircleShape,
+    bg: Color = Color.Unspecified,
+    onClick: () -> Unit,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val src = remember { MutableInteractionSource() }
+    Box(
+        Modifier.size(width, 30.dp)
+            .clickable(interactionSource = src, indication = null, enabled = enabled, onClick = onClick)
+            .semantics { contentDescription = desc },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier.size(24.dp).clip(shape)
+                .let { if (bg != Color.Unspecified) it.background(bg) else it }
+                .indication(src, LocalIndication.current),
+            contentAlignment = Alignment.Center,
+            content = content,
+        )
+    }
+}
+
+@Composable
+private fun Buttons(
+    vm: Model, text: String, target: String, mic: () -> Unit, onSend: () -> Unit,
+    stop: (() -> Unit)?, call: (() -> Unit)?, grown: Boolean,
+) {
     val t = LocalT.current
     val d = vm.dictation
-    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (vm.asrOn) Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-            if (d.state == Dictation.State.TRANSCRIBING && d.target == target) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-            else Box(Modifier.size(24.dp).clip(CircleShape).clickable(enabled = d.state == Dictation.State.IDLE, onClick = mic)
-                .semantics { contentDescription = "Dictate" }, contentAlignment = Alignment.Center) { Ico(Icons.mic, 18.dp, t.text3) }
+    val micW = if (grown) 30.dp else 28.dp
+    Row(horizontalArrangement = Arrangement.spacedBy(if (grown) 4.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (vm.asrOn) {
+            if (d.state == Dictation.State.TRANSCRIBING && d.target == target && !ambient()) {
+                Box(Modifier.size(micW, 30.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                }
+            } else {
+                PillAction("Dictate", micW, enabled = d.state == Dictation.State.IDLE, onClick = mic) {
+                    Ico(Icons.mic, 18.dp, t.text3)
+                }
+            }
         }
         when {
-            text.isNotBlank() -> Box(Modifier.size(24.dp).clip(CircleShape).background(t.primary).clickable(onClick = onSend)
-                .semantics { contentDescription = "Send" }, contentAlignment = Alignment.Center) { Ico(Icons.send, 15.dp, t.onPrimary) }
-            stop != null -> Box(Modifier.size(24.dp).clip(CircleShape).background(t.primaryContainer).clickable(onClick = stop)
-                .semantics { contentDescription = "Stop" }, contentAlignment = Alignment.Center) {
+            text.isNotBlank() -> PillAction("Send", 30.dp, bg = t.primary, onClick = onSend) { Ico(Icons.send, 15.dp, t.onPrimary) }
+            stop != null -> PillAction("Stop", 30.dp, bg = t.primaryContainer, onClick = stop) {
                 Box(Modifier.size(10.dp).clip(RoundedCornerShape(3.dp)).background(t.onPrimaryContainer))
             }
-            call != null -> Box(Modifier.size(24.dp).clip(CircleShape).background(t.primary).clickable(onClick = call)
-                .semantics { contentDescription = "Talk" }, contentAlignment = Alignment.Center) { Ico(Icons.wave, 14.dp, t.onPrimary) }
-            else -> Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) { Ico(Icons.send, 17.dp, mix(t.text3, t.containerHigh, .45f)) }
+            call != null -> PillAction("Talk", 30.dp, bg = t.primary, onClick = call) { Ico(Icons.wave, 14.dp, t.onPrimary) }
+            else -> Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) { Ico(Icons.send, 17.dp, mix(t.text3, t.containerHigh, .45f)) }
         }
     }
 }
@@ -407,16 +466,28 @@ private fun Buttons(vm: Model, text: String, target: String, mic: () -> Unit, on
 @Composable
 private fun RecordingRow(d: Dictation) {
     val t = LocalT.current
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 2.dp)) {
-        Box(Modifier.size(24.dp).clip(CircleShape).clickable { d.drop() }.semantics { contentDescription = "Drop" }, contentAlignment = Alignment.Center) {
-            Ico(Icons.close, 14.dp, t.text3)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = 1.dp, end = 1.dp, bottom = 1.dp),
+    ) {
+        PillAction("Drop", 30.dp, onClick = { d.drop() }) { Ico(Icons.close, 14.dp, t.text3) }
+        Canvas(Modifier.weight(1f).height(16.dp)) {
+            val ls = d.levels
+            if (ls.isEmpty()) return@Canvas
+            val start = (ls.size - 14).coerceAtLeast(0)
+            val barW = 2.dp.toPx()
+            val gap = 2.dp.toPx()
+            val rad = CornerRadius(1.dp.toPx())
+            for (i in start until ls.size) {
+                val left = (i - start) * (barW + gap)
+                if (left > size.width) break
+                val h = size.height * (.15f + .85f * ls[i])
+                drawRoundRect(t.primary, Offset(left, (size.height - h) / 2f), Size(barW, h), rad)
+            }
         }
-        Row(Modifier.weight(1f).height(16.dp), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-            for (l in d.levels.takeLast(14)) Box(Modifier.width(2.dp).fillMaxHeight(.15f + .85f * l).clip(RoundedCornerShape(1.dp)).background(t.primary))
-        }
-        T("%d:%02d".format(d.seconds / 60, d.seconds % 60), size = SMALL0, color = t.text2, lines = 1)
-        Box(Modifier.size(24.dp).clip(RoundedCornerShape(9.dp)).background(t.primary).clickable { d.stop() }
-            .semantics { contentDescription = "Stop dictating" }, contentAlignment = Alignment.Center) {
+        T("%d:%02d".format(d.seconds / 60, d.seconds % 60), size = SMALL0, color = t.text2, lines = 1, tnum = true)
+        PillAction("Stop dictating", 30.dp, shape = RoundedCornerShape(9.dp), bg = t.primary, onClick = { d.stop() }) {
             Box(Modifier.size(10.dp).clip(RoundedCornerShape(3.dp)).background(t.onPrimary))
         }
     }

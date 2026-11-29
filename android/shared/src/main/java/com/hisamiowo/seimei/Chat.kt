@@ -23,12 +23,11 @@ sealed interface Item {
     data class Fold(override val key: String, val text: String, val goto: String) : Item
     /** What started a dispatcher turn in the trajectory: "after app-tester finished". */
     data class Trig(override val key: String, val text: String) : Item
-    /** The agent's short update between tool calls (from its thinking): it ends the tool group before it. */
-    data class Update(override val key: String, val text: String) : Item
-    /** The model's reasoning (dsh records it): a chip folded until tapped. */
-    data class Thought(override val key: String, val text: String) : Item
     data class Note(override val key: String, val text: String, val level: String, val n: Int = 1, val t: Double = 0.0) : Item
-    data class Activity(override val key: String, val calls: List<Call>) : Item
+    data class Activity(override val key: String, val steps: List<ActivityStep>) : Item {
+        /** Tool calls in this activity, in order. */
+        val calls: List<Call> get() = steps.mapNotNull { (it as? ActivityStep.Tool)?.call }
+    }
     data class Worker(
         override val key: String, val event: String, val name: String, val worker: String,
         val text: String, val model: String, val cwd: String, val effort: String = "",
@@ -36,11 +35,13 @@ sealed interface Item {
         val settled: String? = null,
     ) : Item
     /** A card: Approve/Deny from seimei's own tools and plugins, or (with options) a permission prompt of the agent's.
-     * expires is 0 for a shikigami's permission card, which waits. done is the approval_done event once settled. */
+     * expires is 0 for a shikigami's permission card, which waits. done is the approval_done event once settled.
+     * secret is set on a secret card, whose value goes in its own POST. */
     data class Approval(
         override val key: String, val aid: String, val who: String, val action: String, val target: String,
         val detail: String, val expires: Double, val outcome: String?,
         val options: List<Opt> = emptyList(), val sub: String = "", val subagent: Boolean = false, val done: Done? = null,
+        val secret: Secret? = null,
     ) : Item
     /** w and h: the picture's size from the server (0 when unknown), so its space is kept before it loads.
      * from and worker: the shikigami or session that showed it, empty for seimei's own. */
@@ -54,6 +55,9 @@ sealed interface Item {
 /** One choice on a permission card: kind once, rule, dir, mode or deny; a rule option carries its rule and where. */
 data class Opt(val id: String, val label: String, val kind: String, val rule: String, val where: String, val broad: Boolean)
 
+/** What a secret card asks for: the file name it is saved as, what it is and why; replaces when that name has a value. */
+data class Secret(val name: String, val label: String, val reason: String, val multiline: Boolean, val replaces: Boolean)
+
 /** How a card was settled: what was picked (a rule), the note sent with a deny, "chat" when a message settled it. */
 data class Done(val outcome: String, val chosen: String, val note: String, val by: String)
 
@@ -61,6 +65,9 @@ data class Done(val outcome: String, val chosen: String, val note: String, val b
 data class ReplyTo(val id: Long, val text: String, val lane: String)
 
 private val CARD_VERB = mapOf("done" to "finished", "failed" to "failed", "asking" to "asks")
+private val LEAD_MARK = Regex("^[#>*\\-\\s]+")
+private val WHITESPACE = Regex("\\s+")
+private val HOME_PREFIX = Regex("^/home/[^/]+")
 
 /** A row the user can reply to (seimei's messages, report, question and approval cards), as the reply; else null. */
 fun Item.quote(lane: String): ReplyTo? {
@@ -68,7 +75,7 @@ fun Item.quote(lane: String): ReplyTo? {
     return when (this) {
         is Item.Msg -> if (role == "assistant") ReplyTo(id, text, lane) else null
         is Item.Worker -> CARD_VERB[event]?.let { verb ->
-            ReplyTo(id, "$name $verb: ${(text.lineSequence().firstOrNull { it.isNotBlank() } ?: "").replace(Regex("^[#>*\\-\\s]+"), "").trim()}", lane)
+            ReplyTo(id, "$name $verb: ${(text.lineSequence().firstOrNull { it.isNotBlank() } ?: "").replace(LEAD_MARK, "").trim()}", lane)
         }
         is Item.Approval -> ReplyTo(id, "$who wants to $target", lane)
         else -> null
@@ -78,7 +85,7 @@ fun Item.quote(lane: String): ReplyTo? {
 /** A chip quoting another message; a tap goes to it (lane "c": the chat, "t": the trajectory). */
 data class Anchor(val text: String, val goto: String, val lane: String)
 
-fun anchorText(text: String) = text.replace(Regex("\\s+"), " ").trim().let { if (it.length > 60) it.take(60) + "…" else it }
+fun anchorText(text: String) = text.replace(WHITESPACE, " ").trim().let { if (it.length > 60) it.take(60) + "…" else it }
 
 /** Events in lane "t" happened on their own (events.rs): the trajectory gets them whole, the chat a fold line. */
 fun JSONObject.inTraj() = str("lane") == "t"
@@ -101,8 +108,14 @@ fun expired(t: Double, now: Double = System.currentTimeMillis() / 1000.0) = t > 
 
 fun sizeText(n: Long) = if (n >= 1 shl 20) "%.1f MB".format(n / 1048576.0) else "${maxOf(1L, Math.round(n / 1024.0))} KB"
 
+/** One step inside a collapsed activity group: a tool call or a thinking/update block. */
+sealed interface ActivityStep {
+    data class Tool(val call: Call) : ActivityStep
+    data class Thought(val text: String) : ActivityStep
+}
+
 data class Call(val id: String, val name: String, val summary: String, val running: Boolean = true,
-                val error: Boolean = false, val out: String = "")
+                val error: Boolean = false, val out: String = "", val command: String = "")
 
 /** A system line repeated within this many seconds counts up on the first one instead of showing again. */
 const val REPEAT = 900.0
@@ -268,11 +281,12 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         // The summoned card already says it; a question shows as its own card (as on the web).
         if (type == "tool" && ev.str("name") in setOf("mcp__seimei__summon", "AskUserQuestion")) return
         if (type == "tool") {
-            val call = Call(ev.str("tool_id"), ev.str("name"), ev.str("summary"))
-            if (activity < 0) activity = put(Item.Activity(key, listOf(call)))
+            val call = Call(ev.str("tool_id"), ev.str("name"), ev.str("summary"), command = ev.str("command"))
+            val step = ActivityStep.Tool(call)
+            if (activity < 0) activity = put(Item.Activity(key, listOf(step)))
             else {
                 val a = items[activity] as Item.Activity
-                items[activity] = a.copy(calls = a.calls + call)
+                items[activity] = a.copy(steps = a.steps + step)
             }
             tools[call.id] = activity
             return
@@ -280,22 +294,29 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         if (type == "tool_result") {
             val i = tools[ev.str("tool_id")] ?: return
             val a = items[i] as Item.Activity
-            items[i] = a.copy(calls = a.calls.map {
-                if (it.id == ev.str("tool_id") && it.running)
-                    it.copy(running = false, error = ev.optBoolean("error"), out = ev.str("text").ifEmpty { "No output" })
-                else it
+            val tid = ev.str("tool_id")
+            items[i] = a.copy(steps = a.steps.map { step ->
+                val c = (step as? ActivityStep.Tool)?.call
+                if (c != null && c.id == tid && c.running) {
+                    val text = ev.str("text")
+                    val out = if (text.isNotEmpty() || c.command.isNotEmpty()) text else "No output"
+                    ActivityStep.Tool(c.copy(running = false, error = ev.optBoolean("error"), out = out))
+                } else step
             })
             return
         }
+        if (type == "update" || type == "reasoning") {
+            val text = ev.str("text").trim()
+            if (text.isEmpty()) return
+            val step = ActivityStep.Thought(text)
+            if (activity < 0) activity = put(Item.Activity(key, listOf(step)))
+            else {
+                val a = items[activity] as Item.Activity
+                items[activity] = a.copy(steps = a.steps + step)
+            }
+            return
+        }
         activity = -1
-        if (type == "update") {
-            put(Item.Update(key, ev.str("text")))
-            return
-        }
-        if (type == "reasoning") {
-            put(Item.Thought(key, ev.str("text")))
-            return
-        }
         val id = ev.optLong("id")
         // A voice call flows into the chat like typed messages, with a wave: no card, no summary.
         if (type == "voice_end" || type == "voice_summary") return
@@ -367,7 +388,9 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
                     ev.optJSONArray("options")?.let { a -> (0 until a.length()).map { a.getJSONObject(it) }.map { o ->
                         Opt(o.str("id"), o.str("label"), o.str("kind"), o.str("rule"), o.str("where").ifEmpty { o.str("sub") }, o.optBoolean("broad")) } }
                         ?: emptyList(),
-                    ev.str("sub"), ev.optBoolean("subagent"), outcomes[aid]))
+                    ev.str("sub"), ev.optBoolean("subagent"), outcomes[aid],
+                    ev.optJSONObject("secret")?.let { s ->
+                        Secret(s.str("name"), s.str("label"), s.str("reason"), s.optBoolean("multiline"), s.optBoolean("replaces")) }))
                 card = aid to (doneAt[aid] ?: 0.0)
             }
             "rate_limit" -> put(Item.Note(key, limitText(ev), if (ev.str("status") == "rejected") "error" else "warn"))
@@ -468,6 +491,7 @@ fun doingPhrase(name: String): String = when {
 
 /** The calls done so far, then the one still running (live, or not yet streaming) as what it does now. */
 fun activityLabel(calls: List<Call>, live: String? = null): String {
+    if (calls.isEmpty()) return "Thought"
     val now = live ?: calls.lastOrNull { it.running }?.id
     val counts = LinkedHashMap<String, Int>()
     for (c in calls) if (c.id != now) counts[c.name] = (counts[c.name] ?: 0) + 1
@@ -485,4 +509,4 @@ fun elapsed(since: Double, now: Long = System.currentTimeMillis()): String {
     }
 }
 
-fun home(path: String) = path.replace(Regex("^/home/[^/]+"), "~")
+fun home(path: String) = path.replace(HOME_PREFIX, "~")

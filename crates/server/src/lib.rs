@@ -31,7 +31,8 @@ use seimei_core::events::{Event, EventLog};
 use seimei_core::files::{Files, MAX_MODEL_BYTES};
 use seimei_core::metrics::WorkerEvents;
 use seimei_core::push::{self as push_mod, Push};
-use seimei_core::sessions::{self, Live, Watcher};
+use seimei_core::secrets::{Refused, Secrets};
+use seimei_core::sessions::{self, Live, SessionSource, Watcher};
 use seimei_core::tasks::{self, Board};
 use seimei_core::terminal;
 use seimei_core::tools::Tools;
@@ -42,7 +43,6 @@ use seimei_core::util::{as_text, flag, now, read_json, truthy, write_json};
 use seimei_core::watches::Watches;
 use seimei_core::workers::harness::{self, Delivery};
 use seimei_core::workers::{self, Pool};
-use seimei_core::{agy, dsh_web, vibe};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -63,6 +63,11 @@ macro_rules! attempt {
 
 mod threads;
 
+/// Resolves once `App::shutdown_streams` fires, dropping the `!Send` watch guard immediately.
+pub(crate) async fn wait_shutdown(shut: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = shut.wait_for(|&v| v).await;
+}
+
 fn conflict(e: impl std::fmt::Display) -> Response {
     json_status(StatusCode::CONFLICT, json!({"error": e.to_string()}))
 }
@@ -71,9 +76,10 @@ fn bad_request() -> Response {
     text(StatusCode::BAD_REQUEST, "400: Bad Request")
 }
 
-/// Request body caps: before login, for a message with pictures, and for the rest.
+/// Request body caps: before login, for a message with pictures, for a webhook delivery, and for the rest.
 const PUBLIC_BODY: usize = 64 << 10;
 const SEND_BODY: usize = 40 << 20;
+const HOOK_BODY: usize = 256 << 10;
 const BODY: usize = 1 << 20;
 
 /// Everything else needs a session. The page at / decides between the app and the login screen itself.
@@ -116,7 +122,7 @@ pub struct App {
     /// The dispatcher's watch rules.
     pub watches: Arc<Watches>,
     pub usage: Arc<Usage>,
-    cost: Arc<Cost>,
+    pub cost: Arc<Cost>,
     worker_events: Arc<WorkerEvents>,
     audit: PathBuf,
     /// Dictation (docs/asr.md); None when `[asr]` is off.
@@ -125,6 +131,10 @@ pub struct App {
     pub voice: Option<Arc<seimei_core::voice::Voice>>,
     /// The watch's adb relay (docs/watch-adb.md): adb's connections waiting for their watch.
     pub adb: adb::Relay,
+    /// Signals open WebSocket streams to close on graceful server shutdown.
+    shutdown: tokio::sync::watch::Sender<bool>,
+    /// The secrets the user gave on a card (docs/security.md).
+    pub secrets: Arc<Secrets>,
 }
 
 /// What the server is built from.
@@ -174,7 +184,10 @@ impl App {
         }
         let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
         let usage = Arc::new(Usage::new(state, Some(events.clone())));
-        let cost = Arc::new(Cost::new(&seimei_core::workers::harness::projects_dir()));
+        let cost = Arc::new(Cost::with_cache(
+            &seimei_core::workers::harness::projects_dir(),
+            state.join("cost-cache.json"),
+        ));
         let approvals = Arc::new(Approvals::new(events.clone()));
         let audit = Arc::new(Audit::new(state));
         let parts = workers::Parts {
@@ -196,8 +209,12 @@ impl App {
         let tell = Box::new(move |line: &str| p.notify(line, false, None));
         let watches = Arc::new(Watches::new(&state.join("watches.json"), push.clone(), tell));
         let _ = watches.plugins.set(pool.plugins.clone());
+        let p = pool.clone();
+        let _ = watches.worker_state.set(Box::new(move |id| p.get(id).map(|w| w.state())));
         let line = Arc::new(seimei_core::voice::Line::default());
+        let secrets = Arc::new(Secrets::new(state, events.clone(), approvals.clone()));
         let tools = Arc::new(Tools {
+            secrets: secrets.clone(),
             line: line.clone(),
             adopter: adopter.clone(),
             watches: watches.clone(),
@@ -270,7 +287,21 @@ impl App {
             asr,
             voice,
             adb: Default::default(),
+            shutdown: tokio::sync::watch::channel(false).0,
+            secrets,
         })
+    }
+
+    /// Closes open SSE and WebSocket streams so graceful shutdown completes without hanging.
+    pub fn shutdown_streams(&self) {
+        self.events.close();
+        self.push.stream.close_all();
+        self.adb.close_waiting();
+        let _ = self.shutdown.send(true);
+    }
+
+    pub(crate) fn shutdown_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown.subscribe()
     }
 
     /// Urgent: a phone paired, a passkey added, login data forged on the server.
@@ -384,6 +415,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/sw.js", get(service_worker))
         .route("/api/hello", get(hello))
         .route("/api/history", get(history))
+        .route("/api/search", get(search))
+        .route("/api/export", get(export))
         .route("/api/stream", get(stream))
         .route("/api/auth/me", get(me))
         .route("/api/app", get(app_info))
@@ -399,7 +432,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/send", post(send))
         .route("/api/interrupt", post(interrupt))
         .route("/api/approvals/{aid}", post(decide))
+        .route("/api/approvals/{aid}/secret", post(secret_give))
+        .route("/api/secrets", get(secrets_list))
+        .route("/api/secrets/{name}/delete", post(secret_delete))
         .route("/api/usage", get(usage_view))
+        .route("/api/usage/today", get(usage_today))
         .route("/api/cost", get(cost_view))
         .route("/api/metrics", get(metrics_view))
         .route("/api/audit", get(audit))
@@ -426,16 +463,19 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/threads/{id}/shikigami", post(threads::shikigami))
         .route("/api/watches", get(threads::watches))
         .route("/api/watches/{id}/remove", post(threads::watch_remove))
+        .route("/hooks/{id}", post(hook))
         .route("/api/gallery", get(threads::gallery))
         .route("/api/sessions/{pid}/adopt", post(session_adopt))
         .route("/api/sessions/{pid}", get(session))
         .route("/api/sessions/{pid}/send", post(session_send))
+        .route("/api/sessions/{pid}/stop", post(session_stop))
         .route("/api/sessions/{pid}/archive", post(session_archive))
         .route("/api/sessions/{pid}/answer", post(session_answer))
         .route("/api/asr", get(asr::status).post(asr::transcribe))
         .route("/api/asr/edit", post(asr::edited))
         .route("/api/voice", get(voice::status))
-        .route("/api/voice/ws", get(voice::ws));
+        .route("/api/voice/ws", get(voice::ws))
+        .route("/_mcp/{plugin}", post(mcp_http));
     if app.auth.is_some() {
         r = r
             .route("/api/auth/password", post(login_password))
@@ -477,6 +517,28 @@ async fn not_found() -> Response {
     text(StatusCode::NOT_FOUND, "404: Not Found")
 }
 
+/// Streamable HTTP MCP endpoint for built-in plugins: localhost-only, authenticated by the session's bearer token.
+async fn mcp_http(
+    State(app): Shared,
+    UrlPath(plugin): UrlPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(token) = Auth::bearer(&headers) else {
+        return text(StatusCode::UNAUTHORIZED, "missing bearer token");
+    };
+    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+        return bad_request();
+    };
+    match app.pool.plugins.handle_http_mcp(&plugin, &token, msg, &app.approvals).await {
+        Ok(Some(reply)) => ok(reply),
+        Ok(None) => StatusCode::ACCEPTED.into_response(),
+        Err(seimei_core::plugins::McpError::Unauthorized) => text(StatusCode::UNAUTHORIZED, "invalid session token"),
+        Err(seimei_core::plugins::McpError::Forbidden) => text(StatusCode::FORBIDDEN, "plugin not granted"),
+        Err(seimei_core::plugins::McpError::NotFound) => not_found().await,
+    }
+}
+
 fn host_of(headers: &HeaderMap) -> String {
     let h = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     if let Some(rest) = h.strip_prefix('[') {
@@ -496,9 +558,18 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     }
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
     let key = (method.as_str(), path.as_str());
+    // A webhook delivery comes from a sender outside with its own proof, which its watch rule checks.
+    let hook = method == Method::POST && path.starts_with("/hooks/");
+    // In-process MCP over localhost HTTP: never reachable via an external Host, authenticated by its own per-session bearer token.
+    let mcp = path.starts_with("/_mcp/");
+    if mcp && !matches!(host_of(req.headers()).as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return text(StatusCode::FORBIDDEN, "localhost only");
+    }
     // Never trust the peer address: cloudflared connects from localhost too.
-    let public = PUBLIC.contains(&key)
+    let public = mcp
+        || PUBLIC.contains(&key)
         || DEVICE_PUBLIC.contains(&key)
+        || hook
         || (method == Method::GET && path.starts_with("/static/"));
     if let Some(auth) = &app.auth
         && !public
@@ -510,11 +581,11 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     if method == Method::POST {
         let declared: usize =
             req.headers().get(header::CONTENT_LENGTH).and_then(|h| h.to_str().ok()?.parse().ok()).unwrap_or(0);
-        if public && declared > PUBLIC_BODY {
+        if public && !mcp && declared > if hook { HOOK_BODY } else { PUBLIC_BODY } {
             return text(StatusCode::PAYLOAD_TOO_LARGE, "too large");
         }
         // A bearer token is never sent on its own, so the app's calls need no Origin; cookies do.
-        let app_call = DEVICE_PUBLIC.contains(&key) || (app.auth.is_some() && Auth::bearer(req.headers()).is_some());
+        let app_call = mcp || DEVICE_PUBLIC.contains(&key) || (app.auth.is_some() && Auth::bearer(req.headers()).is_some());
         // Uploads stream raw bytes; the Origin check is what keeps other sites out.
         let body_type = match path.as_str() {
             "/api/upload" => "application/octet-stream",
@@ -522,12 +593,15 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
             _ => "application/json",
         };
         let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
-        if (!app_call && !app.origins.contains(origin)) || content_type(req.headers()) != body_type {
+        let checked = (app_call || app.origins.contains(origin)) && content_type(req.headers()) == body_type;
+        if !hook && !checked {
             return text(StatusCode::FORBIDDEN, "forbidden");
         }
         // Body caps that also hold for chunked bodies. Uploads cap their own stream.
         if path != "/api/upload" {
-            let cap = if public {
+            let cap = if hook {
+                HOOK_BODY
+            } else if public && !mcp {
                 PUBLIC_BODY
             } else if path == "/api/send" {
                 SEND_BODY
@@ -555,6 +629,21 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         h.insert("strict-transport-security", HeaderValue::from_static("max-age=31536000"));
     }
     resp
+}
+
+/// A webhook delivery: its watch rule checks the signature or token, and fires.
+async fn hook(
+    State(app): Shared,
+    UrlPath(id): UrlPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let headers: Vec<(String, String)> =
+        headers.iter().filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string()))).collect();
+    let d = seimei_core::hooks::Delivery { headers: &headers, token: q.get("token").map(String::as_str), body: &body };
+    let (status, said) = app.watches.delivery(&id, &d, now());
+    text(StatusCode::from_u16(status).unwrap_or(StatusCode::OK), said)
 }
 
 /// The JSON object of a request body; anything else is a 400.
@@ -949,10 +1038,138 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let Ok(limit) = q.get("limit").map(|l| l.parse::<i64>()).unwrap_or(Ok(200)) else {
         return bad_request();
     };
-    let events: Vec<Event> = app.events.before(before, limit.clamp(0, 1000) as usize);
+    let limit = limit.clamp(0, 1000) as usize;
+    let ev = app.events.clone();
+    let events: Vec<Event> = tokio::task::spawn_blocking(move || ev.before(before, limit)).await.unwrap_or_default();
     let events: Vec<Cow<Value>> = events.iter().map(|e| app.sized(e)).collect();
     ok(json!({"events": events, "last": app.events.last_id(), "state": app.state(), "workers": app.workers()["list"],
               "threads": app.pool.thread_listing()}))
+}
+
+/// Hits per search page.
+const HITS: usize = 50;
+
+/// History search (docs/architecture.md): the chat, the side threads and the shikigami, newest first, paged by `before` (a time).
+async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
+    let before = match q.get("before").filter(|b| !b.is_empty()).map(|b| b.parse::<f64>()) {
+        None => None,
+        Some(Ok(b)) if b.is_finite() => Some(b),
+        Some(_) => return bad_request(),
+    };
+    let query = q.get("q").cloned().unwrap_or_default();
+    let (hits, more) = tokio::task::spawn_blocking(move || {
+        use seimei_core::search::{Log, search};
+        let all = usize::MAX;
+        let chat = Log { kind: "chat", id: String::new(), name: String::new(), events: app.events.before(None, all) };
+        let mut logs = vec![chat];
+        for (kind, ws) in [("thread", app.pool.threads()), ("worker", app.pool.all())] {
+            for w in ws {
+                logs.push(Log { kind, id: w.id.clone(), name: w.name(), events: w.log.before(None, all) });
+            }
+        }
+        search(&logs, &query, before, HITS)
+    })
+    .await
+    .unwrap_or_default();
+    ok(json!({"hits": hits, "more": more}))
+}
+
+/// A request another site started, by its Sec-Fetch-Site. The app sends none.
+fn other_site(headers: &HeaderMap) -> bool {
+    let site = headers.get("sec-fetch-site").map(|v| v.to_str().unwrap_or(""));
+    site.is_some_and(|s| s != "same-origin" && s != "none")
+}
+
+/// Data export (docs/security.md): the history and lists as gzipped JSON Lines, secrets hidden, streamed as it is written.
+/// The chat notes which device took it.
+async fn export(State(app): Shared, method: Method, headers: HeaderMap) -> Response {
+    // A GET that writes to the chat: no other site may start it.
+    if other_site(&headers) {
+        return json_status(StatusCode::FORBIDDEN, json!({"error": "An export starts on seimei's own page"}));
+    }
+    let name = format!("seimei-export-{}.jsonl.gz", seimei_core::util::local_time(now(), "%Y-%m-%d"));
+    let head = [
+        (header::CONTENT_TYPE, "application/gzip".to_string()),
+        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+        (header::CACHE_CONTROL, "no-store".to_string()),
+    ];
+    if method == Method::HEAD {
+        return head.into_response();
+    }
+    let state = app.pool.state().to_path_buf();
+    let mut secrets = match seimei_core::export::secrets_here(&state) {
+        Ok(s) => s,
+        Err(e) => return json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e})),
+    };
+    secrets.extend(app.pool.plugins.tokens());
+    let deny = app.pool.denied();
+    let text = match requester(&app, &headers) {
+        Some(who) => format!("Your data was exported from {who}."),
+        None => "Your data was exported.".into(),
+    };
+    app.events.add(json!({"type": "system", "level": "warn", "text": text}));
+    let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(16);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let chunks = std::io::BufWriter::with_capacity(1 << 16, Chunks(tx.clone()));
+        let mut gz = flate2::write::GzEncoder::new(chunks, flate2::Compression::default());
+        let done = seimei_core::export::write(&state, &deny, &secrets, &mut gz).and_then(|_| gz.finish()?.flush());
+        // A failure ends the download with an error, so the file is not taken for whole.
+        if let Err(e) = done {
+            let _ = tx.blocking_send(Err(e));
+        }
+    });
+    (head, Body::from_stream(ReceiverStream::new(rx))).into_response()
+}
+
+/// What the export writes, handed to the response a chunk at a time.
+struct Chunks(mpsc::Sender<std::io::Result<Bytes>>);
+
+impl std::io::Write for Chunks {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let gone = |_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the download stopped");
+        self.0.blocking_send(Ok(Bytes::copy_from_slice(buf))).map_err(gone)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Who a request comes from, for a note in the chat: a paired phone by name, or a browser; None with no login.
+fn requester(app: &App, headers: &HeaderMap) -> Option<String> {
+    let s = app.auth.as_ref()?.current(headers)?;
+    let Some(id) = s.device else { return Some(browser(&s.agent).unwrap_or_else(|| "a browser".into())) };
+    let named = auth(app).devices().into_iter().find(|d| d["id"] == json!(id));
+    Some(format!("the phone {}", named.and_then(|d| d["name"].as_str().map(String::from)).unwrap_or(id)))
+}
+
+/// A browser's name and system from its user agent: "Firefox on Linux".
+fn browser(ua: &str) -> Option<String> {
+    let pick = |list: &[(&str, &'static str)]| list.iter().find(|(m, _)| ua.contains(m)).map(|(_, n)| *n);
+    let name = pick(&[
+        ("Edg/", "Edge"),
+        ("OPR/", "Opera"),
+        ("Firefox/", "Firefox"),
+        ("Chrome/", "Chrome"),
+        ("Safari/", "Safari"),
+    ]);
+    let os = pick(&[
+        ("Android", "Android"),
+        ("iPhone", "iOS"),
+        ("iPad", "iPadOS"),
+        ("Windows", "Windows"),
+        ("Mac OS", "macOS"),
+        ("CrOS", "ChromeOS"),
+        ("Linux", "Linux"),
+    ]);
+    match (name, os) {
+        (Some(n), Some(o)) => Some(format!("{n} on {o}")),
+        (Some(n), None) => Some(n.into()),
+        (None, Some(o)) => Some(format!("a browser on {o}")),
+        (None, None) => None,
+    }
 }
 
 fn sse(ev: &Value) -> Bytes {
@@ -968,7 +1185,7 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
         .or_else(|| q.get("after").cloned())
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let mut sub = app.events.subscribe();
+    let mut sub = app.events.subscribe_client();
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
     // A phone or browser with its stream open has the app on screen, so it gets no pushes meanwhile.
     let device = app.auth.as_ref().and_then(|a| a.device_of(&headers).or_else(|| a.browser_of(&headers)));
@@ -992,7 +1209,7 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
 async fn stream_events(
     app: &App,
     headers: &HeaderMap,
-    sub: &mut mpsc::Receiver<Event>,
+    sub: &mut seimei_core::events::ClientSub,
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
     mut last: i64,
 ) {
@@ -1001,7 +1218,9 @@ async fn stream_events(
             let tx = tx.clone();
             async move { tx.send(Ok(b)).await.is_ok() }
         };
-        for ev in app.events.after(last) {
+        let ev = app.events.clone();
+        let missed = tokio::task::spawn_blocking(move || ev.after(last)).await.unwrap_or_default();
+        for ev in missed {
             if !send(sse(&app.sized(&ev))).await {
                 return;
             }
@@ -1151,10 +1370,15 @@ async fn push_ws(
     ws.on_upgrade(move |mut sock| async move {
         use axum::extract::ws::Message;
         let (id, mut rx) = app.push.stream.connect(&dev);
+        let mut shut = app.shutdown_rx();
         let mut beat = tokio::time::interval(Duration::from_secs(45));
         beat.tick().await;
         loop {
             tokio::select! {
+                _ = wait_shutdown(&mut shut) => {
+                    let _ = sock.send(Message::Close(None)).await;
+                    break;
+                }
                 msg = rx.recv() => match msg {
                     Some(text) => if sock.send(Message::Text(text.into())).await.is_err() { break },
                     // Dropped (unpaired, or the phone switched ways): close it.
@@ -1261,21 +1485,61 @@ async fn uploaded(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response 
 
 async fn usage_view(State(app): Shared) -> Response {
     let _ = app.usage.refresh_agy(15.0).await;
-    ok(app.usage.snapshot())
+    let resp = ok(app.usage.snapshot());
+    seimei_core::util::trim_heap();
+    resp
+}
+
+/// Today and weekly sessions per harness, seimei's and the user's own: kept off /api/usage, since it reads transcripts.
+async fn usage_today(State(app): Shared) -> Response {
+    let today = tokio::task::spawn_blocking(move || {
+        let own = app.pool.own_sessions();
+        let mut meta = app.pool.session_meta(&app.worker_events);
+        if let Some(sid) = app.dispatcher.session_id() {
+            let ds = app.dispatcher.state();
+            let busy = ds["busy"] == true;
+            meta.entry(sid).or_insert_with(|| seimei_core::usage::SessionMeta {
+                state: if busy { "working".into() } else { "idle".into() },
+                model: ds["model"].as_str().unwrap_or("").to_string(),
+                effort: ds["effort"].as_str().unwrap_or("").to_string(),
+                cwd: ds["cwd"].as_str().unwrap_or("").to_string(),
+                ..seimei_core::usage::SessionMeta::default()
+            });
+        }
+        app.usage.today_enriched(
+            &app.cost,
+            &seimei_core::agy::default_root(),
+            &seimei_core::usage_cache::default_codex_root(),
+            &own,
+            &meta,
+        )
+    });
+    let resp = ok(today.await.unwrap_or_else(|_| json!({})));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 async fn cost_view(State(app): Shared) -> Response {
     let me = app.clone();
     let summary = tokio::task::spawn_blocking(move || {
-        me.cost.refresh();
-        me.cost.summary(me.usage.week_resets())
+        let own = me.pool.own_sessions();
+        me.usage.cost_all(
+            &me.cost,
+            &seimei_core::agy::default_root(),
+            &seimei_core::usage_cache::default_codex_root(),
+            &own,
+        )
     });
-    ok(summary.await.unwrap_or_else(|_| json!({})))
+    let resp = ok(summary.await.unwrap_or_else(|_| json!({})));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 async fn metrics_view(State(app): Shared) -> Response {
     let rows = tokio::task::spawn_blocking(move || app.metrics(None)).await.unwrap_or_default();
-    ok(json!({"workers": rows}))
+    let resp = ok(json!({"workers": rows}));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 /// One shikigami's run so far, for the details sheet: kept off the page's own load, since pricing takes a while.
@@ -1284,14 +1548,18 @@ async fn worker_metrics(State(app): Shared, UrlPath(id): UrlPath<String>) -> Res
         return text(StatusCode::NOT_FOUND, "404: Not Found");
     }
     let rows = tokio::task::spawn_blocking(move || app.metrics(Some(&id))).await.unwrap_or_default();
-    ok(json!({"metrics": rows.into_iter().next()}))
+    let resp = ok(json!({"metrics": rows.into_iter().next()}));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 async fn audit(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
     let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(200).clamp(1, 1000);
     let path = app.audit.clone();
     let calls = tokio::task::spawn_blocking(move || seimei_core::audit::tail(&path, limit)).await.unwrap_or_default();
-    ok(json!({"calls": calls}))
+    let resp = ok(json!({"calls": calls}));
+    seimei_core::util::trim_heap();
+    resp
 }
 
 async fn workers_all(State(app): Shared) -> Response {
@@ -1322,11 +1590,14 @@ async fn worker_history(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let Some(w) = app.pool.get(&id) else { return text(StatusCode::NOT_FOUND, "404: Not Found") };
-    let after = q.get("after").filter(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()));
-    let (mut events, mut reset) = match after.and_then(|a| a.parse().ok()) {
-        Some(a) => (w.log.after(a), false),
-        None => (w.log.before(None, PAGE), true),
-    };
+    let after = q.get("after").filter(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok());
+    let w2 = w.clone();
+    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match after {
+        Some(a) if a <= w2.log.last_id() => (w2.log.after(a), false),
+        _ => (w2.log.before(None, PAGE), true),
+    })
+    .await
+    .unwrap_or_else(|_| (vec![], true));
     if events.len() > PAGE {
         events.drain(..events.len() - PAGE);
         reset = true;
@@ -1387,13 +1658,22 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
     }
     let cid = Some(seimei_core::util::chars(&as_text(&b["cid"]), 40)).filter(|c| !c.is_empty());
     // A reply: the message of seimei's or the card (a report, a question, an approval) this one answers.
-    let reply = match &b["reply"] {
+    let reply_id = match &b["reply"] {
         Value::Number(n) => n.as_i64(),
         Value::String(t) => t.trim().parse().ok(),
         _ => None,
-    }
-    .and_then(|n| app.events.get(n))
-    .filter(|ev| !dispatcher::quoted(ev).0.is_empty());
+    };
+    let reply = match reply_id {
+        Some(n) => {
+            let ev = app.events.clone();
+            tokio::task::spawn_blocking(move || ev.get(n))
+                .await
+                .ok()
+                .flatten()
+                .filter(|ev| !dispatcher::quoted(ev).0.is_empty())
+        }
+        None => None,
+    };
     app.approvals.chat();
     app.dispatcher.send(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
     ok(json!({"ok": true}))
@@ -1415,10 +1695,48 @@ async fn decide(State(app): Shared, UrlPath(aid): UrlPath<String>, bytes: Bytes)
     let option =
         Some(seimei_core::util::chars(&as_text(&b["option"]), 40)).filter(|o| !o.is_empty() && b["option"] != false);
     let note = Some(seimei_core::util::chars(as_text(&b["note"]).trim(), 2000)).filter(|n| !n.is_empty());
+    // A secret card is given its value on its own POST: here it can only be refused.
+    if approve && app.secrets.is_open(&aid) {
+        return text(StatusCode::BAD_REQUEST, "a secret card takes its value");
+    }
     if !app.approvals.decide(&aid, approve, option, note) {
         return text(StatusCode::CONFLICT, "already answered or expired");
     }
     ok(json!({"ok": true}))
+}
+
+/// A secret card's value, in a POST of its own: it never goes through the event stream, a card's event or the log.
+async fn secret_give(State(app): Shared, UrlPath(aid): UrlPath<String>, headers: HeaderMap, bytes: Bytes) -> Response {
+    if other_site(&headers) {
+        return text(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let b = attempt!(body(&bytes));
+    let Some(value) = b["value"].as_str() else { return bad_request() };
+    let by = requester(&app, &headers).unwrap_or_default();
+    match app.secrets.give(&aid, value, &by) {
+        Ok(()) => ok(json!({"ok": true})),
+        Err(Refused::Gone) => text(StatusCode::CONFLICT, "already answered or expired"),
+        Err(Refused::Bad(why)) => json_status(StatusCode::BAD_REQUEST, json!({"error": why})),
+        Err(Refused::Failed(why)) => json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": why})),
+    }
+}
+
+/// Settings' list of secrets: names, labels, when and from where; never a value.
+async fn secrets_list(State(app): Shared) -> Response {
+    ok(json!({"secrets": app.secrets.list()}))
+}
+
+/// Settings' Delete: the secret's file goes, and the chat notes it.
+async fn secret_delete(State(app): Shared, UrlPath(name): UrlPath<String>, headers: HeaderMap) -> Response {
+    if other_site(&headers) {
+        return text(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let by = requester(&app, &headers).unwrap_or_default();
+    match app.secrets.delete(&name, &by) {
+        Ok(true) => ok(json!({"ok": true})),
+        Ok(false) => text(StatusCode::NOT_FOUND, "404: Not Found"),
+        Err(e) => json_status(StatusCode::BAD_REQUEST, json!({"error": e})),
+    }
 }
 
 /// What a session or shikigami gets for the user's files after their text; the chat shows chips instead.
@@ -1557,17 +1875,11 @@ async fn user_session(app: &App, pid: &str) -> Result<(Live, Option<PathBuf>), R
     let pool = app.pool.clone();
     let found = tokio::task::spawn_blocking(move || {
         let own = pool.own_sessions();
-        if dsh_web::is_key(pid) {
-            return Some((dsh_web::live(&own).into_iter().find(|x| x.pid == pid)?, None));
-        }
-        if vibe::is_key(pid) {
-            return Some((vibe::live(&own).into_iter().find(|x| x.pid == pid)?, None));
-        }
-        if agy::is_key(pid) {
-            return Some((agy::live(&own).into_iter().find(|x| x.pid == pid)?, None));
+        if let Some(src) = sessions::source_for_pid(pid) {
+            return Some((src.scan(&own).into_iter().find(|x| x.pid == pid)?, None));
         }
         let s = sessions::live(&own).into_iter().find(|x| x.pid == pid)?;
-        if !sessions::listing(&own).iter().any(|x| x["pid"] == json!(pid)) {
+        if sessions::hidden(&s, &own) {
             return None;
         }
         // A session gets its transcript with its first message.
@@ -1576,6 +1888,33 @@ async fn user_session(app: &App, pid: &str) -> Result<(Live, Option<PathBuf>), R
     })
     .await;
     found.ok().flatten().ok_or_else(missing)
+}
+
+/// Merge fresh fields from the live session read onto the cached watcher row so status and reach never lag.
+fn fresh_session_info(cached: Option<Value>, sess: &Live) -> Value {
+    let mut info = if sess.is_external() {
+        let project = cached.as_ref().map_or(Value::Null, |r| r["project"].clone());
+        let mut row = sessions::outside_row(sess, project);
+        if let Some(c) = cached {
+            row["archived"] = c["archived"].clone();
+        }
+        row
+    } else {
+        let mut row = cached.unwrap_or_else(|| json!({"pid": sess.pid}));
+        row["pid"] = json!(sess.pid);
+        row["name"] = json!(sess.name);
+        row["status"] = json!(sess.rec["status"].as_str().unwrap_or(&sess.status));
+        row["waiting_for"] = sess.rec["waitingFor"].clone();
+        row["waiting_text"] = json!(harness::waiting_text(sess.rec["waitingFor"].as_str()));
+        row["since"] = json!(sess.since);
+        row["active"] = json!(sess.active);
+        row["cwd"] = json!(sess.cwd);
+        row["kind"] = json!(sess.kind);
+        row
+    };
+    // The transcript as of now, not as of the list's last scan: the page's byte offsets hold only within one transcript.
+    info["session_id"] = json!(sess.session_id);
+    info
 }
 
 /// One of the user's sessions: its row and its timeline (from byte ?from= on, else the latest events).
@@ -1587,14 +1926,9 @@ async fn session(
     let (sess, path) = attempt!(user_session(&app, &pid).await);
     let start =
         q.get("from").filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit())).and_then(|f| f.parse().ok());
-    let mut info = app.watcher.row(sess.pid).unwrap_or_else(|| {
-        json!({"pid": sess.pid, "name": sess.name, "status": sess.status, "since": sess.since, "active": sess.active,
-            "cwd": sess.cwd})
-    });
-    // The transcript as of now, not as of the list's last scan: the page's byte offsets hold only within one transcript.
-    info["session_id"] = json!(sess.session_id);
-    if sess.in_dsh_web() || sess.in_vibe() || sess.in_agy() {
-        return outside_session(sess, info, start).await;
+    let info = fresh_session_info(app.watcher.row(sess.pid), &sess);
+    if let Some(src) = sessions::source_for(&sess) {
+        return outside_session(src, sess, info, start).await;
     }
     let (rec, spid) = (sess.rec.clone(), sess.screen_pid());
     let read = tokio::task::spawn_blocking(move || {
@@ -1613,6 +1947,8 @@ async fn session(
         Ok(Err(e)) => return text(StatusCode::INTERNAL_SERVER_ERROR, &e),
         Err(e) => return text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
+    let mut info = info;
+    info["stoppable"] = json!(reach.is_none() && (sess.rec["kind"] != "bg" || sess.elsewhere()));
     unattach(&app, &mut tl["events"]);
     let mut out = json!({"session": info});
     for (k, v) in tl.as_object().into_iter().flatten() {
@@ -1626,15 +1962,10 @@ async fn session(
     ok(out)
 }
 
-/// A dsh web, Vibe or Antigravity session's page: its events from cursor `start` on, its open question and running call.
-async fn outside_session(sess: Live, info: Value, start: Option<u64>) -> Response {
-    let (in_vibe, in_agy) = (sess.in_vibe(), sess.in_agy());
-    let read = tokio::task::spawn_blocking(move || match (in_vibe, in_agy) {
-        (true, _) => Ok::<_, String>((vibe::timeline(&sess, start)?, vibe::now_open(&sess)?)),
-        (_, true) => Ok((agy::timeline(&sess, start)?, agy::now_open(&sess)?)),
-        _ => Ok((dsh_web::timeline(&sess, start)?, dsh_web::now_open(&sess)?)),
-    })
-    .await;
+/// An external session's page: its events from cursor `start` on, its open question and running call.
+async fn outside_session(src: &'static dyn SessionSource, sess: Live, info: Value, start: Option<u64>) -> Response {
+    let (via, reach) = src.page_transport(&sess);
+    let read = tokio::task::spawn_blocking(move || src.page(&sess, start)).await;
     let (tl, open) = match read {
         Ok(Ok(got)) => got,
         Ok(Err(e)) => return conflict(e),
@@ -1645,10 +1976,7 @@ async fn outside_session(sess: Live, info: Value, start: Option<u64>) -> Respons
         out[k] = v.clone();
     }
     (out["ask"], out["doing"]) = (open["ask"].clone(), open["doing"].clone());
-    (out["live"], out["via"], out["reach"]) = match (in_vibe, in_agy) {
-        (true, _) | (_, true) => (Value::Null, Value::Null, out["session"]["reach"].clone()),
-        _ => (Value::Null, json!("dsh"), Value::Null),
-    };
+    (out["live"], out["via"], out["reach"]) = (Value::Null, json!(via), reach);
     ok(out)
 }
 
@@ -1674,6 +2002,31 @@ async fn session_archive(State(app): Shared, UrlPath(pid): UrlPath<String>, byte
     ok(json!({"archived": on}))
 }
 
+/// Interrupt the active turn of one of the user's own sessions without closing it.
+async fn session_stop(State(app): Shared, UrlPath(pid): UrlPath<String>) -> Response {
+    let (sess, _) = attempt!(user_session(&app, &pid).await);
+    if let Some(src) = sessions::source_for(&sess) {
+        return match src.stop(&sess).await {
+            Ok(()) => {
+                app.watcher.nudge();
+                ok(json!({"ok": true}))
+            }
+            Err(e) => conflict(e),
+        };
+    }
+    let (spid, elsewhere, name) = (sess.screen_pid(), sess.elsewhere(), sess.name.clone());
+    if sess.rec["kind"] == "bg" && !elsewhere {
+        return conflict("Cannot interrupt a background session without an open terminal.");
+    }
+    match terminal::interrupt(spid, elsewhere.then_some(name.as_str())).await {
+        Ok(()) => {
+            app.watcher.nudge();
+            ok(json!({"ok": true}))
+        }
+        Err(e) => conflict(e),
+    }
+}
+
 /// Type the user's message into the session's own terminal window; without one, write it to the session's inbox.
 async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> Response {
     let (sess, _) = attempt!(user_session(&app, &pid).await);
@@ -1683,24 +2036,20 @@ async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: 
     if said.trim().is_empty() || said.chars().count() > 20000 {
         return text(StatusCode::BAD_REQUEST, "text, up to 20000 characters");
     }
-    if sess.in_vibe() {
-        return match vibe::send(&sess, said.trim()).await {
-            Ok(()) => ok(json!({"ok": true})),
+    if let Some(src) = sessions::source_for(&sess) {
+        return match src.send(&sess, said.trim()).await {
+            Ok(outcome) => {
+                app.watcher.nudge();
+                let mut res = json!({"ok": true});
+                if let Some(via) = outcome.via {
+                    res["via"] = json!(via);
+                }
+                if let Some(note) = outcome.note {
+                    res["note"] = json!(note);
+                }
+                ok(res)
+            }
             Err(e) => conflict(e),
-        };
-    }
-    if sess.in_agy() {
-        return match agy::send(&sess, said.trim()).await {
-            Ok(()) => ok(json!({"ok": true})),
-            Err(e) => conflict(e),
-        };
-    }
-    if sess.in_dsh_web() {
-        let said = said.trim().to_string();
-        return match tokio::task::spawn_blocking(move || dsh_web::send(&sess, &said)).await {
-            Ok(Ok(how)) => ok(json!({"ok": true, "via": "dsh", "note": how})),
-            Ok(Err(e)) => conflict(e),
-            Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
     }
     // A background job shown in a parked terminal: typed there while its title names the job, else through its inbox.
@@ -1712,21 +2061,39 @@ async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: 
     .await
     .unwrap_or(false);
     // A background job no window shows takes it from the daemon, as the agent view's reply: the user's own prompt.
-    if !typed && harness::reply_to_job(&sess.rec, said.trim()).await.is_ok() {
-        return ok(json!({"ok": true, "via": "job"}));
+    let mut job_err = None;
+    if !typed {
+        match harness::reply_to_job(&sess.rec, said.trim()).await {
+            Ok(()) => {
+                app.watcher.nudge();
+                return ok(json!({"ok": true, "via": "job"}));
+            }
+            Err(e) if harness::job_reachable(&sess.rec) => job_err = Some(e),
+            Err(_) => {}
+        }
     }
     if !typed && let Some(inbox) = harness::inbox(&sess.rec, &sess.address()) {
         return match harness::relay(&inbox, app.dispatcher.mode(), said.trim()).await {
-            Ok(Delivery::Inbox) => ok(json!({"ok": true, "via": "seimei"})),
+            Ok(Delivery::Inbox) => {
+                app.watcher.nudge();
+                ok(json!({"ok": true, "via": "seimei"}))
+            }
             Ok(Delivery::Held(_)) => {
+                app.watcher.nudge();
                 ok(json!({"ok": true, "via": "seimei", "held": true, "note": harness::held_note(&sess.rec)}))
             }
             Ok(Delivery::Refused(why)) => conflict(why),
             Err(e) => conflict(format!("Its inbox did not take the message: {e}")),
         };
     }
+    if !typed && let Some(e) = job_err {
+        return conflict(format!("The background job did not take the message: {e}"));
+    }
     match terminal::type_message(pid, said.trim(), elsewhere.then_some(name.as_str())).await {
-        Ok(()) => ok(json!({"ok": true})),
+        Ok(()) => {
+            app.watcher.nudge();
+            ok(json!({"ok": true}))
+        }
         Err(e) => conflict(e),
     }
 }
@@ -1781,7 +2148,10 @@ async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes
         terminal::answer(sess.screen_pid(), &question, n, &options[n as usize - 1]).await
     };
     match done {
-        Ok(()) => ok(json!({"ok": true})),
+        Ok(()) => {
+            app.watcher.nudge();
+            ok(json!({"ok": true}))
+        }
         Err(e) => conflict(e),
     }
 }
@@ -1837,4 +2207,283 @@ async fn session_adopt(State(app): Shared, UrlPath(pid): UrlPath<String>) -> Res
         app.dispatcher.note(&line, None);
     });
     ok(json!({"ok": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use seimei_core::plugins::Plugins;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn post(port: u16, host: &str, path: &str, bearer: Option<&str>, body: &str) -> (u16, String) {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let auth = bearer.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        (code, body.to_string())
+    }
+
+    #[tokio::test]
+    async fn mcp_http_route_roundtrip_and_auth() {
+        let dir = std::env::temp_dir().join(format!("seimei-server-mcp-{}", seimei_core::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let push = Push::new(
+            events.clone(),
+            None,
+            seimei_core::push::Fcm::new(dir.join("fcm.json")),
+            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            seimei_core::push::Apns::new(dir.join("apns")),
+        );
+        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        plugins.set_http_base(format!("http://127.0.0.1:{port}"));
+
+        let own = plugins.own_server("seimei", None);
+        let token = own["headers"]["Authorization"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap()
+            .to_string();
+
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth: None,
+                origins: ["https://example.test".into()].into(),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                shikigami: "default".into(),
+                terminal: "sh".into(),
+                plugins,
+                asr: None,
+                voice: seimei_core::voice::Config::from_toml(None),
+            })
+            .unwrap(),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(app)).await;
+        });
+
+        let host = format!("127.0.0.1:{port}");
+        // Non-localhost Host -> 403 Forbidden.
+        let (code, _) = post(port, "example.test", "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
+        assert_eq!(code, 403);
+
+        // Missing or invalid bearer token -> 401 Unauthorized.
+        let (code, _) = post(port, &host, "/_mcp/seimei", None, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
+        assert_eq!(code, 401);
+        let (code, _) = post(port, &host, "/_mcp/seimei", Some("bad-token"), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
+        assert_eq!(code, 401);
+
+        // initialize -> 200.
+        let (code, body) = post(port, &host, "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#).await;
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
+
+        // notifications/initialized -> 202 Accepted.
+        let (code, _) = post(port, &host, "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
+        assert_eq!(code, 202);
+
+        // tools/list -> 200.
+        let (code, body) = post(port, &host, "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).await;
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(v["result"]["tools"].as_array().is_some_and(|t| !t.is_empty()));
+
+        // tools/call -> 200.
+        let (code, body) = post(port, &host, "/_mcp/seimei", Some(&token), r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}}"#).await;
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(v["result"]["content"].is_array());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_session_info_merges_live_status_over_stale_watcher_row() {
+        let cached = Some(json!({
+            "pid": 42, "name": "work", "status": "idle", "waiting_for": null,
+            "project": "demo", "archived": true, "session_id": "old-sid"
+        }));
+        let sess = Live {
+            pid: 42,
+            session_id: "new-sid".into(),
+            cwd: "/tmp/demo".into(),
+            name: "work".into(),
+            status: "busy".into(),
+            since: 10.0,
+            active: 20.0,
+            kind: "terminal".into(),
+            origin: String::new(),
+            origin_pid: 0,
+            view_pid: 0,
+            rec: json!({"status": "waiting", "waitingFor": "permission_prompt"}),
+        };
+        let info = fresh_session_info(cached, &sess);
+        assert_eq!(info["status"], "waiting");
+        assert_eq!(info["waiting_for"], "permission_prompt");
+        assert_eq!(info["session_id"], "new-sid");
+        assert_eq!(info["project"], "demo");
+        assert_eq!(info["archived"], true);
+    }
+
+    #[tokio::test]
+    async fn worker_history_resets_when_after_exceeds_cold_log() {
+        let dir = std::env::temp_dir().join(format!("seimei-server-wh-{}", seimei_core::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let push = Push::new(
+            events.clone(),
+            None,
+            seimei_core::push::Fcm::new(dir.join("fcm.json")),
+            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            seimei_core::push::Apns::new(dir.join("apns")),
+        );
+        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+        let wdir = dir.join("workers");
+        std::fs::create_dir_all(&wdir).unwrap();
+        let wlog = EventLog::open(&wdir.join("w1.jsonl")).unwrap();
+        wlog.add(json!({"type": "user", "text": "one"}));
+        wlog.add(json!({"type": "assistant", "text": "two"}));
+        drop(wlog);
+        std::fs::write(
+            dir.join("workers.json"),
+            json!([{"id": "w1", "name": "alpha", "cwd": "/tmp", "task": "t", "state": "done", "created": 1.0, "ended": 2.0}])
+                .to_string(),
+        )
+        .unwrap();
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth: None,
+                origins: ["https://example.test".into()].into(),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                shikigami: "default".into(),
+                terminal: "sh".into(),
+                plugins,
+                asr: None,
+                voice: seimei_core::voice::Config::from_toml(None),
+            })
+            .unwrap(),
+        );
+        // Stale cursor (after=99 > last_id=2) must reset and return the worker's events.
+        let resp =
+            worker_history(State(app.clone()), UrlPath("w1".into()), Query([("after".into(), "99".into())].into()))
+                .await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["reset"], true);
+        assert_eq!(v["events"].as_array().unwrap().len(), 2);
+
+        // Normal cursor (after=1) returns only event 2 without reset.
+        let resp = worker_history(State(app), UrlPath("w1".into()), Query([("after".into(), "1".into())].into())).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["reset"], false);
+        assert_eq!(v["events"].as_array().unwrap().len(), 1);
+        assert_eq!(v["events"][0]["text"], "two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn history_and_gallery_serve_disk_fallback_events() {
+        let dir = std::env::temp_dir().join(format!("seimei-server-hist-{}", seimei_core::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        // Seed more than CACHE (64) events so history and gallery hit the disk-fallback scan via spawn_blocking.
+        events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
+        for i in 0..80 {
+            events.add(json!({"type": "assistant", "text": format!("msg-{i}")}));
+        }
+        let push = Push::new(
+            events.clone(),
+            None,
+            seimei_core::push::Fcm::new(dir.join("fcm.json")),
+            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            seimei_core::push::Apns::new(dir.join("apns")),
+        );
+        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth: None,
+                origins: ["https://example.test".into()].into(),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                shikigami: "default".into(),
+                terminal: "sh".into(),
+                plugins,
+                asr: None,
+                voice: seimei_core::voice::Config::from_toml(None),
+            })
+            .unwrap(),
+        );
+        let resp = history(State(app.clone()), Query([("limit".into(), "200".into())].into())).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["events"].as_array().unwrap().len(), 81);
+
+        let resp = threads::gallery(State(app)).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+        assert_eq!(v["items"][0]["file"], "f1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_stop_route_returns_404_for_missing_or_invalid_pid() {
+        let dir = std::env::temp_dir().join(format!("seimei-server-sstop-{}", seimei_core::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let push = Push::new(
+            events.clone(),
+            None,
+            seimei_core::push::Fcm::new(dir.join("fcm.json")),
+            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            seimei_core::push::Apns::new(dir.join("apns")),
+        );
+        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth: None,
+                origins: ["https://example.test".into()].into(),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                shikigami: "default".into(),
+                terminal: "sh".into(),
+                plugins,
+                asr: None,
+                voice: seimei_core::voice::Config::from_toml(None),
+            })
+            .unwrap(),
+        );
+        let resp = session_stop(State(app.clone()), UrlPath("not-a-pid".into())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = session_stop(State(app), UrlPath("999999999".into())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

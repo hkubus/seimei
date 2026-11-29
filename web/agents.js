@@ -1,8 +1,7 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
-import { $, S, hooks, el, svg, clock, at as atTime, home, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave } from './util.js';
-import { Renderer, doing as doingPhrase, elapsed, loader } from './chat.js';
+import { $, S, hooks, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
+import { Renderer, doing as doingPhrase, elapsed } from './chat.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
-import { metricFacts } from './usage.js';
 import { current as themeNow } from './theme.js';
 import { THR, threadDetails, sendSheet, threadSeen } from './threads.js';
 
@@ -37,7 +36,7 @@ function workerLine(w) {
 function sessionLine(d) {
   if (!d) return '';
   const what = d.tool === 'Bash' ? d.what : `${doingPhrase(d.tool)}: ${d.what}`;
-  return `${d.tool === 'Bash' ? what : cap(what)}${d.since ? ` · ${elapsed(d.since).split(' ')[0]}` : ''}`;
+  return `${d.tool === 'Bash' ? what : cap(what)}${d.since ? `, ${elapsed(d.since).split(' ')[0]}` : ''}`;
 }
 
 // ---------- the user's own sessions: which turns are new to them ----------
@@ -144,7 +143,7 @@ export function fromThread(t) {
   const line = work ? (t.doing ? workerLine({ doing: t.doing }) : 'Working') : t.shikigami ? 'Became a shikigami' : (t.last || '');
   return {
     kind: 'thread', id: t.id, name: t.name, context: t.context, state: work ? 'work' : 'idle', since: t.updated, line,
-    icon: THR, archived: !!t.archived, fresh: t.unread > 0, sent: t.sent, find: [t.name, t.last, t.quote],
+    icon: THR, archived: !!t.archived, unread: t.unread || 0, fresh: t.unread > 0, sent: t.sent, find: [t.name, t.last, t.quote],
   };
 }
 
@@ -158,7 +157,7 @@ function changed() {
   hooks.chrome();
   if (S.tab === 'agents') renderAgents();
 }
-setInterval(() => { if (S.tab === 'agents') renderAgents(); }, 30000);
+setInterval(() => { if (!document.hidden && S.tab === 'agents' && !archView && !pageOpen()) renderAgents(); }, 30000);
 
 // ---------- the list ----------
 
@@ -168,13 +167,13 @@ const CLOCK = 'M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16zM12 8v4l2.5 2';
 const END = { stopped: 'M7.5 7.5h9v9h-9z', interrupted: 'M4 12a8 8 0 1 0 2.4-5.7M4 4.5v4h4' };
 
 export function tile(x) {
-  // A live one wears its identity shape (a working one morphs it); finished ones are plain circles
+  // A live one wears its identity shape (a working one rotates its shape behind an upright glyph); finished ones are circles
   const live = x.state !== 'done';
   const t = el('span', `tile${live ? ' sh' : ''} ${x.state}${x.bad ? ' bad' : ''}`);
   t.style.setProperty('--c', tint(x.project));
   if (live) wearShape(t, x.name);
   if (x.state === 'work') {
-    t.append(loader('bare small'));
+    t.append(svg(x.icon || ICON.spark, 20));
     return t;
   }
   const icon = x.icon || (x.state === 'ask' ? Q_ICON : x.state === 'idle' ? CLOCK : x.bad ? 'M12 7v6M12 17v.01' : END[x.end] || ICON.check);
@@ -193,23 +192,25 @@ export function marked(text, q) {
 }
 
 export function row(x, q = '') {
-  const b = el('button', `agent sl ${x.state}${x.archived ? ' arch' : ''}`);
+  const b = el('button', `agent sl ${x.state}${x.bad ? ' bad' : ''}${x.archived ? ' arch' : ''}`);
   b.type = 'button';
   const top = el('span', 'top');
   top.append(el('b', null, x.name));
-  if (x.sent) top.append(el('span', 'tag sent', 'sent'));
-  const t = el('time', x.fresh ? 'fresh' : null, x.state === 'done' ? when(x.since) : short(x.since));
+  const t = el('time', null, x.state === 'done' ? when(x.since) : short(x.since));
   top.append(t);
+  const unread = x.unread || (x.fresh ? 1 : 0);
+  if (unread) top.append(el('i', 'nbadge', unread > 99 ? '99+' : String(unread)));
   const sub = el('span', 'sub');
   if (x.project && x.project !== x.name) {
     const p = el('span', 'proj', x.project);
     p.style.color = tint(x.project);
-    sub.append(p, x.line ? ' · ' : '');
+    sub.append(p, x.line ? ' - ' : '');
   }
   // A search match in the task, not the line: show the task around it.
   const hit = q && !x.line.toLowerCase().includes(q) && x.find.find((f) => f && f !== x.name && f.toLowerCase().includes(q));
   const line = el('span', 'line');
-  line.append(...marked(hit || x.line, q));
+  const lineText = hit || x.line || (x.sent ? 'Sent' : '');
+  line.append(...marked(lineText, q));
   sub.append(line);
   const txt = el('span', 'txt');
   txt.append(top, sub);
@@ -225,11 +226,29 @@ export function row(x, q = '') {
     if (sheet.view !== 'rowmenu') rowMenu(x);
   });
   let timer = 0;
+  let startX = 0;
+  let startY = 0;
   b.addEventListener('pointerdown', (e) => {
     if (e.pointerType !== 'touch') return;
-    timer = setTimeout(() => { held = true; rowMenu(x); }, 550);
+    startX = e.clientX;
+    startY = e.clientY;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = 0;
+      if (!b.isConnected) return;
+      held = true;
+      rowMenu(x);
+    }, 550);
   });
-  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(ev, () => clearTimeout(timer));
+  b.addEventListener('pointermove', (e) => {
+    if (timer && Math.hypot(e.clientX - startX, e.clientY - startY) > 10) {
+      clearTimeout(timer);
+      timer = 0;
+    }
+  });
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) {
+    b.addEventListener(ev, () => { clearTimeout(timer); timer = 0; });
+  }
   return b;
 }
 
@@ -246,11 +265,13 @@ function group(title, cls, items, q) {
 export const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
 let archView = false;
 let archQuery = '';
+let archUI = null;
 
 export const archOpen = () => archView;
 export function closeArch() {
   archView = false;
   archQuery = '';
+  if (archUI) archUI.input.value = '';
   renderAgents();
 }
 
@@ -316,42 +337,47 @@ function archRow(n) {
   return b;
 }
 
-function archPage() {
-  const list = archived();
-  const q = archQuery.trim().toLowerCase();
-  const hits = q ? list.filter((x) => x.find.some((f) => f && f.toLowerCase().includes(q))) : list;
+function ensureArchUI() {
+  if (archUI) return archUI;
   const head = el('div', 'ahead');
   const back = el('button', 'back sl');
   back.type = 'button';
   back.setAttribute('aria-label', 'Back to agents');
   back.append(svg('M15 5l-7 7 7 7', 22));
   back.addEventListener('click', () => history.back());
-  head.append(back, el('h2', null, 'Archived'), el('span', 'count', q ? `${hits.length} of ${list.length}` : `${list.length}`));
+  const count = el('span', 'count');
+  head.append(back, el('h2', null, 'Archived'), count);
   const search = el('label', 'asearch');
   const input = el('input');
   input.type = 'search';
   input.placeholder = 'Search';
   input.setAttribute('aria-label', 'Search the archive');
-  input.value = archQuery;
   input.addEventListener('input', () => {
     archQuery = input.value;
-    const pos = input.selectionStart;
-    renderAgents();
-    const again = page.querySelector('.asearch input');
-    again.focus();
-    again.setSelectionRange(pos, pos);
+    renderArch();
   });
   search.append(svg('M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5', 20), input);
-  const parts = [head, search];
-  if (hits.length) parts.push(group(q ? 'Matches' : '', 'done', hits, q));
-  else parts.push(el('div', 'empty', q ? 'No matches' : 'Nothing archived. Idle ones move here after 12 hours.'));
-  return parts;
+  archUI = { head, count, search, input };
+  return archUI;
+}
+
+function renderArch() {
+  const ui = ensureArchUI();
+  const list = archived();
+  const q = archQuery.trim().toLowerCase();
+  const hits = q ? list.filter((x) => x.find.some((f) => f && f.toLowerCase().includes(q))) : list;
+  ui.count.textContent = q ? `${hits.length} of ${list.length}` : `${list.length}`;
+  if (ui.input.value !== archQuery) ui.input.value = archQuery;
+  if (page.firstElementChild !== ui.head) page.replaceChildren(ui.head, ui.search);
+  while (ui.search.nextSibling) ui.search.nextSibling.remove();
+  if (hits.length) page.append(group(q ? 'Matches' : '', 'done', hits, q));
+  else page.append(el('div', 'empty', q ? 'No matches' : 'Nothing archived. Idle ones move here after 12 hours.'));
 }
 
 function renderAgents() {
   if (archView) {
     const top = page.scrollTop;
-    page.replaceChildren(...archPage());
+    renderArch();
     page.scrollTop = top;
     return;
   }
@@ -421,6 +447,26 @@ function ring(pct) {
   return b;
 }
 
+function syncRing(pct, onClick, hidden = false) {
+  const mode = pct == null ? 'info' : 'pct';
+  if (P.ringMode !== mode) {
+    const r = ring(pct);
+    r.addEventListener('click', () => P?.ringClick?.());
+    P.ring.replaceWith(r);
+    P.ring = r;
+    P.ringMode = mode;
+  } else if (mode === 'pct') {
+    const n = Math.max(0, Math.min(100, pct));
+    P.ring.setAttribute('aria-label', `Context ${n}% used`);
+    P.ring.querySelector('.f')?.setAttribute('stroke-dasharray', `${n} 100`);
+    const sp = P.ring.querySelector('span');
+    if (sp && sp.textContent !== String(n)) sp.textContent = String(n);
+    P.ring.classList.toggle('hot', n >= 80);
+  }
+  P.ringClick = onClick;
+  P.ring.hidden = hidden;
+}
+
 function head() {
   if (!P) return;
   if (P.kind === 'thread') return threadHead();
@@ -433,16 +479,13 @@ function head() {
   if (x.project && x.project !== x.name) {
     const p = el('b', null, x.project);
     p.style.color = tint(x.project);
-    sub.append(p, ' · ');
+    sub.append(p, ', ');
   }
   const word = { ask: 'Needs you', work: 'Working', idle: 'Idle', done: P.row.state ? stateText(P.row) : 'Done' }[x.state];
-  sub.append(el('span', x.state, x.state === 'done' ? word : [word, short(x.since).replace('now', '')].filter(Boolean).join(' · ')));
-  const r = ring(x.context);
-  r.addEventListener('click', details);
-  P.ring.replaceWith(r);
-  P.ring = r;
+  const age = short(x.since).replace('now', '');
+  sub.append(el('span', x.state, x.state === 'done' ? word : age ? `${word} ${age}` : word));
+  syncRing(x.context, details);
   if (P.kind === 'worker') {
-    P.stop.hidden = !ACTIVE.has(P.row.state) || P.row.state === 'asking';
     question(P.row.state === 'asking' ? { text: P.row.question } : null);
   }
   const can = P.kind === 'worker' ? P.row.started !== false && !['released', 'starting'].includes(P.row.state)
@@ -468,17 +511,14 @@ function threadHead() {
   const x = fromThread({ ...r, id: P.id });
   P.title.textContent = draft ? 'New side thread' : r.name;
   const word = draft ? 'New' : x.state === 'work' ? 'Working' : r.shikigami ? 'Shikigami' : 'Idle';
-  P.sub.replaceChildren(el('span', x.state, [r.model, word].filter(Boolean).join(' · ')));
-  const ringEl = ring(draft ? null : x.context);
-  ringEl.addEventListener('click', () => !draft && threadDetails(P.row, threadChanged));
-  ringEl.hidden = draft;
-  P.ring.replaceWith(ringEl);
-  P.ring = ringEl;
+  P.sub.replaceChildren(el('span', x.state, [r.model && humanModel(r.model), word].filter(Boolean).join(', ')));
+  syncRing(draft ? null : x.context, () => !draft && P && threadDetails(P.row, threadChanged), draft);
   P.hand.textContent = 'Send';
   P.hand.setAttribute('aria-label', 'Send to seimei');
   P.hand.hidden = draft || !!r.shikigami || !P.renderer.target.querySelector('.msg.assistant');
-  P.stop.hidden = x.state !== 'work';
-  P.dot.hidden = !hooks.seimeiNews?.();
+  const news = hooks.seimeiNewsCount?.() || 0;
+  P.badge.hidden = !news;
+  P.badge.textContent = news > 99 ? '99+' : String(news);
   P.banner.hidden = !r.archived && !r.shikigami;
   if (r.shikigami) {
     const open = el('button', 'sl', 'Open');
@@ -536,6 +576,7 @@ function question(ask) {
   if (!ask) return composerState();
   const top = el('div', 'qhead');
   const ic = el('span', 'qic');
+  wearShape(ic, P.row.name);
   ic.append(svg(Q_ICON, 18));
   const t = el('span', 'qt');
   const q = ask.questions?.[0];
@@ -562,12 +603,15 @@ function question(ask) {
 }
 
 async function answer(body, btn) {
-  for (const b of P.qbox.querySelectorAll('button')) b.disabled = true;
+  const p = P;
+  if (!p) return false;
+  for (const b of p.qbox.querySelectorAll('button')) b.disabled = true;
   btn?.classList.add('picked');
-  const r = await postJSON(`api/sessions/${P.id}/answer`, { tool_id: P.ask.tool_id, ...body });
+  const r = await postJSON(`api/sessions/${p.id}/answer`, { tool_id: p.ask.tool_id, ...body });
+  if (P !== p) return false;
   if (!r.ok) {
     btn?.classList.remove('picked');
-    for (const b of P.qbox.querySelectorAll('button')) b.disabled = false;
+    for (const b of p.qbox.querySelectorAll('button')) b.disabled = false;
     note(r.error);
     return false;
   }
@@ -575,12 +619,12 @@ async function answer(body, btn) {
   poll(true);
   // The keys may not land on the server: if the same question is still open after 10 s, it can be answered again.
   btn?.append(el('span', 'sent', 'Sent'));
-  const key = P.askKey;
+  const key = p.askKey;
   setTimeout(() => {
-    if (!P || P.askKey !== key) return;
+    if (P !== p || p.askKey !== key) return;
     btn?.classList.remove('picked');
     btn?.querySelector('.sent')?.remove();
-    for (const b of P.qbox.querySelectorAll('button')) b.disabled = !P.ask?.answerable || !!P.row.reach;
+    for (const b of p.qbox.querySelectorAll('button')) b.disabled = !p.ask?.answerable || !!p.row.reach;
   }, 10000);
   return true;
 }
@@ -593,6 +637,7 @@ export async function postJSON(path, body) {
 }
 
 function note(text, cls = 'error') {
+  if (!P) return;
   P.note.textContent = text || '';
   P.note.className = `snote ${cls}`;
   P.note.hidden = !text;
@@ -629,8 +674,10 @@ function composerState() {
 const MAX_FILE = 50 << 20;
 
 function addFiles(list) {
+  const p = P;
+  if (!p) return;
   for (const f of list) {
-    if (P.files.length >= 10) break;
+    if (p.files.length >= 10) break;
     if (f.size > MAX_FILE) {
       note(`${f.name} is larger than 50 MB.`);
       continue;
@@ -644,10 +691,14 @@ function addFiles(list) {
       if (!r.ok || !body?.id) throw new Error(body?.error || 'upload failed');
       a.id = body.id;
     }).catch((e) => {
-      P?.files.splice(P.files.indexOf(a) >>> 0, P.files.includes(a) ? 1 : 0);
-      note(`Couldn't upload ${a.name}: ${e.message}`);
-    }).finally(() => { a.upload = null; tray(); });
-    P.files.push(a);
+      const idx = p.files.indexOf(a);
+      if (idx >= 0) p.files.splice(idx, 1);
+      if (P === p) note(`Couldn't upload ${a.name}: ${e.message}`);
+    }).finally(() => {
+      a.upload = null;
+      if (P === p) tray();
+    });
+    p.files.push(a);
   }
   tray();
 }
@@ -679,19 +730,62 @@ function tray() {
   });
   P.tray.hidden = !P.files.length;
   sendState();
+  stick();
+}
+
+const sessionStoppable = (r) => r.status === 'busy' && (r.stoppable ?? (!r.reach || r.kind === 'dsh'));
+
+function canStop() {
+  if (!P) return false;
+  if (P.kind === 'thread') return ACTIVE.has(P.row.state);
+  if (P.kind === 'worker') return ACTIVE.has(P.row.state) && P.row.state !== 'asking';
+  return P.kind === 'session' && sessionStoppable(P.row);
+}
+
+function clearStopping(p) {
+  p.stopping = false;
+  clearTimeout(p.stopTimer);
+  p.stopTimer = 0;
 }
 
 function sendState() {
   if (!P) return;
   const typing = P.input.value.trim() !== '' || P.files.length > 0;
+  const stop = canStop();
+  if (!stop && P.stopping) clearStopping(P);
   P.send.disabled = P.input.disabled || !typing;
-  if (P.kind === 'thread') {
-    P.stop.hidden = !ACTIVE.has(P.row.state) || typing;
-    P.send.hidden = !P.stop.hidden;
-  } else if (P.kind === 'worker') {
-    // Asking: the answer goes through Send (disabled until typed); Stop is in the details sheet.
-    P.stop.hidden = !ACTIVE.has(P.row.state) || P.row.state === 'asking' || typing;
-    P.send.hidden = !P.stop.hidden;
+  // Asking: the answer goes through Send (disabled until typed); Stop is in the details sheet.
+  P.stop.hidden = !stop || typing;
+  P.send.hidden = !P.stop.hidden;
+  P.stop.disabled = !!P.stopping;
+  P.stop.classList.toggle('stopping', !!P.stopping);
+  P.stop.setAttribute('aria-label', P.stopping ? 'Stopping' : 'Stop');
+}
+
+async function stopPage() {
+  if (!P || P.stopping) return;
+  const p = P;
+  p.stopping = true;
+  sendState();
+  clearTimeout(p.stopTimer);
+  // Allow a retry if the turn stays active past a short wait.
+  p.stopTimer = setTimeout(() => {
+    if (P === p && p.stopping) {
+      clearStopping(p);
+      sendState();
+    }
+  }, 3000);
+  const path = p.kind === 'thread' ? `api/threads/${p.id}/stop`
+    : p.kind === 'worker' ? `api/workers/${encodeURIComponent(p.id)}/stop`
+    : `api/sessions/${p.id}/stop`;
+  const r = await postJSON(path, {});
+  if (P !== p) return;
+  if (!r.ok) {
+    clearStopping(p);
+    sendState();
+    snack(r.error || "Couldn't stop right now");
+  } else if (p.kind === 'session') {
+    poll(true);
   }
 }
 
@@ -704,36 +798,51 @@ async function submit(e) {
   autosize();
   tray();
   const answering = P.kind === 'session' && P.ask?.answerable;
-  const sent = P.kind === 'session' && !answering ? pend(text || files.map((a) => a.name).join(', ')) : null;
+  const sent = !answering ? pend(text || files.map((a) => a.name).join(', ')) : null;
   stick(true);
   await Promise.all(files.map((a) => a.upload).filter(Boolean));
   const ids = files.filter((a) => a.id).map((a) => a.id);
-  let r;
   const p = P;
-  if (P.kind === 'thread' && !P.id) r = await postJSON('api/threads', { text, files: ids, quote: P.row.quote?.id });
-  else if (P.kind === 'thread') r = await postJSON(`api/threads/${P.id}/send`, { text, files: ids });
-  else if (P.kind === 'worker') r = await postJSON(`api/workers/${encodeURIComponent(P.id)}/send`, { text, files: ids });
-  else if (answering) r = await postJSON(`api/sessions/${P.id}/answer`, { tool_id: P.ask.tool_id, text, files: ids });
-  else r = await postJSON(`api/sessions/${P.id}/send`, { text, files: ids });
+  if (!text && !ids.length) {
+    if (sent) unpend(sent);
+    if (P === p) {
+      note("Couldn't upload the attached file");
+      composerState();
+    }
+    return;
+  }
+  let r;
+  if (p.kind === 'thread' && !p.id) r = await postJSON('api/threads', { text, files: ids, quote: p.row.quote?.id });
+  else if (p.kind === 'thread') r = await postJSON(`api/threads/${p.id}/send`, { text, files: ids });
+  else if (p.kind === 'worker') r = await postJSON(`api/workers/${encodeURIComponent(p.id)}/send`, { text, files: ids });
+  else if (answering) r = await postJSON(`api/sessions/${p.id}/answer`, { tool_id: p.ask.tool_id, text, files: ids });
+  else r = await postJSON(`api/sessions/${p.id}/send`, { text, files: ids });
   if (!r.ok) {
     if (sent) unpend(sent);
-    P.input.value = text;
-    P.files.unshift(...files.filter((a) => a.id));
-    tray();
-    autosize();
-    note(r.error);
+    if (P === p) {
+      if (!P.input.value) P.input.value = text;
+      P.files.unshift(...files.filter((a) => a.id));
+      tray();
+      autosize();
+      note(r.error);
+    }
     return;
   }
   files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
+  if (P !== p) return;
   // The session held a relayed message for the user's OK: say where to give it.
   note(r.held ? r.note || 'It waits for your OK in the session.' : null, 'held');
   // The draft is a thread now: its log so far, and the stream's events for it from here.
-  if (r.thread && P === p && !P.id) {
+  if (r.thread && !P.id) {
     P.id = r.thread.id;
     P.row = { ...P.row, ...r.thread };
     hooks.threads?.();
     const h = await getJSON(`api/threads/${P.id}`);
-    if (h && P === p) add(h.events);
+    if (h && P === p) add(h.events, !!h.reset);
+  } else if (P.kind === 'worker' || P.kind === 'thread') {
+    // If the stream is quiet or missed the flash, catch up over HTTP so the sent message never stalls.
+    if (!S.online) refreshPage();
+    else if (sent) setTimeout(() => { if (P === p && P.pending.includes(sent)) refreshPage(); }, 800);
   }
   if (r.via === 'seimei') snack(r.held ? 'Held until you allow it in its terminal' : 'In its inbox');
   composerState();
@@ -755,8 +864,38 @@ function unpend(node) {
 }
 
 function autosize() {
-  P.input.style.height = 'auto';
-  P.input.style.height = `${Math.min(P.input.scrollHeight, 160)}px`;
+  const inp = P.input;
+  const len = inp.value.length;
+  if (!len) {
+    P.inputLen = 0;
+    if (inp.style.height) {
+      inp.style.height = '';
+      P.inputH = P.baseInputH || inp.offsetHeight;
+      stick();
+    }
+    return;
+  }
+  if (!inp.offsetHeight) return;
+  if (!P.baseInputH) P.baseInputH = inp.offsetHeight;
+  if (!P.inputH) P.inputH = inp.offsetHeight;
+  let next = P.inputH;
+  if (inp.scrollHeight > P.inputH) {
+    next = Math.min(inp.scrollHeight, 160);
+  } else if (len <= (P.inputLen || 0) && P.inputH > P.baseInputH) {
+    const field = inp.parentElement;
+    const lock = field ? field.offsetHeight : 0;
+    if (field && lock) field.style.minHeight = `${lock}px`;
+    inp.style.height = 'auto';
+    next = Math.max(P.baseInputH, Math.min(inp.scrollHeight, 160));
+    inp.style.height = `${next}px`;
+    if (field) field.style.minHeight = '';
+  }
+  P.inputLen = len;
+  if (next !== P.inputH) {
+    inp.style.height = `${next}px`;
+    P.inputH = next;
+    stick();
+  }
 }
 
 // ---------- the timeline ----------
@@ -770,24 +909,54 @@ function stick(force = false) {
 // Draws what is new (an event with an id already drawn is skipped) and keeps the page's last KEEP_PAGE events.
 const KEEP_PAGE = 400;
 // What a session's timeline holds: a copy of another shape is drawn anew, so bump it when the server shows more of a transcript.
-const SHAPE = 3;
-function add(events) {
+const SHAPE = 4;
+function resetTimeline() {
+  P.thread.replaceChildren();
+  P.empty = el('div', 'note', 'Nothing yet');
+  P.thread.append(P.empty);
+  P.renderer = new Renderer(P.thread);
+  P.ids = new Set();
+  P.raw = [];
+  P.last = 0;
+  P.thread.append(...P.pending);
+}
+
+function add(events, reset = false) {
+  if (reset) resetTimeline();
   const fresh = events.filter((ev) => ev.id == null || !P.ids.has(String(ev.id)));
+  // A worker or thread catch-up fetch can overlap a newer stream flash: rebuild in id order so tool calls and results stay paired.
+  const outOfOrder = !reset && P.kind !== 'session' && fresh.some((ev) => typeof ev.id === 'number' && ev.id < P.last);
+  if (outOfOrder) {
+    const merged = P.raw.concat(fresh).sort((a, b) => (a.id ?? 0) - (b.id ?? 0)).slice(-KEEP_PAGE);
+    resetTimeline();
+    for (const ev of merged) {
+      if (ev.id != null) P.ids.add(String(ev.id));
+      if (typeof ev.id === 'number') P.last = Math.max(P.last, ev.id);
+      P.renderer.add(ev);
+    }
+    if (merged.length) P.empty?.remove();
+    P.raw = merged;
+  } else {
+    for (const ev of fresh) {
+      if (ev.id != null) P.ids.add(String(ev.id));
+      if (typeof ev.id === 'number') P.last = Math.max(P.last, ev.id);
+      P.renderer.add(ev);
+    }
+    if (fresh.length) {
+      P.empty?.remove();
+      P.raw = P.raw.concat(fresh).slice(-KEEP_PAGE);
+    }
+  }
   for (const ev of fresh) {
-    if (ev.id != null) P.ids.add(String(ev.id));
-    if (typeof ev.id === 'number') P.last = Math.max(P.last, ev.id);
-    P.renderer.add(ev);
     // The sent message arrived: its dimmed copy goes (the oldest, when the transcript's text differs).
     if (ev.type === 'user' && P.pending.length) {
       const i = P.pending.findIndex((n) => n.textContent === ev.text);
       P.pending.splice(Math.max(i, 0), 1)[0].remove();
     }
   }
-  if (fresh.length) {
-    if (P.kind === 'thread') seenSoon();
-    P.empty?.remove();
+  if (fresh.length || reset) {
+    if (P.kind === 'thread' && fresh.length) seenSoon();
     P.thread.append(...P.pending);
-    P.raw = P.raw.concat(fresh).slice(-KEEP_PAGE);
     const p = P;
     if (p.id != null) keep.later(`${p.kind}-${p.id}`, () => ({ events: p.raw, last: p.last, next: p.next, row: p.row, shape: SHAPE }));
   }
@@ -796,32 +965,43 @@ function add(events) {
 // One poll at a time: only the latest one draws and schedules the next, so an older answer never moves the offset back.
 let pollTimer = 0;
 let pollRun = 0;
-// The poll whose read is on its way, and whether the transcript grew meanwhile: then one more read follows it.
+// The poll whose read is on its way, and whether new activity arrived meanwhile: then one more read follows it.
 let reading = 0;
 let again = false;
 async function poll(soon = false) {
-  clearTimeout(pollTimer);
   if (!P || P.kind !== 'session') return;
+  if (reading && reading === pollRun) {
+    again = true;
+    return;
+  }
+  clearTimeout(pollTimer);
   const p = P;
   const run = ++pollRun;
   if (soon) await new Promise((r) => setTimeout(r, 600));
-  if (run !== pollRun) return;
+  if (P !== p || run !== pollRun) return;
   reading = run;
-  const r = await getJSON(`api/sessions/${p.id}${p.next != null ? `?from=${p.next}` : ''}`, () => {
+  let r = await getJSON(`api/sessions/${p.id}${p.next != null ? `?from=${p.next}` : ''}`, () => {
     p.row = { ...p.row, reach: 'The session has ended', via: null };
   });
+  if (P !== p || run !== pollRun) {
+    if (reading === run) reading = 0;
+    return;
+  }
+  const sidChanged = r && p.row.session_id && r.session?.session_id && r.session.session_id !== p.row.session_id;
+  const shrunk = r && p.next != null && typeof r.next === 'number' && r.next < p.next;
+  if (r && (sidChanged || shrunk) && !r.reset) {
+    // The session went on in another transcript or shrunk: fetch fresh in place so any unsent draft stays intact.
+    keep.drop(`session-${p.id}`);
+    r = await getJSON(`api/sessions/${p.id}`);
+    if (r) r.reset = true;
+  }
   if (reading === run) reading = 0;
   if (P !== p || run !== pollRun) return;
-  if (r && ((p.next != null && r.next < p.next) || r.reset || r.session.session_id !== p.row.session_id)) {
-    // The session went on in another transcript, or ran far ahead: draw it again.
-    keep.drop(`session-${p.id}`);
-    return openPage('session', p.id);
-  }
-  pollTimer = setTimeout(poll, document.hidden ? 8000 : 2000);
+  if (!document.hidden) pollTimer = setTimeout(poll, 2000);
   if (!r) return composerState();
   p.next = r.next;
   p.row = { ...p.row, ...r.session, reach: r.reach, via: r.via };
-  add(r.events);
+  add(r.events, !!r.reset);
   p.renderer.live(r.doing && { ...r.doing, output: r.live?.output });
   question(r.ask);
   head();
@@ -832,9 +1012,9 @@ async function poll(soon = false) {
     poll();
   }
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshPage(); });
 
-// The server saw the session's transcript grow: read on now rather than at the next poll.
+// The server saw the session change: read on now rather than at the next poll.
 export function sessionEvent(ev) {
   if (P?.kind !== 'session' || String(P.id) !== String(ev.pid)) return;
   if (reading && reading === pollRun) again = true;
@@ -842,15 +1022,22 @@ export function sessionEvent(ev) {
 }
 
 setInterval(() => {
-  if (!P) return;
+  if (!P || document.hidden) return;
   P.renderer.tick();
 }, 1000);
 
 export function sheetEvent(ev) {
   if ((P?.kind !== 'worker' && P?.kind !== 'thread') || P.id !== ev.worker) return;
+  const id = ev.ev?.id;
+  const prev = P.last;
+  const gap = typeof id === 'number' && prev > 0 && id > prev + 1 && P.gapAt !== id;
   add([ev.ev]);
   if (P.kind === 'thread') head();
   stick();
+  if (gap) {
+    P.gapAt = id;
+    refreshPage(prev);
+  }
 }
 
 // What the user saw of an open thread, told to the server a moment later (its unread count and push go by it).
@@ -862,6 +1049,24 @@ function seenSoon() {
   }, 800);
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && P?.kind === 'thread') seenSoon(); });
+
+const fmtTok = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`);
+const fmtUsd = (n) => `$${n >= 100 ? Math.round(n).toLocaleString('en-US') : n.toFixed(2)}`;
+
+function workerMetrics(m) {
+  const t = m.tokens;
+  const by = [m.followups_by.seimei && `${m.followups_by.seimei} from seimei`, m.followups_by.user && `${m.followups_by.user} from you`].filter(Boolean);
+  const times = m.followups === 1 ? 'Once' : `${m.followups} times`;
+  const rounds = [m.followups ? `${times} (${by.join(', ')})` : 'Never', m.asks && `${m.asks} ${m.asks === 1 ? 'question' : 'questions'}`]
+    .filter(Boolean).join(', ');
+  return [
+    ['Cost', `${fmtUsd(m.usd)}${m.adopted ? ', with its time as your session' : ''}`],
+    ['Tokens', `${fmtTok(t.input)} in, ${fmtTok(t.cache_read)} read, ${fmtTok(t.cache_write)} write, ${fmtTok(t.output)} out`],
+    ['Time', `${duration(m.wall)}, busy ${duration(m.busy)}`],
+    ['Reopened', rounds],
+    ...(m.tunes?.length ? [['Changes', m.tunes.map((x) => `${x.what} at ${clock(x.t)}`).join(', ')]] : []),
+  ];
+}
 
 function details() {
   const r = P.row;
@@ -875,25 +1080,36 @@ function details() {
     w.append(svg(LOCK, 16), el('span', null, `Needs you: ${r.card.replace(/^wants to /, '').split(':')[0]}`));
     body.push(w);
   }
-  // Facts as a quiet key/value list; what can be done sits below as buttons.
+  // Tunable controls as full-width 48px clickable segmented action rows.
+  const tunable = P.kind === 'worker' && !['released', 'laptop'].includes(r.state);
+  const effort = r.effort || r.effort_now;
+  const effortText = r.effort_next ? `${humanEffort(effort)} -> ${humanEffort(r.effort_next)} next turn`
+    : effort ? `${humanEffort(effort)}${r.effort || P.kind !== 'worker' ? '' : ' (default)'}` : 'Default';
+  if (tunable) {
+    const tunes = el('div', 'tunes m3x-seg');
+    const tuneRow = (k, v) => {
+      const b = el('button', 'tune-row sl');
+      b.type = 'button';
+      b.append(el('span', 'tk', k), el('span', 'tv', v || 'Default'), svg(CHEV, 18));
+      b.addEventListener('click', () => changeSheet(r));
+      tunes.append(b);
+    };
+    tuneRow('Model', humanModel(r.model));
+    tuneRow('Effort', effortText);
+    tuneRow('Permissions', MODE_LABEL[r.mode] || r.mode || 'Default');
+    body.push(tunes);
+  }
+  // Read-only facts as a quiet key/value list; actions sit below as buttons.
   const facts = el('dl', 'kv');
   const fact = (k, v, cls) => v && facts.append(el('dt', null, k), el('dd', cls, v));
-  // Model, effort and permissions of a live shikigami open the Change sheet.
-  const tunable = P.kind === 'worker' && !['released', 'laptop'].includes(r.state);
-  const tune = (k, v) => {
-    if (!tunable) return fact(k, v);
-    const dd = el('dd', 'tune sl');
-    dd.append(el('span', null, v || 'default'), svg(CHEV, 16));
-    dd.tabIndex = 0;
-    dd.addEventListener('click', () => changeSheet(r));
-    facts.append(el('dt', 'tune', k), dd);
-  };
   fact('Folder', home(r.cwd), 'mono');
-  tune('Model', r.model);
-  const effort = r.effort || r.effort_now;
-  tune('Effort', r.effort_next ? `${effort || 'default'} → ${r.effort_next} at its next turn`
-    : effort && `${effort}${r.effort || P.kind !== 'worker' ? '' : ' · default'}`);
-  if (P.kind === 'worker') tune('Permissions', MODE_LABEL[r.mode] || r.mode);
+  const wt = r.worktree;
+  fact('Worktree', wt && `${wt.branch} of ${home(wt.repo)}${wt.removed ? ' (removed)' : ''}`, 'mono');
+  if (!tunable) {
+    fact('Model', r.model && humanModel(r.model));
+    fact('Effort', effort && effortText);
+    if (P.kind === 'worker') fact('Permissions', MODE_LABEL[r.mode] || r.mode);
+  }
   fact('Compacts at', r.context_cap);
   fact('Subagents', r.subagents);
   fact('Context', r.context != null && `${r.context}% used`);
@@ -902,13 +1118,14 @@ function details() {
   if (P.kind === 'worker') {
     const id = P.id;
     getJSON(`api/workers/${encodeURIComponent(id)}/metrics`).then((m) => {
-      if (m?.metrics && P?.id === id && facts.isConnected) for (const [k, v] of metricFacts(m.metrics)) fact(k, v);
+      if (m?.metrics && P?.id === id && facts.isConnected) for (const [k, v] of workerMetrics(m.metrics)) fact(k, v);
     });
   }
   body.push(facts);
   const actions = el('div', 'dactions');
   if (P.kind === 'worker' && !['laptop', 'released'].includes(r.state) && r.started !== false) actions.append(laptopButton(r));
-  if (P.kind === 'worker' && ACTIVE.has(r.state)) actions.append(stopButton(r));
+  if (P.kind === 'worker' && ACTIVE.has(r.state)) actions.append(stopButton(r, 'worker', P.id));
+  if (P.kind === 'session' && sessionStoppable(r)) actions.append(stopButton(r, 'session', P.id));
   const x = P.kind === 'worker' ? fromWorker(r) : fromSession(r);
   if (x.state === 'done' || x.state === 'idle') {
     const b = el('button', 'dbtn tonal sl');
@@ -919,7 +1136,7 @@ function details() {
   }
   if (actions.childElementCount) body.push(actions);
   if (P.kind === 'worker' && r.task) body.push(taskRow(r.task, r.now));
-  if (P.kind === 'session') body.push(el('p', 'usage-note', r.via === 'seimei' ? 'seimei writes messages to its Claude Code inbox: this terminal can\'t be typed into' : r.via === 'job' ? 'Messages go to its background job as your replies, as in the agent view' : r.reach || 'Typed into its terminal on the server'));
+  if (P.kind === 'session') body.push(el('p', 'usage-note', r.via === 'seimei' ? 'seimei writes messages to its agent inbox: this terminal can\'t be typed into' : r.via === 'job' ? 'Messages go to its background job as your replies, as in the agent view' : r.reach || 'Typed into its terminal on the server'));
   sheet.body.replaceChildren(...body);
   showSheet('details');
 }
@@ -928,18 +1145,28 @@ const LOCK = 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1
 const CHEV = 'M9 6l6 6-6 6';
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const MODELS = ['opus', 'sonnet', 'haiku'];
-const MODE_LABEL = { plan: 'Plan first', default: 'Ask first', acceptEdits: 'Allow edits', auto: 'Auto', dontAsk: "Only what's allowed", bypassPermissions: 'Bypass' };
-const MODE_NOTE = { acceptEdits: 'Commands still ask', auto: 'Claude Code decides', dontAsk: 'Never asks', bypassPermissions: 'Deny rules still apply' };
+const MODE_LABEL = { plan: 'Plan', default: 'Default', acceptEdits: 'Allow edits', auto: 'Auto', dontAsk: "Only what's allowed", bypassPermissions: 'Bypass' };
+const MODE_NOTE = { plan: 'Propose a plan first', default: 'Ask before edits and commands', acceptEdits: 'Commands still ask', auto: 'Agent decides', dontAsk: 'Never asks', bypassPermissions: 'Deny rules still apply' };
 
 // One sheet for effort, model and permissions: only the user changes these here (seimei's tune tool does effort and model).
 function changeSheet(w) {
   const pick = { effort: w.effort_next || w.effort || w.effort_now || 'high', model: w.model, mode: w.mode };
-  const seg = (key, values) => {
+  const seg = (key, values, labelOf) => {
     const row = el('div', 'seg');
+    row.setAttribute('role', 'radiogroup');
     for (const v of values) {
-      const b = el('button', `sl${pick[key] === v ? ' on' : ''}`, v);
+      const b = el('button', `sl${pick[key] === v ? ' on' : ''}`, labelOf(v));
       b.type = 'button';
-      b.addEventListener('click', () => { pick[key] = v; row.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); });
+      b.setAttribute('role', 'radio');
+      b.setAttribute('aria-checked', String(pick[key] === v));
+      b.addEventListener('click', () => {
+        pick[key] = v;
+        row.querySelectorAll('button').forEach((x) => {
+          const on = x === b;
+          x.classList.toggle('on', on);
+          x.setAttribute('aria-checked', String(on));
+        });
+      });
       row.append(b);
     }
     return row;
@@ -963,6 +1190,8 @@ function changeSheet(w) {
   cancel.type = apply.type = 'button';
   cancel.addEventListener('click', () => details());
   apply.addEventListener('click', async () => {
+    const p = P;
+    if (!p) return;
     const body = {};
     if (pick.effort !== (w.effort_next || w.effort || w.effort_now)) body.effort = pick.effort;
     if (pick.model !== w.model) body.model = pick.model;
@@ -971,6 +1200,7 @@ function changeSheet(w) {
     apply.disabled = true;
     const r = await postJSON(`api/workers/${encodeURIComponent(w.id)}/tune`, body);
     apply.disabled = false;
+    if (P !== p) return;
     if (!r.ok) {
       err.textContent = r.error || "Couldn't change it";
       err.hidden = false;
@@ -982,20 +1212,38 @@ function changeSheet(w) {
   const btns = el('div', 'dbtns');
   btns.append(cancel, apply);
   sheet.body.replaceChildren(el('h2', 'change-h', `Change ${w.name}`),
-    el('p', 'lab', 'Effort'), seg('effort', EFFORTS), el('p', 'lab', 'Model'), seg('model', MODELS),
+    el('p', 'lab', 'Effort'), seg('effort', EFFORTS, humanEffort), el('p', 'lab', 'Model'), seg('model', MODELS, humanModel),
     el('p', 'hint', 'From its next turn. A new model rebuilds the cache once.'),
     el('p', 'lab', 'Permissions'), modes, err, btns);
   showSheet('change');
 }
 
-function stopButton(w) {
+function stopButton(w, kind, id) {
   const b = el('button', 'dbtn stop sl');
   b.type = 'button';
   const sq = el('span', 'square');
   b.append(sq, el('span', null, `Stop ${w.name}`));
   b.addEventListener('click', async () => {
     b.disabled = true;
-    await postJSON(`api/workers/${encodeURIComponent(w.id)}/stop`, {});
+    const path = kind === 'session' ? `api/sessions/${id}/stop` : `api/workers/${encodeURIComponent(id)}/stop`;
+    const r = await postJSON(path, {});
+    if (!r.ok) {
+      b.disabled = false;
+      return snack(r.error || "Couldn't stop right now");
+    }
+    if (P && P.kind === kind && String(P.id) === String(id)) {
+      const p = P;
+      p.stopping = true;
+      sendState();
+      clearTimeout(p.stopTimer);
+      p.stopTimer = setTimeout(() => {
+        if (P === p && p.stopping) {
+          clearStopping(p);
+          sendState();
+        }
+      }, 3000);
+      if (kind === 'session') poll(true);
+    }
     closeSheet();
   });
   return b;
@@ -1039,7 +1287,7 @@ function taskRow(text, now) {
   ic.append(svg(ICON.list, 18));
   const txt = el('span', 'txt');
   txt.append(el('b', null, now ? `Now on ${now.id}` : 'Task'), el('span', 'preview', now ? now.title : text));
-  const chev = svg(ICON.chev, 20);
+  const chev = svg(ICON.down, 20);
   chev.classList.add('chev');
   headBtn.append(ic, txt, chev);
   const full = el('div', 'full', now ? `${now.title}\n\nFirst task: ${text}` : text);
@@ -1059,10 +1307,10 @@ function build(kind, id, row) {
   back.setAttribute('aria-label', 'Back');
   back.append(svg('M15 5l-7 7 7 7', 22));
   back.addEventListener('click', () => history.back());
-  // News in seimei's chat while away from it, as the navigation's dot was
-  const dot = el('i', 'ndot');
-  dot.hidden = true;
-  back.append(dot);
+  // News in seimei's chat while away from it, as a numeric count badge.
+  const badge = el('i', 'nbadge');
+  badge.hidden = true;
+  back.append(badge);
   const titles = el('div', 'titles');
   const title = el('h1');
   const sub = el('div', 'sub');
@@ -1123,8 +1371,11 @@ function build(kind, id, row) {
   banner.hidden = true;
   sp.replaceChildren(bar, banner, main, foot);
 
-  P = { kind, id, row, title, sub, ring: r, hand, banner, dot, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
-    files: [], next: null, ask: null, askKey: undefined, pinned: true, renderer: new Renderer(thread), ids: new Set(), raw: [], last: 0, pending: [] };
+  if (P) clearStopping(P);
+  P?.grow?.disconnect();
+  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, badge, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
+    files: [], next: null, ask: null, askKey: undefined, pinned: true, renderer: new Renderer(thread), ids: new Set(), raw: [], last: 0, pending: [],
+    stopping: false, stopTimer: 0 };
 
   // As in the chat: only a move up lets go, since a late scroll event can see a thread that grew below.
   let lastTop = 0;
@@ -1132,7 +1383,8 @@ function build(kind, id, row) {
     if (P) P.pinned = nearBottom() || (P.pinned && main.scrollTop >= lastTop);
     lastTop = main.scrollTop;
   }, { passive: true });
-  new ResizeObserver(() => stick()).observe(thread);
+  P.grow = new ResizeObserver(() => stick());
+  P.grow.observe(thread);
   attach.addEventListener('click', () => file.click());
   file.addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
   input.addEventListener('input', () => { autosize(); sendState(); });
@@ -1150,15 +1402,25 @@ function build(kind, id, row) {
     }
   });
   form.addEventListener('submit', submit);
-  stop.addEventListener('click', () => postJSON(kind === 'thread' ? `api/threads/${P.id}/stop` : `api/workers/${encodeURIComponent(id)}/stop`, {}));
+  stop.addEventListener('click', stopPage);
 }
 
+let openGen = 0;
+
 export async function openPage(kind, id) {
+  const gen = ++openGen;
   const reopen = P && P.kind === kind && P.id === id;
+  clearTimeout(pollTimer);
+  pollRun++;
+  reading = 0;
+  again = false;
   // The page as last seen draws at once; the server then sends only what came since.
   const copy = keep.read(`${kind}-${id}`);
   const kept = kind === 'session' && copy?.shape !== SHAPE ? null : copy;
-  const live = kind === 'worker' ? S.workers.find((x) => x.id === id) : kind === 'thread' ? S.threads.find((x) => x.id === id) : null;
+  const listedNow = () => (kind === 'worker' ? S.workers.find((x) => x.id === id)
+    : kind === 'thread' ? S.threads.find((x) => x.id === id)
+    : S.sessions.find((x) => String(x.pid) === String(id)));
+  const live = listedNow();
   if (kept?.events) {
     build(kind, id, { ...kept.row, ...live });
     P.next = kept.next ?? null;
@@ -1171,9 +1433,13 @@ export async function openPage(kind, id) {
     : `api/sessions/${id}${kept?.next != null ? `?from=${kept.next}` : ''}`;
   let gone = false;
   let r = await getJSON(path, () => { gone = true; });
-  // A pid the system gave to another session since: that one is new here.
-  if (r && kind === 'session' && kept?.next != null && kept.row?.session_id && r.session.session_id !== kept.row.session_id) {
+  if (gen !== openGen) return;
+  // A pid given to another session, or a transcript that shrank: load it fresh from the server.
+  const sidChanged = r && kind === 'session' && kept?.next != null && kept.row?.session_id && r.session.session_id !== kept.row.session_id;
+  const shrunk = r && kind === 'session' && kept?.next != null && typeof r.next === 'number' && r.next < kept.next;
+  if ((sidChanged || shrunk) && !r.reset) {
     r = await getJSON(`api/sessions/${id}`);
+    if (gen !== openGen) return;
     if (r) r.reset = true;
   }
   if (kept && P !== p) return;
@@ -1183,16 +1449,17 @@ export async function openPage(kind, id) {
     if (kind === 'session' && P?.kind === kind && P.id === id) pollTimer = setTimeout(poll, 2000);
     return snack(kept ? 'Offline: this is the last copy' : "Couldn't reach the server");
   }
-  // Drawn anew when there was no copy, or the server says the copy is too old to extend.
+  // Drawn anew when there was no copy; an existing page resets in place so any draft stays intact.
+  const freshLive = listedNow();
   const rec = r.worker || r.thread;
-  if (!kept || r.reset) build(kind, id, kind !== 'session' ? { ...live, ...rec } : { ...r.session, reach: r.reach, via: r.via });
-  else P.row = kind !== 'session' ? { ...P.row, ...live, ...rec } : { ...P.row, ...r.session, reach: r.reach, via: r.via };
-  if (kind !== 'session') add(r.events);
+  if (!kept) build(kind, id, kind !== 'session' ? { ...freshLive, ...rec } : { ...freshLive, ...r.session, reach: r.reach, via: r.via });
+  else P.row = kind !== 'session' ? { ...P.row, ...freshLive, ...rec } : { ...P.row, ...freshLive, ...r.session, reach: r.reach, via: r.via };
+  if (kind !== 'session') add(r.events, !!r.reset);
   else {
     // A poll still on its way read from the old offset.
     pollRun++;
     P.next = r.next;
-    add(r.events);
+    add(r.events, !!r.reset);
     P.renderer.live(r.doing && { ...r.doing, output: r.live?.output });
     question(r.ask);
     if (r.session.session_id) markSeen(r.session);
@@ -1200,7 +1467,7 @@ export async function openPage(kind, id) {
     clearTimeout(pollTimer);
     pollTimer = setTimeout(poll, 2000);
   }
-  if (!kept || r.reset) shown(reopen);
+  if (!kept) shown(reopen);
   else {
     head();
     stick();
@@ -1213,9 +1480,10 @@ let closing = null;
 let opener = null;
 function shown(reopen) {
   head();
+  const fresh = sp.hidden || closing !== null;
   closing?.cancel();
   closing = null;
-  if (sp.hidden) {
+  if (fresh) {
     opener = document.activeElement;
     sp.hidden = false;
     enter(sp, 'translateX(100%)');
@@ -1229,35 +1497,51 @@ function shown(reopen) {
 }
 
 // Back online: the open page fetches what came while the stream was down.
-export async function refreshPage() {
+export async function refreshPage(after = null) {
   if (P?.kind === 'session') return poll();
   if (!P) return;
   const p = P;
   if (!p.id) return;
-  const r = await getJSON(`api/${p.kind}s/${encodeURIComponent(p.id)}?after=${p.last}`);
+  const r = await getJSON(`api/${p.kind}s/${encodeURIComponent(p.id)}?after=${after ?? p.last}`);
   if (!r || P !== p) return;
-  p.row = p.kind === 'thread' ? { ...p.row, ...r.thread } : { ...p.row, ...r.worker, ...S.workers.find((x) => x.id === p.id) };
-  add(r.events);
+  p.row = p.kind === 'thread'
+    ? { ...p.row, ...r.thread }
+    : { ...p.row, ...S.workers.find((x) => x.id === p.id), ...r.worker };
+  add(r.events, !!r.reset);
   head();
   stick();
 }
 
 export const openWorker = (id) => openPage('worker', id);
+// A search hit on a side thread or shikigami (search.js): its page opens at the message, when the page holds it.
+export async function openAt(kind, id, event) {
+  await openPage(kind, id);
+  requestAnimationFrame(() => {
+    if (P?.kind === kind && P.id === id) flash(P.thread, event);
+  });
+}
 export const openThread = (id) => openPage('thread', id);
-export const pageKind = () => (sp.hidden ? null : P?.kind);
+export const pageKind = () => (P ? P.kind : null);
 
 // A new side thread, from the top bar or about a message of seimei's (quote: its event id and text): a page with no thread yet.
 export function openDraft(quote = null) {
+  openGen++;
   build('thread', null, { name: '', model: '', state: 'new', quote });
   shown(false);
   requestAnimationFrame(() => P?.input.focus());
 }
-export const pageOpen = () => !sp.hidden;
+export const pageOpen = () => P !== null;
 
 export function closePage() {
+  openGen++;
   clearTimeout(pollTimer);
+  pollRun++;
+  reading = 0;
+  again = false;
   clearTimeout(seenTimer);
   closeSheet(true);
+  if (P) clearStopping(P);
+  P?.grow?.disconnect();
   P?.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   P = null;
   const done = () => {

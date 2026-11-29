@@ -278,8 +278,7 @@ impl Voice {
         let web = web::Web::new(&cfg.search_url, cfg.search_key_file.clone(), &cfg.search_model);
         let speech = asr.as_ref().map(|a| {
             let (key, zdr, api) = (a.cfg.key_file.clone(), a.cfg.zdr, a.cfg.url.as_str());
-            let http = speech::client();
-            let mut tts = speech::Tts::new(&cfg.tts_model, &cfg.tts_voice, api, key.clone(), zdr, http.clone());
+            let mut tts = speech::Tts::new(&cfg.tts_model, &cfg.tts_voice, api, key.clone(), zdr);
             if !cfg.heygen_voice.is_empty() {
                 let heygen = speech::HeyGen {
                     voice: cfg.heygen_voice.clone(),
@@ -289,7 +288,7 @@ impl Voice {
                 };
                 tts = tts.with_heygen(heygen, cfg.tts_fallback);
             }
-            (tts, think::Think::new(&cfg.think_model, api, key, zdr, http))
+            (tts, think::Think::new(&cfg.think_model, api, key, zdr))
         });
         let (state, about) = (state.into(), about.into());
         Arc::new(Voice { cfg, line, events, dispatcher, audit, read, denied, state, about, web, asr, speech })
@@ -989,11 +988,20 @@ impl Call {
                     return;
                 }
                 let what = [s("sub"), s("target")].into_iter().find(|x| !x.is_empty()).unwrap_or_default();
-                let msg = format!(
-                    "seimei needs the user's ok on the phone before it can go on with {}: it asks to {}. Tell the user in a sentence: the card is in the chat, and they tap Allow or Deny there.",
-                    a.topic,
-                    chars(&what, 120)
-                );
+                let msg = if s("action") == "secret" {
+                    // Never "say it to me": a secret spoken aloud would reach the transcript.
+                    format!(
+                        "seimei needs a secret from the user before it can go on with {}: {}. Tell the user in a sentence: the card is in the chat on the phone, and they type it there, never aloud.",
+                        a.topic,
+                        chars(ev["secret"]["label"].as_str().unwrap_or("a secret"), 80)
+                    )
+                } else {
+                    format!(
+                        "seimei needs the user's ok on the phone before it can go on with {}: it asks to {}. Tell the user in a sentence: the card is in the chat, and they tap Allow or Deny there.",
+                        a.topic,
+                        chars(&what, 120)
+                    )
+                };
                 self.replies.push_back(json!({"type": "generate_reply", "system_message": msg}));
             }
             "worker" if matches!(s("event").as_str(), "done" | "failed" | "asking") => {

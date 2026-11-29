@@ -47,8 +47,13 @@ pub struct Window {
 }
 
 fn password() -> Option<String> {
+    password_in(&data_dir())
+}
+
+/// The remote-control password in a data folder's kitty-rc.conf.
+pub(crate) fn password_in(data: &Path) -> Option<String> {
     static PW: LazyLock<Regex> = LazyLock::new(|| re(r#"remote_control_password\s+"([^"]+)""#));
-    let text = std::fs::read_to_string(data_dir().join("kitty-rc.conf")).ok()?;
+    let text = std::fs::read_to_string(data.join("kitty-rc.conf")).ok()?;
     PW.captures(&text).map(|c| c[1].to_string())
 }
 
@@ -137,6 +142,22 @@ pub fn reachable(pid: i64) -> Option<String> {
         Ok(_) if password().is_none() => Some(NO_RC.into()),
         Ok(_) => None,
     }
+}
+
+/// The process whose terminal window shows `pid`: walk up the tree to the ancestor carrying a window id.
+pub fn screen_of(pid: i64) -> i64 {
+    let mut at = pid;
+    for _ in 0..8 {
+        let env = std::fs::read(format!("/proc/{at}/environ")).unwrap_or_default();
+        if env.split(|b| *b == 0).any(|v| v.starts_with(b"KITTY_WINDOW_ID=")) {
+            return at;
+        }
+        match crate::util::stat_field(at, 1).and_then(|p| p.parse::<i64>().ok()) {
+            Some(up) if up > 1 => at = up,
+            _ => break,
+        }
+    }
+    pid
 }
 
 /// `kitten @ <cmd>` against the window; its output.
@@ -397,6 +418,21 @@ async fn type_text(w: &Window, text: &str, submit: &[&str]) -> Result<(), String
 /// Press one key in the window (escape stops a turn, like the user at the keyboard).
 pub async fn key(w: &Window, key: &str) -> Result<(), String> {
     rc(w, "send-key", &[key], None).await.map(|_| ())
+}
+
+/// Press Escape in the session's window to interrupt its active turn without closing the session.
+/// named: for a parked or attached terminal, the session its window must show right now.
+pub async fn interrupt(pid: i64, named: Option<&str>) -> Result<(), String> {
+    let w = window(pid)?;
+    if let Some(name) = named {
+        let now = rc(&w, "get-text", &["--ansi"], None).await?;
+        let w2 = w.clone();
+        let t = tokio::task::spawn_blocking(move || title(&w2)).await.map_err(|e| e.to_string())??;
+        if !titled(&t, name) && ruled(&now).is_none_or(|r| r != name.trim()) {
+            return Err("The session's terminal shows something else right now.".into());
+        }
+    }
+    key(&w, "escape").await
 }
 
 /// Send text to the window as it is, no Enter added.

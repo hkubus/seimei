@@ -92,6 +92,39 @@ async fn run(state: PathBuf, work: PathBuf, fake: PathBuf) {
     assert_eq!(reply["text"], "one two three");
     assert!(prompts(&fake)[1].0.starts_with("!chunks"));
 
+    // Thought chunks buffer into update events between tool calls and still flash thinking.
+    let mut sub = first.events.subscribe();
+    let evs = turn(&first, "!thinksteps").await;
+    let mut saw_thinking = false;
+    while let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(10), sub.recv()).await {
+        if e["type"] == "thinking" {
+            saw_thinking = true;
+            break;
+        }
+    }
+    assert!(saw_thinking, "first thought chunk flashes thinking");
+    let seq: Vec<(&str, &str)> = evs
+        .iter()
+        .filter_map(|e| {
+            let kind = e["type"].as_str()?;
+            match kind {
+                "update" | "assistant" => Some((kind, e["text"].as_str()?)),
+                "tool" => Some((kind, e["name"].as_str()?)),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(
+        seq,
+        [
+            ("update", "Checking the files."),
+            ("tool", "Bash"),
+            ("tool", "Bash"),
+            ("update", "Wrapping up."),
+            ("assistant", "All set."),
+        ]
+    );
+
     // A message sent mid-turn waits for the turn's end, then goes as a turn of its own.
     let from = first.events.last_id();
     first.dispatcher.send("!slow", &[], vec![], &[], None, None);
@@ -253,7 +286,13 @@ async fn rollover(state: PathBuf, work: PathBuf, fake: PathBuf) {
     let from = first.events.last_id();
     first.dispatcher.send("!slow", &[], vec![], &[], None, None);
     assert!(until(20, || first.dispatcher.busy()).await);
-    tokio::time::timeout(Duration::from_secs(20), first.dispatcher.handoff()).await.unwrap();
+    let h = tokio::spawn({
+        let d = first.dispatcher.clone();
+        async move { d.handoff().await }
+    });
+    // Deferred handoff emits handoff=start right away while the slow turn still runs.
+    assert!(until(20, || after(&first, from).iter().any(|e| e.get("handoff") == Some(&json!("start")))).await);
+    tokio::time::timeout(Duration::from_secs(20), h).await.unwrap().unwrap();
     let evs = after(&first, from);
     let marks: Vec<&Value> = evs.iter().filter_map(|e| e.get("handoff")).collect();
     assert_eq!(marks, [&json!("start"), &json!("done")], "{evs:?}");
@@ -298,5 +337,163 @@ async fn rollover(state: PathBuf, work: PathBuf, fake: PathBuf) {
     tokio::time::timeout(Duration::from_secs(5), third.dispatcher.handoff()).await.unwrap();
     assert!(!after(&third, from).iter().any(|e| e.get("handoff").is_some()));
     task.abort();
+    let _ = task.await;
+}
+
+#[test]
+fn steer_mid_turn_on_antigravity_acp() {
+    let base = std::env::temp_dir().join(format!("seimei-steer-acp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
+    for d in [&state, &work, &fake, &base.join("agent"), &base.join("cfg/seimei"), &base.join("run")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut env = crate::env::Env::lock();
+    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
+    env.set("XDG_CONFIG_HOME", base.join("cfg"));
+    env.set("XDG_RUNTIME_DIR", base.join("run"));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(run_steer(state, work.canonicalize().unwrap(), fake));
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+async fn run_steer(state: PathBuf, work: PathBuf, fake: PathBuf) {
+    let d = crate::dispatcher::app_on(&state, &work, "harness = \"acp:steer\"");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let agent = Agent {
+        command: root.join("tests/fakes/acp.py").display().to_string(),
+        args: vec![],
+        env: vec![
+            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
+            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
+            ("FAKE_ACP_STEER".into(), "1".into()),
+        ],
+        protocol: "acp".into(),
+        ..Agent::default()
+    };
+    d.pool.agents.set(BTreeMap::from([("steer".to_string(), agent)])).unwrap();
+    let task = tokio::spawn(d.dispatcher.clone().run());
+
+    let from = d.events.last_id();
+    d.dispatcher.send("!steertool", &[], vec![], &[], None, None);
+    assert!(until(20, || after(&d, from).iter().any(|e| e["type"] == "tool" && e["tool_id"] == "call_s1")).await);
+    assert!(d.dispatcher.busy());
+
+    d.dispatcher.send("focus on tests", &[], vec![], &[], None, None);
+    assert!(
+        until(20, || after(&d, from).iter().any(|e| e["type"] == "assistant") && !d.dispatcher.busy()).await,
+        "{:?}",
+        after(&d, from)
+    );
+    let evs = after(&d, from);
+    let users: Vec<&Value> = evs.iter().filter(|e| e["type"] == "user").collect();
+    let replies: Vec<&Value> = evs.iter().filter(|e| e["type"] == "assistant").collect();
+    assert_eq!(replies.len(), 1, "{evs:?}");
+    assert_eq!(replies[0]["text"], "Steered: focus on tests");
+    assert_eq!(replies[0]["re"], users[1]["id"]);
+
+    // The steer prompt went while the first prompt was still open (before its RPC response).
+    let msgs = log(&fake);
+    let first_idx = msgs.iter().position(|m| m["method"] == "session/prompt").unwrap();
+    let first_id = &msgs[first_idx]["id"];
+    let first_done = msgs.iter().position(|m| &m["id"] == first_id && m["result"].is_object()).unwrap();
+    let second_idx = first_idx + 1 + msgs[first_idx + 1..].iter().position(|m| m["method"] == "session/prompt").unwrap();
+    assert!(second_idx < first_done, "steer prompt waited for the first prompt to end");
+
+    task.abort();
+    let _ = task.await;
+}
+
+#[test]
+fn dispatcher_and_shikigami_share_one_acp_process() {
+    let base = std::env::temp_dir().join(format!("seimei-disp-mux-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (state, work, wwork, fake) =
+        (base.join("state"), base.join("work"), base.join("worker-work"), base.join("fake"));
+    for d in [&state, &work, &wwork, &fake, &base.join("agent"), &base.join("cfg/seimei"), &base.join("run")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut env = crate::env::Env::lock();
+    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
+    env.set("XDG_CONFIG_HOME", base.join("cfg"));
+    env.set("XDG_RUNTIME_DIR", base.join("run"));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(run_shared(state, work.canonicalize().unwrap(), wwork.canonicalize().unwrap(), fake));
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+async fn run_shared(state: PathBuf, work: PathBuf, wwork: PathBuf, fake: PathBuf) {
+    let app = crate::dispatcher::app_on(&state, &work, "harness = \"acp:mux\"");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let agent = Agent {
+        command: root.join("tests/fakes/acp.py").display().to_string(),
+        args: vec![],
+        env: vec![
+            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
+            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
+            ("FAKE_ACP_MUX".into(), "1".into()),
+        ],
+        protocol: "acp".into(),
+        ..Agent::default()
+    };
+    app.pool.agents.set(BTreeMap::from([("mux".to_string(), agent)])).unwrap();
+    tokio::spawn(app.pool.plugins.clone().listen(app.approvals.clone()));
+    let task = tokio::spawn(app.dispatcher.clone().run());
+
+    // Start the dispatcher session first, then summon a shikigami on the same ACP agent.
+    let evs = turn(&app, "dispatcher ready").await;
+    assert!(evs.iter().any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap().contains("dispatcher ready")));
+
+    let w = app
+        .pool
+        .summon(seimei_core::workers::Summon {
+            name: "muxw".into(),
+            task: "!cwd".into(),
+            cwd: wwork.display().to_string(),
+            model: String::new(),
+            effort: None,
+            context: "256k".into(),
+            subagents: String::new(),
+            project: None,
+            link: None,
+            tools: vec![],
+            mode: None,
+            harness: Some("acp:mux".into()),
+            worktree: None,
+        })
+        .await
+        .unwrap();
+    let w2 = w.clone();
+    assert!(until(20, || w2.state() == "done").await, "{}", w.state());
+    assert_eq!(w.rec().result, wwork.display().to_string());
+
+    // Closing the shikigami sends session/close for the shikigami only; the dispatcher keeps working on the same process.
+    let worker_sid = w.rec().session_id;
+    w.let_go().await;
+    let evs = turn(&app, "!call seimei tasks {}").await;
+    let said = evs.iter().find(|e| e["type"] == "assistant").unwrap()["text"].as_str().unwrap().to_string();
+    let result: Value = serde_json::from_str(&said).unwrap();
+    assert!(result["content"].is_array() && result["isError"] != true, "{result}");
+
+    let raw = std::fs::read_to_string(fake.join("log.jsonl")).unwrap();
+    let lines: Vec<Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let pids: std::collections::HashSet<i64> = lines.iter().filter_map(|l| l["pid"].as_i64()).collect();
+    assert_eq!(pids.len(), 1, "dispatcher and shikigami share one ACP process");
+    let inits = lines.iter().filter(|l| l["dir"] == "in" && l["msg"]["method"] == "initialize").count();
+    assert_eq!(inits, 1);
+    assert!(
+        lines.iter().any(|l| {
+            l["dir"] == "in"
+                && l["msg"]["method"] == "session/close"
+                && l["msg"]["params"]["sessionId"] == worker_sid
+        }),
+        "session/close sent for the shikigami"
+    );
+
+    app.dispatcher.close().await;
+    app.pool.close_all().await;
+    app.pool.acp.close_all().await;
     let _ = task.await;
 }

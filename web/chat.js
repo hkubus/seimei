@@ -1,11 +1,14 @@
 // The conversation with seimei: rendering events, live text, approval cards, and the composer.
 import { md } from './md.js';
-import { $, S, hooks, el, svg, clock, dayKey, dayLabel, home, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave } from './util.js';
+import { drawCharts } from './chart.js';
+import { drawMaths } from './tex.js';
+import { $, S, hooks, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash } from './util.js';
 import { openWorker, openThread, openDraft } from './agents.js';
 import { THR } from './threads.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { renderTasks } from './tasks.js';
 import { sentDictated } from './mic.js';
+import { tintLoader } from './loader.js';
 
 const log = $('log');
 const thread = $('thread');
@@ -28,9 +31,10 @@ export const following = () => pinned;
 // Only a move up lets go: a scroll event can come late (a background tab fires it on return), after the thread grew below.
 let lastTop = 0;
 log.addEventListener('scroll', () => {
-  pinned = nearBottom() || (pinned && log.scrollTop >= lastTop);
-  lastTop = log.scrollTop;
-  jumpState();
+  const sh = log.scrollHeight, st = log.scrollTop, ch = log.clientHeight;
+  pinned = (sh - st - ch < 120) || (pinned && st >= lastTop);
+  lastTop = st;
+  jumpState(sh, st, ch);
 }, { passive: true });
 
 // Jump to latest: while the reader is scrolled up, a button above the composer counts the rows that came in below.
@@ -41,17 +45,34 @@ jump.type = 'button';
 jump.hidden = true;
 jump.append(svg('M12 5v14M6 13l6 6 6-6', 20), el('span', null, 'Latest'), el('b'));
 document.body.append(jump);
-function jumpState() {
-  if (pinned) missed = 0;
-  const show = !pinned && S.lane !== 'k' && log.scrollHeight - log.scrollTop - log.clientHeight > log.clientHeight / 2;
-  jump.hidden = !show;
+function positionJump() {
+  const c = document.getElementById('composer')?.getBoundingClientRect();
+  if (c?.height) jump.style.bottom = `${Math.round(innerHeight - c.top + 28)}px`;
+}
+function jumpState(sh, st, ch) {
+  if (pinned) {
+    missed = 0;
+    if (!jump.hidden) jump.hidden = true;
+    return;
+  }
+  if (S.lane === 'k') {
+    if (!jump.hidden) jump.hidden = true;
+    return;
+  }
+  if (sh === undefined) {
+    sh = log.scrollHeight;
+    st = log.scrollTop;
+    ch = log.clientHeight;
+  }
+  const show = sh - st - ch > ch / 2;
+  const revealed = show && jump.hidden;
+  if (jump.hidden === show) jump.hidden = !show;
   if (!show) return;
   const b = jump.querySelector('b');
   b.hidden = !missed;
   b.textContent = String(missed);
   jump.setAttribute('aria-label', missed ? `Jump to latest, ${missed} new` : 'Jump to latest');
-  const c = document.getElementById('composer')?.getBoundingClientRect();
-  if (c?.height) jump.style.bottom = `${Math.round(innerHeight - c.top + 28)}px`;
+  if (revealed) positionJump();
 }
 jump.addEventListener('click', () => {
   const view = log.getBoundingClientRect();
@@ -62,7 +83,10 @@ jump.addEventListener('click', () => {
   }
   log.scrollTo({ top: log.scrollHeight, behavior: 'smooth' });
 });
-addEventListener('resize', jumpState);
+addEventListener('resize', () => {
+  jumpState();
+  if (!jump.hidden) positionJump();
+});
 // Pictures loading, fonts swapping in and card buttons all grow the thread after it is drawn.
 const grow = new ResizeObserver(() => { if (pinned) log.scrollTop = log.scrollHeight; });
 grow.observe(thread);
@@ -98,6 +122,7 @@ function phrase(name, n) {
   if (name === 'mcp__seimei__peek') return n === 1 ? 'looked in on a shikigami' : `looked in on shikigami ${n} times`;
   if (name === 'mcp__seimei__message') return n === 1 ? 'messaged a shikigami' : `sent ${n} shikigami messages`;
   if (name === 'mcp__seimei__stop') return 'stopped a shikigami';
+  if (name === 'mcp__seimei__archive') return n === 1 ? 'archived a shikigami' : `archived ${n} shikigami`;
   if (name === 'mcp__seimei__show_image') return n === 1 ? 'showed you an image' : `showed you ${n} images`;
   if (name === 'mcp__seimei__send_file') return n === 1 ? 'sent you a file' : `sent you ${n} files`;
   if (name === 'mcp__seimei__browser_tabs') return 'looked at your tabs';
@@ -144,6 +169,14 @@ class Activity {
     this.node = el('div', 'activity');
     this.chip = el('button', 'chip sl');
     this.chip.type = 'button';
+    this.lead = null;
+    this.leadKey = null;
+    this.lbl = el('span');
+    this.clockEl = el('span', 'clock');
+    this.clockEl.hidden = true;
+    this.chev = svg(ICON.down);
+    this.chev.classList.add('chev');
+    this.chip.append(this.lbl, this.clockEl, this.chev);
     this.calls = el('div', 'calls');
     this.calls.hidden = true;
     this.node.append(this.chip, this.calls);
@@ -152,6 +185,7 @@ class Activity {
     this.running = 0;
     this.failed = 0;
     this.first = null;
+    this.thoughts = 0;
     this.chip.addEventListener('click', () => {
       this.calls.hidden = !this.calls.hidden;
       this.node.classList.toggle('open', !this.calls.hidden);
@@ -164,12 +198,35 @@ class Activity {
     const row = el('button', 'call sl run');
     row.type = 'button';
     row.append(el('b', null, ev.name.startsWith('mcp__') ? ev.name.split('__').pop() : ev.name), el('span', null, ev.summary));
+    const detail = el('div', 'call-detail');
+    detail.hidden = true;
+    let cmd = null;
+    if (ev.command) {
+      cmd = el('pre', 'cmd-full', `$ ${ev.command}`);
+      detail.append(cmd);
+    }
     const out = el('pre', 'out');
     out.hidden = true;
-    row.addEventListener('click', () => { if (out.textContent) out.hidden = !out.hidden; });
-    this.calls.append(row, out);
-    this.rows.set(ev.tool_id, { row, out, name: ev.name });
+    detail.append(out);
+    row.addEventListener('click', () => {
+      if (cmd || !out.hidden) {
+        detail.hidden = !detail.hidden;
+        row.classList.toggle('open', !detail.hidden);
+      }
+    });
+    this.calls.append(row, detail);
+    this.rows.set(ev.tool_id, { row, detail, cmd, out, name: ev.name });
     this.running++;
+    this.label();
+  }
+
+  addThought(text) {
+    this.thoughts++;
+    const row = el('button', 'thought-row sl');
+    row.type = 'button';
+    row.append(svg(ICONS.Think, 16), el('span', null, text));
+    row.addEventListener('click', () => row.classList.toggle('open'));
+    this.calls.append(row);
     this.label();
   }
 
@@ -215,40 +272,54 @@ class Activity {
     if (!r || !r.row.classList.contains('run')) return;
     r.row.classList.remove('run');
     r.row.classList.toggle('err', ev.error);
-    r.out.textContent = ev.text || 'No output';
+    const text = ev.text || '';
+    if (text || !r.cmd) {
+      r.out.textContent = text || 'No output';
+      r.out.hidden = false;
+    }
     this.running--;
     if (ev.error) this.failed++;
     this.label();
   }
 
   label() {
-    // The call under way reads in the present, live box or not yet
-    const now = this.live_ ? this.liveName : [...this.rows.values()].reverse().find((r) => r.row.classList.contains('run'))?.name;
-    const counts = new Map(this.counts);
-    if (now) counts.set(now, counts.get(now) - 1);
-    const parts = [...counts].filter(([, n]) => n > 0).map(([name, n]) => phrase(name, n));
-    if (now) parts.push(`${doing(now)}…`);
-    const text = parts.join(', ') + (this.failed ? ` · ${this.failed} failed` : '');
+    const thoughtOnly = this.counts.size === 0;
+    this.node.classList.toggle('thought-only', thoughtOnly);
+    let text;
+    if (thoughtOnly) {
+      text = 'Thought';
+    } else {
+      // The call under way reads in the present, live box or not yet
+      const now = this.live_ ? this.liveName : [...this.rows.values()].reverse().find((r) => r.row.classList.contains('run'))?.name;
+      const counts = new Map(this.counts);
+      if (now) counts.set(now, counts.get(now) - 1);
+      const parts = [...counts].filter(([, n]) => n > 0).map(([name, n]) => phrase(name, n));
+      if (now) parts.push(`${doing(now)}…`);
+      text = parts.join(', ') + (this.failed ? `, ${this.failed} failed` : '');
+    }
     // A failure shows on the collapsed chip too, not only in its row.
     this.chip.classList.toggle('err', this.failed > 0);
-    const chev = svg(ICON.chev);
-    chev.classList.add('chev');
-    this.clock = this.live_ ? el('span', 'clock') : null;
-    this.chip.replaceChildren(
-      this.running ? loader('bare small') : svg(iconFor(this.first)),
-      el('span', null, text.charAt(0).toUpperCase() + text.slice(1)),
-      ...(this.clock ? [this.clock] : []),
-      chev,
-    );
+    const nextKey = this.running ? 'run' : (thoughtOnly ? 'think' : iconFor(this.first));
+    if (nextKey !== this.leadKey) {
+      const nextLead = this.running ? loader('bare small') : svg(thoughtOnly ? ICONS.Think : iconFor(this.first));
+      if (this.lead) this.lead.replaceWith(nextLead);
+      else this.chip.prepend(nextLead);
+      this.lead = nextLead;
+      this.leadKey = nextKey;
+    }
+    this.lbl.textContent = text.charAt(0).toUpperCase() + text.slice(1);
+    this.clock = this.live_ ? this.clockEl : null;
+    this.clockEl.hidden = !this.live_;
     this.tick();
   }
 }
 
 // ---------- cards ----------
 
-export const loader = (cls = '') => {
+export const loader = (cls = '', color = null) => {
   const l = el('span', `loader ${cls}`.trim());
   l.append(el('i'));
+  if (color) tintLoader(l, color);
   return l;
 };
 
@@ -256,9 +327,29 @@ export const loader = (cls = '') => {
 const ASK = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1';
 const CHEV = 'M9.5 6l6 6-6 6';
 // The model as its product name ("opus" as "Opus"), then the effort
-const model = (ev) => [ev.model && cap(ev.model), ev.effort].filter(Boolean).join(' · ');
+const model = (ev) => [ev.model && humanModel(ev.model), ev.effort && humanEffort(ev.effort)].filter(Boolean).join(', ');
 const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 const oneSentence = (t) => (t || '').trim().split(/(?<=[.!?])\s/)[0].replace(/\.$/, '');
+
+// A chart or formula's kind and source, the same before and after it is drawn.
+const drawnKey = (n) => `${n.classList[0]} ${n.tagName} ${n.dataset.src ?? n.textContent}`;
+
+// Markdown into [node], with its charts and maths drawn; [live] is a reply still streaming.
+// Charts and formulas already drawn in [node] stay where the new text has them unchanged: a streaming reply redraws every frame.
+function rich(node, text, live = false) {
+  const drawn = new Map([...node.querySelectorAll('.chart.drawn, .tex[data-src]')].map((n) => [drawnKey(n), n]));
+  node.innerHTML = md(text, live);
+  if (drawn.size) {
+    for (const n of node.querySelectorAll('.chart[data-src], .tex')) {
+      const key = drawnKey(n);
+      if (!drawn.has(key)) continue;
+      n.replaceWith(drawn.get(key));
+      drawn.delete(key);
+    }
+  }
+  drawCharts(node);
+  drawMaths(node);
+}
 
 // A quiet line naming a shikigami, one tap from its page: what seimei's own sentence above didn't say.
 function evline(ev, cls, ...parts) {
@@ -294,7 +385,7 @@ function workerCard(ev) {
     report.append(evline(ev, '', name, ' finished'));
     if (ev.text) {
       const body = el('div', 'rbody');
-      body.innerHTML = md(ev.text);
+      rich(body, ev.text);
       report.append(body);
       clipWatch.observe(body);
     }
@@ -321,12 +412,13 @@ function workerCard(ev) {
   card.append(head);
   if (ev.text) {
     const body = el('div', 'body');
-    body.innerHTML = md(ev.text);
+    rich(body, ev.text);
     card.append(body);
     clipWatch.observe(body);
   }
   const foot = el('div', 'foot');
-  const open = el('button', 'btn tonal sl morph', `Open ${ev.name}`);
+  const open = el('button', 'btn tonal sl morph', 'Open');
+  open.setAttribute('aria-label', `Open ${ev.name}`);
   const answer = el('button', 'btn filled sl morph', 'Answer');
   open.type = answer.type = 'button';
   answer.dataset.answer = '1';
@@ -338,10 +430,14 @@ function workerCard(ev) {
 // Long card bodies get "Show more", right under the text (above a question's buttons).
 // Watched while the card lives: a card drawn on a hidden tab has no size yet, and a new text size can clip a body or free it.
 const clipWatch = new ResizeObserver((entries) => {
+  // Batch layout reads before DOM writes so a burst of cards does not thrash layout.
+  const updates = [];
   for (const { target: body } of entries) {
     const card = body.parentElement;
-    if (!body.clientHeight || card.classList.contains('open')) continue;
-    const clipped = body.scrollHeight > body.clientHeight + 4;
+    if (!card || !body.clientHeight || card.classList.contains('open')) continue;
+    updates.push([card, body, body.scrollHeight > body.clientHeight + 4]);
+  }
+  for (const [card, body, clipped] of updates) {
     card.classList.toggle('clipped', clipped);
     let more = card.querySelector(':scope > .more');
     if (clipped && !more) {
@@ -366,6 +462,7 @@ const PEN = 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4';
 const OUTCOME = { approved: 'Allowed', denied: 'Denied', restart: 'Canceled by a restart', cancelled: 'Canceled' };
 const ALLOW = 'M5 12.5l4.5 4.5L19 7.5';
 const ASKS = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1';
+const KEY = 'M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0 1 14.5 3.5zM16.5 7.5h.01';
 
 const SUB = { desktop: 'a desktop action', computer: 'a computer action' };
 
@@ -375,7 +472,7 @@ function approvalSub(ev) {
   if (ev.action !== 'command') return SUB[ev.action] || '';
   const words = new Set((ev.detail || '').split(/[\s'"=]+/));
   const s = (S.sessions || []).find((x) => x.name && words.has(x.name));
-  return s ? `session ${s.name}${s.project ? ` · ${s.project}` : ''}` : '';
+  return s ? `session ${s.name}${s.project ? ` (${s.project})` : ''}` : '';
 }
 
 // An edit's detail: the path, a blank line, then a diff (- and + lines) or the new file.
@@ -396,16 +493,93 @@ function choice(o) {
   b.type = 'button';
   if (o.kind === 'rule' && o.rule) {
     b.append(o.label.startsWith('Always') ? 'Always allow ' : 'Allow ', el('code', null, o.rule), ' ', el('small', null, o.where || ''));
-    if (o.broad) b.append(' ', el('small', 'warn', '· runs any code'));
+    if (o.broad) b.append(' ', el('small', 'warn', 'runs any code'));
+  } else if (o.kind === 'choice') {
+    b.append(el('b', null, o.label));
+    if (o.sub) b.append(el('small', null, o.sub));
   } else if (o.where && o.label.endsWith(o.where)) {
     b.append(o.label.slice(0, -o.where.length).trim(), ' ', el('small', null, o.where));
   } else b.textContent = o.label;
-  // A question's option may explain itself
-  if (o.kind === 'choice' && o.sub) b.append(' ', el('small', null, o.sub));
   return b;
 }
 
+// A secret card: the value goes in its own POST, never in the chat; Refuse denies the card.
+function secretCard(ev) {
+  const s = ev.secret || {};
+  const card = el('div', 'wcard approval secret');
+  card.dataset.name = s.name || '';
+  const badge = el('span', 'badge');
+  badge.append(svg(KEY, 18));
+  const title = el('div', 'title');
+  title.append(el('b', null, `${ev.who} asks for a secret`), el('span', 'sub', s.name ? `saved as ${s.name}` : ''));
+  const head = el('div', 'head');
+  head.append(badge, title);
+  const body = el('div', 'body task');
+  body.append(el('b', null, s.label || ''), el('p', null, s.reason || ''));
+  // Typed here, the value is not spoken. A new password to the browser, and the password managers' own opt-outs:
+  // none fills the seimei login into it, and none offers to save it.
+  const field = el(s.multiline ? 'textarea' : 'input', 'secret-value');
+  if (s.multiline) field.rows = 4;
+  else field.type = 'password';
+  field.autocomplete = 'new-password';
+  for (const [k, v] of [['data-1p-ignore', ''], ['data-lpignore', 'true'], ['data-bwignore', ''], ['data-form-type', 'other']]) field.setAttribute(k, v);
+  field.spellcheck = false;
+  field.setAttribute('autocapitalize', 'off');
+  field.setAttribute('aria-label', s.label || 'Secret');
+  field.placeholder = s.multiline ? 'Paste it here' : 'Type or paste it here';
+  const err = el('p', 'err');
+  err.hidden = true;
+  const box = el('div', 'secret-box');
+  // The warning sits by the field, never below a long reason's scroll.
+  if (s.replaces) box.append(el('p', 'warn', `It replaces the secret given before as ${s.name}.`));
+  box.append(field, el('small', null, 'It goes to a file your agents use by path, never to the chat'), err);
+  const foot = el('div', 'foot');
+  const refuse = el('button', 'btn tonal sl morph', 'Refuse');
+  const give = el('button', 'btn filled sl morph');
+  give.append(svg(ALLOW, 20), 'Give');
+  refuse.type = give.type = 'button';
+  give.disabled = true;
+  foot.append(el('span', 'left'), refuse, give);
+  card.append(head, body, box, foot);
+  const buttons = [refuse, give];
+  const busy = (on) => buttons.forEach((b) => { b.disabled = on || (b === give && !field.value.trim()); });
+  field.addEventListener('input', () => { err.hidden = true; busy(false); });
+  const send = async (url, body, what) => {
+    busy(true);
+    try {
+      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (r.status === 401) return toLogin();
+      // Saved: the page lets go of it at once, so nothing is left to save when the field goes.
+      if (r.ok) field.value = '';
+      // 409: answered elsewhere, or it expired; the event stream settles the card.
+      if (r.ok || r.status === 409) return;
+      const said = await r.json().catch(() => ({}));
+      if (said.error) {
+        err.textContent = said.error;
+        err.hidden = false;
+      } else snack(`Couldn't ${what}`);
+    } catch {
+      snack(`Couldn't ${what}`);
+    }
+    busy(false);
+  };
+  give.addEventListener('click', () => field.value.trim() && send(`api/approvals/${ev.aid}/secret`, { value: field.value }, 'send it'));
+  refuse.addEventListener('click', () => send(`api/approvals/${ev.aid}`, { decision: 'deny' }, 'send your answer'));
+  // Enter gives a one-line value; a key of many lines takes its line breaks.
+  field.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !s.multiline && !e.isComposing) {
+      e.preventDefault();
+      give.click();
+    }
+  });
+  card.expires = ev.expires || 0;
+  approvals.set(ev.aid, card);
+  if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid));
+  return card;
+}
+
 function approvalCard(ev) {
+  if (ev.action === 'secret') return secretCard(ev);
   const perm = Array.isArray(ev.options);
   // seimei's AskUserQuestion: the options are the answers, the note writes one, Skip leaves it
   const question = ev.action === 'question';
@@ -424,7 +598,7 @@ function approvalCard(ev) {
   if (perm && ev.action === 'edit') body = diffBody(ev.detail);
   else if (perm && ev.action === 'plan') {
     body = el('div', 'body plan');
-    body.innerHTML = md(ev.detail || '');
+    rich(body, ev.detail || '');
   } else body = el('div', `body ${question ? 'task' : 'cmd'}`, ev.detail);
   card.append(head, body);
 
@@ -518,7 +692,9 @@ function settle(done) {
   if (!card) return;
   const outcome = done.outcome;
   card.classList.add('settled', outcome);
-  card.querySelectorAll('.foot, .choices, textarea.note').forEach((n) => n !== card.querySelector('.foot') && n.remove());
+  // A secret field is emptied before it goes: a password field that leaves with text in it reads as a login to save.
+  card.querySelectorAll('.secret-value').forEach((f) => { f.value = ''; });
+  card.querySelectorAll('.foot, .choices, textarea.note, .secret-box').forEach((n) => n !== card.querySelector('.foot') && n.remove());
   const foot = card.querySelector('.foot');
   foot.hidden = false;
   const had = card.contains(document.activeElement);
@@ -535,6 +711,9 @@ function settle(done) {
       denied: done.by === 'chat' ? 'You answered in the chat' : 'Skipped' }[outcome] || text;
     // Answered, it is the question and its answer: no header, no warm card
     card.querySelector('.head')?.remove();
+  }
+  if (card.classList.contains('secret')) {
+    text = { approved: `Given, saved as ${card.dataset.name}`, denied: 'Refused', expired: 'No answer in time, not given' }[outcome] || text;
   }
   const left = foot.querySelector('.left');
   left.textContent = text;
@@ -584,8 +763,8 @@ export function fileChip(f, t, from = null) {
   const ic = el('span', 'ic');
   ic.append(svg(fileIcon(f.kind), 20));
   const txt = el('span', 'txt');
-  const what = from ? `${from} · ${size(f.size)}` : `${size(f.size)} · ${KIND_LABEL[f.kind] || 'File'}`;
-  txt.append(el('b', null, f.name), el('small', null, expired ? 'Expired' : what));
+  const what = from ? `${from}, ${size(f.size)}` : `${size(f.size)} ${KIND_LABEL[f.kind] || 'File'}`;
+  txt.append(el('b', null, f.name), el('small', null, expired ? `${what} (Expired)` : what));
   a.append(ic, txt);
   if (!expired) a.append(svg('M12 4v11M7 10.5l5 5 5-5M5 20h14', 18));
   return a;
@@ -607,7 +786,7 @@ function sentFile(ev) {
 
 function message(ev) {
   const node = el('div', `msg ${ev.type}`);
-  if (ev.type === 'assistant') node.innerHTML = md(ev.text);
+  if (ev.type === 'assistant') rich(node, ev.text);
   else {
     if (ev.quote) node.append(anchor(ev.quote, ev.quote_id, ev.quote_lane || 't'));
     if (ev.images?.length) {
@@ -639,17 +818,17 @@ function shown(ev) {
 function limitText(ev) {
   const name = { five_hour: '5-hour', seven_day: 'Weekly' }[ev.window] || ev.window;
   // A warning comes when usage runs ahead of pace for the window, at any level, so it says how much is used.
-  const used = typeof ev.utilization === 'number' ? `${(ev.utilization * 100).toFixed(2)}% used, ` : '';
+  const used = typeof ev.utilization === 'number' ? `${fmtPct(ev.utilization)} used, ` : '';
   const what =
     ev.status === 'rejected' ? 'limit reached' : ev.status === 'allowed' ? 'limit cleared' : `${used}ahead of pace`;
-  return `${name} ${what}${ev.resets_at && ev.status !== 'allowed' ? `, resets ${resets(ev.resets_at)}` : ''}`;
+  return `${name} ${what}${ev.resets_at && ev.status !== 'allowed' ? `. Resets ${resets(ev.resets_at)}` : ''}`;
 }
 
-// "16:00" today, "thu 16:00" on another day.
+// "8:32 PM" today, "Tue 8:32 PM" on another day.
 function resets(t) {
   const d = new Date(t * 1000);
   if (d.toDateString() === new Date().toDateString()) return clock(t);
-  return `${d.toLocaleDateString('en', { weekday: 'short' }).toLowerCase()} ${clock(t)}`;
+  return `${d.toLocaleDateString('en', { weekday: 'short' })} ${clock(t)}`;
 }
 
 // A system line repeated within this many seconds counts up on the first one instead of showing again.
@@ -752,8 +931,12 @@ export class Renderer {
   }
 
   trig(ev) {
-    if (ev.why && ev.why === this.said) return;
-    this.put(el('div', 'trig', ev.why ? `after ${ev.why}` : 'on its own'));
+    const label = foldLabel(ev);
+    if (ev.why && (ev.why === this.said || ev.why === label)) return;
+    const text = ev.why ? `after ${ev.why}` : 'on its own';
+    const prev = this.before ? this.before.previousElementSibling : this.target.lastElementChild;
+    if (prev?.classList.contains('trig') && prev.textContent === text) return;
+    this.put(el('div', 'trig', text));
   }
 
   daily(ev) {
@@ -862,30 +1045,18 @@ export class Renderer {
       this.tools.get(ev.tool_id)?.result(ev);
       return;
     }
+    // Thinking and short updates fold inside the activity drawer chronologically between tool calls.
+    if (ev.type === 'update' || ev.type === 'reasoning') {
+      const text = (ev.text || '').trim();
+      if (!text) return;
+      if (!this.activity) {
+        this.activity = new Activity();
+        this.put(this.activity.node);
+      }
+      this.activity.addThought(text);
+      return;
+    }
     this.activity = null;
-    // The agent's short update between tool calls: it ends the tool group before it, as in the terminal.
-    if (ev.type === 'update') {
-      this.put(el('div', 'msg update', ev.text));
-      return;
-    }
-    // The model's reasoning (dsh records it): a chip like the tool activity one, folded until tapped.
-    if (ev.type === 'reasoning') {
-      const node = el('div', 'activity');
-      const chip = el('button', 'chip sl');
-      chip.type = 'button';
-      const chev = svg(ICON.chev);
-      chev.classList.add('chev');
-      chip.append(svg(ICONS.Think), el('span', null, 'Thought'), chev);
-      const body = el('div', 'calls thought', ev.text);
-      body.hidden = true;
-      chip.addEventListener('click', () => {
-        body.hidden = !body.hidden;
-        node.classList.toggle('open', !body.hidden);
-      });
-      node.append(chip, body);
-      this.put(node);
-      return;
-    }
     // A voice call flows into the chat like typed messages, with a voice mark: no card, no summary.
     if (ev.type === 'voice_end' || ev.type === 'voice_summary') return;
     // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
@@ -932,7 +1103,10 @@ export class Renderer {
       }
       const node = workerCard(ev);
       if (!node) return;
-      node.dataset.said = foldLabel(ev);
+      const saidLabel = foldLabel(ev);
+      node.dataset.said = saidLabel;
+      const prev = this.before ? this.before.previousElementSibling : this.target.lastElementChild;
+      if (saidLabel && prev?.classList.contains('trig') && prev.textContent === `after ${saidLabel}`) prev.remove();
       const card = this.put(node);
       if (ev.event === 'asking') this.asks.set(ev.worker, card);
       if (VERB[ev.event]) replyable(card, ev, `${ev.name} ${VERB[ev.event]}: ${firstLine(ev.text)}`);
@@ -961,6 +1135,44 @@ function route(ev, chat = main, t = trail) {
 
 // ---------- live state ----------
 
+let lastComposer = '';
+let stopping = false;
+let stopTimer = 0;
+
+function clearStopping() {
+  stopping = false;
+  clearTimeout(stopTimer);
+  stopTimer = 0;
+}
+
+export function updateComposer() {
+  if (!S.session.busy && stopping) clearStopping();
+  const typing = input.value.trim() !== '' || attachments.length > 0;
+  const stop = !!(S.session.busy && !typing);
+  // An empty composer offers a voice call in place of a send that could not send.
+  const talk = !!(S.voice && !typing && !stop);
+  const send = !stop && !talk;
+  const key = `${typing}:${stop}:${talk}:${send}:${stopping}`;
+  if (key === lastComposer) return;
+  lastComposer = key;
+  stopBtn.hidden = !stop;
+  stopBtn.disabled = stopping;
+  stopBtn.classList.toggle('stopping', stopping);
+  stopBtn.setAttribute('aria-label', stopping ? 'Stopping' : 'Stop');
+  talkBtn.hidden = !talk;
+  sendBtn.hidden = !send;
+  sendBtn.disabled = !typing;
+}
+
+function syncWorking() {
+  const waiting = waitingApprovals().length > 0;
+  const liveHere = !!(live && live.parentNode === (S.lane === 't' ? traj : thread));
+  const hide = !(S.online && S.session.busy && !liveHere) || waiting;
+  if (working.hidden === hide) return;
+  working.hidden = hide;
+  if (!hide && S.lane !== 'k' && following()) requestAnimationFrame(toBottom);
+}
+
 export function render() {
   const s = !S.online ? (S.awaySince ? 'away' : 'connecting')
     : !S.session.connected ? 'starting'
@@ -973,36 +1185,43 @@ export function render() {
   if (away && $('away').hidden) requestAnimationFrame(toBottom);
   $('away').hidden = !away;
   if (S.awaySince) $('away-since').textContent = `Since ${clock(S.awaySince / 1000)}. Reconnects on its own.`;
-  working.hidden = !(S.online && S.session.busy && !live) || s === 'waiting';
-  const typing = input.value.trim() !== '' || attachments.length > 0;
-  stopBtn.hidden = !(S.session.busy && !typing);
-  // An empty composer offers a voice call in place of a send that could not send.
-  talkBtn.hidden = !(S.voice && !typing && stopBtn.hidden);
-  sendBtn.hidden = !stopBtn.hidden || !talkBtn.hidden;
-  sendBtn.disabled = !typing;
+  syncWorking();
+  updateComposer();
   hooks.chrome();
 }
 
 export function clearLive() {
+  if (frame) {
+    cancelAnimationFrame(frame);
+    frame = 0;
+  }
+  stickLive = false;
   live?.remove();
   live = null;
   liveText = '';
 }
 
 let frame = 0;
+let stickLive = false;
 // Streaming text of the running turn, in the lane the turn belongs to.
 export function onDelta(text, lane) {
-  const stick = nearBottom();
-  if (!live) {
-    live = el('div', 'msg assistant live');
-    (lane === 't' ? traj : thread).append(live);
-    render();
-  }
   liveText += text;
+  if (!live) {
+    stickLive = nearBottom();
+    live = el('div', 'msg assistant live');
+    live.hidden = lane !== (S.lane === 't' ? 't' : 'c');
+    live.innerHTML = md(liveText);
+    (lane === 't' ? traj : thread).append(live);
+    syncWorking();
+    if (stickLive) toBottom();
+    return;
+  }
   if (!frame) {
     frame = requestAnimationFrame(() => {
       frame = 0;
-      if (live) live.innerHTML = md(liveText);
+      const stick = stickLive || nearBottom();
+      stickLive = false;
+      if (live) rich(live, liveText, true);
       if (stick) toBottom();
     });
   }
@@ -1068,7 +1287,7 @@ function slideOut(node, was, dir) {
   log.append(frame);
   leave(frame, `translateX(${-dir * 25}%)`).finished.finally(() => frame.remove());
   // Shared axis: the old lane is gone in the first third, the new one fades in after it, so the two never mix.
-  frame.animate([{ opacity: 1 }, { opacity: 0, offset: 0.35 }, { opacity: 0 }], { duration: 200, fill: 'forwards' });
+  if (!reduced()) frame.animate([{ opacity: 1 }, { opacity: 0, offset: 0.35 }, { opacity: 0 }], { duration: 200, fill: 'forwards' });
 }
 
 export function showLane(lane, goto = null) {
@@ -1091,6 +1310,7 @@ export function showLane(lane, goto = null) {
     if (lane === 'k') renderTasks();
     if (live && live.parentNode !== (lane === 't' ? traj : thread)) live.hidden = true;
     else if (live) live.hidden = false;
+    syncWorking();
     hello();
     if (scrolls[lane] === null) toBottom();
     else {
@@ -1101,16 +1321,10 @@ export function showLane(lane, goto = null) {
     slideOut(out, was, dir);
     const into = { c: thread, t: traj, k: $('tasks') }[lane];
     enter(into, `translateX(${dir * 25}%)`);
-    into.animate([{ opacity: 0 }, { opacity: 0, offset: 0.25 }, { opacity: 1 }], { duration: 300 });
+    if (!reduced()) into.animate([{ opacity: 0 }, { opacity: 0, offset: 0.25 }, { opacity: 1 }], { duration: 300 });
+    hooks.lift?.();
   }
-  const node = goto && (lane === 't' ? traj : thread).querySelector(`[data-id="${goto}"]`);
-  if (node) {
-    node.scrollIntoView({ block: 'center' });
-    pinned = nearBottom();
-    node.classList.remove('flash');
-    void node.offsetWidth;
-    node.classList.add('flash');
-  }
+  if (goto && flash(lane === 't' ? traj : thread, goto)) pinned = nearBottom();
 }
 $('lt-chat').addEventListener('click', () => showLane('c'));
 $('lt-traj').addEventListener('click', () => showLane('t'));
@@ -1119,6 +1333,7 @@ $('lt-tasks').addEventListener('click', () => showLane('k'));
 // ---------- history ----------
 
 let firstId = null;
+let loadingOlder = false;
 
 export function loadHistory(r) {
   r.events.forEach((ev) => route(ev));
@@ -1128,33 +1343,84 @@ export function loadHistory(r) {
   toBottom();
 }
 
-async function loadOlder() {
-  older.disabled = true;
-  const r = await fetch(`api/history?before=${firstId}&limit=200`).then((x) => x.json()).catch(() => null);
-  older.disabled = false;
-  if (!r || !r.events.length) return;
-  const height = log.scrollHeight;
-  const anchor = older.nextSibling;
-  const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
-  const page = new Renderer(thread, anchor, { asks });
-  const pageT = new Renderer(traj, anchorT, { lane: 't', asks });
-  r.events.forEach((ev) => route(ev, page, pageT));
-  // Drop the day chip that now repeats right after the inserted page.
-  for (const a of [anchor, anchorT]) {
-    if (a?.classList?.contains('day') && a.textContent === dayLabel(r.events.at(-1).t)) a.remove();
+async function loadOlder(limit = 200) {
+  if (loadingOlder || !firstId) return;
+  loadingOlder = true;
+  older.disabled = olderT.disabled = true;
+  try {
+    const r = await fetch(`api/history?before=${firstId}&limit=${limit}`).then((x) => x.json()).catch(() => null);
+    if (!r || !r.events.length) return;
+    const height = log.scrollHeight;
+    const anchor = older.nextSibling;
+    const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
+    const page = new Renderer(thread, anchor, { asks });
+    const pageT = new Renderer(traj, anchorT, { lane: 't', asks });
+    r.events.forEach((ev) => route(ev, page, pageT));
+    // Drop the day chip that now repeats right after the inserted page.
+    for (const a of [anchor, anchorT]) {
+      if (a?.classList?.contains('day') && a.textContent === dayLabel(r.events.at(-1).t)) a.remove();
+    }
+    firstId = r.events[0].id;
+    older.hidden = olderT.hidden = firstId <= 1;
+    log.scrollTop += log.scrollHeight - height;
+  } finally {
+    loadingOlder = false;
+    older.disabled = olderT.disabled = false;
   }
-  firstId = r.events[0].id;
-  older.hidden = olderT.hidden = firstId <= 1;
-  log.scrollTop += log.scrollHeight - height;
 }
-older.addEventListener('click', loadOlder);
-olderT.addEventListener('click', loadOlder);
+older.addEventListener('click', () => loadOlder());
+olderT.addEventListener('click', () => loadOlder());
+
+// A search hit in the chat (search.js): earlier pages load until its message is in, then its lane shows it.
+export async function goToEvent(lane, id) {
+  while (firstId > id) {
+    const was = firstId;
+    await loadOlder(Math.min(firstId - id + 20, 1000));
+    if (firstId === was) break;
+  }
+  showLane(lane, id);
+}
 
 // ---------- composer ----------
 
+let baseInputH = 0;
+let lastInputH = 0;
+let lastInputLen = 0;
 export function autosize() {
-  input.style.height = 'auto';
-  input.style.height = `${Math.min(input.scrollHeight, 168)}px`;
+  const len = input.value.length;
+  if (!len) {
+    lastInputLen = 0;
+    if (input.style.height) {
+      input.style.height = '';
+      lastInputH = baseInputH || input.offsetHeight;
+      if (pinned) log.scrollTop = log.scrollHeight;
+      if (!jump.hidden) positionJump();
+    }
+    return;
+  }
+  if (!input.offsetHeight) return;
+  if (!baseInputH) baseInputH = input.offsetHeight;
+  if (!lastInputH) lastInputH = input.offsetHeight;
+  let next = lastInputH;
+  if (input.scrollHeight > lastInputH) {
+    next = Math.min(input.scrollHeight, 168);
+  } else if (len <= lastInputLen && lastInputH > baseInputH) {
+    // Lock the wrapper's height during shrink measurement so #log never clamps scrollTop.
+    const field = input.parentElement;
+    const lock = field ? field.offsetHeight : 0;
+    if (field && lock) field.style.minHeight = `${lock}px`;
+    input.style.height = 'auto';
+    next = Math.max(baseInputH, Math.min(input.scrollHeight, 168));
+    input.style.height = `${next}px`;
+    if (field) field.style.minHeight = '';
+  }
+  lastInputLen = len;
+  if (next !== lastInputH) {
+    input.style.height = `${next}px`;
+    lastInputH = next;
+    if (pinned) log.scrollTop = log.scrollHeight;
+    if (!jump.hidden) positionJump();
+  }
 }
 
 // The draft survives reloads; it lives only in this browser.
@@ -1254,14 +1520,32 @@ async function deliver(text, sending, reply = null) {
   }
 }
 
-input.addEventListener('input', () => { autosize(); render(); saveDraft(); });
+input.addEventListener('input', () => { autosize(); updateComposer(); saveDraft(); });
 input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && finePointer) {
     e.preventDefault();
     $('composer').requestSubmit();
   }
 });
-stopBtn.addEventListener('click', () => post('api/interrupt', {}).catch(() => {}));
+stopBtn.addEventListener('click', async () => {
+  if (stopping || !S.session.busy) return;
+  stopping = true;
+  updateComposer();
+  // Re-enable after a short fallback so the user can retry if the turn stays busy.
+  stopTimer = setTimeout(() => {
+    if (!stopping) return;
+    clearStopping();
+    updateComposer();
+  }, 3000);
+  try {
+    await post('api/interrupt', {});
+  } catch {
+    if (!stopping) return;
+    clearStopping();
+    updateComposer();
+    snack("Couldn't stop right now");
+  }
+});
 
 // ---------- images ----------
 
@@ -1356,7 +1640,9 @@ function renderAttachments() {
     box.append(item);
   });
   box.hidden = attachments.length === 0;
-  render();
+  updateComposer();
+  if (pinned) log.scrollTop = log.scrollHeight;
+  if (!jump.hidden) positionJump();
 }
 
 $('attach').addEventListener('click', () => $('file').click());
@@ -1420,7 +1706,7 @@ function askOnSide(id) {
 }
 
 // A long press (or a right click) on something answerable: Reply, Ask on the side for seimei's own words, Copy.
-const COPY = 'M10 8h8.5A1.5 1.5 0 0 1 20 9.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 8 18.5V10a2 2 0 0 1 2-2zM16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8';
+export const COPY = 'M10 8h8.5A1.5 1.5 0 0 1 20 9.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 8 18.5V10a2 2 0 0 1 2-2zM16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8';
 function msgMenu(id) {
   const q = quotable.get(id) || { text: said.get(id) || '' };
   const opt = (icon, label, run) => {
