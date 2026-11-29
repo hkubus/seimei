@@ -80,6 +80,7 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 Notes on the keys:
 
 - `origin` is behind HTTPS, see [reach.md](reach.md). It is also the passkey domain, and the only Host served besides localhost.
+- A webhook watch rule's sender calls `<origin>/hooks/<id>`, so the origin must reach the internet, as a Cloudflare tunnel does. Tailscale serve reaches only the tailnet.
 - `web = false` still runs the plugins, the GPU queue among them.
 - `[dispatcher] name` is `seimei-dev` with `--dev`.
 - `compact_window` is 80% of `[models] context` when that is less than 400000.

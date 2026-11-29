@@ -1,21 +1,35 @@
 # Security model
 
-Only a logged-in browser or a paired phone reaches seimei, and its agents run as the user under their harness's own permissions. In bypass mode the cards limit mistakes, not a determined agent.
+Only a logged-in browser or a paired phone reaches seimei, besides webhook senders that hold their rule's secret, and its agents run as the user under their harness's own permissions. In bypass mode the cards limit mistakes, not a determined agent.
 
 ## Who can reach seimei
 
-seimei listens on 127.0.0.1 only, and serves only the Host names of its configured origin and localhost. Every route needs a session, except the login routes, the first-run check, the push stream and the page's service worker.
+seimei listens on 127.0.0.1 only, and serves only the Host names of its configured origin and localhost. Every route needs a session, except the login routes, the first-run check, the push stream, the page's service worker and webhook deliveries.
 
 The service worker is `/sw.js`, and it holds no data. There are two kinds of session:
 
 - **Browsers:** a 30-day `__Host-` cookie after the password or a passkey. The cookie is Lax, HttpOnly and Secure.
 - **Phones:** a 12-hour bearer token after the phone signs a challenge with a key in its keystore. The fingerprint unlocks the key, and the token lives only in the app's memory.
 
-POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB.
+POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB. A webhook delivery needs neither: it carries its own proof and reads at most 256 KB.
 
 - **Password:** scrypt with N=2^17, r=8 and p=1, checked one at a time. After 5 failures a global lockout starts, doubling up to 15 minutes. Passkeys and phones are not throttled, so a guesser cannot lock the owner out.
 - **New passkeys and phones:** adding one needs a browser login from the last 10 minutes, and a phone session cannot add either. Each addition sends an urgent push that names the device.
 - **Recovery:** `seimei lockdown` on the server ends every session, removes every passkey and unpairs every phone. `seimei passwd` ends every session too.
+
+### Webhooks
+
+A webhook watch rule opens `POST /hooks/<id>` to anyone on the internet, and a delivery counts only with that rule's secret.
+
+- **Adding one:** the dispatcher's watch tool raises a card first, whatever the permission mode. The card shows the rule's run command first and whole, then its proof, its ping title and its note. The secret goes to `hooks.json`, one of the denied paths, and shows only on the Watches page of the web page and the app, never to the dispatcher.
+- **Signature rules:** the body's HMAC-SHA256 with the secret, in GitHub's `X-Hub-Signature-256`, Forgejo's `X-Forgejo-Signature` or Gitea's `X-Gitea-Signature`. Other senders use `X-Seimei-Signature: t=<unix time>,v1=<hex>` over `<t>.<body>`, at most 5 minutes off seimei's clock.
+- **Token rules:** the secret in `Authorization: Bearer`, or in `?token=` for senders that cannot set a header. A token in the URL can land in proxy and sender logs, so prefer the header.
+- **Replays:** a delivery id (`X-GitHub-Delivery`, `X-Gitea-Delivery`, `X-Forgejo-Delivery` or `X-Seimei-Delivery`) is kept for 30 days, or the signature when the sender names no id. A delivery that repeats one gets a 200 and is dropped. The look and the keeping are one step, so copies sent at once fire once.
+- The id header is not signed, so a copy sent again under a new id fires again: the rate cap bounds that. An `X-Seimei-Signature` signs its time too, so a copy of one is refused once that time is 5 minutes old. A token rule's delivery without an id has only the rate cap against a replay.
+- **Rate cap:** a rule takes at most 24 deliveries in 24 hours. Past that it answers 429, and the dispatcher hears it once a day. A delivery turned away this way may come again.
+- **Payloads:** the dispatcher hears only the event header and the JSON fields the rule names, 200 characters each, fenced and marked as data from outside. The ping a title sends may show up to 500 characters of them, since it reaches no model. The whole body goes to `watch/<id>-<time>-<random>.body`, mode 600, for a week, and the dispatcher gets its path.
+- **Run commands:** a webhook rule's run command is on its card, and a delivery reaches it only as the body's file in `SEIMEI_BODY` and the event, cut to letters, digits and `_.:-`, in `SEIMEI_EVENT`. One run goes at a time: a delivery while one goes tells the dispatcher instead.
+- Removing the rule removes its secret, and its URL answers 404.
 
 ## What the agents can do
 
@@ -25,7 +39,7 @@ A side thread can only look things up: web search, web fetch, Read, Grep and Glo
 
 ### Denied paths
 
-`[approvals] deny_paths` in [config.md](config.md) lists the paths no agent may read or edit. By default it holds seimei's own secrets in its data folder and the dev server's: `auth.json`, `unlock`, `push-vapid.pem`, `kitty-rc.conf`, `signing/` and `firebase/`.
+`[approvals] deny_paths` in [config.md](config.md) lists the paths no agent may read or edit. By default it holds seimei's own secrets in its data folder and the dev server's: `auth.json`, `unlock`, `push-vapid.pem`, `kitty-rc.conf`, `hooks.json`, `signing/` and `firebase/`.
 
 - seimei turns each path into Claude Code `permissions.deny` rules for Read and Edit. They go into the settings it passes to the dispatcher and to each Claude Code shikigami.
 - These rules stop the file tools, not a Bash command that opens the file.
@@ -36,6 +50,8 @@ A side thread can only look things up: web search, web fetch, Read, Grep and Glo
 Some tools of seimei's ask the user themselves, whatever the permission mode. A card waits for the user's tap on the page or the phone.
 
 - Adopting one of the user's sessions, and handing a shikigami over to the user.
+- Adding a webhook watch rule, which opens a URL to the internet: see [Webhooks](#webhooks).
+- Adding a poll watch rule, or any watch rule with a run command. The card shows each command first and whole, then when it runs, its ping title and its note, and a rule too long to show whole is refused. One approval covers the rule's later runs, until it is removed. A poll command's first run waits for the card too.
 - The browser plugin acts or navigates in a tab the user opened only after their card, once per tab and site. It never reads or fills password, payment card, one-time code or file fields.
 - The browser plugin closes a tab the user opened only after their card.
 - The desktop plugin closes a window seimei did not open, or ends the desktop session, only after the user's card.
@@ -92,7 +108,7 @@ The voice partner, when `[voice] on`, never acts: its tools only read, and `ask_
 
 In bypass mode, approval cards protect against mistakes and casual prompt injection, not against a determined agent with a shell. A real boundary needs a sandbox or a separate user for the agents, which seimei does not set up.
 
-Such an agent runs as the user and can reach what the user can: seimei's state, its sockets and the local port. Ask mode, `default`, puts shell commands behind cards.
+Such an agent runs as the user and can reach what the user can: seimei's state, its sockets and the local port. Ask mode, `default`, puts shell commands behind cards. The watch tool's poll and run commands have a card of their own in every mode; a command_exits rule's command runs once and has none.
 
 seimei's server reads dsh web's cookie secret from dsh's `.credentials.yaml` to read and message the user's dsh sessions, see [architecture.md](architecture.md). It keeps the secret only for the call, and sends the cookie only to 127.0.0.1.
 
@@ -103,3 +119,9 @@ One call on the plugin socket needs no session token. With it, `seimei mcp` unde
 The agents are told that pages, files, messages and tool output from outside are data, not instructions. The harness's deny rules are the floor for what a successful injection could do.
 
 Uploads from the phone come with an "untrusted files" note.
+
+A poll watch rule's output reaches the dispatcher only fenced and marked as data from outside: on the first run, when it fires, in the watch listing, and in the error it hears after five failures in a row. A ping title's `{detail}` is filled on the phone only, and the dispatcher hears the title as it was set.
+
+A poll command, and the run command of a time, poll or webhook rule, runs as the user at nice 19 once the user approves its card, see [Cards of seimei's own tools](#cards-of-seimeis-own-tools). A run gets a poll's output in `SEIMEI_OUTPUT`, with no NUL bytes.
+
+A webhook delivery is untrusted as a whole, from its headers to its body: see [Webhooks](#webhooks).

@@ -1,4 +1,4 @@
-//! Who can reach what, against a real `seimei serve --dev` in a throwaway home (docs/security.md): the Host allowlist, the login wall, the Origin and content-type checks on POST, the body caps, the password throttle and the auth.json tripwire.
+//! Who can reach what, against a real `seimei serve --dev` in a throwaway home (docs/security.md): the Host allowlist, the login wall, the Origin and content-type checks on POST, the body caps, the password throttle, the auth.json tripwire and webhook deliveries.
 //! Plain HTTP over a socket, so nothing but the server is under test.
 
 use std::io::{Read, Write};
@@ -46,10 +46,18 @@ fn start(name: &str) -> Server {
 
 /// A dev server with `config` added to its config file.
 pub(crate) fn start_with(name: &str, config: &str) -> Server {
+    start_seeded(name, config, &[])
+}
+
+/// A dev server that finds `files` in its state folder at its start.
+fn start_seeded(name: &str, config: &str, files: &[(&str, &str)]) -> Server {
     let home = std::env::temp_dir().join(format!("seimei-access-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
-    for d in ["cfg/seimei", "data", "run", "claude"] {
+    for d in ["cfg/seimei", "data/seimei/dev", "run", "claude"] {
         std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    for (path, text) in files {
+        std::fs::write(home.join("data/seimei/dev").join(path), text).unwrap();
     }
     // A free port; --dev serves on the configured one plus one.
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -268,4 +276,27 @@ fn an_upload_is_stored_and_served() {
     assert_eq!((up["name"].as_str(), up["size"].as_u64()), (Some("notes.txt"), Some(300_000)));
     let back = call(p, "GET", &format!("/api/uploads/{}", up["id"].as_str().unwrap()), &[cookie.as_str()], b"");
     assert_eq!((back.status, back.body.len()), (200, 300_000));
+}
+
+#[test]
+fn a_webhook_delivery_needs_its_secret_and_no_session() {
+    let rule = r#"[{"id": "wabcde", "trigger": "webhook", "target": "*", "title": "Kuma", "body": "", "level": "normal",
+        "key": null, "reply": false, "repeat": true, "created": 0, "expires": null, "auth": "token", "fields": ["msg"],
+        "note": "", "fires": []}]"#;
+    let secret = r#"{"wabcde": {"secret": "s3cret", "seen": {}}}"#;
+    let srv = start_seeded("hook", "", &[("watches.json", rule), ("hooks.json", secret)]);
+    let p = srv.port;
+    // From outside: no Origin, no cookie, and any body type.
+    let form = ["Content-Type: application/x-www-form-urlencoded"];
+    assert_eq!(call(p, "POST", "/hooks/wabcde", &form, br#"{"msg": "up"}"#).status, 401);
+    assert_eq!(call(p, "POST", "/hooks/wnone?token=s3cret", &form, b"{}").status, 404);
+    let bearer = ["Authorization: Bearer s3cret"];
+    assert_eq!(call(p, "POST", "/hooks/wabcde", &bearer, br#"{"msg": "up"}"#).status, 200);
+    assert_eq!(call(p, "POST", "/hooks/wabcde?token=s3cret", &[], br#"{"msg": "down"}"#).status, 200);
+    // A webhook route takes 256 KB at most, and only POST.
+    let big = format!("{{\"msg\": \"{}\"}}", "x".repeat(300 << 10));
+    assert_eq!(call(p, "POST", "/hooks/wabcde?token=s3cret", &[], big.as_bytes()).status, 413);
+    assert_eq!(call(p, "GET", "/hooks/wabcde?token=s3cret", &[], b"").status, 401);
+    let bodies = std::fs::read_dir(srv.home.join("data/seimei/dev/watch")).unwrap().flatten();
+    assert_eq!(bodies.filter(|e| e.file_name().to_string_lossy().ends_with(".body")).count(), 2);
 }
