@@ -55,6 +55,9 @@ fn watch_cases() {
                 every: s("every"),
                 session: a["session"].clone(),
                 by: s("by"),
+                when: s("when"),
+                value: s("value"),
+                seen: a["seen"].as_str().map(String::from),
             };
             match w.add(rule) {
                 Ok(r) => {
@@ -208,5 +211,120 @@ fn a_reminder_pings_without_a_turn() {
     assert!(told.len() == 1 && told[0].contains("Pinged the user \"Stand up\""), "{told:?}");
     assert!(woke.len() == 1 && woke[0].contains("Your note: look at the build"), "{woke:?}");
     assert!(w.rules().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn poll_commands_and_numbers() {
+    use seimei_core::watches::{number_in, poll_output};
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let run = |c: &str| rt.block_on(poll_output(c));
+    assert_eq!(run("echo '  a   b  '; echo; echo c"), Ok("a\u{20}b\nc".into()));
+    assert_eq!(run("exit 3"), Err("it exited with 3".into()));
+    assert_eq!(run("echo nope >&2; exit 1"), Err("it exited with 1: nope".into()));
+    assert_eq!(run("true"), Err("it printed nothing".into()));
+    // A command that prints on stops at the cap instead of filling memory.
+    assert_eq!(run("yes | tr -d '\\n'").map(|o| o.chars().count()), Ok(4000));
+    let want = [
+        ("1299", Some(1299.0)),
+        ("Price: 1 299,99 zl", Some(1299.99)),
+        ("1,299.50", Some(1299.5)),
+        ("1.299,50", Some(1299.5)),
+        ("1,299", Some(1299.0)),
+        ("12,5 C", Some(12.5)),
+        ("0,299", Some(0.299)),
+        ("1.299", Some(1.299)),
+        ("1.299.000", Some(1299000.0)),
+        ("3 items left", Some(3.0)),
+        ("-4 degrees", Some(-4.0)),
+        ("none", None),
+    ];
+    for (text, n) in want {
+        assert_eq!(number_in(text), n, "{text}");
+    }
+}
+
+/// A poll rule fires on a move into its condition, backs off when its command fails, and is removed when it fires too often.
+#[test]
+fn poll_rules_fire_on_a_change() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _rt = rt.enter();
+    let dir = std::env::temp_dir().join(format!("seimei-poll-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+    let push = Push::new(events, None, Fcm::new(dir.join("fcm.json")), WebPush::new(dir.join("vapid.pem"), "x"));
+    let (told, woke) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(Vec::<String>::new())));
+    let t = told.clone();
+    let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
+    let k = woke.clone();
+    let _ = w.wake.set(Box::new(move |line| k.lock().unwrap().push(line.into())));
+    let page = dir.join("page.txt");
+    let poll = |when: &str, value: &str, repeat: bool| NewRule {
+        trigger: "poll".into(),
+        target: format!("cat {}", page.display()),
+        note: "tell the user".into(),
+        when: when.into(),
+        value: value.into(),
+        every: "5m".into(),
+        repeat,
+        ..Default::default()
+    };
+    let at = std::cell::Cell::new(seimei_core::util::now());
+    let step = |text: &str| {
+        std::fs::write(&page, text).unwrap();
+        at.set(at.get() + 301.0);
+        rt.block_on(w.poll_at(at.get()));
+        std::mem::take(&mut *woke.lock().unwrap())
+    };
+
+    // changed: the first check only looks, the next change fires with both outputs.
+    let r = w.add(poll("changed", "", true)).unwrap();
+    assert!(step("149 zl").is_empty());
+    assert!(step("149  zl").is_empty(), "spacing alone is no change");
+    let fired = step("139 zl");
+    assert_eq!(fired.len(), 1, "{fired:?}");
+    assert!(fired[0].contains("changed.") && fired[0].contains("was: 149 zl\nnow: 139 zl"), "{}", fired[0]);
+    assert!(fired[0].contains("Your note: tell the user"), "{}", fired[0]);
+    assert!(w.remove(r["id"].as_str().unwrap()));
+
+    // below: only the move under the number fires, once, and a rule without repeat is done after it.
+    w.add(poll("below", "100", false)).unwrap();
+    assert!(step("120").is_empty());
+    let fired = step("99");
+    assert!(
+        fired.len() == 1
+            && fired[0].contains("its first number goes below 100")
+            && fired[0].contains("The rule is done.")
+    );
+    assert!(w.rules().is_empty());
+
+    // contains: a first check that already holds fires, as the first look of a new rule counts.
+    w.add(poll("contains", "in stock", false)).unwrap();
+    assert_eq!(step("Now In Stock").len(), 1);
+
+    // A failing command backs off and the dispatcher hears of the fifth failure.
+    let r = w.add(poll("changed", "", true)).unwrap();
+    std::fs::remove_file(&page).unwrap();
+    for _ in 0..5 {
+        at.set(at.get() + 6.0 * 3600.0);
+        rt.block_on(w.poll_at(at.get()));
+    }
+    let rule = w.rules().into_iter().find(|x| x["id"] == r["id"]).unwrap();
+    assert_eq!(rule["errors"], 5);
+    assert!(rule["due"].as_f64().unwrap() - at.get() > 1800.0, "{rule}");
+    let heard = std::mem::take(&mut *told.lock().unwrap());
+    assert!(heard.len() == 1 && heard[0].contains("failed 5 times in a row"), "{heard:?}");
+    assert!(w.remove(r["id"].as_str().unwrap()));
+
+    // More than 12 fires in a day: removed, and the dispatcher hears why.
+    w.add(poll("changed", "", true)).unwrap();
+    let mut fires = 0;
+    for i in 0..14 {
+        fires += step(&format!("value {i}")).len();
+    }
+    assert_eq!(fires, 12);
+    assert!(w.rules().is_empty());
+    let heard = told.lock().unwrap().clone();
+    assert!(heard.iter().any(|l| l.contains("fired more than 12 times in a day")), "{heard:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

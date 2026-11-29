@@ -9,10 +9,11 @@ import { postJSON } from './agents.js';
 export const WATCH_ICON = {
   time: 'M10 2.5h4M12 14.5V10M12 6.5a7.5 7.5 0 1 1 0 15 7.5 7.5 0 0 1 0-15z',
   exits: 'M4 5h16v14H4zM7.5 9.5 10 12l-2.5 2.5M12.5 15H16',
+  poll: 'M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6z',
   reboot: 'M12 3v8M7 6.5a7 7 0 1 0 10 0',
   ping: 'M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16zM10 20.5a2 2 0 0 0 4 0',
 };
-const GROUPS = [['time', 'Timers'], ['exits', 'When it exits'], ['reboot', 'After reboot'], ['ping', 'Pings']];
+const GROUPS = [['time', 'Timers'], ['exits', 'When it exits'], ['poll', 'Polls'], ['reboot', 'After reboot'], ['ping', 'Pings']];
 
 S.watches = [];
 let watchFetch = 0;
@@ -50,11 +51,12 @@ function watchRow(w) {
     t.append(loader('bare small'));
   } else t.append(svg(WATCH_ICON[w.group] || WATCH_ICON.ping, 20));
   const top = el('span', 'top');
-  // A timer shows when it rings; a command and a reboot note how long ago they were set; a ping has no time of its own
+  // A timer shows when it rings; a command and a reboot note how long ago they were set, a poll when it last ran; a ping has no time of its own
   const when = w.group === 'time' ? due(w.at) : w.at && w.group !== 'ping' ? short(w.at) : '';
   top.append(el('b', null, w.title), el('time', null, when));
   const repeat = w.cron ? `cron ${w.cron}` : w.every && `every ${w.every}`;
-  const subText = w.group === 'time' ? [w.sub, w.at && ahead(w.at), repeat].filter(Boolean).join(' · ') : w.sub;
+  const subText = w.group === 'time' ? [w.sub, w.at && ahead(w.at), repeat].filter(Boolean).join(' · ')
+    : w.group === 'poll' ? [w.sub, repeat].filter(Boolean).join(' · ') : w.sub;
   const sub = el('span', 'sub');
   sub.append(el('span', 'line', subText || ''));
   const txt = el('span', 'txt');

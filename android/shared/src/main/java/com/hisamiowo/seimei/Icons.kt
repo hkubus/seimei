@@ -92,10 +92,11 @@ object Icons {
             "3.7-.5 5.4 0v1.7c0 .6.4 1.1 1 1.2l3.1.6c.7.1 1.3-.4 1.3-1.1v-2.3c0-.7-.3-1.3-.9-1.6A16 16 0 0 0 12 9.5z").toNodes(), fill = SolidColor(Color.Black))
         clearGroup()
     }.build()
-    /** Watch rules by group (watches.rs): a timer, a command's exit, a reboot, a ping. */
+    /** Watch rules by group (watches.rs): a timer, a command's exit, a poll, a reboot, a ping. */
     val watch = mapOf(
         "time" to icon("M10 2.5h4M12 14.5V10M12 6.5a7.5 7.5 0 1 1 0 15 7.5 7.5 0 0 1 0-15z", stroke = 1.8f),
         "exits" to icon("M4 5h16v14H4zM7.5 9.5 10 12l-2.5 2.5M12.5 15H16", stroke = 1.8f),
+        "poll" to icon("M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6z", stroke = 1.8f),
         "reboot" to icon("M12 3v8M7 6.5a7 7 0 1 0 10 0", stroke = 1.8f),
         "ping" to icon("M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16zM10 20.5a2 2 0 0 0 4 0", stroke = 1.8f),
     )

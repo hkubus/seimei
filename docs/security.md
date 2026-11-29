@@ -83,3 +83,5 @@ One call on the plugin socket needs no session token. With it, `seimei mcp` unde
 The agents are told that pages, files, messages and tool output from outside are data, not instructions. The harness's deny rules are the floor for what a successful injection could do.
 
 Uploads from the phone come with an "untrusted files" note.
+
+A poll watch rule's output reaches the dispatcher fenced and marked as data from outside, both on the first run and when it fires. Its command runs as the user at nice 19, like a command_exits rule, and the dispatcher's watch tool adds it without a card of its own.
