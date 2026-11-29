@@ -196,14 +196,14 @@ fn line(out: &mut impl Write, v: &Value) -> io::Result<()> {
 }
 
 /// The secret values an export hides: from the config (see `walk`), the key files it names (dictation's and voice's at their defaults too), the kitty remote-control password,
-/// the files with a secret name beside config.toml in `config_dir`, and seimei's own secret files in the data folder, the dev server's and the state folder.
-pub fn secrets(config: &toml::Table, config_dir: &Path, data: &Path, state: &Path) -> Vec<String> {
+/// the files with a secret name in `config_dirs`, and seimei's own secret files in the data folder, the dev server's and the state folder.
+pub fn secrets(config: &toml::Table, config_dirs: &[PathBuf], data: &Path, state: &Path) -> Vec<String> {
     let mut out = vec![];
     for (k, v) in config {
         walk(v, k, k, &mut out);
     }
-    // A plugin keeps its token or password there by default, as uptimekuma-token, when its config names no file.
-    for e in std::fs::read_dir(config_dir).into_iter().flatten().flatten() {
+    // A plugin keeps its token or password there by default, as proxmox-token or uptimekuma-token, when its config names no file.
+    for e in config_dirs.iter().flat_map(std::fs::read_dir).flatten().flatten() {
         if secret_name(&e.file_name().to_string_lossy()) {
             out.extend(small_text(&e.path(), MAX_KEY_FILE).map(|t| t.trim().to_string()));
         }
@@ -250,8 +250,11 @@ pub fn secrets_here(state: &Path) -> Result<Vec<String>, String> {
             return Err(refused.into());
         }
     };
-    let config_dir = crate::util::config_file().parent().map(Path::to_path_buf).unwrap_or_default();
-    Ok(secrets(&config, &config_dir, &crate::util::data_dir(), state))
+    // The folder of config.toml, and ~/.config/seimei, where the plugins keep their tokens by default also when XDG_CONFIG_HOME is set.
+    let mut config_dirs = vec![crate::util::config_file().parent().map(Path::to_path_buf).unwrap_or_default()];
+    config_dirs.push(PathBuf::from(expand("~/.config/seimei")));
+    config_dirs.dedup();
+    Ok(secrets(&config, &config_dirs, &crate::util::data_dir(), state))
 }
 
 /// A config value under `key`, in the top table `top`: a value with a secret name or an auth scheme ("Bearer <token>"), the login of any URL, and a plugin's whole URL.
@@ -476,8 +479,13 @@ mod tests {
         std::fs::write(dir.join("kuma.tok"), "uk1_kuma-api-key\n").unwrap();
         std::fs::write(dir.join("kuma.pw"), "kuma-admin-pw\n").unwrap();
         std::fs::write(dir.join("ca.pem"), "not-a-secret-certificate\n").unwrap();
-        // A plugin's token at its default path, beside config.toml.
+        // The plugins' tokens at their default paths: beside config.toml, or in ~/.config/seimei when XDG_CONFIG_HOME moves config.toml.
         std::fs::write(dir.join("homeassistant-token"), "ha-long-lived-token\n").unwrap();
+        let home = dir.join("home-config");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("proxmox-token"), "seimei@pve!seimei=0f1e2d3c-pve-secret\n").unwrap();
+        std::fs::write(home.join("pbs-token"), "seimei@pbs!seimei:0a1b2c3d-pbs-secret\n").unwrap();
+        std::fs::write(home.join("pbs.pem"), "not-a-secret-either\n").unwrap();
         // Every key file in the temp folder: the test reads none of the user's.
         let cfg: toml::Table = toml::from_str(&format!(
             r#"
@@ -505,7 +513,7 @@ mod tests {
             none = dir.display()
         ))
         .unwrap();
-        let got = secrets(&cfg, &dir, &dir, &dir);
+        let got = secrets(&cfg, &[dir.clone(), home], &dir, &dir);
         let want = [
             "Bearer scout_app_abcdef",
             "scout_app_abcdef",
@@ -524,13 +532,22 @@ mod tests {
             "uk1_kuma-api-key",
             "kuma-admin-pw",
             "ha-long-lived-token",
+            "seimei@pve!seimei=0f1e2d3c-pve-secret",
+            "seimei@pbs!seimei:0a1b2c3d-pbs-secret",
         ];
         for want in want {
             assert!(got.contains(&want.to_string()), "{want} in {got:?}");
         }
-        for no in
-            ["application/json", "/home/someone", "gemini", "seimei", "shikigami", "/mcp", "not-a-secret-certificate"]
-        {
+        for no in [
+            "application/json",
+            "/home/someone",
+            "gemini",
+            "seimei",
+            "shikigami",
+            "/mcp",
+            "not-a-secret-certificate",
+            "not-a-secret-either",
+        ] {
             assert!(!got.contains(&no.to_string()), "{no} in {got:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -555,7 +572,7 @@ mod tests {
         let shown = [numbered, format!("key: {vapid}"), "\"0123456789abcdef0123\"".into(), fcm.to_string()];
         let events: String = shown.iter().map(|t| format!("{}\n", json!({"type": "tool_result", "text": t}))).collect();
         std::fs::write(dir.join("events.jsonl"), events).unwrap();
-        let secrets = secrets(&toml::Table::new(), &dir, &dir, &dir.join("dev"));
+        let secrets = secrets(&toml::Table::new(), std::slice::from_ref(&dir), &dir, &dir.join("dev"));
         let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let text: String = export(&dir, &[], &secrets).iter().map(|l| l.to_string()).collect();
         for leak in [body[0], body[1], vapid, "0123456789abcdef0123"] {
