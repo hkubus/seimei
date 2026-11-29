@@ -9,12 +9,11 @@ import { postJSON } from './agents.js';
 export const WATCH_ICON = {
   time: 'M10 2.5h4M12 14.5V10M12 6.5a7.5 7.5 0 1 1 0 15 7.5 7.5 0 0 1 0-15z',
   exits: 'M4 5h16v14H4zM7.5 9.5 10 12l-2.5 2.5M12.5 15H16',
-  poll: 'M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6z',
   hook: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1',
   reboot: 'M12 3v8M7 6.5a7 7 0 1 0 10 0',
   ping: 'M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16zM10 20.5a2 2 0 0 0 4 0',
 };
-const GROUPS = [['time', 'Timers'], ['exits', 'When it exits'], ['poll', 'Polls'], ['hook', 'Webhooks'], ['reboot', 'After reboot'], ['ping', 'Pings']];
+const GROUPS = [['time', 'Timers'], ['exits', 'When it exits'], ['hook', 'Webhooks'], ['reboot', 'After reboot'], ['ping', 'Pings']];
 
 S.watches = [];
 let watchFetch = 0;
@@ -51,7 +50,7 @@ function watchRow(w) {
   t.append(svg(WATCH_ICON[w.group] || WATCH_ICON.ping, 20));
   const top = el('span', 'top');
   top.append(el('b', null, w.title));
-  // A timer shows when it rings and how soon; a command and a reboot note how long ago they were set, a poll when it last ran, a webhook its last delivery; a ping has no time of its own.
+  // A timer shows when it rings and how soon; a command and a reboot note how long ago they were set, a webhook its last delivery; a ping has no time of its own.
   if (w.group === 'time' && w.at) {
     const wt = el('span', 'wtime');
     wt.append(el('time', null, due(w.at)), el('small', null, ahead(w.at)));
@@ -61,9 +60,7 @@ function watchRow(w) {
   }
   const sub = el('span', 'sub');
   if (w.sub) sub.append(el('span', 'line', w.sub));
-  // A timer or a poll that repeats says how often.
-  const repeat = w.cron ? `Cron ${w.cron}` : w.every && `Every ${w.every}`;
-  if ((w.group === 'time' || w.group === 'poll') && repeat) sub.append(el('span', 'wmeta', repeat));
+  if (w.group === 'time' && w.every) sub.append(el('span', 'wmeta', `Every ${w.every}`));
   const txt = el('span', 'txt');
   txt.append(top, sub);
   b.append(t, txt);

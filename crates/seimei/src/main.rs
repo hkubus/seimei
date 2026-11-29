@@ -605,10 +605,7 @@ fn main() {
                 async move { seimei_server::asr::serve_socket(app, &state).await }
             });
         }
-        app.watches.seed_report(&state.join("report.json"));
         tokio::spawn(app.watches.clone().run(events.clone()));
-        let heartbeat = seimei_core::heartbeat::Heartbeat::new(&state.join("heartbeat.json"));
-        tokio::spawn(heartbeat.run(app.pool.clone(), state.clone()));
         let wake = seimei_core::wake::WakeWatch::new(events.clone(), app.pool.clone());
         tokio::spawn(wake.run(std::time::Duration::from_secs(10)));
         // `systemctl --user kill -s USR1 seimei` from a key binding: end the turn.

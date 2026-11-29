@@ -266,7 +266,7 @@ private fun ahead(t: Double): String {
     }
 }
 
-private val WATCH_GROUPS = listOf("time" to "Timers", "exits" to "When it exits", "poll" to "Polls", "hook" to "Webhooks", "reboot" to "After reboot", "ping" to "Pings")
+private val WATCH_GROUPS = listOf("time" to "Timers", "exits" to "When it exits", "hook" to "Webhooks", "reboot" to "After reboot", "ping" to "Pings")
 
 @Composable
 fun WatchesTab(vm: Seimei) {
@@ -350,17 +350,13 @@ private fun WatchRow(w: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(w.str("title"), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                // A timer shows when it rings; a command and a reboot note how long ago they were set, a poll when it last ran, a webhook its last delivery; a ping has no time of its own
+                // A timer shows when it rings; a command and a reboot note how long ago they were set, a webhook its last delivery; a ping has no time of its own
                 val time = if (g == "time") due(at) else if (at > 0 && g != "ping") short(at) else ""
                 if (time.isNotEmpty()) Text(time, Modifier.padding(start = 8.dp),
                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = x.text3)
             }
-            val repeat = if (w.str("cron").isNotEmpty()) "cron " + w.str("cron") else w.str("every").let { if (it.isEmpty()) "" else "every $it" }
-            val sub = when (g) {
-                "time" -> listOf(w.str("sub"), if (at > 0) ahead(at) else "", repeat)
-                "poll" -> listOf(w.str("sub"), repeat)
-                else -> listOf(w.str("sub"))
-            }.filter { it.isNotEmpty() }.joinToString(" · ")
+            val sub = if (g == "time") listOf(w.str("sub"), if (at > 0) ahead(at) else "", w.str("every").let { if (it.isEmpty()) "" else "every $it" })
+                .filter { it.isNotEmpty() }.joinToString(" · ") else w.str("sub")
             if (sub.isNotEmpty()) Text(sub, fontSize = 14.sp, lineHeight = 20.sp, color = x.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
