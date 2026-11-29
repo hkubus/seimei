@@ -30,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -61,9 +62,9 @@ private fun Blocks(blocks: List<Block>, color: Color) {
     val t = LocalT.current
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         for (b in blocks) when (b) {
-            is Block.Para -> Text(b.text, color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = Sans)
+            is Block.Para -> Text(b.text, color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = Sans, modifier = Modifier.clipMaths(b.text))
             is Block.Heading -> Text(b.text, color = color, fontSize = if (b.level <= 2) TITLE else BODY, lineHeight = BODY_LH,
-                fontWeight = FontWeight.SemiBold, fontFamily = Sans)
+                fontWeight = FontWeight.SemiBold, fontFamily = Sans, modifier = Modifier.clipMaths(b.text))
             is Block.Code -> Text(b.text, color = color, fontSize = 10.5.sp, lineHeight = 14.sp, fontFamily = FontFamily.Monospace, softWrap = false,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(t.surfaceLowest)
                     .horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp))
@@ -95,11 +96,11 @@ private fun Blocks(blocks: List<Block>, color: Color) {
             Block.Pending -> Box(Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(8.dp)).background(t.container))
             is Block.Note -> Text(b.text, color = t.text3, fontSize = SMALL, fontFamily = Sans)
             is Block.Maths -> Text(b.text, color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = Sans, textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth())
+                modifier = Modifier.fillMaxWidth().clipToBounds())
             is Block.Table -> Column(Modifier.clip(RoundedCornerShape(8.dp)).background(t.container).horizontalScroll(rememberScrollState())) {
                 for ((i, r) in (listOf(b.head) + b.rows).withIndex()) Row {
                     for (c in r) Text(c, color = if (i == 0) t.text2 else color, fontSize = SMALL, fontFamily = Sans,
-                        fontWeight = if (i == 0) FontWeight.SemiBold else null, modifier = Modifier.width(90.dp).padding(6.dp))
+                        fontWeight = if (i == 0) FontWeight.SemiBold else null, modifier = Modifier.width(90.dp).clipMaths(c).padding(6.dp))
                 }
             }
         }

@@ -369,7 +369,7 @@ private class Cols(val c: Chart.Columns, val width: Float, k: Kit) {
         val every = c.bar && room >= 4
         cut = if (every) minOf(12, room) else 12
         val labelW = minOf(c.x.maxOf { it.length }, cut) * k.charW + 10 * d
-        step = if (every) 1 else ceil(n / maxOf(1f, floor(plotW / labelW))).toInt()
+        step = if (every) 1 else maxOf(1, ceil(n / maxOf(1f, floor(plotW / labelW))).toInt())
     }
 
     fun y(v: Double) = (TOP + PLOT_H) * d - ((v - lo) / (if (hi == lo) 1.0 else hi - lo)).toFloat() * PLOT_H * d

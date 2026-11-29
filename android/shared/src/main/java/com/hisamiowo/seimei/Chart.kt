@@ -1,9 +1,5 @@
 package com.hisamiowo.seimei
 
-import org.json.JSONArray
-import org.json.JSONException
-import org.json.JSONObject
-import org.json.JSONTokener
 import java.math.BigDecimal
 import java.math.MathContext
 import java.math.RoundingMode
@@ -37,6 +33,10 @@ private const val MAX_WEEKS = 54
 private const val MAX_TILES = 60
 // Side by side, as many as fit across a phone.
 private const val MAX_COMPARED = 4
+// Past this size, spans and sums of numbers lose their digits or overflow, and the axes can't be drawn.
+private const val MAX_ABS = 1e15
+// No chart nests deeper than this; the outer object counts as one level.
+private const val MAX_DEPTH = 8
 
 data class Ref(val value: Double, val label: String)
 data class Series(val name: String?, val data: List<Double?>)
@@ -88,6 +88,7 @@ sealed interface Chart {
             val hi = vs.max()
             if (hi <= lo) return null
             val t = (v - lo) / (hi - lo)
+            if (!t.isFinite()) return null
             return if (columns[ci].lowIsBetter) 1 - t else t
         }
     }
@@ -128,37 +129,45 @@ class ChartParse(val chart: Chart?, val problem: String?)
 private fun bad(problem: String) = ChartParse(null, problem)
 private fun ok(c: Chart) = ChartParse(c, null)
 
+// A JSON object as readJson gives it.
+private typealias Obj = Map<*, *>
+
 // A field left out or set to null is absent.
-private fun absent(v: Any?) = v == null || v == JSONObject.NULL
-private fun num(v: Any?): Double? = (v as? Number)?.toDouble()?.takeIf { it.isFinite() }
+private fun absent(v: Any?) = v == null
+private fun num(v: Any?) = v as? Double
 private fun isText(v: Any?, max: Int, min: Int = 0) = v is String && v.length in min..max
 private fun count(n: Int, what: String) = "$n $what${if (n == 1) "" else "s"}"
 private fun values(n: Int) = count(n, "value")
 private fun named(what: String, o: Any?, i: Int): String {
-    val n = (o as? JSONObject)?.opt("name")
+    val n = (o as? Obj)?.get("name")
     return "$what ${if (n is String && n.isNotEmpty()) "\"$n\"" else "${i + 1}"}"
 }
-private fun list(a: JSONArray) = List(a.length()) { a.opt(it) }
 private fun str(v: Any?) = (v as? String)?.takeIf { it.isNotEmpty() }
 
-// A label as JavaScript's String() writes it: 2, not 2.0.
-private fun label(v: Any?): String {
-    if (v is String) return v
-    val d = (v as Number).toDouble()
-    return if (d == floor(d) && abs(d) < 1e15) d.toLong().toString() else d.toString()
+/** A number as JavaScript's String() writes it: 2, 0.25, 1e-7. Charts hold none at 1e21 or more, where JavaScript writes 1e+21. */
+fun jsString(d: Double): String {
+    if (d == 0.0) return "0"
+    val b = BigDecimal(d.toString()).stripTrailingZeros()
+    if (abs(d) >= 1e-6) return b.toPlainString()
+    val digits = b.unscaledValue().abs().toString()
+    val exp = digits.length - 1 - b.scale()
+    return (if (d < 0) "-" else "") + digits[0] + (if (digits.length > 1) "." + digits.drop(1) else "") + "e" + exp
 }
 
+private fun label(v: Any?) = v as? String ?: jsString(v as Double)
+
 fun parseChart(src: String): ChartParse {
-    val v = try {
-        val t = JSONTokener(src)
-        t.nextValue().also { if (t.nextClean().code != 0) throw JSONException("text after the JSON value") }
-    } catch (e: JSONException) {
+    val doc = try {
+        readJson(src)
+    } catch (e: JsonError) {
         return bad("it isn't valid JSON (${e.message})")
     }
-    val s = v as? JSONObject ?: return bad("it must be a JSON object")
-    val type = (s.opt("type") as? String)?.takeIf { it in KINDS } ?: return bad("type must be one of ${KINDS.joinToString(", ")}")
-    if (!absent(s.opt("title")) && !isText(s.opt("title"), 120)) return bad("title must be text, at most 120 characters")
-    for (k in listOf("unit", "xUnit", "yUnit")) if (!absent(s.opt(k)) && !isText(s.opt(k), 12)) return bad("$k must be text, at most 12 characters")
+    if (doc.depth > MAX_DEPTH) return bad("it nests deeper than $MAX_DEPTH levels")
+    if (doc.biggest > MAX_ABS) return bad("each number must be from -1e15 to 1e15")
+    val s = doc.value as? Obj ?: return bad("it must be a JSON object")
+    val type = (s["type"] as? String)?.takeIf { it in KINDS } ?: return bad("type must be one of ${KINDS.joinToString(", ")}")
+    if (!absent(s["title"]) && !isText(s["title"], 120)) return bad("title must be text, at most 120 characters")
+    for (k in listOf("unit", "xUnit", "yUnit")) if (!absent(s[k]) && !isText(s[k], 12)) return bad("$k must be text, at most 12 characters")
     return when (type) {
         "scatter" -> scatter(s)
         "range" -> range(s)
@@ -174,33 +183,31 @@ fun parseChart(src: String): ChartParse {
 
 // A list of 1 to [max] things, or the problem with it.
 private fun listProblem(v: Any?, name: String, what: String, max: Int): String? = when {
-    v !is JSONArray || v.length() == 0 -> "$name must be a list of $what"
-    v.length() > max -> "at most $max $name"
+    v !is List<*> || v.isEmpty() -> "$name must be a list of $what"
+    v.size > max -> "at most $max $name"
     else -> null
 }
 
-private fun columns(s: JSONObject, bar: Boolean): ChartParse {
-    for (k in listOf("stacked", "horizontal")) if (!absent(s.opt(k)) && s.opt(k) !is Boolean) return bad("$k must be true or false")
-    val xa = s.opt("x") as? JSONArray
-    if (xa == null || xa.length() == 0) return bad("x must be a list of at least one label")
-    if (xa.length() > MAX_POINTS) return bad("x has ${xa.length()} values, at most $MAX_POINTS")
-    val x = list(xa)
+private fun columns(s: Obj, bar: Boolean): ChartParse {
+    for (k in listOf("stacked", "horizontal")) if (!absent(s[k]) && s[k] !is Boolean) return bad("$k must be true or false")
+    val x = s["x"] as? List<*>
+    if (x.isNullOrEmpty()) return bad("x must be a list of at least one label")
+    if (x.size > MAX_POINTS) return bad("x has ${x.size} values, at most $MAX_POINTS")
     if (!x.all { num(it) != null || isText(it, 60) }) return bad("each x must be a number or text of at most 60 characters")
-    val horizontal = s.opt("horizontal") == true
+    val horizontal = s["horizontal"] == true
     if (bar && horizontal && x.size > MAX_ROWS) return bad("at most $MAX_ROWS horizontal bars")
-    val sa = s.opt("series") as? JSONArray
-    if (sa == null || sa.length() == 0) return bad("series must be a list of {\"name\", \"data\"}")
-    if (sa.length() > MAX_SERIES) return bad("at most $MAX_SERIES series")
+    val sa = s["series"] as? List<*>
+    if (sa.isNullOrEmpty()) return bad("series must be a list of {\"name\", \"data\"}")
+    if (sa.size > MAX_SERIES) return bad("at most $MAX_SERIES series")
     val off = ArrayList<String>()
     val series = ArrayList<Series>()
-    for ((i, se) in list(sa).withIndex()) {
+    for ((i, se) in sa.withIndex()) {
         val which = named("series", se, i)
-        val o = se as? JSONObject
-        val data = o?.opt("data") as? JSONArray
-        if (o == null || data == null) return bad("$which needs \"data\", a list of values")
-        val name = o.opt("name")
+        val o = se as? Obj
+        val vs = o?.get("data") as? List<*>
+        if (o == null || vs == null) return bad("$which needs \"data\", a list of values")
+        val name = o["name"]
         if (!absent(name) && !isText(name, 60)) return bad("$which: name must be text, at most 60 characters")
-        val vs = list(data)
         if (!vs.all { absent(it) || num(it) != null }) return bad("$which: each value must be a number or null")
         if (vs.size != x.size) off.add("$which has ${values(vs.size)}")
         series.add(Series(name as? String, vs.map { num(it) }))
@@ -208,40 +215,40 @@ private fun columns(s: JSONObject, bar: Boolean): ChartParse {
     if (off.isNotEmpty()) return bad("x has ${values(x.size)} but ${off.joinToString(" and ")}")
     if (series.none { se -> se.data.any { it != null } }) return bad("no values")
     val refs = ArrayList<Ref>()
-    val r = s.opt("refs")
+    val r = s["refs"]
     if (!absent(r)) {
-        val ra = r as? JSONArray
-        if (ra == null || ra.length() > MAX_REFS) return bad("refs must be a list of at most $MAX_REFS {\"value\", \"label\"}")
-        for (o in list(ra)) {
-            val value = num((o as? JSONObject)?.opt("value"))
-            val l = (o as? JSONObject)?.opt("label")
+        val ra = r as? List<*>
+        if (ra == null || ra.size > MAX_REFS) return bad("refs must be a list of at most $MAX_REFS {\"value\", \"label\"}")
+        for (o in ra) {
+            val value = num((o as? Obj)?.get("value"))
+            val l = (o as? Obj)?.get("label")
             if (value == null || !isText(l, 40, 1)) return bad("each ref needs a number \"value\" and a \"label\" of at most 40 characters")
             refs.add(Ref(value, l as String))
         }
     }
-    return ok(Chart.Columns(str(s.opt("title")), bar, str(s.opt("unit")), x.map(::label), series, s.opt("stacked") == true, horizontal, refs))
+    return ok(Chart.Columns(str(s["title"]), bar, str(s["unit"]), x.map(::label), series, s["stacked"] == true, horizontal, refs))
 }
 
-private fun scatter(s: JSONObject): ChartParse {
-    for (k in listOf("xName", "yName")) if (!absent(s.opt(k)) && !isText(s.opt(k), 60)) return bad("$k must be text, at most 60 characters")
-    val sa = s.opt("series") as? JSONArray
-    if (sa == null || sa.length() == 0) return bad("series must be a list of {\"name\", \"points\"}")
-    if (sa.length() > MAX_SERIES) return bad("at most $MAX_SERIES series")
+private fun scatter(s: Obj): ChartParse {
+    for (k in listOf("xName", "yName")) if (!absent(s[k]) && !isText(s[k], 60)) return bad("$k must be text, at most 60 characters")
+    val sa = s["series"] as? List<*>
+    if (sa.isNullOrEmpty()) return bad("series must be a list of {\"name\", \"points\"}")
+    if (sa.size > MAX_SERIES) return bad("at most $MAX_SERIES series")
     var n = 0
     val series = ArrayList<DotSeries>()
-    for ((i, se) in list(sa).withIndex()) {
+    for ((i, se) in sa.withIndex()) {
         val which = named("series", se, i)
-        val o = se as? JSONObject
-        val pa = o?.opt("points") as? JSONArray
-        if (o == null || pa == null || pa.length() == 0) return bad("$which needs \"points\", a list of {\"x\", \"y\"}")
-        val name = o.opt("name")
+        val o = se as? Obj
+        val pa = o?.get("points") as? List<*>
+        if (o == null || pa.isNullOrEmpty()) return bad("$which needs \"points\", a list of {\"x\", \"y\"}")
+        val name = o["name"]
         if (!absent(name) && !isText(name, 60)) return bad("$which: name must be text, at most 60 characters")
         val points = ArrayList<Point>()
-        for (p in list(pa)) {
-            val po = p as? JSONObject
-            val px = num(po?.opt("x"))
-            val py = num(po?.opt("y"))
-            val l = po?.opt("label")
+        for (p in pa) {
+            val po = p as? Obj
+            val px = num(po?.get("x"))
+            val py = num(po?.get("y"))
+            val l = po?.get("label")
             if (px == null || py == null || !(absent(l) || isText(l, 60, 1))) {
                 return bad("$which: each point needs a number x and y, and a label of at most 60 characters if any")
             }
@@ -251,161 +258,295 @@ private fun scatter(s: JSONObject): ChartParse {
         series.add(DotSeries(name as? String, points))
     }
     if (n > MAX_POINTS) return bad("$n points, at most $MAX_POINTS in all")
-    return ok(Chart.Scatter(str(s.opt("title")), str(s.opt("xName")), str(s.opt("xUnit")), str(s.opt("yName")), str(s.opt("yUnit")), series))
+    return ok(Chart.Scatter(str(s["title"]), str(s["xName"]), str(s["xUnit"]), str(s["yName"]), str(s["yUnit"]), series))
 }
 
-private fun meter(s: JSONObject): ChartParse {
-    val ra = s.opt("rows") as? JSONArray
-    if (ra == null || ra.length() == 0) return bad("rows must be a list of {\"label\", \"value\", \"max\"}")
-    if (ra.length() > MAX_ROWS) return bad("at most $MAX_ROWS rows")
+private fun meter(s: Obj): ChartParse {
+    val ra = s["rows"] as? List<*>
+    if (ra.isNullOrEmpty()) return bad("rows must be a list of {\"label\", \"value\", \"max\"}")
+    if (ra.size > MAX_ROWS) return bad("at most $MAX_ROWS rows")
     val rows = ArrayList<MeterRow>()
-    for ((i, r) in list(ra).withIndex()) {
-        val o = r as? JSONObject
-        val l = o?.opt("label")
+    for ((i, r) in ra.withIndex()) {
+        val o = r as? Obj
+        val l = o?.get("label")
         if (o == null || !isText(l, 60, 1)) return bad("row ${i + 1} needs a \"label\" of at most 60 characters")
         val which = "row \"$l\""
-        val value = num(o.opt("value"))
+        val value = num(o["value"])
         if (value == null || value < 0) return bad("$which: value must be a number, 0 or more")
-        val max = num(o.opt("max"))
+        val max = num(o["max"])
         if (max == null || max <= 0) return bad("$which: max must be a number above 0")
-        val warn = num(o.opt("warn"))
-        if (!absent(o.opt("warn")) && (warn == null || warn <= 0 || warn > max)) return bad("$which: warn must be a number above 0, at most max")
+        val warn = num(o["warn"])
+        if (!absent(o["warn"]) && (warn == null || warn <= 0 || warn > max)) return bad("$which: warn must be a number above 0, at most max")
         rows.add(MeterRow(l as String, value, max, warn))
     }
-    return ok(Chart.Meter(str(s.opt("title")), str(s.opt("unit")), rows))
+    return ok(Chart.Meter(str(s["title"]), str(s["unit"]), rows))
 }
 
-private fun range(s: JSONObject): ChartParse {
-    val markName = s.opt("markName")
+private fun range(s: Obj): ChartParse {
+    val markName = s["markName"]
     if (!absent(markName) && !isText(markName, 60)) return bad("markName must be text, at most 60 characters")
-    listProblem(s.opt("rows"), "rows", "{\"label\", \"low\", \"high\"}", MAX_ROWS)?.let { return bad(it) }
+    listProblem(s["rows"], "rows", "{\"label\", \"low\", \"high\"}", MAX_ROWS)?.let { return bad(it) }
     val rows = ArrayList<Chart.Range.Row>()
-    for ((i, r) in list(s.getJSONArray("rows")).withIndex()) {
-        val o = r as? JSONObject
-        val l = o?.opt("label")
+    for ((i, r) in (s["rows"] as List<*>).withIndex()) {
+        val o = r as? Obj
+        val l = o?.get("label")
         if (o == null || !isText(l, 60, 1)) return bad("row ${i + 1} needs a \"label\" of at most 60 characters")
         val which = "row \"$l\""
-        val low = num(o.opt("low"))
-        val high = num(o.opt("high"))
+        val low = num(o["low"])
+        val high = num(o["high"])
         if (low == null || high == null) return bad("$which: low and high must be numbers")
         if (low > high) return bad("$which: low is above high")
-        val mark = num(o.opt("mark"))
-        if (!absent(o.opt("mark")) && (mark == null || mark < low || mark > high)) return bad("$which: mark must be a number from low to high")
+        val mark = num(o["mark"])
+        if (!absent(o["mark"]) && (mark == null || mark < low || mark > high)) return bad("$which: mark must be a number from low to high")
         rows.add(Chart.Range.Row(l as String, low, high, mark))
     }
-    return ok(Chart.Range(str(s.opt("title")), str(s.opt("unit")), str(markName) ?: "mark", rows))
+    return ok(Chart.Range(str(s["title"]), str(s["unit"]), str(markName) ?: "mark", rows))
 }
 
-private fun matrix(s: JSONObject): ChartParse {
-    (listProblem(s.opt("rows"), "rows", "names", MAX_ROWS) ?: listProblem(s.opt("columns"), "columns", "{\"name\", \"unit\", \"better\"}", MAX_COLUMNS))
+private fun matrix(s: Obj): ChartParse {
+    (listProblem(s["rows"], "rows", "names", MAX_ROWS) ?: listProblem(s["columns"], "columns", "{\"name\", \"unit\", \"better\"}", MAX_COLUMNS))
         ?.let { return bad(it) }
-    val rows = list(s.getJSONArray("rows"))
+    val rows = s["rows"] as List<*>
     if (!rows.all { isText(it, 60, 1) }) return bad("each row must be a name of at most 60 characters")
     val columns = ArrayList<Chart.Matrix.Criterion>()
-    for ((i, c) in list(s.getJSONArray("columns")).withIndex()) {
-        val o = c as? JSONObject
-        val name = o?.opt("name")
+    for ((i, c) in (s["columns"] as List<*>).withIndex()) {
+        val o = c as? Obj
+        val name = o?.get("name")
         if (o == null || !isText(name, 60, 1)) return bad("column ${i + 1} needs a \"name\" of at most 60 characters")
         val which = "column \"$name\""
-        val unit = o.opt("unit")
+        val unit = o["unit"]
         if (!absent(unit) && !isText(unit, 12)) return bad("$which: unit must be text, at most 12 characters")
-        val better = o.opt("better")
+        val better = o["better"]
         if (!absent(better) && better != "high" && better != "low") return bad("$which: better must be \"high\" or \"low\"")
         columns.add(Chart.Matrix.Criterion(name as String, str(unit), better == "low"))
     }
     val n = columns.size
-    val va = s.opt("values") as? JSONArray
-    if (va == null || va.length() != rows.size || !list(va).all { it is JSONArray }) return bad("values must be ${count(rows.size, "list")}, one per row")
+    val va = s["values"] as? List<*>
+    if (va == null || va.size != rows.size || !va.all { it is List<*> }) return bad("values must be ${count(rows.size, "list")}, one per row")
     val cells = ArrayList<List<Double?>>()
-    for ((i, r) in list(va).withIndex()) {
-        val vs = list(r as JSONArray)
+    for ((i, r) in va.withIndex()) {
+        val vs = r as List<*>
         val which = "row \"${rows[i]}\""
         if (vs.size != n) return bad("$which has ${values(vs.size)} for ${count(n, "column")}")
         if (!vs.all { absent(it) || num(it) != null }) return bad("$which: each value must be a number or null")
         cells.add(vs.map { num(it) })
     }
     if (cells.none { r -> r.any { it != null } }) return bad("no values")
-    return ok(Chart.Matrix(str(s.opt("title")), rows.map { it as String }, columns, cells))
+    return ok(Chart.Matrix(str(s["title"]), rows.map { it as String }, columns, cells))
 }
 
-private fun timeline(s: JSONObject): ChartParse {
-    listProblem(s.opt("events"), "events", "{\"date\", \"label\"}", MAX_EVENTS)?.let { return bad(it) }
+private fun timeline(s: Obj): ChartParse {
+    listProblem(s["events"], "events", "{\"date\", \"label\"}", MAX_EVENTS)?.let { return bad(it) }
     val events = ArrayList<Chart.Timeline.Event>()
-    for ((i, e) in list(s.getJSONArray("events")).withIndex()) {
-        val o = e as? JSONObject
-        val l = o?.opt("label")
+    for ((i, e) in (s["events"] as List<*>).withIndex()) {
+        val o = e as? Obj
+        val l = o?.get("label")
         if (o == null || !isText(l, 60, 1)) return bad("event ${i + 1} needs a \"label\" of at most 60 characters")
         val which = "event \"$l\""
-        val from = dateSpan(o.opt("date")) ?: return bad("$which: date must be YYYY, YYYY-MM or YYYY-MM-DD")
-        val end = o.opt("end")
+        val from = dateSpan(o["date"]) ?: return bad("$which: date must be YYYY, YYYY-MM or YYYY-MM-DD")
+        val end = o["end"]
         var last = from.second
         if (!absent(end)) {
             val to = dateSpan(end) ?: return bad("$which: end must be YYYY, YYYY-MM or YYYY-MM-DD")
             if (to.second < from.first) return bad("$which: end is before date")
             last = to.second
         }
-        val lane = o.opt("lane")
+        val lane = o["lane"]
         if (!absent(lane) && !isText(lane, 40)) return bad("$which: lane must be text, at most 40 characters")
-        events.add(Chart.Timeline.Event(l as String, o.getString("date"), end as? String, lane as? String ?: "", from.first, last))
+        events.add(Chart.Timeline.Event(l as String, o["date"] as String, end as? String, lane as? String ?: "", from.first, last))
     }
     val lanes = events.map { it.lane }.distinct()
     if (lanes.size > MAX_LANES) return bad("at most $MAX_LANES lanes")
-    return ok(Chart.Timeline(str(s.opt("title")), events.sortedWith(compareBy({ it.first }, { it.last })), lanes))
+    return ok(Chart.Timeline(str(s["title"]), events.sortedWith(compareBy({ it.first }, { it.last })), lanes))
 }
 
-private fun calendar(s: JSONObject): ChartParse {
-    listProblem(s.opt("days"), "days", "{\"date\", \"value\"}", MAX_DAYS)?.let { return bad(it) }
+private fun calendar(s: Obj): ChartParse {
+    listProblem(s["days"], "days", "{\"date\", \"value\"}", MAX_DAYS)?.let { return bad(it) }
     val days = ArrayList<Chart.Calendar.Day>()
     val seen = HashSet<String>()
-    for ((i, d) in list(s.getJSONArray("days")).withIndex()) {
-        val o = d as? JSONObject
-        val date = o?.opt("date")
+    for ((i, d) in (s["days"] as List<*>).withIndex()) {
+        val o = d as? Obj
+        val date = o?.get("date")
         val at = if (isText(date, 10, 10)) dateSpan(date) else null
         if (o == null || at == null) return bad("day ${i + 1}: date must be YYYY-MM-DD")
-        val value = num(o.opt("value")) ?: return bad("day $date: value must be a number")
+        val value = num(o["value"]) ?: return bad("day $date: value must be a number")
         if (!seen.add(date as String)) return bad("day $date comes twice")
         days.add(Chart.Calendar.Day(date, at.first, value))
     }
     if (weeksOf(days.map { it.day }).second > MAX_WEEKS) return bad("the days span more than a year")
-    return ok(Chart.Calendar(str(s.opt("title")), str(s.opt("unit")), days.sortedBy { it.day }))
+    return ok(Chart.Calendar(str(s["title"]), str(s["unit"]), days.sortedBy { it.day }))
 }
 
-private fun treemap(s: JSONObject): ChartParse {
-    listProblem(s.opt("items"), "items", "{\"label\", \"value\"}", MAX_TILES)?.let { return bad(it) }
+private fun treemap(s: Obj): ChartParse {
+    listProblem(s["items"], "items", "{\"label\", \"value\"}", MAX_TILES)?.let { return bad(it) }
     val items = ArrayList<Chart.Treemap.Item>()
-    for ((i, it) in list(s.getJSONArray("items")).withIndex()) {
-        val o = it as? JSONObject
-        val l = o?.opt("label")
+    for ((i, it) in (s["items"] as List<*>).withIndex()) {
+        val o = it as? Obj
+        val l = o?.get("label")
         if (o == null || !isText(l, 60, 1)) return bad("item ${i + 1} needs a \"label\" of at most 60 characters")
-        val value = num(o.opt("value"))
+        val value = num(o["value"])
         if (value == null || value <= 0) return bad("item \"$l\": value must be a number above 0")
         items.add(Chart.Treemap.Item(l as String, value))
     }
-    return ok(Chart.Treemap(str(s.opt("title")), str(s.opt("unit")), items.sortedByDescending { it.value }))
+    return ok(Chart.Treemap(str(s["title"]), str(s["unit"]), items.sortedByDescending { it.value }))
 }
 
-private fun compare(s: JSONObject): ChartParse {
-    val ca = s.opt("columns") as? JSONArray
-    if (ca == null || ca.length() < 2 || ca.length() > MAX_COMPARED) return bad("columns must be a list of 2 to $MAX_COMPARED names")
-    val columns = list(ca)
+private fun compare(s: Obj): ChartParse {
+    val columns = s["columns"] as? List<*>
+    if (columns == null || columns.size < 2 || columns.size > MAX_COMPARED) return bad("columns must be a list of 2 to $MAX_COMPARED names")
     if (!columns.all { isText(it, 60, 1) }) return bad("each column must be a name of at most 60 characters")
-    listProblem(s.opt("rows"), "rows", "{\"label\", \"values\"}", MAX_ROWS)?.let { return bad(it) }
+    listProblem(s["rows"], "rows", "{\"label\", \"values\"}", MAX_ROWS)?.let { return bad(it) }
     val n = columns.size
     val rows = ArrayList<Chart.Compare.Row>()
-    for ((i, r) in list(s.getJSONArray("rows")).withIndex()) {
-        val o = r as? JSONObject
-        val l = o?.opt("label")
+    for ((i, r) in (s["rows"] as List<*>).withIndex()) {
+        val o = r as? Obj
+        val l = o?.get("label")
         if (o == null || !isText(l, 60, 1)) return bad("row ${i + 1} needs a \"label\" of at most 60 characters")
         val which = "row \"$l\""
-        val vs = (o.opt("values") as? JSONArray)?.let(::list) ?: return bad("$which needs \"values\", one per column")
+        val vs = o["values"] as? List<*> ?: return bad("$which needs \"values\", one per column")
         if (vs.size != n) return bad("$which has ${values(vs.size)} for ${count(n, "column")}")
         if (!vs.all { absent(it) || isText(it, 80) }) return bad("$which: each value must be text of at most 80 characters, or null")
-        val best = o.opt("best")
+        val best = o["best"]
         val b = num(best)
         if (!absent(best) && (b == null || b != floor(b) || b < 0 || b >= n)) return bad("$which: best must be a column number from 0 to ${n - 1}")
         rows.add(Chart.Compare.Row(l as String, vs.map { it as? String }, b?.toInt()))
     }
-    return ok(Chart.Compare(str(s.opt("title")), columns.map { it as String }, rows))
+    return ok(Chart.Compare(str(s["title"]), columns.map { it as String }, rows))
+}
+
+// ---------- strict JSON, as JSON.parse reads it ----------
+
+private class JsonError(message: String) : Exception(message)
+
+/** A JSON text's value, how many levels its lists and objects nest, and its largest number in size. */
+private class JsonDoc(val value: Any?, val depth: Int, val biggest: Double)
+
+/** A list or an object still open, and the key its next value goes under when it is an object. */
+private class JsonOpen(val list: ArrayList<Any?>?, val map: LinkedHashMap<String, Any?>?) {
+    var key = ""
+    val value: Any get() = map ?: list!!
+}
+
+/** [src] as RFC 8259 JSON: Map, List, Double, String, Boolean and null; a key given twice keeps its last value. No recursion, so no depth overflows the stack. */
+private fun readJson(src: String): JsonDoc {
+    var i = 0
+    var depth = 0
+    var biggest = 0.0
+    fun at() = if (i < src.length) src[i] else '\u0000'
+    fun fail(what: String): Nothing = throw JsonError(if (i < src.length) "$what at character ${i + 1}" else "the text ends early")
+    fun space() {
+        while (i < src.length && src[i] in " \t\n\r") i++
+    }
+    fun digits(): Boolean {
+        val from = i
+        while (i < src.length && src[i] in '0'..'9') i++
+        return i > from
+    }
+    fun number(): Double {
+        val from = i
+        if (at() == '-') i++
+        if (at() == '0') i++ else if (!digits()) fail("a bad number")
+        if (at() == '.') {
+            i++
+            if (!digits()) fail("a bad number")
+        }
+        if (at() == 'e' || at() == 'E') {
+            i++
+            if (at() == '+' || at() == '-') i++
+            if (!digits()) fail("a bad number")
+        }
+        val d = src.substring(from, i).toDouble()
+        biggest = maxOf(biggest, abs(d))
+        return d
+    }
+    fun text(): String {
+        val b = StringBuilder()
+        i++
+        while (true) {
+            if (i >= src.length) fail("unterminated text")
+            val c = src[i]
+            when {
+                c == '"' -> {
+                    i++
+                    return b.toString()
+                }
+                c < ' ' -> fail("a control character in text")
+                c != '\\' -> b.append(c)
+                else -> {
+                    i++
+                    when (at()) {
+                        '"' -> b.append('"')
+                        '\\' -> b.append('\\')
+                        '/' -> b.append('/')
+                        'b' -> b.append('\b')
+                        'f' -> b.append('\u000c')
+                        'n' -> b.append('\n')
+                        'r' -> b.append('\r')
+                        't' -> b.append('\t')
+                        'u' -> {
+                            val hex = src.substring(i + 1, minOf(i + 5, src.length))
+                            if (hex.length < 4 || !hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) fail("a bad escape")
+                            b.append(hex.toInt(16).toChar())
+                            i += 4
+                        }
+                        else -> fail("a bad escape")
+                    }
+                }
+            }
+            i++
+        }
+    }
+    // The open lists and objects, innermost last.
+    val open = ArrayList<JsonOpen>()
+    fun key() {
+        space()
+        if (at() != '"') fail("a key not in quotes")
+        open.last().key = text()
+        space()
+        if (at() != ':') fail("no colon after a key")
+        i++
+    }
+    while (true) {
+        space()
+        var value: Any?
+        when (at()) {
+            '{', '[' -> {
+                val obj = at() == '{'
+                i++
+                open.add(if (obj) JsonOpen(null, LinkedHashMap()) else JsonOpen(ArrayList(), null))
+                depth = maxOf(depth, open.size)
+                space()
+                if (at() != (if (obj) '}' else ']')) {
+                    if (obj) key()
+                    continue
+                }
+                i++
+                value = open.removeAt(open.size - 1).value
+            }
+            '"' -> value = text()
+            't', 'f', 'n' -> {
+                val word = listOf("true", "false", "null").firstOrNull { src.startsWith(it, i) } ?: fail("an unexpected word")
+                i += word.length
+                value = if (word == "null") null else word == "true"
+            }
+            else -> value = if (at() == '-' || at() in '0'..'9') number() else fail("an unexpected character")
+        }
+        // A value ended: it goes in its list or object, and each one that closes after it goes in the one around it.
+        while (true) {
+            space()
+            val top = open.lastOrNull() ?: if (i < src.length) fail("text after the JSON value") else return JsonDoc(value, depth, biggest)
+            if (top.map != null) top.map[top.key] = value else top.list!!.add(value)
+            if (at() == ',') {
+                i++
+                if (top.map != null) key()
+                break
+            }
+            val close = if (top.map != null) '}' else ']'
+            if (at() != close) fail("no comma or $close")
+            i++
+            value = open.removeAt(open.size - 1).value
+        }
+    }
 }
 
 // ---------- dates ----------
@@ -503,7 +644,7 @@ data class Tile(val i: Int, val x: Float, val y: Float, val w: Float, val h: Flo
 
 /** Squarified treemap (Bruls, Huizing and van Wijk): boxes for [vs], largest first, in a [w] by [h] rectangle, as near square as they get. */
 fun squarify(vs: List<Double>, w: Float, h: Float): List<Tile> {
-    val scale = w.toDouble() * h / vs.sum()
+    val total = vs.sum()
     val out = ArrayList<Tile>()
     var x = 0.0
     var y = 0.0
@@ -540,7 +681,8 @@ fun squarify(vs: List<Double>, w: Float, h: Float): List<Tile> {
         row.clear()
     }
     vs.forEachIndexed { i, v ->
-        val area = v * scale
+        // The share first: w * h / total overflows when the values are tiny.
+        val area = v / total * w * h
         val side = minOf(rw, rh)
         val areas = row.map { it.second }
         if (row.isNotEmpty() && worst(areas + area, side) > worst(areas, side)) lay()
@@ -594,6 +736,8 @@ fun niceTicks(lo0: Double, hi0: Double, count: Int = 4): List<Double> {
     val raw = (hi - lo) / count
     val mag = 10.0.pow(floor(log10(raw)))
     val step = (listOf(1.0, 2.0, 2.5, 5.0, 10.0).firstOrNull { it * mag >= raw } ?: 10.0) * mag
+    // A span too thin for a float's digits has no round steps: its ends are the ticks.
+    if (!(step > 0) || !step.isFinite()) return listOf(lo, hi)
     val out = ArrayList<Double>()
     var t = floor(lo / step) * step
     while (t < hi + step * 0.999 && out.size <= 20) {
@@ -601,7 +745,7 @@ fun niceTicks(lo0: Double, hi0: Double, count: Int = 4): List<Double> {
         out.add(BigDecimal(t).round(MathContext(12)).toDouble())
         t += step
     }
-    return out
+    return if (out.size > 1 && out.first() < out.last()) out else listOf(lo, hi)
 }
 
 /** The chart's values as rows of text, a header row first: for screen readers and the watch. */

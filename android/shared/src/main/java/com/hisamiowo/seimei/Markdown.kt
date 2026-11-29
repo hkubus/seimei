@@ -1,5 +1,7 @@
 package com.hisamiowo.seimei
 
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -42,12 +44,12 @@ private val INLINE = Regex(
         "|~~([^~\\n]+)~~" +
         "|(?<![\\w*])\\*([^*\\s](?:[^*\\n]*[^*\\s])?)\\*(?![\\w*])" +
         "|(?<!\\w)_([^_\\n]+)_(?!\\w)" +
-        // Maths: \$ is a dollar; $$...$$, \(...\), \[...\], and $...$ by Pandoc's rule, so "$5 and $10" stays text.
+        // Maths: \$ is a dollar; $$...$$, \(...\), and $...$ by Pandoc's rule, so "$5 and $10" and "$HOME/bin:$PATH" stay text.
+        // None holds code or a link, as in md.js. \[ is maths only on lines of its own: in a line, "\[1\]" is an escaped bracket.
         """|\\\$""" +
-        """|\$\$([^`]+?)\$\$""" +
-        """|\\\((.+?)\\\)""" +
-        """|\\\[(.+?)\\\]""" +
-        """|\$(?![\s$])((?:\\.|[^$\\`])*?[^\s\\`$])\$(?![\d$])"""
+        """|\$\$((?:(?!https?://)[^`])+?)\$\$""" +
+        """|\\\(((?:(?!https?://)[^`])+?)\\\)""" +
+        """|\$(?![\s$])((?:(?!https?://)(?:\\.|[^$\\`]))*?[^\s\\`$])\$(?![\p{L}\p{N}$])"""
 )
 private val FENCE = Regex("^\\s*(```|~~~)\\s*([\\w-]*)")
 private val DISPLAY = Regex("""^\s*(\$\$|\\\[)(.*)$""")
@@ -55,6 +57,12 @@ private val ITEM = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
 private val RULE = Regex("^\\s*([-*_])(\\s*\\1){2,}\\s*$")
 private val TABLE_SEP = Regex("^\\s*\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)*\\|?\\s*$")
 private val HEADING = Regex("^(#{1,6})\\s+(.*)$")
+
+/** The tag of the maths in a line of text: each holds its formula's source. */
+const val TEX = "tex"
+
+/** Maths drawn as text can reach past its line, with scripts on scripts: a Text that holds some clips to its own box. */
+fun Modifier.clipMaths(t: AnnotatedString) = if (t.hasStringAnnotations(TEX, 0, t.length)) clipToBounds() else this
 
 class Markdown(private val c: MdColors) {
     private fun AnnotatedString.Builder.inline(src: String) {
@@ -72,7 +80,13 @@ class Markdown(private val c: MdColors) {
                 g[7].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[7]) }
                 g[8].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[8]) }
                 m.value == "\\$" -> append('$')
-                else -> g.subList(9, 13).firstOrNull { it.isNotEmpty() }.let { if (it.isNullOrBlank()) append(m.value) else appendTex(it) }
+                else -> g.subList(9, 12).firstOrNull { it.isNotEmpty() }.let {
+                    if (it.isNullOrBlank()) append(m.value) else {
+                        pushStringAnnotation(TEX, it)
+                        appendTex(it)
+                        pop()
+                    }
+                }
             }
         }
         append(src.substring(at))
@@ -94,12 +108,14 @@ class Markdown(private val c: MdColors) {
 
     private fun indent(l: String) = l.length - l.trimStart().length
     private fun isTable(ls: List<String>, i: Int) = '|' in ls[i] && i + 1 < ls.size && TABLE_SEP.matches(ls[i + 1])
-    private fun startsBlock(ls: List<String>, i: Int) = FENCE.containsMatchIn(ls[i]) || HEADING.matches(ls[i]) ||
-        ls[i].startsWith(">") || ITEM.matches(ls[i]) || RULE.matches(ls[i]) || isTable(ls, i) || display(ls, i) != null
+    private fun startsBlock(ls: List<String>, i: Int, live: Boolean) = FENCE.containsMatchIn(ls[i]) || HEADING.matches(ls[i]) ||
+        ls[i].startsWith(">") || ITEM.matches(ls[i]) || RULE.matches(ls[i]) || isTable(ls, i) || display(ls, i, live) != null
+    // Only blank lines from i on: a block that reaches here is still streaming in a [live] reply.
+    private fun atEnd(ls: List<String>, i: Int) = ls.subList(minOf(i, ls.size), ls.size).all { it.isBlank() }
 
     // Display maths from line i: $$ or \[ starting the line and its closing ending it, there or on a later line with no blank one
-    // between; the maths and its last line. Unclosed at the end, it is a reply still streaming.
-    private fun display(ls: List<String>, i: Int): Pair<String, Int>? {
+    // between; the maths and its last line. Unclosed at the end, it is maths still streaming in a [live] reply, and text in a finished one.
+    private fun display(ls: List<String>, i: Int, live: Boolean): Pair<String, Int>? {
         val m = DISPLAY.find(ls[i]) ?: return null
         val close = if (m.groupValues[1] == "\$\$") "\$\$" else "\\]"
         val body = ArrayList<String>()
@@ -116,7 +132,7 @@ class Markdown(private val c: MdColors) {
             text.substring(0, at).trim().let { if (it.isNotEmpty()) body.add(it) }
             return if (body.isEmpty()) null else body.joinToString("\n") to j
         }
-        return if (body.isEmpty()) null else body.joinToString("\n") to ls.size - 1
+        return if (!live || body.isEmpty()) null else body.joinToString("\n") to ls.size - 1
     }
 
     // A chart block, or its source and why it didn't draw; [open] is a block still streaming.
@@ -129,7 +145,7 @@ class Markdown(private val c: MdColors) {
     private fun cells(row: String) =
         row.trim().removePrefix("|").removeSuffix("|").split(Regex("(?<!\\\\)\\|")).map { inline(it.trim()) }
 
-    private fun list(ls: List<String>, start: Int): Pair<Block, Int> {
+    private fun list(ls: List<String>, start: Int, live: Boolean): Pair<Block, Int> {
         var i = start
         val base = indent(ls[i])
         fun ordered(l: String) = l.trimStart().firstOrNull()?.isDigit() == true
@@ -151,9 +167,11 @@ class Markdown(private val c: MdColors) {
             i++
         }
         val first = ITEM.find(ls[start])!!.groupValues[2].takeWhile { it.isDigit() }.toIntOrNull() ?: 1
-        val blocks = items.map { item ->
+        // Only the last item can still be streaming.
+        val open = live && atEnd(ls, i)
+        val blocks = items.mapIndexed { k, item ->
             val rest = item.drop(1)
-            listOf<Block>(Block.Para(inline(item[0]))) + if (rest.isEmpty()) emptyList() else parse(rest.joinToString("\n"))
+            listOf<Block>(Block.Para(inline(item[0]))) + if (rest.isEmpty()) emptyList() else parse(rest.joinToString("\n"), open && k == items.size - 1)
         }
         return Block.Bullets(isOrdered, first, blocks) to i
     }
@@ -167,7 +185,7 @@ class Markdown(private val c: MdColors) {
             val line = ls[i]
             val fence = FENCE.find(line)
             val heading = HEADING.matchEntire(line)
-            val maths = if (fence == null) display(ls, i) else null
+            val maths = if (fence == null) display(ls, i, live) else null
             when {
                 line.isBlank() -> i++
                 fence != null -> {
@@ -200,7 +218,7 @@ class Markdown(private val c: MdColors) {
                 line.startsWith(">") -> {
                     val body = ArrayList<String>()
                     while (i < ls.size && ls[i].startsWith(">")) body.add(ls[i++].replace(Regex("^>\\s?"), ""))
-                    out.add(Block.Quote(parse(body.joinToString("\n"))))
+                    out.add(Block.Quote(parse(body.joinToString("\n"), live && atEnd(ls, i))))
                 }
                 isTable(ls, i) -> {
                     val head = cells(ls[i])
@@ -210,14 +228,14 @@ class Markdown(private val c: MdColors) {
                     out.add(Block.Table(head, rows))
                 }
                 ITEM.matches(line) -> {
-                    val (b, next) = list(ls, i)
+                    val (b, next) = list(ls, i, live)
                     out.add(b)
                     i = next
                 }
                 else -> {
                     val para = arrayListOf(line)
                     i++
-                    while (i < ls.size && ls[i].isNotBlank() && !startsBlock(ls, i)) para.add(ls[i++])
+                    while (i < ls.size && ls[i].isNotBlank() && !startsBlock(ls, i, live)) para.add(ls[i++])
                     out.add(Block.Para(lines(para)))
                 }
             }

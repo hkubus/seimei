@@ -59,6 +59,9 @@ private val SKIP = setOf("left", "right", "big", "Big", "bigg", "Bigg", "bigl", 
 private val MATRICES = mapOf("pmatrix" to ("(" to ")"), "bmatrix" to ("[" to "]"), "Bmatrix" to ("{" to "}"), "vmatrix" to ("|" to "|"),
     "Vmatrix" to ("\u2016" to "\u2016"), "matrix" to ("" to ""), "smallmatrix" to ("" to ""))
 
+// Groups, scripts and fractions nest at most this deep; what is deeper stays as written, so no formula overflows the stack.
+private const val MAX_NESTING = 20
+
 private val SUP = SpanStyle(baselineShift = BaselineShift.Superscript, fontSize = 0.72.em)
 private val SUB = SpanStyle(baselineShift = BaselineShift.Subscript, fontSize = 0.72.em)
 private val ITALIC = SpanStyle(fontStyle = FontStyle.Italic)
@@ -74,10 +77,14 @@ class TexWriter(private val out: AnnotatedString.Builder, private val display: B
     private var last = ' '
     // Inside a super- or subscript, where relations go unspaced.
     private var script = 0
+    private var depth = 0
 
     fun write(s: String) {
+        if (depth >= MAX_NESTING) return put(s)
+        depth++
         var i = 0
         while (i < s.length) i = atom(s, i)
+        depth--
     }
 
     private fun put(t: String) {
