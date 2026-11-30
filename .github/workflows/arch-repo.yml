@@ -58,12 +58,14 @@ jobs:
           PKGVER: ${{ steps.ver.outputs.pkgver }}
         run: |
           useradd -m builder
-          mkdir -p /tmp/build /tmp/out
+          mkdir -p /tmp/build/repo/contrib /tmp/out
+          cp -a desktop /tmp/build/repo/desktop
+          cp -a contrib/arch /tmp/build/repo/contrib/arch
+          cp -a LICENSE /tmp/build/repo/LICENSE
           cp contrib/arch/PKGBUILD /tmp/build/PKGBUILD
           sed -i "s/^pkgver=.*/pkgver=${PKGVER}/" /tmp/build/PKGBUILD
           chown -R builder:builder /tmp/build /tmp/out
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          su - builder -c "cd /tmp/build && SRC_ROOT='$GITHUB_WORKSPACE' PKGDEST=/tmp/out makepkg -f --noconfirm"
+          su - builder -c "cd /tmp/build && SRC_ROOT=/tmp/build/repo PKGDEST=/tmp/out makepkg -f --noconfirm"
           ls -la /tmp/out
 
       - name: Upload package artifact
