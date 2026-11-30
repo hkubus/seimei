@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use regex::Regex;
 use seimei_proto::BoxFuture;
@@ -209,8 +209,12 @@ pub trait SessionSource: Sync {
     fn stop(&self, _row: &Live) -> BoxFuture<Result<(), String>> {
         Box::pin(async { Err("This session cannot be interrupted from here.".into()) })
     }
-    /// Lightweight fingerprint for `Watcher::follow` (changes whenever new steps appear).
+    /// Lightweight local fingerprint for `Watcher::follow` (changes whenever new steps appear).
     fn fingerprint(&self, row: &Live, tick: u64) -> Option<u64>;
+    /// Optional async fingerprint for remote providers, polled only while the user is actively viewing the session.
+    fn remote_fingerprint(&self, _row: &Live, _tick: u64) -> Option<BoxFuture<Option<u64>>> {
+        None
+    }
 }
 
 static SOURCES: [&'static dyn SessionSource; 4] = [&dsh_web::SOURCE, &vibe::SOURCE, &agy::SOURCE, &t3_code::SOURCE];
@@ -1208,12 +1212,16 @@ pub struct Watcher {
     happenings: Mutex<SessionEvents>,
     /// Each listed session's follow target as of the last scan: follow watches these.
     targets: Mutex<Vec<FollowTarget>>,
+    /// External sessions whose page was read recently: remote follow probes only these.
+    viewed: Mutex<HashMap<i64, Instant>>,
     /// Wakes `run` and `follow` immediately after a send or answer lands on a session.
     nudge: Notify,
 }
 
 /// How often follow checks for new session steps: a page shows a new step within about this long.
 const FOLLOW: Duration = Duration::from_millis(250);
+/// How long an external session stays eligible for remote follow probes after its page is read.
+const VIEW_TTL: Duration = Duration::from_secs(60);
 
 /// The sessions whose fingerprint changed since the last look; stamps becomes what each is now.
 /// A session seen for the first time has not changed; a listed session whose file appears later (0 -> nonzero) has.
@@ -1267,8 +1275,24 @@ impl Watcher {
             list: Mutex::default(),
             happenings: Mutex::default(),
             targets: Mutex::default(),
+            viewed: Mutex::default(),
             nudge: Notify::new(),
         }
+    }
+
+    /// Record that a client just viewed or acted on session `pid`, enabling live remote follow probes for `VIEW_TTL`.
+    pub fn touch_view(&self, pid: i64) {
+        let now = Instant::now();
+        let mut viewed = self.viewed.lock().unwrap();
+        viewed.retain(|_, t| now.saturating_duration_since(*t) < VIEW_TTL);
+        viewed.insert(pid, now);
+    }
+
+    fn viewed_pids(&self) -> HashSet<i64> {
+        let now = Instant::now();
+        let mut viewed = self.viewed.lock().unwrap();
+        viewed.retain(|_, t| now.saturating_duration_since(*t) < VIEW_TTL);
+        viewed.keys().copied().collect()
     }
 
     /// Ask the watcher and follower to check right away (e.g. after sending a message or answering a question).
@@ -1357,7 +1381,32 @@ impl Watcher {
             }
             let cur = tick;
             tick = tick.wrapping_add(1);
-            let now = tokio::task::spawn_blocking(move || probe_targets(&targets, cur)).await.unwrap_or_default();
+            let viewed = self.viewed_pids();
+            let mut local = Vec::with_capacity(targets.len());
+            let mut remote = Vec::new();
+            for t in targets {
+                if let FollowTarget::External { pid, kind, ref row } = t
+                    && viewed.contains(&pid)
+                    && let Some(fut) = source_for_kind(kind).and_then(|s| s.remote_fingerprint(row, cur))
+                {
+                    remote.push((pid, fut));
+                    continue;
+                }
+                local.push(t);
+            }
+            let local_fut = tokio::task::spawn_blocking(move || probe_targets(&local, cur));
+            let remote_fut = async move {
+                let mut out = Vec::with_capacity(remote.len());
+                for (pid, fut) in remote {
+                    if let Some(fp) = fut.await {
+                        out.push((pid, fp));
+                    }
+                }
+                out
+            };
+            let (local_res, remote_res) = tokio::join!(local_fut, remote_fut);
+            let mut now = local_res.unwrap_or_default();
+            now.extend(remote_res);
             for pid in grown(&mut stamps, &now) {
                 self.events.flash(json!({"type": "s", "pid": pid}));
             }

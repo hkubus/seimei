@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use seimei_proto::acp::{self, Event, Update};
 use seimei_proto::{BoxFuture, Permission, PermissionRequest, codex};
@@ -32,6 +32,8 @@ pub struct Session {
     model: String,
     /// Antigravity CLI session: read turn token totals and compaction state from its transcript on disk.
     is_agy: bool,
+    /// Incremental transcript cursor for an Antigravity session, avoiding full rescans each turn.
+    agy_cursor: Option<Arc<Mutex<crate::agy::TranscriptCursor>>>,
     /// Last seen `CHECKPOINT` count in an Antigravity transcript, to emit `Ev::Compacted` when one lands.
     agy_checkpoints: usize,
     /// True while a manual or idle `/compact` turn is running on an Antigravity session.
@@ -89,7 +91,16 @@ impl Session {
             .or_else(|| client.session["models"]["currentModelId"].as_str().map(String::from))
             .or_else(|| client.session["model"].as_str().map(String::from))
             .unwrap_or_else(|| "codex".into());
-        let agy_checkpoints = if is_agy { crate::agy::checkpoint_count(None, &client.session_id) } else { 0 };
+        let (agy_cursor, agy_checkpoints) = if is_agy {
+            let cursor = Arc::new(Mutex::new(crate::agy::TranscriptCursor::default()));
+            let c = cursor.clone();
+            let sid = client.session_id.clone();
+            let cp =
+                tokio::task::spawn_blocking(move || c.lock().unwrap().scan(None, &sid).checkpoints).await.unwrap_or(0);
+            (Some(cursor), cp)
+        } else {
+            (None, 0)
+        };
         Ok(Session {
             client,
             queue: VecDeque::new(),
@@ -103,6 +114,7 @@ impl Session {
             usage: None,
             model,
             is_agy,
+            agy_cursor,
             agy_checkpoints,
             compacting: false,
         })
@@ -157,7 +169,7 @@ impl Session {
         }
     }
 
-    fn read(&mut self, ev: Event) {
+    async fn read(&mut self, ev: Event) {
         match ev {
             Event::Update(Update::Text(t)) => {
                 self.flush_thought();
@@ -202,18 +214,25 @@ impl Session {
                 if self.is_agy {
                     self.usage = None;
                     let session = self.client.session_id.clone();
-                    let cp = crate::agy::checkpoint_count(None, &session);
+                    let scan = if let Some(cursor) = self.agy_cursor.clone() {
+                        let sid = session.clone();
+                        tokio::task::spawn_blocking(move || cursor.lock().unwrap().scan(None, &sid))
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        crate::agy::TurnScan::default()
+                    };
                     let was_compacting = std::mem::take(&mut self.compacting);
-                    if cp > self.agy_checkpoints || was_compacting {
-                        self.agy_checkpoints = cp;
+                    if scan.checkpoints > self.agy_checkpoints || was_compacting {
+                        self.agy_checkpoints = scan.checkpoints;
                         self.queue.push_back(Ev::Compacted);
                     }
-                    if let Some(u) = crate::agy::session_usage(None, &session) {
-                        self.queue.push_back(Ev::Usage(session, Some(u)));
+                    if scan.usage.is_some() || !scan.steps.is_empty() {
+                        self.queue.push_back(Ev::Usage(session, scan.usage, Some(scan.steps)));
                     }
                 } else if let Some(u) = self.usage.take() {
                     let session = self.client.session_id.clone();
-                    self.queue.push_back(Ev::Usage(session, Some(model_usage(&u, &self.model))));
+                    self.queue.push_back(Ev::Usage(session, Some(model_usage(&u, &self.model)), None));
                 }
                 let cancelled = std::mem::take(&mut self.stopping) || end.as_deref() == Ok("cancelled");
                 let failed = match end {
@@ -271,7 +290,7 @@ impl Harness for Session {
                     return Some(ev);
                 }
                 let ev = self.client.recv().await?;
-                self.read(ev);
+                self.read(ev).await;
             }
         })
     }
@@ -299,7 +318,16 @@ impl Harness for Session {
             return Box::pin(async { Ok(0) });
         }
         let sid = self.client.session_id.clone();
-        Box::pin(async move { Ok(crate::agy::context_used(None, &sid)) })
+        let cursor = self.agy_cursor.clone();
+        Box::pin(async move {
+            let used = tokio::task::spawn_blocking(move || match cursor {
+                Some(c) => c.lock().unwrap().context_used(None, &sid),
+                None => crate::agy::context_used(None, &sid),
+            })
+            .await
+            .unwrap_or(0);
+            Ok(used)
+        })
     }
 
     fn close(&mut self) -> Fut<'_, ()> {
@@ -444,6 +472,7 @@ mod tests {
             usage: None,
             model: "fake".into(),
             is_agy: false,
+            agy_cursor: None,
             agy_checkpoints: 0,
             compacting: false,
         };

@@ -268,6 +268,39 @@ pub fn live(own: &Own) -> Vec<Live> {
     out
 }
 
+/// Minimal rows for peer inbox sockets: skips reading the store manifest, chunks and journal.
+fn inbox_rows(own: &Own) -> Vec<Live> {
+    held()
+        .into_iter()
+        .filter(|h| !own.contains_key(&h.sid))
+        .map(|h| {
+            let scr = crate::terminal::screen_of(h.pid);
+            let rec = json!({
+                "vibe": {
+                    "dir": h.dir,
+                    "holder": h.pid,
+                    "screen": scr,
+                    "inbox": sessions::inbox_path(KIND, &h.sid),
+                }
+            });
+            Live {
+                name: format!("Vibe {}", chars(&h.sid, 8)),
+                pid: key(&h.sid),
+                session_id: h.sid,
+                status: String::new(),
+                since: 0.0,
+                active: 0.0,
+                cwd: String::new(),
+                kind: KIND.into(),
+                rec,
+                origin: String::new(),
+                origin_pid: 0,
+                view_pid: 0,
+            }
+        })
+        .collect()
+}
+
 /// The store folder of a row's session.
 fn dir_of(row: &Live) -> Result<PathBuf, String> {
     row.rec["vibe"]["dir"].as_str().map(PathBuf::from).ok_or_else(|| "not a Vibe session".into())
@@ -398,6 +431,10 @@ impl SessionSource for Source {
 
     fn scan(&self, own: &Own) -> Vec<Live> {
         live(own)
+    }
+
+    fn inbox_rows(&self, own: &Own) -> Vec<Live> {
+        inbox_rows(own)
     }
 
     fn holder_pid(&self, row: &Live) -> Option<i64> {

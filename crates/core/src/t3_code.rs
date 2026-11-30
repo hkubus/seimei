@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::DateTime;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -39,6 +39,15 @@ pub static SOURCE: Source = Source;
 
 type ProjectsEntry = (String, Instant, HashMap<String, String>);
 type ClientEntry = Option<(Config, Arc<Client>)>;
+type FileStamp = Option<(u64, Option<SystemTime>)>;
+
+struct ConfigCache {
+    cfg_path: PathBuf,
+    cfg_stamp: FileStamp,
+    token_path: Option<PathBuf>,
+    token_stamp: FileStamp,
+    value: Option<Config>,
+}
 
 /// Cached API fingerprint per thread id so intermediate follow ticks avoid remote calls.
 static API_STAMPS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
@@ -47,6 +56,10 @@ static PROJECTS_CACHE: LazyLock<Mutex<ProjectsEntry>> =
     LazyLock::new(|| Mutex::new((String::new(), Instant::now() - PROJECTS_TTL * 2, HashMap::new())));
 /// Cached shared client keyed by `(url, token, ca_file)` so HTTP/2 and MCP sessions are reused.
 static CLIENT_CACHE: LazyLock<Mutex<ClientEntry>> = LazyLock::new(Default::default);
+/// Cached parsed `[plugins.t3code]` config, revalidated by file size and mtime.
+static CONFIG_CACHE: LazyLock<Mutex<Option<ConfigCache>>> = LazyLock::new(Default::default);
+/// Latest rows from `live()`, reused by `inbox_rows` so the inbox loop never polls the network.
+static LAST_LIVE: LazyLock<Mutex<Vec<Live>>> = LazyLock::new(Default::default);
 
 /// Dedicated single-threaded tokio runtime on its own OS thread for sync `SessionSource` calls.
 /// This avoids panicking when `sessions::live` is called from inside an async tokio worker thread.
@@ -111,12 +124,40 @@ impl Config {
     }
 }
 
-/// Load `[plugins.t3code]` from config.toml when configured and readable.
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// Load `[plugins.t3code]` from config.toml when configured and readable, caching until either file changes.
 pub fn configured() -> Option<Config> {
-    let text = fs::read_to_string(config_file()).ok()?;
-    let root: toml::Table = text.parse().ok()?;
-    let table = root.get("plugins")?.as_table()?.get("t3code")?.as_table()?;
-    Config::from_table(table).ok()
+    let cfg_path = config_file();
+    let cfg_stamp = file_stamp(&cfg_path);
+    {
+        let cache = CONFIG_CACHE.lock().unwrap();
+        if let Some(c) = cache.as_ref()
+            && c.cfg_path == cfg_path
+            && c.cfg_stamp == cfg_stamp
+            && c.token_path.as_deref().map(file_stamp) == c.token_path.as_ref().map(|_| c.token_stamp)
+        {
+            return c.value.clone();
+        }
+    }
+    let mut token_path = None;
+    let mut token_stamp = None;
+    let value = (|| -> Option<Config> {
+        let text = fs::read_to_string(&cfg_path).ok()?;
+        let root: toml::Table = text.parse().ok()?;
+        let table = root.get("plugins")?.as_table()?.get("t3code")?.as_table()?;
+        let raw_token = table.get("token_file").and_then(|v| v.as_str()).unwrap_or(TOKEN_FILE);
+        let tp = PathBuf::from(expand(raw_token));
+        token_stamp = file_stamp(&tp);
+        token_path = Some(tp);
+        Config::from_table(table).ok()
+    })();
+    *CONFIG_CACHE.lock().unwrap() =
+        Some(ConfigCache { cfg_path, cfg_stamp, token_path, token_stamp, value: value.clone() });
+    value
 }
 
 /// Streamable HTTP MCP client for a T3 Code server.
@@ -385,6 +426,7 @@ fn project_roots(client: &Arc<Client>) -> HashMap<String, String> {
 /// Active T3 Code threads as rows of seimei's session list, newest activity first.
 pub fn live(own: &Own) -> Vec<Live> {
     let Some(cfg) = configured() else {
+        LAST_LIVE.lock().unwrap().clear();
         return vec![];
     };
     let Ok(client) = shared_client(&cfg) else {
@@ -403,10 +445,10 @@ pub fn live(own: &Own) -> Vec<Live> {
     let Ok(val) = res else {
         return vec![];
     };
-    let mut out = vec![];
+    let mut all_rows = vec![];
     for t in val["threads"].as_array().into_iter().flatten() {
         let tid = as_text(&t["threadId"]);
-        if tid.is_empty() || own.contains_key(&tid) || t["parentThreadId"].is_string() {
+        if tid.is_empty() || t["parentThreadId"].is_string() {
             continue;
         }
         let title = t["title"].as_str().map(str::trim).filter(|s| !s.is_empty());
@@ -428,7 +470,7 @@ pub fn live(own: &Own) -> Vec<Live> {
                 "inbox": sessions::inbox_path(KIND, &tid),
             }
         });
-        out.push(Live {
+        all_rows.push(Live {
             name,
             pid: key(&tid),
             session_id: tid,
@@ -443,8 +485,9 @@ pub fn live(own: &Own) -> Vec<Live> {
             view_pid: 0,
         });
     }
-    out.sort_by(|a, b| b.active.total_cmp(&a.active));
-    out
+    all_rows.sort_by(|a, b| b.active.total_cmp(&a.active));
+    *LAST_LIVE.lock().unwrap() = all_rows.clone();
+    all_rows.into_iter().filter(|r| !own.contains_key(&r.session_id)).collect()
 }
 
 fn client_from_config() -> Result<Arc<Client>, String> {
@@ -606,40 +649,50 @@ pub fn page(row: &Live, from: Option<u64>) -> Result<(Value, Value), String> {
     Ok((timeline, open))
 }
 
-/// Lightweight fingerprint for `Watcher::follow`, throttled to every 4th tick (~1 s).
-fn api_stamp(row: &Live, tick: u64) -> u64 {
+/// Local fingerprint from the row already fetched by `Watcher::run`, avoiding per-thread network calls.
+fn row_stamp(row: &Live) -> u64 {
+    let mut h = DefaultHasher::new();
+    row.status.hash(&mut h);
+    row.active.to_bits().hash(&mut h);
+    h.finish().max(1)
+}
+
+/// Async API fingerprint for an actively viewed T3 Code thread, throttled to every 4th tick (~1 s).
+async fn api_stamp_async(tid: String, tick: u64) -> Option<u64> {
     if !tick.is_multiple_of(4)
-        && let Some(&cached) = API_STAMPS.lock().unwrap().get(&row.session_id)
+        && let Some(&cached) = API_STAMPS.lock().unwrap().get(&tid)
     {
-        return cached;
+        return Some(cached);
     }
-    let stamp = (|| -> Option<u64> {
-        let client = client_from_config().ok()?;
-        let tid = row.session_id.clone();
-        let read = run_sync(async move {
-            client
+    let stamp = match client_from_config() {
+        Ok(client) => {
+            let read = client
                 .call_tool(
                     "t3_thread_read",
-                    json!({"threadId": tid, "view": "activity", "limit": 1, "maxCharsPerItem": 128}),
+                    json!({"threadId": &tid, "view": "activity", "limit": 1, "maxCharsPerItem": 128}),
                     Duration::from_secs(2),
                 )
-                .await
-        })
-        .ok()?;
-        let mut h = DefaultHasher::new();
-        read["thread"]["itemCount"].as_u64().hash(&mut h);
-        read["thread"]["status"].as_str().hash(&mut h);
-        read["thread"]["updatedAt"].as_str().hash(&mut h);
-        read["nextPosition"].as_u64().hash(&mut h);
-        Some(h.finish().max(1))
-    })()
-    .unwrap_or(0);
+                .await;
+            match read {
+                Ok(read) => {
+                    let mut h = DefaultHasher::new();
+                    read["thread"]["itemCount"].as_u64().hash(&mut h);
+                    read["thread"]["status"].as_str().hash(&mut h);
+                    read["thread"]["updatedAt"].as_str().hash(&mut h);
+                    read["nextPosition"].as_u64().hash(&mut h);
+                    h.finish().max(1)
+                }
+                Err(_) => 0,
+            }
+        }
+        Err(_) => 0,
+    };
     let mut cache = API_STAMPS.lock().unwrap();
     if cache.len() > 200 {
         cache.clear();
     }
-    cache.insert(row.session_id.clone(), stamp);
-    stamp
+    cache.insert(tid, stamp);
+    Some(stamp)
 }
 
 impl SessionSource for Source {
@@ -657,6 +710,14 @@ impl SessionSource for Source {
 
     fn scan(&self, own: &Own) -> Vec<Live> {
         live(own)
+    }
+
+    fn inbox_rows(&self, own: &Own) -> Vec<Live> {
+        if configured().is_none() {
+            LAST_LIVE.lock().unwrap().clear();
+            return vec![];
+        }
+        LAST_LIVE.lock().unwrap().iter().filter(|r| !own.contains_key(&r.session_id)).cloned().collect()
     }
 
     fn pid_text(&self, row: &Live) -> String {
@@ -706,9 +767,13 @@ impl SessionSource for Source {
         })
     }
 
-    fn fingerprint(&self, row: &Live, tick: u64) -> Option<u64> {
-        let api = api_stamp(row, tick);
-        Some(api)
+    fn fingerprint(&self, row: &Live, _tick: u64) -> Option<u64> {
+        Some(row_stamp(row))
+    }
+
+    fn remote_fingerprint(&self, row: &Live, tick: u64) -> Option<BoxFuture<Option<u64>>> {
+        let tid = row.session_id.clone();
+        Some(Box::pin(api_stamp_async(tid, tick)))
     }
 }
 
@@ -818,5 +883,31 @@ mod tests {
         let val = client.call_tool("t3_project_list", json!({"limit": 5}), Duration::from_secs(5)).await.unwrap();
         assert_eq!(val["projects"][0]["title"], "demo");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn fingerprint_tracks_row_changes_without_network() {
+        let mut row = Live {
+            name: "demo".into(),
+            pid: key("t-1"),
+            session_id: "t-1".into(),
+            status: "idle".into(),
+            since: 100.0,
+            active: 100.0,
+            cwd: "/tmp".into(),
+            kind: KIND.into(),
+            rec: json!({"t3code": {}}),
+            origin: String::new(),
+            origin_pid: 0,
+            view_pid: 0,
+        };
+        let fp1 = SOURCE.fingerprint(&row, 0).unwrap();
+        assert_eq!(fp1, SOURCE.fingerprint(&row, 4).unwrap());
+        row.active = 101.0;
+        let fp2 = SOURCE.fingerprint(&row, 4).unwrap();
+        assert_ne!(fp1, fp2);
+        row.status = "busy".into();
+        let fp3 = SOURCE.fingerprint(&row, 8).unwrap();
+        assert_ne!(fp2, fp3);
     }
 }

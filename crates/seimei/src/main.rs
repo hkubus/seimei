@@ -367,7 +367,7 @@ fn runtime(workers: usize) -> tokio::runtime::Runtime {
     // Cap async and blocking threads so high-core hosts do not spend tens of MB on idle per-thread heaps.
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
-        .max_blocking_threads(4)
+        .max_blocking_threads(16)
         .enable_all()
         .build()
         .expect("a runtime")
@@ -444,7 +444,8 @@ fn main() {
         ([origin.clone()].into(), Some(auth))
     };
     // Bind the port first: a second server (a respawn while one runs) must stop here, before it replaces the plugin sockets, writes the event log or resumes the running server's shikigami.
-    let rt = runtime(2);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+    let rt = runtime(workers);
     let listener = web_on.then(|| {
         rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))
             .unwrap_or_else(|e| die(&format!("port {port}: {e}")))

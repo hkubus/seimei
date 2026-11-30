@@ -2,7 +2,7 @@
 //! seimei never writes there: a message goes into the session's terminal window instead.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -392,6 +392,38 @@ pub fn live(own: &Own) -> Vec<Live> {
     out
 }
 
+/// Minimal rows for peer inbox sockets: skips reading up to 16 MB of transcript per session.
+fn inbox_rows(own: &Own) -> Vec<Live> {
+    held()
+        .into_iter()
+        .filter(|h| !own.contains_key(&h.sid))
+        .map(|h| {
+            let scr = crate::terminal::screen_of(h.pid);
+            let rec = json!({
+                "agy": {
+                    "holder": h.pid,
+                    "screen": scr,
+                    "inbox": sessions::inbox_path(KIND, &h.sid),
+                }
+            });
+            Live {
+                name: format!("agy {}", chars(&h.sid, 8)),
+                pid: key(&h.sid),
+                session_id: h.sid,
+                status: String::new(),
+                since: 0.0,
+                active: 0.0,
+                cwd: String::new(),
+                kind: KIND.into(),
+                rec,
+                origin: String::new(),
+                origin_pid: 0,
+                view_pid: 0,
+            }
+        })
+        .collect()
+}
+
 fn transcript_of(row: &Live) -> Result<PathBuf, String> {
     let path = row.rec["agy"]["transcript"].as_str().map(PathBuf::from).ok_or("not an agy session")?;
     if path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl") {
@@ -565,6 +597,10 @@ impl SessionSource for Source {
 
     fn scan(&self, own: &Own) -> Vec<Live> {
         live(own)
+    }
+
+    fn inbox_rows(&self, own: &Own) -> Vec<Live> {
+        inbox_rows(own)
     }
 
     fn holder_pid(&self, row: &Live) -> Option<i64> {
@@ -902,6 +938,161 @@ pub struct StepUsage {
     pub model: String,
     #[serde(default)]
     pub created_at: String,
+}
+
+/// Summary produced by one incremental scan of an Antigravity `transcript.jsonl`.
+#[derive(Default)]
+pub struct TurnScan {
+    pub checkpoints: usize,
+    pub usage: Option<Value>,
+    pub steps: Vec<StepUsage>,
+    pub context_used: i64,
+}
+
+/// Incremental reader for one Antigravity `transcript.jsonl`, scanning only newly appended bytes each turn.
+#[derive(Default)]
+pub struct TranscriptCursor {
+    offset: u64,
+    checkpoints: usize,
+    totals: BTreeMap<String, [i64; 3]>,
+    last_context: i64,
+}
+
+impl TranscriptCursor {
+    /// Scan bytes appended since the last call and return cumulative checkpoints, cumulative usage, and new step snapshots.
+    pub fn scan(&mut self, root: Option<&Path>, sid: &str) -> TurnScan {
+        if sid.is_empty() {
+            return TurnScan::default();
+        }
+        let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
+        let path = transcript_path(&base, sid);
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return TurnScan {
+                checkpoints: self.checkpoints,
+                usage: totals_value(&self.totals),
+                steps: vec![],
+                context_used: self.last_context,
+            };
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.offset {
+            self.offset = 0;
+            self.checkpoints = 0;
+            self.totals.clear();
+            self.last_context = 0;
+        }
+        if self.offset > 0 && file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return TurnScan {
+                checkpoints: self.checkpoints,
+                usage: totals_value(&self.totals),
+                steps: vec![],
+                context_used: self.last_context,
+            };
+        }
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        let mut steps: Vec<StepUsage> = vec![];
+        loop {
+            buf.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
+            if n == 0 {
+                break;
+            }
+            // Leave an incomplete trailing line unread until it finishes with a newline.
+            if !buf.ends_with(b"\n") {
+                break;
+            }
+            self.offset += n as u64;
+            let line = String::from_utf8_lossy(&buf);
+            let is_cp = line.contains("\"CHECKPOINT\"");
+            let is_pr = line.contains("\"PLANNER_RESPONSE\"");
+            if !is_cp && !is_pr {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            match v["type"].as_str() {
+                Some("CHECKPOINT") => {
+                    self.checkpoints += 1;
+                    self.last_context = 0;
+                }
+                Some("PLANNER_RESPONSE") => {
+                    let inp = v["input_tokens"].as_i64().unwrap_or(0);
+                    let out = v["output_tokens"].as_i64().unwrap_or(0);
+                    let cache = v["cache_read_tokens"].as_i64().unwrap_or(0);
+                    if inp + cache > 0 {
+                        self.last_context = inp + cache;
+                    }
+                    if inp != 0 || out != 0 || cache != 0 {
+                        let model = v["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("agy").to_string();
+                        let e = self.totals.entry(model).or_insert([0; 3]);
+                        e[0] += inp;
+                        e[1] += out;
+                        e[2] += cache;
+                    }
+                    if let Some(step_index) = v["step_index"].as_u64() {
+                        let input_tokens = v["input_tokens"].as_u64().unwrap_or(0);
+                        let cache_read_tokens = v["cache_read_tokens"].as_u64().unwrap_or(0);
+                        let output_tokens = v["output_tokens"].as_u64().unwrap_or(0);
+                        if input_tokens != 0 || cache_read_tokens != 0 || output_tokens != 0 {
+                            let step = StepUsage {
+                                step_index,
+                                input_tokens,
+                                cache_read_tokens,
+                                model: as_text(&v["model"]),
+                                created_at: as_text(&v["created_at"]),
+                            };
+                            if steps.last().is_some_and(|prev| prev.step_index == step_index) {
+                                *steps.last_mut().unwrap() = step;
+                            } else {
+                                steps.push(step);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        TurnScan {
+            checkpoints: self.checkpoints,
+            usage: totals_value(&self.totals),
+            steps,
+            context_used: self.last_context,
+        }
+    }
+
+    /// Return cached context size if the file has not grown since the last scan, else compute it without advancing the cursor.
+    pub fn context_used(&self, root: Option<&Path>, sid: &str) -> i64 {
+        if sid.is_empty() {
+            return 0;
+        }
+        let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
+        let path = transcript_path(&base, sid);
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() == self.offset
+        {
+            return self.last_context;
+        }
+        context_used(root, sid)
+    }
+}
+
+fn totals_value(totals: &BTreeMap<String, [i64; 3]>) -> Option<Value> {
+    if totals.is_empty() {
+        return None;
+    }
+    let mut out = Map::new();
+    for (model, &[inp, output, cache]) in totals {
+        out.insert(
+            model.clone(),
+            json!({
+                "inputTokens": inp,
+                "outputTokens": output,
+                "cacheReadInputTokens": cache,
+                "cacheCreationInputTokens": 0,
+            }),
+        );
+    }
+    Some(Value::Object(out))
 }
 
 /// Read `PLANNER_RESPONSE` token snapshots from an Antigravity transcript, optionally after `after_step`.
@@ -1424,6 +1615,49 @@ mod tests {
         std::fs::write(&path, rows.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
         assert_eq!(context_used(Some(&dir), sid), 0);
         assert_eq!(checkpoint_count(Some(&dir), sid), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_cursor_scans_incrementally_and_matches_full_readers() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("seimei-agy-cursor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sid = "s-cursor";
+        let path = transcript_path(&dir, sid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let l1 = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "m1", "input_tokens": 1000, "output_tokens": 200, "cache_read_tokens": 5000, "created_at": "2026-11-30T12:00:00Z"}).to_string();
+        let l2 = json!({"step_index": 2, "type": "CHECKPOINT"}).to_string();
+        let l3 = json!({"step_index": 3, "type": "PLANNER_RESPONSE", "model": "m1", "input_tokens": 400, "output_tokens": 100, "cache_read_tokens": 1000, "created_at": "2026-11-30T12:01:00Z"}).to_string();
+
+        // Write line 1 plus half of line 2 (no trailing newline yet).
+        std::fs::write(&path, format!("{l1}\n{}", &l2[..10])).unwrap();
+        let mut cursor = TranscriptCursor::default();
+        let s1 = cursor.scan(Some(&dir), sid);
+        assert_eq!(s1.checkpoints, 0);
+        assert_eq!(s1.context_used, 6000);
+        assert_eq!(s1.steps.len(), 1);
+        assert_eq!(s1.steps[0].step_index, 1);
+        assert_eq!(s1.usage, session_usage(Some(&dir), sid));
+
+        // Finish line 2 and append line 3.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(f, "{}\n{l3}\n", &l2[10..]).unwrap();
+        drop(f);
+        let s2 = cursor.scan(Some(&dir), sid);
+        assert_eq!(s2.checkpoints, 1);
+        assert_eq!(s2.context_used, 1400);
+        assert_eq!(s2.steps.len(), 1);
+        assert_eq!(s2.steps[0].step_index, 3);
+        assert_eq!(s2.usage, session_usage(Some(&dir), sid));
+        assert_eq!(cursor.context_used(Some(&dir), sid), context_used(Some(&dir), sid));
+
+        // Truncating the transcript resets the cursor cleanly.
+        std::fs::write(&path, format!("{l3}\n")).unwrap();
+        let s3 = cursor.scan(Some(&dir), sid);
+        assert_eq!(s3.checkpoints, 0);
+        assert_eq!(s3.usage, session_usage(Some(&dir), sid));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

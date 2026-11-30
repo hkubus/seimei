@@ -27,7 +27,7 @@ const WARN_AT: [f64; 2] = [0.8, 0.95];
 const FIVE: f64 = 5.0 * 3600.0;
 const TOP: usize = 10;
 const AGY_POLL: Duration = Duration::from_secs(180);
-const AGY_MIN_GAP: f64 = 15.0;
+const AGY_MIN_GAP: f64 = 180.0;
 
 fn name(key: &str) -> &str {
     NAMES.iter().find(|n| n.0 == key).map_or(key, |n| n.1)
@@ -196,9 +196,9 @@ impl AgyState {
         if min_age > 0.0 && *last > 0.0 && now() - *last < min_age {
             return Ok(None);
         }
-        let res = agy::fetch_quota(cfg).await?;
+        let res = agy::fetch_quota(cfg).await;
         *last = now();
-        Ok(Some(res))
+        Ok(Some(res?))
     }
 
     fn today(&self, root: &Path, day: f64) -> Vec<(String, Spend)> {
@@ -523,10 +523,18 @@ impl Usage {
         h["warned"][wkey] = warned;
     }
 
-    /// Add one finished turn's tokens to today's tally. key: the session's harness (see `harness_key`).
-    /// A session seen for the first time only counts when it is fresh; otherwise its totals hold history from before seimei watched it.
-    pub fn turn(&self, label: &str, key: &str, session: &str, model_usage: Option<&Value>, fresh: bool) {
-        let Some(models) = model_usage.and_then(Value::as_object).filter(|m| !m.is_empty()) else { return };
+    /// Update `seen` and `today.sessions` in memory; returns `(dirty, flash)` for the caller to persist once.
+    fn apply_turn(
+        d: &mut Value,
+        label: &str,
+        key: &str,
+        session: &str,
+        model_usage: Option<&Value>,
+        fresh: bool,
+    ) -> (bool, bool) {
+        let Some(models) = model_usage.and_then(Value::as_object).filter(|m| !m.is_empty()) else {
+            return (false, false);
+        };
         let fields = [
             ("input", "inputTokens"),
             ("output", "outputTokens"),
@@ -537,7 +545,6 @@ impl Usage {
             .iter()
             .map(|(k, f)| (k.to_string(), json!(models.values().map(|m| m[f].as_i64().unwrap_or(0)).sum::<i64>())))
             .collect();
-        let mut d = self.data.lock().unwrap();
         let seen = d["seen"].as_object_mut().expect("seen is an object");
         let base = seen.shift_remove(session).or(fresh.then(|| json!({})));
         seen.insert(session.into(), Value::Object(totals.clone()));
@@ -546,8 +553,7 @@ impl Usage {
             seen.shift_remove(&first);
         }
         let Some(base) = base else {
-            save_json(&self.path, &*d);
-            return;
+            return (true, false);
         };
         let mut turn: Vec<(String, i64)> =
             totals.iter().map(|(k, v)| (k.clone(), v.as_i64().unwrap_or(0) - base[k].as_i64().unwrap_or(0))).collect();
@@ -555,7 +561,7 @@ impl Usage {
             // The totals were reset, e.g. by /clear.
             turn = totals.iter().map(|(k, v)| (k.clone(), v.as_i64().unwrap_or(0))).collect();
         }
-        Usage::roll(&mut d);
+        Usage::roll(d);
         let slot = {
             let sessions = d["today"]["sessions"].as_object().expect("today.sessions is an object");
             session_slot(sessions, label, key)
@@ -572,7 +578,83 @@ impl Usage {
         for (k, v) in turn {
             s[&k] = json!(s[&k].as_i64().unwrap_or(0) + v);
         }
-        self.changed(&mut d);
+        (true, true)
+    }
+
+    /// Apply new `PLANNER_RESPONSE` steps to `agy_cache` in memory; returns `(dirty, notices)`.
+    fn apply_agy_steps(d: &mut Value, session: &str, steps: &[agy::StepUsage]) -> (bool, Vec<String>) {
+        if session.is_empty() || steps.is_empty() {
+            return (false, vec![]);
+        }
+        let mut prev: Option<agy::StepUsage> =
+            d["agy_cache"].get(session).and_then(|v| serde_json::from_value(v.clone()).ok());
+        let after = prev.as_ref().map(|p| p.step_index);
+        let mut notices = vec![];
+        let mut progressed = false;
+        for cur in steps {
+            if after.is_some_and(|last| cur.step_index <= last) {
+                continue;
+            }
+            if let Some(p) = &prev
+                && let Some(msg) = agy::cache_invalidation_notice(p, cur)
+            {
+                notices.push(msg);
+            }
+            prev = Some(cur.clone());
+            progressed = true;
+        }
+        if !progressed {
+            return (false, notices);
+        }
+        if let Some(last) = prev
+            && let Ok(val) = serde_json::to_value(last)
+        {
+            let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
+            cache.shift_remove(session);
+            cache.insert(session.into(), val);
+            while cache.len() > 300 {
+                let Some(first) = cache.keys().next().cloned() else { break };
+                cache.shift_remove(&first);
+            }
+            return (true, notices);
+        }
+        (false, notices)
+    }
+
+    /// Add one finished turn's tokens to today's tally. key: the session's harness (see `harness_key`).
+    /// A session seen for the first time only counts when it is fresh; otherwise its totals hold history from before seimei watched it.
+    pub fn turn(&self, label: &str, key: &str, session: &str, model_usage: Option<&Value>, fresh: bool) {
+        let mut d = self.data.lock().unwrap();
+        let (dirty, flash) = Usage::apply_turn(&mut d, label, key, session, model_usage, fresh);
+        if flash {
+            self.changed(&mut d);
+        } else if dirty {
+            save_json(&self.path, &*d);
+        }
+    }
+
+    /// Record a finished turn's tokens and check prompt-cache invalidation in a single lock and save.
+    pub fn record_turn(
+        &self,
+        label: &str,
+        key: &str,
+        session: &str,
+        model_usage: Option<&Value>,
+        fresh: bool,
+        steps: Option<&[agy::StepUsage]>,
+    ) -> Vec<String> {
+        let mut d = self.data.lock().unwrap();
+        let (turn_dirty, flash) = Usage::apply_turn(&mut d, label, key, session, model_usage, fresh);
+        let (cache_dirty, notices) = match steps {
+            Some(steps) if key == agy::KIND => Usage::apply_agy_steps(&mut d, session, steps),
+            _ => (false, vec![]),
+        };
+        if flash {
+            self.changed(&mut d);
+        } else if turn_dirty || cache_dirty {
+            save_json(&self.path, &*d);
+        }
+        notices
     }
 
     /// Seed any harness-specific prompt-cache tracker when resuming a session.
@@ -587,16 +669,12 @@ impl Usage {
         if harness == agy::KIND { self.check_agy_cache(None, session) } else { vec![] }
     }
 
-    /// Seed the cache tracker for a resumed Antigravity session if not yet tracked, so historical steps do not spam.
-    pub fn seed_agy_cache(&self, root: Option<&Path>, session: &str) {
+    /// Seed the cache tracker for a resumed Antigravity session from an already-read last step.
+    pub fn seed_agy_cache_step(&self, session: &str, last: Option<&agy::StepUsage>) {
+        let Some(last) = last else { return };
         if session.is_empty() {
             return;
         }
-        if self.data.lock().unwrap()["agy_cache"].get(session).is_some() {
-            return;
-        }
-        let steps = agy::read_step_usage(root, session, None);
-        let Some(last) = steps.last() else { return };
         let Ok(val) = serde_json::to_value(last) else { return };
         let mut d = self.data.lock().unwrap();
         let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
@@ -611,40 +689,34 @@ impl Usage {
         save_json(&self.path, &*d);
     }
 
+    /// Seed the cache tracker for a resumed Antigravity session if not yet tracked, so historical steps do not spam.
+    pub fn seed_agy_cache(&self, root: Option<&Path>, session: &str) {
+        if session.is_empty() {
+            return;
+        }
+        if self.data.lock().unwrap()["agy_cache"].get(session).is_some() {
+            return;
+        }
+        let steps = agy::read_step_usage(root, session, None);
+        self.seed_agy_cache_step(session, steps.last());
+    }
+
     /// Check new `PLANNER_RESPONSE` steps for an Antigravity session and return any prompt cache invalidation notices.
     pub fn check_agy_cache(&self, root: Option<&Path>, session: &str) -> Vec<String> {
         if session.is_empty() {
             return vec![];
         }
-        let mut prev: Option<agy::StepUsage> = {
+        let after = {
             let d = self.data.lock().unwrap();
-            d["agy_cache"].get(session).and_then(|v| serde_json::from_value(v.clone()).ok())
+            d["agy_cache"].get(session).and_then(|v| v["step_index"].as_u64())
         };
-        let after = prev.as_ref().map(|p| p.step_index);
         let steps = agy::read_step_usage(root, session, after);
         if steps.is_empty() {
             return vec![];
         }
-        let mut notices = vec![];
-        for cur in steps {
-            if let Some(p) = &prev
-                && let Some(msg) = agy::cache_invalidation_notice(p, &cur)
-            {
-                notices.push(msg);
-            }
-            prev = Some(cur);
-        }
-        if let Some(last) = prev
-            && let Ok(val) = serde_json::to_value(last)
-        {
-            let mut d = self.data.lock().unwrap();
-            let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
-            cache.shift_remove(session);
-            cache.insert(session.into(), val);
-            while cache.len() > 300 {
-                let Some(first) = cache.keys().next().cloned() else { break };
-                cache.shift_remove(&first);
-            }
+        let mut d = self.data.lock().unwrap();
+        let (dirty, notices) = Usage::apply_agy_steps(&mut d, session, &steps);
+        if dirty {
             save_json(&self.path, &*d);
         }
         notices
@@ -1801,6 +1873,19 @@ mod tests {
                  gemini-4-hydrogen-medium)"
             ]
         );
+        // record_turn updates today's tally and checks pre-scanned steps in a single save.
+        let tok = json!({"gemini-4-hydrogen-medium": {
+            "inputTokens": 86_000, "outputTokens": 500, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0
+        }});
+        let s6 = agy::StepUsage {
+            step_index: 6,
+            input_tokens: 90_000,
+            cache_read_tokens: 0,
+            model: "gemini-4-hydrogen-medium".into(),
+            created_at: "2026-11-28T12:14:00Z".into(),
+        };
+        let combined = u2.record_turn("seimei", agy::KIND, sid, Some(&tok), true, Some(&[s6]));
+        assert_eq!(combined, vec!["cache invalidated: 86k -> 0 cached (90k uncached, 1 min gap)"]);
         let _ = std::fs::remove_dir_all(&base);
     }
 

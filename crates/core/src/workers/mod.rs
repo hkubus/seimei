@@ -905,6 +905,8 @@ struct Session {
     acp: Option<acp::Client>,
     /// True when the ACP agent is Antigravity CLI (`agy`).
     acp_agy: bool,
+    /// Incremental transcript cursor for an Antigravity worker session.
+    acp_agy_cursor: Option<Arc<Mutex<crate::agy::TranscriptCursor>>>,
     /// Latest token usage update from an ACP agent (e.g. Codex) before turn end.
     acp_usage: Option<Value>,
     /// An ACP turn runs; messages sent meanwhile wait in queued for the next one.
@@ -957,6 +959,7 @@ impl Session {
             client: None,
             acp: None,
             acp_agy: false,
+            acp_agy_cursor: None,
             acp_usage: None,
             turn: false,
             queued: vec![],
@@ -994,7 +997,7 @@ impl Session {
                     None => self.ended().await,
                 },
                 ev = next(self.acp.as_mut().map(acp::Client::recv)) => match ev {
-                    Some(e) => self.acp_event(e),
+                    Some(e) => self.acp_event(e).await,
                     None => self.ended().await,
                 },
                 _ = sleep_until(grace.unwrap_or_else(far)), if grace.is_some() => self.settle(),
@@ -1018,6 +1021,7 @@ impl Session {
         if let Some(mut c) = self.acp.take() {
             c.close().await;
         }
+        self.acp_agy_cursor = None;
         self.pool.plugins.forget(&self.w.name(), Some(&self.w.id));
         self.turn = false;
         self.stopping = false;

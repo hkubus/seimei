@@ -1924,6 +1924,7 @@ async fn session(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let (sess, path) = attempt!(user_session(&app, &pid).await);
+    app.watcher.touch_view(sess.pid);
     let start =
         q.get("from").filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit())).and_then(|f| f.parse().ok());
     let info = fresh_session_info(app.watcher.row(sess.pid), &sess);
@@ -2006,6 +2007,7 @@ async fn session_archive(State(app): Shared, UrlPath(pid): UrlPath<String>, byte
 async fn session_stop(State(app): Shared, UrlPath(pid): UrlPath<String>) -> Response {
     let (sess, _) = attempt!(user_session(&app, &pid).await);
     if let Some(src) = sessions::source_for(&sess) {
+        app.watcher.touch_view(sess.pid);
         return match src.stop(&sess).await {
             Ok(()) => {
                 app.watcher.nudge();
@@ -2037,6 +2039,7 @@ async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: 
         return text(StatusCode::BAD_REQUEST, "text, up to 20000 characters");
     }
     if let Some(src) = sessions::source_for(&sess) {
+        app.watcher.touch_view(sess.pid);
         return match src.send(&sess, said.trim()).await {
             Ok(outcome) => {
                 app.watcher.nudge();

@@ -58,10 +58,24 @@ impl Session {
             self.pool.changed();
             self.fresh = true;
         }
-        if is_agy && started {
-            self.pool.usage.seed_agy_cache(None, &c.session_id);
-        }
+        let acp_agy_cursor = if is_agy {
+            let cursor = Arc::new(Mutex::new(crate::agy::TranscriptCursor::default()));
+            let c_cur = cursor.clone();
+            let sid = c.session_id.clone();
+            let usage = self.pool.usage.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let scan = c_cur.lock().unwrap().scan(None, &sid);
+                if started {
+                    usage.seed_agy_cache_step(&sid, scan.steps.last());
+                }
+            })
+            .await;
+            Some(cursor)
+        } else {
+            None
+        };
         self.acp_agy = is_agy;
+        self.acp_agy_cursor = acp_agy_cursor;
         self.acp = Some(c);
         Ok(())
     }
@@ -119,7 +133,7 @@ impl Session {
         self.w.add(json!({"type": "update", "text": text}));
     }
 
-    pub(super) fn acp_event(&mut self, ev: acp::Event) {
+    pub(super) async fn acp_event(&mut self, ev: acp::Event) {
         use acp::{Event, Update};
         match ev {
             Event::Update(Update::Text(t)) => {
@@ -169,7 +183,7 @@ impl Session {
                 self.said();
                 self.flush_thought();
                 self.turn = false;
-                self.turn_ended(end);
+                self.turn_ended(end).await;
             }
             Event::Unreadable(line) => eprintln!("seimei: {} wrote: {}", self.w.name(), chars(&line, 200)),
         }
@@ -207,7 +221,7 @@ impl Session {
     }
 
     /// A turn ended with its stop reason (or the agent failed): the next queued message goes on, else it reports.
-    pub(super) fn turn_ended(&mut self, end: Result<String, String>) {
+    pub(super) async fn turn_ended(&mut self, end: Result<String, String>) {
         self.stop_due = None;
         let fresh = self.w.edit(|r| {
             r.turns += 1;
@@ -215,33 +229,41 @@ impl Session {
         });
         let r = self.w.rec();
         let label = format!("{} {}", if self.w.is_thread() { "side thread" } else { "shikigami" }, r.name);
-        let usage = if self.acp_agy {
+        let key = self.pool.harness_key(r.harness.as_deref());
+        let tracker = self.pool.usage.clone();
+        let sid = r.session_id.clone();
+        if self.acp_agy {
             self.acp_usage = None;
-            crate::agy::session_usage(None, &r.session_id)
+            let cursor = self.acp_agy_cursor.clone();
+            let notices = tokio::task::spawn_blocking(move || {
+                let scan = match cursor {
+                    Some(c) => c.lock().unwrap().scan(None, &sid),
+                    None => crate::agy::TurnScan::default(),
+                };
+                tracker.record_turn(&label, &key, &sid, scan.usage.as_ref(), fresh, Some(&scan.steps))
+            })
+            .await
+            .unwrap_or_default();
+            for text in notices {
+                self.w.add(json!({"type": "system", "level": "warn", "text": text}));
+            }
+            self.pool.usage.nudge();
         } else if let Some(u) = self.acp_usage.take() {
             let t = if u["total"].is_object() { &u["total"] } else { &u };
             let n = |k: &str| t[k].as_i64().unwrap_or(0);
             let cached = t["cachedInputTokens"].as_i64().or_else(|| t["cachedReadTokens"].as_i64()).unwrap_or(0);
             let write = t["cacheWriteInputTokens"].as_i64().or_else(|| t["cachedWriteTokens"].as_i64()).unwrap_or(0);
             let model = if r.model.is_empty() { "acp" } else { r.model.as_str() };
-            Some(json!({model: {
+            let usage = json!({model: {
                 "inputTokens": (n("inputTokens") - cached).max(0),
                 "outputTokens": n("outputTokens"),
                 "cacheReadInputTokens": cached,
                 "cacheCreationInputTokens": write,
-            }}))
-        } else {
-            None
-        };
-        if usage.is_some() {
-            let key = self.pool.harness_key(r.harness.as_deref());
-            self.pool.usage.turn(&label, &key, &r.session_id, usage.as_ref(), fresh);
-        }
-        if self.acp_agy {
-            for text in self.pool.usage.check_agy_cache(None, &r.session_id) {
-                self.w.add(json!({"type": "system", "level": "warn", "text": text}));
-            }
-            self.pool.usage.nudge();
+            }});
+            let _ = tokio::task::spawn_blocking(move || {
+                tracker.turn(&label, &key, &sid, Some(&usage), fresh);
+            })
+            .await;
         }
         let stopped = self.stopping || end.as_deref() == Ok("cancelled");
         if !stopped && end.is_ok() && !self.queued.is_empty() {
