@@ -1,0 +1,91 @@
+# Builds an unsigned iOS .ipa of the Seimei app for sideloading (AltStore, SideStore, TrollStore, Sideloadly) and publishes it to a GitHub Release.
+name: ios-ipa
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-ipa.yml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run SeimeiKit tests
+        run: swift test --package-path ios/SeimeiKit
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project and build unsigned .app
+        working-directory: ios
+        run: |
+          xcodegen
+          xcodebuild \
+            -project Seimei.xcodeproj \
+            -scheme Seimei \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package unsigned .ipa
+        working-directory: ios
+        run: |
+          rm -rf Payload Seimei-unsigned.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Seimei.app Payload/
+          zip -qry Seimei-unsigned.ipa Payload
+          ls -lh Seimei-unsigned.ipa
+
+      - name: Upload .ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Seimei-unsigned-ipa
+          path: ios/Seimei-unsigned.ipa
+
+      - name: Publish .ipa to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" ios/Seimei-unsigned.ipa --clobber
+            else
+              gh release create "$tag" ios/Seimei-unsigned.ipa \
+                --title "$tag" \
+                --notes "Unsigned iOS IPA for sideloading."
+            fi
+          else
+            tag="ios-latest"
+            sha=$(git rev-parse --short HEAD)
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" ios/Seimei-unsigned.ipa --clobber
+              gh release edit "$tag" --target "${GITHUB_SHA}" --notes "Unsigned iOS IPA built from commit ${sha}."
+            else
+              gh release create "$tag" ios/Seimei-unsigned.ipa \
+                --target "${GITHUB_SHA}" \
+                --title "iOS Latest" \
+                --notes "Unsigned iOS IPA built from commit ${sha}." \
+                --prerelease
+            fi
+          fi

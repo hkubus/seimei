@@ -1,0 +1,120 @@
+# Builds the meimei-desktop Tauri app as an Arch Linux package and publishes a pacman repository on the gh-pages branch.
+name: arch-repo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "desktop/**"
+      - "contrib/arch/**"
+      - ".github/workflows/arch-repo.yml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: arch-repo
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Install Arch dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git rust pkgconf clang \
+            dbus gtk3 libayatana-appindicator libxcb mesa pipewire wayland webkit2gtk-4.1 xdotool
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute package version
+        id: ver
+        run: |
+          base=$(grep -m1 '^version = ' desktop/src-tauri/Cargo.toml | cut -d'"' -f2)
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            pkgver="${GITHUB_REF_NAME#v}"
+          else
+            rev=$(git rev-list --count HEAD)
+            sha=$(git rev-parse --short HEAD)
+            pkgver="${base}.r${rev}.g${sha}"
+          fi
+          echo "pkgver=${pkgver}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Arch package
+        env:
+          PKGVER: ${{ steps.ver.outputs.pkgver }}
+        run: |
+          useradd -m builder
+          mkdir -p /tmp/build /tmp/out
+          cp contrib/arch/PKGBUILD /tmp/build/PKGBUILD
+          sed -i "s/^pkgver=.*/pkgver=${PKGVER}/" /tmp/build/PKGBUILD
+          chown -R builder:builder /tmp/build /tmp/out
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          su - builder -c "cd /tmp/build && SRC_ROOT='$GITHUB_WORKSPACE' PKGDEST=/tmp/out makepkg -f --noconfirm"
+          ls -la /tmp/out
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meimei-desktop-arch-pkg
+          path: /tmp/out/*.pkg.tar.zst
+
+      - name: Update gh-pages pacman repository
+        env:
+          REPO_NAME: meimei
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          work=/tmp/gh-pages
+          rm -rf "$work"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$work"
+          else
+            mkdir -p "$work"
+            git -C "$work" init -b gh-pages
+            git -C "$work" remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          fi
+
+          mkdir -p "$work/x86_64"
+          rm -f "$work/x86_64"/meimei-desktop-*.pkg.tar.zst
+          cp /tmp/out/meimei-desktop-*.pkg.tar.zst "$work/x86_64/"
+
+          rm -f "$work/x86_64/${REPO_NAME}.db"* "$work/x86_64/${REPO_NAME}.files"*
+          repo-add "$work/x86_64/${REPO_NAME}.db.tar.gz" "$work/x86_64/"*.pkg.tar.zst
+          # GitHub Pages does not follow symlinks reliably; replace repo-add's .db/.files symlinks with regular files.
+          rm -f "$work/x86_64/${REPO_NAME}.db" "$work/x86_64/${REPO_NAME}.files"
+          cp "$work/x86_64/${REPO_NAME}.db.tar.gz" "$work/x86_64/${REPO_NAME}.db"
+          cp "$work/x86_64/${REPO_NAME}.files.tar.gz" "$work/x86_64/${REPO_NAME}.files"
+
+          owner="${GITHUB_REPOSITORY%%/*}"
+          repo="${GITHUB_REPOSITORY#*/}"
+          cat > "$work/index.html" <<EOF
+          <!doctype html>
+          <meta charset="utf-8">
+          <title>meimei Arch Repository</title>
+          <h1>meimei Arch Repository</h1>
+          <p>Add to <code>/etc/pacman.conf</code>:</p>
+          <pre>[${REPO_NAME}]
+          SigLevel = Optional TrustAll
+          Server = https://${owner}.github.io/${repo}/\$arch</pre>
+          <p>Then install:</p>
+          <pre>sudo pacman -Syu meimei-desktop</pre>
+          EOF
+          touch "$work/.nojekyll"
+
+          git -C "$work" config user.name "github-actions[bot]"
+          git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$work" add -A
+          if ! git -C "$work" diff --cached --quiet; then
+            git -C "$work" commit -m "arch-repo : publish meimei-desktop ${{ steps.ver.outputs.pkgver }}"
+            git -C "$work" push origin gh-pages
+          fi

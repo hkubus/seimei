@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=meimei
+Comment=Lets your meimei agent use this computer
+Exec=/usr/bin/meimei-desktop
+Icon=meimei-desktop
+Terminal=false
+Type=Application
+Categories=Development;Utility;
+StartupNotify=false

@@ -1,0 +1,54 @@
+# Maintainer: hkubus
+pkgname=meimei-desktop
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Desktop companion app for meimei (seimei)"
+arch=('x86_64')
+url="https://github.com/hkubus/seimei"
+license=('MIT')
+depends=(
+  'dbus'
+  'gtk3'
+  'libayatana-appindicator'
+  'libxcb'
+  'mesa'
+  'pipewire'
+  'wayland'
+  'webkit2gtk-4.1'
+  'xdotool'
+)
+makedepends=(
+  'clang'
+  'pkgconf'
+  'rust'
+)
+options=('!lto')
+
+# Built from the local repository checkout (or set SRC_ROOT to override).
+_root() {
+  if [ -n "${SRC_ROOT:-}" ]; then
+    printf '%s\n' "$SRC_ROOT"
+  else
+    readlink -f "$startdir/../.."
+  fi
+}
+
+build() {
+  local root
+  root="$(_root)"
+  cd "$root/desktop/src-tauri"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked
+}
+
+package() {
+  local root
+  root="$(_root)"
+  install -Dm755 "$srcdir/target/release/seimei-desktop" "$pkgdir/usr/bin/seimei-desktop"
+  ln -s seimei-desktop "$pkgdir/usr/bin/meimei-desktop"
+  install -Dm644 "$root/contrib/arch/meimei-desktop.desktop" "$pkgdir/usr/share/applications/meimei-desktop.desktop"
+  install -Dm644 "$root/desktop/src-tauri/icons/32x32.png" "$pkgdir/usr/share/icons/hicolor/32x32/apps/meimei-desktop.png"
+  install -Dm644 "$root/desktop/src-tauri/icons/128x128.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/meimei-desktop.png"
+  install -Dm644 "$root/desktop/src-tauri/icons/128x128@2x.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/meimei-desktop.png"
+  install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
