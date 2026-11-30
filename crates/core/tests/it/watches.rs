@@ -578,3 +578,170 @@ fn shikigami_all_done_observes_released_and_add_race() {
     assert!(w.rules().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn session_idle_wakes_with_note_and_handles_failure_and_id() {
+    let dir = std::env::temp_dir().join(format!("seimei-watch-idle-wake-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+    let push = Push::new(
+        events.clone(),
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let woke: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (t, wk) = (told.clone(), woke.clone());
+    let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
+    let _ = w.wake.set(Box::new(move |line| wk.lock().unwrap().push(line.into())));
+
+    // Neither title nor note is rejected.
+    let err = w
+        .add(NewRule { trigger: "session_idle".into(), target: "s1".into(), hours: 1.0, ..Default::default() })
+        .unwrap_err();
+    assert!(err.contains("title") && err.contains("note"), "{err}");
+
+    // Note-only rule matching by session_id survives thread renames and wakes the dispatcher without pinging.
+    let r1 = w
+        .add(NewRule {
+            trigger: "session_idle".into(),
+            target: "thr-42".into(),
+            note: "read thread and report back".into(),
+            hours: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+    let listing = w.listing();
+    assert!(listing.contains("session_idle thr-42 -> wakes you"), "{listing}");
+    assert!(listing.contains("note: read thread and report back"), "{listing}");
+    assert_eq!(w.rows()[0]["sub"], "read thread and report back");
+
+    w.handle(&json!({"type": "sessions", "list": [
+        {"session_id": "thr-42", "pid": 1, "name": "initial title", "status": "busy", "question": false, "waiting_text": ""}
+    ]}));
+    w.handle(&json!({"type": "sessions", "list": [
+        {"session_id": "thr-42", "pid": 1, "name": "renamed thread", "status": "idle", "question": false, "waiting_text": ""}
+    ]}));
+    let got_woke = std::mem::take(&mut *woke.lock().unwrap());
+    assert!(told.lock().unwrap().is_empty(), "note rule must wake, not only tell");
+    assert_eq!(got_woke.len(), 1, "{got_woke:?}");
+    assert!(
+        got_woke[0].contains(&format!("watch {} fired: session_idle renamed thread.", r1["id"].as_str().unwrap())),
+        "{got_woke:?}"
+    );
+    assert!(got_woke[0].contains("Your note: read thread and report back"), "{got_woke:?}");
+    assert!(!got_woke[0].contains("Pinged the user"), "{got_woke:?}");
+    assert!(w.rules().is_empty());
+
+    // Wildcard rule with both note and title fills {name} with the actual session name and catches busy -> failed.
+    let mut sub = events.subscribe_client();
+    w.add(NewRule {
+        trigger: "session_idle".into(),
+        target: "*".into(),
+        title: "{name} ended ({detail})".into(),
+        body: "{detail}".into(),
+        note: "check why it stopped".into(),
+        repeat: true,
+        hours: 1.0,
+        ..Default::default()
+    })
+    .unwrap();
+    w.handle(&json!({"type": "sessions", "list": [
+        {"session_id": "thr-42", "pid": 1, "name": "t3-run", "status": "busy", "question": false, "waiting_text": ""}
+    ]}));
+    w.handle(&json!({"type": "sessions", "list": [
+        {"session_id": "thr-42", "pid": 1, "name": "t3-run", "status": "failed", "question": false, "waiting_text": ""}
+    ]}));
+    let got_woke = std::mem::take(&mut *woke.lock().unwrap());
+    assert_eq!(got_woke.len(), 1, "{got_woke:?}");
+    assert!(got_woke[0].contains("session_idle t3-run: failed"), "{got_woke:?}");
+    assert!(got_woke[0].contains("Your note: check why it stopped"), "{got_woke:?}");
+    assert!(got_woke[0].contains("Pinged the user \"t3-run ended (failed)\""), "{got_woke:?}");
+    let flash = sub.recv().await.unwrap();
+    assert_eq!(
+        (&flash["type"], &flash["title"], &flash["body"]),
+        (&json!("notify"), &json!("t3-run ended (failed)"), &json!("failed"))
+    );
+
+    // waiting -> idle (fast answer + finish) and outside_row Failed line also fire session_idle.
+    w.handle(&json!({"type": "sessions", "list": [
+        {"session_id": "thr-42", "pid": 1, "name": "t3-run", "status": "waiting", "question": true, "ask": "ok?", "waiting_text": ""}
+    ]}));
+    w.handle(&json!({"type": "sessions", "list": [
+        {"session_id": "thr-42", "pid": 1, "name": "t3-run", "status": "idle", "line": "Failed", "question": false, "waiting_text": ""}
+    ]}));
+    let got_woke = std::mem::take(&mut *woke.lock().unwrap());
+    assert_eq!(got_woke.len(), 1, "{got_woke:?}");
+    assert!(got_woke[0].contains("session_idle t3-run: Failed"), "{got_woke:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn shikigami_and_session_asks_triggers_wake_with_note() {
+    let dir = std::env::temp_dir().join(format!("seimei-watch-shiki-wake-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let push = Push::new(
+        Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap()),
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+    );
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let woke: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (t, wk) = (told.clone(), woke.clone());
+    let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| t.lock().unwrap().push(line.into())));
+    let _ = w.wake.set(Box::new(move |line| wk.lock().unwrap().push(line.into())));
+
+    // Ping-only shikigami_done goes to tell; note shikigami_done goes to wake.
+    w.add(NewRule {
+        trigger: "shikigami_done".into(),
+        target: "builder".into(),
+        title: "{name} done".into(),
+        hours: 1.0,
+        ..Default::default()
+    })
+    .unwrap();
+    w.add(NewRule {
+        trigger: "shikigami_done".into(),
+        target: "w-1".into(),
+        note: "merge builder's PR".into(),
+        hours: 1.0,
+        ..Default::default()
+    })
+    .unwrap();
+    w.add(NewRule {
+        trigger: "session_asks".into(),
+        target: "*".into(),
+        note: "relay the question".into(),
+        title: "{name} asks".into(),
+        hours: 1.0,
+        ..Default::default()
+    })
+    .unwrap();
+
+    w.handle(&json!({"type": "workers", "list": [{"id": "w-1", "name": "builder", "state": "running"}]}));
+    w.handle(&json!({"type": "workers", "list": [{"id": "w-1", "name": "builder", "state": "done", "summary": "all tests pass"}]}));
+    let got_told = std::mem::take(&mut *told.lock().unwrap());
+    let got_woke = std::mem::take(&mut *woke.lock().unwrap());
+    assert_eq!(got_told.len(), 1, "{got_told:?}");
+    assert!(got_told[0].contains("pinged the user \"builder done\""), "{got_told:?}");
+    assert_eq!(got_woke.len(), 1, "{got_woke:?}");
+    assert!(got_woke[0].contains("shikigami_done builder: all tests pass"), "{got_woke:?}");
+    assert!(got_woke[0].contains("Your note: merge builder's PR"), "{got_woke:?}");
+
+    w.handle(&json!({"type": "sessions", "list": [{"session_id": "s1", "pid": 1, "name": "box", "status": "busy", "question": false, "waiting_text": ""}]}));
+    w.handle(&json!({"type": "sessions", "list": [{"session_id": "s1", "pid": 1, "name": "box", "status": "waiting", "question": true, "ask": "Ship it?", "waiting_text": ""}]}));
+    let got_woke = std::mem::take(&mut *woke.lock().unwrap());
+    assert_eq!(got_woke.len(), 1, "{got_woke:?}");
+    assert!(got_woke[0].contains("session_asks box: Ship it?"), "{got_woke:?}");
+    assert!(got_woke[0].contains("Your note: relay the question"), "{got_woke:?}");
+    assert!(got_woke[0].contains("Pinged the user \"box asks\""), "{got_woke:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

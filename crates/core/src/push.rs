@@ -3,7 +3,7 @@
 //!
 //! A phone is reached the way its app registered: Firebase Cloud Messaging, APNs, UnifiedPush (Web Push, RFC 8291 and VAPID) or the background websocket.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -593,6 +593,8 @@ struct State {
     left: HashMap<String, f64>,
     /// device -> what its app shows: "chat", another tab, or "page" (an agent's page).
     view: HashMap<String, String>,
+    /// Devices with an open stream whose window is currently unfocused.
+    unfocused: HashSet<String>,
     approvals: Vec<(String, Value)>,
     /// Cards with a notification out (approval:<aid>): withdrawn one by one as they settle.
     shown_approvals: Vec<String>,
@@ -605,7 +607,7 @@ struct State {
 }
 
 impl State {
-    /// Whether the app is on screen: a closed stream means the app just left, and a page in a hidden tab is away.
+    /// Whether the app is on screen and focused: a closed stream, hidden tab or unfocused window counts as away.
     fn is_open(&mut self, dev: &str) -> bool {
         let Some(streams) = self.open.get_mut(dev) else { return false };
         let had = !streams.is_empty();
@@ -613,7 +615,7 @@ impl State {
         if had && streams.is_empty() {
             self.left.insert(dev.into(), now());
         }
-        !streams.is_empty() && self.view.get(dev).is_none_or(|v| v != "hidden")
+        !streams.is_empty() && self.view.get(dev).is_none_or(|v| v != "hidden") && !self.unfocused.contains(dev)
     }
 
     fn on_chat(&mut self, dev: &str) -> bool {
@@ -646,6 +648,7 @@ impl Push {
             s.open.entry(d.into()).or_default().push((id, alive));
             // A page that opens is on screen until it says otherwise.
             s.view.remove(d);
+            s.unfocused.remove(d);
             s.pings.clear();
             s.keyed.clear();
         }
@@ -668,8 +671,35 @@ impl Push {
 
     /// The app on this phone switched views.
     pub fn shows(&self, dev: Option<&str>, view: &str) {
-        if let Some(d) = dev {
-            self.st.lock().unwrap().view.insert(d.into(), view.into());
+        let Some(d) = dev else { return };
+        let mut s = self.st.lock().unwrap();
+        let was_open = s.is_open(d);
+        s.view.insert(d.into(), view.into());
+        let now_open = s.is_open(d);
+        if was_open && !now_open {
+            s.left.insert(d.into(), now());
+        } else if !was_open && now_open {
+            s.pings.clear();
+            s.keyed.clear();
+        }
+    }
+
+    /// Whether a device's window is focused: an unfocused desktop or browser window counts as away for pushes.
+    pub fn set_focused(&self, dev: Option<&str>, focused: bool) {
+        let Some(d) = dev else { return };
+        let mut s = self.st.lock().unwrap();
+        let was_open = s.is_open(d);
+        if focused {
+            s.unfocused.remove(d);
+        } else {
+            s.unfocused.insert(d.into());
+        }
+        let now_open = s.is_open(d);
+        if was_open && !now_open {
+            s.left.insert(d.into(), now());
+        } else if !was_open && now_open {
+            s.pings.clear();
+            s.keyed.clear();
         }
     }
 
@@ -871,10 +901,30 @@ impl Push {
 
     /// A ping the dispatcher chose to send. Returns how many phones it goes to.
     pub fn ping(self: &Arc<Self>, title: &str, body: &str, level: &str, key: Option<&str>, reply: bool) -> usize {
+        self.ping_with(title, body, level, key, reply, if reply { Only::OffChat } else { Only::Closed })
+    }
+
+    /// A watch rule's ping: reaches every paired device even when open on chat, and flashes an in-app notice on open streams.
+    pub fn watch_ping(self: &Arc<Self>, title: &str, body: &str, level: &str, key: Option<&str>, reply: bool) -> usize {
+        self.ping_with(title, body, level, key, reply, Only::All)
+    }
+
+    fn ping_with(
+        self: &Arc<Self>,
+        title: &str,
+        body: &str,
+        level: &str,
+        key: Option<&str>,
+        reply: bool,
+        only: Only,
+    ) -> usize {
         let level = if LEVELS.iter().any(|(l, _)| *l == level) { level } else { "normal" };
         let title = chars(title.trim(), 120);
         let title = if title.is_empty() { "meimei".to_string() } else { title };
         let body = chars(body.trim(), 600);
+        if matches!(only, Only::All) {
+            self.events.flash(json!({"type": "notify", "title": title, "body": body, "level": level}));
+        }
         let sound = level != "silent";
         let (tag, mut data) = if reply {
             let mut d = json!({"title": title, "body": body, "alert": sound as i32});
@@ -920,7 +970,7 @@ impl Push {
         data["kind"] = json!(level_channel(level));
         data["tag"] = json!(tag);
         data["tab"] = json!("chat");
-        self.fire(data, 3600, if reply { Only::OffChat } else { Only::Closed })
+        self.fire(data, 3600, only)
     }
 
     /// A side thread's answer, titled with its name, to the phones without the app open; Reply answers in the thread.

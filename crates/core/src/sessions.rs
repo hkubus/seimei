@@ -991,6 +991,10 @@ pub fn outside_row(s: &Live, project: Value) -> Value {
     };
     let line = match s.status.strip_prefix("failed: ").or(s.status.strip_prefix("unreadable: ")) {
         Some(why) => format!("{}: {why}", if s.status.starts_with("failed") { "Failed" } else { "Unreadable" }),
+        None if s.status == "failed" => {
+            let l = as_text(&s.rec["line"]);
+            if l.is_empty() { "Failed".into() } else { format!("Failed: {l}") }
+        }
         None => as_text(&s.rec["line"]),
     };
     let ask = &s.rec["ask"];

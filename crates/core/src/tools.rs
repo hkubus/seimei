@@ -23,7 +23,7 @@ use crate::transcripts::project_of;
 use crate::uploads::Uploads;
 use crate::usage::Usage;
 use crate::util::{as_text, chars, flag, now, truthy};
-use crate::watches::{self, DEFAULT_HOURS, NewRule, TRIGGERS, WAKES, Watches, mins};
+use crate::watches::{self, DEFAULT_HOURS, NOTE_TRIGGERS, NewRule, TRIGGERS, WAKES, Watches, mins};
 use crate::workers::harness::transcript;
 use crate::workers::{ACTIVE, EFFORTS, MODELS, NewThread, Pool, Quote, Summon, Worker};
 
@@ -991,10 +991,17 @@ impl Tools {
                 };
                 let wakes = WAKES.contains(&rule.trigger.as_str());
                 let hook = rule.trigger == "webhook";
-                // An unknown trigger is the first thing to hear about, then a missing title.
+                let note_trigger = NOTE_TRIGGERS.contains(&rule.trigger.as_str());
+                // An unknown trigger is the first thing to hear about, then a missing title or note.
                 let known = self.watches.triggers().iter().any(|(t, _)| *t == rule.trigger);
-                if !wakes && !hook && rule.title.is_empty() && known {
-                    return text("A rule needs a title for its ping.", true);
+                if !wakes && !hook && known {
+                    if note_trigger {
+                        if rule.title.trim().is_empty() && rule.note.trim().is_empty() {
+                            return text("A rule needs a title for its ping, or a note to wake you.", true);
+                        }
+                    } else if rule.title.is_empty() {
+                        return text("A rule needs a title for its ping.", true);
+                    }
                 }
                 let session = arg(a, "session");
                 if rule.trigger == "after_reboot" && !session.trim().is_empty() {

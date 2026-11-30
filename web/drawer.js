@@ -210,7 +210,7 @@ export function renderDrawer() {
 
   const liveWatches = new Set();
   for (const w of S.watches.slice(0, RECENT.watches)) {
-    const key = `${w.group || 'ping'}:${w.title}`;
+    const key = `${w.id}:${w.group || 'ping'}:${w.title}`;
     liveWatches.add(key);
     const dueText = w.group === 'time' ? due(w.at) : '';
     let rec = watchNodes.get(key);

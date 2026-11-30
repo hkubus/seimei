@@ -92,7 +92,7 @@ The plan in `[models]`, in `plan.rs`, sets the models and context a shikigami ge
 
 A watch rule pings the user, or wakes the dispatcher with its own note, when something happens. The dispatcher sets rules with its watch tool, and they live in `watches.json` in the state folder, so restarts and reboots keep them.
 
-- **Ping rules** fire on a shikigami or session that finishes, fails or asks, or on a plugin's trigger. They expire after their hours.
+- **Ping and event rules** fire on a shikigami or session that finishes, fails or asks, or on a plugin's trigger. `shikigami_*` and `session_*` rules can ping with a title, wake the dispatcher with a note, or both; `session_idle` also fires when an active session fails. Watch pings reach paired devices even when the app is open, and flash an in-app notice on open streams. They expire after their hours.
 - **command_exits** runs a shell command at nice 19 once the user approves its card, in a session of its own, with its output in `watch/<id>.out`. The exit code goes to `watch/<id>.exit`, and the dispatcher wakes with it and the last lines. Remove stops the command's process group.
 - **webhook** opens `POST /hooks/<id>` to senders outside, once the user approves the card the watch tool raises. A delivery proves itself with an HMAC of its body or with a token, and each one fires the rule: its title pings the user with the event and the JSON fields the rule names, and its note wakes the dispatcher with them fenced. The secret lives in `hooks.json`, with the delivery ids taken in the last 30 days, or the signatures of senders that name none, and shows only on the Watches page. The body goes to `watch/<id>-<time>-<random>.body`. A rule takes at most 24 deliveries a day. [security.md](security.md) has the proofs and limits.
 - **time** wakes the dispatcher at a local time or after a delay, and again every so often when it repeats. A time that passed while seimei was down fires once at the next start and says it came late.
@@ -109,7 +109,7 @@ Everything the page shows is an event in `events.jsonl` in the state folder. Cli
 
 Event ids are dense. They start from 1, or from the old last id after the log is cleared. Transient events, `events.flash`, are sent but never stored. The server sends a data ping every 15 seconds, and a client that hears nothing for 40 seconds shows "away". This matters because a suspended server never closes the socket.
 
-Push goes to phones only while they are away, so the server holds pushes while the app is open. There are four ways to deliver:
+Push goes to phones only while they are away, so the server holds approvals and replies while the app is open and focused. Unfocused desktop or browser windows count as away, and watch pings still reach open devices so they are not lost silently. There are four ways to deliver:
 
 - FCM, for builds with a Firebase config.
 - APNs, for the iPhone app. iOS shows the notification from the `aps` part, and a take-back is a background push the app acts on.

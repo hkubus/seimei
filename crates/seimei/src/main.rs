@@ -606,6 +606,9 @@ fn main() {
                 tokio::time::sleep(Duration::from_secs(600)).await;
             }
         });
+        // Start watches and push subscribers before the session watcher so initial snapshots are not missed.
+        tokio::spawn(app.watches.clone().run(events.clone()));
+        tokio::spawn(push.run());
         tokio::spawn(app.watcher.clone().run());
         tokio::spawn(seimei_core::vibe::inboxes(app.pool.clone()));
         tokio::spawn(app.watcher.clone().follow());
@@ -620,7 +623,6 @@ fn main() {
                 async move { seimei_server::asr::serve_socket(app, &state).await }
             });
         }
-        tokio::spawn(app.watches.clone().run(events.clone()));
         let wake = seimei_core::wake::WakeWatch::new(events.clone(), app.pool.clone());
         tokio::spawn(wake.run(std::time::Duration::from_secs(10)));
         // `systemctl --user kill -s USR1 seimei` from a key binding: end the turn.
@@ -638,7 +640,6 @@ fn main() {
                 d.handoff().await;
             }
         });
-        tokio::spawn(push.run());
         tokio::spawn(app.uploads.clone().run());
         // Release startup churn right away, again once boot tasks settle, and every minute while idle.
         seimei_core::util::trim_heap();

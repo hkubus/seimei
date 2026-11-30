@@ -33,7 +33,7 @@ pub const TRIGGERS: [(&str, &str); 11] = [
         "every shikigami in target (names or ids, comma-separated) has ended in any way, counting those that ended before the rule, and it fires once",
     ),
     ("session_asks", "one of the user's sessions (target: its name, or *) asks a question or waits on a prompt"),
-    ("session_idle", "a session finishes its turn (busy -> idle)"),
+    ("session_idle", "a session finishes its turn (busy -> idle or failed)"),
     (
         "command_exits",
         "seimei runs target as a shell command once the user approves it on a card, niced and apart from every session, and wakes you with its exit code and last lines when it ends (remove stops it)",
@@ -53,6 +53,9 @@ pub const TRIGGERS: [(&str, &str); 11] = [
 ];
 /// The triggers that wake the dispatcher with its note; a title pings the user too.
 pub const WAKES: [&str; 4] = ["command_exits", "time", "after_reboot", "shikigami_all_done"];
+/// Event triggers that can ping with a title, wake the dispatcher with a note, or both.
+pub const NOTE_TRIGGERS: [&str; 6] =
+    ["shikigami_done", "shikigami_failed", "shikigami_asks", "shikigami_ends", "session_asks", "session_idle"];
 /// A command's exit code goes to its exit file: the code survives seimei's restarts, unlike a child's status.
 const RUN: &str = "sh -c \"$1\"; echo $? > \"$2\"";
 /// A command's output is kept this long after it ends, for a later look.
@@ -402,6 +405,13 @@ impl Watches {
         if WAKES.contains(&r.trigger.as_str()) {
             rule["note"] = json!(chars(&r.note, 2000));
             rule["repeat"] = json!(false);
+        } else if NOTE_TRIGGERS.contains(&r.trigger.as_str()) {
+            if r.title.trim().is_empty() && r.note.trim().is_empty() {
+                return Err(format!("{} needs a title to ping the user, or a note to wake you", r.trigger));
+            }
+            if !r.note.trim().is_empty() {
+                rule["note"] = json!(chars(&r.note, 2000));
+            }
         }
         match r.trigger.as_str() {
             "command_exits" => {
@@ -467,7 +477,7 @@ impl Watches {
         let each: Vec<String> =
             them.iter().map(|w| format!("{} {}", as_text(&w["name"]), as_text(&w["state"]))).collect();
         let what = format!("every shikigami you listed has ended: {}.", each.join(", "));
-        self.woke(r, &what, &what, "");
+        self.woke(r, &as_text(&r["target"]), &what, &what, "");
         true
     }
 
@@ -569,11 +579,11 @@ impl Watches {
         rules.len() < n
     }
 
-    /// A WAKES or webhook rule fired: the dispatcher hears what and its note, and a rule with a title pings the user with detail.
+    /// A waking or webhook rule fired: the dispatcher hears what and its note, and a rule with a title pings the user with detail.
     /// A webhook rule with a title and no note only pings: the dispatcher hears it at its next turn instead of waking.
-    fn woke(&self, r: &Value, what: &str, detail: &str, more: &str) {
+    fn woke(&self, r: &Value, name: &str, what: &str, detail: &str, more: &str) {
         let note = as_text(&r["note"]);
-        let fill = |x: &Value| as_text(x).replace("{name}", &as_text(&r["target"])).replace("{detail}", detail);
+        let fill = |x: &Value| as_text(x).replace("{name}", name).replace("{detail}", detail);
         let mut text = format!("watch {} fired: {what}", as_text(&r["id"]));
         if !note.is_empty() {
             text += &format!("\nYour note: {note}");
@@ -581,7 +591,7 @@ impl Watches {
         if !as_text(&r["title"]).is_empty() {
             let key = r["key"].as_str().filter(|k| !k.is_empty());
             let level = Some(as_text(&r["level"])).filter(|l| !l.is_empty()).unwrap_or("normal".into());
-            let n = self.push.ping(&fill(&r["title"]), &fill(&r["body"]), &level, key, r["reply"] == true);
+            let n = self.push.watch_ping(&fill(&r["title"]), &fill(&r["body"]), &level, key, r["reply"] == true);
             // A delivery's detail came from outside: the dispatcher hears it only fenced, in more.
             let title = if r["trigger"] == "webhook" { as_text(&r["title"]) } else { fill(&r["title"]) };
             text += &format!("\nPinged the user \"{title}\" to {n} phone(s).");
@@ -619,7 +629,7 @@ impl Watches {
             } else {
                 format!("\nIts last lines (all of it in {}):\n```\n{}\n```", out.display(), fenced(&last, 2000))
             };
-            self.woke(&r, &what, &what, &more);
+            self.woke(&r, &as_text(&r["target"]), &what, &what, &more);
         }
     }
 
@@ -650,7 +660,7 @@ impl Watches {
             };
             let next = every.map(|e| format!(" It comes again every {}.", mins(e))).unwrap_or_default();
             let what = format!("it is {}, the time you set{late}.{next}", local_time(at, "%a %H:%M"));
-            self.woke(&r, &what, &what, "");
+            self.woke(&r, &as_text(&r["target"]), &what, &what, "");
         }
     }
 
@@ -725,7 +735,7 @@ impl Watches {
         if kept {
             more += &format!("\nIts whole body, also data from outside: {}", path.display());
         }
-        self.woke(&r, &format!("a delivery came to /hooks/{id}."), &detail, &more);
+        self.woke(&r, &as_text(&r["target"]), &format!("a delivery came to /hooks/{id}."), &detail, &more);
         (200, "ok")
     }
 
@@ -828,24 +838,35 @@ impl Watches {
                 if WAKES.contains(&as_text(&r["trigger"]).as_str()) || r["trigger"] == "webhook" {
                     return Watches::wake_line(r, at);
                 }
-                let mut line = format!(
-                    "{}: {} {} -> {} ping \"{}\"",
-                    as_text(&r["id"]),
-                    as_text(&r["trigger"]),
-                    as_text(&r["target"]),
-                    as_text(&r["level"]),
-                    as_text(&r["title"])
-                );
-                if crate::util::truthy(&r["key"]) {
-                    line += &format!(" (key {})", as_text(&r["key"]));
-                }
-                if crate::util::flag(&r["reply"]) {
-                    line += ", reply";
-                }
+                let title = as_text(&r["title"]);
+                let note = as_text(&r["note"]);
+                let mut line = if !title.is_empty() {
+                    let mut l = format!(
+                        "{}: {} {} -> {} ping \"{}\"",
+                        as_text(&r["id"]),
+                        as_text(&r["trigger"]),
+                        as_text(&r["target"]),
+                        as_text(&r["level"]),
+                        title
+                    );
+                    if crate::util::truthy(&r["key"]) {
+                        l += &format!(" (key {})", as_text(&r["key"]));
+                    }
+                    if crate::util::flag(&r["reply"]) {
+                        l += ", reply";
+                    }
+                    l
+                } else {
+                    format!("{}: {} {} -> wakes you", as_text(&r["id"]), as_text(&r["trigger"]), as_text(&r["target"]))
+                };
                 if crate::util::flag(&r["repeat"]) {
                     line += ", repeats";
                 }
-                line + &format!(", expires in {}", mins(r["expires"].as_f64().unwrap_or(0.0) - at))
+                line += &format!(", expires in {}", mins(r["expires"].as_f64().unwrap_or(0.0) - at));
+                if !note.is_empty() {
+                    line += &format!("; note: {}", chars(&note, 200));
+                }
+                line
             })
             .collect();
         lines.join("\n")
@@ -911,15 +932,22 @@ impl Watches {
         line
     }
 
-    /// Ping for each rule of this trigger that names this target.
+    /// Ping or wake for each rule of this trigger that names this target.
     pub fn fire(&self, trigger: &str, name: &str, detail: &str) {
+        self.fire_with_id(trigger, name, "", detail);
+    }
+
+    fn fire_with_id(&self, trigger: &str, name: &str, id: &str, detail: &str) {
+        let low_name = name.to_lowercase();
+        let low_id = id.to_lowercase();
         let hits: Vec<Value> = {
             let rules = self.rules.lock().unwrap();
             (rules.iter())
                 .filter(|r| r["trigger"] == trigger)
                 .filter(|r| {
                     let t = as_text(&r["target"]);
-                    t.is_empty() || t == "*" || t.to_lowercase() == name.to_lowercase()
+                    let low = t.to_lowercase();
+                    t.is_empty() || t == "*" || low == low_name || (!low_id.is_empty() && low == low_id)
                 })
                 .cloned()
                 .collect()
@@ -942,17 +970,28 @@ impl Watches {
         let outside = !TRIGGERS.iter().any(|(t, _)| *t == trigger);
         let flat = |s: &str| s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
         for r in hits {
-            let key = r["key"].as_str().filter(|k| !k.is_empty());
-            let n =
-                self.push.ping(&fill(&r["title"]), &fill(&r["body"]), &as_text(&r["level"]), key, r["reply"] == true);
             let repeat = crate::util::flag(&r["repeat"]);
-            {
-                let mut rules = self.rules.lock().unwrap();
-                if !repeat {
-                    rules.retain(|x| x["id"] != r["id"]);
-                }
-                save_json(&self.path, &*rules);
+            if !repeat && !self.take(&r["id"]) {
+                continue;
             }
+            let note = as_text(&r["note"]);
+            if !note.is_empty() && !outside {
+                let what = if detail.is_empty() {
+                    format!("{trigger} {name}.")
+                } else {
+                    format!("{trigger} {name}: {detail}")
+                };
+                self.woke(&r, name, &what, &detail, "");
+                continue;
+            }
+            let key = r["key"].as_str().filter(|k| !k.is_empty());
+            let n = self.push.watch_ping(
+                &fill(&r["title"]),
+                &fill(&r["body"]),
+                &as_text(&r["level"]),
+                key,
+                r["reply"] == true,
+            );
             let done = if repeat { "" } else { "; the rule is done" };
             let id = as_text(&r["id"]);
             (self.tell)(&if outside {
@@ -976,7 +1015,7 @@ impl Watches {
             Some("workers") => {
                 for w in ev["list"].as_array().into_iter().flatten() {
                     let (name, state, id) = (as_text(&w["name"]), as_text(&w["state"]), as_text(&w["id"]));
-                    let was = self.workers.lock().unwrap().insert(id, state.clone());
+                    let was = self.workers.lock().unwrap().insert(id.clone(), state.clone());
                     if was.is_none_or(|was| was == state) {
                         continue;
                     }
@@ -988,14 +1027,14 @@ impl Watches {
                         String::new()
                     };
                     if state == "asking" {
-                        self.fire("shikigami_asks", &name, &detail);
+                        self.fire_with_id("shikigami_asks", &name, &id, &detail);
                     }
                     if matches!(state.as_str(), "done" | "failed" | "stopped" | "interrupted") {
                         if matches!(state.as_str(), "done" | "failed") {
-                            self.fire(&format!("shikigami_{state}"), &name, &detail);
+                            self.fire_with_id(&format!("shikigami_{state}"), &name, &id, &detail);
                         }
                         let what = if detail.is_empty() { state.clone() } else { format!("{state}: {detail}") };
-                        self.fire("shikigami_ends", &name, &what);
+                        self.fire_with_id("shikigami_ends", &name, &id, &what);
                     }
                 }
                 self.check_all_done(ev["list"].as_array().map(Vec::as_slice).unwrap_or_default());
@@ -1023,14 +1062,24 @@ impl Watches {
                     } else {
                         String::new()
                     };
-                    let was = self.sessions.lock().unwrap().insert(sid, (status.clone(), asks.clone()));
+                    let was = self.sessions.lock().unwrap().insert(sid.clone(), (status.clone(), asks.clone()));
                     let Some((was_status, was_asks)) = was else { continue };
                     let name = as_text(&x["name"]);
                     if !asks.is_empty() && was_asks.is_empty() {
-                        self.fire("session_asks", &name, asks.lines().next().unwrap_or(""));
+                        self.fire_with_id("session_asks", &name, &sid, asks.lines().next().unwrap_or(""));
                     }
-                    if was_status == "busy" && status == "idle" {
-                        self.fire("session_idle", &name, "");
+                    let was_active = was_status == "busy" || was_status.starts_with("waiting");
+                    let is_failed = status == "failed" || status.starts_with("failed:");
+                    if was_active && (status == "idle" || is_failed) {
+                        let line = as_text(&x["line"]);
+                        let detail = if is_failed {
+                            status.as_str()
+                        } else if line == "Failed" || line.starts_with("Failed:") {
+                            line.as_str()
+                        } else {
+                            ""
+                        };
+                        self.fire_with_id("session_idle", &name, &sid, detail);
                     }
                 }
             }

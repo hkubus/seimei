@@ -641,3 +641,76 @@ async fn apns_drops_only_tokens_apple_no_longer_takes() {
     assert!(auth.push_devices().is_empty(), "the dropped token is dropped here too");
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_pings_and_unfocused_desktop_windows_deliver_notifications() {
+    let d = dir("desktop-focus");
+    let events = Arc::new(EventLog::open(&d.join("e.jsonl")).unwrap());
+    let auth = Arc::new(Auth::new(&d, "http://localhost:8417"));
+    let desk = pair(&auth, "workstation");
+    auth.set_push(&desk, Some(json!({"ws": seimei_core::push::secret_hash("s3cr3t")})));
+    let p = Push::new(
+        events.clone(),
+        Some(auth.clone()),
+        Fcm::new(d.join("none.json")),
+        WebPush::new(d.join("vapid.pem"), "x"),
+        Apns::new(d.join("apns")),
+    );
+    tokio::spawn(p.clone().run());
+    settle().await;
+    let (_ws_id, mut ws_rx) = p.stream.connect(&desk);
+    let mut sse = events.subscribe_client();
+
+    // Desktop is open and focused on chat: reply and approval pushes wait, but watch_ping still delivers and flashes.
+    let _open = p.opened(Some(&desk), Box::new(|| true));
+    assert!(p.is_open(&desk));
+    assert_eq!(p.ping("seimei replied", "in chat", "normal", None, true), 0);
+    events.add(json!({"type": "approval", "aid": "a1", "who": "seimei", "action": "command",
+                      "target": "run a command", "detail": "ls"}));
+    settle().await;
+    assert!(ws_rx.try_recv().is_err(), "focused desktop suppresses chat reply and approval pushes");
+
+    let n = p.watch_ping("Build done", "all green", "normal", None, false);
+    assert_eq!(n, 1, "watch_ping reaches open desktop");
+    settle().await;
+    let frame: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+    assert_eq!((&frame["title"], &frame["body"]), (&json!("Build done"), &json!("all green")));
+    let mut saw_notify = false;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(50), sse.recv()).await {
+        if ev["type"] == "notify" {
+            assert_eq!(
+                (&ev["title"], &ev["body"], &ev["level"]),
+                (&json!("Build done"), &json!("all green"), &json!("normal"))
+            );
+            saw_notify = true;
+            break;
+        }
+    }
+    assert!(saw_notify, "watch_ping emits an in-app notify flash event");
+
+    // Unfocused desktop window (e.g. another monitor or workspace) counts as away, so approvals and replies deliver.
+    p.set_focused(Some(&desk), false);
+    assert!(!p.is_open(&desk));
+    assert_eq!(p.presence()[0]["open"], json!(false));
+    assert!(p.presence()[0]["left"].is_f64(), "unfocus records when the user left");
+
+    events.add(json!({"type": "approval", "aid": "a2", "who": "seimei", "action": "command",
+                      "target": "run a command", "detail": "cargo test"}));
+    settle().await;
+    let frame: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+    assert_eq!(frame["tag"], "approval:a2");
+
+    assert_eq!(p.ping("seimei replied", "ready", "normal", None, true), 1);
+    settle().await;
+    let frame: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+    assert_eq!((&frame["tag"], &frame["body"]), (&json!("reply"), &json!("ready")));
+
+    // Refocusing restores open state on the previous view and suppresses chat replies again.
+    p.set_focused(Some(&desk), true);
+    assert!(p.is_open(&desk));
+    assert_eq!(p.ping("seimei replied", "back on chat", "normal", None, true), 0);
+    settle().await;
+    assert!(ws_rx.try_recv().is_err());
+
+    std::fs::remove_dir_all(&d).unwrap();
+}

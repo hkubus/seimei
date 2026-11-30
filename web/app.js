@@ -1,9 +1,9 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
-import { $, S, hooks, clock, finePointer, viewing, closeView, keep, reduced } from './util.js';
+import { $, S, hooks, clock, finePointer, viewing, closeView, keep, reduced, snack, say } from './util.js';
 import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
 import { setThreads, showThreads, renderThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
-import { showWatches, showFiles } from './pages.js';
+import { showWatches, showFiles, loadWatches } from './pages.js';
 import { showSearch } from './search.js';
 import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';
 import { setUsage, renderUsage } from './usage.js';
@@ -15,6 +15,7 @@ import { init as initTheme, phone as phoneTheme } from './theme.js';
 import { initLoader } from './loader.js';
 
 let lastId = 0;
+let lastPresence = '';
 // The chat's events as they came (the last KEEP_CHAT), kept in this browser for the next visit.
 let raw = [];
 const KEEP_CHAT = 300;
@@ -178,6 +179,7 @@ function chrome() {
   $('drawer-btn').setAttribute('aria-label', newsCount ? `Open the menu, ${newsCount} new` : 'Open the menu');
   if (S.tab === 'threads') renderThreads();
   renderDrawer();
+  sendPresence();
 }
 hooks.chrome = chrome;
 
@@ -226,6 +228,13 @@ function handle(ev) {
     setThreads(ev);
   } else if (ev.type === 'theme') {
     phoneTheme(ev);
+  } else if (ev.type === 'notify') {
+    const text = ev.body ? `${ev.title}: ${ev.body}` : ev.title;
+    if (!document.hidden && text) {
+      snack(text);
+      say(text);
+    }
+    if (S.tab === 'watches') loadWatches(true);
   }
 }
 
@@ -269,6 +278,7 @@ function connect() {
     S.online = true;
     S.awaySince = null;
     lastSeen = Date.now();
+    sendPresence(true);
     render();
   };
   es.onmessage = (e) => {
@@ -325,14 +335,29 @@ function resume() {
 }
 const syncHidden = () => document.documentElement.classList.toggle('doc-hidden', document.hidden);
 syncHidden();
+function sendPresence(force = false) {
+  if (!S.online) return;
+  const view = document.hidden ? 'hidden' : pageOpen() ? 'page' : S.tab;
+  const focused = !document.hidden && document.hasFocus();
+  const key = `${view}:${focused}`;
+  if (!force && key === lastPresence) return;
+  lastPresence = key;
+  fetch('api/presence', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ view, focused }) }).catch(() => null);
+}
+const clearBrowserNotes = () => navigator.serviceWorker?.getRegistration().then((r) => r?.getNotifications()).then((ns) => ns?.forEach((n) => n.close())).catch(() => null);
 document.addEventListener('visibilitychange', () => {
   syncHidden();
-  // A hidden page is away: this browser's notifications (if on) take over until it shows again.
-  fetch('api/presence', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ view: document.hidden ? 'hidden' : 'chat' }) }).catch(() => null);
+  // A hidden or unfocused page is away: browser or desktop notifications take over until it is focused again.
+  sendPresence(true);
   if (document.hidden) return;
   resume();
-  navigator.serviceWorker?.getRegistration().then((r) => r?.getNotifications()).then((ns) => ns?.forEach((n) => n.close())).catch(() => null);
+  clearBrowserNotes();
 });
+window.addEventListener('focus', () => {
+  sendPresence();
+  if (!document.hidden) clearBrowserNotes();
+});
+window.addEventListener('blur', () => sendPresence());
 window.addEventListener('pageshow', (e) => { if (e.persisted) resume(); });
 // A tap on a thread's notification while the page is open (sw.js).
 navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.thread) openThread(e.data.thread); });

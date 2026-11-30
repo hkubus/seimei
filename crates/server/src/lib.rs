@@ -1398,13 +1398,17 @@ async fn push_ws(
     })
 }
 
-/// The app tells which view it shows (chat, another tab, an agent's page): replies skip only the chat.
+/// The app tells which view it shows (chat, another tab, an agent's page) and whether its window is focused.
 async fn presence(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
     let b = attempt!(body(&bytes));
     let view = seimei_core::util::chars(&as_text(&b["view"]), 20);
+    let focused = b.get("focused").and_then(Value::as_bool);
     let dev = app.auth.as_ref().and_then(|a| a.device_of(&headers).or_else(|| a.browser_of(&headers)));
     if !view.is_empty() {
         app.push.shows(dev.as_deref(), &view);
+    }
+    if let Some(focused) = focused {
+        app.push.set_focused(dev.as_deref(), focused);
     }
     ok(json!({"ok": true}))
 }

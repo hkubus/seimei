@@ -26,6 +26,7 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch;
 use url::Url;
 
 use device::{Error, Pairing, Session};
@@ -74,6 +75,8 @@ pub struct Desktop {
     page: AtomicBool,
     /// Counts the times the page was opened, so an older retry loop knows it was replaced.
     opened: AtomicU64,
+    /// Latest window focus state, forwarded to `/api/presence` while the page is open.
+    focus: watch::Sender<bool>,
     machine: link::Local,
 }
 
@@ -169,8 +172,21 @@ impl Desktop {
         *self.session.lock().unwrap() = Some(session.clone());
         let link = async_runtime::spawn(link::serve(self.clone(), session.clone()));
         let push = async_runtime::spawn(notify::listen(self.clone(), session.clone()));
+        let presence = async_runtime::spawn(self.clone().presence(session.clone()));
         let fresh = async_runtime::spawn(self.clone().fresh(session));
-        *self.tasks.lock().unwrap() = vec![link, push, fresh];
+        *self.tasks.lock().unwrap() = vec![link, push, presence, fresh];
+    }
+
+    /// Reports window focus changes so the server delivers OS notifications while the window is unfocused.
+    async fn presence(self: Arc<Self>, session: Arc<Session>) {
+        let mut rx = self.focus.subscribe();
+        while rx.changed().await.is_ok() {
+            let focused = *rx.borrow_and_update();
+            if !self.page.load(SeqCst) {
+                continue;
+            }
+            let _ = session.post("api/presence", json!({"focused": focused})).await;
+        }
     }
 
     /// Logs in again an hour before the session ends, so the page's cookie never expires under it.
@@ -400,13 +416,19 @@ fn window(app: &AppHandle, desk: &Arc<Desktop>, url: WebviewUrl, visible: bool) 
             NewWindowResponse::Deny
         })
         .build()?;
-    w.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
+    w.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             if let Some(desk) = close.upgrade() {
                 desk.hide();
             }
         }
+        WindowEvent::Focused(focused) => {
+            if let Some(desk) = close.upgrade() {
+                let _ = desk.focus.send(*focused);
+            }
+        }
+        _ => {}
     });
     Ok(())
 }
@@ -498,6 +520,7 @@ fn setup(app: &mut tauri::App, hidden: bool) -> Result<(), Box<dyn std::error::E
         link: Mutex::new(None),
         page: AtomicBool::new(false),
         opened: AtomicU64::new(0),
+        focus: watch::channel(true).0,
         machine: link::Local::new(app.handle().clone()),
     });
     app.manage(desk.clone());
