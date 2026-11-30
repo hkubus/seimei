@@ -78,6 +78,8 @@ A dsh web session gets the same socket at `$XDG_RUNTIME_DIR/seimei/dsh/<id>.sock
 - The session page polls from the newest step index. A message from the page or session_message is typed into the kitty window that shows the session, then Enter, with Shift+Enter between lines.
 - Each running session gets a messaging socket at `$XDG_RUNTIME_DIR/seimei/agy/<id>.sock`, mode 600, which types peer frames into its window past the dispatcher with an audit line. `seimei mcp` also recognizes `agy` sessions up the caller's process tree.
 
+**The user's T3 Code threads** list next to them, as kind "t3code", whenever `[plugins.t3code]` is configured with its external MCP URL and token. seimei reads, messages and interrupts them over T3 Code's streamable HTTP MCP endpoint (`t3_thread_list`, `t3_thread_read`, `t3_thread_send`, `t3_thread_interrupt`), and polls `t3_thread_read` from the last item position. Settled threads are left out unless `settled = true`. Each thread also gets a peer messaging socket at `$XDG_RUNTIME_DIR/seimei/t3code/<id>.sock`, mode 600.
+
 A message to the dispatcher or a shikigami during its turn cuts in at once, as the terminal's "send now" does. A tool call that runs finishes first.
 
 When a shikigami finishes, fails or asks, the dispatcher hears it at its next turn. Questions and failures wake the dispatcher at once. A shikigami's process closes a few seconds after its turn ends, because an idle one holds about 330 MB. The next message resumes the session. After a restart, running shikigami get a "continue", at most 3 per hour. "Open on server" or "Give to me" hands a shikigami to the user as a terminal session. "Hand to seimei" takes it back.
@@ -222,6 +224,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 - `dsh_web.rs`: the user's sessions in a dsh web server, through its HTTP API.
 - `vibe.rs`: the user's sessions in Vibe, read from its session store.
 - `agy.rs`: the user's sessions in Antigravity CLI, read from its transcript.
+- `t3_code.rs`: T3 Code's streamable HTTP MCP client and session source.
 - `terminal.rs`: types into the user's terminal windows through kitty remote control.
 - `tasks.rs`: the board.
 - `plan.rs`: the `[models]` plan.

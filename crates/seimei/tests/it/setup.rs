@@ -27,10 +27,7 @@ impl Home {
         // Found first on PATH whatever the machine has: setup offers it as the terminal and the bridge.
         script("kitty", "exit 0");
         // A tailnet, so the reach question has its default; a real one on the machine is never asked.
-        script(
-            "tailscale",
-            r#"echo '{"BackendState": "Running", "Self": {"DNSName": "box.tail1234.ts.net."}}'"#,
-        );
+        script("tailscale", r#"echo '{"BackendState": "Running", "Self": {"DNSName": "box.tail1234.ts.net."}}'"#);
         for tool in ["systemctl", "rc-update", "rc-service"] {
             script(tool, &format!("echo \"{tool} $@\" >> {}", base.join("services.log").display()));
         }
@@ -79,8 +76,8 @@ fn text(o: &Output) -> String {
 #[test]
 fn setup_first_run_then_again() {
     let h = Home::new("first");
-    // port, origin, about, plan, terminal, ten plugins (desktop, browser, computer, music, queue, watch, homeassistant, proxmox, pbs, uptimekuma: only music), a too-short password, then a good one twice, the terminal bridge, start now.
-    let answers = "9100\nhttps://seimei.example.net\ntest box\npro\nfoot -D {cwd} -T {title}\nn\nn\nn\ny\n\n\nn\nn\nn\nn\nshort\nshort\n\
+    // port, origin, about, plan, terminal, eleven plugins (desktop, browser, computer, music, queue, watch, homeassistant, proxmox, pbs, uptimekuma, t3code: only music), a too-short password, then a good one twice, the terminal bridge, start now.
+    let answers = "9100\nhttps://seimei.example.net\ntest box\npro\nfoot -D {cwd} -T {title}\nn\nn\nn\ny\n\n\nn\nn\nn\nn\nn\nshort\nshort\n\
                    correct horse\ncorrect horse\ny\ny\n";
     let o = h.run(&["setup"], answers);
     let out = text(&o);
@@ -88,7 +85,22 @@ fn setup_first_run_then_again() {
     assert!(out.contains("Claude Code 2.1.296 found"), "{out}");
     // Every built-in is asked, in its order, and nothing else is: a plugin left out or added would shift the answers.
     let names = seimei::BUILTINS.map(|f| f.name);
-    assert_eq!(names, ["desktop", "browser", "computer", "music", "queue", "watch", "homeassistant", "proxmox", "pbs", "uptimekuma"]);
+    assert_eq!(
+        names,
+        [
+            "desktop",
+            "browser",
+            "computer",
+            "music",
+            "queue",
+            "watch",
+            "homeassistant",
+            "proxmox",
+            "pbs",
+            "uptimekuma",
+            "t3code"
+        ]
+    );
     let asked = String::from_utf8_lossy(&o.stderr);
     let mut rest = &asked[..];
     for f in &seimei::BUILTINS {
@@ -98,7 +110,7 @@ fn setup_first_run_then_again() {
         let enable = rest.starts_with(". Enable [y/N]: ") || rest.starts_with(" (found). Enable [y/N]: ");
         assert!(enable, "{} is asked whether to enable it: {rest}", f.name);
     }
-    assert_eq!(asked.matches(". Enable [y/N]: ").count(), 10, "{asked}");
+    assert_eq!(asked.matches(". Enable [y/N]: ").count(), 11, "{asked}");
     // Both short ones are refused, and only they: the plugins' answers end where the password's begin.
     assert_eq!(out.matches("use at least 8 characters").count(), 2, "{out}");
 
@@ -142,7 +154,7 @@ fn setup_first_run_then_again() {
 fn setup_defaults_and_no_agent_cli() {
     let h = Home::new("defaults");
     // Every default (end of input) but the password, no terminal bridge and no start.
-    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
+    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\nn\n");
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     let cfg: toml::Table = h.read("cfg/seimei/config.toml").parse().unwrap();
@@ -175,7 +187,7 @@ fn setup_defaults_and_no_agent_cli() {
 fn setup_openrc_service() {
     let mut h = Home::new("openrc");
     h.init = "openrc";
-    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\ny\n");
+    let o = h.run(&["setup"], "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nlong enough\nlong enough\nn\ny\n");
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     if Path::new("/etc/user/init.d/seimei").exists() {
@@ -230,7 +242,7 @@ fn setup_browser_host() {
     std::fs::create_dir_all(h.base.join(".librewolf")).unwrap();
     std::fs::create_dir_all(h.base.join(".config/chromium")).unwrap();
     // port, reach, about, plan, terminal; plugins: only the browser; the password twice, no bridge, no start.
-    let answers = "\n\n\n\n\nn\ny\nn\nn\nn\nn\nn\nn\nn\nn\nlong enough\nlong enough\nn\nn\n";
+    let answers = "\n\n\n\n\nn\ny\nn\nn\nn\nn\nn\nn\nn\nn\nn\nlong enough\nlong enough\nn\nn\n";
     let o = h.run(&["setup"], answers);
     let out = text(&o);
     assert!(o.status.success(), "{out}");

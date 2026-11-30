@@ -95,6 +95,12 @@ enabled = []
 # password_file = "~/.config/seimei/uptimekuma-password"   # that login's password
 # ca_file = "~/.config/seimei/uptimekuma-ca.pem"   # for a self-signed https: its certificate, or the CA that signed it
 
+# [plugins.t3code]
+# url = "https://t3.example.lan/mcp"   # T3 Code's external MCP endpoint; the plugin and session source stay off without it
+# token_file = "~/.config/seimei/t3code-token"   # bearer token from `t3 auth session issue --scope orchestration:read --scope orchestration:operate`
+# ca_file = "~/.config/seimei/t3code-ca.pem"   # for a self-signed https: its certificate, or the CA that signed it
+# settled = false   # set true to include settled threads in the Sessions list
+
 # Anything else in enabled is an external MCP server, as Claude Code's mcpServers takes it (command/args/env, or url/headers), plus the prompt section it brings:
 # [plugins.mytool]
 # command = "mytool-mcp"

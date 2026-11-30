@@ -18,6 +18,7 @@ use crate::aliases::Aliases;
 use crate::dsh_web;
 use crate::events::EventLog;
 use crate::paths::home;
+use crate::t3_code;
 use crate::terminal;
 use crate::transcripts::{
     self, brief, input_of, project_of, prompt_text, rows_from, rows_since, summary, text_of, time_of, tool_results,
@@ -212,7 +213,7 @@ pub trait SessionSource: Sync {
     fn fingerprint(&self, row: &Live, tick: u64) -> Option<u64>;
 }
 
-static SOURCES: [&'static dyn SessionSource; 3] = [&dsh_web::SOURCE, &vibe::SOURCE, &agy::SOURCE];
+static SOURCES: [&'static dyn SessionSource; 4] = [&dsh_web::SOURCE, &vibe::SOURCE, &agy::SOURCE, &t3_code::SOURCE];
 
 /// Every registered external session provider.
 pub fn sources() -> &'static [&'static dyn SessionSource] {
@@ -1599,8 +1600,8 @@ mod tests {
     fn session_sources_have_distinct_kinds_and_key_bands() {
         let srcs = sources();
         let kinds: Vec<&str> = srcs.iter().map(|s| s.kind()).collect();
-        assert_eq!(kinds, ["dsh", "vibe", "agy"]);
-        let keys = [dsh_web::key("s1"), vibe::key("s1"), agy::key("s1")];
+        assert_eq!(kinds, ["dsh", "vibe", "agy", "t3code"]);
+        let keys = [dsh_web::key("s1"), vibe::key("s1"), agy::key("s1"), t3_code::key("s1")];
         for (src, pid) in srcs.iter().zip(keys) {
             assert_eq!(source_for_kind(src.kind()).map(|s| s.kind()), Some(src.kind()));
             assert_eq!(source_for_pid(pid).map(|s| s.kind()), Some(src.kind()));
@@ -1697,12 +1698,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("seimei-tl-cmd-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.jsonl");
-        let rows = [
-            json!({"type": "assistant", "uuid": "u1", "timestamp": "2026-11-28T12:00:00Z", "message": {"content": [
+        let rows =
+            [json!({"type": "assistant", "uuid": "u1", "timestamp": "2026-11-28T12:00:00Z", "message": {"content": [
                 {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}},
                 {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "echo hi\necho bye"}}
-            ]}}),
-        ];
+            ]}})];
         std::fs::write(&path, rows.iter().map(|r| r.to_string() + "\n").collect::<String>()).unwrap();
         let evs = timeline(&path, None, 20)["events"].as_array().unwrap().clone();
         assert_eq!(evs.len(), 2);

@@ -19,6 +19,7 @@ seimei-plugin-music = { path = "../../plugins/music" }
 seimei-plugin-pbs = { path = "../../plugins/pbs" }
 seimei-plugin-proxmox = { path = "../../plugins/proxmox" }
 seimei-plugin-queue = { path = "../../plugins/queue" }
+seimei-plugin-t3code = { path = "../../plugins/t3code" }
 seimei-plugin-uptimekuma = { path = "../../plugins/uptimekuma" }
 seimei-plugin-watch = { path = "../../plugins/watch" }
 seimei-server = { path = "../server" }

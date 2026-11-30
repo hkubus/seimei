@@ -50,6 +50,10 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `username` | none | Kuma's login, without 2FA, to change monitors |
 | | `password_file` | `~/.config/seimei/uptimekuma-password` | that login's password |
 | | `ca_file` | none | a PEM file of certificates to trust for it |
+| `[plugins.t3code]` | `url` | none | T3 Code's external MCP URL |
+| | `token_file` | `~/.config/seimei/t3code-token` | bearer token for the T3 Code MCP server |
+| | `ca_file` | none | a PEM file of certificates to trust for it |
+| | `settled` | `false` | include settled threads in the Sessions list |
 | `[workers]` | `harness` | `claude` | default shikigami harness when summon names none |
 | `[agents.<name>]` | `command`, `args`, `env` | none | an ACP agent a shikigami can run on |
 | | `protocol` | `acp` | `codex` for `codex app-server` |
@@ -117,7 +121,7 @@ Notes on the keys:
 - `[sessions] terminal` opens a session the user takes over, as with "Open on server". It is a command line such as `foot -D {cwd} --title {title}`, and the session's command follows it. The default is `$TERMINAL`'s, else the first one installed of kitty, foot, alacritty, ghostty, wezterm, gnome-terminal, konsole and xfce4-terminal.
 - `[approvals]` takes Claude Code's mode names, see [Permission modes](#permission-modes).
 - `deny_paths` takes absolute paths or paths under `~`, with a trailing `/` for a folder. seimei's own secrets, which [security.md](security.md) lists, are always denied, and the list adds to them. Claude Code sessions get them all as Read and Edit deny rules.
-- `[plugins] enabled` takes the built-in plugins `desktop`, `browser`, `computer`, `music`, `queue`, `watch`, `homeassistant`, `proxmox`, `pbs` and `uptimekuma`, and the names of external servers. `computer` drives other computers through the seimei desktop app, see [plugins.md](plugins.md#other-computers).
+- `[plugins] enabled` takes the built-in plugins `desktop`, `browser`, `computer`, `music`, `queue`, `watch`, `homeassistant`, `proxmox`, `pbs`, `uptimekuma` and `t3code`, and the names of external servers. `computer` drives other computers through the seimei desktop app, see [plugins.md](plugins.md#other-computers).
 - `[plugins.<name>]` tables configure each plugin, see [plugins.md](plugins.md).
 - `[plugins.homeassistant] access` takes entity ids. A service on one of them, or on a group that holds one, waits for the user's card.
 - `fingerprint` in `[plugins.proxmox]` and `[plugins.pbs]` takes the fingerprint as Proxmox shows it, `AB:CD:...:EF`, in either case and with or without the colons. Without it, only a certificate a trusted CA signed for the url's host passes.

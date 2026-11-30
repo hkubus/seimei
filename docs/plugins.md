@@ -16,7 +16,7 @@ enabled = ["desktop", "music", "mytool"]
 
 ## Built in
 
-seimei has ten built-in plugins: desktop, browser, computer, music, queue, watch, homeassistant, proxmox, pbs and uptimekuma. Each one needs some programs on the server, on the computers it drives, or a service it reaches.
+seimei has eleven built-in plugins: desktop, browser, computer, music, queue, watch, homeassistant, proxmox, pbs, uptimekuma and t3code. Each one needs some programs on the server, on the computers it drives, or a service it reaches.
 
 | plugin | what | needs |
 |---|---|---|
@@ -30,6 +30,7 @@ seimei has ten built-in plugins: desktop, browser, computer, music, queue, watch
 | `proxmox` | the host's VMs and containers | a Proxmox VE server and an API token |
 | `pbs` | the backups and their datastores | a Proxmox Backup Server and an API token |
 | `uptimekuma` | the monitors on the user's services | an Uptime Kuma server and an API key, and its login to change monitors |
+| `t3code` | T3 Code projects and coding threads | a T3 Code external MCP URL and a scoped session token |
 
 The desktop plugin also keeps a layout memory and unlocks the screen. After a WM restart or a reboot, `layout-previous.json` in its state folder lists what was open, and seimei reopens what the user asks for. On niri, sway and Hyprland it also reads the clipboard and mako's notifications. On niri, KDE Plasma and GNOME it also runs the agent display, see [below](#the-agent-display-and-the-agent-browser).
 
@@ -50,6 +51,7 @@ The built-in plugins raise cards for actions the user should see first.
 - **proxmox:** every power action (start, reboot, shutdown and stop) and every snapshot. It never powers the guests seimei runs on, nor templates.
 - **pbs:** every verify, every garbage collection and every deleted backup. It never deletes a protected backup.
 - **uptimekuma:** every added, changed, paused, resumed and deleted monitor, and every status page change.
+- **t3code:** responding to a pending user question in a T3 Code thread.
 
 seimei's own browser tabs need no card. seimei keeps them in a collapsed "seimei" tab group, and every tab in the agent browser is its own too.
 
@@ -371,6 +373,29 @@ Every change waits for the user's card, which names the action and the monitor, 
 Monitor names and addresses come from Kuma and whoever set the monitors up. The tools that show them mark the result untrusted, their errors too, and a card quotes each name. The login in a monitor's url, a password or a token as the user name, shows as set, never its value.
 
 With an `http://` url, the API key and the password cross the network unencrypted, so use one only on a network you trust.
+
+### T3 Code
+
+The t3code plugin lets the dispatcher launch, read, steer and interrupt coding threads on a T3 Code server over its external streamable HTTP MCP endpoint. Active T3 Code threads also appear in the Sessions list on the page and the apps when `[plugins.t3code]` is configured.
+
+```toml
+[plugins]
+enabled = ["t3code"]
+
+[plugins.t3code]
+url = "https://t3.example.lan/mcp"
+# token_file = "~/.config/seimei/t3code-token"
+# ca_file = "~/.config/seimei/t3code-ca.pem"
+# settled = false
+```
+
+Copy the MCP URL from T3 Code's Settings under Sharing & access, and issue a scoped bearer token with `t3 auth session issue --scope orchestration:read --scope orchestration:operate`. Save the token in `token_file`, or pass it through a secret card and point `token_file` at the saved secret.
+
+- `t3_projects` lists registered projects, `t3_threads` lists or searches threads, and `t3_models` lists available providers and models.
+- `t3_launch` starts a new coding thread in a project or a scratch folder, optionally in a new git worktree.
+- `t3_read` reads recent messages or activity, `t3_send` sends or steers a follow-up, `t3_interrupt` stops a running turn, and `t3_pending` lists, reads or responds to pending user questions.
+
+Responding to a pending question with `t3_pending` asks the user with a card first. Thread content comes from agents and repositories and is marked untrusted.
 
 ## External MCP servers
 

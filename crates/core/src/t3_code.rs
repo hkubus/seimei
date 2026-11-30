@@ -1,0 +1,822 @@
+//! T3 Code integration: streamable HTTP MCP client and `SessionSource` for T3 Code threads.
+//! Configured under `[plugins.t3code]` in config.toml (`url`, `token_file`, optional `ca_file` and `settled`).
+
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::DateTime;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use seimei_proto::BoxFuture;
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use crate::paths::expand;
+use crate::sessions::{self, Live, OpenCall, Own, Pending, SendOutcome, SessionSource};
+use crate::transcripts::summary;
+use crate::util::{as_text, chars, config_file};
+
+/// The kind its rows carry in the session list.
+pub const KIND: &str = "t3code";
+/// Synthetic PID key band for T3 Code threads (`dsh` is 1, `vibe` is 2, `agy` is 3).
+const BAND: i64 = 4;
+/// Default token file path under the user's config folder.
+pub const TOKEN_FILE: &str = "~/.config/seimei/t3code-token";
+/// Maximum characters kept for tool results on the session page.
+const RESULT: usize = 4000;
+/// Maximum characters kept for user and assistant messages on the session page.
+const MSG_CHARS: usize = 16000;
+/// Cache lifetime for `t3_project_list` so `scan` avoids fetching projects on every tick.
+const PROJECTS_TTL: Duration = Duration::from_secs(60);
+
+/// SessionSource implementation for T3 Code.
+pub struct Source;
+pub static SOURCE: Source = Source;
+
+type ProjectsEntry = (String, Instant, HashMap<String, String>);
+type ClientEntry = Option<(Config, Arc<Client>)>;
+
+/// Cached API fingerprint per thread id so intermediate follow ticks avoid remote calls.
+static API_STAMPS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
+/// Cached `projectId -> workspaceRoot` map keyed by server URL.
+static PROJECTS_CACHE: LazyLock<Mutex<ProjectsEntry>> =
+    LazyLock::new(|| Mutex::new((String::new(), Instant::now() - PROJECTS_TTL * 2, HashMap::new())));
+/// Cached shared client keyed by `(url, token, ca_file)` so HTTP/2 and MCP sessions are reused.
+static CLIENT_CACHE: LazyLock<Mutex<ClientEntry>> = LazyLock::new(Default::default);
+
+/// Dedicated single-threaded tokio runtime on its own OS thread for sync `SessionSource` calls.
+/// This avoids panicking when `sessions::live` is called from inside an async tokio worker thread.
+static SYNC_RT: LazyLock<tokio::runtime::Handle> = LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("seimei-t3code".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("t3code runtime");
+            let _ = tx.send(rt.handle().clone());
+            rt.block_on(std::future::pending::<()>());
+        })
+        .expect("t3code thread");
+    rx.recv().expect("t3code runtime handle")
+});
+
+fn run_sync<F, T>(fut: F) -> T
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    SYNC_RT.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.blocking_recv().expect("t3code sync task")
+}
+
+/// Connection settings for a T3 Code MCP server.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Config {
+    pub url: String,
+    pub token: String,
+    pub ca_file: Option<String>,
+    pub settled: bool,
+}
+
+impl Config {
+    /// Build from a `[plugins.t3code]` TOML table.
+    pub fn from_table(cfg: &toml::Table) -> Result<Self, String> {
+        let url = cfg
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("t3code: set [plugins.t3code] url in config.toml")?;
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(format!("t3code: url must start with http:// or https://, got {url}"));
+        }
+        let token_path = cfg.get("token_file").and_then(|v| v.as_str()).unwrap_or(TOKEN_FILE);
+        let token_expanded = expand(token_path);
+        let token = fs::read_to_string(&token_expanded)
+            .map_err(|e| format!("t3code: cannot read token_file {token_path}: {e}"))?
+            .trim()
+            .to_string();
+        if token.is_empty() {
+            return Err(format!("t3code: token_file {token_path} is empty"));
+        }
+        let ca_file = cfg.get("ca_file").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(expand);
+        let settled = cfg.get("settled").and_then(|v| v.as_bool()).unwrap_or(false);
+        Ok(Config { url: url.to_string(), token, ca_file, settled })
+    }
+}
+
+/// Load `[plugins.t3code]` from config.toml when configured and readable.
+pub fn configured() -> Option<Config> {
+    let text = fs::read_to_string(config_file()).ok()?;
+    let root: toml::Table = text.parse().ok()?;
+    let table = root.get("plugins")?.as_table()?.get("t3code")?.as_table()?;
+    Config::from_table(table).ok()
+}
+
+/// Streamable HTTP MCP client for a T3 Code server.
+pub struct Client {
+    url: String,
+    token: String,
+    http: reqwest::Client,
+    session_id: Mutex<Option<String>>,
+    next_id: Mutex<u64>,
+}
+
+impl Client {
+    pub fn new(cfg: &Config) -> Result<Self, String> {
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
+        if let Some(ca) = &cfg.ca_file {
+            let pem = fs::read(ca).map_err(|e| format!("t3code: cannot read ca_file {ca}: {e}"))?;
+            let cert =
+                reqwest::Certificate::from_pem(&pem).map_err(|e| format!("t3code: invalid ca_file {ca}: {e}"))?;
+            builder = builder.add_root_certificate(cert);
+        }
+        let http = builder.build().map_err(|e| format!("t3code: http client: {e}"))?;
+        Ok(Client {
+            url: cfg.url.clone(),
+            token: cfg.token.clone(),
+            http,
+            session_id: Mutex::new(None),
+            next_id: Mutex::new(1),
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn alloc_id(&self) -> u64 {
+        let mut id = self.next_id.lock().unwrap();
+        let cur = *id;
+        *id += 1;
+        cur
+    }
+
+    fn headers(&self, session: Option<&str>) -> Result<HeaderMap, String> {
+        let mut h = HeaderMap::new();
+        let auth = HeaderValue::from_str(&format!("Bearer {}", self.token))
+            .map_err(|_| "t3code: token contains invalid header characters".to_string())?;
+        h.insert(AUTHORIZATION, auth);
+        h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        h.insert(ACCEPT, HeaderValue::from_static("application/json, text/event-stream"));
+        if let Some(sid) = session
+            && let Ok(val) = HeaderValue::from_str(sid)
+        {
+            h.insert(HeaderName::from_static("mcp-session-id"), val);
+        }
+        Ok(h)
+    }
+
+    async fn post_rpc(&self, body: &Value, timeout: Duration) -> Result<(u16, Option<String>, Value), String> {
+        let sid = self.session_id.lock().unwrap().clone();
+        let headers = self.headers(sid.as_deref())?;
+        let resp = self
+            .http
+            .post(&self.url)
+            .headers(headers)
+            .timeout(timeout)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("t3code: request failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let new_sid = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).map(String::from);
+        let ctype = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
+        let text = resp.text().await.map_err(|e| format!("t3code: read body: {e}"))?;
+        if status >= 400 {
+            return Ok((status, new_sid, json!({"_http_error": chars(text.trim(), 400)})));
+        }
+        if text.trim().is_empty() {
+            return Ok((status, new_sid, Value::Null));
+        }
+        let parsed = if ctype.contains("text/event-stream") {
+            parse_sse_rpc(&text, body.get("id"))?
+        } else {
+            serde_json::from_str(&text).map_err(|e| format!("t3code: invalid JSON response: {e}"))?
+        };
+        Ok((status, new_sid, parsed))
+    }
+
+    async fn ensure_initialized(&self, timeout: Duration) -> Result<(), String> {
+        if self.session_id.lock().unwrap().is_some() {
+            return Ok(());
+        }
+        let init_id = self.alloc_id();
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "seimei", "version": "1.0.0"}
+            }
+        });
+        let (status, new_sid, resp) = self.post_rpc(&init_req, timeout).await?;
+        if status >= 400 {
+            return Err(format!("t3code: initialize HTTP {status}: {}", as_text(&resp["_http_error"])));
+        }
+        if let Some(err) = resp.get("error") {
+            return Err(format!("t3code: initialize error: {}", as_text(&err["message"])));
+        }
+        // Store the server's session id, or an empty marker for stateless HTTP MCP servers.
+        *self.session_id.lock().unwrap() = Some(new_sid.unwrap_or_default());
+        let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let _ = self.post_rpc(&notif, Duration::from_secs(5)).await;
+        Ok(())
+    }
+
+    /// Call one MCP tool on the T3 Code server and decode its structured or JSON-text result.
+    pub async fn call_tool(&self, name: &str, args: Value, timeout: Duration) -> Result<Value, String> {
+        for attempt in 0..2 {
+            self.ensure_initialized(timeout).await?;
+            let id = self.alloc_id();
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args}
+            });
+            let (status, new_sid, resp) = self.post_rpc(&req, timeout).await?;
+            if let Some(sid) = new_sid
+                && !sid.is_empty()
+            {
+                *self.session_id.lock().unwrap() = Some(sid);
+            }
+            // Retry once after re-initializing when a stateful server drops an expired session.
+            if (status == 400 || status == 404) && attempt == 0 {
+                *self.session_id.lock().unwrap() = None;
+                continue;
+            }
+            if status >= 400 {
+                return Err(format!("t3code: {name} HTTP {status}: {}", as_text(&resp["_http_error"])));
+            }
+            if let Some(err) = resp.get("error") {
+                let msg = err["message"].as_str().unwrap_or("unknown MCP error");
+                return Err(format!("t3code: {name}: {msg}"));
+            }
+            let result = resp.get("result").cloned().unwrap_or(Value::Null);
+            return decode_tool_result(name, &result);
+        }
+        Err(format!("t3code: {name} failed after re-initializing session"))
+    }
+}
+
+/// Parse the JSON-RPC message matching `req_id` from a Streamable HTTP SSE body.
+fn parse_sse_rpc(body: &str, req_id: Option<&Value>) -> Result<Value, String> {
+    let mut last = None;
+    let mut data_buf = String::new();
+    for line in body.lines().chain(std::iter::once("")) {
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("data:") {
+            if !data_buf.is_empty() {
+                data_buf.push('\n');
+            }
+            data_buf.push_str(rest.trim_start());
+        } else if line.is_empty() && !data_buf.is_empty() {
+            if let Ok(v) = serde_json::from_str::<Value>(&data_buf) {
+                if req_id.is_some() && v.get("id") == req_id {
+                    return Ok(v);
+                }
+                last = Some(v);
+            }
+            data_buf.clear();
+        }
+    }
+    last.ok_or_else(|| "t3code: empty SSE response".to_string())
+}
+
+/// Decode an MCP `tools/call` result into its JSON payload or an error string.
+fn decode_tool_result(name: &str, result: &Value) -> Result<Value, String> {
+    let is_error = result["isError"].as_bool().unwrap_or(false);
+    let text = result["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| (c["type"] == "text").then(|| c["text"].as_str()).flatten())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if is_error {
+        let msg = if text.is_empty() { format!("t3code: {name} returned an error") } else { text };
+        return Err(msg);
+    }
+    if let Some(sc) = result.get("structuredContent").filter(|v| !v.is_null()) {
+        return Ok(sc.clone());
+    }
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text)))
+}
+
+fn shared_client(cfg: &Config) -> Result<Arc<Client>, String> {
+    let mut slot = CLIENT_CACHE.lock().unwrap();
+    if let Some((saved, client)) = slot.as_ref()
+        && saved == cfg
+    {
+        return Ok(client.clone());
+    }
+    let client = Arc::new(Client::new(cfg)?);
+    *slot = Some((cfg.clone(), client.clone()));
+    Ok(client)
+}
+
+/// Synthetic session key for T3 Code thread `tid`.
+pub fn key(tid: &str) -> i64 {
+    sessions::synthetic_key(BAND, tid)
+}
+
+/// Whether `pid` is a T3 Code thread's synthetic session key.
+pub fn is_key(pid: i64) -> bool {
+    sessions::in_key_band(BAND, pid)
+}
+
+fn parse_rfc3339(v: &Value) -> f64 {
+    v.as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp() as f64 + f64::from(dt.timestamp_subsec_nanos()) / 1e9)
+        .unwrap_or(0.0)
+}
+
+/// Map T3 Code's thread status to seimei's session status vocabulary.
+fn map_status(status: &str, pending_count: u64) -> String {
+    if pending_count > 0 || status == "waiting" {
+        return "waiting: question".into();
+    }
+    match status {
+        "running" | "starting" | "preparing" | "queued" => "busy".into(),
+        "failed" => "failed".into(),
+        _ => "idle".into(),
+    }
+}
+
+/// Fetch and cache `projectId -> workspaceRoot` for the configured server.
+fn project_roots(client: &Arc<Client>) -> HashMap<String, String> {
+    {
+        let cache = PROJECTS_CACHE.lock().unwrap();
+        if cache.0 == client.url() && cache.1.elapsed() < PROJECTS_TTL {
+            return cache.2.clone();
+        }
+    }
+    let c = client.clone();
+    let fetched =
+        run_sync(async move { c.call_tool("t3_project_list", json!({"limit": 100}), Duration::from_secs(5)).await });
+    let mut map = HashMap::new();
+    if let Ok(val) = fetched {
+        for p in val["projects"].as_array().into_iter().flatten() {
+            let id = as_text(&p["id"]);
+            let root = as_text(&p["workspaceRoot"]);
+            if !id.is_empty() && !root.is_empty() {
+                map.insert(id, root);
+            }
+        }
+    }
+    let mut cache = PROJECTS_CACHE.lock().unwrap();
+    *cache = (client.url().to_string(), Instant::now(), map.clone());
+    map
+}
+
+/// Active T3 Code threads as rows of seimei's session list, newest activity first.
+pub fn live(own: &Own) -> Vec<Live> {
+    let Some(cfg) = configured() else {
+        return vec![];
+    };
+    let Ok(client) = shared_client(&cfg) else {
+        return vec![];
+    };
+    let roots = project_roots(&client);
+    let settled = cfg.settled;
+    let c = client.clone();
+    let res = run_sync(async move {
+        let mut args = json!({"allProjects": true, "includeSubagents": false, "limit": 50});
+        if !settled {
+            args["settled"] = json!(false);
+        }
+        c.call_tool("t3_thread_list", args, Duration::from_secs(6)).await
+    });
+    let Ok(val) = res else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for t in val["threads"].as_array().into_iter().flatten() {
+        let tid = as_text(&t["threadId"]);
+        if tid.is_empty() || own.contains_key(&tid) || t["parentThreadId"].is_string() {
+            continue;
+        }
+        let title = t["title"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let name = title.map_or_else(|| format!("t3 {}", chars(&tid, 8)), String::from);
+        let pid_str = as_text(&t["projectId"]);
+        let cwd = roots.get(&pid_str).cloned().unwrap_or_default();
+        let created = parse_rfc3339(&t["createdAt"]);
+        let updated = parse_rfc3339(&t["updatedAt"]);
+        let status_raw = t["status"].as_str().unwrap_or("idle");
+        let pending = t["pendingRequestCount"].as_u64().unwrap_or(0);
+        let rec = json!({
+            "sessionId": tid,
+            "t3code": {
+                "url": cfg.url,
+                "projectId": pid_str,
+                "model": t["model"],
+                "provider": t["providerInstanceId"],
+                "link": t["link"],
+                "inbox": sessions::inbox_path(KIND, &tid),
+            }
+        });
+        out.push(Live {
+            name,
+            pid: key(&tid),
+            session_id: tid,
+            status: map_status(status_raw, pending),
+            since: if updated > 0.0 { updated } else { created },
+            active: if updated > 0.0 { updated } else { created },
+            cwd,
+            kind: KIND.into(),
+            rec,
+            origin: String::new(),
+            origin_pid: 0,
+            view_pid: 0,
+        });
+    }
+    out.sort_by(|a, b| b.active.total_cmp(&a.active));
+    out
+}
+
+fn client_from_config() -> Result<Arc<Client>, String> {
+    let cfg = configured().ok_or("t3code is not configured in config.toml")?;
+    shared_client(&cfg)
+}
+
+/// Extract tool call name, input, and output from a T3 Code `dynamic_tool` item's JSON text.
+fn parse_tool_item(item: &Value) -> (String, Value, Option<String>) {
+    let raw = item["text"].as_str().unwrap_or("");
+    if let Ok(obj) = serde_json::from_str::<Value>(raw) {
+        let name = obj["toolName"].as_str().or_else(|| item["title"].as_str()).unwrap_or("tool").to_string();
+        let input = obj.get("input").cloned().unwrap_or(Value::Null);
+        let output = obj.get("output").map(|o| if let Some(s) = o.as_str() { s.to_string() } else { o.to_string() });
+        return (name, input, output);
+    }
+    let name = item["title"].as_str().unwrap_or("tool").to_string();
+    (name, Value::Null, (!raw.is_empty()).then(|| raw.to_string()))
+}
+
+/// Open calls and pending questions from a `t3_thread_read` payload.
+fn brief_from_read(read: &Value) -> Value {
+    let mut open = vec![];
+    for item in read["items"].as_array().into_iter().flatten() {
+        let status = item["status"].as_str().unwrap_or("");
+        if status != "running" && status != "in_progress" && status != "pending" {
+            continue;
+        }
+        let kind = item["type"].as_str().unwrap_or("");
+        if kind == "user_message" || kind == "assistant_message" {
+            continue;
+        }
+        let id = as_text(&item["itemId"]);
+        let ts = item["updatedAt"].as_str().unwrap_or("").to_string();
+        let since = parse_rfc3339(&item["updatedAt"]);
+        let (name, input, _) = parse_tool_item(item);
+        let what =
+            item["title"].as_str().filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| summary(&input));
+        open.push(OpenCall { id, since, ts, name, input, what, is_ask: false });
+    }
+    let last = read["items"]
+        .as_array()
+        .and_then(|arr| arr.iter().rev().find(|i| i["type"] == "assistant_message"))
+        .and_then(|i| i["text"].as_str())
+        .unwrap_or("");
+    sessions::outside_brief(last, &open)
+}
+
+/// Convert `t3_thread_read` items into seimei session-page events.
+fn page_events(items: &[Value]) -> Vec<Value> {
+    let mut out = vec![];
+    for item in items {
+        let pos = item["position"].as_u64().unwrap_or(0);
+        let t = parse_rfc3339(&item["updatedAt"]);
+        let text = item["text"].as_str().unwrap_or("");
+        match item["type"].as_str().unwrap_or("") {
+            "user_message" => {
+                if !text.is_empty() {
+                    out.push(
+                        json!({"id": format!("t3:{pos}"), "type": "user", "text": chars(text, MSG_CHARS), "t": t}),
+                    );
+                }
+            }
+            "assistant_message" => {
+                if !text.is_empty() {
+                    out.push(
+                        json!({"id": format!("t3:{pos}"), "type": "assistant", "text": chars(text, MSG_CHARS), "t": t}),
+                    );
+                }
+            }
+            "reasoning" | "thinking" => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    out.push(json!({"id": format!("t3:{pos}"), "type": "reasoning", "text": chars(trimmed, MSG_CHARS), "t": t}));
+                }
+            }
+            "dynamic_tool" | "tool_call" | "command_execution" => {
+                let id = as_text(&item["itemId"]);
+                let (name, input, output) = parse_tool_item(item);
+                let sum = item["title"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| summary(&input));
+                let mut ev = json!({"id": id, "type": "tool", "name": name, "tool_id": id, "summary": sum, "t": t});
+                if let Some(cmd) = crate::transcripts::full_command(&input, &sum) {
+                    ev["command"] = json!(cmd);
+                }
+                out.push(ev);
+                if let Some(out_text) = output {
+                    let body = if out_text.chars().count() <= RESULT {
+                        out_text
+                    } else {
+                        format!("{}\n[...]", chars(&out_text, RESULT))
+                    };
+                    out.push(json!({
+                        "id": format!("r:{id}"),
+                        "type": "tool_result",
+                        "tool_id": id,
+                        "error": item["status"] == "failed",
+                        "text": body,
+                        "t": t,
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Last prompts, assistant replies, and open tool calls in the shape of `sessions::peek`.
+pub fn peek(row: &Live, count: usize) -> Result<Value, String> {
+    let client = client_from_config()?;
+    let tid = row.session_id.clone();
+    let limit = (count * 4).clamp(10, 80);
+    let read = run_sync(async move {
+        client
+            .call_tool(
+                "t3_thread_read",
+                json!({"threadId": tid, "view": "messages", "limit": limit, "maxCharsPerItem": 4000}),
+                Duration::from_secs(10),
+            )
+            .await
+    })?;
+    let (mut users, mut texts) = (vec![], vec![]);
+    for item in read["items"].as_array().into_iter().flatten() {
+        let ts = item["updatedAt"].as_str().unwrap_or("").to_string();
+        let txt = item["text"].as_str().unwrap_or("").to_string();
+        if txt.is_empty() {
+            continue;
+        }
+        match item["type"].as_str().unwrap_or("") {
+            "user_message" => users.push((ts, txt)),
+            "assistant_message" => texts.push((ts, txt)),
+            _ => {}
+        }
+    }
+    let pending: Vec<Pending> = vec![];
+    Ok(sessions::peek_value(&users, &texts, pending, "ask_question", count))
+}
+
+/// Page timeline from item position `from`, plus open question and running tool call.
+pub fn page(row: &Live, from: Option<u64>) -> Result<(Value, Value), String> {
+    let client = client_from_config()?;
+    let tid = row.session_id.clone();
+    let mut args = json!({"threadId": tid, "view": "activity", "limit": 80, "maxCharsPerItem": MSG_CHARS});
+    if let Some(pos) = from {
+        args["afterPosition"] = json!(pos);
+    }
+    let read = run_sync(async move { client.call_tool("t3_thread_read", args, Duration::from_secs(10)).await })?;
+    let items = read["items"].as_array().cloned().unwrap_or_default();
+    let next = read["nextPosition"]
+        .as_u64()
+        .or_else(|| items.last().and_then(|i| i["position"].as_u64()))
+        .unwrap_or_else(|| from.unwrap_or(0));
+    let timeline = json!({"events": page_events(&items), "next": next, "reset": false});
+    let open = brief_from_read(&read);
+    Ok((timeline, open))
+}
+
+/// Lightweight fingerprint for `Watcher::follow`, throttled to every 4th tick (~1 s).
+fn api_stamp(row: &Live, tick: u64) -> u64 {
+    if !tick.is_multiple_of(4)
+        && let Some(&cached) = API_STAMPS.lock().unwrap().get(&row.session_id)
+    {
+        return cached;
+    }
+    let stamp = (|| -> Option<u64> {
+        let client = client_from_config().ok()?;
+        let tid = row.session_id.clone();
+        let read = run_sync(async move {
+            client
+                .call_tool(
+                    "t3_thread_read",
+                    json!({"threadId": tid, "view": "activity", "limit": 1, "maxCharsPerItem": 128}),
+                    Duration::from_secs(2),
+                )
+                .await
+        })
+        .ok()?;
+        let mut h = DefaultHasher::new();
+        read["thread"]["itemCount"].as_u64().hash(&mut h);
+        read["thread"]["status"].as_str().hash(&mut h);
+        read["thread"]["updatedAt"].as_str().hash(&mut h);
+        read["nextPosition"].as_u64().hash(&mut h);
+        Some(h.finish().max(1))
+    })()
+    .unwrap_or(0);
+    let mut cache = API_STAMPS.lock().unwrap();
+    if cache.len() > 200 {
+        cache.clear();
+    }
+    cache.insert(row.session_id.clone(), stamp);
+    stamp
+}
+
+impl SessionSource for Source {
+    fn kind(&self) -> &'static str {
+        KIND
+    }
+
+    fn app(&self) -> &'static str {
+        "T3 Code"
+    }
+
+    fn key_band(&self) -> i64 {
+        BAND
+    }
+
+    fn scan(&self, own: &Own) -> Vec<Live> {
+        live(own)
+    }
+
+    fn pid_text(&self, row: &Live) -> String {
+        let model = row.rec["t3code"]["model"].as_str().unwrap_or("");
+        if model.is_empty() { "T3 Code thread".into() } else { format!("T3 Code ({model})") }
+    }
+
+    fn page_transport(&self, _row: &Live) -> (Option<&'static str>, Value) {
+        (Some(KIND), Value::Null)
+    }
+
+    fn peek(&self, row: &Live, count: usize) -> Result<Value, String> {
+        peek(row, count)
+    }
+
+    fn page(&self, row: &Live, from: Option<u64>) -> Result<(Value, Value), String> {
+        page(row, from)
+    }
+
+    fn send(&self, row: &Live, text: &str) -> BoxFuture<Result<SendOutcome, String>> {
+        let tid = row.session_id.clone();
+        let msg = text.to_string();
+        Box::pin(async move {
+            let client = client_from_config()?;
+            let res = client
+                .call_tool(
+                    "t3_thread_send",
+                    json!({"threadId": tid, "message": msg, "mode": "auto"}),
+                    Duration::from_secs(15),
+                )
+                .await?;
+            let mode = res["deliveryMode"].as_str().or_else(|| res["mode"].as_str()).unwrap_or("sent");
+            Ok(SendOutcome { via: Some(KIND), note: Some(format!("delivered to T3 Code ({mode})")) })
+        })
+    }
+
+    fn can_stop(&self, _row: &Live) -> bool {
+        true
+    }
+
+    fn stop(&self, row: &Live) -> BoxFuture<Result<(), String>> {
+        let tid = row.session_id.clone();
+        Box::pin(async move {
+            let client = client_from_config()?;
+            client.call_tool("t3_thread_interrupt", json!({"threadId": tid}), Duration::from_secs(10)).await?;
+            Ok(())
+        })
+    }
+
+    fn fingerprint(&self, row: &Live, tick: u64) -> Option<u64> {
+        let api = api_stamp(row, tick);
+        Some(api)
+    }
+}
+
+/// Check whether a token file exists at the default path (used by `seimei setup`).
+pub fn token_present() -> bool {
+    Path::new(&expand(TOKEN_FILE)).is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn key_band_is_distinct_from_other_sources() {
+        let k = key("thread-1");
+        assert!(is_key(k));
+        assert!(!crate::dsh_web::is_key(k));
+        assert!(!crate::vibe::is_key(k));
+        assert!(!crate::agy::is_key(k));
+    }
+
+    #[test]
+    fn status_mapping_covers_running_waiting_failed_and_idle() {
+        assert_eq!(map_status("running", 0), "busy");
+        assert_eq!(map_status("starting", 0), "busy");
+        assert_eq!(map_status("queued", 0), "busy");
+        assert_eq!(map_status("waiting", 0), "waiting: question");
+        assert_eq!(map_status("running", 1), "waiting: question");
+        assert_eq!(map_status("failed", 0), "failed");
+        assert_eq!(map_status("completed", 0), "idle");
+        assert_eq!(map_status("idle", 0), "idle");
+    }
+
+    #[test]
+    fn parse_sse_extracts_matching_jsonrpc_response() {
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":true}\"}]}}\n\n";
+        let v = parse_sse_rpc(sse, Some(&json!(7))).unwrap();
+        assert_eq!(v["id"], 7);
+        let decoded = decode_tool_result("test", &v["result"]).unwrap();
+        assert_eq!(decoded["ok"], true);
+    }
+
+    #[test]
+    fn page_events_maps_messages_reasoning_and_tools() {
+        let items = vec![
+            json!({"position": 1, "type": "user_message", "text": "fix the build", "updatedAt": "2026-11-30T00:00:00Z"}),
+            json!({"position": 2, "type": "reasoning", "text": "checking Cargo.toml", "updatedAt": "2026-11-30T00:00:01Z"}),
+            json!({"position": 3, "itemId": "tool-1", "type": "dynamic_tool", "status": "completed", "title": "Read Cargo.toml", "text": "{\"toolName\":\"Read\",\"input\":{\"path\":\"Cargo.toml\"},\"output\":\"[package]\"}", "updatedAt": "2026-11-30T00:00:02Z"}),
+            json!({"position": 4, "type": "assistant_message", "text": "Fixed.", "updatedAt": "2026-11-30T00:00:03Z"}),
+        ];
+        let evs = page_events(&items);
+        assert_eq!(evs.len(), 5);
+        assert_eq!(evs[0]["type"], "user");
+        assert_eq!(evs[1]["type"], "reasoning");
+        assert_eq!(evs[2]["type"], "tool");
+        assert_eq!(evs[2]["name"], "Read");
+        assert_eq!(evs[3]["type"], "tool_result");
+        assert_eq!(evs[3]["text"], "[package]");
+        assert_eq!(evs[4]["type"], "assistant");
+    }
+
+    #[tokio::test]
+    async fn client_initializes_and_calls_tool_over_streamable_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.contains("authorization: Bearer test-secret")
+                        || req.contains("Authorization: Bearer test-secret")
+                );
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let rpc: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                let method = rpc["method"].as_str().unwrap_or("");
+                let (status, resp_body) = match method {
+                    "initialize" => (
+                        "200 OK",
+                        json!({"jsonrpc": "2.0", "id": rpc["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {}}}).to_string(),
+                    ),
+                    "notifications/initialized" => ("202 Accepted", String::new()),
+                    "tools/call" => {
+                        let inner = json!({"projects": [{"id": "p1", "title": "demo", "workspaceRoot": "/tmp/demo"}]}).to_string();
+                        (
+                            "200 OK",
+                            json!({"jsonrpc": "2.0", "id": rpc["id"], "result": {"content": [{"type": "text", "text": inner}]}}).to_string(),
+                        )
+                    }
+                    _ => ("400 Bad Request", String::new()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let cfg =
+            Config { url: format!("http://{addr}/mcp"), token: "test-secret".into(), ca_file: None, settled: false };
+        let client = Client::new(&cfg).unwrap();
+        let val = client.call_tool("t3_project_list", json!({"limit": 5}), Duration::from_secs(5)).await.unwrap();
+        assert_eq!(val["projects"][0]["title"], "demo");
+        server.join().unwrap();
+    }
+}

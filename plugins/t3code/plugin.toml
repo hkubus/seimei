@@ -1,0 +1,4 @@
+# The T3 Code plugin, built into seimei: the harness starts `seimei plugin t3code` for each session that has it.
+name = "t3code"
+command = "seimei"
+args = ["plugin", "t3code"]

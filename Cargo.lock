@@ -1931,6 +1931,7 @@ dependencies = [
  "seimei-plugin-pbs",
  "seimei-plugin-proxmox",
  "seimei-plugin-queue",
+ "seimei-plugin-t3code",
  "seimei-plugin-uptimekuma",
  "seimei-plugin-watch",
  "seimei-server",
@@ -2067,6 +2068,16 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "regex",
+ "seimei-core",
+ "serde_json",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "seimei-plugin-t3code"
+version = "0.1.0"
+dependencies = [
  "seimei-core",
  "serde_json",
  "tokio",
