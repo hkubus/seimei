@@ -24,6 +24,9 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Install Arch dependencies
         run: |
@@ -39,6 +42,7 @@ jobs:
       - name: Compute package version
         id: ver
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           base=$(grep -m1 '^version = ' desktop/src-tauri/Cargo.toml | cut -d'"' -f2)
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             pkgver="${GITHUB_REF_NAME#v}"
