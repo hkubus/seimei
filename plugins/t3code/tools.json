@@ -230,6 +230,28 @@
    }
   },
   {
+   "_meta": {
+    "anthropic/alwaysLoad": true
+   },
+   "name": "t3_settle",
+   "description": "Mark a T3 Code thread as settled (done) so it leaves the active list, or pass settled = false to unsettle it.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "thread_id": {
+      "type": "string"
+     },
+     "settled": {
+      "type": "boolean",
+      "description": "True to settle the thread (default), false to unsettle it"
+     }
+    },
+    "required": [
+     "thread_id"
+    ]
+   }
+  },
+  {
    "name": "t3_pending",
    "description": "List, read or respond to pending user questions in a T3 Code thread. Responding asks the user with a card first.",
    "inputSchema": {

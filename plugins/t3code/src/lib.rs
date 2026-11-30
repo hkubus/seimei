@@ -1,4 +1,4 @@
-//! The T3 Code plugin: dispatch coding threads, read progress, steer and interrupt over T3 Code's MCP server.
+//! The T3 Code plugin: dispatch coding threads, read progress, steer, interrupt and settle over T3 Code's MCP server.
 //! Responding to a pending user question in a T3 Code thread asks the user with a card first.
 
 use std::sync::Arc;
@@ -220,6 +220,19 @@ impl T3Code {
         Ok(format!("Interrupted T3 Code thread {tid}."))
     }
 
+    async fn settle(&self, a: &Value) -> Result<String, String> {
+        let tid = req_str(a, "thread_id")?;
+        let settled =
+            if a["settled"].is_null() { true } else { a["settled"].as_bool().ok_or("settled must be a boolean")? };
+        let action = if settled { "settle" } else { "unsettle" };
+        self.client.call_tool("t3_thread_organize", json!({"threadId": tid, "action": action}), TIMEOUT).await?;
+        if settled {
+            Ok(format!("Settled T3 Code thread {tid}."))
+        } else {
+            Ok(format!("Unsettled T3 Code thread {tid}."))
+        }
+    }
+
     async fn pending(&self, a: &Value, session: &dyn Session) -> Result<String, String> {
         let tid = req_str(a, "thread_id")?;
         let action = req_str(a, "action")?;
@@ -284,6 +297,7 @@ impl Builtin for T3Code {
                 "t3_read" => self.read(args).await,
                 "t3_send" => self.send(args).await,
                 "t3_interrupt" => self.interrupt(args).await,
+                "t3_settle" => self.settle(args).await,
                 "t3_pending" => self.pending(args, session).await,
                 other => Err(format!("unknown tool: {other}")),
             };
@@ -320,10 +334,11 @@ mod tests {
         }
     }
 
-    fn mock_server(expected_calls: usize) -> (String, std::thread::JoinHandle<()>) {
+    fn mock_server(expected_calls: usize) -> (String, std::thread::JoinHandle<Vec<(String, Value)>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
+            let mut calls = vec![];
             for _ in 0..(expected_calls + 2) {
                 let (mut sock, _) = listener.accept().unwrap();
                 let mut buf = [0u8; 8192];
@@ -339,10 +354,13 @@ mod tests {
                     ),
                     "notifications/initialized" => ("202 Accepted", String::new()),
                     "tools/call" => {
-                        let name = rpc["params"]["name"].as_str().unwrap_or("");
-                        let inner = match name {
+                        let name = rpc["params"]["name"].as_str().unwrap_or("").to_string();
+                        let args = rpc["params"]["arguments"].clone();
+                        calls.push((name.clone(), args));
+                        let inner = match name.as_str() {
                             "t3_project_list" => json!({"projects": [{"id": "p1", "title": "seimei", "workspaceRoot": "/repo/seimei"}]}),
                             "t3_thread_launch" => json!({"threadId": "th-42", "link": "[Fix](t3-thread://v2/e/th-42)"}),
+                            "t3_thread_organize" => json!({"ok": true}),
                             "t3_pending_request" => json!({"ok": true}),
                             _ => json!({"ok": true}),
                         };
@@ -359,6 +377,7 @@ mod tests {
                 );
                 sock.write_all(resp.as_bytes()).unwrap();
             }
+            calls
         });
         (format!("http://{addr}/mcp"), handle)
     }
@@ -412,5 +431,44 @@ mod tests {
         assert!(sess.asked.load(Ordering::SeqCst));
         assert_eq!(res["isError"], true);
         assert!(res["content"][0]["text"].as_str().unwrap().contains("denied"));
+    }
+
+    #[tokio::test]
+    async fn settle_and_unsettle_call_thread_organize() {
+        let (url, handle) = mock_server(2);
+        let plugin = plugin_for(&url);
+        let sess = FakeSession { outcome: "denied", asked: AtomicBool::new(false) };
+
+        let settled = plugin.call("t3_settle", &json!({"thread_id": "th-42"}), &sess).await;
+        assert_eq!(settled["isError"], false);
+        assert_eq!(settled["content"][0]["text"], "Settled T3 Code thread th-42.");
+        assert!(!sess.asked.load(Ordering::SeqCst));
+
+        let unsettled = plugin.call("t3_settle", &json!({"thread_id": "th-42", "settled": false}), &sess).await;
+        assert_eq!(unsettled["isError"], false);
+        assert_eq!(unsettled["content"][0]["text"], "Unsettled T3 Code thread th-42.");
+
+        let calls = handle.join().unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                ("t3_thread_organize".into(), json!({"threadId": "th-42", "action": "settle"})),
+                ("t3_thread_organize".into(), json!({"threadId": "th-42", "action": "unsettle"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_validates_inputs() {
+        let plugin = plugin_for("http://127.0.0.1:1/mcp");
+        let sess = FakeSession { outcome: "approved", asked: AtomicBool::new(false) };
+
+        let missing = plugin.call("t3_settle", &json!({}), &sess).await;
+        assert_eq!(missing["isError"], true);
+        assert!(missing["content"][0]["text"].as_str().unwrap().contains("thread_id is required"));
+
+        let bad_flag = plugin.call("t3_settle", &json!({"thread_id": "th-1", "settled": "false"}), &sess).await;
+        assert_eq!(bad_flag["isError"], true);
+        assert!(bad_flag["content"][0]["text"].as_str().unwrap().contains("settled must be a boolean"));
     }
 }
