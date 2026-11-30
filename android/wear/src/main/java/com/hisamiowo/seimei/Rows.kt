@@ -69,6 +69,10 @@ private fun Blocks(blocks: List<Block>, color: Color) {
             is Block.Code -> Text(b.text, color = color, fontSize = SMALL0, lineHeight = 14.sp, fontFamily = FontFamily.Monospace, softWrap = false,
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(t.surfaceLowest)
                     .horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp))
+            is Block.Math -> Text(renderInlineMath(b.tex), color = color, fontSize = BODY, lineHeight = BODY_LH, fontFamily = FontFamily.Serif, softWrap = false,
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(t.surfaceLowest)
+                    .horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp))
+            is Block.LocalImage -> Text(b.alt.ifBlank { b.path.substringAfterLast('/') }, color = t.primary, fontSize = SMALL, fontFamily = FontFamily.Monospace)
             is Block.Quote -> Row {
                 Box(Modifier.width(2.dp).heightIn(min = 16.dp).background(t.outline))
                 Box(Modifier.width(8.dp))

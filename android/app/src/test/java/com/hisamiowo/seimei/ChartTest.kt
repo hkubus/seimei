@@ -182,14 +182,13 @@ class ChartTest {
 
     @Test fun mathsOnLinesOfItsOwn() {
         val b = md.parse("\$\$\n\\sum_{i=1}^n x_i \\le \\varepsilon\n\$\$\nafter")
-        assertEquals(listOf("Maths", "Para"), b.map { it::class.simpleName })
-        assertEquals("\u2211i=1nxi \u2264 \u03b5", (b[0] as Block.Maths).text.text)
-        assertEquals(listOf("Maths"), md.parse("```math\nE = mc^2\n```").map { it::class.simpleName })
-        assertEquals(listOf("Maths"), md.parse("\\[a = b\\]").map { it::class.simpleName })
+        assertEquals(listOf("Math", "Para"), b.map { it::class.simpleName })
+        assertEquals(listOf("Math"), md.parse("```math\nE = mc^2\n```").map { it::class.simpleName })
+        assertEquals(listOf("Math"), md.parse("\\[a = b\\]").map { it::class.simpleName })
     }
 
     @Test fun anUnclosedDisplayIsMathsOnlyWhileItStreams() {
-        assertEquals(listOf("Maths"), md.parse("\$\$\n\\sum_i x_i", live = true).map { it::class.simpleName })
+        assertEquals(listOf("Math"), md.parse("\$\$\n\\sum_i x_i", live = true).map { it::class.simpleName })
         assertEquals(listOf("Para"), md.parse("\$\$\n\\sum_i x_i").map { it::class.simpleName })
         // Not at the end, it is text even while the reply streams.
         assertEquals(listOf("Para", "Para"), md.parse("\$\$ a\n\nafter", live = true).map { it::class.simpleName })

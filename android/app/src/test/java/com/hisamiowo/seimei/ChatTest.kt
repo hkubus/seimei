@@ -352,7 +352,8 @@ class MarkdownTest {
 
     @Test fun streamMatchesWholeParse() {
         // Every prefix, as a reply streams in char by char: lists over blank lines, a table under a paragraph, an open fence, CRLF.
-        val doc = "# Plan\r\n\nintro **bold** and a | pipe\n|---|---|\n| 1 | 2 |\n\n- one\n\n  more of one\n- two\n  1. sub\n\n" +
+        val doc = "# Plan\r\n\nintro **bold** and \$a_1 + b_2\$ and a | pipe\n|---|---|\n| 1 | 2 |\n\n" +
+            "\$\$\n\\sum_{i=1}^{n} \\frac{x_i}{2}\n\$\$\n\n\$\$x^2 + 1\$\$\n\n- one\n\n  more of one\n- two\n  1. sub\n\n" +
             "after the list\n> quote\n> on\n\n```kotlin\nval x = 1\n\nval y = 2\n```\n---\nsee [docs](https://x.org/a) *end*\n\n- a\n\n- b\n\ntext\na | b\n|-x is no table\n"
         val stream = MdStream(md)
         for (n in 0..doc.length) assertEquals("prefix $n", md.parse(doc.take(n)), stream.parse(doc.take(n)))
@@ -371,6 +372,36 @@ class MarkdownTest {
         val s = md.inline("*it* _also_ ~~gone~~ **b** *i*")
         assertEquals("it also gone b i", s.text)
         assertTrue(s.spanStyles.size >= 5)
+    }
+
+    @Test fun mathBlocksAndInline() {
+        val b = md.parse("Euler \$e^{i\\pi} + 1 = 0\$ and \\(\\alpha_1 + \\beta_2\\)\n\n\$\$\n\\sum_{i=1}^{n} \\frac{\\sqrt[3]{x_i}}{2}\n\$\$\n\n\\[\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n\\]")
+        assertEquals(listOf("Para", "Math", "Math"), b.map { it::class.simpleName })
+        val p = b[0] as Block.Para
+        assertTrue(p.text.text, p.text.text.contains("eiπ + 1 = 0"))
+        assertTrue(p.text.text, p.text.text.contains("α1 + β2"))
+        val sum = (b[1] as Block.Math).node as MathNode.Row
+        assertTrue(sum.items[0] is MathNode.Script && (sum.items[0] as MathNode.Script).underOver)
+        assertTrue(sum.items[1] is MathNode.Frac)
+        val mat = (b[2] as Block.Math).node as MathNode.Matrix
+        assertEquals("(", mat.left)
+        assertEquals(")", mat.right)
+        assertEquals(2, mat.rows.size)
+        // Currency and code spans stay untouched.
+        assertEquals("costs \$5 and \$10, or \$5-\$10, and \$x^2\$", md.inline("costs \$5 and \$10, or \$5-\$10, and `\$x^2\$`").text)
+    }
+
+    @Test fun fileLinksAndLocalImages() {
+        val s = md.inline("see [math.js](file:///srv/my%20dir/math.js#L10-L20) and [plain](file:///tmp/a.txt)")
+        assertEquals("see math.js:10-20 and plain", s.text)
+        val links = s.getLinkAnnotations(0, s.length).map { (it.item as androidx.compose.ui.text.LinkAnnotation.Url).url }
+        assertEquals(listOf("file:///srv/my%20dir/math.js#L10-L20", "file:///tmp/a.txt"), links)
+        val parsed = parseFileUri("file:///srv/my%20dir/math.js#L10-L20")
+        assertEquals(FileTarget("/srv/my dir/math.js", 10, 20), parsed)
+
+        val blocks = md.parse("before\n\n![shot](file:///tmp/shot.png)\n\nafter")
+        assertEquals(listOf("Para", "LocalImage", "Para"), blocks.map { it::class.simpleName })
+        assertEquals(Block.LocalImage("/tmp/shot.png", "shot"), blocks[1])
     }
 
     @Test fun pluginToolsPhraseLikeBefore() {

@@ -238,6 +238,25 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .msg.assistant li { margin: .15em 0; }
 .msg.assistant li > ul, .msg.assistant li > ol { margin: .15em 0 0; }
 .msg.assistant a { color: var(--primary); text-underline-offset: 2px; }
+.msg.assistant a.file-link {
+  font: .9em var(--mono); background: var(--container-high); border-radius: 6px; padding: .1em .4em;
+  text-decoration: none; color: var(--primary); display: inline-block; max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.msg.assistant a.file-link:hover { text-decoration: underline; }
+.msg.assistant img.local-pic { display: block; max-width: min(100%, 340px); max-height: 280px; border-radius: 12px; margin: 6px 0; cursor: zoom-in; object-fit: contain; background: var(--surface-lowest); }
+.local-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+.local-title { min-width: 0; flex: 1; }
+.local-name { font-size: 16px; font-weight: 600; color: var(--text); }
+.local-path { font: 12px/1.4 var(--mono); color: var(--text-3); word-break: break-all; margin-top: 2px; }
+.local-actions { display: flex; gap: 8px; flex: none; }
+.local-btn { font-size: 12.5px; padding: 6px 12px; border-radius: 999px; background: var(--container-high); color: var(--text); text-decoration: none; border: 0; cursor: pointer; }
+.local-code { background: var(--surface-lowest); border-radius: 14px; padding: 10px 0; overflow-x: auto; font: 12.5px/1.55 var(--mono); color: var(--text-2); }
+.local-line { display: flex; padding: 0 12px; white-space: pre; min-width: max-content; }
+.local-line.hl { background: color-mix(in srgb, var(--primary) 16%, transparent); color: var(--text); }
+.local-ln { width: 4ch; flex: none; text-align: right; margin-right: 12px; color: var(--text-3); user-select: none; }
+.local-txt { flex: 1; }
+.local-note { font-size: 13px; color: var(--text-2); margin: 10px 0 0; }
 .msg.assistant code { font: .9em var(--mono); background: var(--container-high); border-radius: 6px; padding: .1em .35em; }
 .msg.assistant pre {
   margin: 0 0 .7em; padding: 12px 14px; overflow-x: auto;
@@ -245,6 +264,12 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
   font: 13px/1.6 var(--mono); color: var(--text-2);
 }
 .msg.assistant pre code { background: none; padding: 0; font: inherit; }
+.msg.assistant math { font-size: 1.04em; }
+.msg.assistant .math {
+  margin: 0 0 .7em; padding: 10px 14px; overflow-x: auto; text-align: center;
+  background: var(--surface-lowest); border-radius: 16px;
+}
+.msg.assistant .math math { font-size: 1.12em; }
 .msg.assistant blockquote { margin: 0 0 .7em; padding: 2px 0 2px 14px; color: var(--text-2); box-shadow: inset 2px 0 var(--outline); }
 .msg.assistant hr { border: 0; height: 1px; background: var(--container-high); margin: 1em 0; }
 /* Wide tables scroll; a shade at the edge shows there is more (the covers scroll with the content, the shades don't). */

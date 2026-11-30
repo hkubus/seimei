@@ -211,6 +211,8 @@ impl Session {
                 self.said();
                 self.flush_thought();
                 self.turn = false;
+                let cancelled = std::mem::take(&mut self.stopping) || end.as_deref() == Ok("cancelled");
+                let succeeded = !cancelled && end.as_deref() == Ok("end_turn");
                 if self.is_agy {
                     self.usage = None;
                     let session = self.client.session_id.clone();
@@ -223,7 +225,7 @@ impl Session {
                         crate::agy::TurnScan::default()
                     };
                     let was_compacting = std::mem::take(&mut self.compacting);
-                    if scan.checkpoints > self.agy_checkpoints || was_compacting {
+                    if scan.checkpoints > self.agy_checkpoints || (was_compacting && succeeded) {
                         self.agy_checkpoints = scan.checkpoints;
                         self.queue.push_back(Ev::Compacted);
                     }
@@ -234,7 +236,6 @@ impl Session {
                     let session = self.client.session_id.clone();
                     self.queue.push_back(Ev::Usage(session, Some(model_usage(&u, &self.model)), None));
                 }
-                let cancelled = std::mem::take(&mut self.stopping) || end.as_deref() == Ok("cancelled");
                 let failed = match end {
                     Ok(r) if r == "end_turn" => None,
                     Ok(r) | Err(r) => Some(r),
@@ -504,6 +505,64 @@ mod tests {
         assert!(sess.waiting.is_empty());
         assert!(!sess.turn);
         assert!(sess.queue.is_empty(), "no follow-up Ev::Step should be queued after cancel");
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_or_cancelled_compact_turn_does_not_emit_compacted() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+        let dir = std::env::temp_dir().join(format!("seimei-acp-compact-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = acp::Options {
+            program: root.join("tests/fakes/acp.py"),
+            cwd: dir.clone(),
+            env: vec![("FAKE_ACP_DIR".into(), dir.display().to_string())],
+            ..acp::Options::default()
+        };
+        let client = acp::Client::connect(opts, Arc::new(DummyHandler)).await.unwrap();
+        let mut sess = Session {
+            client,
+            queue: VecDeque::new(),
+            prompt: None,
+            turn: true,
+            stopping: false,
+            waiting: vec![],
+            reply: String::new(),
+            thought: String::new(),
+            thinking: false,
+            usage: None,
+            model: "fake".into(),
+            is_agy: true,
+            agy_cursor: None,
+            agy_checkpoints: 0,
+            compacting: true,
+        };
+
+        // Cancelled compact turn with no new checkpoint must not emit Ev::Compacted.
+        sess.read(Event::TurnEnd(Ok("cancelled".into()))).await;
+        assert!(!sess.compacting);
+        assert!(!sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
+        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(Some(r)) if r == "cancelled")));
+        sess.queue.clear();
+
+        // Errored compact turn with no new checkpoint must not emit Ev::Compacted.
+        sess.turn = true;
+        sess.compacting = true;
+        sess.read(Event::TurnEnd(Err("backend error".into()))).await;
+        assert!(!sess.compacting);
+        assert!(!sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
+        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(Some(r)) if r == "backend error")));
+        sess.queue.clear();
+
+        // Successful compact turn emits Ev::Compacted.
+        sess.turn = true;
+        sess.compacting = true;
+        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        assert!(!sess.compacting);
+        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
+        assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(None))));
+
         sess.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

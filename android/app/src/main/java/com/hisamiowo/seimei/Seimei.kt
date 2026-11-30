@@ -32,6 +32,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -103,22 +105,51 @@ class Page(val kind: String, id: String) {
     /** Messages sent to a session, shown dimmed until its transcript has them. */
     val sent = mutableStateListOf<Pending>()
 
-    /** Adds what is new in [evs], or starts over with them ([reset]: the server sent a fresh copy). */
+    /** Adds what is new in [evs], updates streaming events with an existing id in place, or starts over on [reset]. */
     fun take(evs: List<JSONObject>, reset: Boolean) {
-        val fresh = if (reset) evs else Store.fresh(raw, evs)
         if (reset) {
             chat = Chat()
             last = 0L
             gapAt = 0L
+            raw = evs.takeLast(Store.PAGE_KEEP)
+            raw.forEach(chat::add)
+            for (e in evs) if (e.str("type") == "user" && sent.isNotEmpty()) sent.remove(sent.firstOrNull { it.text == e.str("text") } ?: sent.first())
+            for (e in evs) if (e.opt("id") is Number) last = maxOf(last, e.getLong("id"))
+            items = chat.items.toList()
+            return
         }
-        val outOfOrder = !reset && kind != "session" && fresh.any { it.opt("id") is Number && it.getLong("id") < last }
+        val byId = HashMap<String, Int>(raw.size)
+        raw.forEachIndexed { i, e -> e.opt("id")?.toString()?.let { byId[it] = i } }
+        val merged = raw.toMutableList()
+        val fresh = ArrayList<JSONObject>()
+        var replaced = false
+        for (e in evs) {
+            val id = e.opt("id")?.toString()
+            val pos = id?.let(byId::get)
+            if (pos != null) {
+                val prev = merged[pos]
+                if (e.str("text") != prev.str("text") || e.str("summary") != prev.str("summary") || e.str("command") != prev.str("command")) {
+                    merged[pos] = e
+                    replaced = true
+                }
+            } else {
+                if (id != null) byId[id] = merged.size
+                merged.add(e)
+                fresh.add(e)
+            }
+        }
+        val outOfOrder = kind != "session" && fresh.any { it.opt("id") is Number && it.getLong("id") < last }
         if (outOfOrder) {
-            val all = (raw + fresh).sortedBy { if (it.opt("id") is Number) it.getLong("id") else Long.MAX_VALUE }
+            val all = merged.sortedBy { if (it.opt("id") is Number) it.getLong("id") else Long.MAX_VALUE }
             raw = all.takeLast(Store.PAGE_KEEP)
             chat = Chat()
             raw.forEach(chat::add)
+        } else if (replaced) {
+            raw = merged.takeLast(Store.PAGE_KEEP)
+            chat = Chat()
+            raw.forEach(chat::add)
         } else {
-            raw = (if (reset) fresh else raw + fresh).takeLast(Store.PAGE_KEEP)
+            raw = merged.takeLast(Store.PAGE_KEEP)
             fresh.forEach(chat::add)
         }
         // The sent message arrived: its dimmed copy goes (the oldest, when the transcript's text differs).
@@ -769,14 +800,23 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
     }
 
+    private val olderLock = Mutex()
+
     fun loadOlder() {
         if (loadingOlder || !hasOlder) return
-        loadingOlder = true
-        viewModelScope.launch { older(200) }
+        viewModelScope.launch {
+            if (!olderLock.tryLock()) return@launch
+            try {
+                olderPage(200)
+            } finally {
+                olderLock.unlock()
+            }
+        }
     }
 
-    /** Up to `limit` more of the chat, from before its first event. */
-    private suspend fun older(limit: Int) {
+    /** Up to `limit` more of the chat, from before its first event. Caller holds `olderLock`. */
+    private suspend fun olderPage(limit: Int) {
+        if (!hasOlder) return
         loadingOlder = true
         try {
             val evs = api.get("api/history?before=$firstId&limit=$limit").getJSONArray("events")
@@ -1353,7 +1393,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             return
         }
         // The exact time, so the next page starts right after the last hit.
-        val before = if (more) searchHits.lastOrNull()?.let { java.math.BigDecimal(it.optDouble("t")).toPlainString() } else null
+        val before = if (more) searchHits.lastOrNull()?.let { java.math.BigDecimal.valueOf(it.optDouble("t")).toPlainString() } else null
         viewModelScope.launch {
             try {
                 val r = api.get("api/search?q=" + java.net.URLEncoder.encode(q, "UTF-8") + (before?.let { "&before=$it" } ?: ""))
@@ -1375,10 +1415,12 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
             "worker" -> openWorker(h.str("log"))
             else -> viewModelScope.launch {
                 val id = h.optLong("id")
-                while (hasOlder && firstId > id) {
-                    val was = firstId
-                    older(minOf(firstId - id + 20, 1000L).toInt())
-                    if (firstId == was) break
+                olderLock.withLock {
+                    while (hasOlder && firstId > id) {
+                        val was = firstId
+                        olderPage(minOf(firstId - id + 20, 1000L).toInt())
+                        if (firstId == was) break
+                    }
                 }
                 show("chat")
                 showLane(if (h.str("lane") == "t") "t" else "c", "e$id")
@@ -2057,6 +2099,143 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         private set
     var picturesSaving by mutableStateOf(setOf<String>())
         private set
+
+    /** Preview sheet for a tapped `file://` text link, and fullscreen lightbox for a local image path. */
+    data class LocalPreview(
+        val name: String,
+        val path: String,
+        val lines: List<String>,
+        val start: Int = 0,
+        val end: Int = 0,
+        val truncated: Boolean = false,
+        val error: String? = null,
+    )
+
+    var localPreview by mutableStateOf<LocalPreview?>(null)
+    var localImageViewer by mutableStateOf<String?>(null)
+
+    private fun localPathParam(path: String): String =
+        java.net.URLEncoder.encode(path, "UTF-8").replace("+", "%20")
+
+    fun openLocalFile(rawUri: String) {
+        val target = parseFileUri(rawUri)
+        if (target.path.isBlank()) return
+        val fallbackName = target.path.substringAfterLast('/').ifEmpty { "file" }
+        viewModelScope.launch {
+            try {
+                val r = api.get("api/local?path=${localPathParam(target.path)}")
+                when (r.optString("kind")) {
+                    "image" -> localImageViewer = r.optString("path", target.path)
+                    "text" -> {
+                        val arr = r.optJSONArray("lines")
+                        val lines = if (arr != null) List(arr.length()) { arr.optString(it) } else emptyList()
+                        localPreview = LocalPreview(
+                            name = r.optString("name", fallbackName),
+                            path = r.optString("path", target.path),
+                            lines = lines,
+                            start = target.start,
+                            end = target.end,
+                            truncated = r.optBoolean("truncated", false),
+                        )
+                    }
+                    else -> downloadLocalFile(r.optString("path", target.path), r.optString("name", fallbackName), openAfter = true)
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                val msg = when ((e as? HttpError)?.code) {
+                    403 -> "Path is denied by server policy"
+                    404 -> "File not found on host"
+                    400 -> "Not a regular file"
+                    else -> "Could not load file"
+                }
+                localPreview = LocalPreview(fallbackName, target.path, emptyList(), error = msg)
+            }
+        }
+    }
+
+    suspend fun localImage(path: String, full: Boolean = false): ImageBitmap? {
+        val key = "local:$path"
+        if (!full) images.get(key)?.let { return it }
+        val cap = if (full) 4096 else 1600
+        return try {
+            val bytes = api.bytes("api/local?raw=1&path=${localPathParam(path)}")
+            val bmp = withContext(Dispatchers.Default) {
+                ImageDecoder.decodeBitmap(ImageDecoder.createSource(bytes)) { dec, info, _ ->
+                    val side = maxOf(info.size.width, info.size.height)
+                    if (side > cap) {
+                        val f = cap.toFloat() / side
+                        dec.setTargetSize((info.size.width * f).toInt(), (info.size.height * f).toInt())
+                    }
+                }.asImageBitmap()
+            }
+            if (!full) images.put(key, bmp)
+            bmp
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveLocalPicture(path: String) {
+        val key = "local:$path"
+        if (key in picturesSaving || key in picturesSaved) return
+        picturesSaving = picturesSaving + key
+        val cr = getApplication<Application>().contentResolver
+        val fileName = path.substringAfterLast('/').ifEmpty { "image.png" }
+        viewModelScope.launch {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, mimeOf(fileName))
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/seimei")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            var uri: Uri? = null
+            try {
+                uri = withContext(Dispatchers.IO) { cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) } ?: throw IOException("no Pictures")
+                val out = withContext(Dispatchers.IO) { cr.openOutputStream(uri) } ?: throw IOException("cannot write")
+                out.use { api.download("api/local?raw=1&download=1&path=${localPathParam(path)}", it) }
+                withContext(Dispatchers.IO) { cr.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null) }
+                picturesSaved = picturesSaved + key
+            } catch (e: Exception) {
+                uri?.let { withContext(Dispatchers.IO + NonCancellable) { cr.delete(it, null, null) } }
+                if (e !is kotlinx.coroutines.CancellationException) tell("Couldn't save $fileName", null)
+            } finally {
+                picturesSaving = picturesSaving - key
+            }
+        }
+    }
+
+    fun downloadLocalFile(path: String, name: String, openAfter: Boolean = false) {
+        val cr = getApplication<Application>().contentResolver
+        viewModelScope.launch {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, mimeOf(name))
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/seimei")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            var uri: Uri? = null
+            try {
+                uri = withContext(Dispatchers.IO) { cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) } ?: throw IOException("no Downloads")
+                val out = withContext(Dispatchers.IO) { cr.openOutputStream(uri) } ?: throw IOException("cannot write")
+                out.use { api.download("api/local?raw=1&download=1&path=${localPathParam(path)}", it) }
+                withContext(Dispatchers.IO) { cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null) }
+                if (openAfter) {
+                    val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mimeOf(name))
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try {
+                        getApplication<Application>().startActivity(view)
+                    } catch (_: ActivityNotFoundException) {
+                        tell("Saved $name to Downloads/seimei", null)
+                    }
+                } else {
+                    tell("Saved $name to Downloads/seimei", null)
+                }
+            } catch (e: Exception) {
+                uri?.let { withContext(Dispatchers.IO + NonCancellable) { cr.delete(it, null, null) } }
+                if (e !is kotlinx.coroutines.CancellationException) tell("Couldn't download $name", null)
+            }
+        }
+    }
 
     /** Saves the original into Pictures/seimei. */
     fun savePicture(name: String) {

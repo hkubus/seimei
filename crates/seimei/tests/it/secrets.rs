@@ -265,7 +265,16 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     let files: Vec<Value> =
         text.lines().skip(1).map(|l| serde_json::from_str::<Value>(l).unwrap()["file"].clone()).collect();
     assert!(!files.iter().any(|f| f.as_str().unwrap().starts_with("secrets")), "{files:?}");
+
+    // secrets/ is always in deny_paths, and send_file / show_image refuse it.
     assert!(app.pool.denied().contains(&format!("{}/", secrets.display())), "{:?}", app.pool.denied());
+    let call_seimei = app.pool.plugins.seimei.get().unwrap();
+    for tool in ["send_file", "show_image"] {
+        let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": {"path": file.display().to_string()}}});
+        let res = call_seimei(msg).await.unwrap();
+        assert_eq!(res["result"]["isError"], true, "{tool}: {res}");
+    }
 
     // Settings' Delete: the file goes and the chat says so; another site cannot start it.
     let del = "/api/secrets/ha_token/delete".to_string();

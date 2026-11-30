@@ -28,6 +28,8 @@ sealed interface Block {
     data class Para(val text: AnnotatedString) : Block
     data class Heading(val level: Int, val text: AnnotatedString) : Block
     data class Code(val text: String) : Block
+    data class Math(val tex: String, val node: MathNode) : Block
+    data class LocalImage(val path: String, val alt: String) : Block
     data class Quote(val blocks: List<Block>) : Block
     data class Bullets(val ordered: Boolean, val start: Int, val items: List<List<Block>>) : Block
     data object Rule : Block
@@ -38,6 +40,7 @@ data class MdColors(val link: Color, val codeBg: Color)
 
 private val INLINE = Regex(
     "`([^`\\n]+)`" +
+        "|!?\\[([^\\]\\n]*)\\]\\((file:///[^\\s)]+)\\)" +
         "|\\[([^\\]\\n]+)\\]\\((https?://[^\\s)]+)\\)" +
         "|(https?://[^\\s<>()]*[^\\s<>().,;:!?'\"])" +
         "|\\*\\*([^*\\n]+)\\*\\*" +
@@ -51,6 +54,23 @@ private val INLINE = Regex(
         """|\\\(((?:(?!https?://)[^`])+?)\\\)""" +
         """|\$(?![\s$])((?:(?!https?://)(?:\\.|[^$\\`]))*?[^\s\\`$])\$(?![\p{L}\p{N}$])"""
 )
+private val LOCAL_IMG_LINE = Regex("^\\s*!\\[([^\\]\\n]*)\\]\\((file:///[^\\s)]+)\\)\\s*$")
+private val LOCAL_IMG_EXT = Regex("\\.(png|jpe?g|webp|gif)$", RegexOption.IGNORE_CASE)
+private val FILE_FRAG = Regex("^L(\\d+)(?:-L?(\\d+))?$", RegexOption.IGNORE_CASE)
+private val HAS_LINE_REF = Regex("[:#]L?\\d")
+
+data class FileTarget(val path: String, val start: Int = 0, val end: Int = 0)
+
+fun parseFileUri(raw: String): FileTarget {
+    val parts = raw.split('#', limit = 2)
+    val body = parts[0].removePrefix("file://")
+    val path = try { java.net.URLDecoder.decode(body, "UTF-8") } catch (_: Exception) { body }
+    val frag = parts.getOrNull(1) ?: ""
+    val m = FILE_FRAG.matchEntire(frag)
+    val start = m?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    val end = m?.groupValues?.get(2)?.toIntOrNull()?.takeIf { it > 0 } ?: start
+    return FileTarget(path, start, end)
+}
 private val FENCE = Regex("^\\s*(```|~~~)\\s*([\\w-]*)")
 private val DISPLAY = Regex("""^\s*(\$\$|\\\[)(.*)$""")
 private val ITEM = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
@@ -75,23 +95,34 @@ class Markdown(private val c: MdColors) {
             val g = m.groupValues
             when {
                 g[1].isNotEmpty() -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = c.codeBg, fontSize = CODE_EM)) { append(g[1]) }
-                g[2].isNotEmpty() -> link(g[3]) { inline(g[2]) }
-                g[4].isNotEmpty() -> link(g[4]) { append(g[4]) }
-                g[5].isNotEmpty() -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { inline(g[5]) }
-                g[6].isNotEmpty() -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { inline(g[6]) }
-                g[7].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[7]) }
-                g[8].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[8]) }
+                g[3].isNotEmpty() -> fileLink(g[2], g[3])
+                g[4].isNotEmpty() -> link(g[5]) { inline(g[4]) }
+                g[6].isNotEmpty() -> link(g[6]) { append(g[6]) }
+                g[7].isNotEmpty() -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { inline(g[7]) }
+                g[8].isNotEmpty() -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { inline(g[8]) }
+                g[9].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[9]) }
+                g[10].isNotEmpty() -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { inline(g[10]) }
                 m.value == "\\$" -> append('$')
-                else -> g.subList(9, 12).firstOrNull { it.isNotEmpty() }.let {
+                else -> g.subList(11, 14).firstOrNull { it.isNotEmpty() }.let {
                     if (it.isNullOrBlank()) append(m.value) else {
                         pushStringAnnotation(TEX, it)
-                        appendTex(it)
+                        appendMath(parseMath(it, display = false))
                         pop()
                     }
                 }
             }
         }
         append(src.substring(at))
+    }
+
+    private fun AnnotatedString.Builder.fileLink(label: String, uri: String) {
+        val t = parseFileUri(uri)
+        val base = label.ifBlank { t.path.substringAfterLast('/').ifEmpty { "file" } }
+        val shown = if (t.start > 0 && !HAS_LINE_REF.containsMatchIn(base)) {
+            if (t.end > t.start) "$base:${t.start}-${t.end}" else "$base:${t.start}"
+        } else base
+        val style = TextLinkStyles(SpanStyle(color = c.link, fontFamily = FontFamily.Monospace, background = c.codeBg, fontSize = CODE_EM))
+        withLink(LinkAnnotation.Url(uri, style)) { append(shown) }
     }
 
     private fun AnnotatedString.Builder.link(url: String, body: AnnotatedString.Builder.() -> Unit) {
@@ -108,9 +139,17 @@ class Markdown(private val c: MdColors) {
         }
     }
 
+    private fun localImageLine(line: String): Block.LocalImage? {
+        val m = LOCAL_IMG_LINE.matchEntire(line) ?: return null
+        val t = parseFileUri(m.groupValues[2])
+        if (!LOCAL_IMG_EXT.containsMatchIn(t.path)) return null
+        return Block.LocalImage(t.path, m.groupValues[1])
+    }
+
     private fun indent(l: String) = l.length - l.trimStart().length
     private fun isTable(ls: List<String>, i: Int) = '|' in ls[i] && i + 1 < ls.size && TABLE_SEP.matches(ls[i + 1])
-    private fun startsBlock(ls: List<String>, i: Int, live: Boolean) = FENCE.containsMatchIn(ls[i]) || HEADING.matches(ls[i]) ||
+    private fun startsBlock(ls: List<String>, i: Int, live: Boolean) = FENCE.containsMatchIn(ls[i]) ||
+        localImageLine(ls[i]) != null || HEADING.matches(ls[i]) ||
         ls[i].startsWith(">") || ITEM.matches(ls[i]) || RULE.matches(ls[i]) || isTable(ls, i) || display(ls, i, live) != null
     // Only blank lines from i on: a block that reaches here is still streaming in a [live] reply.
     private fun atEnd(ls: List<String>, i: Int) = ls.subList(minOf(i, ls.size), ls.size).all { it.isBlank() }
@@ -210,13 +249,17 @@ class Markdown(private val c: MdColors) {
                     val lang = fence.groupValues[2]
                     when {
                         lang == "chart" -> out.addAll(chart(text, open))
-                        lang == "math" && text.isNotBlank() -> out.add(Block.Maths(tex(text, display = true)))
+                        lang == "math" && text.isNotBlank() -> out.add(Block.Math(text, parseMath(text, display = true)))
                         else -> out.add(Block.Code(text))
                     }
                 }
                 maths != null -> {
-                    out.add(Block.Maths(tex(maths.first, display = true)))
+                    out.add(Block.Math(maths.first, parseMath(maths.first, display = true)))
                     i = maths.second + 1
+                }
+                localImageLine(line) != null -> {
+                    out.add(localImageLine(line)!!)
+                    i++
                 }
                 heading != null -> {
                     out.add(Block.Heading(heading.groupValues[1].length, inline(heading.groupValues[2])))
