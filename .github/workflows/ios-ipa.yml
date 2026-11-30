@@ -1,4 +1,4 @@
-# Builds an unsigned iOS .ipa of the Seimei app for sideloading (AltStore, SideStore, TrollStore, Sideloadly) and publishes it to a GitHub Release.
+# Builds an unsigned iOS .ipa of the Seimei app for sideloading (AltStore, SideStore, TrollStore, Sideloadly), publishes it to a GitHub Release, and updates the SideStore/AltStore source JSON on gh-pages.
 name: ios-ipa
 
 on:
@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - "ios/**"
+      - "contrib/ios/**"
       - ".github/workflows/ios-ipa.yml"
     tags:
       - "v*"
@@ -23,15 +24,48 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Run SeimeiKit tests
         run: swift test --package-path ios/SeimeiKit
+
+      - name: Run SideStore source tests
+        run: python3 -m unittest contrib/ios/test_sidestore_source.py
+
+      - name: Compute iOS version
+        id: ver
+        run: |
+          build_version=$(git rev-list --count HEAD)
+          sha=$(git rev-parse --short HEAD)
+          marketing_version=$(python3 -c 'import sys; sys.path.insert(0, "contrib/ios"); import sidestore_source as s; print(s.read_project_metadata()["version"])')
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+            candidate="${tag#v}"
+            if [[ "$candidate" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+              marketing_version="$candidate"
+            fi
+            notes="Unsigned iOS IPA for release ${tag} (commit ${sha})."
+          else
+            tag="ios-latest"
+            notes="Unsigned iOS IPA built from commit ${sha}."
+          fi
+          {
+            echo "tag=${tag}"
+            echo "sha=${sha}"
+            echo "marketing_version=${marketing_version}"
+            echo "build_version=${build_version}"
+            echo "notes=${notes}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
       - name: Generate Xcode project and build unsigned .app
         working-directory: ios
+        env:
+          MARKETING_VERSION: ${{ steps.ver.outputs.marketing_version }}
+          BUILD_VERSION: ${{ steps.ver.outputs.build_version }}
         run: |
           xcodegen
           xcodebuild \
@@ -41,6 +75,8 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
+            MARKETING_VERSION="${MARKETING_VERSION}" \
+            CURRENT_PROJECT_VERSION="${BUILD_VERSION}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -65,27 +101,81 @@ jobs:
       - name: Publish .ipa to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          NOTES: ${{ steps.ver.outputs.notes }}
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            tag="${GITHUB_REF_NAME}"
-            if gh release view "$tag" >/dev/null 2>&1; then
-              gh release upload "$tag" ios/Seimei-unsigned.ipa --clobber
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" ios/Seimei-unsigned.ipa --clobber
             else
-              gh release create "$tag" ios/Seimei-unsigned.ipa \
-                --title "$tag" \
-                --notes "Unsigned iOS IPA for sideloading."
+              gh release create "${TAG}" ios/Seimei-unsigned.ipa \
+                --title "${TAG}" \
+                --notes "${NOTES}"
             fi
           else
-            tag="ios-latest"
-            sha=$(git rev-parse --short HEAD)
-            if gh release view "$tag" >/dev/null 2>&1; then
-              gh release upload "$tag" ios/Seimei-unsigned.ipa --clobber
-              gh release edit "$tag" --target "${GITHUB_SHA}" --notes "Unsigned iOS IPA built from commit ${sha}."
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" ios/Seimei-unsigned.ipa --clobber
+              gh release edit "${TAG}" --target "${GITHUB_SHA}" --notes "${NOTES}"
             else
-              gh release create "$tag" ios/Seimei-unsigned.ipa \
+              gh release create "${TAG}" ios/Seimei-unsigned.ipa \
                 --target "${GITHUB_SHA}" \
                 --title "iOS Latest" \
-                --notes "Unsigned iOS IPA built from commit ${sha}." \
+                --notes "${NOTES}" \
                 --prerelease
             fi
+          fi
+
+      - name: Publish SideStore source to gh-pages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          SHA: ${{ steps.ver.outputs.sha }}
+          NOTES: ${{ steps.ver.outputs.notes }}
+        run: |
+          remote="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Seimei-unsigned.ipa"
+          work="/tmp/gh-pages"
+          pushed=0
+
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$work"
+            if git ls-remote --exit-code --heads "$remote" gh-pages >/dev/null 2>&1; then
+              git clone --depth 1 --branch gh-pages "$remote" "$work"
+            else
+              mkdir -p "$work"
+              git -C "$work" init -b gh-pages
+              git -C "$work" remote add origin "$remote"
+            fi
+
+            cp ios/Seimei/Assets.xcassets/AppIcon.appiconset/icon.png "$work/ios-icon.png"
+            python3 contrib/ios/sidestore_source.py \
+              --repo "${GITHUB_REPOSITORY}" \
+              --info-plist ios/Payload/Seimei.app/Info.plist \
+              --ipa ios/Seimei-unsigned.ipa \
+              --download-url "${download_url}" \
+              --version-description "${NOTES}" \
+              --existing "$work/sidestore.json" \
+              --output "$work/sidestore.json"
+            python3 contrib/ios/sidestore_source.py --validate "$work/sidestore.json"
+            touch "$work/.nojekyll"
+
+            git -C "$work" config user.name "github-actions[bot]"
+            git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C "$work" add -- sidestore.json ios-icon.png .nojekyll
+            if git -C "$work" diff --cached --quiet; then
+              pushed=1
+              break
+            fi
+
+            git -C "$work" commit -m "sidestore : publish iOS ${TAG} (${SHA})"
+            if git -C "$work" push origin gh-pages; then
+              pushed=1
+              break
+            fi
+            sleep $((attempt * 2))
+          done
+
+          if [[ "$pushed" -ne 1 ]]; then
+            echo "Failed to push SideStore source to gh-pages after 5 attempts." >&2
+            exit 1
           fi

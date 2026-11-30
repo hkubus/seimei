@@ -80,47 +80,68 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          work=/tmp/gh-pages
-          rm -rf "$work"
-          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
-            git clone --depth 1 --branch gh-pages "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$work"
-          else
-            mkdir -p "$work"
-            git -C "$work" init -b gh-pages
-            git -C "$work" remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          fi
-
-          mkdir -p "$work/x86_64"
-          rm -f "$work/x86_64"/meimei-desktop-*.pkg.tar.zst
-          cp /tmp/out/meimei-desktop-*.pkg.tar.zst "$work/x86_64/"
-
-          rm -f "$work/x86_64/${REPO_NAME}.db"* "$work/x86_64/${REPO_NAME}.files"*
-          repo-add "$work/x86_64/${REPO_NAME}.db.tar.gz" "$work/x86_64/"*.pkg.tar.zst
-          # GitHub Pages does not follow symlinks reliably; replace repo-add's .db/.files symlinks with regular files.
-          rm -f "$work/x86_64/${REPO_NAME}.db" "$work/x86_64/${REPO_NAME}.files"
-          cp "$work/x86_64/${REPO_NAME}.db.tar.gz" "$work/x86_64/${REPO_NAME}.db"
-          cp "$work/x86_64/${REPO_NAME}.files.tar.gz" "$work/x86_64/${REPO_NAME}.files"
-
+          remote="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           owner="${GITHUB_REPOSITORY%%/*}"
+          owner_lower="${owner,,}"
           repo="${GITHUB_REPOSITORY#*/}"
-          cat > "$work/index.html" <<EOF
+          work=/tmp/gh-pages
+          pushed=0
+
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$work"
+            if git ls-remote --exit-code --heads "$remote" gh-pages >/dev/null 2>&1; then
+              git clone --depth 1 --branch gh-pages "$remote" "$work"
+            else
+              mkdir -p "$work"
+              git -C "$work" init -b gh-pages
+              git -C "$work" remote add origin "$remote"
+            fi
+
+            mkdir -p "$work/x86_64"
+            rm -f "$work/x86_64"/meimei-desktop-*.pkg.tar.zst
+            cp /tmp/out/meimei-desktop-*.pkg.tar.zst "$work/x86_64/"
+
+            rm -f "$work/x86_64/${REPO_NAME}.db"* "$work/x86_64/${REPO_NAME}.files"*
+            repo-add "$work/x86_64/${REPO_NAME}.db.tar.gz" "$work/x86_64/"*.pkg.tar.zst
+            # GitHub Pages does not follow symlinks reliably; replace repo-add's .db/.files symlinks with regular files.
+            rm -f "$work/x86_64/${REPO_NAME}.db" "$work/x86_64/${REPO_NAME}.files"
+            cp "$work/x86_64/${REPO_NAME}.db.tar.gz" "$work/x86_64/${REPO_NAME}.db"
+            cp "$work/x86_64/${REPO_NAME}.files.tar.gz" "$work/x86_64/${REPO_NAME}.files"
+
+            cat > "$work/index.html" <<EOF
           <!doctype html>
           <meta charset="utf-8">
-          <title>meimei Arch Repository</title>
+          <title>meimei Packages</title>
           <h1>meimei Arch Repository</h1>
           <p>Add to <code>/etc/pacman.conf</code>:</p>
           <pre>[${REPO_NAME}]
           SigLevel = Optional TrustAll
-          Server = https://${owner}.github.io/${repo}/\$arch</pre>
+          Server = https://${owner_lower}.github.io/${repo}/\$arch</pre>
           <p>Then install:</p>
           <pre>sudo pacman -Syu meimei-desktop</pre>
+          <h2>iOS SideStore / AltStore Source</h2>
+          <p>Add this source URL in SideStore or AltStore:</p>
+          <pre>https://${owner_lower}.github.io/${repo}/sidestore.json</pre>
           EOF
-          touch "$work/.nojekyll"
+            touch "$work/.nojekyll"
 
-          git -C "$work" config user.name "github-actions[bot]"
-          git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C "$work" add -A
-          if ! git -C "$work" diff --cached --quiet; then
+            git -C "$work" config user.name "github-actions[bot]"
+            git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C "$work" add -A -- x86_64 index.html .nojekyll
+            if git -C "$work" diff --cached --quiet; then
+              pushed=1
+              break
+            fi
+
             git -C "$work" commit -m "arch-repo : publish meimei-desktop ${{ steps.ver.outputs.pkgver }}"
-            git -C "$work" push origin gh-pages
+            if git -C "$work" push origin gh-pages; then
+              pushed=1
+              break
+            fi
+            sleep $((attempt * 2))
+          done
+
+          if [[ "$pushed" -ne 1 ]]; then
+            echo "Failed to push Arch repository to gh-pages after 5 attempts." >&2
+            exit 1
           fi
