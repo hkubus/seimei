@@ -754,7 +754,7 @@ private fun reopenedLine(s: JSONObject): String {
     val asks = s.optInt("asks")
     val by = s.optJSONObject("followups_by") ?: JSONObject()
     val from = listOfNotNull(
-        by.optInt("seimei").takeIf { it > 0 }?.let { "$it seimei" },
+        by.optInt("seimei").takeIf { it > 0 }?.let { "$it meimei" },
         by.optInt("user").takeIf { it > 0 }?.let { "$it you" },
     ).joinToString(", ")
     val parts = mutableListOf<String>()
@@ -1698,7 +1698,7 @@ fun metricFacts(m: JSONObject): List<Pair<String, String>> {
     val asks = m.optInt("asks")
     val follow = m.optInt("followups")
     val from = listOfNotNull(
-        by.optInt("seimei").takeIf { it > 0 }?.let { "$it from seimei" },
+        by.optInt("seimei").takeIf { it > 0 }?.let { "$it from meimei" },
         by.optInt("user").takeIf { it > 0 }?.let { "$it from you" },
     )
     val rounds = listOfNotNull(

@@ -205,7 +205,7 @@ suspend fun fingerprint(activity: Activity, signer: Signature): Unlock = suspend
     }
     val exec = activity.mainExecutor
     val prompt = BiometricPrompt.Builder(activity)
-        .setTitle("Open seimei")
+        .setTitle("Open meimei")
         .setAllowedAuthenticators(BIOMETRIC_STRONG)
         .setNegativeButton("Cancel", exec) { _, _ -> finish(Unlock.Cancelled) }
         .build()
@@ -236,7 +236,7 @@ suspend fun screenLock(activity: Activity): Unlock = suspendCoroutine { cont ->
         }
     }
     val prompt = BiometricPrompt.Builder(activity)
-        .setTitle("Open seimei")
+        .setTitle("Open meimei")
         .setAllowedAuthenticators(DEVICE_CREDENTIAL)
         .build()
     prompt.authenticate(CancellationSignal(), activity.mainExecutor,

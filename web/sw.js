@@ -8,7 +8,7 @@ self.addEventListener('push', (e) => {
   let d = {};
   try { d = e.data?.json() || {}; } catch {}
   const tag = d.tag || d.kind || 'seimei';
-  e.waitUntil(self.registration.showNotification(d.title || 'seimei', {
+  e.waitUntil(self.registration.showNotification(d.title || 'meimei', {
     body: d.body || '',
     tag,
     renotify: d.alert === '1',

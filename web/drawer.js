@@ -126,7 +126,7 @@ const watchNodes = new Map();
 
 function ensureUI() {
   if (ui) return ui;
-  const seimei = item(glyph(), 'seimei', { run: () => nav.go('chat') });
+  const seimei = item(glyph(), 'meimei', { run: () => nav.go('chat') });
   const hrs = [el('hr'), el('hr'), el('hr'), el('hr')];
   const hdThreads = head('Side threads', () => nav.go('threads'));
   const darch = item(svg(ARCH, 22), 'Archived', { cls: 'darch', run: () => nav.threadsArchive() });

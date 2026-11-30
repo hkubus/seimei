@@ -186,7 +186,7 @@ impl Server {
     }
 
     pub async fn hello(&self) -> Result<(), String> {
-        let not = || format!("{} isn't a seimei server.", self.base);
+        let not = || format!("{} isn't a meimei server.", self.base);
         match self.send("api/hello", None, None).await {
             Ok(v) if v.get("seimei").is_some() => Ok(()),
             Err(e @ Error::Status(421, _)) => Err(e.to_string()),

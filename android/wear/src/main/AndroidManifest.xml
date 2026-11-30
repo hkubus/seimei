@@ -23,7 +23,7 @@
 
     <application
         android:name="com.hisamiowo.seimei.WearApp"
-        android:label="seimei"
+        android:label="meimei"
         android:icon="@drawable/ic_launcher"
         android:roundIcon="@drawable/ic_launcher"
         android:allowBackup="false"
@@ -54,14 +54,14 @@
         <!-- Started by name, not from the launcher: seimei with the mic already on. -->
         <activity-alias
             android:name="com.hisamiowo.seimei.Voice"
-            android:label="seimei voice"
+            android:label="meimei voice"
             android:targetActivity="com.hisamiowo.seimei.MainActivity"
             android:exported="true">
         </activity-alias>
         <!-- Started by name, not from the launcher: a voice call, for the quick button's press. -->
         <activity-alias
             android:name="com.hisamiowo.seimei.Talk"
-            android:label="seimei call"
+            android:label="meimei call"
             android:targetActivity="com.hisamiowo.seimei.MainActivity"
             android:exported="true">
         </activity-alias>
@@ -93,7 +93,7 @@
         <service
             android:name="com.hisamiowo.seimei.WatchControl"
             android:exported="true"
-            android:label="seimei watch control"
+            android:label="meimei watch control"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />

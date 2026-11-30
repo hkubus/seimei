@@ -561,12 +561,12 @@ fun AgentPage(vm: Seimei, pg: Page) {
                     else pg.row.str("kind") in setOf("interactive", "background")
                 // A thread's Send: once it has said something, while it is not a shikigami
                 if (thread && !draft && pg.row.str("shikigami").isEmpty() && pg.items.any { it is Item.Msg && it.role == "assistant" })
-                    FilledTonalButton({ sending = true }, Modifier.height(40.dp).semantics { contentDescription = "Send to seimei" },
+                    FilledTonalButton({ sending = true }, Modifier.height(40.dp).semantics { contentDescription = "Send to meimei" },
                         contentPadding = PaddingValues(horizontal = 16.dp)) {
                         Text("Send", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                     }
                 if (!thread && canHand) FilledTonalButton({ vm.handoff(pg) }, Modifier.height(40.dp).padding(end = 0.dp)
-                    .semantics { contentDescription = if (pg.kind == "worker") "Take over ${a.name}" else "Hand ${a.name} off to seimei" },
+                    .semantics { contentDescription = if (pg.kind == "worker") "Take over ${a.name}" else "Hand ${a.name} off to meimei" },
                     contentPadding = PaddingValues(horizontal = 16.dp)) {
                     Text(if (pg.kind == "worker") "Take over" else "Hand off", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                 }

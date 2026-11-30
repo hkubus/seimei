@@ -89,7 +89,7 @@ pub fn wayland() -> bool {
 fn hint(e: impl Display) -> String {
     if cfg!(target_os = "macos") {
         format!(
-            "Screen capture failed: {e}. Allow seimei in System Settings > Privacy & Security > Screen Recording, then open it again."
+            "Screen capture failed: {e}. Allow meimei in System Settings > Privacy & Security > Screen Recording, then open it again."
         )
     } else if wayland() {
         format!("Screen capture failed: {e}. On Wayland, capture depends on the compositor and its screenshot portal.")
@@ -109,7 +109,7 @@ fn may_record() -> Result<(), String> {
     if !ASKED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         ScreenCaptureAccess.request();
     }
-    Err(hint("seimei may not record the screen"))
+    Err(hint("meimei may not record the screen"))
 }
 
 pub struct Screen {

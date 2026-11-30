@@ -39,9 +39,9 @@ object Push {
     val ABOUT = mapOf(
         "approval" to "What a session wants to run, edit, or do",
         "quiet" to "Pings without sound",
-        "ping" to "What seimei tells you",
+        "ping" to "What meimei tells you",
         "urgent" to "Emergencies",
-        "listen" to "While seimei keeps its own connection open",
+        "listen" to "While meimei keeps its own connection open",
         "call" to "While a voice call runs, with mute and hang up",
     )
 
@@ -101,7 +101,7 @@ object Push {
         val color = accent(ctx)
         // The lock screen shows only that something came, never the command or the text.
         val public = Notification.Builder(ctx, kind).setSmallIcon(R.drawable.ic_notify).setColor(color)
-            .setContentTitle(PUBLIC[kind] ?: "seimei").build()
+            .setContentTitle(PUBLIC[kind] ?: "meimei").build()
         val n = Notification.Builder(ctx, kind)
             .setSmallIcon(R.drawable.ic_notify).setColor(color)
             .setContentTitle(title).setContentText(body)
@@ -144,7 +144,7 @@ object Push {
         // The reply ping and a side thread's: answer from the shade (RemoteInput), or open the chat or the thread
         val thread = d["thread"]?.takeIf { tag.startsWith("thread:") }
         if ((tag == "reply" || thread != null) && unlocked) {
-            val input = RemoteInput.Builder(Reply.KEY).setLabel(if (thread != null) "Reply to $title" else "Reply to seimei").build()
+            val input = RemoteInput.Builder(Reply.KEY).setLabel(if (thread != null) "Reply to $title" else "Reply to meimei").build()
             val pi = PendingIntent.getBroadcast(ctx, tag.hashCode(), Intent(ctx, Reply::class.java).putExtra("thread", thread).putExtra("tag", tag),
                 PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             n.addAction(Notification.Action.Builder(Icon.createWithResource(ctx, R.drawable.ic_notify), "Reply", pi)
@@ -160,7 +160,7 @@ object Push {
         val nm = ctx.getSystemService(NotificationManager::class.java)
         val n = nm.activeNotifications.count { it.notification.group == group && it.tag != group }
         if (n < 2) return nm.cancel(group, 0)
-        val title = if (group == "approvals") "$n approvals" else "$n from seimei"
+        val title = if (group == "approvals") "$n approvals" else "$n from meimei"
         nm.notify(group, 0, Notification.Builder(ctx, kind).setSmallIcon(R.drawable.ic_notify).setColor(accent(ctx))
             .setContentTitle(title).setGroup(group).setGroupSummary(true).setOnlyAlertOnce(true).setAutoCancel(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE).build())
@@ -177,8 +177,8 @@ object Push {
     }
 
     fun accent(ctx: Context): Int = notificationAccent(ctx)
-    val PUBLIC = mapOf("approval" to "Approval waiting", "quiet" to "seimei", "ping" to "seimei",
-        "urgent" to "seimei: urgent")
+    val PUBLIC = mapOf("approval" to "Approval waiting", "quiet" to "meimei", "ping" to "meimei",
+        "urgent" to "meimei: urgent")
 }
 
 /** Allow, Deny or a note on an approval notification: settles that one card through the unlocked session.

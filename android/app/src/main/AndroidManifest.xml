@@ -15,7 +15,7 @@
 
     <application
         android:name=".SeimeiApp"
-        android:label="seimei"
+        android:label="meimei"
         android:icon="@drawable/ic_launcher"
         android:roundIcon="@drawable/ic_launcher"
         android:theme="@style/Seimei"
@@ -28,12 +28,12 @@
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize">
             <!-- Share to seimei from any app: text and links land in the draft, files as attachments. -->
-            <intent-filter android:label="seimei">
+            <intent-filter android:label="meimei">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
             </intent-filter>
-            <intent-filter android:label="seimei">
+            <intent-filter android:label="meimei">
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />

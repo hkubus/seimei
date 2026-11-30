@@ -119,7 +119,7 @@ impl Desktop {
         } else {
             "Input on this computer is blocked for a minute. The server isn't connected: it gets the stop if it connects within the minute."
         };
-        self.notify("seimei", body);
+        self.notify("meimei", body);
     }
 
     /// A new control socket sends first a stop of the last minute that the server hasn't confirmed.
@@ -135,7 +135,7 @@ impl Desktop {
     pub fn halt(&self) {
         self.block();
         if self.stopping.lock().unwrap().take().is_some() {
-            self.notify("seimei", "The agent was stopped.");
+            self.notify("meimei", "The agent was stopped.");
         }
     }
 
@@ -379,7 +379,7 @@ fn window(app: &AppHandle, desk: &Arc<Desktop>, url: WebviewUrl, visible: bool) 
     let server = |desk: &std::sync::Weak<Desktop>| desk.upgrade()?.session().map(|s| s.pairing.server.clone());
     let (nav, new, close) = (Arc::downgrade(desk), Arc::downgrade(desk), Arc::downgrade(desk));
     let w = WebviewWindowBuilder::new(app, "main", url)
-        .title("seimei")
+        .title("meimei")
         .inner_size(1100.0, 800.0)
         .min_inner_size(380.0, 480.0)
         .visible(visible)
@@ -415,8 +415,8 @@ fn window(app: &AppHandle, desk: &Arc<Desktop>, url: WebviewUrl, visible: bool) 
 fn tray(app: &AppHandle, desk: &Arc<Desktop>) -> tauri::Result<MenuItem<Wry>> {
     let s = *desk.settings.lock().unwrap();
     let at_login = app.autolaunch().is_enabled().unwrap_or(false);
-    let state = MenuItem::with_id(app, "state", "seimei", false, None::<&str>)?;
-    let open = MenuItem::with_id(app, "open", "Open seimei", true, None::<&str>)?;
+    let state = MenuItem::with_id(app, "state", "meimei", false, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "Open meimei", true, None::<&str>)?;
     let control = CheckMenuItem::with_id(app, "control", "Allow control", true, s.control, None::<&str>)?;
     let commands = CheckMenuItem::with_id(app, "commands", "Allow commands", true, s.commands, None::<&str>)?;
     let login = CheckMenuItem::with_id(app, "login", "Start at login", true, at_login, None::<&str>)?;
@@ -432,7 +432,7 @@ fn tray(app: &AppHandle, desk: &Arc<Desktop>) -> tauri::Result<MenuItem<Wry>> {
     let desk = desk.clone();
     TrayIconBuilder::with_id("main")
         .icon(icon)
-        .tooltip("seimei")
+        .tooltip("meimei")
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "open" => desk.show(),
@@ -462,11 +462,11 @@ async fn indicate(desk: Arc<Desktop>, state: MenuItem<Wry>) {
     loop {
         let used = desk.used.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(10));
         let text = if desk.switches().blocked {
-            "seimei: input is blocked for a minute".to_string()
+            "meimei: input is blocked for a minute".to_string()
         } else if used {
-            "seimei: the agent is using this computer".to_string()
+            "meimei: the agent is using this computer".to_string()
         } else {
-            format!("seimei: {}", desk.status.lock().unwrap())
+            format!("meimei: {}", desk.status.lock().unwrap())
         };
         if text != last {
             let _ = state.set_text(&text);

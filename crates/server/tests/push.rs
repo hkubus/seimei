@@ -168,7 +168,7 @@ async fn rules_who_gets_what_when() {
     assert_eq!(toks(&out), ["tokB"], "approval goes to closed phones only");
     assert_eq!((&out[0].1["alert"], &out[0].1["kind"]), (&json!("1"), &json!("approval")));
     // 29 characters is one past M3's limit: the verb stays, the command is the body
-    assert_eq!((&out[0].1["title"], &out[0].1["body"]), (&json!("seimei wants to run"), &json!("claude stop x")));
+    assert_eq!((&out[0].1["title"], &out[0].1["body"]), (&json!("meimei wants to run"), &json!("claude stop x")));
     assert_eq!((&out[0].1["tag"], &out[0].1["aid"]), (&json!("approval:a1"), &json!("a1")), "one notification per card");
     assert!(out.iter().all(|(_, x)| x.as_object().unwrap().values().all(Value::is_string)), "all values are strings");
     events.add(json!({"type": "approval", "aid": "a2", "who": "lapdog", "action": "edit",
@@ -187,7 +187,7 @@ async fn rules_who_gets_what_when() {
     let out = took(&f);
     assert_eq!(
         (&out[0].1["title"], &out[0].1["body"]),
-        (&json!("seimei wants to run"), &json!("a command on desk\nrm -r build")),
+        (&json!("meimei wants to run"), &json!("a command on desk\nrm -r build")),
         "the body keeps the machine a command runs on"
     );
     events.add(json!({"type": "approval_done", "aid": "a3", "outcome": "denied"}));
@@ -258,7 +258,7 @@ async fn rules_who_gets_what_when() {
     let out = took(&f);
     assert_eq!(
         (&out[0].1["title"], &out[0].1["body"]),
-        (&json!("2 from seimei"), &json!("apk is up: 0.4 on the page\nrender done"))
+        (&json!("2 from meimei"), &json!("apk is up: 0.4 on the page\nrender done"))
     );
     let id = p.opened(Some(&a), Box::new(|| true));
     p.closed(Some(&a), id);

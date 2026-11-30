@@ -181,7 +181,7 @@ struct MainView: View {
 
     private var title: String {
         switch model.destination {
-        case .chat: return "seimei"
+        case .chat: return "meimei"
         case .trajectory: return "Trajectory"
         case .tasks: return "Tasks"
         case .agents: return "Agents"
@@ -217,7 +217,7 @@ struct DrawerSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     drawerItem(
-                        label: "seimei",
+                        label: "meimei",
                         selected: model.destination == .chat || model.destination == .trajectory || model.destination == .tasks,
                         badge: model.waitingApprovals > 0 ? "\(model.waitingApprovals)" : nil
                     ) {

@@ -704,7 +704,7 @@ function reopenedText(s) {
   const f = Number(s.followups || 0);
   const asks = Number(s.asks || 0);
   const by = s.followups_by || {};
-  const from = [by.seimei && `${by.seimei} seimei`, by.user && `${by.user} you`].filter(Boolean).join(', ');
+  const from = [by.seimei && `${by.seimei} meimei`, by.user && `${by.user} you`].filter(Boolean).join(', ');
   const parts = [];
   if (f > 0) parts.push(`${f === 1 ? 'Once' : `${f} times`}${from ? ` (${from})` : ''}`);
   else parts.push('Never');

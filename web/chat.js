@@ -1249,8 +1249,8 @@ export function addEvent(ev) {
 
 // The line the live region reads for an event: a card that arrives, a reply, a card that settles
 function spoken(ev) {
-  if (ev.type === 'assistant') return 'seimei replied';
-  if (ev.type === 'approval') return `${ev.who || 'seimei'} wants to ${ev.target || ev.action}`;
+  if (ev.type === 'assistant') return 'meimei replied';
+  if (ev.type === 'approval') return `${ev.who === 'seimei' || !ev.who ? 'meimei' : ev.who} wants to ${ev.target || ev.action}`;
   if (ev.type === 'approval_done') return approvals.get(ev.aid)?.querySelector('.foot .left')?.textContent || '';
   if (ev.type === 'worker' && ev.event === 'asking') return `${ev.name} asks: ${oneSentence(ev.text || '')}`;
   if (ev.type === 'worker' && ev.event === 'done') return `${ev.name} finished`;

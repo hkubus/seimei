@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>seimei</string>
+	<string>meimei</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -28,13 +28,13 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>seimei uses the camera when you take a photo to send.</string>
+	<string>meimei uses the camera when you take a photo to send.</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>seimei asks for Face ID before its key logs this iPhone in.</string>
+	<string>meimei asks for Face ID before its key logs this iPhone in.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>seimei uses the microphone when you dictate a message.</string>
+	<string>meimei uses the microphone when you dictate a message.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>seimei uses your photos when you pick one to send.</string>
+	<string>meimei uses your photos when you pick one to send.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

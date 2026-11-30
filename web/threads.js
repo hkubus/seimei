@@ -146,7 +146,7 @@ export function renderThreads() {
   if (S.threadsArchived) parts.push(archRow(S.threadsArchived));
   if (!parts.length) {
     const empty = el('div', 'empty');
-    empty.append(el('b', null, 'No side threads yet'), el('span', null, "Start one with the pen above, or hold a message of seimei's"));
+    empty.append(el('b', null, 'No side threads yet'), el('span', null, "Start one with the pen above, or hold a message of meimei's"));
     parts.push(empty);
   }
   page.replaceChildren(...parts);
@@ -260,7 +260,7 @@ export async function sendSheet(r) {
   const box = el('textarea', 'sfield');
   box.placeholder = 'Writing a summary…';
   box.disabled = true;
-  box.setAttribute('aria-label', 'What goes to seimei');
+  box.setAttribute('aria-label', 'What goes to meimei');
   const err = errNote();
   const { btns, ok } = buttons('Cancel', 'Send', () => closeSheet(), async () => {
     const text = box.value.trim();
@@ -270,16 +270,16 @@ export async function sendSheet(r) {
     ok.disabled = false;
     if (!res.ok) return fail(err, res.error);
     closeSheet();
-    snack('Sent to seimei', { label: 'Show', run: () => hooks.home?.() });
+    snack('Sent to meimei', { label: 'Show', run: () => hooks.home?.() });
   });
   ok.disabled = true;
   box.addEventListener('input', () => { ok.disabled = !box.value.trim(); });
-  sheet.body.replaceChildren(el('h2', 'change-h', 'Send to seimei'), box, err, btns);
+  sheet.body.replaceChildren(el('h2', 'change-h', 'Send to meimei'), box, err, btns);
   showSheet('tsend');
   const res = await postJSON(`api/threads/${r.id}/summary`, {});
   if (sheet.view !== 'tsend' || !box.isConnected) return;
   box.disabled = false;
-  box.placeholder = 'What seimei should know';
+  box.placeholder = 'What meimei should know';
   if (res.ok) box.value = res.text || '';
   else fail(err, `${res.error}. Write it yourself.`);
   ok.disabled = !box.value.trim();

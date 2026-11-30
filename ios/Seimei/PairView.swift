@@ -12,7 +12,7 @@ struct PairView: View {
     var body: some View {
         Form {
             Section {
-                TextField("seimei.example.org", text: $server)
+                TextField("meimei.example.org", text: $server)
                     .keyboardType(.URL)
                     .textContentType(.URL)
                     .textInputAutocapitalization(.never)
@@ -27,7 +27,7 @@ struct PairView: View {
             } header: {
                 Text("Pairing code")
             } footer: {
-                Text("On the seimei page: Settings, Phone app, Pair a phone")
+                Text("On the meimei page: Settings, Phone app, Pair a phone")
             }
             Section {
                 TextField("iPhone", text: $name)
@@ -59,7 +59,7 @@ struct PairView: View {
                 .disabled(model.busy)
             }
         }
-        .navigationTitle("Pair with seimei")
+        .navigationTitle("Pair with meimei")
         .onAppear {
             server = model.server
             name = model.name.isEmpty ? UIDevice.current.name : model.name

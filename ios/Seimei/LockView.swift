@@ -11,7 +11,7 @@ struct LockView: View {
             Image(systemName: "lock.fill")
                 .font(.system(size: 48))
                 .foregroundStyle(.secondary)
-            Text("seimei is locked")
+            Text("meimei is locked")
                 .font(.title2)
             if let error = model.error {
                 Text(error)

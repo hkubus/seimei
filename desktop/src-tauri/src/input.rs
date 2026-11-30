@@ -11,7 +11,7 @@ use crate::link::STOPPED;
 fn hint(e: impl Display) -> String {
     if cfg!(target_os = "macos") {
         format!(
-            "Input failed: {e}. Allow seimei in System Settings > Privacy & Security > Accessibility, then open it again."
+            "Input failed: {e}. Allow meimei in System Settings > Privacy & Security > Accessibility, then open it again."
         )
     } else if crate::screen::wayland() {
         format!(
@@ -27,7 +27,7 @@ fn hint(e: impl Display) -> String {
 /// A connection per call: enigo releases what it holds when dropped, so no key stays down after an error.
 fn enigo() -> Result<Enigo, String> {
     Enigo::new(&Settings::default()).map_err(|e| match e {
-        NewConError::NoPermission => hint("seimei may not control this computer"),
+        NewConError::NoPermission => hint("meimei may not control this computer"),
         e => hint(e),
     })
 }

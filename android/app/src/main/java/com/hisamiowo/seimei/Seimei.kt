@@ -241,8 +241,8 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
     var said by mutableStateOf("")
 
     private fun spoken(ev: JSONObject): String? = when (ev.str("type")) {
-        "assistant" -> "seimei replied"
-        "approval" -> "${ev.str("who").ifEmpty { "seimei" }} wants to ${ev.str("target").ifEmpty { ev.str("action") }}"
+        "assistant" -> "meimei replied"
+        "approval" -> "${ev.str("who").let { if (it.isEmpty() || it == "seimei") "meimei" else it }} wants to ${ev.str("target").ifEmpty { ev.str("action") }}"
         "approval_done" -> when (ev.str("outcome")) { "approved" -> "Allowed"; "denied" -> "Denied"; else -> "Canceled" }
         "worker" -> when (ev.str("event")) {
             "asking" -> "${ev.str("name")} asks: ${firstSentence(ev.str("text"))}"
@@ -332,7 +332,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         }
         authBusy = true
         viewModelScope.launch {
-            val notSeimei = "${a.shown} answers, but it isn't seimei"
+            val notSeimei = "${a.shown} answers, but it isn't meimei"
             try {
                 if (Api(a.url).get("api/hello").has("seimei")) {
                     pairServer = a.url
@@ -340,7 +340,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 } else serverError = notSeimei
             } catch (e: HttpError) {
                 // 421: seimei, but its config names another address; a browser login would fail the same way.
-                serverError = if (e.code == 421) "${a.shown} is seimei, but its config.toml gives another address as origin. Use that one." else notSeimei
+                serverError = if (e.code == 421) "${a.shown} is meimei, but its config.toml gives another address as origin. Use that one." else notSeimei
             } catch (e: JSONException) {
                 serverError = notSeimei
             } catch (e: IOException) {
@@ -402,7 +402,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
                 }
             } catch (e: JSONException) {
                 DeviceKey.delete()
-                authError = "The server's answer made no sense. Is this seimei?"
+                authError = "The server's answer made no sense. Is this meimei?"
             } catch (e: IOException) {
                 DeviceKey.delete()
                 authError = "Couldn't reach ${server.substringAfter("://")}"
@@ -1281,7 +1281,7 @@ class Seimei(app: Application) : AndroidViewModel(app), Dictation.Host {
         api.post("api/threads/$id/post", JSONObject().put("text", text))
         undo = { closePage(); show("chat") }
         snackAction = "Show"
-        snack = "Sent to seimei"
+        snack = "Sent to meimei"
         null
     } catch (e: IOException) {
         errorOf(e)

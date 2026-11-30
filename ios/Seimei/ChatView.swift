@@ -216,7 +216,7 @@ struct ChatView: View {
                         .glassSurface(in: Circle(), tint: t.containerHigh, interactive: true)
                 }
 
-                TextField("Message seimei", text: $draft, axis: .vertical)
+                TextField("Message meimei", text: $draft, axis: .vertical)
                     .lineLimit(1...6)
                     .font(.system(size: 16))
                     .foregroundStyle(t.text)
@@ -572,7 +572,7 @@ struct ChatRowView: View {
                     .foregroundStyle(outcome == nil ? t.onWarnContainer : t.text3)
                     .padding(6)
                     .background(outcome == nil ? t.warnContainer : t.containerHigh, in: Circle())
-                Text("\(who.isEmpty ? "seimei" : who) wants to \(target)")
+                Text("\(who.isEmpty || who == "seimei" ? "meimei" : who) wants to \(target)")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(t.text)
             }

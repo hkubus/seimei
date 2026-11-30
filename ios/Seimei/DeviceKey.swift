@@ -56,7 +56,7 @@ struct PhoneKey: DeviceKey {
         }
         // A fresh context for each load, so each login asks for Face ID again.
         let context = LAContext()
-        context.localizedReason = "Open seimei"
+        context.localizedReason = "Open meimei"
         let key = try? SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: data, authenticationContext: context)
         return key.map { PhoneKey(held: .enclave($0)) }
     }

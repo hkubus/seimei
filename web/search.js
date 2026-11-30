@@ -66,7 +66,7 @@ function place(h) {
   if (h.in === 'chat') {
     const g = el('i', 'glyph g22');
     g.setAttribute('aria-hidden', 'true');
-    return { icon: g, name: 'seimei', tag: h.lane === 't' ? 'Trajectory' : '' };
+    return { icon: g, name: 'meimei', tag: h.lane === 't' ? 'Trajectory' : '' };
   }
   return { icon: svg(h.in === 'thread' ? THR : BOT, 20), name: h.name, tag: h.in === 'thread' ? 'Side thread' : 'Shikigami' };
 }
@@ -121,7 +121,7 @@ function draw() {
   if (!hits.length) {
     const empty = el('div', 'empty');
     if (query) empty.append(el('b', null, 'No matches'), el('span', null, 'Every word has to be in the message'));
-    else empty.append(el('b', null, 'Search your history'), el('span', null, 'What you, seimei, the side threads and the shikigami said'));
+    else empty.append(el('b', null, 'Search your history'), el('span', null, 'What you, meimei, the side threads and the shikigami said'));
     parts.push(empty);
   }
   list.replaceChildren(...parts);

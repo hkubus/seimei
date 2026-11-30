@@ -117,8 +117,8 @@ async function openNotifications() {
   const body = [el('h2', 'list', 'Notifications')];
   const block = el('div', 'pblock');
   block.append(el('p', 'usage-note', info.on
-    ? 'This browser gets a notification when a card waits or seimei needs you, while this page is closed or hidden'
-    : 'Get a notification in this browser when a card waits or seimei needs you, while this page is closed or hidden'));
+    ? 'This browser gets a notification when a card waits or meimei needs you, while this page is closed or hidden'
+    : 'Get a notification in this browser when a card waits or meimei needs you, while this page is closed or hidden'));
   const ios = /iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone;
   if (Notification.permission === 'denied') {
     block.append(el('p', 'usage-note', "Notifications are blocked for this site in the browser's settings"));
@@ -211,7 +211,7 @@ async function openSecrets() {
     const del = el('button', 'btn text', 'Delete');
     del.type = 'button';
     del.addEventListener('click', async () => {
-      const body = 'The file is removed. A plugin that read it keeps it until seimei restarts; revoke it at its service if it may have leaked';
+      const body = 'The file is removed. A plugin that read it keeps it until meimei restarts; revoke it at its service if it may have leaked';
       if (!await ask({ headline: `Delete ${s.name}?`, body, confirm: 'Delete' })) return;
       const ok = await post(`api/secrets/${encodeURIComponent(s.name)}/delete`, {}).then(() => true, () => false);
       if (!ok) snack("Couldn't delete it");

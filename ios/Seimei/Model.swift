@@ -188,11 +188,11 @@ final class Model {
                 switch error as? ApiError {
                 case .wrongHost:
                     self.error =
-                        "\(place) is seimei, but its config.toml gives another address as origin. Use that one."
+                        "\(place) is meimei, but its config.toml gives another address as origin. Use that one."
                 case .network:
                     self.error = "Couldn't reach \(place)"
                 default:
-                    self.error = "\(place) answers, but it isn't seimei"
+                    self.error = "\(place) answers, but it isn't meimei"
                 }
                 return
             }
@@ -213,7 +213,7 @@ final class Model {
                 case nil:
                     self.error = "Couldn't make this iPhone's key: \(error.localizedDescription)"
                 default:
-                    self.error = "The server's answer made no sense. Is this seimei?"
+                    self.error = "The server's answer made no sense. Is this meimei?"
                 }
                 return
             }
@@ -616,7 +616,7 @@ final class Model {
 
     func downloadExport() async throws -> URL {
         let (data, response) = try await api.bytes("api/export")
-        let suggested = response.suggestedFilename ?? "seimei-export.jsonl.gz"
+        let suggested = response.suggestedFilename ?? "meimei-export.jsonl.gz"
         let url = URL.temporaryDirectory.appendingPathComponent(suggested)
         try data.write(to: url, options: .atomic)
         return url

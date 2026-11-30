@@ -81,7 +81,7 @@ fun SearchTab(vm: Seimei) {
             val first = vm.searched.isEmpty()
             Column(Modifier.fillMaxWidth().padding(start = 32.dp, end = 32.dp, top = 64.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(if (first) "Search your history" else "No matches", fontWeight = FontWeight.Medium, fontSize = 16.sp)
-                Text(if (first) "What you, seimei, the side threads and the shikigami said" else "Every word has to be in the message",
+                Text(if (first) "What you, meimei, the side threads and the shikigami said" else "Every word has to be in the message",
                     Modifier.padding(top = 6.dp), fontSize = 14.sp, color = x.text3, textAlign = TextAlign.Center)
             }
         }
@@ -105,7 +105,7 @@ private fun HitRow(h: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(if (where == "chat") "seimei" else h.str("name"), Modifier.weight(1f, fill = false), fontSize = 16.sp, lineHeight = 24.sp,
+                Text(if (where == "chat") "meimei" else h.str("name"), Modifier.weight(1f, fill = false), fontSize = 16.sp, lineHeight = 24.sp,
                     fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val tag = when (where) {
                     "thread" -> "Side thread"

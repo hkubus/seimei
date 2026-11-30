@@ -22,7 +22,7 @@ pub fn note(frame: &str) -> Option<(String, String)> {
     if title.is_empty() && body.is_empty() {
         return None;
     }
-    Some((if title.is_empty() { "seimei".into() } else { title }, body))
+    Some((if title.is_empty() { "meimei".into() } else { title }, body))
 }
 
 /// Keeps the push socket open while the pairing lasts. The server holds pushes while the page is open in the window.
@@ -77,7 +77,7 @@ mod tests {
         let card = r#"{"kind": "approval", "tag": "approval:a1", "title": "Run a command", "body": "ls", "aid": "a1"}"#;
         assert_eq!(note(card), Some(("Run a command".into(), "ls".into())));
         assert_eq!(note(r#"{"kind": "approval", "tag": "approval:a1", "cancel": "1"}"#), None);
-        assert_eq!(note(r#"{"tag": "quiet", "title": "", "body": "done"}"#), Some(("seimei".into(), "done".into())));
+        assert_eq!(note(r#"{"tag": "quiet", "title": "", "body": "done"}"#), Some(("meimei".into(), "done".into())));
         assert_eq!(note(r#"{"kind": "adb", "tag": "adb", "id": "3"}"#), None);
         assert_eq!(note("not json"), None);
     }

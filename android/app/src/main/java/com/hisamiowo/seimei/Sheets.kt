@@ -91,7 +91,7 @@ fun SecretsSheet(vm: Seimei, done: () -> Unit) {
         AlertDialog(
             onDismissRequest = { asking = null },
             title = { Text("Delete $name?") },
-            text = { Text("The file is removed. A plugin that read it keeps it until seimei restarts; revoke it at its service if it may have leaked") },
+            text = { Text("The file is removed. A plugin that read it keeps it until meimei restarts; revoke it at its service if it may have leaked") },
             confirmButton = {
                 TextButton({
                     asking = null

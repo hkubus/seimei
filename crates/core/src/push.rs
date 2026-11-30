@@ -780,7 +780,7 @@ impl Push {
     /// A test notification to one phone, shown even with the app open.
     pub fn test(self: &Arc<Self>, device: &str) {
         let phones: Vec<_> = self.phones(Only::All).into_iter().filter(|(d, _)| d == device).collect();
-        let data = json!({"kind": "ping", "tag": "test", "title": "seimei", "body": "Notifications work.", "alert": 1,
+        let data = json!({"kind": "ping", "tag": "test", "title": "meimei", "body": "Notifications work.", "alert": 1,
                           "test": 1, "tab": "chat"});
         let Value::Object(data) = data else { unreachable!() };
         tokio::spawn(self.clone().send(data, 300, phones));
@@ -873,7 +873,7 @@ impl Push {
     pub fn ping(self: &Arc<Self>, title: &str, body: &str, level: &str, key: Option<&str>, reply: bool) -> usize {
         let level = if LEVELS.iter().any(|(l, _)| *l == level) { level } else { "normal" };
         let title = chars(title.trim(), 120);
-        let title = if title.is_empty() { "seimei".to_string() } else { title };
+        let title = if title.is_empty() { "meimei".to_string() } else { title };
         let body = chars(body.trim(), 600);
         let sound = level != "silent";
         let (tag, mut data) = if reply {
@@ -911,7 +911,7 @@ impl Push {
             let (t, b) = if bundle.len() > 1 {
                 let lines: Vec<String> =
                     bundle.iter().map(|(t, b)| if b.is_empty() { t.clone() } else { format!("{t}: {b}") }).collect();
-                (format!("{} from seimei", bundle.len()), lines.join("\n"))
+                (format!("{} from meimei", bundle.len()), lines.join("\n"))
             } else {
                 (title.clone(), body.clone())
             };
@@ -946,7 +946,10 @@ impl Push {
 /// A card's notification.
 /// The title stays under M3's 29 characters where it can: "{who} wants to {target}" when that fits, else "{who} wants to {verb}" with the rest of the target leading the body, where Android wraps it.
 fn approval_note(a: &Value) -> Value {
-    let who = a["who"].as_str().unwrap_or("seimei");
+    let who = match a["who"].as_str() {
+        None | Some("" | "seimei") => "meimei",
+        Some(w) => w,
+    };
     let aid = a["aid"].as_str().unwrap_or("");
     if a["action"] == "question" {
         // Answered in the app, where the options are: no Allow or Deny in the shade
@@ -1085,10 +1088,10 @@ mod tests {
         let note =
             |target: &str| approval_note(&json!({"who": "seimei", "aid": "a1", "target": target, "detail": "ls -la"}));
         let (here, there) = (note("run a command"), note("run a command on desk"));
-        assert_eq!((&here["title"], &here["body"]), (&json!("seimei wants to run"), &json!("ls -la")));
+        assert_eq!((&here["title"], &here["body"]), (&json!("meimei wants to run"), &json!("ls -la")));
         assert_eq!(there["body"], "a command on desk\nls -la", "the machine leads the body");
         let page = note("open a web page");
-        assert_eq!((&page["title"], &page["body"]), (&json!("seimei wants to open"), &json!("ls -la")));
+        assert_eq!((&page["title"], &page["body"]), (&json!("meimei wants to open"), &json!("ls -la")));
     }
 
     #[test]
@@ -1098,7 +1101,7 @@ mod tests {
             "secret": {"name": "ha_token", "label": "Home Assistant token", "reason": "for the plugin"}});
         let note = approval_note(&card);
         let shown = (note["title"].as_str(), note["body"].as_str(), note["plain"].as_i64());
-        assert_eq!(shown, (Some("seimei asks for a secret"), Some("Home Assistant token"), Some(1)));
+        assert_eq!(shown, (Some("meimei asks for a secret"), Some("Home Assistant token"), Some(1)));
         assert!(note.get("aid").is_none() && note.get("perm").is_none(), "{note}");
     }
 

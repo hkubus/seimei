@@ -361,7 +361,7 @@ fun BusyLabel(text: String, busy: Boolean, fontSize: TextUnit = TextUnit.Unspeci
 @Composable
 fun ServerScreen(vm: Seimei) {
     var typed by remember { mutableStateOf(vm.lastServer.removePrefix("https://")) }
-    FirstRun("Server address", "The seimei page shows it under Phone app") {
+    FirstRun("Server address", "The meimei page shows it under Phone app") {
         OutlinedTextField(
             typed,
             { typed = it.trim(); vm.serverError = null },
@@ -391,7 +391,7 @@ fun PairScreen(vm: Seimei, activity: Activity) {
     var withPassword by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf(Build.MODEL ?: "phone") }
     val line = if (withPassword) "The password isn't stored"
-        else "On the seimei page: Settings, Phone app, Pair a phone"
+        else "On the meimei page: Settings, Phone app, Pair a phone"
     FirstRun("Pair this phone", line) {
         ServerChip(vm)
         Spacer(Modifier.height(20.dp))
@@ -487,7 +487,7 @@ fun LockScreen(vm: Seimei, activity: Activity) {
         Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
             Icon(painterResource(R.drawable.ic_seimei_monochrome), null, Modifier.requiredSize(72.dp), tint = cs.primary)
         }
-        Text("seimei", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Medium)
+        Text("meimei", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Medium)
         Button({ vm.unlock(activity) }, enabled = !vm.authBusy, modifier = Modifier.fillMaxWidth().height(56.dp), shape = CircleShape) {
             Icon(if (guard == KeyGuard.Fingerprint) Icons.fingerprint else Icons.lock, null, Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
@@ -536,7 +536,7 @@ fun status(vm: Seimei): Status = when {
 }
 
 val TABS = listOf("chat", "search", "threads", "agents", "watches", "files", "usage", "settings")
-val TITLES = mapOf("chat" to "seimei", "search" to "Search", "threads" to "Side threads", "agents" to "Agents", "watches" to "Watches",
+val TITLES = mapOf("chat" to "meimei", "search" to "Search", "threads" to "Side threads", "agents" to "Agents", "watches" to "Watches",
     "files" to "Files", "usage" to "Usage", "settings" to "Settings")
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)

@@ -1546,7 +1546,7 @@ fun Composer(vm: Seimei) {
                         }, leadingIcon = { Icon(Icons.doc, null) })
                     }
                 }
-                DraftField(vm.draft, vm::edit, "Message seimei", "chat", d,
+                DraftField(vm.draft, vm::edit, "Message meimei", "chat", d,
                     Modifier.weight(1f).padding(start = 8.dp, end = if (vm.asrOn) 0.dp else 16.dp, top = 15.dp, bottom = 15.dp), maxLines = 7, focus = focus)
                 if (vm.asrOn) MicSlot(d, "chat", enabled = true) { vm.asrHint("seimei", vm.draft) }
             }

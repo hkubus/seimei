@@ -1,6 +1,6 @@
-# seimei
+# meimei
 
-A phone-driven dispatcher for Claude Code on my laptop: one permanent Claude Code session behind a small web page.
+A fork of [seimei](https://github.com/hisamiii/seimei): a phone-driven coding agent dispatcher with native iOS, Android, desktop and web apps.
 
 ## Run
 
