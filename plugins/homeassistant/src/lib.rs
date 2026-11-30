@@ -515,14 +515,24 @@ impl Home {
                 return Err(format!("Home Assistant's answer is over {} MB: ask for less", MAX_BODY >> 20));
             }
         }
-        let body = String::from_utf8_lossy(&body);
         if !status.is_success() {
-            return Err(format!("Home Assistant said {}{}", status.as_u16(), detail(&body)));
+            let text = String::from_utf8_lossy(&body);
+            return Err(format!("Home Assistant said {}{}", status.as_u16(), detail(&text)));
         }
-        if body.trim().is_empty() {
+        if body.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(Value::Null);
         }
-        serde_json::from_str(&body).map_err(|e| format!("Home Assistant's answer: {e}"))
+        // Large `/api/states` payloads can reach several MB: parse them off the async worker threads.
+        if body.len() >= 64 * 1024 {
+            return tokio::task::spawn_blocking(move || {
+                let text = String::from_utf8_lossy(&body);
+                serde_json::from_str(&text).map_err(|e| format!("Home Assistant's answer: {e}"))
+            })
+            .await
+            .map_err(|e| format!("Home Assistant's answer: {e}"))?;
+        }
+        let text = String::from_utf8_lossy(&body);
+        serde_json::from_str(&text).map_err(|e| format!("Home Assistant's answer: {e}"))
     }
 
     async fn get(&self, path: &str) -> Result<Value, String> {

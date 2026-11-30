@@ -326,8 +326,9 @@ impl Pve {
 
     async fn guest(&self, a: &Value) -> Result<String, String> {
         let r = self.find(vmid(a)?).await?;
-        let st = self.api.get(&format!("{}/status/current", Pve::path(&r))).await?;
-        let cfg = self.api.get(&format!("{}/config", Pve::path(&r))).await?;
+        let base = Pve::path(&r);
+        let (st_path, cfg_path) = (format!("{base}/status/current"), format!("{base}/config"));
+        let (st, cfg) = tokio::try_join!(self.api.get(&st_path), self.api.get(&cfg_path))?;
         let state = if truthy(&r["template"]) { "template".to_string() } else { as_text(&st["status"]) };
         let lock = if truthy(&st["lock"]) { format!(", locked ({})", as_text(&st["lock"])) } else { String::new() };
         let mut out = vec![UNTRUSTED.to_string(), format!("{}: {state}{lock}", label(&r))];
@@ -354,8 +355,8 @@ impl Pve {
 
     async fn node_text(&self) -> Result<String, String> {
         let node = seg(&self.node);
-        let st = self.api.get(&format!("/nodes/{node}/status")).await?;
-        let storage = self.api.get(&format!("/nodes/{node}/storage")).await?;
+        let (st_path, storage_path) = (format!("/nodes/{node}/status"), format!("/nodes/{node}/storage"));
+        let (st, storage) = tokio::try_join!(self.api.get(&st_path), self.api.get(&storage_path))?;
         let load: Vec<String> = st["loadavg"].as_array().into_iter().flatten().map(as_text).collect();
         let version = Some(as_text(&st["pveversion"])).filter(|v| !v.is_empty()).unwrap_or("Proxmox VE".into());
         let mut out = vec![

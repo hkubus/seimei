@@ -379,7 +379,8 @@ fn summon_spec_with(
 impl Tools {
     /// One JSON-RPC message; None for a notification.
     pub async fn handle(self: Arc<Self>, message: Value) -> Option<Value> {
-        let spec = self.spec();
+        let needs_spec = matches!(message["method"].as_str(), Some("initialize" | "tools/list"));
+        let spec = if needs_spec { self.spec() } else { Value::Null };
         serve(&spec, message, |name, args| async move { self.call(&name, &args).await }).await
     }
 
