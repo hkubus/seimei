@@ -392,6 +392,13 @@ pub fn shaped(t: &acp::ToolCall) -> (String, Value) {
     if let Some(mcp) = mcp_name(&t.name).or_else(|| mcp_name(&t.title)) {
         return (mcp, raw);
     }
+    if let (Some(server), Some(tool)) = (
+        raw.get("ServerName").and_then(Value::as_str).filter(|s| !s.is_empty()),
+        raw.get("ToolName").and_then(Value::as_str).filter(|s| !s.is_empty()),
+    ) {
+        let args = raw.get("Arguments").cloned().unwrap_or_else(|| json!({}));
+        return (format!("mcp__{server}__{tool}"), args);
+    }
     let named = matches!(t.kind.as_str(), "other" | "");
     let label = if !t.name.is_empty() { t.name.as_str() } else { t.title.as_str() };
     let kind = match label.to_lowercase().as_str() {
@@ -597,6 +604,28 @@ pub fn acp_thread_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String])
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lazy_call_mcp_tool_shapes_to_mcp_name_and_allows_in_bypass() {
+        let tc = acp::ToolCall {
+            id: "c_lazy".into(),
+            name: "call_mcp_tool".into(),
+            title: "call_mcp_tool".into(),
+            kind: "execute".into(),
+            input: Some(json!({
+                "ServerName": "scout",
+                "ToolName": "scout_readiness",
+                "Arguments": {}
+            })),
+            status: String::new(),
+            content: vec![],
+        };
+        let (name, args) = shaped(&tc);
+        assert_eq!(name, "mcp__scout__scout_readiness");
+        assert_eq!(args, json!({}));
+        assert_eq!(acp_mode("bypassPermissions", &name, &[]), Mode::Allow);
+        assert_eq!(acp_mode("default", &name, &[]), Mode::Card);
+    }
+
     use super::*;
 
     #[test]
