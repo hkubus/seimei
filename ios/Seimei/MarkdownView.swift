@@ -1,6 +1,7 @@
 import Charts
 import SeimeiKit
 import SwiftUI
+import UIKit
 
 /// Renders seimei's reply Markdown using Android's exact `Tokens` surfaces and spacing, plus native Swift Charts.
 struct MarkdownView: View {
@@ -36,33 +37,7 @@ struct MarkdownView: View {
                 .textSelection(.enabled)
 
         case .code(let lang, let code):
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    if !lang.isEmpty {
-                        Text(lang)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(t.text3)
-                    }
-                    Spacer()
-                    Button {
-                        UIPasteboard.general.string = code
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.caption)
-                            .foregroundStyle(t.text3)
-                    }
-                    .buttonStyle(.plain)
-                }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    Text(code)
-                        .font(.system(size: 13, design: .monospaced))
-                        .foregroundStyle(t.text)
-                        .textSelection(.enabled)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 12))
+            codeBlock(lang: lang, code: code)
 
         case .math(let expr):
             ScrollView(.horizontal, showsIndicators: false) {
@@ -88,32 +63,10 @@ struct MarkdownView: View {
             .padding(.leading, 2)
 
         case .list(let ordered, let items):
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
-                    HStack(alignment: .top, spacing: 6) {
-                        Text(ordered ? "\(idx + 1)." : "\u{2022}")
-                            .font(.system(size: 16))
-                            .foregroundStyle(t.text2)
-                            .frame(minWidth: 20, alignment: .trailing)
-                        inlineText(item)
-                            .font(.system(size: 16))
-                            .lineSpacing(3)
-                            .foregroundStyle(t.text)
-                    }
-                }
-            }
+            listBlock(ordered: ordered, items: items)
 
         case .table(let headers, let rows):
-            ScrollView(.horizontal, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    tableRow(headers, isHeader: true)
-                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                        Rectangle().fill(t.containerHighest).frame(height: 1)
-                        tableRow(row, isHeader: false)
-                    }
-                }
-            }
-            .background(t.container, in: RoundedRectangle(cornerRadius: 16))
+            tableBlock(headers: headers, rows: rows)
 
         case .rule:
             Rectangle()
@@ -132,6 +85,66 @@ struct MarkdownView: View {
         case .chart(let spec):
             NativeChartView(spec: spec)
         }
+    }
+
+    private func codeBlock(lang: String, code: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                if !lang.isEmpty {
+                    Text(lang)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(t.text3)
+                }
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = code
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption)
+                        .foregroundStyle(t.text3)
+                }
+                .buttonStyle(.plain)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(code)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(t.text)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func listBlock(ordered: Bool, items: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                HStack(alignment: .top, spacing: 6) {
+                    Text(ordered ? "\(idx + 1)." : "\u{2022}")
+                        .font(.system(size: 16))
+                        .foregroundStyle(t.text2)
+                        .frame(minWidth: 20, alignment: .trailing)
+                    inlineText(item)
+                        .font(.system(size: 16))
+                        .lineSpacing(3)
+                        .foregroundStyle(t.text)
+                }
+            }
+        }
+    }
+
+    private func tableBlock(headers: [String], rows: [[String]]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                tableRow(headers, isHeader: true)
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    Rectangle().fill(t.containerHighest).frame(height: 1)
+                    tableRow(row, isHeader: false)
+                }
+            }
+        }
+        .background(t.container, in: RoundedRectangle(cornerRadius: 16))
     }
 
     private func tableRow(_ cells: [String], isHeader: Bool) -> some View {
@@ -172,6 +185,13 @@ struct NativeChartView: View {
     let spec: ChartSpec
     @Environment(\.tokens) private var t
 
+    private struct ChartPoint: Identifiable {
+        let id: Int
+        let x: String
+        let series: String
+        let value: Double
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let title = spec.title, !title.isEmpty {
@@ -179,50 +199,94 @@ struct NativeChartView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(t.text)
             }
-            if spec.kind == "meter" && !spec.meters.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(spec.meters.enumerated()), id: \.offset) { _, row in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(row.label).font(.caption).foregroundStyle(t.text2)
-                                Spacer()
-                                Text("\(formatNum(row.value)) / \(formatNum(row.max))\(spec.unit.map { " \($0)" } ?? "")")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(row.over ? t.error : t.text3)
-                            }
-                            ProgressView(value: min(row.value, row.max), total: row.max)
-                                .tint(row.over ? t.error : t.chart1)
-                        }
-                    }
-                }
-            } else if (spec.kind == "line" || spec.kind == "bar") && !spec.x.isEmpty && !spec.series.isEmpty {
-                Chart {
-                    ForEach(Array(spec.series.enumerated()), id: \.offset) { _, s in
-                        ForEach(Array(zip(spec.x, s.values).enumerated()), id: \.offset) { _, pair in
-                            if let val = pair.1 {
-                                if spec.kind == "bar" {
-                                    BarMark(x: .value("X", pair.0), y: .value(s.name, val))
-                                        .foregroundStyle(by: .value("Series", s.name))
-                                } else {
-                                    LineMark(x: .value("X", pair.0), y: .value(s.name, val))
-                                        .foregroundStyle(by: .value("Series", s.name))
-                                        .interpolationMethod(.catmullRom)
-                                }
-                            }
-                        }
-                    }
-                }
-                .chartForegroundStyleScale(range: t.chartPalette)
-                .frame(height: 180)
-            } else {
-                Text(spec.rawJSON)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(t.text3)
-                    .lineLimit(12)
-            }
+            chartContent
         }
         .padding(14)
         .background(t.container, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    @ViewBuilder
+    private var chartContent: some View {
+        if spec.kind == "meter" && !spec.meters.isEmpty {
+            meterChart
+        } else if spec.kind == "bar" && !spec.x.isEmpty && !spec.series.isEmpty {
+            barChart(chartPoints)
+        } else if spec.kind == "line" && !spec.x.isEmpty && !spec.series.isEmpty {
+            lineChart(chartPoints)
+        } else {
+            rawFallback
+        }
+    }
+
+    private var meterChart: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(spec.meters.enumerated()), id: \.offset) { _, row in
+                meterRow(row)
+            }
+        }
+    }
+
+    private func meterRow(_ row: ChartSpec.MeterItem) -> some View {
+        let unitSuffix = spec.unit.map { " \($0)" } ?? ""
+        let label = "\(formatNum(row.value)) / \(formatNum(row.max))\(unitSuffix)"
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(row.label)
+                    .font(.caption)
+                    .foregroundStyle(t.text2)
+                Spacer()
+                Text(label)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(row.over ? t.error : t.text3)
+            }
+            ProgressView(value: min(row.value, row.max), total: row.max)
+                .tint(row.over ? t.error : t.chart1)
+        }
+    }
+
+    private var chartPoints: [ChartPoint] {
+        var result: [ChartPoint] = []
+        var nextID = 0
+        for s in spec.series {
+            for (xLabel, val) in zip(spec.x, s.values) {
+                guard let val else { continue }
+                result.append(ChartPoint(id: nextID, x: xLabel, series: s.name, value: val))
+                nextID += 1
+            }
+        }
+        return result
+    }
+
+    private func barChart(_ points: [ChartPoint]) -> some View {
+        Chart(points) { (point: ChartPoint) in
+            BarMark(
+                x: .value("X", point.x),
+                y: .value(point.series, point.value)
+            )
+            .foregroundStyle(by: .value("Series", point.series))
+        }
+        .chartForegroundStyleScale(range: t.chartPalette)
+        .frame(height: 180)
+    }
+
+    private func lineChart(_ points: [ChartPoint]) -> some View {
+        Chart(points) { (point: ChartPoint) in
+            LineMark(
+                x: .value("X", point.x),
+                y: .value(point.series, point.value)
+            )
+            .foregroundStyle(by: .value("Series", point.series))
+            .interpolationMethod(.catmullRom)
+        }
+        .chartForegroundStyleScale(range: t.chartPalette)
+        .frame(height: 180)
+    }
+
+    private var rawFallback: some View {
+        Text(spec.rawJSON)
+            .font(.caption.monospaced())
+            .foregroundStyle(t.text3)
+            .lineLimit(12)
     }
 
     private func formatNum(_ v: Double) -> String {
