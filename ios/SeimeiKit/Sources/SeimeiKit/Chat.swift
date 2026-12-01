@@ -140,17 +140,45 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Active states for a shikigami worker.
+public let activeWorkerStates: Set<String> = ["running", "starting", "asking"]
+
+/// Parses context cap strings like "200k" or "1m" into a token count.
+public func parseContextCap(_ raw: String) -> Int64 {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !s.isEmpty else { return 0 }
+    if s.hasSuffix("m"), let v = Double(s.dropLast()) { return Int64(v * 1_000_000) }
+    if s.hasSuffix("k"), let v = Double(s.dropLast()) { return Int64(v * 1_000) }
+    return Int64(s) ?? 0
+}
+
 /// Summary of a shikigami worker from `api/workers` or SSE `workers`.
 public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let name: String
     public let state: String
     public let model: String
+    public let effort: String
     public let harness: String
     public let cwd: String
+    public let project: String
+    public let task: String
     public let summary: String
+    public let question: String
     public let doing: String
+    public let created: Double
+    public let updated: Double
+    public let tokens: Int64
+    public let contextCap: String
     public let archived: Bool
+
+    public var isActive: Bool { activeWorkerStates.contains(state) }
+
+    public var contextPercent: Int? {
+        let cap = parseContextCap(contextCap)
+        guard cap > 0, tokens > 0 else { return nil }
+        return min(100, max(1, Int((Double(tokens) / Double(cap) * 100.0).rounded())))
+    }
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String ?? json["worker"] as? String, !id.isEmpty else { return nil }
@@ -158,10 +186,74 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
         self.name = jsonStr(json, "name").isEmpty ? id : jsonStr(json, "name")
         self.state = jsonStr(json, "state")
         self.model = jsonStr(json, "model")
+        self.effort = jsonStr(json, "effort")
         self.harness = jsonStr(json, "harness")
-        self.cwd = jsonStr(json, "cwd")
+        let cwd = jsonStr(json, "cwd")
+        self.cwd = cwd
+        self.project = cwd.isEmpty ? "" : URL(fileURLWithPath: cwd).lastPathComponent
+        self.task = jsonStr(json, "task")
         self.summary = jsonStr(json, "summary")
+        self.question = jsonStr(json, "question")
         self.doing = doingText(json["doing"])
+        self.created = jsonDouble(json, "created")
+        self.updated = jsonDouble(json, "updated")
+        self.tokens = jsonInt64(json, "tokens")
+        self.contextCap = jsonStr(json, "context_cap")
+        self.archived = (json["archived"] as? Bool) ?? false
+    }
+}
+
+/// Summary of a user terminal session from SSE `sessions` or `api/history`.
+public struct SessionInfo: Identifiable, Equatable, Hashable, Sendable {
+    public let pid: Int64
+    public let name: String
+    public let status: String
+    public let cwd: String
+    public let project: String
+    public let updated: Double
+    public let tokens: Int64
+    public let contextCap: String
+    public let waitingFor: String
+    public let question: Bool
+    public let reach: String?
+    public let via: String?
+    public let archived: Bool
+
+    public var id: String { "\(pid)" }
+
+    public var uiState: String {
+        if question || status == "waiting" || !waitingFor.isEmpty { return "ask" }
+        if status == "busy" || status == "running" { return "work" }
+        return "idle"
+    }
+
+    public var contextPercent: Int? {
+        let cap = parseContextCap(contextCap)
+        guard cap > 0, tokens > 0 else { return nil }
+        return min(100, max(1, Int((Double(tokens) / Double(cap) * 100.0).rounded())))
+    }
+
+    public init?(json: [String: Any]) {
+        let pid = jsonInt64(json, "pid")
+        guard pid > 0 else { return nil }
+        self.pid = pid
+        let rawName = jsonStr(json, "name")
+        self.name = rawName.isEmpty ? "session-\(pid)" : rawName
+        self.status = jsonStr(json, "status")
+        let cwd = jsonStr(json, "cwd")
+        self.cwd = cwd
+        let proj = jsonStr(json, "project")
+        self.project = !proj.isEmpty ? proj : (cwd.isEmpty ? "" : URL(fileURLWithPath: cwd).lastPathComponent)
+        let upd = jsonDouble(json, "updated")
+        self.updated = upd > 1e12 ? upd / 1000.0 : upd
+        self.tokens = jsonInt64(json, "tokens")
+        self.contextCap = jsonStr(json, "context_cap")
+        self.waitingFor = jsonStr(json, "waitingFor")
+        self.question = (json["question"] as? Bool) ?? !self.waitingFor.isEmpty
+        let r = jsonStr(json, "reach")
+        self.reach = r.isEmpty ? nil : r
+        let v = jsonStr(json, "via")
+        self.via = v.isEmpty ? nil : v
         self.archived = (json["archived"] as? Bool) ?? false
     }
 }
@@ -174,11 +266,22 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
     public let busy: Bool
     public let unreadCount: Int
     public let unread: Bool
+    public let sent: Int
+    public let shikigami: String
     public let archived: Bool
     public let model: String
+    public let created: Double
     public let updated: Double
+    public let tokens: Int64
+    public let contextCap: String
     public let last: String
     public let doing: String
+
+    public var contextPercent: Int? {
+        let cap = parseContextCap(contextCap)
+        guard cap > 0, tokens > 0 else { return nil }
+        return min(100, max(1, Int((Double(tokens) / Double(cap) * 100.0).rounded())))
+    }
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String, !id.isEmpty else { return nil }
@@ -203,11 +306,27 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
         }
         self.unreadCount = count
         self.unread = count > 0
+        self.sent = Int(jsonInt64(json, "sent"))
+        self.shikigami = jsonStr(json, "shikigami")
         self.archived = (json["archived"] as? Bool) ?? false
         self.model = jsonStr(json, "model")
+        self.created = jsonDouble(json, "created")
         self.updated = jsonDouble(json, "updated")
+        self.tokens = jsonInt64(json, "tokens")
+        self.contextCap = jsonStr(json, "context_cap")
         self.last = jsonStr(json, "last")
         self.doing = doingText(json["doing"])
+    }
+}
+
+/// One step of a worker's plan for a task.
+public struct TaskStep: Equatable, Hashable, Sendable {
+    public let title: String
+    public let state: String
+
+    public init(title: String, state: String) {
+        self.title = title
+        self.state = state
     }
 }
 
@@ -216,67 +335,262 @@ public struct TaskItem: Identifiable, Equatable, Sendable {
     public let id: String
     public let title: String
     public let note: String
-    public let state: String
+    public let project: String
     public let owner: String
+    public let state: String
+    public let worker: String?
+    public let pos: Int
+    public let steps: [TaskStep]
     public let doneAt: Double
+    public let stale: Int
 
     public var isDone: Bool { state == "done" }
+    public var isYou: Bool { owner == "you" }
+    public var isMine: Bool { isYou && state == "open" }
+    public var stepsDone: Int { steps.filter { $0.state == "completed" }.count }
+    public var currentStep: String? { steps.first { $0.state == "in_progress" }?.title }
 
-    public init?(json: [String: Any]) {
+    public init?(json: [String: Any], heldProjects: Set<String> = [], now: Double = Date().timeIntervalSince1970) {
         guard let id = json["id"] as? String, !id.isEmpty else { return nil }
         self.id = id
         self.title = jsonStr(json, "title")
         self.note = jsonStr(json, "note")
-        self.state = jsonStr(json, "state")
+        let proj = jsonStr(json, "project")
+        self.project = proj
         self.owner = jsonStr(json, "owner")
+        let st = jsonStr(json, "state")
+        self.state = st
+        let w = jsonStr(json, "worker")
+        self.worker = w.isEmpty ? nil : w
+        self.pos = Int(jsonInt64(json, "pos"))
+        let rawSteps = (json["steps"] as? [[String: Any]]) ?? []
+        self.steps = rawSteps.map { TaskStep(title: jsonStr($0, "title"), state: jsonStr($0, "state")) }
         self.doneAt = jsonDouble(json, "done_at")
+        let since = max(jsonDouble(json, "since"), jsonDouble(json, "updated"))
+        let idle = since > 0 ? (now - since) : 0
+        let parked = st != "done" && (st == "paused" || heldProjects.contains(proj))
+        self.stale = (parked && idle >= 3 * 86400.0) ? Int(idle / 86400.0) : 0
     }
 }
 
-/// One search match from `api/search`.
+/// A project group on the All tasks view.
+public struct TaskProject: Identifiable, Equatable, Sendable {
+    public let name: String
+    public let paused: Bool
+    public let live: [TaskItem]
+    public let done: [TaskItem]
+    public var id: String { name }
+
+    public var summaryParts: [(text: String, tone: String)] {
+        var out: [(String, String)] = []
+        let asks = live.filter { $0.state == "asks" }.count
+        if asks > 0 { out.append((asks == 1 ? "1 question" : "\(asks) questions", "warn")) }
+        let rev = live.filter { $0.state == "review" }.count
+        if rev > 0 { out.append(("\(rev) review", "warn")) }
+        let mine = live.filter { $0.isMine }.count
+        if mine > 0 { out.append(("\(mine) for you", "warn")) }
+        let run = live.filter { $0.state == "running" }.count
+        if run > 0 { out.append(("\(run) running", "run")) }
+        let open = live.filter { $0.state == "open" && !$0.isYou }.count
+        if open > 0 { out.append(("\(open) open", "")) }
+        if let maxStale = live.map(\.stale).max(), maxStale > 0 {
+            out.append(("untouched \(maxStale) days", "warn"))
+        }
+        return out
+    }
+}
+
+/// The Now slice of the task board.
+public struct TaskNow: Equatable, Sendable {
+    public let asks: [TaskItem]
+    public let review: [TaskItem]
+    public let mine: [TaskItem]
+    public let running: [TaskItem]
+    public let next: [TaskItem]
+
+    public var needsCount: Int { asks.count + review.count + mine.count }
+}
+
+/// Full parsed task board from `api/tasks` or SSE `tasks`.
+public struct TaskBoard: Equatable, Sendable {
+    public let tasks: [TaskItem]
+    public let projects: [TaskProject]
+    public let folded: [String]
+    public let archived: Int
+
+    public var done: [TaskItem] { tasks.filter(\.isDone) }
+    public var active: [TaskItem] {
+        projects.filter { !$0.paused }.flatMap { $0.live.filter { $0.state != "paused" } }
+    }
+    public var nextIds: Set<String> { Set(TaskBoard.nextOf(active).map(\.id)) }
+
+    public func now() -> TaskNow {
+        let ts = active.sorted { $0.pos < $1.pos }
+        return TaskNow(
+            asks: ts.filter { $0.state == "asks" },
+            review: ts.filter { $0.state == "review" },
+            mine: ts.filter { $0.isMine },
+            running: ts.filter { $0.state == "running" },
+            next: TaskBoard.nextOf(ts)
+        )
+    }
+
+    public static func nextOf(_ ts: [TaskItem]) -> [TaskItem] {
+        var seen = Set<String>()
+        var out: [TaskItem] = []
+        for t in ts.sorted(by: { $0.pos < $1.pos }) where t.state == "open" && !t.isYou {
+            if seen.insert(t.owner).inserted {
+                out.append(t)
+            }
+        }
+        return out
+    }
+
+    public init(json: [String: Any], now: Double = Date().timeIntervalSince1970) {
+        let rawProjects = (json["projects"] as? [[String: Any]]) ?? []
+        var held = Set<String>()
+        var projMeta: [(String, Bool)] = []
+        for p in rawProjects {
+            let name = jsonStr(p, "name")
+            guard !name.isEmpty else { continue }
+            let paused = (p["paused"] as? Bool) ?? false
+            if paused { held.insert(name) }
+            projMeta.append((name, paused))
+        }
+        let rawTasks = (json["tasks"] as? [[String: Any]]) ?? []
+        let parsed = rawTasks.compactMap { TaskItem(json: $0, heldProjects: held, now: now) }
+        self.tasks = parsed
+
+        // Include any project names present on tasks even if not listed in projects[].
+        var seenNames = Set(projMeta.map(\.0))
+        for t in parsed where !t.project.isEmpty && !seenNames.contains(t.project) {
+            seenNames.insert(t.project)
+            projMeta.append((t.project, false))
+        }
+
+        let order = ["review": 0, "asks": 1, "running": 1, "open": 2]
+        func rank(_ ts: [TaskItem]) -> Int {
+            if ts.isEmpty { return 4 }
+            if ts.contains(where: { $0.state == "asks" }) { return 0 }
+            if ts.contains(where: { $0.state == "review" }) { return 1 }
+            if ts.contains(where: { $0.state == "running" }) { return 2 }
+            return 3
+        }
+        let built: [(Int, TaskProject)] = projMeta.enumerated().compactMap { idx, entry in
+            let (name, paused) = entry
+            let ts = parsed.filter { $0.project == name }
+            if ts.isEmpty { return nil }
+            let live = ts.filter { !$0.isDone }.sorted {
+                let l = order[$0.state] ?? 3
+                let r = order[$1.state] ?? 3
+                return l != r ? l < r : $0.pos < $1.pos
+            }
+            let done = ts.filter(\.isDone).sorted { $0.doneAt > $1.doneAt }
+            return (idx, TaskProject(name: name, paused: paused, live: live, done: done))
+        }
+        let sorted = built.sorted {
+            let l = rank($0.1.live)
+            let r = rank($1.1.live)
+            return l != r ? l < r : $0.0 < $1.0
+        }.map(\.1)
+
+        self.projects = sorted.filter { !$0.live.isEmpty }
+        self.folded = sorted.filter { $0.live.isEmpty }.map(\.name)
+        self.archived = Int(jsonInt64(json, "archived"))
+    }
+}
+
+/// One search match from `api/search` matching `crates/core/src/search.rs`.
 public struct SearchHit: Identifiable, Equatable, Sendable {
     public let id: String
-    public let whereLabel: String
-    public let kind: String
-    public let refId: String
+    /// Where the hit came from: "chat", "thread", or "worker".
+    public let place: String
+    public let log: String
+    public let name: String
     public let eventId: Int64
-    public let text: String
     public let t: Double
+    public let type: String
+    public let lane: String
+    public let who: String
+    /// Alternating non-match and match segments; odd indices are highlighted.
+    public let parts: [String]
+
+    public var isUser: Bool {
+        type == "user" || (type == "voice" && who == "user")
+    }
+
+    public var tag: String {
+        switch place {
+        case "thread": return "Side thread"
+        case "worker": return "Shikigami"
+        default: return lane == "t" ? "Trajectory" : ""
+        }
+    }
+
+    public var text: String { parts.joined() }
 
     public init?(json: [String: Any]) {
-        let text = jsonStr(json, "text")
-        if text.isEmpty { return nil }
-        let kind = jsonStr(json, "kind")
-        let refId = jsonStr(json, "ref")
+        let rawParts: [String]
+        if let arr = json["parts"] as? [String], !arr.isEmpty {
+            rawParts = arr
+        } else {
+            let fallback = jsonStr(json, "text")
+            if fallback.isEmpty { return nil }
+            rawParts = [fallback]
+        }
+        let place = jsonStr(json, "in").isEmpty ? jsonStr(json, "kind") : jsonStr(json, "in")
+        let log = jsonStr(json, "log").isEmpty ? jsonStr(json, "ref") : jsonStr(json, "log")
         let eventId = jsonInt64(json, "id")
         let t = jsonDouble(json, "t")
-        self.id = "\(kind):\(refId):\(eventId):\(t)"
-        self.whereLabel = jsonStr(json, "where").isEmpty ? "Chat" : jsonStr(json, "where")
-        self.kind = kind
-        self.refId = refId
+        let resolvedPlace = place.isEmpty ? "chat" : place
+        self.id = "\(resolvedPlace):\(log):\(eventId):\(t)"
+        self.place = resolvedPlace
+        self.log = log
+        let rawName = jsonStr(json, "name")
+        self.name = rawName.isEmpty ? jsonStr(json, "where") : rawName
         self.eventId = eventId
-        self.text = text
         self.t = t
+        self.type = jsonStr(json, "type")
+        let rawLane = jsonStr(json, "lane")
+        self.lane = rawLane.isEmpty ? "c" : rawLane
+        self.who = jsonStr(json, "who")
+        self.parts = rawParts
     }
 }
 
-/// One watch rule from `api/watches`.
+/// One watch rule from `api/watches` matching `crates/core/src/watches.rs`.
 public struct WatchRule: Identifiable, Equatable, Sendable {
     public let id: String
-    public let trigger: String
-    public let target: String
+    public let group: String
     public let title: String
-    public let url: String
-    public let repeatRule: Bool
+    public let sub: String
+    public let at: Double
+    public let every: String
+    public let running: Bool
+    public let hookPath: String
+    public let hookSecret: String
+    public let hookAuth: String
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String, !id.isEmpty else { return nil }
         self.id = id
-        self.trigger = jsonStr(json, "trigger")
-        self.target = jsonStr(json, "target")
+        let g = jsonStr(json, "group")
+        self.group = g.isEmpty ? (jsonStr(json, "trigger").isEmpty ? "ping" : jsonStr(json, "trigger")) : g
         self.title = jsonStr(json, "title")
-        self.url = jsonStr(json, "url")
-        self.repeatRule = (json["repeat"] as? Bool) ?? false
+        let sub = jsonStr(json, "sub")
+        self.sub = sub.isEmpty ? jsonStr(json, "target") : sub
+        self.at = jsonDouble(json, "at")
+        self.every = jsonStr(json, "every")
+        self.running = (json["running"] as? Bool) ?? false
+        if let hook = json["hook"] as? [String: Any] {
+            self.hookPath = jsonStr(hook, "path")
+            self.hookSecret = jsonStr(hook, "secret")
+            self.hookAuth = jsonStr(hook, "auth")
+        } else {
+            self.hookPath = jsonStr(json, "url")
+            self.hookSecret = ""
+            self.hookAuth = ""
+        }
     }
 }
 
@@ -285,16 +599,96 @@ public struct SecretEntry: Identifiable, Equatable, Sendable {
     public let name: String
     public let label: String
     public let when: Double
-    public let from: String
+    public let by: String
 
     public var id: String { name }
 
     public init?(json: [String: Any]) {
         guard let name = json["name"] as? String, !name.isEmpty else { return nil }
         self.name = name
-        self.label = jsonStr(json, "label").isEmpty ? name : jsonStr(json, "label")
-        self.when = jsonDouble(json, "t")
+        let lbl = jsonStr(json, "label")
+        self.label = lbl.isEmpty ? name : lbl
+        let t = jsonDouble(json, "t")
+        self.when = t > 0 ? t : jsonDouble(json, "when")
+        let by = jsonStr(json, "by")
+        self.by = by.isEmpty ? jsonStr(json, "from") : by
+    }
+}
+
+/// One image or file in `api/gallery`.
+public struct GalleryItem: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let type: String
+    public let file: String
+    public let name: String
+    public let bytes: Int64
+    public let kind: String
+    public let from: String
+    public let t: Double
+
+    public var isImage: Bool { type == "image" }
+
+    public var fileRef: FileRef {
+        FileRef(id: file, name: name.isEmpty ? file : name, size: bytes, kind: kind)
+    }
+
+    public init?(json: [String: Any]) {
+        let file = jsonStr(json, "file")
+        guard !file.isEmpty else { return nil }
+        let type = jsonStr(json, "type").isEmpty ? jsonStr(json, "kind") : jsonStr(json, "type")
+        let t = jsonDouble(json, "t")
+        self.id = "\(type):\(file):\(t)"
+        self.type = type
+        self.file = file
+        self.name = jsonStr(json, "name")
+        let b = jsonInt64(json, "bytes")
+        self.bytes = b > 0 ? b : jsonInt64(json, "size")
+        self.kind = jsonStr(json, "kind")
         self.from = jsonStr(json, "from")
+        self.t = t
+    }
+}
+
+/// One tool call from `api/audit`.
+public struct AuditEntry: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let t: Double
+    public let who: String
+    public let tool: String
+    public let input: String
+    public let failed: Bool
+
+    public var shortTool: String {
+        tool.replacingOccurrences(of: #"^mcp__.+?__"#, with: "", options: .regularExpression)
+    }
+
+    public var what: String {
+        guard let data = input.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return input == "{}" ? "" : input
+        }
+        let keys = ["command", "file_path", "path", "pattern", "url", "query", "description", "prompt", "to", "task", "worker", "session", "window"]
+        for k in keys {
+            if let v = obj[k] as? String {
+                let line = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+                if !line.isEmpty { return line }
+            }
+        }
+        return input == "{}" ? "" : input
+    }
+
+    public init?(json: [String: Any], index: Int) {
+        let tool = jsonStr(json, "tool")
+        let who = jsonStr(json, "who")
+        if tool.isEmpty && who.isEmpty { return nil }
+        let t = jsonDouble(json, "t")
+        self.id = "\(index):\(t):\(tool)"
+        self.t = t
+        self.who = who
+        self.tool = tool
+        self.input = jsonStr(json, "input")
+        self.failed = (json["failed"] as? Bool) ?? false
     }
 }
 
@@ -777,36 +1171,154 @@ public func limitText(_ ev: [String: Any]) -> String {
     default: what = "\(used)ahead of pace"
     }
     let resets = jsonDouble(ev, "resets_at")
-    let tail = (resets > 0 && status != "allowed") ? ", resets \(shortClock(resets))" : ""
+    let tail = (resets > 0 && status != "allowed") ? ", resets \(resetsAtLabel(resets))" : ""
     return "\(name) \(what)\(tail)"
 }
 
+private final class DateFormatterCache: @unchecked Sendable {
+    static let shared = DateFormatterCache()
+    private let lock = NSLock()
+    private let clock: DateFormatter = {
+        let f = DateFormatter()
+        f.timeStyle = .short
+        f.dateStyle = .none
+        return f
+    }()
+    private let weekday: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "EEE"
+        return f
+    }()
+    private let monthDay: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "d MMM"
+        return f
+    }()
+    private let fullDay: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "EEEE, d MMMM"
+        return f
+    }()
+
+    func formatClock(_ d: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return clock.string(from: d).replacingOccurrences(of: "\u{202F}", with: " ")
+    }
+
+    func formatWeekday(_ d: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return weekday.string(from: d)
+    }
+
+    func formatMonthDay(_ d: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return monthDay.string(from: d)
+    }
+
+    func formatFullDay(_ d: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return fullDay.string(from: d)
+    }
+}
+
 public func shortClock(_ t: Double) -> String {
-    let f = DateFormatter()
-    f.timeStyle = .short
-    f.dateStyle = .none
-    return f.string(from: Date(timeIntervalSince1970: t)).replacingOccurrences(of: "\u{202F}", with: " ")
+    DateFormatterCache.shared.formatClock(Date(timeIntervalSince1970: t))
+}
+
+/// Reset time label: clock if today, else short weekday + clock ("Thu 4:00 PM").
+public func resetsAtLabel(_ t: Double) -> String {
+    guard t > 0, !t.isNaN else { return "" }
+    let d = Date(timeIntervalSince1970: t)
+    if Calendar.current.isDateInToday(d) { return shortClock(t) }
+    return "\(DateFormatterCache.shared.formatWeekday(d)) \(shortClock(t))"
+}
+
+/// Timer due label: clock today, weekday + clock otherwise.
+public func dueLabel(_ t: Double) -> String {
+    resetsAtLabel(t)
+}
+
+/// "in 28m" for a future timestamp.
+public func aheadLabel(_ t: Double, now: Double = Date().timeIntervalSince1970) -> String {
+    let s = t - now
+    if s <= 0 { return "due" }
+    if s < 3600 { return "in \(max(1, Int((s / 60.0).rounded())))m" }
+    if s < 86400 { return "in \(Int((s / 3600.0).rounded()))h" }
+    return "in \(Int((s / 86400.0).rounded()))d"
+}
+
+/// Compact relative age ("now", "5m", "2h", "3d").
+public func shortAge(_ t: Double, now: Double = Date().timeIntervalSince1970) -> String {
+    guard t > 0, !t.isNaN else { return "" }
+    let s = max(0, now - t)
+    if s < 60 { return "now" }
+    if s < 3600 { return "\(Int(s / 60.0))m" }
+    if s < 86400 { return "\(Int(s / 3600.0))h" }
+    return "\(Int(s / 86400.0))d"
+}
+
+/// Friendly timestamp: clock today, "Yesterday" or "d MMM" earlier.
+public func whenText(_ t: Double) -> String {
+    guard t > 0, !t.isNaN else { return "" }
+    let d = Date(timeIntervalSince1970: t)
+    if Calendar.current.isDateInToday(d) { return shortClock(t) }
+    if Calendar.current.isDateInYesterday(d) { return "Yesterday" }
+    return DateFormatterCache.shared.formatMonthDay(d)
+}
+
+/// Uploads expire on the server after 30 days.
+public func expiredUpload(_ t: Double, now: Double = Date().timeIntervalSince1970) -> Bool {
+    t > 0 && (now - t) > 30 * 86400.0
 }
 
 public func dayLabel(_ t: Double) -> String {
     let d = Date(timeIntervalSince1970: t)
     if Calendar.current.isDateInToday(d) { return "Today" }
     if Calendar.current.isDateInYesterday(d) { return "Yesterday" }
-    let f = DateFormatter()
-    f.dateStyle = .medium
-    f.timeStyle = .none
-    return f.string(from: d)
+    return DateFormatterCache.shared.formatFullDay(d)
+}
+
+/// Active-tense phrase for a currently running tool call.
+public func doingPhrase(_ tool: String) -> String {
+    let normalized = normalizeToolName(tool)
+    switch normalized {
+    case "Bash": return "Running a command"
+    case "Read": return "Reading a file"
+    case "Edit", "Write", "MultiEdit", "NotebookEdit": return "Editing a file"
+    case "Grep", "Glob": return "Searching files"
+    case "WebSearch": return "Searching the web"
+    case "WebFetch": return "Opening a page"
+    case "Agent", "Task": return "Running a subagent"
+    case "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet": return "Updating steps"
+    case "mcp__seimei__browser_tabs": return "Checking browser tabs"
+    case "mcp__seimei__browser_read": return "Reading a browser page"
+    case "mcp__seimei__browser_open": return "Opening a page in the browser"
+    case "mcp__seimei__browser_switch": return "Switching browser tabs"
+    case "mcp__seimei__browser_close": return "Closing a browser tab"
+    case "mcp__seimei__browser_download", "mcp__seimei__browser_downloads": return "Checking browser downloads"
+    default:
+        let short = normalized.hasPrefix("mcp__")
+            ? (normalized.components(separatedBy: "__").last ?? normalized).replacingOccurrences(of: "_", with: " ")
+            : normalized
+        return "Using \(short)"
+    }
+}
+
+private func normalizeToolName(_ tool: String) -> String {
+    if let range = tool.range(of: #"^mcp__(desktop|browser|computer|music|queue)__"#, options: .regularExpression) {
+        return "mcp__seimei__" + tool[range.upperBound...]
+    }
+    return tool
 }
 
 /// Human-readable summary of a group of tool calls ("ran 3 commands", "read a file").
 public func toolPhrase(_ tool: String, count n: Int) -> String {
     let plural = { (one: String, many: String) in n == 1 ? one : "\(n) \(many)" }
-    let normalized: String
-    if let range = tool.range(of: #"^mcp__(desktop|browser|computer|music|queue)__"#, options: .regularExpression) {
-        normalized = "mcp__seimei__" + tool[range.upperBound...]
-    } else {
-        normalized = tool
-    }
+    let normalized = normalizeToolName(tool)
     switch normalized {
     case "Bash": return "ran \(plural("a command", "commands"))"
     case "Read": return "read \(plural("a file", "files"))"
@@ -824,10 +1336,52 @@ public func toolPhrase(_ tool: String, count n: Int) -> String {
     case "mcp__seimei__stop": return "stopped a shikigami"
     case "mcp__seimei__show_image": return n == 1 ? "showed you an image" : "showed you \(n) images"
     case "mcp__seimei__send_file": return n == 1 ? "sent you a file" : "sent you \(n) files"
+    case "mcp__seimei__browser_tabs": return "checked browser tabs"
+    case "mcp__seimei__browser_read": return "read \(plural("a browser page", "browser pages"))"
+    case "mcp__seimei__browser_open": return "opened \(plural("a page", "pages")) in the browser"
+    case "mcp__seimei__browser_switch": return "switched browser tabs"
+    case "mcp__seimei__browser_close": return "closed \(plural("a browser tab", "browser tabs"))"
+    case "mcp__seimei__browser_download", "mcp__seimei__browser_downloads": return "checked browser downloads"
     default:
         let short = normalized.hasPrefix("mcp__")
             ? (normalized.components(separatedBy: "__").last ?? normalized).replacingOccurrences(of: "_", with: " ")
             : normalized
         return n == 1 ? "used \(short)" : "used \(short) \(n) times"
     }
+}
+
+/// Summarizes an activity group's steps properly by grouping tool names instead of miscounting mixed tools.
+public func activitySummary(steps: [ActivityStep]) -> String {
+    let calls = steps.compactMap { step -> ToolCall? in
+        if case .tool(let c) = step { return c }
+        return nil
+    }
+    if let running = calls.last(where: \.running) {
+        let base = doingPhrase(running.name)
+        return running.summary.isEmpty ? "\(base)\u{2026}" : "\(base): \(running.summary)"
+    }
+    if calls.isEmpty {
+        return "Thinking"
+    }
+    var order: [String] = []
+    var counts: [String: Int] = [:]
+    for c in calls {
+        let key: String
+        switch normalizeToolName(c.name) {
+        case "Edit", "Write", "MultiEdit", "NotebookEdit": key = "Edit"
+        case "Grep", "Glob": key = "Grep"
+        case "Agent", "Task": key = "Agent"
+        case "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet": key = "TodoWrite"
+        default: key = c.name
+        }
+        if counts[key] == nil { order.append(key) }
+        counts[key, default: 0] += 1
+    }
+    let parts = order.prefix(3).map { toolPhrase($0, count: counts[$0] ?? 1) }
+    var joined = parts.joined(separator: ", ")
+    if order.count > 3 {
+        joined += ", and more"
+    }
+    guard let first = joined.first else { return "Activity" }
+    return first.uppercased() + joined.dropFirst()
 }

@@ -46,15 +46,17 @@ public struct Post {
     }
 }
 
-/// The server's HTTP API as the app calls it: JSON both ways, with the bearer token once logged in.
+/// The server's HTTP API as the app calls it: JSON both ways, with the bearer token or page session cookie once logged in.
 public struct Api {
     public let server: String
     public let token: String?
+    public let cookie: String?
     let session: URLSession
 
-    public init(server: String, token: String? = nil, session: URLSession) {
+    public init(server: String, token: String? = nil, cookie: String? = nil, session: URLSession) {
         self.server = server
         self.token = token
+        self.cookie = cookie
         self.session = session
     }
 
@@ -64,6 +66,22 @@ public struct Api {
 
     public func post(_ path: String, _ body: [String: Any] = [:]) async throws -> [String: Any] {
         try await call(path, method: "POST", body: body)
+    }
+
+    /// Calls the server as the web page does (for password login and password pairing), returning JSON and any Set-Cookie pair.
+    public func postAsPage(_ path: String, _ body: [String: Any] = [:]) async throws -> ([String: Any], String?) {
+        var request = try buildRequest(path, method: "POST", timeout: 30)
+        request.setValue(server, forHTTPHeaderField: "Origin")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, http) = try await sendRaw(request)
+        guard (200..<300).contains(http.statusCode) else { throw ApiError.of(status: http.statusCode, body: data) }
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ApiError.badAnswer
+        }
+        let rawCookie = http.value(forHTTPHeaderField: "Set-Cookie")
+        let pair = rawCookie?.split(separator: ";", maxSplits: 1).first.map(String.init)
+        return (object, pair)
     }
 
     /// Fetches raw bytes (an image, an uploaded file, or `/api/export`).
@@ -85,11 +103,11 @@ public struct Api {
         return object
     }
 
-    /// Reads the server's SSE stream (`api/stream?after=...`) until it closes or the task is cancelled.
+    /// Reads the server's SSE stream (`api/stream?after=...`) in strict FIFO order until it closes or is cancelled.
     public func stream(
         after: Int64,
-        onOpen: @Sendable () -> Void,
-        onEvent: @Sendable ([String: Any]) -> Void
+        onOpen: @Sendable () async -> Void,
+        onEvent: @Sendable ([String: Any]) async -> Void
     ) async throws {
         var request = try buildRequest("api/stream?after=\(after)", method: "GET", timeout: 45)
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
@@ -101,14 +119,14 @@ public struct Api {
         guard (200..<300).contains(http.statusCode) else {
             throw ApiError.of(status: http.statusCode, body: Data())
         }
-        onOpen()
+        await onOpen()
         for try await line in bytes.lines {
             try Task.checkCancellation()
             if line.hasPrefix("data:") {
                 let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                 if let data = payload.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    onEvent(obj)
+                    await onEvent(obj)
                 }
             }
         }
@@ -117,7 +135,7 @@ public struct Api {
         #endif
     }
 
-    /// A path segment with all but the unreserved characters percent-encoded.
+    /// A path segment or query value with all but unreserved characters percent-encoded.
     public static func escape(_ segment: String) -> String {
         segment.addingPercentEncoding(withAllowedCharacters: unreserved) ?? segment
     }
@@ -133,6 +151,10 @@ public struct Api {
         request.httpMethod = method
         if let token {
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        }
+        if let cookie {
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+            request.setValue(server, forHTTPHeaderField: "Origin")
         }
         return request
     }
