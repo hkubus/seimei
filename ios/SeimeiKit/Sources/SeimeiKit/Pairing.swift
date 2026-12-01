@@ -8,6 +8,33 @@ public protocol DeviceKey {
     func sign(_ message: Data) throws -> Data
 }
 
+public enum Brand {
+    public static let defaultName = "meimei"
+
+    public static func normalize(_ raw: String?) -> String {
+        let clean = (raw ?? "").unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        let trimmed = String(String.UnicodeScalarView(clean)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let capped = String(trimmed.prefix(60))
+        return capped.isEmpty ? defaultName : capped
+    }
+
+    public static func slug(_ brand: String) -> String {
+        var out = ""
+        var dash = false
+        for ch in brand {
+            if ch.isASCII && (ch.isLetter || ch.isNumber) {
+                out.append(ch.lowercased())
+                dash = false
+            } else if !out.isEmpty && !dash {
+                out.append("-")
+                dash = true
+            }
+        }
+        let trimmed = out.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return trimmed.isEmpty ? defaultName : trimmed
+    }
+}
+
 public enum PairCode {
     /// The code as the server compares it: upper case, letters and digits only.
     public static func normalize(_ typed: String) -> String {
@@ -23,12 +50,14 @@ public struct Pairing {
         self.api = api
     }
 
-    /// Whether the address is a seimei server; it throws ApiError.wrongHost when its config names another origin.
-    public func hello() async throws {
+    /// Whether the address is a seimei server; returns its configured brand name and throws ApiError.wrongHost when its config names another origin.
+    @discardableResult
+    public func hello() async throws -> String {
         let answer = try await api.get("api/hello")
         if answer["seimei"] == nil {
             throw ApiError.badAnswer
         }
+        return Brand.normalize(answer["name"] as? String)
     }
 
     /// Trades a pairing code and the key's public half for this device's id.

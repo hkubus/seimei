@@ -86,9 +86,17 @@ final class PairingTests: XCTestCase {
 
     func testHello() async throws {
         let session = Stub.session(["/api/hello": (200, #"{"seimei": 1}"#)])
-        try await Pairing(api: Api(server: server, session: session)).hello()
+        let brand = try await Pairing(api: Api(server: server, session: session)).hello()
+        XCTAssertEqual(brand, "meimei")
         XCTAssertEqual(Stub.sent[0].request.url?.absoluteString, "https://seimei.example.org/api/hello")
         XCTAssertEqual(Stub.sent[0].request.httpMethod, "GET")
+    }
+
+    func testHelloReadsConfiguredBrand() async throws {
+        let session = Stub.session(["/api/hello": (200, #"{"seimei": 1, "name": "  kuro \n"}"#)])
+        let brand = try await Pairing(api: Api(server: server, session: session)).hello()
+        XCTAssertEqual(brand, "kuro")
+        XCTAssertEqual(Brand.slug("Kuro & Lab"), "kuro-lab")
     }
 
     func testHelloFromSomethingElse() async {

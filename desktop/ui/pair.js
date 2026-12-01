@@ -4,6 +4,10 @@ const $ = (id) => document.getElementById(id);
 
 async function refresh() {
   const s = await invoke('status');
+  const b = s.brand || 'meimei';
+  document.title = b;
+  const heading = document.querySelector('h1');
+  if (heading) heading.textContent = b;
   $('note').textContent = s.note;
   $('note').hidden = !s.note;
   $('form').hidden = s.paired;

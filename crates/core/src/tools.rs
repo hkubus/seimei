@@ -1039,7 +1039,7 @@ impl Tools {
                         }
                     }
                 }
-                let card = match self.watches.check(&rule).and_then(|r| watches::card(&r)) {
+                let card = match self.watches.check(&rule).and_then(|r| watches::card_for(&r, self.push.brand())) {
                     Ok(card) => card,
                     Err(e) => return text(&format!("Could not add: {e}"), true),
                 };

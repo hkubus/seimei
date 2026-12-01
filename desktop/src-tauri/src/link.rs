@@ -39,7 +39,7 @@ pub struct Switches {
 }
 
 /// Why the user's switches refuse an op other than about, if they do.
-fn refused(name: &str, s: Switches, op: &str) -> Option<String> {
+fn refused(name: &str, brand: &str, s: Switches, op: &str) -> Option<String> {
     if !s.control {
         return Some(format!("Control is turned off on {name}."));
     }
@@ -47,7 +47,7 @@ fn refused(name: &str, s: Switches, op: &str) -> Option<String> {
         return Some(format!("The user pressed the stop key on {name}: input is blocked for a minute."));
     }
     if op == "run" && !s.commands {
-        return Some(format!("Commands are turned off on {name}: the user can turn them on in the seimei tray menu."));
+        return Some(format!("Commands are turned off on {name}: the user can turn them on in the {brand} tray menu."));
     }
     None
 }
@@ -57,6 +57,7 @@ fn refused(name: &str, s: Switches, op: &str) -> Option<String> {
 pub fn dispatch(
     m: &dyn Machine,
     name: &str,
+    brand: &str,
     switches: &dyn Fn() -> Switches,
     open: &AtomicBool,
     op: &str,
@@ -70,7 +71,7 @@ pub fn dispatch(
         about["commands"] = json!(s.commands);
         return Ok(about);
     }
-    if let Some(why) = refused(name, switches(), op) {
+    if let Some(why) = refused(name, brand, switches(), op) {
         return Err(why);
     }
     if op == "open_url" {
@@ -79,8 +80,8 @@ pub fn dispatch(
             return Err("open_url opens only http and https links.".into());
         }
     }
-    let r = m.call(op, args, &|| open.load(SeqCst) && refused(name, switches(), op).is_none());
-    match refused(name, switches(), op) {
+    let r = m.call(op, args, &|| open.load(SeqCst) && refused(name, brand, switches(), op).is_none());
+    match refused(name, brand, switches(), op) {
         Some(why) if r.is_err() => Err(why),
         _ => r,
     }
@@ -387,7 +388,7 @@ mod tests {
     #[test]
     fn about_says_the_switches() {
         let off = Switches { control: false, commands: false, blocked: true };
-        let about = dispatch(&Fake, "desk", &|| off, &OPEN, "about", &json!({})).unwrap();
+        let about = dispatch(&Fake, "desk", "meimei", &|| off, &OPEN, "about", &json!({})).unwrap();
         let want = json!({"name": "desk", "os": "linux", "version": "0.1.0", "control": false, "commands": false, "screens": []});
         assert_eq!(about, want);
     }
@@ -397,27 +398,35 @@ mod tests {
         let off = Switches { control: false, ..ON };
         for op in ["screenshot", "windows", "clipboard_read", "click", "run"] {
             assert_eq!(
-                dispatch(&Fake, "desk", &|| off, &OPEN, op, &json!({})),
+                dispatch(&Fake, "desk", "meimei", &|| off, &OPEN, op, &json!({})),
                 Err("Control is turned off on desk.".into())
             );
         }
         let blocked = Switches { blocked: true, ..ON };
         for op in INPUT {
-            let r = dispatch(&Fake, "desk", &|| blocked, &OPEN, op, &json!({"url": "https://example.com"}));
+            let r = dispatch(&Fake, "desk", "meimei", &|| blocked, &OPEN, op, &json!({"url": "https://example.com"}));
             assert_eq!(r, Err("The user pressed the stop key on desk: input is blocked for a minute.".into()), "{op}");
         }
         for op in ["screenshot", "windows", "clipboard_read"] {
-            assert_eq!(dispatch(&Fake, "desk", &|| blocked, &OPEN, op, &json!({})), Ok(json!({"op": op, "args": {}})));
+            assert_eq!(
+                dispatch(&Fake, "desk", "meimei", &|| blocked, &OPEN, op, &json!({})),
+                Ok(json!({"op": op, "args": {}}))
+            );
         }
         let no_commands = Switches { commands: false, ..ON };
-        let r = dispatch(&Fake, "desk", &|| no_commands, &OPEN, "run", &json!({"command": "ls"}));
+        let r = dispatch(&Fake, "desk", "meimei", &|| no_commands, &OPEN, "run", &json!({"command": "ls"}));
         assert_eq!(
             r,
-            Err("Commands are turned off on desk: the user can turn them on in the seimei tray menu.".into())
+            Err("Commands are turned off on desk: the user can turn them on in the meimei tray menu.".into())
         );
-        let r = dispatch(&Fake, "desk", &|| no_commands, &OPEN, "type", &json!({"text": "hi"}));
+        let r_custom = dispatch(&Fake, "desk", "kuro", &|| no_commands, &OPEN, "run", &json!({"command": "ls"}));
+        assert_eq!(
+            r_custom,
+            Err("Commands are turned off on desk: the user can turn them on in the kuro tray menu.".into())
+        );
+        let r = dispatch(&Fake, "desk", "meimei", &|| no_commands, &OPEN, "type", &json!({"text": "hi"}));
         assert_eq!(r, Ok(json!({"op": "type", "args": {"text": "hi"}})));
-        let r = dispatch(&Fake, "desk", &|| ON, &OPEN, "run", &json!({"command": "ls"}));
+        let r = dispatch(&Fake, "desk", "meimei", &|| ON, &OPEN, "run", &json!({"command": "ls"}));
         assert_eq!(r, Ok(json!({"op": "run", "args": {"command": "ls"}})));
     }
 
@@ -425,11 +434,11 @@ mod tests {
     fn switches_end_an_op_under_way() {
         let midway = |then: Switches, op: &str| {
             let m = Midway(Mutex::new(ON), then);
-            dispatch(&m, "desk", &|| *m.0.lock().unwrap(), &OPEN, op, &json!({}))
+            dispatch(&m, "desk", "meimei", &|| *m.0.lock().unwrap(), &OPEN, op, &json!({}))
         };
         let stopped = "The user pressed the stop key on desk: input is blocked for a minute.";
         assert_eq!(midway(Switches { blocked: true, ..ON }, "type"), Err(stopped.into()));
-        let no_commands = "Commands are turned off on desk: the user can turn them on in the seimei tray menu.";
+        let no_commands = "Commands are turned off on desk: the user can turn them on in the meimei tray menu.";
         assert_eq!(midway(Switches { commands: false, ..ON }, "run"), Err(no_commands.into()));
         assert_eq!(midway(Switches { control: false, ..ON }, "keys"), Err("Control is turned off on desk.".into()));
         assert_eq!(midway(Switches { commands: false, ..ON }, "type"), Ok(json!("Done.")));
@@ -440,16 +449,16 @@ mod tests {
     fn the_end_of_the_link_ends_an_op_under_way() {
         let open = Arc::new(AtomicBool::new(true));
         let cut = Cut(Mutex::new(Some(Open(open.clone()))));
-        assert_eq!(dispatch(&cut, "desk", &|| ON, &open, "run", &json!({})), Err(STOPPED.into()));
+        assert_eq!(dispatch(&cut, "desk", "meimei", &|| ON, &open, "run", &json!({})), Err(STOPPED.into()));
     }
 
     #[test]
     fn links_are_web_only() {
         for url in ["file:///etc/passwd", "javascript:alert(1)", "ftp://example.com", "example.com", ""] {
-            let r = dispatch(&Fake, "desk", &|| ON, &OPEN, "open_url", &json!({"url": url}));
+            let r = dispatch(&Fake, "desk", "meimei", &|| ON, &OPEN, "open_url", &json!({"url": url}));
             assert_eq!(r, Err("open_url opens only http and https links.".into()), "{url}");
         }
-        let r = dispatch(&Fake, "desk", &|| ON, &OPEN, "open_url", &json!({"url": "HTTPS://example.com/a"}));
+        let r = dispatch(&Fake, "desk", "meimei", &|| ON, &OPEN, "open_url", &json!({"url": "HTTPS://example.com/a"}));
         assert!(r.is_ok());
     }
 }

@@ -14,7 +14,7 @@
         </service>
         <service android:name=".Listen" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keeps one connection to the user's own seimei server, which sends notifications over it, on phones without a push app" />
+                android:value="Keeps one connection to the user's own meimei server, which sends notifications over it, on phones without a push app" />
         </service>
         <receiver android:name=".Boot" android:exported="false">
             <intent-filter>

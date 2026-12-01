@@ -48,7 +48,7 @@ struct PhoneKey: DeviceKey {
     }
 
     /// The stored key; nil when there is none.
-    static func load() -> PhoneKey? {
+    static func load(brand: String = Brand.defaultName) -> PhoneKey? {
         guard let data = Keychain.load() else { return nil }
         guard SecureEnclave.isAvailable else {
             guard let key = try? P256.Signing.PrivateKey(rawRepresentation: data) else { return nil }
@@ -56,7 +56,7 @@ struct PhoneKey: DeviceKey {
         }
         // A fresh context for each load, so each login asks for Face ID again.
         let context = LAContext()
-        context.localizedReason = "Open meimei"
+        context.localizedReason = "Open \(brand)"
         let key = try? SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: data, authenticationContext: context)
         return key.map { PhoneKey(held: .enclave($0)) }
     }

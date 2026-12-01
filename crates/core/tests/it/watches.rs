@@ -808,20 +808,62 @@ async fn after_restart_wakes_on_next_start_and_keeps_newer_rules() {
     let got = std::mem::take(&mut *told.lock().unwrap());
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(
-        got[0].contains(&format!("watch {id1} fired: seimei restarted. The deploy started at 21:20 finished: deployed abc1234."))
+        got[0].contains(&format!("watch {id1} fired: meimei restarted. The deploy started at 21:20 finished: deployed abc1234."))
             && got[0].contains("Your note: confirm deploy")
-            && got[0].contains("Pinged the user \"deploy: seimei restarted."),
+            && got[0].contains("Pinged the user \"deploy: meimei restarted."),
         "{got:?}"
     );
     // Only r2 remains for the following restart.
     assert_eq!(w.rules().len(), 1);
     assert_eq!(w.rules()[0]["id"], id2);
 
-    // On a later plain restart (no deploy), r2 fires with just "seimei restarted.".
+    // On a later plain restart (no deploy), r2 fires with just "meimei restarted.".
     let n2 = w.fire_after_restart(started_at + 10.0, "");
     assert_eq!(n2, 1);
     let got2 = std::mem::take(&mut *told.lock().unwrap());
-    assert_eq!(got2, [format!("watch {id2} fired: seimei restarted.\nYour note: next restart")]);
+    assert_eq!(got2, [format!("watch {id2} fired: meimei restarted.\nYour note: next restart")]);
     assert!(w.rules().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn watches_use_configured_brand_in_rows_cards_and_restart_notes() {
+    let dir = std::env::temp_dir().join(format!("seimei-watch-brand-{}", seimei_core::util::uuid4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let told_c = told.clone();
+    let push = Push::with_brand(
+        Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap()),
+        None,
+        Fcm::new(dir.join("fcm.json")),
+        WebPush::new(dir.join("vapid.pem"), "x"),
+        Apns::new(dir.join("apns")),
+        "kuro",
+    );
+    let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| told_c.lock().unwrap().push(line.into())));
+
+    w.add(NewRule {
+        trigger: "time".into(),
+        target: "in 10m".into(),
+        note: "check build".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let r = w
+        .add(NewRule { trigger: "after_restart".into(), note: "verify".into(), hours: 1.0, ..Default::default() })
+        .unwrap();
+    let rows = w.rows();
+    assert_eq!(rows.iter().find(|x| x["group"] == "time").unwrap()["sub"], "kuro");
+
+    let checked = w
+        .check(&NewRule { trigger: "command_exits".into(), target: "echo hi".into(), note: "done".into(), ..Default::default() })
+        .unwrap();
+    let card = seimei_core::watches::card_for(&checked, "kuro").unwrap().unwrap();
+    assert!(card["detail"].as_str().unwrap().contains("wakes kuro with its exit code"));
+
+    let started_at = r["created"].as_f64().unwrap() + 1.0;
+    assert_eq!(w.fire_after_restart(started_at, ""), 1);
+    let got = std::mem::take(&mut *told.lock().unwrap());
+    assert!(got[0].contains("kuro restarted."), "{got:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

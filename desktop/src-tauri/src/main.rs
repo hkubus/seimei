@@ -67,6 +67,8 @@ pub struct Desktop {
     stopping: Mutex<Option<Instant>>,
     used: Mutex<Option<Instant>>,
     status: Mutex<String>,
+    /// User-facing brand name from the paired server's /api/hello (defaults to "meimei").
+    brand: Mutex<String>,
     /// What the pairing page says above its form: why the pairing ended, or why the server page isn't open.
     note: Mutex<String>,
     /// The open control socket's writer.
@@ -89,6 +91,23 @@ impl Desktop {
         self.session().map(|s| s.pairing.name.clone()).unwrap_or_else(host_name)
     }
 
+    pub fn brand(&self) -> String {
+        self.brand.lock().unwrap().clone()
+    }
+
+    fn set_brand(&self, raw: &str) {
+        let next = device::normalize_brand(Some(raw));
+        let mut cur = self.brand.lock().unwrap();
+        if *cur == next {
+            return;
+        }
+        *cur = next.clone();
+        drop(cur);
+        if let Some(w) = self.window() {
+            let _ = w.set_title(&next);
+        }
+    }
+
     fn switches(&self) -> link::Switches {
         let s = *self.settings.lock().unwrap();
         let blocked = self.blocked.lock().unwrap().is_some_and(|until| Instant::now() < until);
@@ -97,7 +116,7 @@ impl Desktop {
 
     /// Answers one op of the server on the link `open`; runs on a blocking thread.
     pub fn answer(&self, op: &str, args: &Value, open: &AtomicBool) -> Result<Value, String> {
-        let r = link::dispatch(&self.machine, &self.name(), &|| self.switches(), open, op, args);
+        let r = link::dispatch(&self.machine, &self.name(), &self.brand(), &|| self.switches(), open, op, args);
         if r.is_ok() && link::INPUT.contains(&op) {
             *self.used.lock().unwrap() = Some(Instant::now());
         }
@@ -122,7 +141,7 @@ impl Desktop {
         } else {
             "Input on this computer is blocked for a minute. The server isn't connected: it gets the stop if it connects within the minute."
         };
-        self.notify("meimei", body);
+        self.notify(&self.brand(), body);
     }
 
     /// A new control socket sends first a stop of the last minute that the server hasn't confirmed.
@@ -138,7 +157,7 @@ impl Desktop {
     pub fn halt(&self) {
         self.block();
         if self.stopping.lock().unwrap().take().is_some() {
-            self.notify("meimei", "The agent was stopped.");
+            self.notify(&self.brand(), "The agent was stopped.");
         }
     }
 
@@ -162,6 +181,9 @@ impl Desktop {
     }
 
     fn start(self: &Arc<Self>, pairing: Pairing, key: SigningKey) {
+        if let Some(b) = pairing.brand.as_deref() {
+            self.set_brand(b);
+        }
         let desk = Arc::downgrade(self);
         let on_login: device::OnLogin = Box::new(move |token, ended| {
             if let Some(desk) = desk.upgrade() {
@@ -173,8 +195,16 @@ impl Desktop {
         let link = async_runtime::spawn(link::serve(self.clone(), session.clone()));
         let push = async_runtime::spawn(notify::listen(self.clone(), session.clone()));
         let presence = async_runtime::spawn(self.clone().presence(session.clone()));
-        let fresh = async_runtime::spawn(self.clone().fresh(session));
-        *self.tasks.lock().unwrap() = vec![link, push, presence, fresh];
+        let fresh = async_runtime::spawn(self.clone().fresh(session.clone()));
+        let brand_sync = async_runtime::spawn(self.clone().refresh_brand(session));
+        *self.tasks.lock().unwrap() = vec![link, push, presence, fresh, brand_sync];
+    }
+
+    /// Refreshes the server's configured brand name from /api/hello after startup.
+    async fn refresh_brand(self: Arc<Self>, session: Arc<Session>) {
+        if let Ok(b) = session.server.hello().await {
+            self.set_brand(&b);
+        }
     }
 
     /// Reports window focus changes so the server delivers OS notifications while the window is unfocused.
@@ -213,6 +243,7 @@ impl Desktop {
         }
         self.link.lock().unwrap().take();
         device::forget(&self.dir);
+        self.set_brand(device::DEFAULT_BRAND);
         *self.note.lock().unwrap() = note.into();
         self.set_status(UNPAIRED);
         self.page.store(false, SeqCst);
@@ -241,11 +272,12 @@ impl Desktop {
         let name: String = name.trim().chars().take(60).collect();
         let name = if name.is_empty() { host_name() } else { name };
         let server = device::Server::new(&base);
-        server.hello().await?;
+        let brand = server.hello().await?;
         let key = device::new_key();
         let device = server.claim(code.trim(), &name, &key).await?;
-        let pairing = Pairing { server: base, device, name };
+        let pairing = Pairing { server: base, device, name, brand: Some(brand.clone()) };
         device::save(&self.dir, &pairing, &key)?;
+        self.set_brand(&brand);
         self.note.lock().unwrap().clear();
         self.start(pairing, key);
         self.open_page();
@@ -388,14 +420,14 @@ fn status(desk: State<'_, Arc<Desktop>>) -> Value {
     let session = desk.session();
     let server = session.as_ref().map(|s| s.pairing.server.clone());
     let note = desk.note.lock().unwrap().clone();
-    json!({"paired": session.is_some(), "server": server, "name": desk.name(), "note": note})
+    json!({"paired": session.is_some(), "server": server, "name": desk.name(), "brand": desk.brand(), "note": note})
 }
 
 fn window(app: &AppHandle, desk: &Arc<Desktop>, url: WebviewUrl, visible: bool) -> tauri::Result<()> {
     let server = |desk: &std::sync::Weak<Desktop>| desk.upgrade()?.session().map(|s| s.pairing.server.clone());
     let (nav, new, close) = (Arc::downgrade(desk), Arc::downgrade(desk), Arc::downgrade(desk));
     let w = WebviewWindowBuilder::new(app, "main", url)
-        .title("meimei")
+        .title(desk.brand())
         .inner_size(1100.0, 800.0)
         .min_inner_size(380.0, 480.0)
         .visible(visible)
@@ -433,12 +465,13 @@ fn window(app: &AppHandle, desk: &Arc<Desktop>, url: WebviewUrl, visible: bool) 
     Ok(())
 }
 
-/// The tray and its menu; returns the menu's first line, which says what the agent does.
-fn tray(app: &AppHandle, desk: &Arc<Desktop>) -> tauri::Result<MenuItem<Wry>> {
+/// The tray and its menu; returns the status and open items so their labels track status and brand.
+fn tray(app: &AppHandle, desk: &Arc<Desktop>) -> tauri::Result<(MenuItem<Wry>, MenuItem<Wry>)> {
     let s = *desk.settings.lock().unwrap();
     let at_login = app.autolaunch().is_enabled().unwrap_or(false);
-    let state = MenuItem::with_id(app, "state", "meimei", false, None::<&str>)?;
-    let open = MenuItem::with_id(app, "open", "Open meimei", true, None::<&str>)?;
+    let b = desk.brand();
+    let state = MenuItem::with_id(app, "state", &b, false, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", format!("Open {b}"), true, None::<&str>)?;
     let control = CheckMenuItem::with_id(app, "control", "Allow control", true, s.control, None::<&str>)?;
     let commands = CheckMenuItem::with_id(app, "commands", "Allow commands", true, s.commands, None::<&str>)?;
     let login = CheckMenuItem::with_id(app, "login", "Start at login", true, at_login, None::<&str>)?;
@@ -454,7 +487,7 @@ fn tray(app: &AppHandle, desk: &Arc<Desktop>) -> tauri::Result<MenuItem<Wry>> {
     let desk = desk.clone();
     TrayIconBuilder::with_id("main")
         .icon(icon)
-        .tooltip("meimei")
+        .tooltip(&b)
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "open" => desk.show(),
@@ -474,21 +507,27 @@ fn tray(app: &AppHandle, desk: &Arc<Desktop>) -> tauri::Result<MenuItem<Wry>> {
             _ => {}
         })
         .build(app)?;
-    Ok(state)
+    Ok((state, open))
 }
 
 /// Keeps the tray's tooltip and the menu's first line current: whether the agent used input in the last 10 s, else the link's status.
 /// Linux trays show no tooltip, so the menu line is the one that shows there.
-async fn indicate(desk: Arc<Desktop>, state: MenuItem<Wry>) {
+async fn indicate(desk: Arc<Desktop>, state: MenuItem<Wry>, open: MenuItem<Wry>) {
     let mut last = String::new();
+    let mut last_brand = String::new();
     loop {
+        let b = desk.brand();
+        if b != last_brand {
+            let _ = open.set_text(format!("Open {b}"));
+            last_brand = b.clone();
+        }
         let used = desk.used.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(10));
         let text = if desk.switches().blocked {
-            "meimei: input is blocked for a minute".to_string()
+            format!("{b}: input is blocked for a minute")
         } else if used {
-            "meimei: the agent is using this computer".to_string()
+            format!("{b}: the agent is using this computer")
         } else {
-            format!("meimei: {}", desk.status.lock().unwrap())
+            format!("{b}: {}", desk.status.lock().unwrap())
         };
         if text != last {
             let _ = state.set_text(&text);
@@ -506,6 +545,8 @@ fn setup(app: &mut tauri::App, hidden: bool) -> Result<(), Box<dyn std::error::E
     let dir = app.path().app_local_data_dir()?;
     fs::create_dir_all(&dir)?;
     let settings = fs::read(dir.join(SETTINGS)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let paired = device::load(&dir);
+    let initial_brand = device::normalize_brand(paired.as_ref().and_then(|(p, _)| p.brand.as_deref()));
     let desk = Arc::new(Desktop {
         app: app.handle().clone(),
         dir: dir.clone(),
@@ -516,6 +557,7 @@ fn setup(app: &mut tauri::App, hidden: bool) -> Result<(), Box<dyn std::error::E
         stopping: Mutex::new(None),
         used: Mutex::new(None),
         status: Mutex::new(UNPAIRED.into()),
+        brand: Mutex::new(initial_brand),
         note: Mutex::new(String::new()),
         link: Mutex::new(None),
         page: AtomicBool::new(false),
@@ -524,7 +566,6 @@ fn setup(app: &mut tauri::App, hidden: bool) -> Result<(), Box<dyn std::error::E
         machine: link::Local::new(app.handle().clone()),
     });
     app.manage(desk.clone());
-    let paired = device::load(&dir);
     let visible = !(hidden && paired.is_some());
     let url = if paired.is_some() {
         WebviewUrl::External(Url::parse("about:blank")?)
@@ -532,7 +573,7 @@ fn setup(app: &mut tauri::App, hidden: bool) -> Result<(), Box<dyn std::error::E
         WebviewUrl::App("index.html".into())
     };
     window(app.handle(), &desk, url, visible)?;
-    let state = tray(app.handle(), &desk)?;
+    let (state, open) = tray(app.handle(), &desk)?;
     let d = desk.clone();
     app.notification().on_action(move |a| {
         if a.action_id() == "tap" {
@@ -554,7 +595,7 @@ fn setup(app: &mut tauri::App, hidden: bool) -> Result<(), Box<dyn std::error::E
             desk.open_page();
         }
     }
-    async_runtime::spawn(indicate(desk, state));
+    async_runtime::spawn(indicate(desk, state, open));
     Ok(())
 }
 

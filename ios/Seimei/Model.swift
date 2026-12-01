@@ -50,6 +50,7 @@ final class Model {
     private(set) var phase: Phase
     private(set) var server: String
     private(set) var name: String
+    private(set) var brand: String
     private(set) var faceID: Bool
     private(set) var token: String?
     private(set) var busy = false
@@ -115,6 +116,7 @@ final class Model {
         self.device = device
         server = defaults.string(forKey: "server") ?? ""
         name = defaults.string(forKey: "name") ?? ""
+        brand = Brand.normalize(defaults.string(forKey: "brand"))
         faceID = defaults.object(forKey: "faceID") as? Bool ?? true
         themeId = defaults.string(forKey: "themeId") ?? "catppuccin"
         phase = device == nil ? .unpaired : .locked
@@ -181,21 +183,23 @@ final class Model {
         Task {
             let place = Server.shown(origin)
             let pairing = Pairing(api: Api(server: origin, session: http))
+            let serverBrand: String
             do {
-                try await pairing.hello()
+                serverBrand = try await pairing.hello()
             } catch {
                 busy = false
                 switch error as? ApiError {
                 case .wrongHost:
                     self.error =
-                        "\(place) is meimei, but its config.toml gives another address as origin. Use that one."
+                        "\(place) is \(brand), but its config.toml gives another address as origin. Use that one."
                 case .network:
                     self.error = "Couldn't reach \(place)"
                 default:
-                    self.error = "\(place) answers, but it isn't meimei"
+                    self.error = "\(place) answers, but it isn't \(brand)"
                 }
                 return
             }
+            setBrand(serverBrand)
             do {
                 let key = try PhoneKey.create(faceID: faceID)
                 let device = try await pairing.claim(code: code, name: name, key: key)
@@ -213,7 +217,7 @@ final class Model {
                 case nil:
                     self.error = "Couldn't make this iPhone's key: \(error.localizedDescription)"
                 default:
-                    self.error = "The server's answer made no sense. Is this meimei?"
+                    self.error = "The server's answer made no sense. Is this \(brand)?"
                 }
                 return
             }
@@ -226,7 +230,7 @@ final class Model {
     func unlock() {
         guard phase == .locked, !busy, let device else { return }
         guard UIApplication.shared.applicationState != .background else { return }
-        guard let key = PhoneKey.load() else {
+        guard let key = PhoneKey.load(brand: brand) else {
             forget(why: "This iPhone's key is gone. Pair it again with a new code.")
             return
         }
@@ -288,6 +292,7 @@ final class Model {
 
     private func forget(why: String?) {
         PhoneKey.delete()
+        setBrand(nil)
         remember(server: server, device: nil, name: name, faceID: faceID)
         token = nil
         pendingAnswers = []
@@ -312,6 +317,14 @@ final class Model {
         defaults.set(device, forKey: "device")
         defaults.set(name, forKey: "name")
         defaults.set(faceID, forKey: "faceID")
+    }
+
+    private func setBrand(_ raw: String?) {
+        let next = Brand.normalize(raw)
+        if next != brand {
+            brand = next
+        }
+        UserDefaults.standard.set(next, forKey: "brand")
     }
 
     // MARK: - Live SSE Stream & History
@@ -366,6 +379,7 @@ final class Model {
 
     private func loadHistory() async throws {
         let r = try await api.get("api/history?limit=200")
+        if let serverBrand = r["name"] as? String { setBrand(serverBrand) }
         let evs = (r["events"] as? [[String: Any]]) ?? []
         rawEvents = evs
         lastEventId = jsonInt64(r, "last")
@@ -616,7 +630,7 @@ final class Model {
 
     func downloadExport() async throws -> URL {
         let (data, response) = try await api.bytes("api/export")
-        let suggested = response.suggestedFilename ?? "meimei-export.jsonl.gz"
+        let suggested = response.suggestedFilename ?? "\(Brand.slug(brand))-export.jsonl.gz"
         let url = URL.temporaryDirectory.appendingPathComponent(suggested)
         try data.write(to: url, options: .atomic)
         return url

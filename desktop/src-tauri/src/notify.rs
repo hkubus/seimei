@@ -12,7 +12,7 @@ use crate::Desktop;
 use crate::device::{self, Error, Session, Socket};
 
 /// The title and body of a push, or None for one that only takes another back or has nothing to show.
-pub fn note(frame: &str) -> Option<(String, String)> {
+pub fn note(frame: &str, brand: &str) -> Option<(String, String)> {
     let v: Value = serde_json::from_str(frame).ok()?;
     let field = |k: &str| v[k].as_str().unwrap_or_default().trim().to_string();
     if field("cancel") == "1" {
@@ -22,7 +22,7 @@ pub fn note(frame: &str) -> Option<(String, String)> {
     if title.is_empty() && body.is_empty() {
         return None;
     }
-    Some((if title.is_empty() { "meimei".into() } else { title }, body))
+    Some((if title.is_empty() { brand.into() } else { title }, body))
 }
 
 /// Keeps the push socket open while the pairing lasts. The server holds pushes while the page is open in the window.
@@ -58,7 +58,7 @@ async fn read(desk: &Desktop, mut ws: Socket) {
     loop {
         match timeout(Duration::from_secs(120), ws.next()).await {
             Ok(Some(Ok(Message::Text(t)))) => {
-                if let Some((title, body)) = note(&t) {
+                if let Some((title, body)) = note(&t, &desk.brand()) {
                     desk.notify(&title, &body);
                 }
             }
@@ -75,10 +75,17 @@ mod tests {
     #[test]
     fn notes() {
         let card = r#"{"kind": "approval", "tag": "approval:a1", "title": "Run a command", "body": "ls", "aid": "a1"}"#;
-        assert_eq!(note(card), Some(("Run a command".into(), "ls".into())));
-        assert_eq!(note(r#"{"kind": "approval", "tag": "approval:a1", "cancel": "1"}"#), None);
-        assert_eq!(note(r#"{"tag": "quiet", "title": "", "body": "done"}"#), Some(("meimei".into(), "done".into())));
-        assert_eq!(note(r#"{"kind": "adb", "tag": "adb", "id": "3"}"#), None);
-        assert_eq!(note("not json"), None);
+        assert_eq!(note(card, "meimei"), Some(("Run a command".into(), "ls".into())));
+        assert_eq!(note(r#"{"kind": "approval", "tag": "approval:a1", "cancel": "1"}"#, "meimei"), None);
+        assert_eq!(
+            note(r#"{"tag": "quiet", "title": "", "body": "done"}"#, "meimei"),
+            Some(("meimei".into(), "done".into()))
+        );
+        assert_eq!(
+            note(r#"{"tag": "quiet", "title": "", "body": "done"}"#, "kuro"),
+            Some(("kuro".into(), "done".into()))
+        );
+        assert_eq!(note(r#"{"kind": "adb", "tag": "adb", "id": "3"}"#, "meimei"), None);
+        assert_eq!(note("not json", "meimei"), None);
     }
 }

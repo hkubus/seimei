@@ -20,6 +20,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 /// The server checks the signature over these bytes followed by the nonce.
 pub const LOGIN: &[u8] = b"seimei device login\n";
 pub const AGENT: &str = concat!("seimei-desktop/", env!("CARGO_PKG_VERSION"));
+pub const DEFAULT_BRAND: &str = "meimei";
 const PAIRING: &str = "seimei.json";
 const KEY: &str = "device.pem";
 /// A device session ends after 12 h with no refresh: log in again an hour before.
@@ -28,11 +29,19 @@ const SESSION: Duration = Duration::from_secs(12 * 3600);
 
 pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+pub fn normalize_brand(raw: Option<&str>) -> String {
+    let clean: String = raw.unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+    let trimmed: String = clean.trim().chars().take(60).collect();
+    if trimmed.is_empty() { DEFAULT_BRAND.into() } else { trimmed }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pairing {
     pub server: String,
     pub device: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -185,10 +194,10 @@ impl Server {
         Err(Error::Status(code, error.unwrap_or_else(|| text.trim().chars().take(200).collect())))
     }
 
-    pub async fn hello(&self) -> Result<(), String> {
-        let not = || format!("{} isn't a meimei server.", self.base);
+    pub async fn hello(&self) -> Result<String, String> {
+        let not = || format!("{} isn't a {DEFAULT_BRAND} server.", self.base);
         match self.send("api/hello", None, None).await {
-            Ok(v) if v.get("seimei").is_some() => Ok(()),
+            Ok(v) if v.get("seimei").is_some() => Ok(normalize_brand(v["name"].as_str())),
             Err(e @ Error::Status(421, _)) => Err(e.to_string()),
             Ok(_) | Err(Error::Status(..)) => Err(not()),
             Err(e) => Err(e.to_string()),
@@ -373,11 +382,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("seimei-desktop-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let key = new_key();
-        let pairing = Pairing { server: "https://h.example".into(), device: "d1".into(), name: "desk".into() };
+        let pairing = Pairing {
+            server: "https://h.example".into(),
+            device: "d1".into(),
+            name: "desk".into(),
+            brand: Some("kuro".into()),
+        };
         save(&dir, &pairing, &key).unwrap();
         let (back, back_key) = load(&dir).unwrap();
         assert_eq!(back, pairing);
         assert_eq!(public_key(&back_key), public_key(&key));
+        // Older seimei.json files without a brand field still deserialize cleanly.
+        let legacy: Pairing = serde_json::from_str(r#"{"server":"https://h.example","device":"d1","name":"desk"}"#).unwrap();
+        assert_eq!(legacy.brand, None);
+        assert_eq!(normalize_brand(legacy.brand.as_deref()), "meimei");
+        assert_eq!(normalize_brand(Some("  kuro \n")), "kuro");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -73,7 +73,7 @@ fn export_hides_secrets_and_denied_files() {
     assert_eq!(status, 200, "{head}");
     let head = head.to_lowercase();
     assert!(head.contains("content-type: application/gzip"), "{head}");
-    assert!(head.contains("attachment; filename=\"seimei-export-"), "{head}");
+    assert!(head.contains("attachment; filename=\"meimei-export-"), "{head}");
     let body = if head.contains("transfer-encoding: chunked") { unchunk(&body) } else { body };
     let mut text = String::new();
     flate2::read::GzDecoder::new(&body[..]).read_to_string(&mut text).unwrap();

@@ -212,13 +212,17 @@ fn webhook_check(r: &NewRule) -> Result<&'static str, String> {
 /// The card a checked rule needs before it is added: one that runs a shell command or opens a webhook; None for the rest.
 /// It shows the command first and whole, then its ping and its note; Err when the card cannot show all of it.
 pub fn card(rule: &Value) -> Result<Option<Value>, String> {
+    card_for(rule, crate::brand::DEFAULT)
+}
+
+pub fn card_for(rule: &Value, brand: &str) -> Result<Option<Value>, String> {
     let trigger = as_text(&rule["trigger"]);
     let target = as_text(&rule["target"]);
     let mut says = vec![];
     let ask = match trigger.as_str() {
         "command_exits" => {
             says.push(format!(
-                "It runs `{target}` once, on the server as you, niced and apart from every session, and wakes seimei with its exit code and last lines."
+                "It runs `{target}` once, on the server as you, niced and apart from every session, and wakes {brand} with its exit code and last lines."
             ));
             "run a command once"
         }
@@ -774,10 +778,11 @@ impl Watches {
             }
             taken
         };
+        let brand = self.push.brand();
         let what = if deploy.is_empty() {
-            "seimei restarted.".to_string()
+            format!("{brand} restarted.")
         } else {
-            format!("seimei restarted. {deploy}")
+            format!("{brand} restarted. {deploy}")
         };
         for r in &taken {
             self.woke(r, &as_text(&r["target"]), &what, &what, "");
@@ -817,8 +822,9 @@ impl Watches {
             let by = by.strip_prefix("shikigami ").unwrap_or(&by).to_string();
             let or = |a: &str, b: String| if a.is_empty() { b } else { a.to_string() };
             let any = |what: &str| if target == "*" { format!("any {what}") } else { target.clone() };
+            let brand = self.push.brand();
             let (group, head, sub, at) = match trigger.as_str() {
-                "time" => ("time", or(&note, or(&title, format!("at {target}"))), or(&by, "seimei".into()), &r["due"]),
+                "time" => ("time", or(&note, or(&title, format!("at {target}"))), or(&by, brand.into()), &r["due"]),
                 "command_exits" => ("exits", crate::workers::first_line(&target, 120), note.clone(), &r["started"]),
                 "webhook" => {
                     let sub = format!("/hooks/{} by {}", as_text(&r["id"]), as_text(&r["auth"]));
@@ -830,7 +836,7 @@ impl Watches {
                     (
                         "reboot",
                         head,
-                        if by.is_empty() { "seimei".into() } else { format!("left by {by}") },
+                        if by.is_empty() { brand.into() } else { format!("left by {by}") },
                         &r["created"],
                     )
                 }
