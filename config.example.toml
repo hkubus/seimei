@@ -81,6 +81,7 @@ enabled = []
 # fingerprint = "AB:CD:...:EF"   # the SHA-256 fingerprint of its self-signed certificate (pvenode cert info)
 # ca_file = "~/.config/seimei/proxmox-ca.pem"   # or the CA that signed its certificate for the url's host
 # own = [101]   # the guests seimei runs on, never powered from here, nor any guest tagged seimei; [] for none. Unset, nothing is powered
+# confirm = true   # wait for a card before power actions and snapshots; set false for unattended operation (own and templates are still refused)
 
 # [plugins.pbs]
 # url = "https://pbs.example.lan:8007"   # Proxmox Backup Server's address; the plugin stays off without it

@@ -48,7 +48,7 @@ The built-in plugins raise cards for actions the user should see first.
 - **browser:** the first action or navigation in a tab the user opened, once per tab and site, and closing a tab the user opened.
 - **computer:** every command it runs on a computer, and reading a computer's clipboard.
 - **homeassistant:** any service on locks, the alarm, covers or scenes, and anything that reaches one of them or an entity in `access`. Also remote commands, scripts, automations, notifications, Home Assistant itself and any service that is not everyday device control. [Home Assistant](#home-assistant) has the full list.
-- **proxmox:** every power action (start, reboot, shutdown and stop) and every snapshot. It never powers the guests seimei runs on, nor templates.
+- **proxmox:** every power action (start, reboot, shutdown and stop) and every snapshot, unless `confirm = false`. It never powers the guests seimei runs on, nor templates.
 - **pbs:** every verify, every garbage collection and every deleted backup. It never deletes a protected backup.
 - **uptimekuma:** every added, changed, paused, resumed and deleted monitor, and every status page change.
 - **t3code:** responding to a pending user question in a T3 Code thread.
@@ -276,6 +276,7 @@ fingerprint = "AB:CD:...:EF"
 own = [101]
 # token_file = "~/.config/seimei/proxmox-token"
 # ca_file = "~/.config/seimei/proxmox-ca.pem"
+# confirm = true
 ```
 
 `own` lists the guests seimei runs on, so that it never powers itself off with nothing left to start it again. Until `own` is set, `proxmox_power` refuses every guest, so set it to `[]` when seimei runs on none of them. Snapshots work without it.
@@ -300,7 +301,7 @@ Proxmox ships a self-signed certificate. Put its SHA-256 fingerprint in `fingerp
 - `proxmox_power` starts, reboots, shuts down or stops a guest, and waits up to 3 minutes for Proxmox's task. `proxmox_snapshot` takes a snapshot.
 - `proxmox_restarted` and `proxmox_stopped` are watch triggers. The first fires once per boot of a node, for 24 hours after it. The second fires when a guest that starts on boot is stopped and its last task was not a stop or shutdown, once its node is up 10 minutes. Guests that Proxmox's high availability manages, and templates, are left out. The watch reads Proxmox at most every two minutes, and keeps what it told in `proxmox-watch.json` in seimei's state folder.
 
-Every power action and every snapshot waits for the user's card, which names the action, the guest and its node. The plugin reads the guest again after the card. It refuses when the guest became one seimei runs on or a template, when its id now names another guest, or when it moved to another node. It never powers the guests seimei runs on: those in `own`, and any guest tagged `seimei` in any case. A snapshot of one of them gets a card like any other. Templates are never powered or snapshotted. When an action was sent but its task can't be read, the result says it was sent, so the agent does not ask again.
+By default every power action and every snapshot waits for the user's card, which names the action, the guest and its node. Set `confirm = false` to run power actions and snapshots without a card. The plugin reads the guest again after the card. It refuses when the guest became one seimei runs on or a template, when its id now names another guest, or when it moved to another node. Even with `confirm = false`, it never powers the guests seimei runs on: those in `own`, and any guest tagged `seimei` in any case. A snapshot of one of them works like any other. Templates are never powered or snapshotted. When an action was sent but its task can't be read, the result says it was sent, so the agent does not ask again.
 
 Guest names, tags, notes and task statuses come from the guests and whoever runs them. The tools that show them mark the result untrusted, as the browser plugin marks a page.
 

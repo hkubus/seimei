@@ -1,5 +1,5 @@
 //! The Proxmox plugin: the host's VMs and containers over Proxmox VE's API.
-//! Reading runs at once; every power action and snapshot waits for the user's card, and the guests seimei runs on are never powered.
+//! Reading runs at once; power actions and snapshots wait for the user's card by default, and the guests seimei runs on are never powered.
 
 pub mod pinned;
 
@@ -180,6 +180,8 @@ pub struct Pve {
     node: String,
     /// The guests seimei runs on: never powered from here. None: not set, so nothing is powered.
     own: Option<Vec<i64>>,
+    /// Whether power actions and snapshots wait for the user's card.
+    confirm: bool,
     /// How long a look reads.
     watch_for: Duration,
     /// When the watch last read Proxmox.
@@ -221,7 +223,18 @@ impl Builtin for Pve {
                 )
             }
         };
-        Some(PROMPT.replace("{url}", &self.api.shown()).replace("{node}", &self.node).replace("{own}", &own))
+        let confirm = if self.confirm {
+            "Every power action (start, reboot, shutdown, stop) and every snapshot waits for the user's card."
+        } else {
+            "Power actions (start, reboot, shutdown, stop) and snapshots run without a card."
+        };
+        Some(
+            PROMPT
+                .replace("{url}", &self.api.shown())
+                .replace("{node}", &self.node)
+                .replace("{confirm}", confirm)
+                .replace("{own}", &own),
+        )
     }
 
     fn triggers(&self) -> &'static [(&'static str, &'static str)] {
@@ -251,7 +264,7 @@ impl Builtin for Pve {
 }
 
 impl Pve {
-    /// From [plugins.proxmox]: url, node, token_id, token_file, fingerprint, ca_file and own.
+    /// From [plugins.proxmox]: url, node, token_id, token_file, fingerprint, ca_file, own and confirm.
     pub fn new(cfg: &toml::Table) -> Result<Pve, String> {
         let node = cfg.get("node").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if node.is_empty() || !node.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
@@ -273,7 +286,11 @@ impl Pve {
                 Some(own)
             }
         };
-        Ok(Pve { api, node, own, watch_for: WATCH_FOR, looked: Mutex::new(0.0), quiet: Mutex::default() })
+        let confirm = match cfg.get("confirm") {
+            None => true,
+            Some(v) => v.as_bool().ok_or("confirm is true or false")?,
+        };
+        Ok(Pve { api, node, own, confirm, watch_for: WATCH_FOR, looked: Mutex::new(0.0), quiet: Mutex::default() })
     }
 
     /// The same, with a look that reads for `d`: for tests of a slow Proxmox.
@@ -466,8 +483,12 @@ impl Pve {
             return Err("Powering guests is off until own in [plugins.proxmox] names the guests seimei runs on, or is [] for none. Ask the user to set it.".into());
         }
         let r = self.may(id, done).await?;
-        Pve::ask(session, format!("{verb} {}", named(&r)), why.into()).await?;
-        let r = self.again(&r, done).await?;
+        let r = if self.confirm {
+            Pve::ask(session, format!("{verb} {}", named(&r)), why.into()).await?;
+            self.again(&r, done).await?
+        } else {
+            r
+        };
         let upid = as_text(&self.api.post(&format!("{}/status/{name}", Pve::path(&r)), &[]).await?);
         let sent = |e: String| {
             format!("{did} {} was sent, but how it went could not be read: {e}. proxmox_tasks shows it.", label(&r))
@@ -498,9 +519,14 @@ impl Pve {
             return Err("description is at most 200 characters".into());
         }
         let r = self.may(id, "snapshotted").await?;
-        let why = "A snapshot stays until someone deletes it, and it fills the storage.";
-        Pve::ask(session, format!("snapshot {} as {name}", named(&r)), format!("{why}\ndescription: {about}")).await?;
-        let r = self.again(&r, "snapshotted").await?;
+        let r = if self.confirm {
+            let why = "A snapshot stays until someone deletes it, and it fills the storage.";
+            Pve::ask(session, format!("snapshot {} as {name}", named(&r)), format!("{why}\ndescription: {about}"))
+                .await?;
+            self.again(&r, "snapshotted").await?
+        } else {
+            r
+        };
         let form = [("snapname", name.clone()), ("description", about)];
         let upid = as_text(&self.api.post(&format!("{}/snapshot", Pve::path(&r)), &form).await?);
         let label = label(&r);
@@ -633,5 +659,45 @@ impl Pve {
         let tasks = self.api.call("GET", &path, &[], WATCH_WAIT).await.ok()?;
         let last = &tasks[0];
         Some(STOPS.contains(&last["type"].as_str().unwrap_or("")) && last["status"] == "OK")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(extra: &str) -> (std::path::PathBuf, toml::Table) {
+        let dir = std::env::temp_dir().join(format!(
+            "seimei-proxmox-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = dir.join("token");
+        std::fs::write(&token, "s3cret\n").unwrap();
+        let raw = format!(
+            "url = \"https://10.0.0.2:8006\"\nnode = \"pve\"\ntoken_id = \"seimei@pve!seimei\"\ntoken_file = \"{}\"\n{extra}",
+            token.display()
+        );
+        (dir, raw.parse().unwrap())
+    }
+
+    #[test]
+    fn confirm_defaults_to_true_and_parses_false() {
+        let (dir, cfg) = table("");
+        assert!(Pve::new(&cfg).unwrap().confirm);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, cfg) = table("confirm = true");
+        assert!(Pve::new(&cfg).unwrap().confirm);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, cfg) = table("confirm = false");
+        assert!(!Pve::new(&cfg).unwrap().confirm);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, cfg) = table("confirm = \"false\"");
+        assert_eq!(Pve::new(&cfg).err().unwrap(), "confirm is true or false");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

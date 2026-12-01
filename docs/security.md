@@ -63,7 +63,7 @@ Some tools of seimei's ask the user themselves, whatever the permission mode. A 
 - The computer plugin runs a command on another computer only after the user's card, every time.
 - The computer plugin reads another computer's clipboard only after the user's card, once per call.
 - The homeassistant plugin calls a service on a lock, the alarm, a cover or a scene only after the user's card, and the same goes for anything that reaches one of them or an entity in `access`. Remote commands, scripts, automations, notifications, Home Assistant itself and services that are not everyday device control get a card too. [plugins.md](plugins.md#home-assistant) lists every case.
-- The proxmox plugin starts, reboots, shuts down or stops a guest, or takes a snapshot, only after the user's card. It never powers the guests seimei runs on, those in `own` or tagged `seimei`.
+- The proxmox plugin starts, reboots, shuts down or stops a guest, or takes a snapshot, only after the user's card, unless `[plugins.proxmox] confirm = false`. It never powers the guests seimei runs on, those in `own` or tagged `seimei`.
 - The pbs plugin verifies backups, collects garbage or deletes a backup only after the user's card. It never deletes a protected backup.
 - The uptimekuma plugin adds, changes, pauses, resumes or deletes a monitor, or changes a status page, only after the user's card.
 

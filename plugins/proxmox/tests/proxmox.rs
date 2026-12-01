@@ -560,6 +560,84 @@ async fn a_snapshot_waits_for_its_card_even_of_seimei_s_own_guest() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn confirm_false_skips_cards_but_keeps_own_and_template_refusals() {
+    let (c, k) = self_signed();
+    let fake = start(&c, &k);
+    let dir = scratch("proxmox-no-confirm");
+    let url = format!("https://127.0.0.1:{}", fake.port);
+    let pin = format!("fingerprint = \"{}\"", fingerprint(&c.to_der().unwrap()));
+
+    // Default (omitted) prompt mentions cards; confirm = false prompt says no card.
+    let default_pve = (PLUGIN.make)(&config(&dir, &url, &format!("{pin}\nown = [130]")), &dir).unwrap();
+    assert!(
+        default_pve.prompt("").unwrap().contains("waits for the user's card."),
+        "{}",
+        default_pve.prompt("").unwrap()
+    );
+
+    let pve = (PLUGIN.make)(&config(&dir, &url, &format!("{pin}\nown = [130]\nconfirm = false")), &dir).unwrap();
+    assert!(pve.prompt("").unwrap().contains("run without a card."), "{}", pve.prompt("").unwrap());
+
+    // User would deny any card; with confirm = false, power and snapshot proceed without asking.
+    let user = User::answers("denied");
+    let (t, err) = said(&pve.call("proxmox_power", &json!({"vmid": 105, "action": "reboot"}), &user).await);
+    assert_eq!((t.as_str(), err), ("Reboot CT 105 (jellyfin): done. It is running now.", false));
+    let (t, err) = said(&pve.call("proxmox_snapshot", &json!({"vmid": 105, "name": "auto"}), &user).await);
+    assert_eq!((t.as_str(), err), ("Took snapshot auto of CT 105 (jellyfin).", false));
+    // Snapshots of seimei's own guest still work without a card.
+    let (t, err) = said(&pve.call("proxmox_snapshot", &json!({"vmid": 125, "name": "auto_own"}), &user).await);
+    assert_eq!((t.as_str(), err), ("Took snapshot auto_own of CT 125 (seimei-brain).", false));
+    assert!(user.cards().is_empty(), "no cards were raised");
+    assert_eq!(
+        fake.paths("POST"),
+        ["/nodes/pve/lxc/105/status/reboot", "/nodes/pve/lxc/105/snapshot", "/nodes/pve/lxc/125/snapshot"]
+    );
+
+    // Own guests (by own list or seimei tag) and templates are still refused without asking or calling POST.
+    fake.clear();
+    for (tool, args, want) in [
+        (
+            "proxmox_power",
+            json!({"vmid": 130, "action": "shutdown"}),
+            "VM 130 (agent) is a guest seimei runs on (in [plugins.proxmox] own): it is not powered from here. Ask the user to do it.",
+        ),
+        (
+            "proxmox_power",
+            json!({"vmid": 125, "action": "stop"}),
+            "CT 125 (seimei-brain) is a guest seimei runs on (tagged seimei): it is not powered from here. Ask the user to do it.",
+        ),
+        (
+            "proxmox_power",
+            json!({"vmid": 900, "action": "start"}),
+            "CT 900 (debian-template) is a template; it can't be started.",
+        ),
+        (
+            "proxmox_snapshot",
+            json!({"vmid": 900, "name": "auto_tpl"}),
+            "CT 900 (debian-template) is a template; it can't be snapshotted.",
+        ),
+    ] {
+        let (t, err) = said(&pve.call(tool, &args, &user).await);
+        assert!(err, "{tool} {args}: {t}");
+        assert_eq!(t, want, "{tool} {args}");
+    }
+    assert!(user.cards().is_empty());
+    assert!(fake.paths("POST").is_empty());
+
+    // Unset own still blocks powering even when confirm = false.
+    let unset = (PLUGIN.make)(&config(&dir, &url, &format!("{pin}\nconfirm = false")), &dir).unwrap();
+    let (t, err) = said(&unset.call("proxmox_power", &json!({"vmid": 105, "action": "start"}), &user).await);
+    assert!(err);
+    assert_eq!(
+        t,
+        "Powering guests is off until own in [plugins.proxmox] names the guests seimei runs on, or is [] for none. Ask the user to set it."
+    );
+    assert!(user.cards().is_empty());
+    assert!(fake.paths("POST").is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_certificate_is_checked_before_the_token_goes_out() {
     let (c, k) = self_signed();
     let fake = start(&c, &k);
@@ -703,6 +781,8 @@ fn config_names_what_is_missing() {
         "its fingerprint is not a SHA-256 fingerprint like AB:CD:...:EF"
     );
     assert_eq!(make(&with(&format!("{url}\nown = [\"brain\"]"))), "own: \"brain\" is not a guest's id like 105");
+    assert_eq!(make(&with(&format!("{url}\nconfirm = \"false\""))), "confirm is true or false");
+    assert!(make(&with(&format!("{url}\nconfirm = false"))).is_empty());
     std::fs::write(dir.join("ca.pem"), "not a certificate").unwrap();
     let ca = make(&with(&format!("{url}\nca_file = \"{}\"", dir.join("ca.pem").display())));
     assert!(ca.starts_with(&format!("ca_file {}", dir.join("ca.pem").display())), "{ca}");

@@ -74,7 +74,7 @@
     "anthropic/alwaysLoad": true
    },
    "name": "proxmox_power",
-   "description": "Start, reboot, shut down (clean) or stop (hard power-off) a guest, and wait up to 3 minutes until Proxmox is done. Every power action waits for the user's card. The guests seimei runs on are never powered from here, nor are templates. A container's new features or config take effect only after a reboot from here; a reboot inside it does not restart the container.",
+   "description": "Start, reboot, shut down (clean) or stop (hard power-off) a guest, and wait up to 3 minutes until Proxmox is done. Every power action waits for the user's card unless [plugins.proxmox] confirm is false. The guests seimei runs on are never powered from here, nor are templates. A container's new features or config take effect only after a reboot from here; a reboot inside it does not restart the container.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -101,7 +101,7 @@
   },
   {
    "name": "proxmox_snapshot",
-   "description": "Take a snapshot of a guest, e.g. before a risky change to it. It waits for the user's card: a snapshot stays until someone deletes it, and it fills the storage. Templates can't be snapshotted.",
+   "description": "Take a snapshot of a guest, e.g. before a risky change to it. It waits for the user's card unless [plugins.proxmox] confirm is false: a snapshot stays until someone deletes it, and it fills the storage. Templates can't be snapshotted.",
    "inputSchema": {
     "type": "object",
     "properties": {

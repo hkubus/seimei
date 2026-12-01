@@ -41,6 +41,7 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `fingerprint` | none | the SHA-256 fingerprint of its certificate |
 | | `ca_file` | none | a PEM file of certificates to trust for it |
 | | `own` | `[]` | the ids of the guests seimei runs on, never powered |
+| | `confirm` | `true` | wait for a card before power actions and snapshots |
 | `[plugins.pbs]` | `url` | none | Proxmox Backup Server's `https://` address |
 | | `token_id` | none | the API token's id, such as `seimei@pbs!seimei` |
 | | `token_file` | `~/.config/seimei/pbs-token` | the API token's secret |
