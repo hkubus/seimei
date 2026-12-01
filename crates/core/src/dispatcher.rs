@@ -179,8 +179,35 @@ mod tests {
     struct MockHarness {
         sent: Vec<String>,
         interrupted: usize,
+        compacted: usize,
+        context: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
+        post_compact_context: Option<i64>,
+        auto_finish_compact: bool,
         rx: tokio::sync::mpsc::UnboundedReceiver<super::Ev>,
         tx: tokio::sync::mpsc::UnboundedSender<super::Ev>,
+    }
+
+    impl MockHarness {
+        fn new(
+            context: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
+            post_compact_context: Option<i64>,
+            auto_finish_compact: bool,
+        ) -> (Self, tokio::sync::mpsc::UnboundedSender<super::Ev>) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            (
+                Self {
+                    sent: vec![],
+                    interrupted: 0,
+                    compacted: 0,
+                    context,
+                    post_compact_context,
+                    auto_finish_compact,
+                    rx,
+                    tx: tx.clone(),
+                },
+                tx,
+            )
+        }
     }
 
     impl super::Harness for MockHarness {
@@ -206,20 +233,32 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
         fn compact(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
+            self.compacted += 1;
+            if self.auto_finish_compact {
+                if let Some(after) = self.post_compact_context {
+                    *self.context.lock().unwrap() = Some(after);
+                }
+                let _ = self.tx.send(super::Ev::Step);
+                let _ = self.tx.send(super::Ev::Compacted);
+                let _ = self.tx.send(super::Ev::End(None));
+            }
             Box::pin(async { Ok(()) })
         }
         fn context_used(&mut self) -> crate::harness::Fut<'_, Result<i64, String>> {
-            Box::pin(async { Ok(0) })
+            let used = self.context.lock().unwrap().unwrap_or(0);
+            Box::pin(async move { Ok(used) })
+        }
+        fn turn_context_used(&self) -> Option<i64> {
+            *self.context.lock().unwrap()
         }
         fn close(&mut self) -> crate::harness::Fut<'_, ()> {
             Box::pin(async {})
         }
     }
 
-    #[tokio::test]
-    async fn interrupt_clears_pending_messages_online_and_offline() {
+    fn test_turns(cfg_toml: &str) -> (std::path::PathBuf, std::sync::Arc<crate::events::EventLog>, super::Turns) {
         use std::sync::{Arc, Mutex};
-        let dir = std::env::temp_dir().join(format!("seimei-disp-stop-{}", crate::util::uuid4()));
+        let dir = std::env::temp_dir().join(format!("seimei-disp-test-{}", crate::util::uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
         let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
         let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
@@ -261,23 +300,34 @@ mod tests {
             ask: false,
             offer: Default::default(),
         });
-        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
+        let cfg = super::Config::new(&cfg_toml.parse().unwrap(), "default", "test", false);
         let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
-        let mut t = super::Turns::new(d.clone());
+        (dir, events, super::Turns::new(d))
+    }
+
+    #[tokio::test]
+    async fn interrupt_clears_pending_messages_online_and_offline() {
+        let (dir, events, mut t) = test_turns("");
 
         // Offline: a queued message sets busy, and Interrupt drops pending and clears busy.
-        t.offline(super::Cmd::Deliver { text: "queued offline".into(), images: vec![], src: Some(super::Source::User(1)) });
+        t.offline(super::Cmd::Deliver {
+            text: "queued offline".into(),
+            images: vec![],
+            src: Some(super::Source::User(1)),
+        });
         assert!(t.busy && !t.pending.is_empty());
         t.offline(super::Cmd::Interrupt);
         assert!(!t.busy && t.pending.is_empty() && t.inputs.is_empty());
 
         // Online: Interrupt clears any queued pending item and settles the cancelled turn as Stopped.
-        let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut h = MockHarness { sent: vec![], interrupted: 0, rx: ev_rx, tx: ev_tx };
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, _ev_tx) = MockHarness::new(ctx, None, false);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         t.set(Some(true), Some(false));
         let (close_tx, close_rx) = tokio::sync::oneshot::channel();
-        cmd_tx.send(super::Cmd::Deliver { text: "run".into(), images: vec![], src: Some(super::Source::User(2)) }).unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "run".into(), images: vec![], src: Some(super::Source::User(2)) })
+            .unwrap();
         cmd_tx.send(super::Cmd::Interrupt).unwrap();
         let handle = tokio::spawn(async move {
             let _ = t.session(&mut h, &mut cmd_rx).await;
@@ -292,6 +342,198 @@ mod tests {
         assert_eq!(interrupted, 1);
         assert!(events.after(0).iter().any(|e| e["type"] == "system" && e["text"] == "Stopped"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn window_compact_triggers_at_threshold_and_skips_below() {
+        let (dir, events, mut t) = test_turns("compact_window = 200000");
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(Some(199_999)));
+        let (mut h, ev_tx) = MockHarness::new(ctx.clone(), Some(0), true);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+            (h.compacted, t.busy, t.compacting)
+        });
+
+        // Turn below threshold must not trigger compaction.
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "t1".into(), images: vec![], src: Some(super::Source::User(1)) })
+            .unwrap();
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // Turn reaching compact_window triggers one compaction, then resets to 0 without looping.
+        *ctx.lock().unwrap() = Some(200_000);
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "t2".into(), images: vec![], src: Some(super::Source::User(2)) })
+            .unwrap();
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // Subsequent turn below threshold does not compact.
+        *ctx.lock().unwrap() = Some(50_000);
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "t3".into(), images: vec![], src: Some(super::Source::User(3)) })
+            .unwrap();
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // Later turn reaching compact_window again compacts a second time.
+        *ctx.lock().unwrap() = Some(210_000);
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "t4".into(), images: vec![], src: Some(super::Source::User(4)) })
+            .unwrap();
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        let (compacted, busy, compacting) = handle.await.unwrap();
+        assert_eq!(compacted, 2);
+        assert!(!busy && !compacting);
+        let evs = events.after(0);
+        assert_eq!(
+            evs.iter().filter(|e| e["type"] == "system" && e["text"] == "Older context was compacted").count(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn window_compact_guards_against_loops_and_failed_turns() {
+        let (dir, _events, mut t) = test_turns("compact_window = 200000");
+        // Compaction leaves context still above compact_window: must not loop.
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(Some(220_000)));
+        let (mut h, ev_tx) = MockHarness::new(ctx.clone(), Some(220_000), true);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+            h.compacted
+        });
+
+        // Failed turn above threshold must not trigger compaction.
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "fail".into(), images: vec![], src: Some(super::Source::User(1)) })
+            .unwrap();
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::End(Some("error".into()))).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // Clean turn at 220k triggers compaction once; post-compaction 220k must not loop.
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "t1".into(), images: vec![], src: Some(super::Source::User(2)) })
+            .unwrap();
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // Another turn at unchanged 220k must not retry yet.
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "t2".into(), images: vec![], src: Some(super::Source::User(3)) })
+            .unwrap();
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // Growth past 220k retries once and still does not loop.
+        *ctx.lock().unwrap() = Some(240_000);
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "t3".into(), images: vec![], src: Some(super::Source::User(4)) })
+            .unwrap();
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        assert_eq!(handle.await.unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deliveries_during_window_compact_wait_and_get_recall_block() {
+        let (dir, _events, mut t) = test_turns("compact_window = 200000");
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(Some(210_000)));
+        let (mut h, ev_tx) = MockHarness::new(ctx.clone(), None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+            (h.compacted, h.sent)
+        });
+
+        // Turn 1 ends above window and starts compaction (kept open while auto_finish_compact = false).
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "first".into(), images: vec![], src: Some(super::Source::User(1)) })
+            .unwrap();
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // User message arriving mid-compaction is held until compaction finishes.
+        cmd_tx
+            .send(super::Cmd::Deliver {
+                text: "queued during compact".into(),
+                images: vec![],
+                src: Some(super::Source::User(2)),
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Finish compaction: deferred message now delivers with the After compaction block.
+        *ctx.lock().unwrap() = Some(0);
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Compacted).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        let (compacted, sent) = handle.await.unwrap();
+        assert_eq!(compacted, 1);
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].contains("[seimei] After compaction"), "{}", sent[1]);
+        assert!(sent[1].contains("queued during compact"), "{}", sent[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_compact_respects_lower_compact_window() {
+        let (dir_low, _events, mut t_low) = test_turns("compact_window = 100000");
+        t_low.set(Some(true), Some(false));
+        assert_eq!(t_low.idle_compact_min(), 100_000);
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(Some(90_000)));
+        let (mut h, _ev_tx) = MockHarness::new(ctx.clone(), Some(0), false);
+        t_low.idle_compact(&mut h).await;
+        assert_eq!(h.compacted, 0);
+        *ctx.lock().unwrap() = Some(110_000);
+        t_low.idle_compact(&mut h).await;
+        assert_eq!(h.compacted, 1);
+        let _ = std::fs::remove_dir_all(&dir_low);
+
+        let (dir_zero, _events, mut t_zero) = test_turns("compact_window = 0");
+        t_zero.set(Some(true), Some(false));
+        assert_eq!(t_zero.idle_compact_min(), super::IDLE_COMPACT_MIN);
+        assert!(!t_zero.window_compact(&mut h).await);
+        assert_eq!(h.compacted, 1);
+        let _ = std::fs::remove_dir_all(&dir_zero);
+
+        // Harnesses that manage their own window return turn_context_used() == None.
+        let (dir_none, _events, mut t_none) = test_turns("compact_window = 100000");
+        t_none.set(Some(true), Some(false));
+        let (mut h_none, _ev_tx) = MockHarness::new(std::sync::Arc::new(std::sync::Mutex::new(None)), None, false);
+        assert!(!t_none.window_compact(&mut h_none).await);
+        assert_eq!(h_none.compacted, 0);
+        let _ = std::fs::remove_dir_all(&dir_none);
     }
 }
 
@@ -1031,6 +1273,13 @@ impl Handler for Seimei {
     }
 }
 
+/// A delivery held while a compaction turn runs, so it goes after with the recall block.
+struct Deferred {
+    text: String,
+    images: Vec<(String, String)>,
+    src: Option<Source>,
+}
+
 /// Everything about the dispatcher's turns, owned by its task.
 struct Turns {
     d: Arc<Dispatcher>,
@@ -1038,8 +1287,16 @@ struct Turns {
     connected: bool,
     busy: bool,
     stopping: bool,
+    /// True while a compaction turn started by seimei is running.
+    compacting: bool,
+    /// True when `Ev::Compacted` arrived during the active turn.
+    turn_compacted: bool,
+    /// Context size left after a compaction that stayed at or above `compact_window`; retry only after further growth.
+    compact_after_used: Option<i64>,
     /// Messages that came while there was no session.
     pending: Vec<Content>,
+    /// Deliveries that arrived while `compacting` was true.
+    after_compact: Vec<Deferred>,
     /// Notes for the next message, each "\0key\0text" or plain.
     notes: Vec<String>,
     notes_due: Option<Instant>,
@@ -1076,8 +1333,10 @@ struct Turns {
 /// What the session loop does after a message was handled.
 enum After {
     Nothing,
-    /// The turn is over.
-    Idle,
+    /// The turn is over; `failed` is true when it ended with an error or cancellation.
+    Idle {
+        failed: bool,
+    },
 }
 
 /// Sends queued messages in order; on error, restores the failed item and any unsent tail at the front.
@@ -1113,7 +1372,11 @@ impl Turns {
             connected: false,
             busy: false,
             stopping: false,
+            compacting: false,
+            turn_compacted: false,
+            compact_after_used: None,
             pending: vec![],
+            after_compact: vec![],
             notes: vec![],
             notes_due: None,
             idle_due: None,
@@ -1144,6 +1407,7 @@ impl Turns {
             return;
         }
         self.seed = true;
+        self.compact_after_used = None;
         let _ = std::fs::write(self.d.state.join("compacted"), "");
         let from = if handoff.exists() { "its handoff and notes" } else { "its notes" };
         let text = format!("A new session started: the last one could not be resumed, so it goes on from {from}.");
@@ -1226,6 +1490,16 @@ impl Turns {
 
     /// A connected session until the agent exits; returns why it ended.
     async fn session(&mut self, h: &mut dyn Harness, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> String {
+        let why = self.session_loop(h, rx).await;
+        self.compacting = false;
+        self.turn_compacted = false;
+        if self.closing.is_none() {
+            self.defer_to_pending();
+        }
+        why
+    }
+
+    async fn session_loop(&mut self, h: &mut dyn Harness, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> String {
         if let Err(e) = flush_pending(&mut self.pending, h) {
             return e;
         }
@@ -1236,6 +1510,7 @@ impl Turns {
                 cmd = rx.recv() => match cmd {
                     Some(Cmd::Interrupt) => {
                         self.pending.clear();
+                        self.after_compact.clear();
                         if self.connected && self.busy {
                             self.stopping = true;
                             if let Err(e) = h.interrupt().await {
@@ -1258,6 +1533,9 @@ impl Turns {
                         self.closing = Some(done);
                         return "seimei is shutting down".into();
                     }
+                    Some(Cmd::Deliver { text, images, src }) if self.compacting => {
+                        self.after_compact.push(Deferred { text, images, src });
+                    }
                     Some(cmd) => {
                         if let Some(c) = self.command(cmd)
                             && let Err(e) = send_or_requeue(&mut self.pending, c, h)
@@ -1271,17 +1549,38 @@ impl Turns {
                     None => return "the agent exited".into(),
                     Some(ev) => match self.handle(ev).await {
                         After::Nothing => {}
-                        After::Idle => {
-                            self.idle_due = Some(Instant::now() + IDLE_COMPACT);
+                        After::Idle { failed } => {
+                            let was_compacting = std::mem::take(&mut self.compacting);
+                            let turn_compacted = std::mem::take(&mut self.turn_compacted);
+                            if (was_compacting || turn_compacted)
+                                && let Some(used) = h.turn_context_used()
+                            {
+                                self.compact_after_used =
+                                    (self.d.cfg.compact_window > 0 && used >= self.d.cfg.compact_window)
+                                        .then_some(used);
+                            }
                             if let Some(tx) = self.handoff_later.take()
                                 && let Err(e) = self.ask_handoff(tx, h)
                             {
                                 return e;
                             }
+                            let started_next = if !self.after_compact.is_empty() && self.handoff.is_none() {
+                                match self.flush_after_compact(h) {
+                                    Ok(sent) => sent,
+                                    Err(e) => return e,
+                                }
+                            } else if !failed && !was_compacting && !turn_compacted && self.handoff.is_none() {
+                                self.window_compact(h).await
+                            } else {
+                                false
+                            };
+                            if !started_next && !was_compacting {
+                                self.idle_due = Some(Instant::now() + IDLE_COMPACT);
+                            }
                         }
                     },
                 },
-                _ = sleep_until(notes_due.unwrap_or_else(crate::util::far)), if notes_due.is_some() => {
+                _ = sleep_until(notes_due.unwrap_or_else(crate::util::far)), if notes_due.is_some() && !self.compacting => {
                     // Notes waited HOLD with no turn to ride on: they go now, as a turn of their own.
                     self.notes_due = None;
                     if !self.notes.is_empty() {
@@ -1306,6 +1605,7 @@ impl Turns {
     fn offline(&mut self, cmd: Cmd) {
         if matches!(cmd, Cmd::Interrupt) {
             self.pending.clear();
+            self.after_compact.clear();
             self.inputs.clear();
             self.stopping = false;
             if self.busy {
@@ -1412,10 +1712,91 @@ impl Turns {
         text
     }
 
+    /// Minimum context tokens before an idle compaction runs, capped by `compact_window` when smaller.
+    fn idle_compact_min(&self) -> i64 {
+        if self.d.cfg.compact_window > 0 { IDLE_COMPACT_MIN.min(self.d.cfg.compact_window) } else { IDLE_COMPACT_MIN }
+    }
+
+    /// Starts a compaction turn and keeps its output in the trajectory.
+    async fn start_compact(&mut self, h: &mut dyn Harness, text: String, label: &str) -> bool {
+        self.idle_due = None;
+        self.events.add(json!({"type": "system", "lane": "t", "text": text}));
+        self.compacting = true;
+        self.set(None, Some(true));
+        if let Err(e) = h.compact().await {
+            eprintln!("seimei: {label} compaction failed: {e}");
+            self.compacting = false;
+            self.set(None, Some(false));
+            return false;
+        }
+        self.inputs.push(Source::Event("compacting context".into(), Class::Noise));
+        true
+    }
+
+    /// Delivers messages held while compaction ran, so the first carries the After compaction block.
+    fn flush_after_compact(&mut self, h: &mut dyn Harness) -> Result<bool, String> {
+        if self.after_compact.is_empty() {
+            return Ok(false);
+        }
+        let mut drained = std::mem::take(&mut self.after_compact).into_iter();
+        let mut sent = false;
+        while let Some(d) = drained.next() {
+            if let Some(c) = self.deliver(d.text, d.images, d.src) {
+                if let Err(e) = send_or_requeue(&mut self.pending, c, h) {
+                    self.after_compact = drained.collect();
+                    return Err(e);
+                }
+                sent = true;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Moves deferred post-compaction messages into `pending` when the session drops before compaction ends.
+    fn defer_to_pending(&mut self) {
+        if self.after_compact.is_empty() {
+            return;
+        }
+        let was = self.connected;
+        self.connected = false;
+        for d in std::mem::take(&mut self.after_compact) {
+            self.deliver(d.text, d.images, d.src);
+        }
+        self.connected = was;
+    }
+
+    /// Compacts right after a clean turn when the harness relies on seimei to enforce `compact_window`.
+    async fn window_compact(&mut self, h: &mut dyn Harness) -> bool {
+        if self.busy || self.compacting || !self.connected || !self.pending.is_empty() || self.d.cfg.compact_window <= 0
+        {
+            return false;
+        }
+        let Some(used) = h.turn_context_used() else { return false };
+        if used < self.d.cfg.compact_window {
+            self.compact_after_used = None;
+            return false;
+        }
+        if self.compact_after_used.is_some_and(|prev| used <= prev) {
+            return false;
+        }
+        let text = format!("Compacting older context ({}k tokens).", used / 1000);
+        if !self.start_compact(h, text, "window").await {
+            self.compact_after_used = Some(used);
+            return false;
+        }
+        true
+    }
+
     /// Idle with a big context and a warm cache: compact now.
     /// The PreCompact hook adds the checklist, as it does for every compaction; the next message gets the After compaction block.
     async fn idle_compact(&mut self, h: &mut dyn Harness) {
-        if self.busy || !self.connected || !self.pending.is_empty() || !self.notes.is_empty() {
+        if self.busy
+            || self.compacting
+            || !self.connected
+            || !self.pending.is_empty()
+            || !self.after_compact.is_empty()
+            || !self.notes.is_empty()
+        {
             return;
         }
         let used = match h.context_used().await {
@@ -1425,16 +1806,11 @@ impl Turns {
                 return;
             }
         };
-        if used < IDLE_COMPACT_MIN || self.busy {
+        if used < self.idle_compact_min() || self.busy {
             return;
         }
         let text = format!("Compacting older context while idle ({}k tokens).", used / 1000);
-        self.events.add(json!({"type": "system", "lane": "t", "text": text}));
-        self.set(None, Some(true));
-        if let Err(e) = h.compact().await {
-            eprintln!("seimei: idle compaction failed: {e}");
-            self.set(None, Some(false));
-        }
+        let _ = self.start_compact(h, text, "idle").await;
     }
 
     async fn handle(&mut self, ev: Ev) -> After {
@@ -1490,6 +1866,7 @@ impl Turns {
             }
             Ev::Own(what) => self.own = Some(what),
             Ev::Compacted => {
+                self.turn_compacted = true;
                 let _ = std::fs::write(self.d.state.join("compacted"), "");
                 self.events.add(json!({"type": "system", "text": "Older context was compacted"}));
             }
@@ -1594,8 +1971,10 @@ impl Turns {
             let _ = self.d.tools.offer_on(None);
         }
         let cancelled = self.stopping || failed.as_deref() == Some("cancelled");
+        let is_failed = cancelled || failed.is_some();
         if cancelled {
             self.pending.clear();
+            self.after_compact.clear();
             self.inputs.clear();
         }
         if let Some(why) = failed {
@@ -1611,7 +1990,7 @@ impl Turns {
         self.class = Class::Noise;
         self.events.set_turn(Map::new());
         self.set(None, Some(false));
-        After::Idle
+        After::Idle { failed: is_failed }
     }
 
     /// At each model step, the inputs it has now seen decide the turn's lane: any user message makes it the user's

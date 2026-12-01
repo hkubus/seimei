@@ -110,6 +110,11 @@ pub trait Harness: Send {
     fn compact(&mut self) -> Fut<'_, Result<(), String>>;
     /// The tokens of context in use.
     fn context_used(&mut self) -> Fut<'_, Result<i64, String>>;
+    /// Context tokens after the last turn on a harness where seimei enforces `compact_window`.
+    /// Returns `None` when the harness manages its own window or cannot compact on demand.
+    fn turn_context_used(&self) -> Option<i64> {
+        None
+    }
     fn close(&mut self) -> Fut<'_, ()>;
 }
 

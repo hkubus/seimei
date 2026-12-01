@@ -36,6 +36,8 @@ pub struct Session {
     agy_cursor: Option<Arc<Mutex<crate::agy::TranscriptCursor>>>,
     /// Last seen `CHECKPOINT` count in an Antigravity transcript, to emit `Ev::Compacted` when one lands.
     agy_checkpoints: usize,
+    /// Latest context size read from the Antigravity transcript scan at connect or turn end.
+    agy_context: i64,
     /// True while a manual or idle `/compact` turn is running on an Antigravity session.
     compacting: bool,
 }
@@ -91,15 +93,15 @@ impl Session {
             .or_else(|| client.session["models"]["currentModelId"].as_str().map(String::from))
             .or_else(|| client.session["model"].as_str().map(String::from))
             .unwrap_or_else(|| "codex".into());
-        let (agy_cursor, agy_checkpoints) = if is_agy {
+        let (agy_cursor, agy_checkpoints, agy_context) = if is_agy {
             let cursor = Arc::new(Mutex::new(crate::agy::TranscriptCursor::default()));
             let c = cursor.clone();
             let sid = client.session_id.clone();
-            let cp =
-                tokio::task::spawn_blocking(move || c.lock().unwrap().scan(None, &sid).checkpoints).await.unwrap_or(0);
-            (Some(cursor), cp)
+            let scan =
+                tokio::task::spawn_blocking(move || c.lock().unwrap().scan(None, &sid)).await.unwrap_or_default();
+            (Some(cursor), scan.checkpoints, scan.context_used)
         } else {
-            (None, 0)
+            (None, 0, 0)
         };
         Ok(Session {
             client,
@@ -116,13 +118,14 @@ impl Session {
             is_agy,
             agy_cursor,
             agy_checkpoints,
+            agy_context,
             compacting: false,
         })
     }
 
     /// Whether a message sent mid-turn can steer the running turn directly.
     fn can_steer(&self) -> bool {
-        self.is_agy || self.client.supports_steer()
+        !self.compacting && (self.is_agy || self.client.supports_steer())
     }
 
     /// A new turn (or a mid-turn steer) on a message: its text, and its images as blocks where the agent takes them.
@@ -224,6 +227,7 @@ impl Session {
                     } else {
                         crate::agy::TurnScan::default()
                     };
+                    self.agy_context = scan.context_used;
                     let was_compacting = std::mem::take(&mut self.compacting);
                     if scan.checkpoints > self.agy_checkpoints || (was_compacting && succeeded) {
                         self.agy_checkpoints = scan.checkpoints;
@@ -329,6 +333,10 @@ impl Harness for Session {
             .unwrap_or(0);
             Ok(used)
         })
+    }
+
+    fn turn_context_used(&self) -> Option<i64> {
+        self.is_agy.then_some(self.agy_context)
     }
 
     fn close(&mut self) -> Fut<'_, ()> {
@@ -475,6 +483,7 @@ mod tests {
             is_agy: false,
             agy_cursor: None,
             agy_checkpoints: 0,
+            agy_context: 0,
             compacting: false,
         };
         sess.send("!wait", &[]).unwrap();
@@ -536,12 +545,18 @@ mod tests {
             is_agy: true,
             agy_cursor: None,
             agy_checkpoints: 0,
+            agy_context: 0,
             compacting: true,
         };
+
+        // Non-steerable while compacting so mid-compaction deliveries cannot steer `/compact`.
+        assert!(!sess.can_steer());
 
         // Cancelled compact turn with no new checkpoint must not emit Ev::Compacted.
         sess.read(Event::TurnEnd(Ok("cancelled".into()))).await;
         assert!(!sess.compacting);
+        assert!(sess.can_steer());
+        assert_eq!(sess.turn_context_used(), Some(0));
         assert!(!sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
         assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(Some(r)) if r == "cancelled")));
         sess.queue.clear();
@@ -562,6 +577,12 @@ mod tests {
         assert!(!sess.compacting);
         assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::Compacted)));
         assert!(sess.queue.iter().any(|ev| matches!(ev, Ev::End(None))));
+
+        // turn_context_used reports cached agy_context only for Antigravity sessions.
+        sess.agy_context = 215_000;
+        assert_eq!(sess.turn_context_used(), Some(215_000));
+        sess.is_agy = false;
+        assert_eq!(sess.turn_context_used(), None);
 
         sess.close().await;
         let _ = std::fs::remove_dir_all(&dir);
