@@ -462,7 +462,7 @@ struct ChatRowView: View {
     }
 
     private func userMessageRow(
-        text: String, ts: Double, files: [FileRef], anchor: Anchor?, voiced: Bool
+        text: String, ts: Double, files: [FileRef], anchor: SeimeiKit.Anchor?, voiced: Bool
     ) -> some View {
         HStack {
             Spacer(minLength: 52)
@@ -500,7 +500,7 @@ struct ChatRowView: View {
     }
 
     private func assistantMessageRow(
-        text: String, ts: Double, anchor: Anchor?, threadName: String, sender: String, voiced: Bool
+        text: String, ts: Double, anchor: SeimeiKit.Anchor?, threadName: String, sender: String, voiced: Bool
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             if !sender.isEmpty || !threadName.isEmpty {
