@@ -29,8 +29,14 @@ enum Destination: Hashable {
     case settings
 }
 
+/// Pushed detail route inside the main navigation stack.
+enum DetailRoute: Hashable {
+    case thread(String)
+    case worker(String)
+}
+
 /// A pending outgoing message before the server echoes it back on the stream.
-struct PendingMessage: Identifiable {
+struct PendingMessage: Identifiable, Equatable {
     let id: String
     let text: String
     var failed = false
@@ -42,7 +48,7 @@ struct PendingMessage: Identifiable {
 final class Model {
     static let shared = Model()
 
-    enum Phase {
+    enum Phase: Equatable {
         case unpaired, locked, open
     }
 
@@ -63,8 +69,7 @@ final class Model {
 
     // Navigation & appearance
     var destination: Destination = .chat
-    var activeWorkerId: String?
-    var activeThreadId: String?
+    var navPath: [DetailRoute] = []
     var themeId: String {
         didSet { UserDefaults.standard.set(themeId, forKey: "themeId") }
     }
@@ -86,6 +91,13 @@ final class Model {
     private(set) var loadingOlder = false
     private(set) var waitingApprovals = 0
     var replyTo: ReplyTo?
+
+    // Live detail feed for an open side thread or shikigami worker
+    private(set) var detailKind: String?
+    private(set) var detailId: String?
+    private(set) var detailItems: [ChatItem] = []
+    private(set) var detailPending: [PendingMessage] = []
+    private(set) var detailLoading = false
 
     // Secondary screens
     private(set) var workers: [WorkerInfo] = []
@@ -109,6 +121,10 @@ final class Model {
     private var chatLog = ChatLog(lane: "c")
     private var trajLog = ChatLog(lane: "t")
     private var asks = AsksTracker()
+    private var detailLog = ChatLog(lane: "c")
+    private var detailRawEvents: [[String: Any]] = []
+    private var detailLastEventId: Int64 = 0
+    private var detailGapAt: Int64 = 0
 
     private init() {
         let defaults = UserDefaults.standard
@@ -299,6 +315,15 @@ final class Model {
         rawEvents = []
         chatItems = []
         trajectoryItems = []
+        detailKind = nil
+        detailId = nil
+        detailItems = []
+        detailPending = []
+        detailRawEvents = []
+        detailLastEventId = 0
+        detailGapAt = 0
+        detailLoading = false
+        navPath = []
         workers = []
         threads = []
         tasks = []
@@ -344,9 +369,13 @@ final class Model {
                         after: after,
                         onOpen: {
                             Task { @MainActor [weak self] in
-                                self?.online = true
-                                self?.sendPresence(here: true)
-                                self?.refreshTasks()
+                                guard let self else { return }
+                                self.online = true
+                                self.sendPresence(here: true)
+                                self.refreshTasks()
+                                if self.detailId != nil {
+                                    await self.refreshDetail(reset: false)
+                                }
                             }
                         },
                         onEvent: { ev in
@@ -474,6 +503,8 @@ final class Model {
             if let list = ev["list"] as? [[String: Any]] {
                 workers = list.compactMap(WorkerInfo.init)
             }
+        case "w":
+            handleWorkerEvent(ev)
         case "threads":
             applyThreads(ev)
         case "tasks":
@@ -484,6 +515,241 @@ final class Model {
             usageJSON = ev
         default:
             break
+        }
+    }
+
+    // MARK: - Live Side Thread & Worker Detail
+
+    func navigate(to dest: Destination) {
+        navPath = []
+        destination = dest
+    }
+
+    func openThread(_ id: String) {
+        destination = .threads
+        navPath = [.thread(id)]
+    }
+
+    func openWorker(_ id: String) {
+        destination = .agents
+        navPath = [.worker(id)]
+    }
+
+    func thread(id: String) -> ThreadInfo? {
+        threads.first { $0.id == id }
+    }
+
+    func worker(id: String) -> WorkerInfo? {
+        workers.first { $0.id == id }
+    }
+
+    func openDetail(kind: String, id: String) async {
+        detailKind = kind
+        detailId = id
+        detailItems = []
+        detailPending = []
+        detailRawEvents = []
+        detailLastEventId = 0
+        detailGapAt = 0
+        detailLog = ChatLog(lane: "c")
+        detailLoading = true
+        await refreshDetail(reset: true)
+    }
+
+    func closeDetail(id: String) {
+        guard detailId == id else { return }
+        detailKind = nil
+        detailId = nil
+        detailItems = []
+        detailPending = []
+        detailRawEvents = []
+        detailLastEventId = 0
+        detailGapAt = 0
+        detailLoading = false
+    }
+
+    func refreshDetail(after: Int64? = nil, reset: Bool = false) async {
+        guard let kind = detailKind, let id = detailId else { return }
+        let base = kind == "thread" ? "api/threads/\(Api.escape(id))" : "api/workers/\(Api.escape(id))"
+        let path: String
+        if reset {
+            path = base
+        } else {
+            let cursor = after ?? detailLastEventId
+            path = cursor > 0 ? "\(base)?after=\(cursor)" : base
+        }
+        defer {
+            if detailKind == kind && detailId == id {
+                detailLoading = false
+            }
+        }
+        guard let r = try? await api.get(path), detailKind == kind && detailId == id else { return }
+        if kind == "thread", let row = r["thread"] as? [String: Any], let updated = ThreadInfo(json: row) {
+            upsertThread(updated)
+        } else if kind == "worker", let row = r["worker"] as? [String: Any], let updated = WorkerInfo(json: row) {
+            upsertWorker(updated)
+        }
+        let evs = (r["events"] as? [[String: Any]]) ?? []
+        let serverReset = (r["reset"] as? Bool) ?? false
+        applyDetailEvents(evs, reset: reset || serverReset)
+        if kind == "thread" && detailLastEventId > 0 {
+            markThreadSeen(id: id, last: detailLastEventId)
+        }
+    }
+
+    func sendDetailMessage(kind: String, id: String, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let cid = UUID().uuidString
+        if detailKind == kind && detailId == id {
+            detailPending.append(PendingMessage(id: cid, text: trimmed))
+        }
+        let path = kind == "thread" ? "api/threads/\(Api.escape(id))/send" : "api/workers/\(Api.escape(id))/send"
+        Task {
+            do {
+                _ = try await api.post(path, ["text": trimmed])
+                if detailKind == kind && detailId == id {
+                    await refreshDetail(reset: false)
+                }
+            } catch {
+                if let idx = detailPending.firstIndex(where: { $0.id == cid }) {
+                    detailPending[idx].failed = true
+                }
+            }
+        }
+    }
+
+    func stopDetail(kind: String, id: String) {
+        let path = kind == "thread" ? "api/threads/\(Api.escape(id))/stop" : "api/workers/\(Api.escape(id))/stop"
+        Task { _ = try? await api.post(path) }
+    }
+
+    func refreshThreads() async {
+        if let r = try? await api.get("api/threads") {
+            applyThreads(r)
+        }
+    }
+
+    @discardableResult
+    func createThread(text: String) async -> ThreadInfo? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let r = try? await api.post("api/threads", ["text": trimmed]),
+              let row = r["thread"] as? [String: Any],
+              let created = ThreadInfo(json: row) else {
+            notice = "Couldn't start side thread."
+            return nil
+        }
+        upsertThread(created)
+        return created
+    }
+
+    private func markThreadSeen(id: String, last: Int64) {
+        guard last > 0 else { return }
+        Task { _ = try? await api.post("api/threads/\(Api.escape(id))/seen", ["last": last]) }
+    }
+
+    private func upsertThread(_ row: ThreadInfo) {
+        if let idx = threads.firstIndex(where: { $0.id == row.id }) {
+            threads[idx] = row
+        } else {
+            threads.insert(row, at: 0)
+        }
+    }
+
+    private func upsertWorker(_ row: WorkerInfo) {
+        if let idx = workers.firstIndex(where: { $0.id == row.id }) {
+            workers[idx] = row
+        } else {
+            workers.insert(row, at: 0)
+        }
+    }
+
+    private func handleWorkerEvent(_ ev: [String: Any]) {
+        guard let openId = detailId,
+              jsonStr(ev, "worker") == openId,
+              let inner = ev["ev"] as? [String: Any] else {
+            return
+        }
+        let prev = detailLastEventId
+        let hasId = inner["id"] != nil
+        let eid = hasId ? jsonInt64(inner, "id") : 0
+        if hasId && eid > 0 && eid <= prev { return }
+        let gapped = hasId && prev > 0 && eid > prev + 1 && detailGapAt != eid
+        applyDetailEvents([inner], reset: false)
+        if detailKind == "thread" && detailLastEventId > 0 {
+            markThreadSeen(id: openId, last: detailLastEventId)
+        }
+        if gapped {
+            detailGapAt = eid
+            Task { await refreshDetail(after: prev, reset: false) }
+        }
+    }
+
+    private func applyDetailEvents(_ evs: [[String: Any]], reset: Bool) {
+        if reset {
+            detailRawEvents = evs
+            detailLastEventId = 0
+            detailGapAt = 0
+            detailLog = ChatLog(lane: "c")
+            for e in evs {
+                let eid = jsonInt64(e, "id")
+                if eid > detailLastEventId { detailLastEventId = eid }
+                clearMatchingDetailPending(for: e)
+                detailLog.add(e)
+            }
+            detailItems = detailLog.items
+            return
+        }
+        guard !evs.isEmpty else { return }
+        var byId: [Int64: Int] = [:]
+        for (idx, existing) in detailRawEvents.enumerated() {
+            let eid = jsonInt64(existing, "id")
+            if eid > 0 { byId[eid] = idx }
+        }
+        var fresh: [[String: Any]] = []
+        var replaced = false
+        var outOfOrder = false
+        for e in evs {
+            clearMatchingDetailPending(for: e)
+            let eid = jsonInt64(e, "id")
+            if eid > 0, let pos = byId[eid] {
+                let prev = detailRawEvents[pos]
+                if jsonStr(e, "text") != jsonStr(prev, "text")
+                    || jsonStr(e, "summary") != jsonStr(prev, "summary")
+                    || jsonStr(e, "command") != jsonStr(prev, "command") {
+                    detailRawEvents[pos] = e
+                    replaced = true
+                }
+            } else {
+                if eid > 0 {
+                    if eid < detailLastEventId { outOfOrder = true }
+                    if eid > detailLastEventId { detailLastEventId = eid }
+                    byId[eid] = detailRawEvents.count
+                }
+                detailRawEvents.append(e)
+                fresh.append(e)
+            }
+        }
+        if outOfOrder {
+            detailRawEvents.sort { jsonInt64($0, "id") < jsonInt64($1, "id") }
+        }
+        if outOfOrder || replaced {
+            detailLog = ChatLog(lane: "c")
+            for e in detailRawEvents { detailLog.add(e) }
+        } else {
+            for e in fresh { detailLog.add(e) }
+        }
+        detailItems = detailLog.items
+    }
+
+    private func clearMatchingDetailPending(for ev: [String: Any]) {
+        guard jsonStr(ev, "type") == "user", !detailPending.isEmpty else { return }
+        let txt = jsonStr(ev, "text")
+        if let idx = detailPending.firstIndex(where: { $0.text == txt }) {
+            detailPending.remove(at: idx)
+        } else {
+            detailPending.removeFirst()
         }
     }
 
@@ -665,10 +931,9 @@ final class Model {
             answer(Answer(post: note.replyRequest(text: said), failed: "Couldn't send your reply."))
         default:
             if let thread = note.thread {
-                destination = .threads
-                activeThreadId = thread
+                openThread(thread)
             } else {
-                destination = .chat
+                navigate(to: .chat)
             }
         }
     }

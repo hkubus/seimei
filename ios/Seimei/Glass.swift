@@ -1,6 +1,23 @@
 import SwiftUI
+import UIKit
 
-/// Liquid Glass helpers for controls and bars that float over content; messages and screenshots stay solid.
+/// Shared spring animation curves for crisp, native iOS transitions across the app.
+enum Motion {
+    /// Primary spring for drawer open/close, section switches, and card expansions.
+    static let spring = Animation.spring(response: 0.32, dampingFraction: 0.86)
+    /// Snappier spring for button states, badges, and micro-interactions.
+    static let snappy = Animation.spring(response: 0.24, dampingFraction: 0.86)
+    /// Interactive spring for gesture-driven motion.
+    static let interactive = Animation.interactiveSpring(response: 0.28, dampingFraction: 0.86)
+}
+
+/// Dismisses the active software keyboard, if any.
+@MainActor
+func dismissKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+}
+
+/// Liquid Glass helpers for floating controls; messages and screenshots stay solid.
 extension View {
     /// A floating control surface: iOS 26 Liquid Glass, or a translucent material with a hairline border on iOS 17-25.
     @ViewBuilder
@@ -25,19 +42,6 @@ extension View {
             if prominent { buttonStyle(.glassProminent) } else { buttonStyle(.glass) }
         } else {
             if prominent { buttonStyle(.borderedProminent) } else { buttonStyle(.bordered) }
-        }
-    }
-
-    /// Floating bar pinned to a scroll edge: content scrolls under it on iOS 26, or sits behind a subtle blur before.
-    @ViewBuilder
-    func edgeBar<C: View>(_ edge: VerticalEdge, fallback: Color, @ViewBuilder content: () -> C) -> some View {
-        let bar = content()
-        if #available(iOS 26, *) {
-            safeAreaBar(edge: edge) { bar }
-        } else {
-            safeAreaInset(edge: edge, spacing: 0) {
-                bar.background(fallback.opacity(0.92))
-            }
         }
     }
 

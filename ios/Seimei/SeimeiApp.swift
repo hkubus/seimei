@@ -19,25 +19,36 @@ struct RootView: View {
 
     var body: some View {
         let t = model.theme.tokens(for: colorScheme)
-        Group {
-            switch model.phase {
-            case .unpaired:
-                NavigationStack {
-                    PairView(model: model)
-                }
-            case .locked:
-                LockView(model: model)
-            case .open:
-                MainView(model: model)
-            }
+        ZStack {
+            t.surface.ignoresSafeArea()
+            phaseContent
         }
         .environment(\.tokens, t)
         .tint(t.primary)
+        .animation(Motion.spring, value: model.phase)
+        .animation(.easeInOut(duration: 0.22), value: model.themeId)
         .onChange(of: scenePhase, initial: true) { _, phase in
             model.scene(phase)
         }
         .alert(model.notice ?? "", isPresented: $model.noticeShown) {
             Button("OK", role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder
+    private var phaseContent: some View {
+        switch model.phase {
+        case .unpaired:
+            NavigationStack {
+                PairView(model: model)
+            }
+            .transition(.opacity)
+        case .locked:
+            LockView(model: model)
+                .transition(.opacity)
+        case .open:
+            MainView(model: model)
+                .transition(.opacity)
         }
     }
 }

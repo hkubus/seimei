@@ -3,6 +3,7 @@ import SwiftUI
 /// Shown until a login with the device key works; the model starts one each time the app comes on screen.
 struct LockView: View {
     let model: Model
+    @Environment(\.tokens) private var t
     @State private var asking = false
 
     var body: some View {
@@ -10,13 +11,15 @@ struct LockView: View {
             Spacer()
             Image(systemName: "lock.fill")
                 .font(.system(size: 48))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(t.text3)
             Text("\(model.brand) is locked")
-                .font(.title2)
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(t.text)
             if let error = model.error {
                 Text(error)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(t.error)
                     .multilineTextAlignment(.center)
+                    .transition(.opacity)
             }
             Spacer()
             Button {
@@ -24,13 +27,18 @@ struct LockView: View {
             } label: {
                 if model.busy {
                     ProgressView()
+                        .tint(t.onPrimary)
                         .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
                 } else {
                     Text(model.faceID ? "Unlock with Face ID" : "Unlock")
+                        .font(.system(size: 16, weight: .semibold))
                         .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
                 }
             }
             .buttonStyle(.borderedProminent)
+            .tint(t.primary)
             .controlSize(.large)
             .disabled(model.busy)
             Button("Unpair", role: .destructive) {
@@ -46,5 +54,9 @@ struct LockView: View {
             }
         }
         .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(t.surface.ignoresSafeArea())
+        .animation(Motion.snappy, value: model.busy)
+        .animation(Motion.snappy, value: model.error)
     }
 }

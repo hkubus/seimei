@@ -2,7 +2,7 @@ import SeimeiKit
 import SwiftUI
 import UIKit
 
-/// Native task board matching Android's `Tasks.kt` surface cards.
+/// Native task board matching `Tasks.kt` surface cards.
 struct TasksView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
@@ -17,39 +17,49 @@ struct TasksView: View {
                         .padding(.top, 48)
                 } else {
                     ForEach(model.tasks) { task in
-                        Button {
-                            model.toggleTask(task)
-                        } label: {
-                            HStack(alignment: .top, spacing: 12) {
-                                Image(systemName: task.isDone ? "checkmark.circle.fill" : "circle")
-                                    .font(.system(size: 20))
-                                    .foregroundStyle(task.isDone ? t.ok : t.outline)
-                                    .padding(.top, 1)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(task.title)
-                                        .font(.system(size: 15, weight: .medium))
-                                        .strikethrough(task.isDone)
-                                        .foregroundStyle(task.isDone ? t.text3 : t.text)
-                                    if !task.note.isEmpty {
-                                        Text(task.note)
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(t.text2)
-                                    }
-                                }
-                                Spacer()
-                            }
-                            .padding(14)
-                            .background(t.container, in: RoundedRectangle(cornerRadius: 16))
-                        }
-                        .buttonStyle(.plain)
+                        taskRow(task)
                     }
                 }
             }
             .padding(16)
+            .animation(Motion.spring, value: model.tasks)
         }
         .background(t.surface)
         .refreshable { model.refreshTasks() }
         .task { model.refreshTasks() }
+    }
+
+    private func taskRow(_ task: TaskItem) -> some View {
+        Button {
+            withAnimation(Motion.snappy) {
+                model.toggleTask(task)
+            }
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: task.isDone ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 20))
+                    .foregroundStyle(task.isDone ? t.ok : t.outline)
+                    .contentTransition(.symbolEffect(.replace))
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(task.title)
+                        .font(.system(size: 15, weight: .medium))
+                        .strikethrough(task.isDone)
+                        .foregroundStyle(task.isDone ? t.text3 : t.text)
+                    if !task.note.isEmpty {
+                        Text(task.note)
+                            .font(.system(size: 13))
+                            .foregroundStyle(t.text2)
+                    }
+                }
+                Spacer()
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(t.container, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -61,69 +71,86 @@ struct SearchView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(t.text3)
-                TextField("Search chat and sessions", text: $query)
-                    .font(.system(size: 16))
-                    .foregroundStyle(t.text)
-                    .submitLabel(.search)
-                    .onSubmit { model.search(query: query) }
-                if !query.isEmpty {
-                    Button {
-                        query = ""
-                        model.search(query: "")
-                    } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(t.text3)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .glassSurface(in: Capsule(), tint: t.containerHigh)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-
-            ScrollView {
-                LazyVStack(spacing: 10) {
-                    if model.searching {
-                        ProgressView().tint(t.primary).padding(.top, 32)
-                    } else if model.searchHits.isEmpty && !query.isEmpty {
-                        Text("No matches for \"\(query)\"")
-                            .font(.system(size: 14))
-                            .foregroundStyle(t.text3)
-                            .padding(.top, 32)
-                    } else {
-                        ForEach(model.searchHits) { hit in
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack {
-                                    Text(hit.whereLabel)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(t.primary)
-                                    Spacer()
-                                    if hit.t > 0 {
-                                        Text(dayLabel(hit.t)).font(.caption2).foregroundStyle(t.text3)
-                                    }
-                                }
-                                Text(hit.text)
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(t.text)
-                                    .lineLimit(4)
-                            }
-                            .padding(14)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(t.container, in: RoundedRectangle(cornerRadius: 16))
-                        }
-                    }
-                }
-                .padding(16)
-            }
+            searchBar
+            resultsList
         }
         .background(t.surface)
     }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(t.text3)
+            TextField("Search chat and sessions", text: $query)
+                .font(.system(size: 16))
+                .foregroundStyle(t.text)
+                .submitLabel(.search)
+                .onSubmit { model.search(query: query) }
+            if !query.isEmpty {
+                Button {
+                    withAnimation(Motion.snappy) {
+                        query = ""
+                        model.search(query: "")
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(t.text3)
+                }
+                .buttonStyle(.plain)
+                .transition(.scale(scale: 0.8).combined(with: .opacity))
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .glassSurface(in: Capsule(), tint: t.containerHigh)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .animation(Motion.snappy, value: query.isEmpty)
+    }
+
+    private var resultsList: some View {
+        ScrollView {
+            LazyVStack(spacing: 10) {
+                if model.searching {
+                    ProgressView().tint(t.primary).padding(.top, 32)
+                } else if model.searchHits.isEmpty && !query.isEmpty {
+                    Text("No matches for \"\(query)\"")
+                        .font(.system(size: 14))
+                        .foregroundStyle(t.text3)
+                        .padding(.top, 32)
+                } else {
+                    ForEach(model.searchHits) { hit in
+                        hitCard(hit)
+                    }
+                }
+            }
+            .padding(16)
+            .animation(Motion.spring, value: model.searchHits)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private func hitCard(_ hit: SearchHit) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(hit.whereLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(t.primary)
+                Spacer()
+                if hit.t > 0 {
+                    Text(dayLabel(hit.t)).font(.caption2).foregroundStyle(t.text3)
+                }
+            }
+            Text(hit.text)
+                .font(.system(size: 14))
+                .foregroundStyle(t.text)
+                .lineLimit(4)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(t.container, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
 }
 
-/// Shows 5-hour and weekly usage meters in Android-styled `t.container` cards.
+/// Shows 5-hour and weekly usage meters in `t.container` cards.
 struct UsageView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
@@ -172,7 +199,7 @@ struct UsageView: View {
             }
         }
         .padding(16)
-        .background(t.container, in: RoundedRectangle(cornerRadius: 16))
+        .background(t.container, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 
@@ -180,6 +207,7 @@ struct UsageView: View {
 struct WatchesView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
+    @State private var copiedId: String?
 
     var body: some View {
         ScrollView {
@@ -191,66 +219,82 @@ struct WatchesView: View {
                         .padding(.top, 48)
                 } else {
                     ForEach(model.watches) { rule in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(rule.title.isEmpty ? rule.trigger : rule.title)
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(t.text)
-                                Spacer()
-                                Text(rule.trigger)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(t.onTonal)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(t.tonal, in: Capsule())
-                            }
-                            if !rule.target.isEmpty {
-                                Text(rule.target)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(t.text2)
-                            }
-                            if !rule.url.isEmpty {
-                                HStack {
-                                    Text(rule.url)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(t.text3)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Button {
-                                        UIPasteboard.general.string = rule.url
-                                    } label: {
-                                        Image(systemName: "doc.on.doc")
-                                            .foregroundStyle(t.primary)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            HStack {
-                                Spacer()
-                                Button {
-                                    model.removeWatch(rule.id)
-                                } label: {
-                                    Text("Remove")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(t.error)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(14)
-                        .background(t.container, in: RoundedRectangle(cornerRadius: 16))
+                        watchCard(rule)
                     }
                 }
             }
             .padding(16)
+            .animation(Motion.spring, value: model.watches)
         }
         .background(t.surface)
         .refreshable { model.refreshWatches() }
         .task { model.refreshWatches() }
     }
+
+    private func watchCard(_ rule: WatchRule) -> some View {
+        let copied = copiedId == rule.id
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(rule.title.isEmpty ? rule.trigger : rule.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(t.text)
+                Spacer()
+                Text(rule.trigger)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(t.onTonal)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(t.tonal, in: Capsule())
+            }
+            if !rule.target.isEmpty {
+                Text(rule.target)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(t.text2)
+            }
+            if !rule.url.isEmpty {
+                HStack {
+                    Text(rule.url)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(t.text3)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        UIPasteboard.general.string = rule.url
+                        withAnimation(Motion.snappy) { copiedId = rule.id }
+                        Task {
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            if copiedId == rule.id {
+                                withAnimation(Motion.snappy) { copiedId = nil }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .foregroundStyle(copied ? t.ok : t.primary)
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            HStack {
+                Spacer()
+                Button {
+                    withAnimation(Motion.spring) {
+                        model.removeWatch(rule.id)
+                    }
+                } label: {
+                    Text("Remove")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(t.error)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .background(t.container, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
 }
 
-/// Native Settings matching Android's theme swatches, stored Secrets list, `.jsonl.gz` export, and Lock/Unpair.
+/// Native Settings with theme swatches, stored Secrets list, `.jsonl.gz` export, and Lock/Unpair.
 struct SettingsView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
@@ -267,106 +311,18 @@ struct SettingsView: View {
                 }
 
                 sectionCard("Theme") {
-                    HStack(spacing: 10) {
-                        ForEach(SeimeiTheme.all) { theme in
-                            let selected = model.themeId == theme.id
-                            Button {
-                                model.themeId = theme.id
-                            } label: {
-                                VStack(spacing: 6) {
-                                    Circle()
-                                        .fill(theme.dark.primary)
-                                        .frame(width: 28, height: 28)
-                                        .overlay(
-                                            Circle().stroke(selected ? t.text : Color.clear, lineWidth: 2)
-                                        )
-                                    Text(theme.name)
-                                        .font(.caption2.weight(selected ? .semibold : .regular))
-                                        .foregroundStyle(selected ? t.text : t.text3)
-                                        .lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(selected ? t.primaryContainer : t.containerHigh, in: RoundedRectangle(cornerRadius: 12))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+                    themeSwatches
                 }
 
                 sectionCard("Secrets") {
-                    if model.secrets.isEmpty {
-                        Text("No saved secrets")
-                            .font(.system(size: 14))
-                            .foregroundStyle(t.text3)
-                    } else {
-                        ForEach(model.secrets) { secret in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(secret.label).font(.system(size: 14, weight: .medium)).foregroundStyle(t.text)
-                                    Text(secret.name).font(.caption.monospaced()).foregroundStyle(t.text3)
-                                }
-                                Spacer()
-                                Button {
-                                    model.deleteSecret(secret.name)
-                                } label: {
-                                    Image(systemName: "trash").foregroundStyle(t.error)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
+                    secretsContent
                 }
 
                 sectionCard("Data") {
-                    Button {
-                        exporting = true
-                        Task {
-                            defer { exporting = false }
-                            do {
-                                exportURL = try await model.downloadExport()
-                            } catch {
-                                model.notice = "Couldn't export data."
-                            }
-                        }
-                    } label: {
-                        HStack {
-                            Label("Export data (.jsonl.gz)", systemImage: "square.and.arrow.up")
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(t.primary)
-                            Spacer()
-                            if exporting { ProgressView().controlSize(.small).tint(t.primary) }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(exporting)
+                    exportButton
                 }
 
-                HStack(spacing: 10) {
-                    Button {
-                        model.lock()
-                    } label: {
-                        Text("Lock now")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(t.onTonal)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(t.tonal, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        model.unpair()
-                    } label: {
-                        Text("Unpair iPhone")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(t.onErrorContainer)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(t.errorContainer, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
+                accountButtons
             }
             .padding(16)
         }
@@ -376,6 +332,120 @@ struct SettingsView: View {
             if let url = exportURL {
                 ShareSheet(items: [url])
             }
+        }
+    }
+
+    private var themeSwatches: some View {
+        HStack(spacing: 10) {
+            ForEach(SeimeiTheme.all) { theme in
+                let selected = model.themeId == theme.id
+                Button {
+                    withAnimation(Motion.snappy) {
+                        model.themeId = theme.id
+                    }
+                } label: {
+                    VStack(spacing: 6) {
+                        Circle()
+                            .fill(theme.dark.primary)
+                            .frame(width: 28, height: 28)
+                            .overlay(
+                                Circle().stroke(selected ? t.text : Color.clear, lineWidth: 2)
+                            )
+                        Text(theme.name)
+                            .font(.caption2.weight(selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? t.text : t.text3)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(selected ? t.primaryContainer : t.containerHigh, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var secretsContent: some View {
+        if model.secrets.isEmpty {
+            Text("No saved secrets")
+                .font(.system(size: 14))
+                .foregroundStyle(t.text3)
+        } else {
+            ForEach(model.secrets) { secret in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(secret.label).font(.system(size: 14, weight: .medium)).foregroundStyle(t.text)
+                        Text(secret.name).font(.caption.monospaced()).foregroundStyle(t.text3)
+                    }
+                    Spacer()
+                    Button {
+                        withAnimation(Motion.spring) {
+                            model.deleteSecret(secret.name)
+                        }
+                    } label: {
+                        Image(systemName: "trash").foregroundStyle(t.error)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var exportButton: some View {
+        Button {
+            exporting = true
+            Task {
+                defer { exporting = false }
+                do {
+                    exportURL = try await model.downloadExport()
+                } catch {
+                    model.notice = "Couldn't export data."
+                }
+            }
+        } label: {
+            HStack {
+                Label("Export data (.jsonl.gz)", systemImage: "square.and.arrow.up")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(t.primary)
+                Spacer()
+                if exporting { ProgressView().controlSize(.small).tint(t.primary) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(exporting)
+    }
+
+    private var accountButtons: some View {
+        HStack(spacing: 10) {
+            Button {
+                model.lock()
+            } label: {
+                Text("Lock now")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(t.onTonal)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(t.tonal, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                model.unpair()
+            } label: {
+                Text("Unpair iPhone")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(t.onErrorContainer)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(t.errorContainer, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -390,7 +460,7 @@ struct SettingsView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(t.container, in: RoundedRectangle(cornerRadius: 16))
+            .background(t.container, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
     }
 

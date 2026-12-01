@@ -141,7 +141,7 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
 }
 
 /// Summary of a shikigami worker from `api/workers` or SSE `workers`.
-public struct WorkerInfo: Identifiable, Equatable, Sendable {
+public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let name: String
     public let state: String
@@ -149,6 +149,7 @@ public struct WorkerInfo: Identifiable, Equatable, Sendable {
     public let harness: String
     public let cwd: String
     public let summary: String
+    public let doing: String
     public let archived: Bool
 
     public init?(json: [String: Any]) {
@@ -160,29 +161,53 @@ public struct WorkerInfo: Identifiable, Equatable, Sendable {
         self.harness = jsonStr(json, "harness")
         self.cwd = jsonStr(json, "cwd")
         self.summary = jsonStr(json, "summary")
+        self.doing = doingText(json["doing"])
         self.archived = (json["archived"] as? Bool) ?? false
     }
 }
 
 /// Summary of a side thread from `api/threads` or SSE `threads`.
-public struct ThreadInfo: Identifiable, Equatable, Sendable {
+public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let name: String
+    public let state: String
     public let busy: Bool
+    public let unreadCount: Int
     public let unread: Bool
     public let archived: Bool
     public let model: String
     public let updated: Double
+    public let last: String
+    public let doing: String
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String, !id.isEmpty else { return nil }
         self.id = id
         self.name = jsonStr(json, "name").isEmpty ? id : jsonStr(json, "name")
-        self.busy = (json["busy"] as? Bool) ?? false
-        self.unread = (json["unread"] as? Bool) ?? false
+        let st = jsonStr(json, "state")
+        self.state = st
+        if let b = json["busy"] as? Bool {
+            self.busy = b
+        } else {
+            self.busy = st == "running" || st == "starting"
+        }
+        let count: Int
+        if let n = json["unread"] as? Int {
+            count = max(0, n)
+        } else if let b = json["unread"] as? Bool {
+            count = b ? 1 : 0
+        } else if let n = json["unread"] as? NSNumber {
+            count = max(0, n.intValue)
+        } else {
+            count = 0
+        }
+        self.unreadCount = count
+        self.unread = count > 0
         self.archived = (json["archived"] as? Bool) ?? false
         self.model = jsonStr(json, "model")
         self.updated = jsonDouble(json, "updated")
+        self.last = jsonStr(json, "last")
+        self.doing = doingText(json["doing"])
     }
 }
 
@@ -698,6 +723,22 @@ public func jsonFileRef(_ obj: [String: Any], idOverride: String? = nil) -> File
         size: jsonInt64(obj, "size"),
         kind: jsonStr(obj, "kind")
     )
+}
+
+/// Readable activity text from a worker or side thread's `doing` payload.
+public func doingText(_ value: Any?) -> String {
+    if let s = value as? String {
+        return s
+    }
+    if let obj = value as? [String: Any] {
+        let summary = jsonStr(obj, "summary")
+        if !summary.isEmpty { return summary }
+        let text = jsonStr(obj, "text")
+        if !text.isEmpty { return text }
+        let name = jsonStr(obj, "name")
+        if !name.isEmpty { return toolPhrase(name, count: 1) }
+    }
+    return ""
 }
 
 public func anchorText(_ text: String) -> String {

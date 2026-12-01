@@ -66,4 +66,34 @@ final class ChatTests: XCTestCase {
         }
         XCTAssertEqual(blocks[3], .math(text: "\u{03B1} + \u{03B2} = \u{03B3}"))
     }
+
+    func testThreadInfoParsesServerStateUnreadCountAndDoing() {
+        let running = ThreadInfo(json: [
+            "id": "th1",
+            "name": "Debug build",
+            "state": "running",
+            "unread": 2,
+            "model": "sonnet",
+            "last": "Checking logs",
+            "doing": ["name": "Read", "summary": "Reading Package.swift"],
+            "archived": false,
+        ])
+        XCTAssertEqual(running?.id, "th1")
+        XCTAssertEqual(running?.state, "running")
+        XCTAssertEqual(running?.busy, true)
+        XCTAssertEqual(running?.unreadCount, 2)
+        XCTAssertEqual(running?.unread, true)
+        XCTAssertEqual(running?.last, "Checking logs")
+        XCTAssertEqual(running?.doing, "Reading Package.swift")
+
+        let idle = ThreadInfo(json: [
+            "id": "th2",
+            "name": "Idle thread",
+            "state": "idle",
+            "unread": 0,
+        ])
+        XCTAssertEqual(idle?.busy, false)
+        XCTAssertEqual(idle?.unreadCount, 0)
+        XCTAssertEqual(idle?.unread, false)
+    }
 }
