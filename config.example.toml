@@ -128,6 +128,14 @@ enabled = []
 # args = ["app-server"]
 # protocol = "codex"
 
+# [ntfy]
+# Optional push delivery to an ntfy server, e.g. for iOS without an Apple Developer account.
+# url = "https://ntfy.sh"                    # ntfy base URL (or your self-hosted ntfy server)
+# topic = "seimei-change-me"                 # topic name to publish to; required when enabled
+# token_file = "~/.config/seimei/ntfy-token" # optional file (chmod 600) containing a Bearer access token
+# click_url = "https://seimei.example.com"   # URL opened on tap; defaults to [server] origin when set
+# enabled = true                             # default true when url and topic are set
+
 [asr]
 # Dictation (docs/asr.md): the app's and the page's mic, and dictate on the laptop through <state>/asr.sock.
 # key_file = "~/.config/seimei/openrouter-key"   # an OpenRouter key; without one the mic is not shown

@@ -1372,7 +1372,7 @@ async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Res
 
 async fn push_test(State(app): Shared, headers: HeaderMap) -> Response {
     let dev = attempt!(this_phone(&app, &headers));
-    if auth(&app).device(&dev).and_then(|d| d.push).is_none() {
+    if auth(&app).device(&dev).and_then(|d| d.push).is_none() && !app.push.ntfy.ready() {
         return text(StatusCode::CONFLICT, "this phone has no notifications registered");
     }
     app.push.test(&dev);

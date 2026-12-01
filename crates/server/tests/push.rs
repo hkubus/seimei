@@ -16,7 +16,7 @@ use openssl::pkey::PKey;
 use openssl::rsa::Rsa;
 use seimei_core::auth::Auth;
 use seimei_core::events::EventLog;
-use seimei_core::push::{Apns, Data, Fcm, Push, WebPush};
+use seimei_core::push::{Apns, Data, Fcm, Ntfy, NtfyConfig, Push, WebPush};
 use seimei_core::util::{b64url, b64url_decode, now};
 use serde_json::{Value, json};
 
@@ -29,6 +29,8 @@ struct Fake {
     apns: Mutex<Vec<(String, Version, HeaderMap, Bytes)>>,
     /// An iPhone's token -> the status and reason APNs answers it with instead of 200.
     apns_answers: Mutex<HashMap<String, (u16, &'static str)>>,
+    ntfy: Mutex<Vec<(String, HeaderMap, String)>>,
+    ntfy_status: Mutex<u16>,
 }
 
 async fn token(State(f): State<Arc<Fake>>, body: String) -> axum::Json<Value> {
@@ -64,6 +66,12 @@ async fn apns(
     }
 }
 
+async fn ntfy_route(State(f): State<Arc<Fake>>, Path(topic): Path<String>, headers: HeaderMap, body: String) -> StatusCode {
+    f.ntfy.lock().unwrap().push((topic, headers, body));
+    let code = *f.ntfy_status.lock().unwrap();
+    StatusCode::from_u16(if code == 0 { 200 } else { code }).unwrap()
+}
+
 async fn fake() -> (Arc<Fake>, SocketAddr) {
     let f = Arc::new(Fake::default());
     let app = Router::new()
@@ -71,6 +79,7 @@ async fn fake() -> (Arc<Fake>, SocketAddr) {
         .route("/v1/projects/qa/messages:send", post(send))
         .route("/up/{which}", post(up))
         .route("/apns/{base}/3/device/{token}", post(apns))
+        .route("/ntfy/{topic}", post(ntfy_route))
         .with_state(f.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -757,5 +766,182 @@ async fn custom_brand_flows_into_push_titles_bundles_and_approvals() {
     settle().await;
     let frame: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
     assert_eq!((&frame["title"], &frame["body"]), (&json!("kuro wants to run a command"), &json!("ls")));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+fn took_ntfy(f: &Fake) -> Vec<(String, HeaderMap, String)> {
+    std::mem::take(&mut *f.ntfy.lock().unwrap())
+}
+
+#[tokio::test]
+async fn ntfy_sends_headers_auth_and_handles_errors() {
+    let (f, addr) = fake().await;
+    let d = dir("ntfy-direct");
+    let tok_path = d.join("ntfy-token");
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file =
+            std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tok_path).unwrap();
+        file.write_all(b"  tk_live_test_token\n").unwrap();
+    }
+    let ntfy = Ntfy::new(NtfyConfig {
+        url: format!("http://{addr}/ntfy"),
+        topic: "seimei-alerts".into(),
+        token_file: Some(tok_path.clone()),
+        click_url: Some("https://seimei.example".into()),
+        enabled: true,
+    });
+    assert!(ntfy.ready());
+
+    // Approval card -> priority 4, approval tags, Bearer auth, Click URL.
+    let card = msg(json!({"kind": "approval", "tag": "approval:a1", "aid": "a1", "alert": "1",
+                          "title": "kuro wants to run", "body": "cargo test"}));
+    assert_eq!(ntfy.send(&card, "kuro").await, "ok");
+    let got = took_ntfy(&f);
+    assert_eq!(got.len(), 1);
+    let (topic, headers, body) = &got[0];
+    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert_eq!(topic, "seimei-alerts");
+    assert_eq!(h("title"), "kuro wants to run");
+    assert_eq!(h("priority"), "4");
+    assert_eq!(h("tags"), "bell,approval");
+    assert_eq!(h("click"), "https://seimei.example");
+    assert_eq!(h("authorization"), "Bearer tk_live_test_token");
+    assert_eq!(body, "cargo test");
+
+    // Non-ASCII title encodes safely in the Title header; UTF-8 body goes raw.
+    let utf8 = msg(json!({"kind": "ping", "alert": "1", "title": "デプロイ完了", "body": "すべて成功"}));
+    assert_eq!(ntfy.send(&utf8, "kuro").await, "ok");
+    let got = took_ntfy(&f);
+    assert_eq!(got.len(), 1);
+    let title_hdr = got[0].1.get("title").unwrap().to_str().unwrap();
+    assert!(title_hdr.starts_with("=?utf-8?B?") && title_hdr.ends_with("?="));
+    assert_eq!(got[0].2, "すべて成功");
+
+    // Server error returns "error" without panicking.
+    *f.ntfy_status.lock().unwrap() = 503;
+    assert_eq!(ntfy.send(&card, "kuro").await, "error");
+    took_ntfy(&f);
+    *f.ntfy_status.lock().unwrap() = 200;
+
+    // Missing token_file fails closed without sending an unauthenticated request.
+    std::fs::remove_file(&tok_path).unwrap();
+    assert_eq!(ntfy.send(&card, "kuro").await, "error");
+    assert!(took_ntfy(&f).is_empty(), "never send unauthenticated when token_file is unreadable");
+
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_delivers_to_ntfy_with_presence_and_non_blocking_errors() {
+    let (f, addr) = fake().await;
+    let d = dir("ntfy-push");
+    let events = Arc::new(EventLog::open(&d.join("e.jsonl")).unwrap());
+    let auth = Arc::new(Auth::with_brand(&d, "https://seimei.example", "kuro"));
+    let phone = pair(&auth, "iphone-no-apns");
+    let ntfy = Ntfy::new(NtfyConfig {
+        url: format!("http://{addr}/ntfy"),
+        topic: "ios-topic".into(),
+        token_file: None,
+        click_url: Some("https://seimei.example".into()),
+        enabled: true,
+    });
+    let p = Push::with_ntfy(
+        events.clone(),
+        Some(auth.clone()),
+        Fcm::new(d.join("none.json")),
+        WebPush::new(d.join("vapid.pem"), "x"),
+        Apns::new(d.join("apns")),
+        ntfy,
+        "kuro",
+    );
+    tokio::spawn(p.clone().run());
+    settle().await;
+
+    // With no native push device registered and app closed, ntfy receives approvals, questions, pings and counts as 1.
+    events.add(json!({"type": "approval", "aid": "a1", "who": "seimei", "action": "command",
+                      "target": "run a command", "detail": "git status"}));
+    settle().await;
+    let got = took_ntfy(&f);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1["title"], "kuro wants to run a command");
+    assert_eq!(got[0].1["priority"], "4");
+    assert_eq!(got[0].1["tags"], "bell,approval");
+    assert_eq!(got[0].2, "git status");
+
+    // Settled card cancel does NOT send a noisy notification to ntfy.
+    events.add(json!({"type": "approval_done", "aid": "a1", "outcome": "approved"}));
+    settle().await;
+    assert!(took_ntfy(&f).is_empty(), "cancel take-backs never go to ntfy");
+
+    // Question card -> priority 4, question tag.
+    events.add(json!({"type": "approval", "aid": "q1", "who": "seimei", "action": "question",
+                      "detail": "Deploy to staging?"}));
+    settle().await;
+    let got = took_ntfy(&f);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1["title"], "kuro asks you");
+    assert_eq!(got[0].1["priority"], "4");
+    assert_eq!(got[0].1["tags"], "question,approval");
+    assert_eq!(got[0].2, "Deploy to staging?");
+
+    // Notification levels map to ntfy priorities 2 / 3 / 4 and count as 1 target even with no registered phone push.
+    for (level, want_prio) in [("silent", "2"), ("normal", "3"), ("urgent", "4")] {
+        let n = p.ping(&format!("lvl-{level}"), "hello", level, None, false);
+        assert_eq!(n, 1);
+        settle().await;
+        let got = took_ntfy(&f);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1["priority"], want_prio);
+        assert_eq!(got[0].1["title"], format!("kuro: lvl-{level}"));
+    }
+
+    // While user has the app open and focused on chat, reply and regular pings skip ntfy, but watch_ping and test still send.
+    let open = p.opened(Some(&phone), Box::new(|| true));
+    assert_eq!(p.ping("replied", "in chat", "normal", None, true), 0);
+    settle().await;
+    assert!(took_ntfy(&f).is_empty(), "reply ping skips ntfy while viewing chat");
+
+    assert_eq!(p.watch_ping("CI green", "all checks passed", "normal", None, false), 1);
+    settle().await;
+    let got = took_ntfy(&f);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1["title"], "kuro: CI green");
+    assert_eq!(got[0].1["priority"], "3");
+
+    p.test(&phone);
+    settle().await;
+    let got = took_ntfy(&f);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1["title"], "kuro");
+    assert_eq!(got[0].1["tags"], "white_check_mark,test");
+    assert_eq!(got[0].2, "Notifications work.");
+
+    // Switching off chat (e.g. agents tab) allows reply pings to reach ntfy.
+    p.shows(Some(&phone), "agents");
+    assert_eq!(p.ping("replied", "build finished", "normal", None, true), 1);
+    settle().await;
+    let got = took_ntfy(&f);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1["tags"], "speech_balloon");
+
+    // Device-targeted internal wake (Push::to) never goes to ntfy.
+    p.closed(Some(&phone), open);
+    p.to(std::slice::from_ref(&phone), json!({"kind": "adb", "tag": "adb", "id": "1"}), 60);
+    settle().await;
+    assert!(took_ntfy(&f).is_empty(), "Push::to never goes to ntfy");
+
+    // An ntfy failure never blocks other push channels (e.g. WS stream).
+    let desk = pair(&auth, "workstation");
+    auth.set_push(&desk, Some(json!({"ws": seimei_core::push::secret_hash("s3cr3t")})));
+    let (_ws_id, mut ws_rx) = p.stream.connect(&desk);
+    *f.ntfy_status.lock().unwrap() = 500;
+    assert_eq!(p.ping("still works", "ws gets it", "urgent", None, false), 2);
+    settle().await;
+    let frame: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+    assert_eq!(frame["body"], "ws gets it");
+    took_ntfy(&f);
+
     std::fs::remove_dir_all(&d).unwrap();
 }

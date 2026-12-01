@@ -60,6 +60,11 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `protocol` | `acp` | `codex` for `codex app-server` |
 | | `model` | none | default ACP model id set on session open |
 | | `models` | `[]` | ACP model ids summon and tune may pick |
+| `[ntfy]` | `url` | none | ntfy server base URL |
+| | `topic` | none | ntfy topic name to publish to |
+| | `token_file` | none | file with a Bearer token for protected topics |
+| | `click_url` | `[server] origin` | URL opened when tapping a notification |
+| | `enabled` | `true` | turn ntfy off while keeping its keys |
 | `[asr]` | `key_file` | `~/.config/seimei/openrouter-key` | the OpenRouter key for dictation |
 | | `url` | `https://openrouter.ai/api/v1` | OpenRouter's API, for dictation and direct voice calls |
 | | `model` | `microsoft/mai-transcribe-2` | the transcription model |
@@ -135,6 +140,7 @@ Notes on the keys:
 - `[voice] multilingual_mode` is `auto` to follow the language of each turn, `request` to switch when the user asks, or `initial` to keep the first turn's language. `auto` takes at most two additional languages: with more, calls use `request` and the log says so.
 - `[voice] pronounce` is a table such as `{ HRX = "H R X" }`. Phonic takes plain respellings, no IPA.
 - Without a key in `search_key_file`, the partner gets no web tools.
+- `[ntfy]` sends approval cards, pings, watch pings and test notifications to an ntfy topic over HTTP. Set `chmod 600` on `token_file`; leave `click_url` empty (`""`) to omit the tap URL.
 
 ## Permission modes
 

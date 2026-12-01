@@ -54,7 +54,7 @@ use seimei_core::dispatcher;
 use seimei_core::events::EventLog;
 use seimei_core::permissions::configured;
 use seimei_core::plugins::Plugins;
-use seimei_core::push::{Apns, Fcm, Push, WebPush};
+use seimei_core::push::{Apns, Fcm, Ntfy, Push, WebPush};
 use seimei_core::util::{config_file, data_dir};
 
 /// How long a stop waits for the agents to close: each gets 5 s after its stdin closes, then 5 s after a SIGTERM.
@@ -327,6 +327,7 @@ struct Config {
     agents: Option<toml::Table>,
     asr: Option<toml::Value>,
     voice: Option<toml::Value>,
+    ntfy: Option<toml::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -455,12 +456,14 @@ fn main() {
             .unwrap_or_else(|e| die(&format!("port {port}: {e}")))
     });
     let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap_or_else(|e| die(&format!("events: {e}"))));
-    let push = Push::with_brand(
+    let ntfy = Ntfy::from_toml(cfg.ntfy.as_ref(), cfg.server.origin.as_deref());
+    let push = Push::with_ntfy(
         events.clone(),
         auth.clone(),
         Fcm::new(data_dir().join("firebase/service-account.json")),
         WebPush::new(state.join("push-vapid.pem"), &origin),
         Apns::new(data_dir().join("apns")),
+        ntfy,
         &brand,
     );
     if let Some(auth) = &auth {
