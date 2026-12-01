@@ -1,7 +1,7 @@
 import SeimeiKit
 import SwiftUI
 
-/// Root authenticated shell: clean minimal top header, full-height interactive edge-swipe sidebar, and destination stack.
+/// Root authenticated shell: Liquid Glass top controls, Chat/Trajectory/Tasks lanes, full-height edge-swipe drawer, and detail stack.
 struct MainView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
@@ -12,12 +12,6 @@ struct MainView: View {
     @State private var rejectedOpen = false
     @State private var trackingClose = false
     @State private var rejectedClose = false
-
-    private var drawerBadgeCount: Int {
-        let unreadThreads = model.threads.filter { !$0.archived }.reduce(0) { $0 + $1.unreadCount }
-        let askingWorkers = model.workers.filter { !$0.archived && $0.state == "asking" }.count
-        return model.waitingApprovals + unreadThreads + askingWorkers
-    }
 
     var body: some View {
         GeometryReader { geo in
@@ -34,34 +28,45 @@ struct MainView: View {
 
                 drawerScrim(progress: progress, width: width)
 
-                DrawerSheet(
-                    model: model,
-                    progress: progress,
-                    drawerWidth: width,
-                    close: closeDrawer
-                )
-                .offset(x: drawerOffset)
-                .allowsHitTesting(drawerOpen || dragTranslation != nil)
-                .accessibilityHidden(!drawerOpen)
-                .simultaneousGesture(
-                    closeDrawerGesture(width: width),
-                    including: drawerOpen ? .all : .subviews
-                )
+                if drawerOpen || dragTranslation != nil {
+                    DrawerSheet(
+                        model: model,
+                        progress: progress,
+                        drawerWidth: width,
+                        close: closeDrawer
+                    )
+                    .offset(x: drawerOffset)
+                    .simultaneousGesture(
+                        closeDrawerGesture(width: width),
+                        including: drawerOpen ? .all : .subviews
+                    )
+                }
             }
             .sensoryFeedback(.impact(weight: .light), trigger: drawerOpen)
             .sensoryFeedback(.selection, trigger: model.destination)
+            .onChange(of: drawerOpen) { _, isOpen in
+                if isOpen {
+                    Task { await model.refreshWatches() }
+                }
+            }
         }
     }
 
-    // MARK: - Navigation Stack & Minimal Header
+    // MARK: - Navigation Stack & Header
 
     private var mainStack: some View {
         NavigationStack(path: $model.navPath) {
-            content
+            destinationHost
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(t.surface.ignoresSafeArea())
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    topHeader
+                    VStack(spacing: 0) {
+                        topHeader
+                        if model.destination == .chat {
+                            laneTabs
+                        }
+                    }
+                    .background(t.surface)
                 }
                 .toolbar(.hidden, for: .navigationBar)
                 .navigationDestination(for: DetailRoute.self) { route in
@@ -76,23 +81,62 @@ struct MainView: View {
         switch route {
         case .thread(let id):
             ThreadDetailView(threadId: id, model: model)
+        case .draftThread(let quoteId, let quoteText):
+            DraftThreadView(quoteId: quoteId, quoteText: quoteText, model: model)
         case .worker(let id):
             WorkerDetailView(workerId: id, model: model)
+        case .session(let pid):
+            SessionDetailView(pid: pid, model: model)
         }
     }
 
+    private var harnessSubtitle: String? {
+        let trimmed = model.harness.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = trimmed.hasPrefix("acp:") ? String(trimmed.dropFirst(4)) : trimmed
+        return name.isEmpty ? nil : "on \(name)"
+    }
+
+    private var headerStatus: (text: String, color: Color)? {
+        if model.destination != .chat && !model.online, let since = model.awaySince {
+            return ("Offline since \(shortClock(since.timeIntervalSince1970))", t.error)
+        }
+        if !model.online && model.awaySince == nil {
+            return ("Connecting\u{2026}", t.primary)
+        }
+        if model.online && !model.dispatcherConnected && model.destination == .chat {
+            return ("Session starting\u{2026}", t.primary)
+        }
+        return nil
+    }
+
     private var topHeader: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             menuButton
 
-            Text(title)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(t.text)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text(title)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(t.text)
+                        .lineLimit(1)
+                    if model.destination == .chat, let h = harnessSubtitle {
+                        Text(h)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(t.text3)
+                            .lineLimit(1)
+                    }
+                }
+                if let st = headerStatus {
+                    Text(st.text)
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(st.color)
+                        .lineLimit(1)
+                }
+            }
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            if !model.online {
+            if !model.online && model.awaySince == nil {
                 ProgressView()
                     .controlSize(.small)
                     .tint(t.text3)
@@ -100,8 +144,21 @@ struct MainView: View {
                     .glassSurface(in: Circle(), tint: t.container)
                     .transition(.scale(scale: 0.8).combined(with: .opacity))
             }
+
+            if model.destination == .chat || model.destination == .threads {
+                Button {
+                    model.openDraftThread()
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(t.text)
+                        .frame(width: 40, height: 40)
+                        .glassSurface(in: Circle(), tint: t.container, interactive: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("New side thread")
+            }
         }
-        .glassGroup(spacing: 10)
         .padding(.horizontal, 14)
         .padding(.top, 4)
         .padding(.bottom, 6)
@@ -109,27 +166,70 @@ struct MainView: View {
     }
 
     private var menuButton: some View {
-        Button {
+        let count = model.drawerBadgeCount
+        return Button {
             openDrawer()
         } label: {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(t.text)
-                    .frame(width: 40, height: 40)
-                    .glassSurface(in: Circle(), tint: t.container, interactive: true)
-                if drawerBadgeCount > 0 {
-                    Circle()
-                        .fill(t.primary)
-                        .frame(width: 9, height: 9)
-                        .offset(x: -2, y: 2)
-                        .transition(.scale.combined(with: .opacity))
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(t.text)
+                .frame(width: 40, height: 40)
+                .glassSurface(in: Circle(), tint: t.container, interactive: true)
+                .overlay(alignment: .topTrailing) {
+                    if count > 0 {
+                        Text(count > 99 ? "99+" : "\(count)")
+                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                            .foregroundStyle(t.onPrimary)
+                            .padding(.horizontal, 5)
+                            .frame(minWidth: 18, minHeight: 18)
+                            .background(t.primary, in: Capsule())
+                            .offset(x: 4, y: -3)
+                            .transition(.scale.combined(with: .opacity))
+                    }
                 }
-            }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Open sidebar")
-        .animation(Motion.snappy, value: drawerBadgeCount > 0)
+        .accessibilityLabel(count > 0 ? "Open sidebar, \(count) waiting" : "Open sidebar")
+        .animation(Motion.snappy, value: count)
+    }
+
+    /// Chat | Trajectory | Tasks lane tabs matching Android's LaneTabs.
+    private var laneTabs: some View {
+        HStack(spacing: 4) {
+            laneTab(label: "Chat", id: "c")
+            laneTab(label: "Trajectory", id: "t")
+            laneTab(label: "Tasks", id: "k")
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 2)
+    }
+
+    private func laneTab(label: String, id: String) -> some View {
+        let selected = model.chatLane == id
+        return Button {
+            withAnimation(Motion.spring) {
+                model.chatLane = id
+            }
+        } label: {
+            VStack(spacing: 0) {
+                Text(label)
+                    .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? t.text : t.text3)
+                    .padding(.horizontal, 12)
+                    .frame(height: 38)
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 3, bottomLeadingRadius: 0,
+                    bottomTrailingRadius: 0, topTrailingRadius: 3
+                )
+                .fill(selected ? t.primary : Color.clear)
+                .frame(height: 3)
+                .padding(.horizontal, 8)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Scrim & Interactive Drawer Gestures
@@ -153,13 +253,13 @@ struct MainView: View {
     }
 
     private func openDrawerGesture(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+        DragGesture(minimumDistance: 14, coordinateSpace: .global)
             .onChanged { value in
                 guard !drawerOpen && model.navPath.isEmpty else { return }
                 if !trackingOpen && !rejectedOpen {
-                    let nearEdge = value.startLocation.x <= 44
+                    let nearEdge = value.startLocation.x <= 56
                     let horizontal = value.translation.width > 0
-                        && abs(value.translation.width) > abs(value.translation.height) * 1.15
+                        && abs(value.translation.width) > abs(value.translation.height) * 1.2
                     if nearEdge && horizontal {
                         trackingOpen = true
                         dismissKeyboard()
@@ -229,58 +329,69 @@ struct MainView: View {
         }
     }
 
-    // MARK: - Destination Content
+    // MARK: - Destination Content (sheet surfaceLow with 28 pt top corners)
 
     @ViewBuilder
-    private var content: some View {
+    private var destinationHost: some View {
         ZStack {
-            destinationScreen
-                .id(model.destination)
-                .transition(.opacity)
+            switch model.destination {
+            case .chat:
+                chatLanesContent
+            case .search:
+                SearchView(model: model)
+            case .threads:
+                ThreadsView(model: model)
+            case .agents:
+                AgentsView(model: model)
+            case .watches:
+                WatchesView(model: model)
+            case .files:
+                FilesView(model: model)
+            case .usage:
+                UsageView(model: model)
+            case .settings:
+                SettingsView(model: model)
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(t.surfaceLow)
+        .clipShape(
+            UnevenRoundedRectangle(
+                topLeadingRadius: 28, bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0, topTrailingRadius: 28,
+                style: .continuous
+            )
+        )
         .animation(Motion.snappy, value: model.destination)
     }
 
     @ViewBuilder
-    private var destinationScreen: some View {
-        switch model.destination {
-        case .chat:
-            ChatView(model: model, lane: "c")
-        case .trajectory:
+    private var chatLanesContent: some View {
+        switch model.chatLane {
+        case "t":
             ChatView(model: model, lane: "t")
-        case .tasks:
+        case "k":
             TasksView(model: model)
-        case .agents:
-            AgentsView(model: model)
-        case .threads:
-            ThreadsView(model: model)
-        case .search:
-            SearchView(model: model)
-        case .usage:
-            UsageView(model: model)
-        case .watches:
-            WatchesView(model: model)
-        case .settings:
-            SettingsView(model: model)
+        default:
+            ChatView(model: model, lane: "c")
         }
     }
 
     private var title: String {
         switch model.destination {
         case .chat: return model.brand
-        case .trajectory: return "Trajectory"
-        case .tasks: return "Tasks"
-        case .agents: return "Agents"
-        case .threads: return "Side threads"
         case .search: return "Search"
-        case .usage: return "Usage"
+        case .threads: return "Side threads"
+        case .agents: return "Agents"
         case .watches: return "Watches"
+        case .files: return "Files"
+        case .usage: return "Usage"
         case .settings: return "Settings"
         }
     }
 }
 
-/// Full-height edge-to-edge navigation sidebar with full-width interactive rows.
+/// Full-height edge-to-edge navigation sidebar matching Android's DrawerSheet.
 struct DrawerSheet: View {
     @Bindable var model: Model
     let progress: CGFloat
@@ -292,16 +403,64 @@ struct DrawerSheet: View {
         Array(model.threads.filter { !$0.archived }.prefix(3))
     }
 
-    private var recentWorkers: [WorkerInfo] {
-        Array(model.workers.filter { !$0.archived }.prefix(4))
+    private enum RecentAgent: Identifiable {
+        case worker(WorkerInfo)
+        case session(SessionInfo)
+
+        var id: String {
+            switch self {
+            case .worker(let w): return "w:\(w.id)"
+            case .session(let s): return "s:\(s.pid)"
+            }
+        }
+        var name: String {
+            switch self {
+            case .worker(let w): return w.name
+            case .session(let s): return s.name
+            }
+        }
+        var project: String {
+            switch self {
+            case .worker(let w): return w.project
+            case .session(let s): return s.project
+            }
+        }
+        var uiState: String {
+            switch self {
+            case .worker(let w):
+                if w.state == "asking" { return "ask" }
+                if w.state == "running" || w.state == "starting" { return "work" }
+                return "done"
+            case .session(let s):
+                return s.uiState
+            }
+        }
+        var updated: Double {
+            switch self {
+            case .worker(let w): return w.updated
+            case .session(let s): return s.updated
+            }
+        }
+        var rank: Int {
+            switch uiState {
+            case "ask": return 0
+            case "work": return 1
+            default: return 2
+            }
+        }
+    }
+
+    private var recentAgents: [RecentAgent] {
+        let ws = model.workers.filter { !$0.archived && $0.state != "released" }.map(RecentAgent.worker)
+        let ss = model.sessions.filter { !$0.archived }.map(RecentAgent.session)
+        return Array((ws + ss).sorted {
+            if $0.rank != $1.rank { return $0.rank < $1.rank }
+            return $0.updated > $1.updated
+        }.prefix(4))
     }
 
     private var recentWatches: [WatchRule] {
         Array(model.watches.prefix(3))
-    }
-
-    private var openTaskCount: Int {
-        model.tasks.filter { !$0.isDone }.count
     }
 
     var body: some View {
@@ -318,6 +477,8 @@ struct DrawerSheet: View {
                         agentsSection
                         drawerRule
                         watchesSection
+                        drawerRule
+                        filesItem
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
@@ -350,38 +511,21 @@ struct DrawerSheet: View {
 
     @ViewBuilder
     private var primarySection: some View {
+        let chatBadge = model.unreadChat
         drawerItem(
             label: model.brand,
             selected: model.destination == .chat && model.navPath.isEmpty,
-            badge: model.waitingApprovals > 0 ? "\(model.waitingApprovals)" : nil
+            badge: chatBadge > 0 ? (chatBadge > 99 ? "99+" : "\(chatBadge)") : nil
         ) {
             ZStack {
                 Circle().fill(t.primaryContainer).frame(width: 26, height: 26)
-                Image(systemName: "sparkles")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(t.onPrimaryContainer)
+                SeimanGlyph(size: 16, color: t.onPrimaryContainer)
             }
         } action: {
             select(.chat)
         }
 
-        drawerItem(label: "Trajectory", selected: model.destination == .trajectory) {
-            Image(systemName: "list.bullet.indent").font(.system(size: 16))
-        } action: {
-            select(.trajectory)
-        }
-
-        drawerItem(
-            label: "Tasks",
-            selected: model.destination == .tasks,
-            badge: openTaskCount > 0 ? "\(openTaskCount)" : nil
-        ) {
-            Image(systemName: "checklist").font(.system(size: 16))
-        } action: {
-            select(.tasks)
-        }
-
-        drawerItem(label: "Search", selected: model.destination == .search) {
+        drawerItem(label: "Search", selected: model.destination == .search && model.navPath.isEmpty) {
             Image(systemName: "magnifyingglass").font(.system(size: 16))
         } action: {
             select(.search)
@@ -397,17 +541,23 @@ struct DrawerSheet: View {
             let isSelected = model.navPath.last == .thread(th.id)
             drawerItem(
                 label: th.name,
-                sub: th.busy ? (th.doing.isEmpty ? "Working..." : th.doing) : th.last,
+                sub: th.busy ? (th.doing.isEmpty ? "Working\u{2026}" : th.doing) : "",
                 selected: isSelected,
-                badge: th.unreadCount > 0 ? "\(th.unreadCount)" : nil,
+                badge: th.unreadCount > 0 ? (th.unreadCount > 99 ? "99+" : "\(th.unreadCount)") : nil,
                 busy: th.busy
             ) {
                 Image(systemName: "text.bubble").font(.system(size: 16))
             } action: {
-                withAnimation(Motion.snappy) {
-                    model.openThread(th.id)
-                }
+                withAnimation(Motion.snappy) { model.openThread(th.id) }
                 close()
+            }
+        }
+        if model.threadsArchived > 0 {
+            drawerItem(label: "Archived", selected: false) {
+                Image(systemName: "archivebox").font(.system(size: 16))
+            } action: {
+                select(.threads)
+                Task { await model.refreshThreads(includeArchived: true) }
             }
         }
     }
@@ -417,13 +567,30 @@ struct DrawerSheet: View {
         sectionHeader("Agents", selected: model.destination == .agents && model.navPath.isEmpty) {
             select(.agents)
         }
-        ForEach(recentWorkers) { w in
-            let isSelected = model.navPath.last == .worker(w.id)
-            drawerItem(label: w.name, sub: w.model, selected: isSelected) {
-                workerMiniTile(w)
+        ForEach(recentAgents) { agent in
+            let isSelected: Bool = {
+                switch agent {
+                case .worker(let w): return model.navPath.last == .worker(w.id)
+                case .session(let s): return model.navPath.last == .session(s.pid)
+                }
+            }()
+            let timeText: String = {
+                guard agent.updated > 0 else { return "" }
+                return agent.uiState == "done" ? whenText(agent.updated) : shortAge(agent.updated)
+            }()
+            drawerItem(
+                label: agent.name,
+                sub: (agent.project.isEmpty || agent.project == agent.name) ? "" : agent.project,
+                selected: isSelected,
+                trailText: timeText
+            ) {
+                agentMiniTile(agent)
             } action: {
                 withAnimation(Motion.snappy) {
-                    model.openWorker(w.id)
+                    switch agent {
+                    case .worker(let w): model.openWorker(w.id)
+                    case .session(let s): model.openSession(s.pid)
+                    }
                 }
                 close()
             }
@@ -432,36 +599,47 @@ struct DrawerSheet: View {
 
     @ViewBuilder
     private var watchesSection: some View {
-        sectionHeader("Watches", selected: model.destination == .watches) {
+        sectionHeader("Watches", selected: model.destination == .watches && model.navPath.isEmpty) {
             select(.watches)
         }
         ForEach(recentWatches) { rule in
-            drawerItem(label: rule.title.isEmpty ? rule.trigger : rule.title, selected: false) {
-                Image(systemName: "bell.badge").font(.system(size: 16))
+            drawerItem(
+                label: rule.title.isEmpty ? rule.sub : rule.title,
+                selected: false,
+                trailText: (rule.group == "time" && rule.at > 0) ? dueLabel(rule.at) : ""
+            ) {
+                Image(systemName: watchIcon(rule.group)).font(.system(size: 16))
             } action: {
                 select(.watches)
             }
         }
     }
 
+    private var filesItem: some View {
+        drawerItem(label: "Files", selected: model.destination == .files && model.navPath.isEmpty) {
+            Image(systemName: "photo.on.rectangle.angled").font(.system(size: 16))
+        } action: {
+            select(.files)
+        }
+    }
+
     private var drawerFooter: some View {
         VStack(alignment: .leading, spacing: 2) {
             drawerRule
-            drawerItem(label: "Usage", selected: model.destination == .usage) {
-                Image(systemName: "chart.bar").font(.system(size: 16))
+            let pctText = model.fiveHourUtilization.map { "\(Int(($0 * 100).rounded()))%" } ?? ""
+            drawerItem(
+                label: "Usage",
+                selected: model.destination == .usage && model.navPath.isEmpty,
+                trailText: pctText
+            ) {
+                UsageRing(fraction: model.fiveHourUtilization ?? 0)
             } action: {
                 select(.usage)
             }
-            drawerItem(label: "Settings", selected: model.destination == .settings) {
+            drawerItem(label: "Settings", selected: model.destination == .settings && model.navPath.isEmpty) {
                 Image(systemName: "slider.horizontal.3").font(.system(size: 16))
             } action: {
                 select(.settings)
-            }
-            drawerItem(label: "Lock", selected: false) {
-                Image(systemName: "lock").font(.system(size: 16))
-            } action: {
-                close()
-                model.lock()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -482,7 +660,7 @@ struct DrawerSheet: View {
         Rectangle()
             .fill(t.containerHighest)
             .frame(height: 1)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 14)
             .padding(.vertical, 6)
     }
 
@@ -498,7 +676,7 @@ struct DrawerSheet: View {
                     .foregroundStyle(selected ? t.primary : t.text3)
             }
             .padding(.horizontal, 14)
-            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
         }
         .buttonStyle(DrawerRowButtonStyle(selected: selected, tokens: t))
     }
@@ -508,6 +686,7 @@ struct DrawerSheet: View {
         sub: String = "",
         selected: Bool,
         badge: String? = nil,
+        trailText: String = "",
         busy: Bool = false,
         @ViewBuilder icon: () -> Icon,
         action: @escaping () -> Void
@@ -538,12 +717,10 @@ struct DrawerSheet: View {
                     Text(badge)
                         .font(.system(size: 12, weight: .semibold).monospacedDigit())
                         .foregroundStyle(selected ? t.onPrimaryContainer : t.primary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(
-                            (selected ? t.onPrimaryContainer.opacity(0.14) : t.primaryContainer),
-                            in: Capsule()
-                        )
+                } else if !trailText.isEmpty {
+                    Text(trailText)
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(selected ? t.onPrimaryContainer.opacity(0.8) : t.text3)
                 }
             }
             .padding(.horizontal, 14)
@@ -552,19 +729,59 @@ struct DrawerSheet: View {
         .buttonStyle(DrawerRowButtonStyle(selected: selected, tokens: t))
     }
 
-    private func workerMiniTile(_ w: WorkerInfo) -> some View {
+    private func agentMiniTile(_ agent: RecentAgent) -> some View {
         let (bg, fg, sym): (Color, Color, String) = {
-            switch w.state {
-            case "asking": return (t.warn, t.onWarn, "questionmark")
-            case "running": return (t.primary, t.onPrimary, "sparkles")
-            case "failed": return (t.containerHigh, t.error, "exclamationmark")
-            default: return (t.containerHigh, t.text2, "checkmark")
+            switch agent {
+            case .worker(let w):
+                switch w.state {
+                case "asking": return (t.warn, t.onWarn, "questionmark")
+                case "running", "starting": return (t.primary, t.onPrimary, "sparkles")
+                case "failed": return (t.containerHigh, t.error, "exclamationmark")
+                case "stopped": return (t.containerHigh, t.text2, "stop.fill")
+                default: return (t.containerHigh, t.text2, "checkmark")
+                }
+            case .session(let s):
+                switch s.uiState {
+                case "ask": return (t.warn, t.onWarn, "questionmark")
+                case "work": return (t.primary, t.onPrimary, "terminal")
+                default: return (t.containerHighest, t.text2, "clock")
+                }
             }
         }()
         return ZStack {
             Circle().fill(bg).frame(width: 24, height: 24)
             Image(systemName: sym).font(.system(size: 11, weight: .bold)).foregroundStyle(fg)
         }
+    }
+}
+
+/// Circular usage progress ring matching Android's UsageRing in the drawer footer.
+struct UsageRing: View {
+    let fraction: Double
+    @Environment(\.tokens) private var t
+
+    var body: some View {
+        let clamped = min(max(fraction, 0), 1)
+        let color = clamped >= 0.85 ? t.error : (clamped >= 0.65 ? t.warn : t.primary)
+        ZStack {
+            Circle()
+                .stroke(t.containerHighest, lineWidth: 2.5)
+            Circle()
+                .trim(from: 0, to: clamped)
+                .stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 20, height: 20)
+    }
+}
+
+func watchIcon(_ group: String) -> String {
+    switch group {
+    case "time": return "clock"
+    case "exits": return "terminal"
+    case "hook": return "link"
+    case "reboot": return "arrow.clockwise"
+    default: return "bell.badge"
     }
 }
 
@@ -578,9 +795,9 @@ private struct DrawerRowButtonStyle: ButtonStyle {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 fill(pressed: configuration.isPressed),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 24, style: .continuous)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
             .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
             .animation(Motion.snappy, value: configuration.isPressed)
     }

@@ -19,7 +19,7 @@ func dismissKeyboard() {
 
 /// Liquid Glass helpers for floating controls; messages and screenshots stay solid.
 extension View {
-    /// A floating control surface: iOS 26 Liquid Glass, or a translucent material with a hairline border on iOS 17-25.
+    /// A floating control surface: iOS 26 Liquid Glass, or a translucent material with a subtle border on iOS 17-25.
     @ViewBuilder
     func glassSurface(in shape: some Shape, tint: Color? = nil, interactive: Bool = false) -> some View {
         if #available(iOS 26, *) {
@@ -32,7 +32,7 @@ extension View {
         } else {
             background(.ultraThinMaterial, in: shape)
                 .background((tint ?? .clear).opacity(0.12), in: shape)
-                .overlay(shape.stroke(Color.white.opacity(0.14), lineWidth: 0.5))
+                .overlay(shape.stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
         }
     }
 
