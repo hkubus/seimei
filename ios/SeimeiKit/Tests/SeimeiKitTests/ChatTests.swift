@@ -382,4 +382,111 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(formatTraceDuration(102.0), "1m 42s")
         XCTAssertEqual(formatTraceDuration(3900.0), "1h 5m")
     }
+
+    func testBottomPinStateHydrationDynamicLayoutCompactionAndUserScroll() {
+        var pin = BottomPinState(pinned: true)
+        XCTAssertTrue(pin.pinned)
+        pin.beginPin(now: 100.0, settleFor: 0.9)
+
+        // Initial hydration: empty list grows to 15000pt and pushes bottom offscreen -> stays pinned and repins.
+        XCTAssertTrue(
+            pin.updateGeometry(
+                oldContentHeight: 180, newContentHeight: 15000,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 6000, loadingOlder: false, now: 100.1
+            )
+        )
+        XCTAssertTrue(pin.pinned)
+
+        // LazyVStack realizes taller markdown/image rows after first scrollTo -> still repins.
+        XCTAssertTrue(
+            pin.updateGeometry(
+                oldContentHeight: 15000, newContentHeight: 17400,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 2400, loadingOlder: false, now: 100.2
+            )
+        )
+        XCTAssertTrue(pin.pinned)
+
+        // Settled at exact bottom -> no further repin.
+        XCTAssertFalse(
+            pin.updateGeometry(
+                oldContentHeight: 17400, newContentHeight: 17400,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 0, loadingOlder: false, now: 100.3
+            )
+        )
+
+        // Late image load or turn_done compaction changes contentHeight after settle window -> repins while pinned.
+        XCTAssertTrue(
+            pin.updateGeometry(
+                oldContentHeight: 17400, newContentHeight: 11200,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 320, loadingOlder: false, now: 105.0
+            )
+        )
+        XCTAssertTrue(pin.pinned)
+
+        // User drags up away from bottom -> unpins immediately and never fights the user.
+        pin.setUserInteracting(true)
+        XCTAssertFalse(
+            pin.updateGeometry(
+                oldContentHeight: 11200, newContentHeight: 11200,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 220, loadingOlder: false, now: 106.0
+            )
+        )
+        XCTAssertFalse(pin.pinned)
+        pin.setUserInteracting(false)
+        XCTAssertFalse(pin.pinned)
+
+        // New message arrives while user is scrolled up -> does not repin or yank viewport.
+        XCTAssertFalse(
+            pin.updateGeometry(
+                oldContentHeight: 11200, newContentHeight: 11600,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 620, loadingOlder: false, now: 107.0
+            )
+        )
+        XCTAssertFalse(pin.pinned)
+
+        // User scrolls back down near the bottom -> re-pins cleanly.
+        pin.setUserInteracting(true)
+        XCTAssertFalse(
+            pin.updateGeometry(
+                oldContentHeight: 11600, newContentHeight: 11600,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 12, loadingOlder: false, now: 108.0
+            )
+        )
+        pin.setUserInteracting(false)
+        XCTAssertTrue(pin.pinned)
+
+        // Status-bar tap jumps away from bottom with no size change outside settle window -> unpins.
+        XCTAssertFalse(
+            pin.updateGeometry(
+                oldContentHeight: 11600, newContentHeight: 11600,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 8000, loadingOlder: false, now: 112.0
+            )
+        )
+        XCTAssertFalse(pin.pinned)
+
+        // Loading earlier never repins even if pinned were true.
+        pin.beginPin(now: 120.0)
+        XCTAssertFalse(
+            pin.updateGeometry(
+                oldContentHeight: 11600, newContentHeight: 19000,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 7400, loadingOlder: true, now: 120.1
+            )
+        )
+
+        // iOS 17 fallback (hasGeometry == false): unpin stays unpinned after finger lifts.
+        var ios17 = BottomPinState(pinned: true)
+        ios17.setUserInteracting(true)
+        ios17.unpin()
+        ios17.setUserInteracting(false)
+        XCTAssertFalse(ios17.pinned)
+    }
 }

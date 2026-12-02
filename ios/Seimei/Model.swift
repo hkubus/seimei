@@ -159,6 +159,7 @@ final class Model {
     // Chat & trajectory feeds + persisted composer state
     private(set) var chatItems: [ChatItem] = []
     private(set) var trajectoryItems: [ChatItem] = []
+    private(set) var historyGeneration = 0
     private(set) var pendingMessages: [PendingMessage] = []
     private(set) var hasOlder = false
     private(set) var loadingOlder = false
@@ -177,6 +178,7 @@ final class Model {
     private(set) var detailKind: String?
     private(set) var detailId: String?
     private(set) var detailItems: [ChatItem] = []
+    private(set) var detailLoadGeneration = 0
     private(set) var detailPending: [PendingMessage] = []
     private(set) var detailLoading = false
     private(set) var detailReach: String?
@@ -635,6 +637,7 @@ final class Model {
         trajLog = ChatLog(lane: "t", asks: asks)
         chatItems = []
         trajectoryItems = []
+        historyGeneration = 0
         waitingApprovals = 0
         decidingAids = []
         replyTo = nil
@@ -652,6 +655,7 @@ final class Model {
         detailKind = nil
         detailId = nil
         detailItems = []
+        detailLoadGeneration = 0
         detailPending = []
         detailRawEvents = []
         detailLastEventId = 0
@@ -803,6 +807,7 @@ final class Model {
         let echoed = Set(evs.map { jsonStr($0, "cid") }.filter { !$0.isEmpty })
         pendingMessages.removeAll { echoed.contains($0.id) }
         rebuildLogs()
+        historyGeneration += 1
     }
 
     func loadOlder() {
@@ -1094,6 +1099,7 @@ final class Model {
         detailKind = nil
         detailId = nil
         detailItems = []
+        detailLoadGeneration = 0
         detailPending = []
         detailRawEvents = []
         detailLastEventId = 0
@@ -1445,6 +1451,7 @@ final class Model {
                 detailLog.add(e)
             }
             detailItems = detailLog.items
+            detailLoadGeneration += 1
             return
         }
         guard !evs.isEmpty else { return }

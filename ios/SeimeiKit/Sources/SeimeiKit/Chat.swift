@@ -1682,3 +1682,92 @@ public func turnTraceSummary(_ trace: TurnTrace) -> String {
     if trace.failed > 0 { parts.append("\(trace.failed) failed") }
     return parts.joined(separator: " \u{00B7} ")
 }
+
+/// Pure scroll-pinning state machine for bottom-anchored chat feeds.
+public struct BottomPinState: Equatable, Sendable {
+    public var pinned: Bool
+    public var userInteracting: Bool
+    public var hasGeometry: Bool
+    public var lastDistance: Double
+    public var settleUntil: Double
+
+    public static let repinThreshold: Double = 16
+    public static let unpinThreshold: Double = 56
+    public static let externalUnpinThreshold: Double = 64
+    public static let reattachThreshold: Double = 36
+
+    public init(pinned: Bool = true) {
+        self.pinned = pinned
+        self.userInteracting = false
+        self.hasGeometry = false
+        self.lastDistance = 0
+        self.settleUntil = 0
+    }
+
+    public mutating func beginPin(now: Double, settleFor: Double = 0.9) {
+        pinned = true
+        if settleFor > 0 {
+            settleUntil = max(settleUntil, now + settleFor)
+        }
+    }
+
+    public mutating func unpin() {
+        pinned = false
+        settleUntil = 0
+    }
+
+    public mutating func setUserInteracting(_ active: Bool) {
+        userInteracting = active
+        if active {
+            settleUntil = 0
+        } else if hasGeometry {
+            if lastDistance <= Self.reattachThreshold {
+                pinned = true
+            } else if lastDistance > Self.unpinThreshold {
+                pinned = false
+            }
+        }
+    }
+
+    /// Processes a scroll geometry update; returns true when the view should re-scroll to bottom.
+    public mutating func updateGeometry(
+        oldContentHeight: Double,
+        newContentHeight: Double,
+        oldViewportHeight: Double,
+        newViewportHeight: Double,
+        distanceFromBottom: Double,
+        loadingOlder: Bool,
+        now: Double
+    ) -> Bool {
+        let dist = max(0, distanceFromBottom)
+        hasGeometry = true
+        lastDistance = dist
+        if userInteracting {
+            if dist > Self.unpinThreshold {
+                pinned = false
+            } else if dist <= Self.reattachThreshold {
+                pinned = true
+            }
+            return false
+        }
+        if loadingOlder {
+            return false
+        }
+        let sizeChanged = abs(newContentHeight - oldContentHeight) > 1
+            || abs(newViewportHeight - oldViewportHeight) > 1
+        let settling = now < settleUntil
+        if pinned {
+            if dist > Self.repinThreshold && (sizeChanged || settling) {
+                return true
+            }
+            if !sizeChanged && !settling && dist > Self.externalUnpinThreshold {
+                pinned = false
+            }
+            return false
+        }
+        if !sizeChanged && dist <= 24 {
+            pinned = true
+        }
+        return false
+    }
+}

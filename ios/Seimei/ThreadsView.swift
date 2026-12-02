@@ -415,7 +415,8 @@ struct ThreadDetailView: View {
     @State private var attachedImages: [Data] = []
     @State private var attachedFiles: [(name: String, data: Data)] = []
     @State private var pickingFile = false
-    @State private var nearBottom = true
+    @State private var pinState = BottomPinState(pinned: true)
+    @State private var settleTask: Task<Void, Never>?
     @State private var showSendSheet = false
     @State private var showDetails = false
     @State private var lightboxFile: String?
@@ -492,16 +493,28 @@ struct ThreadDetailView: View {
                         .padding(.vertical, 4)
                     }
 
-                    Color.clear.frame(height: 8).id("bottom")
-                        .onAppear { nearBottom = true }
-                        .onDisappear { nearBottom = false }
+                    Color.clear.frame(height: 14).id("bottom")
+                        .onAppear {
+                            if !pinState.hasGeometry && !pinState.userInteracting { pinState.pinned = true }
+                        }
+                        .onDisappear {
+                            if !pinState.hasGeometry && pinState.userInteracting { pinState.pinned = false }
+                        }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.top, 12)
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
             .background(t.surfaceLow)
+            .trackBottomScroll(
+                state: $pinState,
+                onUserScrollStart: { settleTask?.cancel() },
+                onRepin: {
+                    guard pinState.pinned, !pinState.userInteracting else { return }
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            )
             .safeAreaInset(edge: .top, spacing: 0) {
                 header
             }
@@ -520,17 +533,43 @@ struct ThreadDetailView: View {
                     )
                 }
             }
+            .onChange(of: model.detailLoadGeneration) { _, _ in
+                guard !model.detailItems.isEmpty else { return }
+                pinState.beginPin(now: Date().timeIntervalSinceReferenceDate)
+                settleTask?.cancel()
+                proxy.scrollTo("bottom", anchor: .bottom)
+                settleTask = runBottomSettle(
+                    proxy: proxy,
+                    isPinned: { pinState.pinned },
+                    isInteracting: { pinState.userInteracting },
+                    needsTick: { !pinState.hasGeometry || pinState.lastDistance > BottomPinState.repinThreshold }
+                )
+            }
             .onChange(of: model.detailItems.last?.id) { oldId, newId in
                 guard newId != nil else { return }
                 if oldId == nil {
+                    pinState.beginPin(now: Date().timeIntervalSinceReferenceDate)
+                    settleTask?.cancel()
                     proxy.scrollTo("bottom", anchor: .bottom)
-                } else if nearBottom {
+                    settleTask = runBottomSettle(
+                        proxy: proxy,
+                        isPinned: { pinState.pinned },
+                        isInteracting: { pinState.userInteracting },
+                        needsTick: { !pinState.hasGeometry || pinState.lastDistance > BottomPinState.repinThreshold }
+                    )
+                } else if pinState.pinned {
+                    pinState.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: 0.4)
                     withAnimation(Motion.spring) { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
             }
             .onChange(of: model.detailPending.count) { oldCount, newCount in
                 guard newCount > oldCount else { return }
+                pinState.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: 0.4)
                 withAnimation(Motion.spring) { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            .onDisappear {
+                settleTask?.cancel()
+                settleTask = nil
             }
         }
         .toolbar(.hidden, for: .navigationBar)

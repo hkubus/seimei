@@ -9,11 +9,13 @@ struct ChatView: View {
     @Bindable var model: Model
     let lane: String
     @Environment(\.tokens) private var t
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var pickingPhotos = false
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var pickingFile = false
-    @State private var nearBottom = true
+    @State private var pinState = BottomPinState(pinned: true)
+    @State private var settleTask: Task<Void, Never>?
     @State private var lightboxFile: String?
     @State private var downloadShareURL: URL?
 
@@ -21,7 +23,16 @@ struct ChatView: View {
         lane == "t" ? model.trajectoryItems : model.chatItems
     }
 
-    private var lastItemId: String? { items.last?.id }
+    private var bottomSignature: String {
+        let last = items.last
+        let hasTrace: Bool
+        if case .msg(_, _, _, _, _, _, _, _, _, _, _, _, _, let trace) = last {
+            hasTrace = trace != nil
+        } else {
+            hasTrace = false
+        }
+        return "\(items.count):\(last?.id ?? ""):\(hasTrace)"
+    }
 
     private var canSend: Bool {
         !model.chatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -43,14 +54,14 @@ struct ChatView: View {
                         }
                     }
 
-                if !nearBottom && !items.isEmpty {
+                if !pinState.pinned && !items.isEmpty {
                     latestButton(proxy: proxy)
                         .padding(.trailing, 16)
                         .padding(.bottom, 74)
                         .transition(.scale(scale: 0.85).combined(with: .opacity))
                 }
             }
-            .animation(Motion.snappy, value: nearBottom)
+            .animation(Motion.snappy, value: pinState.pinned)
         }
         .photosPicker(isPresented: $pickingPhotos, selection: $selectedPhotos, maxSelectionCount: 4, matching: .images)
         .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.data, .item]) { result in
@@ -69,14 +80,36 @@ struct ChatView: View {
                 ShareSheet(items: [url])
             }
         }
+        .onDisappear {
+            settleTask?.cancel()
+            settleTask = nil
+        }
+    }
+
+    private func pinToBottom(proxy: ScrollViewProxy, animated: Bool, settle: Bool) {
+        guard model.gotoItemKey == nil else { return }
+        pinState.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: settle ? 0.9 : 0.25)
+        settleTask?.cancel()
+        if animated {
+            withAnimation(Motion.spring) {
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+        } else {
+            proxy.scrollTo("bottom", anchor: .bottom)
+        }
+        guard settle else { return }
+        settleTask = runBottomSettle(
+            proxy: proxy,
+            isPinned: { pinState.pinned },
+            isInteracting: { pinState.userInteracting },
+            isLoadingOlder: { model.loadingOlder },
+            needsTick: { !pinState.hasGeometry || pinState.lastDistance > BottomPinState.repinThreshold }
+        )
     }
 
     private func latestButton(proxy: ScrollViewProxy) -> some View {
         Button {
-            nearBottom = true
-            withAnimation(Motion.spring) {
-                proxy.scrollTo("bottom", anchor: .bottom)
-            }
+            pinToBottom(proxy: proxy, animated: true, settle: true)
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "arrow.down")
@@ -127,73 +160,105 @@ struct ChatView: View {
                 }
 
                 Color.clear
-                    .frame(height: 8)
+                    .frame(height: 14)
                     .id("bottom")
-                    .onAppear { nearBottom = true }
-                    .onDisappear { nearBottom = false }
+                    .onAppear {
+                        if !pinState.hasGeometry && !pinState.userInteracting {
+                            pinState.pinned = true
+                        }
+                    }
+                    .onDisappear {
+                        if !pinState.hasGeometry && pinState.userInteracting {
+                            pinState.pinned = false
+                        }
+                    }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.top, 12)
         }
         .defaultScrollAnchor(.bottom)
         .scrollDismissesKeyboard(.interactively)
         .background(t.surfaceLow)
+        .trackBottomScroll(
+            state: $pinState,
+            loadingOlder: model.loadingOlder,
+            onUserScrollStart: {
+                settleTask?.cancel()
+            },
+            onRepin: {
+                guard pinState.pinned, !pinState.userInteracting, !model.loadingOlder, model.gotoItemKey == nil else {
+                    return
+                }
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+        )
         .onAppear {
             if let target = model.gotoItemKey {
                 model.gotoItemKey = nil
+                pinState.unpin()
+                settleTask?.cancel()
                 proxy.scrollTo(target, anchor: .center)
-            } else {
-                proxy.scrollTo("bottom", anchor: .bottom)
                 DispatchQueue.main.async {
-                    proxy.scrollTo("bottom", anchor: .bottom)
+                    proxy.scrollTo(target, anchor: .center)
                 }
+            } else {
+                pinToBottom(proxy: proxy, animated: false, settle: true)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && pinState.pinned && model.gotoItemKey == nil && !items.isEmpty {
+                pinToBottom(proxy: proxy, animated: false, settle: true)
+            }
+        }
+        .onChange(of: model.historyGeneration) { _, _ in
+            guard model.gotoItemKey == nil else { return }
+            if pinState.pinned {
+                pinToBottom(proxy: proxy, animated: false, settle: true)
             }
         }
         .onChange(of: model.gotoItemKey) { _, target in
             guard let target else { return }
             model.gotoItemKey = nil
+            pinState.unpin()
+            settleTask?.cancel()
             withAnimation(Motion.spring) {
                 proxy.scrollTo(target, anchor: .center)
             }
         }
-        .onChange(of: lastItemId) { oldId, newId in
-            guard newId != nil else { return }
+        .onChange(of: bottomSignature) { oldSig, newSig in
+            guard !items.isEmpty, !model.loadingOlder else { return }
             let isOpenApproval: Bool = {
                 if case .approval(_, _, _, _, _, _, _, let outcome, _, _, _, _, _) = items.last {
                     return outcome == nil
                 }
                 return false
             }()
-            if oldId == nil {
-                proxy.scrollTo("bottom", anchor: .bottom)
-            } else if nearBottom || isOpenApproval {
-                withAnimation(Motion.spring) {
-                    proxy.scrollTo("bottom", anchor: .bottom)
-                }
+            let wasEmpty = oldSig.hasPrefix("0:")
+            let oldLastId = oldSig.split(separator: ":", omittingEmptySubsequences: false).dropFirst().first
+            let newLastId = newSig.split(separator: ":", omittingEmptySubsequences: false).dropFirst().first
+            if wasEmpty {
+                pinToBottom(proxy: proxy, animated: false, settle: true)
+            } else if pinState.pinned || isOpenApproval {
+                // Non-animated settle when compaction shrinks the list in place; animated when a new row lands.
+                pinToBottom(proxy: proxy, animated: oldLastId != newLastId, settle: true)
             }
         }
         .onChange(of: model.pendingMessages.count) { oldCount, newCount in
             guard newCount > oldCount else { return }
-            nearBottom = true
-            withAnimation(Motion.spring) {
-                proxy.scrollTo("bottom", anchor: .bottom)
-            }
+            pinToBottom(proxy: proxy, animated: true, settle: true)
         }
         .onChange(of: model.liveTextTotalCount) { _, count in
-            guard count > 0, nearBottom, model.liveStreams.contains(where: { $0.lane == lane }) else { return }
+            guard count > 0, pinState.pinned, !pinState.userInteracting,
+                  model.liveStreams.contains(where: { $0.lane == lane }) else { return }
             proxy.scrollTo("bottom", anchor: .bottom)
         }
         .onChange(of: model.dispatcherBusy) { _, busy in
-            guard busy, lane == "c", nearBottom else { return }
-            withAnimation(Motion.spring) {
-                proxy.scrollTo("bottom", anchor: .bottom)
-            }
+            guard busy, lane == "c", pinState.pinned, !pinState.userInteracting else { return }
+            pinToBottom(proxy: proxy, animated: true, settle: false)
         }
         .onChange(of: model.quickBusy) { _, busy in
-            guard busy > 0, lane == "c", nearBottom else { return }
-            withAnimation(Motion.spring) {
-                proxy.scrollTo("bottom", anchor: .bottom)
-            }
+            guard busy > 0, lane == "c", pinState.pinned, !pinState.userInteracting else { return }
+            pinToBottom(proxy: proxy, animated: true, settle: false)
         }
     }
 
@@ -240,6 +305,8 @@ struct ChatView: View {
 
     private var loadOlderButton: some View {
         Button {
+            pinState.unpin()
+            settleTask?.cancel()
             model.loadOlder()
         } label: {
             Group {
@@ -2041,6 +2108,96 @@ struct ImageLightboxView: View {
         }
         .task(id: file) {
             image = await model.loadImage(file: file, thumb: false)
+        }
+    }
+}
+
+// MARK: - Bottom-Pinned Scroll Tracking
+
+private struct ScrollBottomMetrics: Equatable {
+    let contentHeight: Double
+    let viewportHeight: Double
+    let distanceFromBottom: Double
+}
+
+@MainActor
+func runBottomSettle(
+    proxy: ScrollViewProxy,
+    isPinned: @escaping @MainActor () -> Bool,
+    isInteracting: @escaping @MainActor () -> Bool,
+    isLoadingOlder: @escaping @MainActor () -> Bool = { false },
+    needsTick: @escaping @MainActor () -> Bool
+) -> Task<Void, Never> {
+    Task { @MainActor in
+        // Re-anchor across initial LazyVStack measurement passes so tall markdown/image rows settle at the real bottom.
+        for delayMs in [30 as UInt64, 90, 220, 450] {
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            guard !Task.isCancelled, isPinned(), !isInteracting(), !isLoadingOlder() else { return }
+            if needsTick() {
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+        }
+    }
+}
+
+extension View {
+    /// Tracks bottom-pinning cleanly on iOS 18+ via ScrollGeometry/ScrollPhase and falls back to drag-aware tracking on iOS 17.
+    @ViewBuilder
+    func trackBottomScroll(
+        state: Binding<BottomPinState>,
+        loadingOlder: Bool = false,
+        onUserScrollStart: @escaping () -> Void,
+        onRepin: @escaping () -> Void
+    ) -> some View {
+        if #available(iOS 18.0, *) {
+            self
+                .onScrollPhaseChange { _, newPhase in
+                    let active = newPhase == .tracking || newPhase == .interacting || newPhase == .decelerating
+                    if active { onUserScrollStart() }
+                    state.wrappedValue.setUserInteracting(active)
+                }
+                .onScrollGeometryChange(for: ScrollBottomMetrics.self) { geo in
+                    let contentHeight = Double(geo.contentSize.height).rounded()
+                    let viewportHeight = Double(geo.visibleRect.height).rounded()
+                    let distance = max(0, Double(geo.contentSize.height - geo.visibleRect.maxY)).rounded()
+                    return ScrollBottomMetrics(
+                        contentHeight: contentHeight,
+                        viewportHeight: viewportHeight,
+                        distanceFromBottom: distance
+                    )
+                } action: { old, new in
+                    let needsRepin = state.wrappedValue.updateGeometry(
+                        oldContentHeight: old.contentHeight,
+                        newContentHeight: new.contentHeight,
+                        oldViewportHeight: old.viewportHeight,
+                        newViewportHeight: new.viewportHeight,
+                        distanceFromBottom: new.distanceFromBottom,
+                        loadingOlder: loadingOlder,
+                        now: Date().timeIntervalSinceReferenceDate
+                    )
+                    if needsRepin {
+                        DispatchQueue.main.async {
+                            onRepin()
+                        }
+                    }
+                }
+        } else {
+            self.simultaneousGesture(
+                DragGesture(minimumDistance: 8)
+                    .onChanged { value in
+                        if !state.wrappedValue.userInteracting {
+                            onUserScrollStart()
+                            state.wrappedValue.setUserInteracting(true)
+                        }
+                        // Finger dragging down scrolls content up toward older messages.
+                        if value.translation.height > 12 {
+                            state.wrappedValue.unpin()
+                        }
+                    }
+                    .onEnded { _ in
+                        state.wrappedValue.setUserInteracting(false)
+                    }
+            )
         }
     }
 }
