@@ -25,6 +25,7 @@ pub mod permissions;
 pub mod plan;
 pub mod plugins;
 pub mod push;
+pub mod quick;
 pub mod recall;
 pub mod search;
 pub mod secrets;

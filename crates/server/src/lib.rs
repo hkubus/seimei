@@ -31,6 +31,7 @@ use seimei_core::events::{Event, EventLog};
 use seimei_core::files::{Files, MAX_MODEL_BYTES};
 use seimei_core::metrics::WorkerEvents;
 use seimei_core::push::{self as push_mod, Push};
+use seimei_core::quick::{QuickLane, QuickRequest};
 use seimei_core::secrets::{Refused, Secrets};
 use seimei_core::sessions::{self, Live, SessionSource, Watcher};
 use seimei_core::tasks::{self, Board};
@@ -111,6 +112,7 @@ pub struct App {
     pub theme: PathBuf,
     pub board: Arc<Mutex<Board>>,
     pub dispatcher: Arc<Dispatcher>,
+    pub quick: Arc<QuickLane>,
     pub approvals: Arc<Approvals>,
     pub files: Arc<Files>,
     pub uploads: Arc<Uploads>,
@@ -249,6 +251,7 @@ impl App {
         let about = disp.about.clone();
         let dispatcher =
             Dispatcher::new(disp, events.clone(), state, usage.clone(), approvals.clone(), audit.clone(), tools);
+        let quick = QuickLane::new(brand.clone(), dispatcher.clone(), events.clone(), pool.clone(), audit.clone());
         let voice = voice.on.then(|| {
             let p = pool.clone();
             seimei_core::voice::Voice::new(
@@ -282,6 +285,7 @@ impl App {
             theme: state.join("theme.json"),
             board,
             dispatcher,
+            quick,
             approvals,
             files,
             uploads,
@@ -1826,9 +1830,21 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
         }
         None => None,
     };
+    let parallel = b["mode"].as_str() == Some("parallel");
+    if parallel && app.dispatcher.busy() && !app.approvals.dispatcher_open() {
+        let id = app.quick.send(QuickRequest {
+            text: said,
+            names,
+            images: saved,
+            files: infos,
+            cid,
+            reply: reply.map(|e| (*e).clone()),
+        });
+        return ok(json!({"ok": true, "mode": "parallel", "id": id}));
+    }
     app.approvals.chat();
     app.dispatcher.send(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
-    ok(json!({"ok": true}))
+    ok(json!({"ok": true, "mode": "dispatcher"}))
 }
 
 async fn interrupt(State(app): Shared) -> Response {

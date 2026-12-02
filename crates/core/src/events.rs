@@ -531,7 +531,12 @@ impl Inner {
         if self.turn.get("lane").and_then(Value::as_str) == Some("t") {
             let why = self.turn.get("why").cloned().unwrap_or(json!(""));
             let from = self.turn.get("turn").cloned().unwrap_or(Value::Null);
-            self.turn = Map::from_iter([("lane".into(), json!("c")), ("from".into(), from), ("why".into(), why)]);
+            self.turn = Map::from_iter([
+                ("lane".into(), json!("c")),
+                ("from".into(), from.clone()),
+                ("why".into(), why),
+                ("turn_id".into(), from),
+            ]);
         }
     }
 

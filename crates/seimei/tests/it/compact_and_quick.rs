@@ -1,0 +1,375 @@
+//! Multi-step turn compaction metadata and concurrent quick-lane answers on both the default harness and ACP.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use seimei_core::dispatcher;
+use seimei_core::events::EventLog;
+use seimei_core::plugins::Plugins;
+use seimei_core::push::{Apns, Fcm, Push, WebPush};
+use seimei_core::workers::Agent;
+use serde_json::{Value, json};
+
+use crate::access::post_json;
+use crate::dispatcher::{after, turn, until};
+
+async fn start_app(
+    state: &Path,
+    work: &Path,
+    keys: &str,
+) -> (Arc<seimei_server::App>, u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
+    let push = Push::new(
+        events.clone(),
+        None,
+        Fcm::new(state.join("nofcm.json")),
+        WebPush::new(state.join("vapid.pem"), "http://localhost"),
+        Apns::new(state.join("noapns")),
+    );
+    let plugins =
+        Arc::new(Plugins::load_at(&toml::Table::new(), state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
+    let disp: toml::Table =
+        format!("model = \"opus\"\ncwd = \"{}\"\nname = \"seimei-fake\"\n{keys}", work.display()).parse().unwrap();
+    let app = Arc::new(
+        seimei_server::App::new(seimei_server::Setup {
+            events,
+            auth: None,
+            origins: HashSet::from([format!("http://localhost:{port}")]),
+            web: Some(state.join("noweb")),
+            state: state.into(),
+            push,
+            dispatcher: dispatcher::Config::new(&disp, "default", "test machine", true),
+            shikigami: "default".into(),
+            terminal: String::new(),
+            plugins,
+            asr: None,
+            voice: seimei_core::voice::Config::from_toml(None),
+        })
+        .unwrap(),
+    );
+    let handle = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let _ = axum::serve(listener, seimei_server::router(app)).await;
+        }
+    });
+    (app, port, handle)
+}
+
+async fn send_api(port: u16, body: Value) {
+    let raw = body.to_string();
+    let r = tokio::task::spawn_blocking(move || post_json(port, "/api/send", &[], &raw)).await.unwrap();
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+fn heard(log: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[test]
+fn compact_and_quick_default_harness() {
+    let base = std::env::temp_dir().join(format!("seimei-compact-quick-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (state, work, agent) = (base.join("state"), base.join("work"), base.join("agent"));
+    for d in [&state, &work, &agent, &base.join("cfg/seimei"), &base.join("run")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let log = base.join("heard.jsonl");
+    let mut env = crate::env::Env::lock();
+    env.set("SEIMEI_CLAUDE", root.join("tests/fakes/claude.py"));
+    env.set("CLAUDE_CONFIG_DIR", &agent);
+    env.set("FAKE_CLAUDE_LOG", &log);
+    env.set("XDG_CONFIG_HOME", base.join("cfg"));
+    env.set("XDG_RUNTIME_DIR", base.join("run"));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(run_default(state, work.canonicalize().unwrap(), log));
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
+    let (srv, port, http) = start_app(&state, &work, "").await;
+    let disp = tokio::spawn(srv.dispatcher.clone().run());
+
+    // Multi-step turn stamps turn_id on every step and persists turn_done on clean completion.
+    let evs = turn(&srv, "!multistep").await;
+    let user = evs.iter().find(|e| e["type"] == "user").unwrap();
+    let tid = user["id"].as_i64().unwrap();
+    let updates: Vec<&Value> = evs.iter().filter(|e| e["type"] == "update").collect();
+    let tools: Vec<&Value> = evs.iter().filter(|e| e["type"] == "tool").collect();
+    let results: Vec<&Value> = evs.iter().filter(|e| e["type"] == "tool_result").collect();
+    let replies: Vec<&Value> = evs.iter().filter(|e| e["type"] == "assistant").collect();
+    assert_eq!(updates.len(), 1, "{evs:?}");
+    assert_eq!(tools.len(), 2, "{evs:?}");
+    assert_eq!(results.len(), 2, "{evs:?}");
+    assert_eq!(replies.len(), 2, "{evs:?}");
+    for e in updates.iter().chain(&tools).chain(&results).chain(&replies) {
+        assert_eq!(e["turn_id"], json!(tid), "every step carries turn_id: {e}");
+        assert_eq!(e["lane"], json!("c"), "{e}");
+    }
+    let final_reply = replies.last().unwrap();
+    assert_eq!(final_reply["text"], "All sources done.");
+    let done = evs.iter().find(|e| e["type"] == "turn_done").expect("turn_done emitted");
+    assert_eq!(done["lane"], json!("c"));
+    assert_eq!(done["turn_id"], json!(tid));
+    assert_eq!(done["final_id"], final_reply["id"]);
+    assert_eq!(done["tools"], json!(2));
+    assert_eq!(done["interim"], json!(1));
+    assert_eq!(done["steps"], json!(3));
+    assert_eq!(done["thoughts"], json!(1));
+    assert!(done["duration"].as_f64().unwrap_or(-1.0) >= 0.0, "{done}");
+    let st = srv.dispatcher.state();
+    assert_eq!(st["busy"], json!(false));
+    assert!(st.get("turn_id").is_none(), "live progress clears when idle: {st}");
+
+    // An interrupted turn does not emit turn_done so partial progress stays expanded.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!slowhang", &[], vec![], &[], None, None);
+    assert!(until(10, || after(&srv, from).iter().any(|e| e["type"] == "tool")).await);
+    srv.dispatcher.interrupt();
+    assert!(until(10, || !srv.dispatcher.busy()).await);
+    let evs = after(&srv, from);
+    assert!(!evs.iter().any(|e| e["type"] == "turn_done"), "interrupted turn must not compact: {evs:?}");
+
+    // A quick question sent in parallel mode answers before a busy main task finishes.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            after(&srv, from).iter().any(|e| e["type"] == "assistant" && e["text"] == "Halfway through the long task.")
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    let busy_state = srv.dispatcher.state();
+    assert_eq!(busy_state["busy"], json!(true));
+    assert!(busy_state["turn_steps"].as_u64().unwrap_or(0) >= 1, "{busy_state}");
+    assert!(busy_state["turn_started"].as_f64().unwrap_or(0.0) > 0.0, "{busy_state}");
+
+    send_api(port, json!({"text": "what is 2+2?", "mode": "parallel"})).await;
+
+    // The quick reply arrives while the slow task is still running.
+    assert!(
+        until(10, || { after(&srv, from).iter().any(|e| e["type"] == "assistant" && e["quick"] == json!(true)) }).await,
+        "{:?}",
+        after(&srv, from)
+    );
+    assert!(
+        until(15, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy()
+                && evs.iter().any(|e| e["type"] == "turn_done")
+                && srv.dispatcher.state()["quick_busy"] == json!(0)
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+
+    let evs = after(&srv, from);
+    let slow_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "!slowtask").unwrap();
+    let quick_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "what is 2+2?").unwrap();
+    assert_eq!(quick_user["parallel"], json!(true));
+    let quick_reply = evs.iter().find(|e| e["type"] == "assistant" && e["quick"] == json!(true)).unwrap();
+    let slow_final = evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "Long task finished.").unwrap();
+    assert!(
+        quick_reply["id"].as_i64().unwrap() < slow_final["id"].as_i64().unwrap(),
+        "quick answer should land before slow task finishes: {evs:?}"
+    );
+    assert_eq!(quick_reply["re"], quick_user["id"]);
+    assert_eq!(quick_reply["re_pin"], json!(true));
+    assert_eq!(quick_reply["turn_id"], quick_user["id"]);
+    assert_ne!(quick_reply["turn_id"], slow_user["id"]);
+    let slow_done =
+        evs.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == slow_user["id"]).expect("slow task turn_done");
+    assert_eq!(slow_done["final_id"], slow_final["id"]);
+    assert_eq!(slow_done["tools"], json!(2));
+    assert_eq!(slow_done["interim"], json!(1));
+    assert_eq!(slow_done["steps"], json!(3));
+
+    // A quick answer with a read-only tool call emits its own isolated turn_done.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            after(&srv, from).iter().any(|e| e["type"] == "assistant" && e["text"] == "Halfway through the long task.")
+        })
+        .await
+    );
+    send_api(port, json!({"text": "!quicktool", "mode": "parallel"})).await;
+    assert!(
+        until(15, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy()
+                && srv.dispatcher.state()["quick_busy"] == json!(0)
+                && evs.iter().filter(|e| e["type"] == "turn_done").count() == 2
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    let evs = after(&srv, from);
+    let q_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "!quicktool").unwrap();
+    let q_reply = evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "Quick looked it up.").unwrap();
+    let q_tool = evs.iter().find(|e| e["type"] == "tool" && e["quick"] == json!(true)).unwrap();
+    assert_eq!(q_tool["turn_id"], q_user["id"]);
+    let q_done = evs.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == q_user["id"]).unwrap();
+    assert_eq!(q_done["final_id"], q_reply["id"]);
+    assert_eq!(q_done["tools"], json!(1));
+    assert_eq!(q_done["thoughts"], json!(1));
+
+    // The dispatcher receives the quiet note about the quick answer on its next turn.
+    let _ = turn(&srv, "next turn").await;
+    assert!(
+        heard(&log)
+            .iter()
+            .any(|m| m.contains("While you were busy, the user asked in chat:") && m.contains("Answered alongside:")),
+        "quiet note should reach dispatcher: {:?}",
+        heard(&log)
+    );
+
+    // Parallel mode while idle falls back to the main dispatcher.
+    let from = srv.events.last_id();
+    send_api(port, json!({"text": "idle fallback", "mode": "parallel"})).await;
+    assert!(
+        until(10, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy() && evs.iter().any(|e| e["type"] == "assistant")
+        })
+        .await
+    );
+    let reply = after(&srv, from).into_iter().find(|e| e["type"] == "assistant").unwrap();
+    assert!(reply["text"].as_str().unwrap().starts_with("Echo: "), "idle goes to dispatcher: {reply}");
+    assert!(reply.get("quick").is_none(), "{reply}");
+
+    // Parallel mode while a dispatcher approval card is open routes to the dispatcher to settle the card.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!approve", &[], vec![], &[], None, None);
+    assert!(until(10, || srv.approvals.dispatcher_open()).await);
+    send_api(port, json!({"text": "skip that instead", "mode": "parallel"})).await;
+    assert!(
+        until(10, || {
+            !srv.approvals.dispatcher_open()
+                && !srv.dispatcher.busy()
+                && after(&srv, from).iter().any(|e| e["type"] == "approval_done")
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    let evs = after(&srv, from);
+    assert!(
+        !evs.iter().any(|e| e["quick"] == json!(true)),
+        "open approval card must route to dispatcher, not quick lane: {evs:?}"
+    );
+
+    disp.abort();
+    http.abort();
+}
+
+#[test]
+fn compact_and_quick_acp_harness() {
+    let base = std::env::temp_dir().join(format!("seimei-compact-quick-acp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
+    for d in [&state, &work, &fake, &base.join("agent"), &base.join("cfg/seimei"), &base.join("run")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut env = crate::env::Env::lock();
+    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
+    env.set("XDG_CONFIG_HOME", base.join("cfg"));
+    env.set("XDG_RUNTIME_DIR", base.join("run"));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(run_acp(state, work.canonicalize().unwrap(), fake));
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
+    let (srv, port, http) = start_app(&state, &work, "harness = \"acp:fake\"").await;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let agent = Agent {
+        command: root.join("tests/fakes/acp.py").display().to_string(),
+        args: vec![],
+        env: vec![
+            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
+            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
+            ("FAKE_ACP_MUX".into(), "1".into()),
+        ],
+        protocol: "acp".into(),
+        ..Agent::default()
+    };
+    srv.pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
+
+    let disp = tokio::spawn(srv.dispatcher.clone().run());
+
+    // Multi-step ACP turn emits turn_id on all steps and turn_done at end.
+    let evs = turn(&srv, "!multistep").await;
+    let user = evs.iter().find(|e| e["type"] == "user").unwrap();
+    let tid = user["id"].as_i64().unwrap();
+    let replies: Vec<&Value> = evs.iter().filter(|e| e["type"] == "assistant").collect();
+    assert_eq!(replies.len(), 2, "{evs:?}");
+    let done = evs.iter().find(|e| e["type"] == "turn_done").expect("ACP turn_done");
+    assert_eq!(done["turn_id"], json!(tid));
+    assert_eq!(done["final_id"], replies.last().unwrap()["id"]);
+    assert_eq!(done["tools"], json!(2));
+    assert_eq!(done["interim"], json!(1));
+    assert_eq!(done["steps"], json!(3));
+    assert_eq!(done["thoughts"], json!(1));
+
+    // Concurrent quick read on ACP succeeds while !slowtask runs, and execute is auto-denied without a card.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            srv.dispatcher.busy()
+                && after(&srv, from).iter().any(|e| e["type"] == "tool_result" && e["tool_id"] == "call_st1")
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    send_api(port, json!({"text": "!quickread", "mode": "parallel"})).await;
+    send_api(port, json!({"text": "!tool echo hi", "mode": "parallel"})).await;
+
+    assert!(
+        until(15, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy()
+                && srv.dispatcher.state()["quick_busy"] == json!(0)
+                && evs.iter().any(|e| e["type"] == "assistant" && e["text"] == "Slow task complete.")
+                && evs.iter().any(|e| e["type"] == "assistant" && e["text"] == "Quick read ok (allow-once).")
+                && evs.iter().any(|e| e["type"] == "assistant" && e["text"] == "Did not run it (reject-once).")
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    let evs = after(&srv, from);
+    assert!(!evs.iter().any(|e| e["type"] == "approval"), "quick lane must never open approval cards: {evs:?}");
+    let slow_final = evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "Slow task complete.").unwrap();
+    let quick_read =
+        evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "Quick read ok (allow-once).").unwrap();
+    assert!(
+        quick_read["id"].as_i64().unwrap() < slow_final["id"].as_i64().unwrap(),
+        "ACP quick read should finish before slow task: {evs:?}"
+    );
+    let slow_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "!slowtask").unwrap();
+    let slow_done = evs.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == slow_user["id"]).unwrap();
+    assert_eq!(slow_done["final_id"], slow_final["id"]);
+    assert_eq!(slow_done["tools"], json!(2));
+    assert_eq!(slow_done["interim"], json!(1));
+    assert_eq!(slow_done["steps"], json!(3));
+
+    // Give spawned session/close a moment before tearing down the runtime.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    disp.abort();
+    http.abort();
+}

@@ -66,6 +66,11 @@ impl Approvals {
         }
     }
 
+    /// True while one of seimei's own permission or question cards waits for the user.
+    pub fn dispatcher_open(&self) -> bool {
+        self.open.lock().unwrap().values().any(|w| w.is_none())
+    }
+
     /// The user wrote in the chat while seimei's own permission card was open: that settles it as denied (seimei cannot read the message until its tool call ends).
     /// Like typing during a prompt in the terminal.
     pub fn chat(&self) {

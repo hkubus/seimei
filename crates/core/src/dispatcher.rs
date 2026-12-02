@@ -4,7 +4,7 @@
 //! It reads the session through the [`Harness`] trait; permission prompts, the harness's hooks and seimei's own tools come in on the handler, on tasks of their own.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
@@ -766,6 +766,43 @@ impl Config {
     }
 }
 
+/// Live progress of the running chat turn, reported in `state` events and to concurrent quick replies.
+#[derive(Clone, Debug, Default)]
+pub struct TurnProgress {
+    pub id: i64,
+    pub re: Option<i64>,
+    pub started: f64,
+    pub steps: usize,
+    pub doing: String,
+    pub prompt: String,
+}
+
+/// Short live label for a tool call shown in the task progress bar.
+fn tool_doing(name: &str) -> String {
+    let norm = name
+        .strip_prefix("mcp__desktop__")
+        .or_else(|| name.strip_prefix("mcp__browser__"))
+        .or_else(|| name.strip_prefix("mcp__computer__"))
+        .or_else(|| name.strip_prefix("mcp__music__"))
+        .or_else(|| name.strip_prefix("mcp__queue__"))
+        .map(|s| format!("mcp__seimei__{s}"))
+        .unwrap_or_else(|| name.to_string());
+    match norm.as_str() {
+        "Bash" => "Running a command".into(),
+        "Read" => "Reading a file".into(),
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "Editing a file".into(),
+        "Grep" | "Glob" => "Searching files".into(),
+        "WebSearch" => "Searching the web".into(),
+        "WebFetch" => "Opening a page".into(),
+        "Agent" | "Task" => "Running a subagent".into(),
+        s if s.starts_with("mcp__") => {
+            let short = s.rsplit("__").next().unwrap_or(s).replace('_', " ");
+            format!("Using {short}")
+        }
+        s => format!("Using {s}"),
+    }
+}
+
 type Text = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
 pub struct Dispatcher {
@@ -778,6 +815,9 @@ pub struct Dispatcher {
     state: PathBuf,
     connected: AtomicBool,
     busy: AtomicBool,
+    /// Active concurrent quick-answer turns running alongside the dispatcher.
+    pub quick_busy: Arc<AtomicUsize>,
+    progress: std::sync::Mutex<Option<TurnProgress>>,
     tx: mpsc::UnboundedSender<Cmd>,
     rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Cmd>>>,
     /// Where the task board and the shikigami disagree, and paused items that may be dead; set by the wiring.
@@ -822,6 +862,8 @@ impl Dispatcher {
             state: state.into(),
             connected: AtomicBool::new(false),
             busy: AtomicBool::new(false),
+            quick_busy: Arc::new(AtomicUsize::new(0)),
+            progress: std::sync::Mutex::new(None),
             tx,
             rx: std::sync::Mutex::new(Some(rx)),
             drift: OnceLock::new(),
@@ -829,9 +871,39 @@ impl Dispatcher {
         })
     }
 
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state
+    }
+
+    pub fn active_progress(&self) -> Option<TurnProgress> {
+        self.progress.lock().unwrap().clone()
+    }
+
+    fn set_progress(&self, p: Option<TurnProgress>) {
+        *self.progress.lock().unwrap() = p;
+    }
+
     pub fn state(&self) -> Value {
-        json!({"type": "state", "connected": self.connected.load(Ordering::Relaxed),
-               "busy": self.busy.load(Ordering::Relaxed), "harness": self.cfg.harness})
+        let mut s = json!({
+            "type": "state",
+            "connected": self.connected.load(Ordering::Relaxed),
+            "busy": self.busy.load(Ordering::Relaxed),
+            "harness": self.cfg.harness,
+            "quick_busy": self.quick_busy.load(Ordering::Relaxed),
+        });
+        if let Some(p) = self.progress.lock().unwrap().as_ref() {
+            s["turn_id"] = json!(p.id);
+            s["turn_started"] = json!(p.started);
+            s["turn_steps"] = json!(p.steps);
+            if !p.doing.is_empty() {
+                s["turn_doing"] = json!(p.doing);
+            }
+        }
+        s
     }
 
     pub fn busy(&self) -> bool {
@@ -1280,6 +1352,18 @@ struct Deferred {
     src: Option<Source>,
 }
 
+/// Per-turn counters and metadata for a chat-lane turn, used for live progress and `turn_done` compaction.
+struct TurnMeta {
+    id: i64,
+    re: Option<i64>,
+    started: f64,
+    tools: usize,
+    thoughts: usize,
+    replies: Vec<i64>,
+    doing: String,
+    prompt: String,
+}
+
 /// Everything about the dispatcher's turns, owned by its task.
 struct Turns {
     d: Arc<Dispatcher>,
@@ -1293,6 +1377,8 @@ struct Turns {
     turn_compacted: bool,
     /// Context size left after a compaction that stayed at or above `compact_window`; retry only after further growth.
     compact_after_used: Option<i64>,
+    /// Active chat-lane turn metadata for progress reporting and post-turn compaction.
+    turn_meta: Option<TurnMeta>,
     /// Messages that came while there was no session.
     pending: Vec<Content>,
     /// Deliveries that arrived while `compacting` was true.
@@ -1375,6 +1461,7 @@ impl Turns {
             compacting: false,
             turn_compacted: false,
             compact_after_used: None,
+            turn_meta: None,
             pending: vec![],
             after_compact: vec![],
             notes: vec![],
@@ -1481,11 +1568,52 @@ impl Turns {
         let before = (self.connected, self.busy);
         self.connected = connected.unwrap_or(self.connected);
         self.busy = busy.unwrap_or(self.busy);
+        if !self.busy {
+            self.turn_meta = None;
+            self.d.set_progress(None);
+        }
         self.d.connected.store(self.connected, Ordering::Relaxed);
         self.d.busy.store(self.busy, Ordering::Relaxed);
         if before != (self.connected, self.busy) {
             self.events.flash(self.d.state());
         }
+    }
+
+    /// Publishes the running chat turn's progress on `Dispatcher` and optionally flashes a state update.
+    fn sync_progress(&self, flash: bool) {
+        let snap = self.turn_meta.as_ref().map(|m| TurnProgress {
+            id: m.id,
+            re: m.re,
+            started: m.started,
+            steps: m.tools + m.replies.len().saturating_sub(1),
+            doing: m.doing.clone(),
+            prompt: m.prompt.clone(),
+        });
+        self.d.set_progress(snap);
+        if flash {
+            self.events.flash(self.d.state());
+        }
+    }
+
+    /// Ensures `turn_meta` is initialized when an event turn was promoted to the chat lane.
+    fn ensure_chat_meta(&mut self, ev: &Value) -> Option<&mut TurnMeta> {
+        if ev["lane"] != "c" {
+            return None;
+        }
+        if self.turn_meta.is_none() {
+            let id = ev["turn_id"].as_i64().or_else(|| ev["from"].as_i64()).or_else(|| ev["id"].as_i64())?;
+            self.turn_meta = Some(TurnMeta {
+                id,
+                re: ev["re"].as_i64(),
+                started: crate::util::now(),
+                tools: 0,
+                thoughts: 0,
+                replies: vec![],
+                doing: String::new(),
+                prompt: ev["why"].as_str().unwrap_or("").to_string(),
+            });
+        }
+        self.turn_meta.as_mut()
     }
 
     /// A connected session until the agent exits; returns why it ended.
@@ -1831,7 +1959,11 @@ impl Turns {
             }
             Ev::Update(text) => {
                 self.route_held(false);
-                self.events.add(json!({"type": "update", "text": text}));
+                let added = self.events.add(json!({"type": "update", "text": text}));
+                if let Some(m) = self.ensure_chat_meta(&added) {
+                    m.thoughts += 1;
+                    self.sync_progress(false);
+                }
             }
             Ev::Reply(text) => {
                 if let Some((_, said)) = &mut self.handoff {
@@ -1858,7 +1990,14 @@ impl Turns {
                     if let Some(cmd) = crate::transcripts::full_command(&input, &summary) {
                         ev["command"] = json!(cmd);
                     }
-                    self.events.add(ev);
+                    let added = self.events.add(ev);
+                    if !matches!(name.as_str(), "mcp__seimei__summon" | "AskUserQuestion")
+                        && let Some(m) = self.ensure_chat_meta(&added)
+                    {
+                        m.tools += 1;
+                        m.doing = tool_doing(&name);
+                        self.sync_progress(true);
+                    }
                 }
             }
             Ev::Result { id, text, error } => {
@@ -1960,7 +2099,16 @@ impl Turns {
             }
         } else if !text.is_empty() {
             ev.extend(place);
-            self.events.add(Value::Object(ev));
+            let added = self.events.add(Value::Object(ev));
+            if let Some(id) = added["id"].as_i64()
+                && let Some(m) = self.ensure_chat_meta(&added)
+            {
+                m.replies.push(id);
+                let multi = m.replies.len() > 1;
+                if multi {
+                    self.sync_progress(true);
+                }
+            }
         }
     }
 
@@ -1976,6 +2124,32 @@ impl Turns {
             self.pending.clear();
             self.after_compact.clear();
             self.inputs.clear();
+        }
+        let meta = self.turn_meta.take();
+        if !is_failed
+            && let Some(meta) = meta
+            && let Some(final_id) = meta.replies.last().copied()
+        {
+            let interim = meta.replies.len().saturating_sub(1);
+            let steps = meta.tools + interim;
+            if steps > 0 || meta.thoughts > 0 {
+                let duration = ((crate::util::now() - meta.started).max(0.0) * 10.0).round() / 10.0;
+                let mut done = json!({
+                    "type": "turn_done",
+                    "lane": "c",
+                    "turn_id": meta.id,
+                    "final_id": final_id,
+                    "steps": steps,
+                    "tools": meta.tools,
+                    "interim": interim,
+                    "thoughts": meta.thoughts,
+                    "duration": duration,
+                });
+                if let Some(re) = meta.re {
+                    done["re"] = json!(re);
+                }
+                self.events.add(done);
+            }
         }
         if let Some(why) = failed {
             let lane = self.events.turn().get("lane").cloned().unwrap_or(json!("c"));
@@ -2013,7 +2187,24 @@ impl Turns {
             let mut turn = Map::new();
             turn.insert("lane".into(), json!("c"));
             turn.insert("re".into(), json!(id));
+            turn.insert("turn_id".into(), json!(id));
             self.events.set_turn(turn);
+            let prompt = self
+                .events
+                .get(id)
+                .and_then(|e| e["text"].as_str().map(|t| chars(&flat_case(t), 200)))
+                .unwrap_or_default();
+            self.turn_meta = Some(TurnMeta {
+                id,
+                re: Some(id),
+                started: crate::util::now(),
+                tools: 0,
+                thoughts: 0,
+                replies: vec![],
+                doing: String::new(),
+                prompt,
+            });
+            self.sync_progress(true);
         } else if self.events.turn().is_empty() {
             let why = match took.first() {
                 Some(Source::Event(w, _)) => w.clone(),
@@ -2039,10 +2230,19 @@ impl Turns {
             let why = ev.remove("why").unwrap_or(json!(""));
             ev.remove("lane");
             ev.insert("lane".into(), json!("c"));
-            ev.insert("from".into(), from);
+            ev.insert("from".into(), from.clone());
             ev.insert("why".into(), why);
+            if !from.is_null() {
+                ev.insert("turn_id".into(), from);
+            }
         }
-        self.events.add(Value::Object(ev));
+        let added = self.events.add(Value::Object(ev));
+        if chat
+            && let Some(id) = added["id"].as_i64()
+            && let Some(m) = self.ensure_chat_meta(&added)
+        {
+            m.replies.push(id);
+        }
     }
 
     /// A streaming reply's start is known: act on its lane markers and return the text to show.

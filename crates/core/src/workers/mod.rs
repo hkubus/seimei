@@ -45,7 +45,7 @@ pub mod claude; // lint: allow scoped-name
 mod thread;
 pub mod worktree;
 pub(crate) use acp_session::acp_servers;
-pub use acp_session::{Mode, acp_mode, shaped};
+pub use acp_session::{Mode, acp_mode, acp_thread_mode, shaped};
 pub use claude as harness; // lint: allow scoped-name
 use harness::transcript;
 pub use thread::{NewThread, Quote, THREAD_AUTO, THREAD_TOOLS, Thread, split_title, thread_name};

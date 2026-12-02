@@ -306,6 +306,8 @@ class Fake:
             return await self.shikigami(text)
         if self.name.startswith("side thread "):
             return await self.thread(text)
+        if self.name == "seimei-quick":
+            return await self.quick(text)
         if log := os.environ.get("FAKE_CLAUDE_LOG"):
             with open(log, "a") as f:
                 f.write(json.dumps(text) + "\n")
@@ -396,6 +398,22 @@ async def dispatcher(self: Fake, text: str, images: int):
         await self.tool("Bash", {"command": "ls ~/src"}, "seimei\nyah\nhrx")
         await self.tool("Read", {"file_path": f"{HOME}/src/yah/README.md"}, "# yah")
         await self.say("Listed it.")
+    elif t == "multistep":
+        self.think("Checking the first source.")
+        await self.tool("Bash", {"command": "echo source1"}, "ok 1")
+        await self.say("Checked source 1, moving to source 2.")
+        await self.tool("Read", {"file_path": f"{HOME}/source2.txt"}, "ok 2")
+        await self.say("All sources done.")
+    elif t == "slowtask":
+        self.think("Starting long task.")
+        await self.tool("Bash", {"command": "echo step1"}, "step 1 done")
+        await self.say("Halfway through the long task.")
+        await asyncio.sleep(1.2)
+        await self.tool("Bash", {"command": "echo step2"}, "step 2 done")
+        await self.say("Long task finished.")
+    elif t == "slowhang":
+        await self.tool("Bash", {"command": "echo hang"}, hang=True)
+        await self.say("Never reached.")
     elif t == "approve":
         out = await self.permission("Bash", {"command": "claude stop kv-gate"}, [], "Stop the kv-gate session")
         await self.say(f"The card came back {out}.")
@@ -536,9 +554,23 @@ async def shikigami(self: Fake, text: str):
     self.result(said)
 
 
+async def quick(self: Fake, text: str):
+    """A concurrent quick-lane answer: echoes or runs one read-only lookup."""
+    t = command(text)
+    if t == "quicktool":
+        self.think("Looking up the file.")
+        await self.tool("Read", {"file_path": f"{HOME}/README.md"}, "# readme")
+        await self.say("Quick looked it up.")
+    else:
+        q = text.strip().split("\n\n")[-1].strip()
+        await self.say(f"Quick: {q[:200]}")
+    self.result("")
+
+
 Fake.dispatcher = dispatcher
 Fake.shikigami = shikigami
 Fake.thread = thread
+Fake.quick = quick
 
 
 def main():

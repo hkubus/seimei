@@ -126,6 +126,47 @@ def turn(sid: str, text: str, req_id: int) -> str:
         for part in ["Wrapping ", "up."]:
             say(sid, part, "agent_thought_chunk")
         say(sid, "All set.")
+    elif cmd == "!multistep":
+        say(sid, "Checking source 1.", "agent_thought_chunk")
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_m1", "title": "Run step1", "kind": "execute",
+                     "status": "in_progress", "rawInput": {"command": "echo step1"}})
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_m1", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "step 1"}}]})
+        say(sid, "Step 1 done, checking step 2.")
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_m2", "title": "Read file", "kind": "read",
+                     "status": "in_progress", "rawInput": {"file_path": "/tmp/a.txt"}})
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_m2", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "step 2"}}]})
+        say(sid, "All steps complete.")
+    elif cmd == "!slowtask":
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_st1", "title": "Run step1", "kind": "execute",
+                     "status": "in_progress", "rawInput": {"command": "echo step1"}})
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_st1", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "step 1"}}]})
+        say(sid, "Working on part 2.")
+        for _ in range(24):
+            if sid in cancelled:
+                return "cancelled"
+            time.sleep(0.05)
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_st2", "title": "Run step2", "kind": "execute",
+                     "status": "in_progress", "rawInput": {"command": "echo step2"}})
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_st2", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "step 2"}}]})
+        say(sid, "Slow task complete.")
+    elif cmd == "!quickread":
+        call = {"toolCallId": "call_qr", "title": "Read README", "kind": "read", "status": "pending",
+                "rawInput": {"file_path": "/tmp/README.md"}}
+        update(sid, {"sessionUpdate": "tool_call", **call})
+        r = ask("session/request_permission", {"sessionId": sid, "toolCall": call, "options": OPTIONS})
+        outcome = (r.get("result") or {}).get("outcome") or {}
+        if outcome.get("optionId", "").startswith("allow"):
+            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_qr", "status": "completed",
+                         "content": [{"type": "content", "content": {"type": "text", "text": "readme content"}}]})
+            say(sid, f"Quick read ok ({outcome['optionId']}).")
+        else:
+            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_qr", "status": "failed",
+                         "content": [{"type": "content", "content": {"type": "text", "text": "denied"}}]})
+            say(sid, "Quick read denied.")
     elif cmd == "!chunks":
         for part in ["one ", "two ", "three"]:
             say(sid, part)

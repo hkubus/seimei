@@ -9,6 +9,7 @@ mod access;
 mod acp_tools;
 mod asks;
 mod browser_host;
+mod compact_and_quick;
 mod dispatcher;
 mod dispatcher_acp;
 mod dispatcher_codex;
