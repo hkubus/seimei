@@ -123,16 +123,22 @@ struct PairView: View {
                     .font(.system(size: 14))
                     .foregroundStyle(t.text)
                     .lineLimit(1)
-                Button("Change") {
+                Button {
                     model.changeServer()
+                } label: {
+                    Text("Change")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(t.primary)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 34)
+                        .contentShape(Capsule())
                 }
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(t.primary)
+                .buttonStyle(.plain)
                 .disabled(model.busy)
             }
             .padding(.leading, 14)
-            .padding(.trailing, 12)
-            .padding(.vertical, 8)
+            .padding(.trailing, 6)
+            .padding(.vertical, 3)
             .background(t.containerHigh, in: Capsule())
             .padding(.bottom, 6)
 
@@ -220,7 +226,9 @@ struct PairView: View {
                 Text(withPassword ? "Use a code instead" : "Use the password instead")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(t.primary)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 38)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
@@ -258,6 +266,7 @@ struct PairView: View {
             .frame(height: 54)
             .background((disabled ? t.containerHigh : t.primary), in: Capsule())
             .foregroundStyle(disabled ? t.text3 : t.onPrimary)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .disabled(busy || disabled)

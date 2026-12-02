@@ -26,13 +26,16 @@ extension View {
             let base = interactive ? Glass.regular.interactive() : Glass.regular
             if let tint {
                 glassEffect(base.tint(tint.opacity(0.18)), in: shape)
+                    .contentShape(shape)
             } else {
                 glassEffect(base, in: shape)
+                    .contentShape(shape)
             }
         } else {
             background(.ultraThinMaterial, in: shape)
                 .background((tint ?? .clear).opacity(0.12), in: shape)
                 .overlay(shape.stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
+                .contentShape(shape)
         }
     }
 
@@ -51,6 +54,79 @@ extension View {
             GlassEffectContainer(spacing: spacing) { self }
         } else {
             self
+        }
+    }
+}
+
+/// Restores UINavigationController's edge swipe-back when SwiftUI hides the navigation bar.
+struct InteractivePopEnabler: UIViewControllerRepresentable {
+    let enabled: Bool
+    let depth: Int
+
+    func makeUIViewController(context: Context) -> Controller {
+        Controller()
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.allowPop = enabled
+        controller.attach()
+        // Re-assert after NavigationStack finishes an animated push or pop transition.
+        DispatchQueue.main.async { [weak controller] in
+            controller?.attach()
+        }
+    }
+
+    final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        var allowPop = false
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .clear
+            view.isUserInteractionEnabled = false
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            attach()
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            attach()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            attach()
+        }
+
+        func attach() {
+            guard let nav = navigationController,
+                  let pop = nav.interactivePopGestureRecognizer else { return }
+            pop.delegate = self
+            pop.isEnabled = true
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard allowPop, let nav = navigationController else { return false }
+            return nav.viewControllers.count > 1 && nav.transitionCoordinator == nil
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard allowPop, let nav = navigationController, nav.viewControllers.count > 1 else {
+                return false
+            }
+            return otherGestureRecognizer is UIPanGestureRecognizer
         }
     }
 }

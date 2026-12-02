@@ -176,8 +176,8 @@ struct AgentsView: View {
                                 Text("Show all \(finished.count)")
                                     .font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(t.primary)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 12)
+                                    .frame(maxWidth: .infinity, minHeight: 40)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -226,9 +226,11 @@ struct AgentsView: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(t.text)
-                            .frame(width: 40, height: 40)
+                            .frame(width: 42, height: 42)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Back")
                     Text("Archived")
                         .font(.system(size: 18, weight: .medium))
                         .foregroundStyle(t.text)
@@ -247,13 +249,19 @@ struct AgentsView: View {
                         .foregroundStyle(t.text)
                     if !archiveQuery.isEmpty {
                         Button { archiveQuery = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(t.text3)
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 17))
+                                .foregroundStyle(t.text3)
+                                .frame(width: 36, height: 36)
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.leading, 14)
+                .padding(.trailing, archiveQuery.isEmpty ? 14 : 4)
+                .frame(minHeight: 42)
                 .background(t.containerHigh, in: Capsule())
                 .padding(.vertical, 8)
 
@@ -526,14 +534,20 @@ struct WorkerDetailView: View {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(t.text)
-                        .frame(width: 38, height: 38)
+                        .frame(width: 42, height: 42)
                         .glassSurface(in: Circle(), tint: t.container, interactive: true)
                     if model.unreadChat > 0 {
-                        Circle().fill(t.primary).frame(width: 9, height: 9).offset(x: 1, y: -1)
+                        Circle()
+                            .fill(t.primary)
+                            .frame(width: 9, height: 9)
+                            .offset(x: 1, y: -1)
+                            .allowsHitTesting(false)
                     }
                 }
+                .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Back")
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(worker?.name ?? "Agent")
@@ -573,13 +587,17 @@ struct WorkerDetailView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(t.onWarnContainer)
                 Spacer()
-                Button("Settle") {
+                Button {
                     model.settleWorkerAsk(id: w.id)
+                } label: {
+                    Text("Settle")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(t.onWarn)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 32)
+                        .background(t.warn, in: Capsule())
+                        .contentShape(Capsule())
                 }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(t.onWarn)
-                .padding(.horizontal, 10).padding(.vertical, 4)
-                .background(t.warn, in: Capsule())
                 .buttonStyle(.plain)
             }
             Text(w.question)
@@ -660,8 +678,9 @@ private struct WorkerDetailsSheet: View {
                                     Text(m)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(selectedModel == m ? t.onPrimary : t.text2)
-                                        .frame(maxWidth: .infinity).frame(height: 36)
+                                        .frame(maxWidth: .infinity).frame(height: 38)
                                         .background(selectedModel == m ? t.primary : t.containerHigh, in: Capsule())
+                                        .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -675,8 +694,9 @@ private struct WorkerDetailsSheet: View {
                                     Text(ef)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(selectedEffort == ef ? t.onPrimary : t.text2)
-                                        .frame(maxWidth: .infinity).frame(height: 36)
+                                        .frame(maxWidth: .infinity).frame(height: 38)
                                         .background(selectedEffort == ef ? t.primary : t.containerHigh, in: Capsule())
+                                        .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -693,6 +713,7 @@ private struct WorkerDetailsSheet: View {
                                 .foregroundStyle(t.onErrorContainer)
                                 .frame(maxWidth: .infinity).frame(height: 46)
                                 .background(t.errorContainer, in: Capsule())
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                     } else {
@@ -705,6 +726,7 @@ private struct WorkerDetailsSheet: View {
                                 .foregroundStyle(t.onTonal)
                                 .frame(maxWidth: .infinity).frame(height: 46)
                                 .background(t.tonal, in: Capsule())
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                     }
@@ -806,10 +828,12 @@ struct SessionDetailView: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(t.text)
-                            .frame(width: 38, height: 38)
+                            .frame(width: 42, height: 42)
                             .glassSurface(in: Circle(), tint: t.container, interactive: true)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Back")
                     VStack(alignment: .leading, spacing: 1) {
                         Text(session?.name ?? "Session")
                             .font(.system(size: 16, weight: .semibold))

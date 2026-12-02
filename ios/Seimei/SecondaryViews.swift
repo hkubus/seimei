@@ -116,6 +116,7 @@ struct TasksView: View {
                 )
             }
             if extraMine > 0 {
+                let moreShape = segmentShape(index: total - 1, count: total, outer: 28, inner: 8)
                 Button {
                     withAnimation(Motion.spring) { moreMine = true }
                 } label: {
@@ -124,7 +125,8 @@ struct TasksView: View {
                         .foregroundStyle(t.onWarnContainer)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
-                        .background(t.warnContainer, in: segmentShape(index: total - 1, count: total, outer: 28, inner: 8))
+                        .background(t.warnContainer, in: moreShape)
+                        .contentShape(moreShape)
                 }
                 .buttonStyle(.plain)
             }
@@ -210,6 +212,7 @@ struct TasksView: View {
                 }
                 .padding(14)
                 .background(t.container, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
             }
             .buttonStyle(.plain)
             .padding(.top, 12)
@@ -242,6 +245,7 @@ struct TasksView: View {
         let rowCount = 1 + (isOpen ? (proj.done.isEmpty ? 0 : 1) + doneRows.count + proj.live.count : 0)
 
         return VStack(spacing: 2) {
+            let headerShape = segmentShape(index: 0, count: rowCount)
             Button {
                 withAnimation(Motion.spring) {
                     if isOpen { openProjects.remove(proj.name) } else { openProjects.insert(proj.name) }
@@ -273,13 +277,15 @@ struct TasksView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 13)
-                .background(t.container, in: segmentShape(index: 0, count: rowCount))
+                .background(t.container, in: headerShape)
+                .contentShape(headerShape)
             }
             .buttonStyle(.plain)
 
             if isOpen {
                 if !proj.done.isEmpty {
                     let foldIdx = 1
+                    let foldShape = segmentShape(index: foldIdx, count: rowCount)
                     Button {
                         withAnimation(Motion.spring) {
                             if showDone { doneShown.remove(proj.name) } else { doneShown.insert(proj.name) }
@@ -293,7 +299,8 @@ struct TasksView: View {
                         }
                         .padding(.horizontal, 18)
                         .padding(.vertical, 9)
-                        .background(t.container, in: segmentShape(index: foldIdx, count: rowCount))
+                        .background(t.container, in: foldShape)
+                        .contentShape(foldShape)
                     }
                     .buttonStyle(.plain)
                 }
@@ -413,9 +420,11 @@ struct TasksView: View {
                 Image(systemName: task.isDone ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 24))
                     .foregroundStyle(task.isDone ? t.ok : (warm ? t.warn : t.outline))
-                    .frame(width: 34, height: 34)
+                    .frame(width: 40, height: 40)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(task.isDone ? "Mark not done" : "Mark done")
         default:
             EmptyView()
         }
@@ -457,9 +466,11 @@ struct TasksView: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(t.text)
-                            .frame(width: 40, height: 40)
+                            .frame(width: 42, height: 42)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Back")
                     Text("Archived").font(.system(size: 18, weight: .medium)).foregroundStyle(t.text)
                     Spacer()
                     Text(q.isEmpty ? "\(all.count)" : "\(hits.count) of \(all.count)")
@@ -469,8 +480,21 @@ struct TasksView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundStyle(t.text3)
                     TextField("Search", text: $archiveQuery).font(.system(size: 15)).foregroundStyle(t.text)
+                    if !archiveQuery.isEmpty {
+                        Button { archiveQuery = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 17))
+                                .foregroundStyle(t.text3)
+                                .frame(width: 36, height: 36)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
+                    }
                 }
-                .padding(.horizontal, 14).padding(.vertical, 10)
+                .padding(.leading, 14)
+                .padding(.trailing, archiveQuery.isEmpty ? 14 : 4)
+                .frame(minHeight: 42)
                 .background(t.containerHigh, in: Capsule())
                 .padding(.vertical, 8)
 
@@ -569,13 +593,19 @@ struct SearchView: View {
                         model.search(query: "")
                     }
                 } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(t.text3)
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 17))
+                        .foregroundStyle(t.text3)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.leading, 14)
+        .padding(.trailing, query.isEmpty ? 14 : 4)
+        .frame(minHeight: 44)
         .glassSurface(in: Capsule(), tint: t.containerHigh)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -623,6 +653,7 @@ struct SearchView: View {
                                 .padding(.horizontal, 18)
                                 .frame(height: 40)
                                 .background(t.tonal, in: Capsule())
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                         .frame(maxWidth: .infinity)
@@ -1347,6 +1378,7 @@ private struct AboutSheet: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 48)
                         .background(t.errorContainer, in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .confirmationDialog("Unpair this iPhone?", isPresented: $confirmUnpair, titleVisibility: .visible) {
@@ -1399,6 +1431,7 @@ private struct NotificationsSheet: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 48)
                         .background(t.tonal, in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(model.pushTestStatus == "Sending\u{2026}")
@@ -1473,6 +1506,8 @@ struct ThemePickerSheet: View {
                                             Circle()
                                                 .stroke(active ? t.text : Color.clear, lineWidth: 2)
                                         )
+                                        .frame(width: 40, height: 40)
+                                        .contentShape(Circle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("Accent \(acc.id)")
@@ -1574,6 +1609,7 @@ struct ThemePickerSheet: View {
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
                     .stroke(picked ? t.primary : Color.clear, lineWidth: 2)
             )
+            .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -1697,11 +1733,16 @@ private struct SecretsSheet: View {
                                         }
                                     }
                                     Spacer()
-                                    Button("Delete") {
+                                    Button {
                                         deletingName = s.name
+                                    } label: {
+                                        Text("Delete")
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(t.primary)
+                                            .padding(.horizontal, 8)
+                                            .frame(minHeight: 36)
+                                            .contentShape(Rectangle())
                                     }
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(t.primary)
                                     .buttonStyle(.plain)
                                 }
                                 .padding(.horizontal, 14)

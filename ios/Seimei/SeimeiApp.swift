@@ -81,6 +81,9 @@ private struct ToastBanner: View {
                     Text(label)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(tokens.primary)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }

@@ -195,11 +195,15 @@ private struct CodeBlockView: View {
                     }
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(copied ? t.ok : t.text2)
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 34)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .padding(.leading, 12)
+            .padding(.trailing, 4)
+            .padding(.vertical, 2)
             .background(t.containerHigh)
 
             ScrollView(.horizontal, showsIndicators: false) {

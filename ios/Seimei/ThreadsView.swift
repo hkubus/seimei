@@ -100,9 +100,11 @@ struct ThreadsView: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(t.text)
-                            .frame(width: 40, height: 40)
+                            .frame(width: 42, height: 42)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Back")
                     Text("Archived")
                         .font(.system(size: 18, weight: .medium))
                         .foregroundStyle(t.text)
@@ -121,13 +123,19 @@ struct ThreadsView: View {
                         .foregroundStyle(t.text)
                     if !archiveQuery.isEmpty {
                         Button { archiveQuery = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(t.text3)
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 17))
+                                .foregroundStyle(t.text3)
+                                .frame(width: 36, height: 36)
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.leading, 14)
+                .padding(.trailing, archiveQuery.isEmpty ? 14 : 4)
+                .frame(minHeight: 42)
                 .background(t.containerHigh, in: Capsule())
                 .padding(.vertical, 8)
 
@@ -282,6 +290,7 @@ struct ArchivedSectionRow: View {
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(t.container, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -306,10 +315,12 @@ struct DraftThreadView: View {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(t.text)
-                        .frame(width: 38, height: 38)
+                        .frame(width: 42, height: 42)
                         .glassSurface(in: Circle(), tint: t.container, interactive: true)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Back")
                 Text("New side thread")
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(t.text)
@@ -376,9 +387,11 @@ struct DraftThreadView: View {
                     .foregroundStyle(canSend ? t.onPrimary : t.text3)
                     .frame(width: 42, height: 42)
                     .background(canSend ? t.primary : t.containerHigh.opacity(0.75), in: Circle())
+                    .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
+                .accessibilityLabel("Send")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -572,14 +585,20 @@ struct ThreadDetailView: View {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(t.text)
-                        .frame(width: 38, height: 38)
+                        .frame(width: 42, height: 42)
                         .glassSurface(in: Circle(), tint: t.container, interactive: true)
                     if model.unreadChat > 0 {
-                        Circle().fill(t.primary).frame(width: 9, height: 9).offset(x: 1, y: -1)
+                        Circle()
+                            .fill(t.primary)
+                            .frame(width: 9, height: 9)
+                            .offset(x: 1, y: -1)
+                            .allowsHitTesting(false)
                     }
                 }
+                .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Back")
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(thread?.name ?? "Thread")
@@ -604,9 +623,10 @@ struct ThreadDetailView: View {
                     Text("Send")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(t.onTonal)
-                        .padding(.horizontal, 12)
-                        .frame(height: 34)
+                        .padding(.horizontal, 14)
+                        .frame(height: 38)
                         .background(t.tonal, in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -645,11 +665,12 @@ struct ContextRingButton: View {
         let frac = Double(percent ?? 0) / 100.0
         let color: Color = (percent ?? 0) >= 85 ? t.error : ((percent ?? 0) >= 65 ? t.warn : t.primary)
         ZStack {
-            Circle().stroke(t.containerHighest, lineWidth: 2.5)
+            Circle().stroke(t.containerHighest, lineWidth: 2.5).padding(3)
             Circle()
                 .trim(from: 0, to: min(1, max(0, frac)))
                 .stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                 .rotationEffect(.degrees(-90))
+                .padding(3)
             if let p = percent {
                 Text("\(p)")
                     .font(.system(size: 10, weight: .semibold).monospacedDigit())
@@ -660,8 +681,9 @@ struct ContextRingButton: View {
                     .foregroundStyle(t.text2)
             }
         }
-        .frame(width: 34, height: 34)
+        .frame(width: 40, height: 40)
         .glassSurface(in: Circle(), tint: t.container, interactive: true)
+        .contentShape(Circle())
     }
 }
 
@@ -694,16 +716,21 @@ struct DetailComposer: View {
                                 if let ui = UIImage(data: data) {
                                     Image(uiImage: ui)
                                         .resizable().scaledToFill()
-                                        .frame(width: 48, height: 48)
+                                        .frame(width: 56, height: 56)
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
                                 Button {
                                     if attachedImages.indices.contains(idx) { attachedImages.remove(at: idx) }
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
-                                        .font(.caption)
+                                        .font(.system(size: 16))
                                         .foregroundStyle(t.text, t.surfaceLowest)
+                                        .padding(3)
+                                        .frame(width: 36, height: 36, alignment: .topTrailing)
+                                        .contentShape(Circle())
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Remove photo")
                             }
                         }
                         ForEach(Array(attachedFiles.enumerated()), id: \.offset) { idx, file in
@@ -713,12 +740,19 @@ struct DetailComposer: View {
                                 Button {
                                     if attachedFiles.indices.contains(idx) { attachedFiles.remove(at: idx) }
                                 } label: {
-                                    Image(systemName: "xmark").foregroundStyle(t.text3)
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(t.text3)
+                                        .frame(width: 36, height: 36)
+                                        .contentShape(Circle())
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("Remove \(file.name)")
                             }
                             .font(.caption)
-                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .padding(.leading, 12)
+                            .padding(.trailing, 2)
+                            .frame(minHeight: 36)
                             .background(t.containerHigh, in: Capsule())
                         }
                     }
@@ -736,7 +770,10 @@ struct DetailComposer: View {
                         .foregroundStyle(t.text2)
                         .frame(width: 42, height: 42)
                         .glassSurface(in: Circle(), tint: t.container, interactive: true)
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Attach photo or file")
 
                 TextField(placeholder, text: $draft, axis: .vertical)
                     .lineLimit(1...6)
@@ -754,8 +791,10 @@ struct DetailComposer: View {
                             .foregroundStyle(t.onPrimaryContainer)
                             .frame(width: 42, height: 42)
                             .background(t.primaryContainer, in: Circle())
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Stop")
                 } else {
                     Button(action: onSend) {
                         Image(systemName: "arrow.up")
@@ -763,9 +802,11 @@ struct DetailComposer: View {
                             .foregroundStyle(canSend ? t.onPrimary : t.text3)
                             .frame(width: 42, height: 42)
                             .background(canSend ? t.primary : t.containerHigh.opacity(0.75), in: Circle())
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSend)
+                    .accessibilityLabel("Send")
                 }
             }
             .glassGroup(spacing: 8)
@@ -850,9 +891,14 @@ private struct SendThreadSheet: View {
 
                 HStack {
                     Spacer()
-                    Button("Cancel") { dismiss() }
-                        .foregroundStyle(t.text2)
-                        .padding(.horizontal, 12)
+                    Button { dismiss() } label: {
+                        Text("Cancel")
+                            .foregroundStyle(t.text2)
+                            .padding(.horizontal, 14)
+                            .frame(height: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                     Button {
                         busy = true
                         Task {
@@ -867,6 +913,7 @@ private struct SendThreadSheet: View {
                             .padding(.horizontal, 20)
                             .frame(height: 40)
                             .background(t.primary, in: Capsule())
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .disabled(!ready || busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -963,8 +1010,9 @@ private struct ThreadDetailsSheet: View {
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(selectedModel == m ? t.onPrimary : t.text2)
                                 .frame(maxWidth: .infinity)
-                                .frame(height: 36)
+                                .frame(height: 38)
                                 .background(selectedModel == m ? t.primary : t.containerHigh, in: Capsule())
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                     }
@@ -980,6 +1028,7 @@ private struct ThreadDetailsSheet: View {
                     .frame(maxWidth: .infinity)
                     .frame(height: 46)
                     .background(t.tonal, in: Capsule())
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
         }
@@ -994,6 +1043,7 @@ private struct ThreadDetailsSheet: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 46)
                 .background(t.tonal, in: Capsule())
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
 
@@ -1015,8 +1065,9 @@ private struct ThreadDetailsSheet: View {
                         Text(ef)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(shikiEffort == ef ? t.onPrimary : t.text2)
-                            .frame(maxWidth: .infinity).frame(height: 34)
+                            .frame(maxWidth: .infinity).frame(height: 36)
                             .background(shikiEffort == ef ? t.primary : t.containerHigh, in: Capsule())
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -1028,8 +1079,14 @@ private struct ThreadDetailsSheet: View {
                 Text(error).font(.caption).foregroundStyle(t.error)
             }
             HStack {
-                Button("Back") { withAnimation(Motion.snappy) { showPromote = false } }
-                    .foregroundStyle(t.text2)
+                Button { withAnimation(Motion.snappy) { showPromote = false } } label: {
+                    Text("Back")
+                        .foregroundStyle(t.text2)
+                        .padding(.horizontal, 8)
+                        .frame(height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
                 Spacer()
                 Button {
                     busy = true
@@ -1047,6 +1104,7 @@ private struct ThreadDetailsSheet: View {
                         .foregroundStyle(t.onPrimary)
                         .padding(.horizontal, 20).frame(height: 40)
                         .background(t.primary, in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(busy || shikiTask.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

@@ -6,18 +6,30 @@ struct MainView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
 
+    private enum DrawerDragState: Equatable {
+        case inactive
+        case opening(CGFloat)
+        case closing(CGFloat)
+        case rejected
+    }
+
+    private enum DragLock {
+        case none
+        case tracking
+        case rejected
+    }
+
     @State private var drawerOpen = false
-    @State private var dragTranslation: CGFloat?
-    @State private var trackingOpen = false
-    @State private var rejectedOpen = false
-    @State private var trackingClose = false
-    @State private var rejectedClose = false
+    @GestureState(resetTransaction: Transaction(animation: Motion.spring))
+    private var dragState: DrawerDragState = .inactive
+    @State private var openLock: DragLock = .none
+    @State private var closeLock: DragLock = .none
 
     var body: some View {
         GeometryReader { geo in
             let width = min(312, max(280, geo.size.width * 0.82))
             let progress = drawerProgress(width: width)
-            let drawerOffset = (progress - 1) * width
+            let drawerOffset = (progress - 1) * (width + 2)
 
             ZStack(alignment: .leading) {
                 mainStack
@@ -26,27 +38,19 @@ struct MainView: View {
                         including: (!drawerOpen && model.navPath.isEmpty) ? .all : .subviews
                     )
 
-                drawerScrim(progress: progress, width: width)
-
-                if drawerOpen || dragTranslation != nil {
-                    DrawerSheet(
-                        model: model,
-                        progress: progress,
-                        drawerWidth: width,
-                        close: closeDrawer
-                    )
-                    .offset(x: drawerOffset)
-                    .simultaneousGesture(
-                        closeDrawerGesture(width: width),
-                        including: drawerOpen ? .all : .subviews
-                    )
-                }
+                drawerOverlay(progress: progress, width: width, drawerOffset: drawerOffset)
             }
             .sensoryFeedback(.impact(weight: .light), trigger: drawerOpen)
             .sensoryFeedback(.selection, trigger: model.destination)
             .onChange(of: drawerOpen) { _, isOpen in
                 if isOpen {
                     Task { await model.refreshWatches() }
+                }
+            }
+            .onChange(of: dragState) { _, next in
+                if next == .inactive {
+                    openLock = .none
+                    closeLock = .none
                 }
             }
         }
@@ -69,6 +73,14 @@ struct MainView: View {
                     .background(t.surface)
                 }
                 .toolbar(.hidden, for: .navigationBar)
+                .background(
+                    InteractivePopEnabler(
+                        enabled: !drawerOpen && !model.navPath.isEmpty,
+                        depth: model.navPath.count
+                    )
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+                )
                 .navigationDestination(for: DetailRoute.self) { route in
                     destinationView(for: route)
                 }
@@ -152,8 +164,9 @@ struct MainView: View {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(t.text)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 42, height: 42)
                         .glassSurface(in: Circle(), tint: t.container, interactive: true)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("New side thread")
@@ -173,8 +186,9 @@ struct MainView: View {
             Image(systemName: "line.3.horizontal")
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(t.text)
-                .frame(width: 40, height: 40)
+                .frame(width: 42, height: 42)
                 .glassSurface(in: Circle(), tint: t.container, interactive: true)
+                .contentShape(Circle())
                 .overlay(alignment: .topTrailing) {
                     if count > 0 {
                         Text(count > 99 ? "99+" : "\(count)")
@@ -184,6 +198,7 @@ struct MainView: View {
                             .frame(minWidth: 18, minHeight: 18)
                             .background(t.primary, in: Capsule())
                             .offset(x: 4, y: -3)
+                            .allowsHitTesting(false)
                             .transition(.scale.combined(with: .opacity))
                     }
                 }
@@ -234,82 +249,129 @@ struct MainView: View {
 
     // MARK: - Scrim & Interactive Drawer Gestures
 
-    private func drawerScrim(progress: CGFloat, width: CGFloat) -> some View {
-        Color.black
-            .opacity(0.45 * Double(progress))
-            .ignoresSafeArea()
-            .allowsHitTesting(progress > 0.01)
-            .onTapGesture {
-                closeDrawer()
-            }
-            .gesture(closeDrawerGesture(width: width))
+    private func drawerOverlay(progress: CGFloat, width: CGFloat, drawerOffset: CGFloat) -> some View {
+        ZStack(alignment: .leading) {
+            Color.black
+                .opacity(0.45 * Double(progress))
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    closeDrawer()
+                }
+
+            DrawerSheet(
+                model: model,
+                progress: progress,
+                drawerWidth: width,
+                close: closeDrawer
+            )
+            .offset(x: drawerOffset)
+        }
+        .allowsHitTesting(drawerOpen)
+        .accessibilityHidden(!drawerOpen)
+        .simultaneousGesture(
+            closeDrawerGesture(width: width),
+            including: drawerOpen ? .all : .subviews
+        )
     }
 
     private func drawerProgress(width: CGFloat) -> CGFloat {
         guard width > 0 else { return 0 }
         let base: CGFloat = drawerOpen ? width : 0
-        let raw = base + (dragTranslation ?? 0)
-        return min(1, max(0, raw / width))
+        let delta: CGFloat
+        switch dragState {
+        case .opening(let dx): delta = dx
+        case .closing(let dx): delta = dx
+        case .inactive, .rejected: delta = 0
+        }
+        return min(1, max(0, (base + delta) / width))
     }
 
     private func openDrawerGesture(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 14, coordinateSpace: .global)
+        DragGesture(minimumDistance: 20, coordinateSpace: .global)
+            .updating($dragState) { value, state, _ in
+                guard !drawerOpen && model.navPath.isEmpty else { return }
+                switch state {
+                case .inactive:
+                    let nearEdge = value.startLocation.x <= 48
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    if nearEdge && dx > 0 && abs(dx) > abs(dy) * 1.15 {
+                        state = .opening(max(0, min(width, dx)))
+                    } else {
+                        state = .rejected
+                    }
+                case .opening:
+                    state = .opening(max(0, min(width, value.translation.width)))
+                case .closing, .rejected:
+                    break
+                }
+            }
             .onChanged { value in
                 guard !drawerOpen && model.navPath.isEmpty else { return }
-                if !trackingOpen && !rejectedOpen {
-                    let nearEdge = value.startLocation.x <= 56
-                    let horizontal = value.translation.width > 0
-                        && abs(value.translation.width) > abs(value.translation.height) * 1.2
-                    if nearEdge && horizontal {
-                        trackingOpen = true
+                if openLock == .none {
+                    let nearEdge = value.startLocation.x <= 48
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    if nearEdge && dx > 0 && abs(dx) > abs(dy) * 1.15 {
+                        openLock = .tracking
                         dismissKeyboard()
                     } else {
-                        rejectedOpen = true
+                        openLock = .rejected
                     }
                 }
-                guard trackingOpen else { return }
-                dragTranslation = max(0, min(width, value.translation.width))
             }
             .onEnded { value in
-                let wasTracking = trackingOpen
-                trackingOpen = false
-                rejectedOpen = false
+                let wasTracking = openLock == .tracking
+                openLock = .none
                 guard wasTracking else { return }
-                let shouldOpen = value.translation.width > width * 0.32
-                    || value.predictedEndTranslation.width > width * 0.52
-                withAnimation(Motion.spring) {
-                    drawerOpen = shouldOpen
-                    dragTranslation = nil
+                let shouldOpen = value.translation.width > width * 0.30
+                    || value.predictedEndTranslation.width > width * 0.48
+                if shouldOpen {
+                    withAnimation(Motion.spring) {
+                        drawerOpen = true
+                    }
                 }
             }
     }
 
     private func closeDrawerGesture(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+        DragGesture(minimumDistance: 20, coordinateSpace: .global)
+            .updating($dragState) { value, state, _ in
+                guard drawerOpen else { return }
+                switch state {
+                case .inactive:
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    if dx < 0 && abs(dx) > abs(dy) {
+                        state = .closing(min(0, max(-width, dx)))
+                    } else {
+                        state = .rejected
+                    }
+                case .closing:
+                    state = .closing(min(0, max(-width, value.translation.width)))
+                case .opening, .rejected:
+                    break
+                }
+            }
             .onChanged { value in
                 guard drawerOpen else { return }
-                if !trackingClose && !rejectedClose {
-                    let horizontalLeft = value.translation.width < 0
-                        && abs(value.translation.width) > abs(value.translation.height) * 1.1
-                    if horizontalLeft {
-                        trackingClose = true
-                    } else if abs(value.translation.height) > 8 {
-                        rejectedClose = true
-                    }
+                if closeLock == .none {
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    closeLock = (dx < 0 && abs(dx) > abs(dy)) ? .tracking : .rejected
                 }
-                guard trackingClose else { return }
-                dragTranslation = min(0, max(-width, value.translation.width))
             }
             .onEnded { value in
-                let wasTracking = trackingClose
-                trackingClose = false
-                rejectedClose = false
+                let wasTracking = closeLock == .tracking
+                closeLock = .none
                 guard wasTracking else { return }
-                let shouldClose = value.translation.width < -width * 0.30
-                    || value.predictedEndTranslation.width < -width * 0.48
-                withAnimation(Motion.spring) {
-                    drawerOpen = !shouldClose
-                    dragTranslation = nil
+                let shouldClose = value.translation.width < -width * 0.28
+                    || value.predictedEndTranslation.width < -width * 0.45
+                if shouldClose {
+                    withAnimation(Motion.spring) {
+                        drawerOpen = false
+                    }
                 }
             }
     }
@@ -318,14 +380,12 @@ struct MainView: View {
         dismissKeyboard()
         withAnimation(Motion.spring) {
             drawerOpen = true
-            dragTranslation = nil
         }
     }
 
     private func closeDrawer() {
         withAnimation(Motion.spring) {
             drawerOpen = false
-            dragTranslation = nil
         }
     }
 
@@ -491,6 +551,7 @@ struct DrawerSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(width: drawerWidth)
+        .contentShape(Rectangle())
     }
 
     private var drawerBackground: some View {
@@ -677,6 +738,7 @@ struct DrawerSheet: View {
             }
             .padding(.horizontal, 14)
             .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(DrawerRowButtonStyle(selected: selected, tokens: t))
     }
@@ -725,6 +787,7 @@ struct DrawerSheet: View {
             }
             .padding(.horizontal, 14)
             .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(DrawerRowButtonStyle(selected: selected, tokens: t))
     }

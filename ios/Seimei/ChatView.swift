@@ -86,8 +86,9 @@ struct ChatView: View {
             }
             .foregroundStyle(t.text)
             .padding(.horizontal, 14)
-            .frame(height: 36)
+            .frame(height: 40)
             .glassSurface(in: Capsule(), tint: t.containerHigh, interactive: true)
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }
@@ -219,8 +220,9 @@ struct ChatView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(t.onTonal)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    .frame(minHeight: 36)
                     .background(t.tonal, in: Capsule())
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .padding(.top, 2)
@@ -234,16 +236,19 @@ struct ChatView: View {
         Button {
             model.loadOlder()
         } label: {
-            if model.loadingOlder {
-                ProgressView().controlSize(.small).tint(t.primary)
-            } else {
-                Text("Load earlier")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(t.primary)
+            Group {
+                if model.loadingOlder {
+                    ProgressView().controlSize(.small).tint(t.primary)
+                } else {
+                    Text("Load earlier")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(t.primary)
+                }
             }
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .contentShape(Rectangle())
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
@@ -306,13 +311,29 @@ struct ChatView: View {
                     }
 
                     if pending.failed {
-                        HStack(spacing: 12) {
-                            Button("Retry") { model.retryPending(pending) }
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(t.primary)
-                            Button("Dismiss") { model.dismissPending(pending.id) }
-                                .font(.caption)
-                                .foregroundStyle(t.text3)
+                        HStack(spacing: 4) {
+                            Button {
+                                model.retryPending(pending)
+                            } label: {
+                                Text("Retry")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(t.primary)
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Button {
+                                model.dismissPending(pending.id)
+                            } label: {
+                                Text("Dismiss")
+                                    .font(.caption)
+                                    .foregroundStyle(t.text3)
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -381,12 +402,17 @@ struct ChatView: View {
                 withAnimation(Motion.snappy) { model.replyTo = nil }
             } label: {
                 Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 17))
                     .foregroundStyle(t.text3)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Cancel reply")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .padding(.vertical, 2)
         .glassSurface(in: Capsule(), tint: t.container)
         .padding(.horizontal, 14)
     }
@@ -411,7 +437,7 @@ struct ChatView: View {
                 Image(uiImage: ui)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 52, height: 52)
+                    .frame(width: 56, height: 56)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             Button {
@@ -422,9 +448,14 @@ struct ChatView: View {
                 }
             } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.caption)
+                    .font(.system(size: 16))
                     .foregroundStyle(t.text, t.surfaceLowest)
+                    .padding(3)
+                    .frame(width: 36, height: 36, alignment: .topTrailing)
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Remove photo")
         }
     }
 
@@ -439,13 +470,19 @@ struct ChatView: View {
                     }
                 }
             } label: {
-                Image(systemName: "xmark").foregroundStyle(t.text3)
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(t.text3)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Remove \(name)")
         }
         .font(.caption)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.leading, 12)
+        .padding(.trailing, 2)
+        .frame(minHeight: 36)
         .background(t.containerHigh, in: Capsule())
     }
 
@@ -468,7 +505,9 @@ struct ChatView: View {
                     .foregroundStyle(t.text2)
                     .frame(width: 42, height: 42)
                     .glassSurface(in: Circle(), tint: t.container, interactive: true)
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("Attach photo or file")
 
             TextField("Message \(model.brand)", text: $model.chatDraft, axis: .vertical)
@@ -489,6 +528,7 @@ struct ChatView: View {
                         .foregroundStyle(t.onPrimaryContainer)
                         .frame(width: 42, height: 42)
                         .background(t.primaryContainer, in: Circle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Stop")
@@ -502,6 +542,7 @@ struct ChatView: View {
                         .foregroundStyle(canSend ? t.onPrimary : t.text3)
                         .frame(width: 42, height: 42)
                         .background(canSend ? t.primary : t.containerHigh.opacity(0.75), in: Circle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
@@ -560,9 +601,28 @@ struct SwipeToReply<Content: View>: View {
     @ViewBuilder let content: () -> Content
     @Environment(\.tokens) private var t
 
-    @State private var dx: CGFloat = 0
+    private enum DragPhase: Equatable {
+        case inactive
+        case pulling(CGFloat)
+        case rejected
+    }
+
+    private enum DragLock {
+        case none
+        case pulling
+        case rejected
+    }
+
+    @GestureState(resetTransaction: Transaction(animation: Motion.snappy))
+    private var phase: DragPhase = .inactive
+    @State private var lock: DragLock = .none
     @State private var crossed = false
     private let threshold: CGFloat = 60
+
+    private var dx: CGFloat {
+        if case .pulling(let v) = phase { return v }
+        return 0
+    }
 
     var body: some View {
         ZStack(alignment: .trailing) {
@@ -576,26 +636,54 @@ struct SwipeToReply<Content: View>: View {
             content()
                 .offset(x: -dx)
         }
-        .highPriorityGesture(
-            DragGesture(minimumDistance: 16)
+        // Simultaneous gesture with direction lock so vertical scroll and left-edge swipes stay unblocked.
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .updating($phase) { value, state, _ in
+                    guard enabled else { return }
+                    switch state {
+                    case .inactive:
+                        let tx = value.translation.width
+                        let ty = value.translation.height
+                        if tx < 0 && abs(tx) > abs(ty) * 1.4 {
+                            state = .pulling(min(threshold * 1.25, -tx))
+                        } else {
+                            state = .rejected
+                        }
+                    case .pulling:
+                        state = .pulling(max(0, min(threshold * 1.25, -value.translation.width)))
+                    case .rejected:
+                        break
+                    }
+                }
                 .onChanged { value in
                     guard enabled else { return }
-                    guard value.translation.width < 0,
-                          abs(value.translation.width) > abs(value.translation.height) * 1.4 else { return }
-                    let pulled = min(threshold * 1.25, -value.translation.width)
-                    dx = pulled
-                    if !crossed && pulled >= threshold {
+                    if lock == .none {
+                        let tx = value.translation.width
+                        let ty = value.translation.height
+                        lock = (tx < 0 && abs(tx) > abs(ty) * 1.4) ? .pulling : .rejected
+                    }
+                    guard lock == .pulling else { return }
+                    let pulled = min(threshold * 1.25, max(0, -value.translation.width))
+                    if pulled >= threshold && !crossed {
                         crossed = true
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     }
                 }
-                .onEnded { _ in
-                    let shouldReply = dx >= threshold
+                .onEnded { value in
+                    let shouldReply = lock == .pulling && crossed && -value.translation.width >= threshold * 0.8
+                    lock = .none
                     crossed = false
-                    withAnimation(Motion.snappy) { dx = 0 }
                     if shouldReply { onReply() }
-                }
+                },
+            including: enabled ? .all : .subviews
         )
+        .onChange(of: phase) { _, next in
+            if next == .inactive {
+                lock = .none
+                crossed = false
+            }
+        }
     }
 }
 
@@ -701,6 +789,8 @@ struct ChatRowView: View {
                             .font(.system(size: 12, weight: .medium))
                     }
                     .foregroundStyle(t.text3)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -852,8 +942,9 @@ struct ChatRowView: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, 4)
+            .padding(.vertical, 6)
             .background(bg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -866,6 +957,7 @@ struct ChatRowView: View {
                 .padding(.horizontal, 16)
                 .frame(minHeight: 40)
                 .background(t.tonal, in: Capsule())
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .padding(.top, 4)
@@ -885,6 +977,7 @@ struct ChatRowView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(t.container, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -936,8 +1029,9 @@ struct ChatRowView: View {
                         .rotationEffect(.degrees(expanded ? 90 : 0))
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                .frame(minHeight: 36)
                 .background(t.container, in: Capsule())
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
 
@@ -994,6 +1088,8 @@ struct ChatRowView: View {
                             .rotationEffect(.degrees(isOpen ? 90 : 0))
                     }
                 }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -1041,7 +1137,8 @@ struct ChatRowView: View {
                         .foregroundStyle(t.text3)
                         .lineLimit(1)
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -1069,6 +1166,7 @@ struct ChatRowView: View {
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(t.errorContainer, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
             .buttonStyle(.plain)
 
@@ -1099,6 +1197,8 @@ struct ChatRowView: View {
                             Image(systemName: "checkmark.circle")
                                 .font(.system(size: 20))
                                 .foregroundStyle(t.onWarnContainer.opacity(0.8))
+                                .frame(width: 40, height: 40)
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Mark settled")
@@ -1117,6 +1217,7 @@ struct ChatRowView: View {
                             .frame(maxWidth: .infinity)
                             .frame(height: 42)
                             .background(t.warn, in: Capsule())
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -1128,6 +1229,7 @@ struct ChatRowView: View {
         default:
             // "done" card with segmented header + expandable markdown body
             VStack(alignment: .leading, spacing: 2) {
+                let doneHeaderShape = segmentShape(index: 0, count: text.isEmpty ? 1 : 2)
                 Button {
                     model.openWorker(wid)
                 } label: {
@@ -1141,7 +1243,8 @@ struct ChatRowView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 11)
-                    .background(t.container, in: segmentShape(index: 0, count: text.isEmpty ? 1 : 2))
+                    .background(t.container, in: doneHeaderShape)
+                    .contentShape(doneHeaderShape)
                 }
                 .buttonStyle(.plain)
 
@@ -1150,11 +1253,15 @@ struct ChatRowView: View {
                         let clipped = !expandedWorkerDone && text.count > 260
                         MarkdownView(text: clipped ? String(text.prefix(260)) + "\u{2026}" : text)
                         if text.count > 260 {
-                            Button(expandedWorkerDone ? "Show less" : "Show more") {
+                            Button {
                                 withAnimation(Motion.spring) { expandedWorkerDone.toggle() }
+                            } label: {
+                                Text(expandedWorkerDone ? "Show less" : "Show more")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(t.primary)
+                                    .padding(.vertical, 6)
+                                    .contentShape(Rectangle())
                             }
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(t.primary)
                             .buttonStyle(.plain)
                         }
                     }
@@ -1407,6 +1514,7 @@ struct ChatRowView: View {
                         .padding(.vertical, 10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(opt.broad ? t.warnContainer : t.containerHigh, in: shape)
+                        .contentShape(shape)
                     }
                     .buttonStyle(.plain)
                     .disabled(busy)
@@ -1430,8 +1538,9 @@ struct ChatRowView: View {
                 Image(systemName: "pencil")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(showNoteField ? t.onPrimaryContainer : t.text2)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 42, height: 42)
                     .background(showNoteField ? t.primaryContainer : t.containerHigh, in: Circle())
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isQuestion ? "Write an answer" : "Add a note")
@@ -1443,8 +1552,9 @@ struct ChatRowView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(t.onTonal)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 40)
+                    .frame(height: 42)
                     .background(t.tonal, in: Capsule())
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .disabled(busy)
@@ -1460,8 +1570,9 @@ struct ChatRowView: View {
                     }
                     .foregroundStyle(t.onPrimary)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 40)
+                    .frame(height: 42)
                     .background(t.primary, in: Capsule())
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(busy)
@@ -1513,8 +1624,9 @@ struct ChatRowView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(t.onTonal)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 40)
+                        .frame(height: 42)
                         .background(t.tonal, in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(busy)
@@ -1535,8 +1647,9 @@ struct ChatRowView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(t.onPrimary)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 40)
+                        .frame(height: 42)
                         .background(t.primary, in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(busy || secretInput.isEmpty)
@@ -1584,6 +1697,7 @@ struct FileChipView: View {
                 onUser ? t.onPrimaryContainer.opacity(0.14) : t.container,
                 in: RoundedRectangle(cornerRadius: 14, style: .continuous)
             )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .opacity(expired ? 0.55 : 1)
         }
         .buttonStyle(.plain)
@@ -1657,33 +1771,62 @@ struct ImageLightboxView: View {
     @State private var scale: CGFloat = 1
     @State private var lastScale: CGFloat = 1
     @State private var saved = false
+    @GestureState(resetTransaction: Transaction(animation: Motion.spring))
+    private var dismissOffset: CGFloat = 0
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .scaleEffect(scale)
-                    .gesture(
-                        MagnifyGesture()
-                            .onChanged { value in
-                                scale = min(5, max(1, lastScale * value.magnification))
-                            }
-                            .onEnded { _ in
+            Color.black
+                .opacity(max(0.25, 1.0 - Double(abs(dismissOffset)) / 360.0))
+                .ignoresSafeArea()
+
+            Group {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .scaleEffect(scale)
+                        .gesture(
+                            MagnifyGesture()
+                                .onChanged { value in
+                                    scale = min(5, max(1, lastScale * value.magnification))
+                                }
+                                .onEnded { _ in
+                                    lastScale = scale
+                                }
+                        )
+                        .onTapGesture(count: 2) {
+                            withAnimation(Motion.spring) {
+                                scale = scale > 1.1 ? 1 : 2.5
                                 lastScale = scale
                             }
-                    )
-                    .onTapGesture(count: 2) {
-                        withAnimation(Motion.spring) {
-                            scale = scale > 1.1 ? 1 : 2.5
-                            lastScale = scale
+                        }
+                } else {
+                    ProgressView().tint(.white)
+                }
+            }
+            .offset(y: dismissOffset)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24)
+                    .updating($dismissOffset) { value, state, _ in
+                        guard scale <= 1.01 else { return }
+                        let dy = value.translation.height
+                        let dx = value.translation.width
+                        if dy > 0 && abs(dy) > abs(dx) {
+                            state = dy
                         }
                     }
-            } else {
-                ProgressView().tint(.white)
-            }
+                    .onEnded { value in
+                        guard scale <= 1.01 else { return }
+                        let dy = value.translation.height
+                        let dx = value.translation.width
+                        guard dy > 0 && abs(dy) > abs(dx) else { return }
+                        if dy > 90 || value.predictedEndTranslation.height > 160 {
+                            close()
+                        }
+                    },
+                including: scale <= 1.01 ? .all : .subviews
+            )
 
             VStack {
                 HStack {
@@ -1691,9 +1834,12 @@ struct ImageLightboxView: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
+                            .frame(width: 44, height: 44)
                             .background(.ultraThinMaterial, in: Circle())
+                            .contentShape(Circle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close")
                     Spacer()
                     if let image {
                         Button {
@@ -1707,9 +1853,11 @@ struct ImageLightboxView: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
-                            .frame(height: 40)
+                            .frame(height: 42)
                             .background(.ultraThinMaterial, in: Capsule())
+                            .contentShape(Capsule())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 16)

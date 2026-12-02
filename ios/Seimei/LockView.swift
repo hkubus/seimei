@@ -36,6 +36,7 @@ struct LockView: View {
                     .frame(height: 54)
                     .background(t.primary, in: Capsule())
                     .foregroundStyle(t.onPrimary)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(model.busy)
@@ -64,6 +65,7 @@ struct LockView: View {
                             .frame(height: 54)
                             .background(t.tonal, in: Capsule())
                             .foregroundStyle(t.onTonal)
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .disabled(model.busy || password.isEmpty)
