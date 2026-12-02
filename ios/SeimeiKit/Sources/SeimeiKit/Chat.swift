@@ -67,10 +67,28 @@ public struct ToolCall: Identifiable, Equatable, Sendable {
     public let command: String
 }
 
-/// One step inside an activity group: a tool call or a thinking/update note.
+/// One step inside an activity group or compacted turn trace: a tool call, thought, or interim reply.
 public enum ActivityStep: Equatable, Sendable {
     case tool(ToolCall)
     case thought(String)
+    case interim(id: Int64, text: String)
+}
+
+/// Compacted trace of a completed multi-step turn, attached to its final reply.
+public struct TurnTrace: Equatable, Sendable {
+    public let steps: Int
+    public let thoughts: Int
+    public let duration: Double
+    public let failed: Int
+    public let items: [ActivityStep]
+
+    public init(steps: Int, thoughts: Int, duration: Double, failed: Int, items: [ActivityStep]) {
+        self.steps = steps
+        self.thoughts = thoughts
+        self.duration = duration
+        self.failed = failed
+        self.items = items
+    }
 }
 
 /// What the next message answers: an event id, its preview text, and its lane.
@@ -86,7 +104,8 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
     case msg(
         key: String, role: String, text: String, images: [String], t: Double,
         files: [FileRef], anchor: Anchor?, reply: Int64,
-        thread: String, threadName: String, sender: String, offer: Bool, voiced: Bool
+        thread: String, threadName: String, sender: String, offer: Bool, voiced: Bool,
+        trace: TurnTrace? = nil
     )
     case fold(key: String, text: String, goto: String)
     case trig(key: String, text: String)
@@ -108,7 +127,7 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
     public var id: String {
         switch self {
         case .day(let k, _),
-             .msg(let k, _, _, _, _, _, _, _, _, _, _, _, _),
+             .msg(let k, _, _, _, _, _, _, _, _, _, _, _, _, _),
              .fold(let k, _, _),
              .trig(let k, _),
              .note(let k, _, _, _, _),
@@ -124,7 +143,7 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
     public func quote(lane: String) -> ReplyTo? {
         guard id.hasPrefix("e"), let eventId = Int64(id.dropFirst()) else { return nil }
         switch self {
-        case .msg(_, let role, let text, _, _, _, _, _, _, _, _, _, _) where role == "assistant":
+        case .msg(_, let role, let text, _, _, _, _, _, _, _, _, _, _, _) where role == "assistant":
             return ReplyTo(id: eventId, text: text, lane: lane)
         case .worker(_, let event, let name, _, let text, _, _, _, _):
             let verbs = ["done": "finished", "failed": "failed", "asking": "asks"]
@@ -706,6 +725,7 @@ public final class ChatLog {
     private let lane: String
     private let asks: AsksTracker
     private let calendar: Calendar
+    private let compactTurns: Bool
 
     private var foldIndex: Int?
     private var reports: [String] = []
@@ -716,6 +736,7 @@ public final class ChatLog {
     private var fromId: Int64 = 0
     private var dayKey: String?
     private var activityIndex: Int?
+    private var activityTurnId: Int64 = 0
     private var tools: [String: Int] = [:]
     private var notes: [String: Int] = [:]
     private var approvals: [String: Int] = [:]
@@ -723,6 +744,7 @@ public final class ChatLog {
     private var doneAt: [String: Double] = [:]
     private var card: (String, Double)?
     private var msgAt: [Int64: Int] = [:]
+    private var itemTurnId: [String: Int64] = [:]
     private var spoken: Set<Int64> = []
     private var seq = 0
     private var lastSaid: String?
@@ -734,10 +756,16 @@ public final class ChatLog {
     ]
     private static let workerCards: Set<String> = ["summoned", "done", "failed", "asking"]
 
-    public init(lane: String = "c", asks: AsksTracker = AsksTracker(), calendar: Calendar = .current) {
+    public init(
+        lane: String = "c",
+        asks: AsksTracker = AsksTracker(),
+        calendar: Calendar = .current,
+        compactTurns: Bool = false
+    ) {
         self.lane = lane
         self.asks = asks
         self.calendar = calendar
+        self.compactTurns = compactTurns
     }
 
     public var waitingApprovals: Int {
@@ -877,10 +905,23 @@ public final class ChatLog {
         if type == "offer" {
             let re = jsonInt64(ev, "re")
             if let idx = msgAt[re],
-               case .msg(let k, let role, let txt, let imgs, let mt, let files, let anc, let rep, let th, let tn, let snd, _, let v) = items[idx] {
+               case .msg(let k, let role, let txt, let imgs, let mt, let files, let anc, let rep, let th, let tn, let snd, _, let v, let tr) = items[idx] {
                 items[idx] = .msg(
                     key: k, role: role, text: txt, images: imgs, t: mt, files: files, anchor: anc,
-                    reply: rep, thread: th, threadName: tn, sender: snd, offer: true, voiced: v
+                    reply: rep, thread: th, threadName: tn, sender: snd, offer: true, voiced: v, trace: tr
+                )
+            }
+            return
+        }
+
+        if type == "turn_done" {
+            if compactTurns {
+                compactTrackedTurn(
+                    turnId: jsonInt64(ev, "turn_id"),
+                    finalId: jsonInt64(ev, "final_id"),
+                    steps: Int(jsonInt64(ev, "steps")),
+                    thoughts: Int(jsonInt64(ev, "thoughts")),
+                    duration: jsonDouble(ev, "duration")
                 )
             }
             return
@@ -911,7 +952,11 @@ public final class ChatLog {
             return
         }
 
+        let evTurnId = jsonInt64(ev, "turn_id")
         if type == "tool" {
+            if activityIndex != nil && evTurnId != activityTurnId {
+                activityIndex = nil
+            }
             let call = ToolCall(
                 id: jsonStr(ev, "tool_id"),
                 name: jsonStr(ev, "name"),
@@ -925,7 +970,9 @@ public final class ChatLog {
             if let idx = activityIndex, case .activity(let k, let steps) = items[idx] {
                 items[idx] = .activity(key: k, steps: steps + [step])
             } else {
+                activityTurnId = evTurnId
                 activityIndex = put(.activity(key: key, steps: [step]))
+                if evTurnId > 0 { itemTurnId[key] = evTurnId }
             }
             if let idx = activityIndex { tools[call.id] = idx }
             return
@@ -950,11 +997,16 @@ public final class ChatLog {
         if type == "update" || type == "reasoning" {
             let text = jsonStr(ev, "text").trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { return }
+            if activityIndex != nil && evTurnId != activityTurnId {
+                activityIndex = nil
+            }
             let step = ActivityStep.thought(text)
             if let idx = activityIndex, case .activity(let k, let steps) = items[idx] {
                 items[idx] = .activity(key: k, steps: steps + [step])
             } else {
+                activityTurnId = evTurnId
                 activityIndex = put(.activity(key: key, steps: [step]))
+                if evTurnId > 0 { itemTurnId[key] = evTurnId }
             }
             return
         }
@@ -1005,9 +1057,10 @@ public final class ChatLog {
                 key: key, role: type, text: text, images: images, t: t, files: files,
                 anchor: anchor, reply: (lane == "t" && type == "assistant") ? id : 0,
                 thread: jsonStr(ev, "thread"), threadName: jsonStr(ev, "thread_name"),
-                sender: sender, offer: false, voiced: voiced
+                sender: sender, offer: false, voiced: voiced, trace: nil
             ))
             if id > 0 { msgAt[id] = at }
+            if type == "assistant" && evTurnId > 0 { itemTurnId[key] = evTurnId }
             return
         }
 
@@ -1090,6 +1143,220 @@ public final class ChatLog {
             ))
         default:
             break
+        }
+    }
+
+    /// Folds activity blocks and interim replies from a tracked turn into a TurnTrace on its final reply.
+    private func compactTrackedTurn(turnId: Int64, finalId: Int64, steps: Int, thoughts: Int, duration: Double) {
+        guard turnId > 0, finalId > 0, let finalIdx = msgAt[finalId] else { return }
+        guard case .msg(
+            let fk, let fRole, let fText, let fImgs, let fT, let fFiles, let fAnc,
+            let fRep, let fTh, let fTn, let fSnd, let fOffer, let fVoiced, _
+        ) = items[finalIdx], fRole == "assistant" else {
+            return
+        }
+
+        var traceItems: [ActivityStep] = []
+        var removeKeys: Set<String> = []
+        for item in items {
+            let k = item.id
+            if k == fk || itemTurnId[k] != turnId { continue }
+            switch item {
+            case .activity(_, let actSteps):
+                traceItems.append(contentsOf: actSteps)
+                removeKeys.insert(k)
+            case .msg(_, "assistant", let txt, let imgs, _, let files, _, _, _, _, _, _, _, let existingTrace):
+                guard imgs.isEmpty && files.isEmpty else { continue }
+                if let existingTrace { traceItems.append(contentsOf: existingTrace.items) }
+                let trimmed = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    let evId = k.hasPrefix("e") ? (Int64(k.dropFirst()) ?? 0) : 0
+                    traceItems.append(.interim(id: evId, text: txt))
+                }
+                removeKeys.insert(k)
+            default:
+                break
+            }
+        }
+
+        let toolSteps = traceItems.reduce(0) { acc, s in
+            if case .tool = s { return acc + 1 }
+            return acc
+        }
+        let interimSteps = traceItems.reduce(0) { acc, s in
+            if case .interim = s { return acc + 1 }
+            return acc
+        }
+        let thoughtSteps = traceItems.reduce(0) { acc, s in
+            if case .thought = s { return acc + 1 }
+            return acc
+        }
+        let failedCount = traceItems.reduce(0) { acc, s in
+            if case .tool(let c) = s, c.error { return acc + 1 }
+            return acc
+        }
+        let totalSteps = steps > 0 ? steps : (toolSteps + interimSteps)
+        let totalThoughts = thoughts > 0 ? thoughts : thoughtSteps
+        guard !traceItems.isEmpty || totalSteps > 0 || totalThoughts > 0 else { return }
+
+        let trace = TurnTrace(
+            steps: totalSteps, thoughts: totalThoughts, duration: duration, failed: failedCount, items: traceItems
+        )
+        items[finalIdx] = .msg(
+            key: fk, role: fRole, text: fText, images: fImgs, t: fT, files: fFiles, anchor: fAnc,
+            reply: fRep, thread: fTh, threadName: fTn, sender: fSnd, offer: fOffer, voiced: fVoiced, trace: trace
+        )
+
+        if !removeKeys.isEmpty {
+            let foldKey = foldIndex.flatMap { $0 < items.count ? items[$0].id : nil }
+            let actKey = activityIndex.flatMap { $0 < items.count ? items[$0].id : nil }
+            items.removeAll { removeKeys.contains($0.id) }
+            for k in removeKeys { itemTurnId.removeValue(forKey: k) }
+            reindex(foldKey: foldKey, activityKey: actKey)
+        }
+    }
+
+    /// Compacts pre-turn_done historical turns that have activity steps before a final reply.
+    public func compactLegacy(includeLast: Bool = true) {
+        guard compactTurns else { return }
+        var ranges: [(start: Int, end: Int, startT: Double)] = []
+        var segStart = 0
+        var segT: Double = 0
+        for (i, item) in items.enumerated() {
+            if case .msg(_, "user", _, _, let t, _, _, _, _, _, _, _, _, _) = item {
+                if i > segStart { ranges.append((segStart, i, segT)) }
+                segStart = i + 1
+                segT = t
+            }
+        }
+        if items.count > segStart { ranges.append((segStart, items.count, segT)) }
+        if !includeLast && !ranges.isEmpty { ranges.removeLast() }
+
+        var removeKeys: Set<String> = []
+        var traceByFinalKey: [String: TurnTrace] = [:]
+
+        for range in ranges {
+            let slice = items[range.start..<range.end]
+            if slice.contains(where: { itemTurnId[$0.id] != nil }) { continue }
+            let broken = slice.contains { item in
+                if case .note(_, let text, let level, _, _) = item {
+                    return level == "error" || text.contains("Stopped")
+                }
+                return false
+            }
+            if broken { continue }
+
+            var hasActivity = false
+            var lastFinalKey: String?
+            var lastFinalT: Double = 0
+            for item in slice {
+                switch item {
+                case .activity:
+                    hasActivity = true
+                case .msg(let k, "assistant", _, let imgs, let mt, let files, _, _, _, _, _, _, _, let existingTrace):
+                    if imgs.isEmpty && files.isEmpty && existingTrace == nil {
+                        lastFinalKey = k
+                        lastFinalT = mt
+                    }
+                default:
+                    break
+                }
+            }
+            guard hasActivity, let finalKey = lastFinalKey else { continue }
+
+            var traceItems: [ActivityStep] = []
+            var segRemovals: [String] = []
+            for item in slice {
+                let k = item.id
+                if k == finalKey { continue }
+                switch item {
+                case .activity(_, let actSteps):
+                    traceItems.append(contentsOf: actSteps)
+                    segRemovals.append(k)
+                case .msg(_, "assistant", let txt, let imgs, _, let files, _, _, _, _, _, _, _, let existingTrace):
+                    guard imgs.isEmpty && files.isEmpty && existingTrace == nil else { continue }
+                    let trimmed = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        let evId = k.hasPrefix("e") ? (Int64(k.dropFirst()) ?? 0) : 0
+                        traceItems.append(.interim(id: evId, text: txt))
+                    }
+                    segRemovals.append(k)
+                default:
+                    break
+                }
+            }
+            guard !traceItems.isEmpty else { continue }
+
+            let steps = traceItems.reduce(0) { acc, s in
+                switch s {
+                case .tool, .interim: return acc + 1
+                case .thought: return acc
+                }
+            }
+            let thoughts = traceItems.reduce(0) { acc, s in
+                if case .thought = s { return acc + 1 }
+                return acc
+            }
+            let failed = traceItems.reduce(0) { acc, s in
+                if case .tool(let c) = s, c.error { return acc + 1 }
+                return acc
+            }
+            let dur = (range.startT > 0 && lastFinalT > range.startT) ? (lastFinalT - range.startT) : 0
+            traceByFinalKey[finalKey] = TurnTrace(
+                steps: steps, thoughts: thoughts, duration: dur, failed: failed, items: traceItems
+            )
+            for k in segRemovals { removeKeys.insert(k) }
+        }
+
+        guard !traceByFinalKey.isEmpty else { return }
+        let foldKey = foldIndex.flatMap { $0 < items.count ? items[$0].id : nil }
+        let actKey = activityIndex.flatMap { $0 < items.count ? items[$0].id : nil }
+        for i in items.indices {
+            if case .msg(
+                let k, let role, let txt, let imgs, let mt, let files, let anc,
+                let rep, let th, let tn, let snd, let offer, let voiced, _
+            ) = items[i], let trace = traceByFinalKey[k] {
+                items[i] = .msg(
+                    key: k, role: role, text: txt, images: imgs, t: mt, files: files, anchor: anc,
+                    reply: rep, thread: th, threadName: tn, sender: snd, offer: offer, voiced: voiced, trace: trace
+                )
+            }
+        }
+        items.removeAll { removeKeys.contains($0.id) }
+        reindex(foldKey: foldKey, activityKey: actKey)
+    }
+
+    private func reindex(foldKey: String?, activityKey: String?) {
+        foldIndex = nil
+        activityIndex = nil
+        tools.removeAll(keepingCapacity: true)
+        notes.removeAll(keepingCapacity: true)
+        approvals.removeAll(keepingCapacity: true)
+        msgAt.removeAll(keepingCapacity: true)
+        for (i, item) in items.enumerated() {
+            let k = item.id
+            if k == foldKey { foldIndex = i }
+            if k == activityKey { activityIndex = i }
+            switch item {
+            case .activity(_, let steps):
+                for s in steps {
+                    if case .tool(let c) = s { tools[c.id] = i }
+                }
+            case .note(_, let text, _, _, _):
+                notes[text] = i
+            case .approval(_, let aid, _, _, _, _, _, _, _, _, _, _, _):
+                approvals[aid] = i
+            case .msg(_, _, _, _, _, _, _, _, _, _, _, _, _, _):
+                if k.hasPrefix("e"), let evId = Int64(k.dropFirst()) {
+                    msgAt[evId] = i
+                }
+            case .worker(_, let ev, _, let wid, _, _, _, _, _):
+                if ev == "asking", let (owner, _) = asks.open[wid], owner === self {
+                    asks.open[wid] = (self, i)
+                }
+            default:
+                break
+            }
         }
     }
 }
@@ -1384,4 +1651,34 @@ public func activitySummary(steps: [ActivityStep]) -> String {
     }
     guard let first = joined.first else { return "Activity" }
     return first.uppercased() + joined.dropFirst()
+}
+
+/// Formats a completed turn's duration as "4s", "1m 42s", or "1h 5m".
+public func formatTraceDuration(_ seconds: Double) -> String {
+    guard seconds > 0, !seconds.isNaN else { return "" }
+    let s = Int(seconds.rounded())
+    if s < 1 { return "" }
+    if s < 60 { return "\(s)s" }
+    let m = s / 60
+    let rem = s % 60
+    if m < 60 { return rem > 0 ? "\(m)m \(rem)s" : "\(m)m" }
+    let h = m / 60
+    let rm = m % 60
+    return rm > 0 ? "\(h)h \(rm)m" : "\(h)h"
+}
+
+/// Compact pill label for a completed multi-step turn (e.g. "24 steps" and duration).
+public func turnTraceSummary(_ trace: TurnTrace) -> String {
+    var parts: [String] = []
+    if trace.steps > 0 {
+        parts.append(trace.steps == 1 ? "1 step" : "\(trace.steps) steps")
+    } else if trace.thoughts > 0 {
+        parts.append("Thought")
+    } else {
+        parts.append("Details")
+    }
+    let dur = formatTraceDuration(trace.duration)
+    if !dur.isEmpty { parts.append(dur) }
+    if trace.failed > 0 { parts.append("\(trace.failed) failed") }
+    return parts.joined(separator: " \u{00B7} ")
 }

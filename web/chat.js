@@ -14,10 +14,14 @@ const log = $('log');
 const thread = $('thread');
 const traj = $('traj');
 const older = $('older'), olderT = $('older-t'), working = $('working');
+const taskBar = $('task-bar'), taskLabel = $('task-label'), taskMode = $('task-mode'), taskStop = $('task-stop');
 const input = $('input'), sendBtn = $('send'), stopBtn = $('stop'), talkBtn = $('talk');
 
-let live = null;
-let liveText = '';
+// Active streaming replies by stream id ("main" for the dispatcher, "q:<id>" for concurrent quick replies).
+const streams = new Map();
+// How messages typed while the dispatcher is busy are sent: "parallel" (alongside) or "steer".
+let sendMode = 'parallel';
+let taskTimer = 0;
 
 export const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 120;
 // Whether the reader sits at the bottom; content that grows later (pictures loading) keeps them there.
@@ -153,6 +157,96 @@ export function doing(name) {
 export function elapsed(since) {
   const s = Math.max(0, Math.floor(Date.now() / 1000 - since));
   return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
+}
+
+// Compact duration for a completed turn trace: "42s", "1m 42s", "1h 5m".
+export function formatTraceDuration(sec) {
+  const s = Math.max(0, Math.round(sec || 0));
+  if (s < 1) return '';
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m < 60) return r ? `${m}m ${r}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm ? `${h}h ${rm}m` : `${h}h`;
+}
+
+export function tracePillLabel({ steps = 0, thoughts = 0, duration = 0, failed = 0 }) {
+  const head = steps > 0 ? plural(steps, '1 step', 'steps') : thoughts > 0 ? 'Thought' : 'Steps';
+  const parts = [head];
+  const dur = formatTraceDuration(duration);
+  if (dur) parts.push(dur);
+  if (failed > 0) parts.push(`${failed} failed`);
+  return parts.join(' \u00B7 ');
+}
+
+const INTERIM_ICON = 'M4 5h16v11H9l-5 4z';
+
+// Collapsible trace pill + drawer attached to the final reply of a completed multi-step turn.
+class TurnTrace {
+  constructor(meta = {}) {
+    this.meta = {
+      steps: meta.steps || 0,
+      thoughts: meta.thoughts || 0,
+      duration: meta.duration || 0,
+      failed: meta.failed || 0,
+    };
+    this.node = el('div', 'turn-trace');
+    this.pill = el('button', 'trace-pill sl');
+    this.pill.type = 'button';
+    this.pill.setAttribute('aria-expanded', 'false');
+    this.lbl = el('span');
+    this.chev = svg(ICON.down, 14);
+    this.chev.classList.add('chev');
+    this.pill.append(this.lbl, this.chev);
+    this.body = el('div', 'trace-body');
+    this.body.hidden = true;
+    this.node.append(this.pill, this.body);
+    this.pill.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.body.hidden = !this.body.hidden;
+      const open = !this.body.hidden;
+      this.node.classList.toggle('open', open);
+      this.pill.setAttribute('aria-expanded', String(open));
+    });
+    this.refresh();
+  }
+
+  adopt(items, prepend = false) {
+    const nodes = [];
+    for (const it of items) {
+      if (it.kind === 'activity' && it.act) {
+        this.meta.failed += it.act.failed || 0;
+        nodes.push(...[...it.act.calls.childNodes]);
+        it.node?.remove();
+      } else if (it.kind === 'assistant') {
+        const text = (it.ev?.text || '').trim();
+        if (text) {
+          const row = el('button', 'interim-row sl');
+          row.type = 'button';
+          if (it.ev?.id != null) row.dataset.id = it.ev.id;
+          row.append(svg(INTERIM_ICON, 15), el('span', null, text));
+          row.addEventListener('click', (e) => {
+            e.stopPropagation();
+            row.classList.toggle('open');
+          });
+          nodes.push(row);
+        }
+        it.node?.remove();
+      }
+    }
+    if (nodes.length) {
+      if (prepend) this.body.prepend(...nodes);
+      else this.body.append(...nodes);
+    }
+    this.refresh();
+  }
+
+  refresh() {
+    this.lbl.textContent = tracePillLabel(this.meta);
+    this.pill.classList.toggle('err', this.meta.failed > 0);
+  }
 }
 
 function iconFor(name) {
@@ -909,10 +1003,14 @@ function anchor(text, id, lane) {
 const AFTER_CARD = 300;
 
 export class Renderer {
-  constructor(target, before = null, { lane = 'c', asks = new Map() } = {}) {
+  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null } = {}) {
     this.target = target;
     this.before = before;
     this.lane = lane;
+    this.compact = compact && lane === 'c';
+    this.completed = completed || new Map();
+    this.turns = new Map();
+    this.legacy = null;
     this.day = null;
     this.activity = null;
     this.tools = new Map();
@@ -930,6 +1028,90 @@ export class Renderer {
     this.cur = null;
     // The user's spoken messages in a voice call, by event id: seimei's replies to them carry the voice mark too.
     this.spoken = new Set();
+  }
+
+  trackTurn(turnId, item) {
+    if (!this.compact) return;
+    if (turnId != null) {
+      let bucket = this.turns.get(turnId);
+      if (!bucket) {
+        bucket = { items: [] };
+        this.turns.set(turnId, bucket);
+      }
+      if (!bucket.items.some((x) => x.node === item.node)) bucket.items.push(item);
+    } else if (this.legacy) {
+      if (!this.legacy.items.some((x) => x.node === item.node)) this.legacy.items.push(item);
+    }
+  }
+
+  attachTrace(finalNode, trace) {
+    if (!finalNode || !trace) return;
+    finalNode.querySelector(':scope > .turn-trace')?.remove();
+    const re = finalNode.querySelector(':scope > .re');
+    if (re) re.after(trace.node);
+    else finalNode.prepend(trace.node);
+  }
+
+  compactTurn(ev) {
+    if (!this.compact) return;
+    const tid = ev.turn_id;
+    const finalNode = this.byId.get(String(ev.final_id))?.node
+      || this.target.querySelector(`.msg.assistant[data-id="${ev.final_id}"]`);
+    if (!finalNode) return;
+    const bucket = this.turns.get(tid)?.items || [];
+    const traceItems = bucket.filter((it) => it.node && it.node !== finalNode);
+    const trace = new TurnTrace({
+      steps: ev.steps || 0,
+      thoughts: ev.thoughts || 0,
+      duration: ev.duration || 0,
+    });
+    trace.adopt(traceItems, false);
+    this.attachTrace(finalNode, trace);
+    this.completed.set(tid, { trace, ev });
+    this.turns.delete(tid);
+    if (this.activity?.turnId === tid) this.activity = null;
+  }
+
+  // Merge trace events from an older history page into a turn that already settled on a newer page.
+  flushOlderCompleted() {
+    if (!this.compact) return;
+    for (const [tid, bucket] of [...this.turns.entries()]) {
+      const done = this.completed.get(tid);
+      if (!done) continue;
+      done.trace.adopt(bucket.items, true);
+      this.turns.delete(tid);
+    }
+  }
+
+  // Compact historical multi-step turns logged before `turn_done` existed.
+  finishLegacy() {
+    const leg = this.legacy;
+    this.legacy = null;
+    if (!this.compact || !leg || leg.broken || leg.items.length < 2) return;
+    const assistants = leg.items.filter((it) => it.kind === 'assistant' && it.node?.isConnected);
+    if (!assistants.length) return;
+    const finalItem = assistants.at(-1);
+    const traceItems = leg.items.filter((it) => it !== finalItem && it.node?.isConnected);
+    if (!traceItems.length) return;
+    let tools = 0;
+    let interim = 0;
+    let thoughts = 0;
+    let firstT = 0;
+    for (const it of traceItems) {
+      if (it.t && (!firstT || it.t < firstT)) firstT = it.t;
+      if (it.kind === 'activity' && it.act) {
+        tools += it.act.rows.size;
+        thoughts += it.act.thoughts;
+      } else if (it.kind === 'assistant') {
+        interim++;
+      }
+    }
+    const steps = tools + interim;
+    if (steps === 0 && thoughts === 0) return;
+    const dur = firstT && finalItem.t ? Math.max(0, finalItem.t - firstT) : 0;
+    const trace = new TurnTrace({ steps, thoughts, duration: dur });
+    trace.adopt(traceItems, false);
+    this.attachTrace(finalItem.node, trace);
   }
 
   put(node) {
@@ -1022,9 +1204,11 @@ export class Renderer {
     if (ev.type === 'assistant' && hit.node) {
       if (ev.text) said.set(ev.id, ev.text);
       const re = hit.node.querySelector(':scope > .re');
+      const trace = hit.node.querySelector(':scope > .turn-trace');
       const rbtn = hit.node.querySelector(':scope > .rbtn');
       const replyBtn = hit.node.querySelector(':scope > .reply-btn');
       hit.node.innerHTML = md(ev.text || '');
+      if (trace) hit.node.prepend(trace);
       if (re) hit.node.prepend(re);
       if (rbtn) hit.node.append(rbtn);
       if (replyBtn) hit.node.append(replyBtn);
@@ -1051,6 +1235,10 @@ export class Renderer {
       return settle(ev);
     }
     if (ev.type === 'offer') return this.offer(ev);
+    if (ev.type === 'turn_done') {
+      this.compactTurn(ev);
+      return;
+    }
     this.cur = ev.id;
     if (ev.type !== 'tool_result') this.folded = null;
     this.daily(ev);
@@ -1069,9 +1257,13 @@ export class Renderer {
     // The summoned card already says it.
     if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion')) return;
     if (ev.type === 'tool') {
+      const tid = ev.turn_id ?? null;
+      if (this.activity && this.activity.turnId !== tid) this.activity = null;
       if (!this.activity) {
         this.activity = new Activity();
+        this.activity.turnId = tid;
         this.put(this.activity.node);
+        this.trackTurn(tid, { kind: 'activity', act: this.activity, node: this.activity.node, t: ev.t || 0 });
       }
       this.activity.add(ev);
       this.tools.set(ev.tool_id, this.activity);
@@ -1085,9 +1277,13 @@ export class Renderer {
     if (ev.type === 'update' || ev.type === 'reasoning') {
       const text = (ev.text || '').trim();
       if (!text) return;
+      const tid = ev.turn_id ?? null;
+      if (this.activity && this.activity.turnId !== tid) this.activity = null;
       if (!this.activity) {
         this.activity = new Activity();
+        this.activity.turnId = tid;
         this.put(this.activity.node);
+        this.trackTurn(tid, { kind: 'activity', act: this.activity, node: this.activity.node, t: ev.t || 0 });
       }
       const span = this.activity.addThought(text);
       if (ev.id != null) this.byId.set(String(ev.id), { type: ev.type, span });
@@ -1099,6 +1295,10 @@ export class Renderer {
     // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
     if (ev.type === 'voice') ev = { ...ev, type: ev.who === 'user' ? 'user' : 'assistant', voice: true };
     if (ev.type === 'user' || ev.type === 'assistant') {
+      if (ev.type === 'user' && this.compact) {
+        this.finishLegacy();
+        this.legacy = { userId: ev.id, items: [], broken: false };
+      }
       if (ev.text) said.set(ev.id, ev.text);
       // Sent from a side thread: the thread's name above the message, one tap from it
       if (ev.type === 'user' && ev.thread) this.put(threadLine(ev));
@@ -1106,6 +1306,10 @@ export class Renderer {
       if (ev.type === 'user' && ev.from) this.put(el('div', 'trig sender', ev.from === 'seimei' ? brand() : ev.from));
       const node = this.put(message(ev));
       if (ev.type === 'assistant' && ev.id != null) this.byId.set(String(ev.id), { type: 'assistant', node });
+      if (ev.type === 'assistant' && this.compact) {
+        if (ev.turn_id != null) this.trackTurn(ev.turn_id, { kind: 'assistant', ev, node, t: ev.t || 0 });
+        else if (this.legacy && (!ev.re || ev.re === this.legacy.userId)) this.trackTurn(null, { kind: 'assistant', ev, node, t: ev.t || 0 });
+      }
       if (ev.type === 'user' && ev.voice) this.spoken.add(ev.id);
       if (ev.voice || (ev.type === 'assistant' && this.spoken.has(ev.re))) node.classList.add('voiced');
       if (ev.type === 'user') {
@@ -1128,7 +1332,10 @@ export class Renderer {
     }
     // What the turn itself shows (lane c: a summoned card, a picture) does not come between.
     if (ev.lane !== 'c') this.between = true;
-    if (ev.type === 'system') this.note(ev);
+    if (ev.type === 'system') {
+      if (this.legacy && (ev.level === 'error' || ev.text === 'Stopped')) this.legacy.broken = true;
+      this.note(ev);
+    }
     else if (ev.type === 'worker') {
       const open = this.asks.get(ev.worker);
       if (open && ev.event !== 'summoned') {
@@ -1160,7 +1367,8 @@ export class Renderer {
 }
 
 const asks = new Map();
-export const main = new Renderer(thread, null, { asks });
+const completedTurns = new Map();
+export const main = new Renderer(thread, null, { asks, compact: true, completed: completedTurns });
 const trail = new Renderer(traj, null, { lane: 't', asks });
 
 // One event, drawn where it belongs: the trajectory gets it whole, the chat a fold line.
@@ -1184,13 +1392,21 @@ function clearStopping() {
 }
 
 export function updateComposer() {
-  if (!S.session.busy && stopping) clearStopping();
+  if (!S.session.busy) {
+    if (stopping) clearStopping();
+    sendMode = 'parallel';
+  }
+  const waiting = waitingApprovals().length > 0;
+  const parallelBusy = !!(S.session.busy && !waiting);
   const typing = input.value.trim() !== '' || attachments.length > 0;
   const stop = !!(S.session.busy && !typing);
   // An empty composer offers a voice call in place of a send that could not send.
   const talk = !!(S.voice && !typing && !stop);
   const send = !stop && !talk;
-  const key = `${typing}:${stop}:${talk}:${send}:${stopping}`;
+  const placeholder = parallelBusy
+    ? (sendMode === 'parallel' ? 'Ask alongside\u2026' : 'Steer running task\u2026')
+    : `Message ${brand()}`;
+  const key = `${typing}:${stop}:${talk}:${send}:${stopping}:${parallelBusy}:${sendMode}:${placeholder}`;
   if (key === lastComposer) return;
   lastComposer = key;
   stopBtn.hidden = !stop;
@@ -1200,22 +1416,71 @@ export function updateComposer() {
   talkBtn.hidden = !talk;
   sendBtn.hidden = !send;
   sendBtn.disabled = !typing;
+  if (input.placeholder !== placeholder) {
+    input.placeholder = placeholder;
+    input.setAttribute('aria-label', placeholder);
+  }
+  syncTaskBar();
+}
+
+function updateTaskBarText() {
+  if (!taskLabel) return;
+  const parts = ['Working'];
+  const steps = S.session.turn_steps || 0;
+  if (steps > 0) parts.push(plural(steps, '1 step', 'steps'));
+  if (S.session.turn_started) parts.push(elapsed(S.session.turn_started));
+  if (S.session.turn_doing) parts.push(`${S.session.turn_doing}\u2026`);
+  taskLabel.textContent = parts.join(' \u00B7 ');
+}
+
+function syncTaskBar() {
+  if (!taskBar) return;
+  const waiting = waitingApprovals().length > 0;
+  const show = !!(S.online && S.session.busy && S.lane !== 'k' && !waiting);
+  if (taskBar.hidden === show) {
+    taskBar.hidden = !show;
+    if (!jump.hidden) positionJump();
+  }
+  if (show) {
+    updateTaskBarText();
+    const isParallel = sendMode === 'parallel';
+    taskMode.textContent = isParallel ? 'Alongside' : 'Steer';
+    taskMode.classList.toggle('steer', !isParallel);
+    taskMode.setAttribute('aria-pressed', String(isParallel));
+    taskMode.title = isParallel
+      ? 'New messages answer alongside the running task - tap to steer instead'
+      : 'New messages steer the running task - tap to ask alongside instead';
+    taskStop.disabled = stopping;
+    if (!taskTimer) taskTimer = setInterval(updateTaskBarText, 1000);
+  } else if (taskTimer) {
+    clearInterval(taskTimer);
+    taskTimer = 0;
+  }
+}
+
+function anyLiveIn(parent) {
+  for (const s of streams.values()) {
+    if (s.node && s.node.parentNode === parent && !s.node.hidden) return true;
+  }
+  return false;
 }
 
 function syncWorking() {
   const waiting = waitingApprovals().length > 0;
-  const liveHere = !!(live && live.parentNode === (S.lane === 't' ? traj : thread));
-  const hide = !(S.online && S.session.busy && !liveHere) || waiting;
+  const curParent = S.lane === 't' ? traj : thread;
+  const busy = !!(S.session.busy || (S.session.quick_busy > 0));
+  const hide = !(S.online && busy && !anyLiveIn(curParent)) || waiting;
   if (working.hidden === hide) return;
   working.hidden = hide;
   if (!hide && S.lane !== 'k' && following()) requestAnimationFrame(toBottom);
 }
 
 export function render() {
+  const busy = !!(S.session.busy || (S.session.quick_busy > 0));
   const s = !S.online ? (S.awaySince ? 'away' : 'connecting')
     : !S.session.connected ? 'starting'
     : waitingApprovals().length ? 'waiting'
-    : S.session.busy ? 'working' : 'idle';
+    : busy ? 'working' : 'idle';
   const text = { away: '', connecting: 'Connecting…', starting: 'Session starting…', waiting: '', working: 'Working', idle: '' }[s];
   S.status = { s, text };
   document.body.classList.toggle('offline', !S.online && !!S.awaySince);
@@ -1223,49 +1488,70 @@ export function render() {
   if (away && $('away').hidden) requestAnimationFrame(toBottom);
   $('away').hidden = !away;
   if (S.awaySince) $('away-since').textContent = `Since ${clock(S.awaySince / 1000)}. Reconnects on its own.`;
+  if (!S.session.busy) main.finishLegacy();
   syncWorking();
+  syncTaskBar();
   updateComposer();
   hooks.chrome();
 }
 
-export function clearLive() {
-  if (frame) {
-    cancelAnimationFrame(frame);
-    frame = 0;
+export function clearLive(streamKey = null) {
+  const drop = (k, s) => {
+    if (s.frame) cancelAnimationFrame(s.frame);
+    s.node?.remove();
+    streams.delete(k);
+  };
+  if (streamKey === null) {
+    for (const [k, s] of [...streams.entries()]) drop(k, s);
+  } else if (streamKey === 'quick') {
+    for (const [k, s] of [...streams.entries()]) {
+      if (k.startsWith('q:')) drop(k, s);
+    }
+  } else if (streams.has(streamKey)) {
+    drop(streamKey, streams.get(streamKey));
   }
-  stickLive = false;
-  live?.remove();
-  live = null;
-  liveText = '';
 }
 
-let frame = 0;
-let stickLive = false;
-// Streaming text of the running turn, in the lane the turn belongs to.
-export function onDelta(text, lane) {
-  liveText += text;
-  if (!live) {
-    stickLive = nearBottom();
-    live = el('div', 'msg assistant live');
-    live.hidden = lane !== (S.lane === 't' ? 't' : 'c');
-    live.innerHTML = md(liveText);
-    (lane === 't' ? traj : thread).append(live);
+function appendLiveNodes() {
+  for (const s of streams.values()) {
+    if (s.node?.parentNode) s.node.parentNode.append(s.node);
+  }
+}
+
+// Streaming text of a running turn ("main" for the dispatcher, "q:<id>" for a concurrent quick reply).
+export function onDelta(text, lane, streamKey = 'main', re = null) {
+  let s = streams.get(streamKey);
+  if (!s) {
+    const parent = lane === 't' ? traj : thread;
+    const node = el('div', 'msg assistant live');
+    node.hidden = lane !== (S.lane === 't' ? 't' : 'c');
+    const stick = nearBottom();
+    s = { node, text, lane: lane === 't' ? 't' : 'c', re, frame: 0, stick };
+    streams.set(streamKey, s);
+    rich(node, s.text, true);
+    if (streamKey !== 'main' && re && said.has(re)) node.prepend(anchor(said.get(re), re, 'c'));
+    parent.append(node);
     syncWorking();
-    if (stickLive) toBottom();
+    if (stick) toBottom();
     return;
   }
-  if (!frame) {
-    frame = requestAnimationFrame(() => {
-      frame = 0;
-      const stick = stickLive || nearBottom();
-      stickLive = false;
-      if (live) rich(live, liveText, true);
+  s.text += text;
+  if (!s.frame) {
+    s.frame = requestAnimationFrame(() => {
+      s.frame = 0;
+      const stick = s.stick || nearBottom();
+      s.stick = false;
+      if (s.node) {
+        const reChip = s.node.querySelector(':scope > .re');
+        rich(s.node, s.text, true);
+        if (reChip) s.node.prepend(reChip);
+      }
       if (stick) toBottom();
     });
   }
 }
 
-// A logged event: draw it, keep the streaming reply last, and follow the bottom.
+// A logged event: draw it, keep the streaming replies last, and follow the bottom.
 export function addEvent(ev) {
   // The user's own message always comes into view, even sent while scrolled up.
   const stick = nearBottom() || ev.type === 'user';
@@ -1273,9 +1559,11 @@ export function addEvent(ev) {
     pending.get(ev.cid).remove();
     pending.delete(ev.cid);
   }
-  if (ev.type === 'assistant') clearLive();
+  if (ev.type === 'assistant') {
+    clearLive(ev.quick ? `q:${ev.turn_id ?? ev.re}` : 'main');
+  }
   route(ev);
-  if (live) live.parentNode.append(live);
+  appendLiveNodes();
   hello();
   if (stick) toBottom();
   else if (/^(user|assistant|approval|worker|image)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
@@ -1346,9 +1634,11 @@ export function showLane(lane, goto = null) {
     }
     log.setAttribute('aria-label', { c: 'Chat', t: 'Trajectory', k: 'Tasks' }[lane]);
     if (lane === 'k') renderTasks();
-    if (live && live.parentNode !== (lane === 't' ? traj : thread)) live.hidden = true;
-    else if (live) live.hidden = false;
+    for (const s of streams.values()) {
+      s.node.hidden = s.lane !== (lane === 't' ? 't' : 'c');
+    }
     syncWorking();
+    syncTaskBar();
     hello();
     if (scrolls[lane] === null) toBottom();
     else {
@@ -1375,6 +1665,7 @@ let loadingOlder = false;
 
 export function loadHistory(r) {
   r.events.forEach((ev) => route(ev));
+  if (!r.state?.busy) main.finishLegacy();
   firstId = r.events[0]?.id ?? null;
   older.hidden = olderT.hidden = !firstId || firstId <= 1;
   hello();
@@ -1391,9 +1682,11 @@ async function loadOlder(limit = 200) {
     const height = log.scrollHeight;
     const anchor = older.nextSibling;
     const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
-    const page = new Renderer(thread, anchor, { asks });
+    const page = new Renderer(thread, anchor, { asks, compact: true, completed: completedTurns });
     const pageT = new Renderer(traj, anchorT, { lane: 't', asks });
     r.events.forEach((ev) => route(ev, page, pageT));
+    page.flushOlderCompleted();
+    page.finishLegacy();
     // Drop the day chip that now repeats right after the inserted page.
     for (const a of [anchor, anchorT]) {
       if (a?.classList?.contains('day') && a.textContent === dayLabel(r.events.at(-1).t)) a.remove();
@@ -1534,15 +1827,20 @@ async function deliver(text, sending, reply = null) {
   pending.set(cid, node);
   if (S.lane !== 'c') showLane('c');
   thread.append(node);
-  if (live?.parentNode === thread) thread.append(live);
+  appendLiveNodes();
   hello();
   toBottom();
+  const mode = (S.session.busy && waitingApprovals().length === 0 && sendMode === 'parallel') ? 'parallel' : 'steer';
   try {
     // Files upload as soon as they are picked; wait for any still on the way.
     await Promise.all(sending.map((a) => a.upload).filter(Boolean));
     if (sending.some((a) => a.kind === 'file' && !a.id)) throw new Error('upload');
-    await post('api/send', { text, cid, reply: reply?.id, images: sending.filter((a) => a.kind === 'image').map((a) => ({ data: a.data })),
-      files: sending.filter((a) => a.kind === 'file').map((a) => a.id) });
+    await post('api/send', {
+      text, cid, reply: reply?.id,
+      ...(S.session.busy ? { mode } : {}),
+      images: sending.filter((a) => a.kind === 'image').map((a) => ({ data: a.data })),
+      files: sending.filter((a) => a.kind === 'file').map((a) => a.id),
+    });
   } catch {
     if (!pending.has(cid)) return;
     node.classList.add('failed');
@@ -1565,7 +1863,7 @@ input.addEventListener('keydown', (e) => {
     $('composer').requestSubmit();
   }
 });
-stopBtn.addEventListener('click', async () => {
+async function requestStop() {
   if (stopping || !S.session.busy) return;
   stopping = true;
   updateComposer();
@@ -1583,6 +1881,13 @@ stopBtn.addEventListener('click', async () => {
     updateComposer();
     snack("Couldn't stop right now");
   }
+}
+stopBtn.addEventListener('click', requestStop);
+taskStop?.addEventListener('click', requestStop);
+taskMode?.addEventListener('click', () => {
+  sendMode = sendMode === 'parallel' ? 'steer' : 'parallel';
+  updateComposer();
+  input.focus();
 });
 
 // ---------- images ----------
@@ -1729,7 +2034,7 @@ function onTap(e) {
     return go;
   }
   const msg = e.target.closest('.msg');
-  if (!msg || e.target.closest('a') || getSelection().toString()) return;
+  if (!msg || e.target.closest('a, .turn-trace') || getSelection().toString()) return;
   const t = msg.querySelector(':scope > .time');
   if (t) t.remove();
   else if (msg.dataset.t) msg.append(el('span', 'time', clock(+msg.dataset.t)));
@@ -1765,7 +2070,7 @@ const PRESS = 450;
 let press = null;
 function pressStart(e) {
   const node = e.target.closest('.replyable');
-  if (e.pointerType !== 'touch' || !node || e.target.closest('a, button, input, textarea, pre')) return;
+  if (e.pointerType !== 'touch' || !node || e.target.closest('a, button, input, textarea, pre, .turn-trace')) return;
   const p = { x: e.clientX, y: e.clientY, fired: false };
   p.timer = setTimeout(() => {
     p.fired = true;
@@ -1793,7 +2098,7 @@ for (const box of [thread, traj]) {
     if (press?.fired) return e.preventDefault();
     // A right click with the mouse: the same menu, unless text is selected (the browser's own menu copies it)
     const node = e.target.closest('.replyable');
-    if (!node || e.target.closest('a, pre') || getSelection().toString()) return;
+    if (!node || e.target.closest('a, pre, .turn-trace') || getSelection().toString()) return;
     e.preventDefault();
     msgMenu(+node.dataset.rid);
   });

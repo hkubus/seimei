@@ -44,13 +44,22 @@ struct PendingMessage: Identifiable, Equatable {
     let fileNames: [String]
     let filesData: [(name: String, data: Data)]
     let reply: ReplyTo?
+    var mode: String? = nil
     var failed = false
 
     static func == (lhs: PendingMessage, rhs: PendingMessage) -> Bool {
         lhs.id == rhs.id && lhs.text == rhs.text && lhs.failed == rhs.failed
             && lhs.imageData.count == rhs.imageData.count && lhs.fileNames == rhs.fileNames
-            && lhs.reply == rhs.reply
+            && lhs.reply == rhs.reply && lhs.mode == rhs.mode
     }
+}
+
+/// One live streaming reply ("main" for the dispatcher, "q:<id>" for a concurrent quick reply).
+struct LiveStream: Identifiable, Equatable {
+    let id: String
+    var text: String
+    var lane: String
+    var re: Int64
 }
 
 /// A non-blocking bottom toast/snackbar with an optional action button (Undo / Retry).
@@ -130,10 +139,22 @@ final class Model {
     private(set) var awaySince: Date?
     private(set) var dispatcherConnected = false
     private(set) var dispatcherBusy = false
+    private(set) var quickBusy = 0
+    private(set) var turnStarted: Double = 0
+    private(set) var turnSteps = 0
+    private(set) var turnDoing = ""
+    var sendMode: String = "parallel"
     private(set) var harness = ""
-    private(set) var liveText = ""
-    private(set) var liveLane = "c"
+    private(set) var liveStreams: [LiveStream] = []
     private(set) var unreadChat = 0
+
+    var liveTextTotalCount: Int {
+        liveStreams.reduce(0) { $0 + $1.text.count }
+    }
+
+    func quoteText(for id: Int64) -> String? {
+        chatLog.said[id]
+    }
 
     // Chat & trajectory feeds + persisted composer state
     private(set) var chatItems: [ChatItem] = []
@@ -205,7 +226,7 @@ final class Model {
     private var rawEvents: [[String: Any]] = []
     private var lastEventId: Int64 = 0
     private var firstEventId: Int64 = 0
-    private var chatLog = ChatLog(lane: "c")
+    private var chatLog = ChatLog(lane: "c", compactTurns: true)
     private var trajLog = ChatLog(lane: "t")
     private var asks = AsksTracker()
     private var detailLog = ChatLog(lane: "c")
@@ -610,15 +631,20 @@ final class Model {
         hasOlder = false
         loadingOlder = false
         asks = AsksTracker()
-        chatLog = ChatLog(lane: "c", asks: asks)
+        chatLog = ChatLog(lane: "c", asks: asks, compactTurns: true)
         trajLog = ChatLog(lane: "t", asks: asks)
         chatItems = []
         trajectoryItems = []
         waitingApprovals = 0
         decidingAids = []
         replyTo = nil
-        liveText = ""
+        liveStreams = []
         dispatcherBusy = false
+        quickBusy = 0
+        turnStarted = 0
+        turnSteps = 0
+        turnDoing = ""
+        sendMode = "parallel"
         dispatcherConnected = false
         online = false
         awaySince = nil
@@ -803,11 +829,12 @@ final class Model {
 
     private func rebuildLogs() {
         asks = AsksTracker()
-        chatLog = ChatLog(lane: "c", asks: asks)
+        chatLog = ChatLog(lane: "c", asks: asks, compactTurns: true)
         trajLog = ChatLog(lane: "t", asks: asks)
         for ev in rawEvents {
             routeEvent(ev)
         }
+        chatLog.compactLegacy(includeLast: !dispatcherBusy)
         publishLogs()
     }
 
@@ -828,10 +855,25 @@ final class Model {
     }
 
     private func applyState(_ st: [String: Any]) {
+        let wasBusy = dispatcherBusy
         dispatcherConnected = (st["connected"] as? Bool) ?? false
         dispatcherBusy = (st["busy"] as? Bool) ?? false
+        quickBusy = max(0, Int(jsonInt64(st, "quick_busy")))
+        turnStarted = jsonDouble(st, "turn_started")
+        turnSteps = max(0, Int(jsonInt64(st, "turn_steps")))
+        turnDoing = jsonStr(st, "turn_doing")
         harness = jsonStr(st, "harness")
-        if !dispatcherBusy { liveText = "" }
+        if !dispatcherBusy {
+            liveStreams.removeAll { $0.id == "main" }
+            sendMode = "parallel"
+            if wasBusy {
+                chatLog.compactLegacy(includeLast: true)
+                publishLogs()
+            }
+        }
+        if quickBusy == 0 {
+            liveStreams.removeAll { $0.id.hasPrefix("q:") }
+        }
     }
 
     private func applyThreads(_ obj: [String: Any]) {
@@ -848,7 +890,13 @@ final class Model {
             let id = jsonInt64(ev, "id")
             if id <= lastEventId { return }
             lastEventId = id
-            if type == "assistant" { liveText = "" }
+            if type == "assistant" {
+                let isQuick = (ev["quick"] as? Bool) ?? false
+                let turnId = jsonInt64(ev, "turn_id")
+                let reId = jsonInt64(ev, "re")
+                let streamKey = isQuick ? "q:\(turnId > 0 ? turnId : reId)" : "main"
+                liveStreams.removeAll { $0.id == streamKey }
+            }
             if type == "user" {
                 let cid = jsonStr(ev, "cid")
                 if !cid.isEmpty { pendingMessages.removeAll { $0.id == cid } }
@@ -873,8 +921,15 @@ final class Model {
         case "state":
             applyState(ev)
         case "delta":
-            if liveText.isEmpty { liveLane = jsonStr(ev, "lane") == "t" ? "t" : "c" }
-            liveText += jsonStr(ev, "text")
+            let rawStream = jsonStr(ev, "stream")
+            let streamKey = rawStream.isEmpty ? "main" : rawStream
+            let deltaLane = jsonStr(ev, "lane") == "t" ? "t" : "c"
+            let chunk = jsonStr(ev, "text")
+            if let idx = liveStreams.firstIndex(where: { $0.id == streamKey }) {
+                liveStreams[idx].text += chunk
+            } else {
+                liveStreams.append(LiveStream(id: streamKey, text: chunk, lane: deltaLane, re: jsonInt64(ev, "re")))
+            }
         case "workers":
             if let list = ev["list"] as? [[String: Any]] {
                 workers = list.compactMap(WorkerInfo.init)
@@ -1507,9 +1562,12 @@ final class Model {
         let cid = UUID().uuidString
         let reply = replyTo
         replyTo = nil
+        let mode: String? = dispatcherBusy
+            ? ((waitingApprovals == 0 && sendMode == "parallel") ? "parallel" : "steer")
+            : nil
         let pending = PendingMessage(
             id: cid, text: trimmed, imageData: images,
-            fileNames: files.map(\.name), filesData: files, reply: reply
+            fileNames: files.map(\.name), filesData: files, reply: reply, mode: mode
         )
         pendingMessages.append(pending)
         postChatPending(pending)
@@ -1543,6 +1601,7 @@ final class Model {
                     "files": uploadedIds,
                 ]
                 if let reply = pending.reply { body["reply"] = reply.id }
+                if let mode = pending.mode { body["mode"] = mode }
                 _ = try await api.post("api/send", body)
             } catch {
                 if let idx = pendingMessages.firstIndex(where: { $0.id == pending.id }) {

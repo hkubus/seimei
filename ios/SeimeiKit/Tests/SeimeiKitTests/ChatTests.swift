@@ -294,10 +294,92 @@ final class ChatTests: XCTestCase {
         chat.add(["id": 3, "type": "assistant", "text": "Try the dawn pro."])
         chat.add(["id": 4, "type": "offer", "re": 3])
         if let last = chat.items.last,
-           case .msg(_, _, _, _, _, _, _, _, _, _, _, let offer, _) = last {
+           case .msg(_, _, _, _, _, _, _, _, _, _, _, let offer, _, _) = last {
             XCTAssertTrue(offer)
         } else {
             XCTFail("Expected offer flag attached to assistant reply")
         }
+    }
+
+    func testTurnDoneCompactsMultiStepTurnAndPreservesInterleavedQuickAnswer() {
+        let log = ChatLog(lane: "c", compactTurns: true)
+        log.add(["id": 10, "type": "user", "text": "check 3 sites", "t": 100.0])
+        log.add(["id": 11, "type": "update", "text": "Checking site 1", "turn_id": 10, "t": 101.0])
+        log.add(["id": 12, "type": "tool", "tool_id": "t1", "name": "Bash", "summary": "curl site1", "turn_id": 10, "t": 102.0])
+        log.add(["id": 13, "type": "tool_result", "tool_id": "t1", "text": "ok 1", "error": false, "turn_id": 10, "t": 103.0])
+        log.add(["id": 14, "type": "assistant", "text": "Site 1 done, checking site 2...", "re": 10, "turn_id": 10, "t": 104.0])
+
+        // Interleaved concurrent quick Q&A while turn 10 is still running.
+        log.add(["id": 15, "type": "user", "text": "what time is my flight?", "parallel": true, "t": 105.0])
+        log.add(["id": 16, "type": "tool", "tool_id": "q1", "name": "Read", "summary": "notes.md", "turn_id": 15, "quick": true, "t": 106.0])
+        log.add(["id": 17, "type": "tool_result", "tool_id": "q1", "text": "18:30", "error": false, "turn_id": 15, "quick": true, "t": 106.5])
+        log.add(["id": 18, "type": "assistant", "text": "Your flight is at 18:30.", "re": 15, "re_pin": true, "turn_id": 15, "quick": true, "t": 107.0])
+        log.add(["id": 19, "type": "turn_done", "turn_id": 15, "final_id": 18, "steps": 1, "tools": 1, "interim": 0, "thoughts": 0, "duration": 2.0, "t": 107.0])
+
+        // Main turn 10 shows an image (must stay visible) and finishes.
+        log.add(["id": 20, "type": "image", "file": "shot.png", "caption": "result", "turn_id": 10, "t": 108.0])
+        log.add(["id": 21, "type": "tool", "tool_id": "t2", "name": "Bash", "summary": "curl site2", "turn_id": 10, "t": 109.0])
+        log.add(["id": 22, "type": "tool_result", "tool_id": "t2", "text": "timeout", "error": true, "turn_id": 10, "t": 110.0])
+        log.add(["id": 23, "type": "assistant", "text": "All sites summarized.", "re": 10, "turn_id": 10, "t": 112.0])
+        log.add(["id": 24, "type": "turn_done", "turn_id": 10, "final_id": 23, "steps": 3, "tools": 2, "interim": 1, "thoughts": 1, "duration": 102.0, "t": 112.0])
+
+        // Visible rows: day, user 10, user 15, assistant 18 (with trace), image 20, assistant 23 (with trace).
+        let nonDay = log.items.filter { if case .day = $0 { return false }; return true }
+        XCTAssertEqual(nonDay.map(\.id), ["e10", "e15", "e18", "e20", "e23"])
+
+        if case .msg(_, "assistant", let qText, _, _, _, let qAnc, _, _, _, _, _, _, let qTrace) = nonDay[2] {
+            XCTAssertEqual(qText, "Your flight is at 18:30.")
+            XCTAssertNotNil(qAnc)
+            XCTAssertEqual(qTrace?.steps, 1)
+            XCTAssertEqual(qTrace?.items.count, 1)
+        } else {
+            XCTFail("Expected compacted quick reply at index 2")
+        }
+
+        if case .msg(_, "assistant", let finalText, _, _, _, _, _, _, _, _, _, _, let trace) = nonDay[4] {
+            XCTAssertEqual(finalText, "All sites summarized.")
+            XCTAssertEqual(trace?.steps, 3)
+            XCTAssertEqual(trace?.thoughts, 1)
+            XCTAssertEqual(trace?.failed, 1)
+            XCTAssertEqual(trace?.duration, 102.0)
+            XCTAssertEqual(trace?.items.count, 4) // thought, tool 1, interim 14, tool 2
+            XCTAssertEqual(turnTraceSummary(trace!), "3 steps \u{00B7} 1m 42s \u{00B7} 1 failed")
+        } else {
+            XCTFail("Expected compacted final reply at index 4")
+        }
+    }
+
+    func testCompactLegacyFoldsOldTurnsAndSkipsErrors() {
+        let log = ChatLog(lane: "c", compactTurns: true)
+        // Old completed turn without turn_id / turn_done.
+        log.add(["id": 1, "type": "user", "text": "run checks", "t": 1000.0])
+        log.add(["id": 2, "type": "tool", "tool_id": "a", "name": "Bash", "summary": "cargo test", "t": 1001.0])
+        log.add(["id": 3, "type": "tool_result", "tool_id": "a", "text": "ok", "error": false, "t": 1005.0])
+        log.add(["id": 4, "type": "assistant", "text": "Still checking...", "t": 1006.0])
+        log.add(["id": 5, "type": "tool", "tool_id": "b", "name": "Read", "summary": "lib.rs", "t": 1007.0])
+        log.add(["id": 6, "type": "tool_result", "tool_id": "b", "text": "code", "error": false, "t": 1008.0])
+        log.add(["id": 7, "type": "assistant", "text": "All green.", "t": 1012.0])
+
+        // Old broken turn with an error note: must remain expanded.
+        log.add(["id": 8, "type": "user", "text": "broken", "t": 1020.0])
+        log.add(["id": 9, "type": "tool", "tool_id": "c", "name": "Bash", "summary": "fail", "t": 1021.0])
+        log.add(["id": 10, "type": "system", "level": "error", "text": "Stopped", "t": 1022.0])
+        log.add(["id": 11, "type": "assistant", "text": "Partial.", "t": 1023.0])
+
+        log.compactLegacy(includeLast: true)
+        let nonDay = log.items.filter { if case .day = $0 { return false }; return true }
+        XCTAssertEqual(nonDay.map(\.id), ["e1", "e7", "e8", "e9", "e10", "e11"])
+        if case .msg(_, "assistant", "All green.", _, _, _, _, _, _, _, _, _, _, let trace) = nonDay[1] {
+            XCTAssertEqual(trace?.steps, 3)
+            XCTAssertEqual(trace?.duration, 12.0)
+            XCTAssertEqual(turnTraceSummary(trace!), "3 steps \u{00B7} 12s")
+        } else {
+            XCTFail("Expected legacy turn compacted onto e7")
+        }
+
+        XCTAssertEqual(formatTraceDuration(0.3), "")
+        XCTAssertEqual(formatTraceDuration(4.0), "4s")
+        XCTAssertEqual(formatTraceDuration(102.0), "1m 42s")
+        XCTAssertEqual(formatTraceDuration(3900.0), "1h 5m")
     }
 }

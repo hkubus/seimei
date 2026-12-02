@@ -120,6 +120,13 @@ export function svg(path, size = 16) {
 export function flash(root, id) {
   const node = root.querySelector(`[data-id="${id}"]:not(.day, .trig, .evline)`) || root.querySelector(`[data-id="${id}"]`);
   if (!node) return null;
+  const trace = node.closest('.turn-trace');
+  if (trace && !trace.classList.contains('open')) {
+    const body = trace.querySelector('.trace-body');
+    if (body) body.hidden = false;
+    trace.classList.add('open');
+    trace.querySelector('.trace-pill')?.setAttribute('aria-expanded', 'true');
+  }
   node.scrollIntoView({ block: 'center' });
   node.classList.remove('flash');
   void node.offsetWidth;

@@ -179,12 +179,18 @@ struct ChatView: View {
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
         }
-        .onChange(of: model.liveText) { _, text in
-            guard !text.isEmpty, model.liveLane == lane, nearBottom else { return }
+        .onChange(of: model.liveTextTotalCount) { _, count in
+            guard count > 0, nearBottom, model.liveStreams.contains(where: { $0.lane == lane }) else { return }
             proxy.scrollTo("bottom", anchor: .bottom)
         }
         .onChange(of: model.dispatcherBusy) { _, busy in
             guard busy, lane == "c", nearBottom else { return }
+            withAnimation(Motion.spring) {
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+        }
+        .onChange(of: model.quickBusy) { _, busy in
+            guard busy > 0, lane == "c", nearBottom else { return }
             withAnimation(Motion.spring) {
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
@@ -344,10 +350,29 @@ struct ChatView: View {
 
     @ViewBuilder
     private var liveOrBusyRow: some View {
-        if !model.liveText.isEmpty && model.liveLane == lane {
-            MarkdownView(text: model.liveText, live: true)
-                .id("live-stream")
-        } else if model.dispatcherBusy && lane == "c" && model.waitingApprovals == 0 {
+        let activeStreams = model.liveStreams.filter { $0.lane == lane && !$0.text.isEmpty }
+        if !activeStreams.isEmpty {
+            ForEach(activeStreams) { stream in
+                VStack(alignment: .leading, spacing: 6) {
+                    if stream.id != "main", stream.re > 0, let quoted = model.quoteText(for: stream.re) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrowshape.turn.up.left")
+                                .font(.system(size: 11))
+                                .foregroundStyle(t.text3.opacity(0.8))
+                            Text(anchorText(quoted))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(t.text3)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(t.container, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    MarkdownView(text: stream.text, live: true)
+                }
+                .id("live-stream-\(stream.id)")
+            }
+        } else if (model.dispatcherBusy || model.quickBusy > 0) && lane == "c" && model.waitingApprovals == 0 {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small).tint(t.primary)
                 Text("Working\u{2026}")
@@ -370,8 +395,24 @@ struct ChatView: View {
 
     // MARK: - Floating Liquid Glass Composer
 
+    private var showTaskBar: Bool {
+        model.online && model.dispatcherBusy && lane == "c" && model.waitingApprovals == 0
+    }
+
+    private var composerPlaceholder: String {
+        if model.dispatcherBusy && model.waitingApprovals == 0 {
+            return model.sendMode == "parallel" ? "Ask alongside\u{2026}" : "Steer running task\u{2026}"
+        }
+        return "Message \(model.brand)"
+    }
+
     private var composer: some View {
         VStack(spacing: 8) {
+            if showTaskBar {
+                taskProgressBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             if let reply = model.replyTo {
                 replyBanner(reply)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -384,8 +425,71 @@ struct ChatView: View {
 
             composerRow
         }
+        .animation(Motion.spring, value: showTaskBar)
         .animation(Motion.spring, value: model.replyTo != nil)
         .animation(Motion.spring, value: model.chatAttachedImages.count + model.chatAttachedFiles.count)
+    }
+
+    private var taskProgressBar: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(t.primary)
+                Text(taskProgressLabel(now: ctx.date.timeIntervalSince1970))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(t.text2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                let isParallel = model.sendMode == "parallel"
+                Button {
+                    withAnimation(Motion.snappy) {
+                        model.sendMode = isParallel ? "steer" : "parallel"
+                    }
+                } label: {
+                    Text(isParallel ? "Alongside" : "Steer")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isParallel ? t.onTonal : t.onWarnContainer)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(isParallel ? t.tonal : t.warnContainer, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isParallel ? "Mode: Alongside. Tap to steer running task" : "Mode: Steer. Tap to ask alongside")
+
+                Button {
+                    model.interrupt()
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(t.text2)
+                        .frame(width: 26, height: 26)
+                        .background(t.containerHigh, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Stop running task")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .glassSurface(in: Capsule(), tint: t.container)
+            .padding(.horizontal, 14)
+        }
+    }
+
+    private func taskProgressLabel(now: Double) -> String {
+        var parts = ["Working"]
+        if model.turnSteps > 0 {
+            parts.append(model.turnSteps == 1 ? "1 step" : "\(model.turnSteps) steps")
+        }
+        if model.turnStarted > 0 {
+            let dur = formatTraceDuration(max(1, now - model.turnStarted))
+            if !dur.isEmpty { parts.append(dur) }
+        }
+        if !model.turnDoing.isEmpty {
+            parts.append("\(model.turnDoing)\u{2026}")
+        }
+        return parts.joined(separator: " \u{00B7} ")
     }
 
     private func replyBanner(_ reply: ReplyTo) -> some View {
@@ -510,7 +614,7 @@ struct ChatView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Attach photo or file")
 
-            TextField("Message \(model.brand)", text: $model.chatDraft, axis: .vertical)
+            TextField(composerPlaceholder, text: $model.chatDraft, axis: .vertical)
                 .lineLimit(1...7)
                 .font(.system(size: 16))
                 .foregroundStyle(t.text)
@@ -700,6 +804,7 @@ struct ChatRowView: View {
     @Environment(\.tokens) private var t
     @State private var showTimestamp = false
     @State private var expanded = false
+    @State private var expandedTrace = false
     @State private var expandedCallIds: Set<String> = []
     @State private var expandedWorkerDone = false
     @State private var showNoteField = false
@@ -731,7 +836,7 @@ struct ChatRowView: View {
         switch item {
         case .day(_, let ts):
             dayRow(ts)
-        case .msg(_, let role, let text, let images, let ts, let files, let anchor, let replyId, let thread, let threadName, let sender, let offer, let voiced):
+        case .msg(_, let role, let text, let images, let ts, let files, let anchor, let replyId, let thread, let threadName, let sender, let offer, let voiced, let trace):
             if role == "user" {
                 userMessageRow(
                     text: text, images: images, ts: ts, files: files, anchor: anchor,
@@ -740,7 +845,7 @@ struct ChatRowView: View {
             } else {
                 assistantMessageRow(
                     text: text, ts: ts, anchor: anchor, replyId: replyId,
-                    offer: offer, voiced: voiced
+                    offer: offer, voiced: voiced, trace: trace
                 )
             }
         case .fold(_, let text, let goto):
@@ -860,7 +965,7 @@ struct ChatRowView: View {
 
     private func assistantMessageRow(
         text: String, ts: Double, anchor: SeimeiKit.Anchor?, replyId: Int64,
-        offer: Bool, voiced: Bool
+        offer: Bool, voiced: Bool, trace: TurnTrace?
     ) -> some View {
         let quote = item.quote(lane: lane)
         return SwipeToReply(enabled: quote != nil) {
@@ -878,6 +983,9 @@ struct ChatRowView: View {
                         Text("Voice").font(.caption2.weight(.medium))
                     }
                     .foregroundStyle(t.text3)
+                }
+                if let trace {
+                    turnTraceSection(trace)
                 }
                 MarkdownView(text: text)
                 if offer, let q = quote {
@@ -923,6 +1031,80 @@ struct ChatRowView: View {
                     Label("Copy", systemImage: "doc.on.doc")
                 }
             }
+        }
+    }
+
+    private func turnTraceSection(_ trace: TurnTrace) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(Motion.spring) { expandedTrace.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    if trace.failed > 0 {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(t.error)
+                    } else {
+                        Image(systemName: "list.bullet")
+                            .font(.caption2)
+                            .foregroundStyle(t.text3)
+                    }
+                    Text(turnTraceSummary(trace))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(trace.failed > 0 ? t.error : t.text3)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(t.text3)
+                        .rotationEffect(.degrees(expandedTrace ? 90 : 0))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(t.container, in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            if expandedTrace {
+                VStack(alignment: .leading, spacing: 7) {
+                    if trace.items.isEmpty {
+                        Text("Load earlier messages to inspect steps.")
+                            .font(.caption)
+                            .foregroundStyle(t.text3)
+                    } else {
+                        ForEach(Array(trace.items.enumerated()), id: \.offset) { _, step in
+                            traceStepRow(step)
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(t.container, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func traceStepRow(_ step: ActivityStep) -> some View {
+        switch step {
+        case .thought(let thought):
+            Text(thought)
+                .font(.caption)
+                .foregroundStyle(t.text2)
+                .padding(.vertical, 2)
+        case .tool(let c):
+            toolCallRow(c)
+        case .interim(_, let interimText):
+            Text(interimText)
+                .font(.caption)
+                .foregroundStyle(t.text2)
+                .padding(.leading, 8)
+                .padding(.vertical, 3)
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(t.containerHighest)
+                        .frame(width: 2)
+                }
         }
     }
 
@@ -1038,15 +1220,7 @@ struct ChatRowView: View {
             if expanded {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
-                        switch step {
-                        case .thought(let thought):
-                            Text(thought)
-                                .font(.caption)
-                                .foregroundStyle(t.text2)
-                                .padding(.vertical, 2)
-                        case .tool(let c):
-                            toolCallRow(c)
-                        }
+                        traceStepRow(step)
                     }
                 }
                 .padding(10)

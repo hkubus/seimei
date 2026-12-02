@@ -210,10 +210,11 @@ function handle(ev) {
     render();
   } else if (ev.type === 'state') {
     S.session = ev;
-    if (!ev.busy) clearLive();
+    if (!ev.busy) clearLive('main');
+    if (!(ev.quick_busy > 0)) clearLive('quick');
     render();
   } else if (ev.type === 'delta') {
-    onDelta(ev.text, ev.lane);
+    onDelta(ev.text, ev.lane, ev.stream || 'main', ev.re ?? null);
   } else if (ev.type === 'workers') {
     setWorkers(ev);
   } else if (ev.type === 'w') {
