@@ -395,7 +395,7 @@ async function start() {
   const kept = copy && Date.now() - (copy.at || 0) < KEPT_FOR ? copy.events : null;
   if (kept?.length) {
     raw = kept;
-    loadHistory({ events: kept });
+    loadHistory({ events: kept, fromCache: true });
     lastId = kept.at(-1).id;
     show(location.hash.slice(1) || 'chat');
     render();

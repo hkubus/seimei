@@ -294,7 +294,7 @@ final class ChatTests: XCTestCase {
         chat.add(["id": 3, "type": "assistant", "text": "Try the dawn pro."])
         chat.add(["id": 4, "type": "offer", "re": 3])
         if let last = chat.items.last,
-           case .msg(_, _, _, _, _, _, _, _, _, _, _, let offer, _, _) = last {
+           case .msg(_, _, _, _, _, _, _, _, _, _, _, let offer, _, _, _) = last {
             XCTAssertTrue(offer)
         } else {
             XCTFail("Expected offer flag attached to assistant reply")
@@ -327,17 +327,27 @@ final class ChatTests: XCTestCase {
         let nonDay = log.items.filter { if case .day = $0 { return false }; return true }
         XCTAssertEqual(nonDay.map(\.id), ["e10", "e15", "e18", "e20", "e23"])
 
-        if case .msg(_, "assistant", let qText, _, _, _, let qAnc, _, _, _, _, _, _, let qTrace) = nonDay[2] {
+        if case .msg(_, "user", _, _, _, _, _, _, _, _, _, _, _, _, let qUserTag) = nonDay[1] {
+            XCTAssertEqual(qUserTag, .alongside)
+        } else {
+            XCTFail("Expected alongside tag on parallel user message")
+        }
+
+        // Quick reply adjacent to its Alongside question drops the redundant quote anchor while keeping the Alongside tag.
+        if case .msg(_, "assistant", let qText, _, _, _, let qAnc, _, _, _, _, _, _, let qTrace, let qTag) = nonDay[2] {
             XCTAssertEqual(qText, "Your flight is at 18:30.")
-            XCTAssertNotNil(qAnc)
+            XCTAssertEqual(qTag, .alongside)
+            XCTAssertNil(qAnc)
             XCTAssertEqual(qTrace?.steps, 1)
             XCTAssertEqual(qTrace?.items.count, 1)
         } else {
             XCTFail("Expected compacted quick reply at index 2")
         }
 
-        if case .msg(_, "assistant", let finalText, _, _, _, _, _, _, _, _, _, _, let trace) = nonDay[4] {
+        if case .msg(_, "assistant", let finalText, _, _, _, let finalAnc, _, _, _, _, _, _, let trace, let finalTag) = nonDay[4] {
             XCTAssertEqual(finalText, "All sites summarized.")
+            XCTAssertNotNil(finalAnc)
+            XCTAssertNil(finalTag)
             XCTAssertEqual(trace?.steps, 3)
             XCTAssertEqual(trace?.thoughts, 1)
             XCTAssertEqual(trace?.failed, 1)
@@ -347,6 +357,44 @@ final class ChatTests: XCTestCase {
         } else {
             XCTFail("Expected compacted final reply at index 4")
         }
+    }
+
+    func testHandoffUpgradesUserTagMergesPreSteerAndKeepsWatchTriggersClean() {
+        let log = ChatLog(lane: "c", compactTurns: true)
+
+        // 1. Mid-turn steer with merged_turn_ids collapses pre-steer tool chips cleanly.
+        log.add(["id": 1, "type": "user", "text": "big task", "t": 100.0])
+        log.add(["id": 2, "type": "tool", "tool_id": "a1", "name": "Bash", "summary": "step 1", "turn_id": 1, "t": 101.0])
+        log.add(["id": 3, "type": "tool_result", "tool_id": "a1", "text": "ok", "error": false, "turn_id": 1, "t": 102.0])
+        log.add(["id": 4, "type": "user", "text": "actually do B", "t": 103.0])
+        log.add(["id": 5, "type": "assistant", "text": "Done B.", "re": 4, "turn_id": 4, "t": 105.0])
+        log.add(["id": 6, "type": "turn_done", "turn_id": 4, "merged_turn_ids": [1], "final_id": 5, "steps": 1, "tools": 1, "duration": 5.0, "t": 105.0])
+
+        // 2. Quick handoff upgrades Alongside user bubble to Queued, shows handoff note, and clears it once answered.
+        log.add(["id": 10, "type": "user", "text": "start a thread", "parallel": true, "t": 110.0])
+        log.add(["id": 11, "type": "system", "level": "handoff", "handoff": true, "re": 10, "turn_id": 10, "text": "Queued for after current task: start a thread", "t": 111.0])
+        let whileQueued = log.items.filter { if case .day = $0 { return false }; return true }
+        XCTAssertTrue(whileQueued.contains { $0.id == "e11" })
+        if let u10 = whileQueued.first(where: { $0.id == "e10" }),
+           case .msg(_, "user", _, _, _, _, _, _, _, _, _, _, _, _, let tag) = u10 {
+            XCTAssertEqual(tag, .queued)
+        } else {
+            XCTFail("Expected user 10 upgraded to .queued")
+        }
+        log.add(["id": 12, "type": "assistant", "text": "Thread started.", "re": 10, "turn_id": 10, "t": 115.0])
+        XCTAssertFalse(log.items.contains { $0.id == "e11" }, "Handoff waiting note should clear once answered")
+
+        // 3. Promoted watch turn interleaved with Alongside Q&A emits trigger once and relocates it above final reply.
+        log.add(["id": 20, "type": "tool", "tool_id": "w1", "name": "Bash", "summary": "check ci", "from": 20, "why": "watch w1 fired", "turn_id": 20, "t": 120.0])
+        log.add(["id": 21, "type": "tool_result", "tool_id": "w1", "text": "ok", "error": false, "from": 20, "turn_id": 20, "t": 121.0])
+        log.add(["id": 22, "type": "user", "text": "quick q", "parallel": true, "t": 122.0])
+        log.add(["id": 23, "type": "assistant", "text": "quick a", "re": 22, "re_pin": true, "quick": true, "turn_id": 22, "t": 123.0])
+        log.add(["id": 24, "type": "assistant", "text": "CI green.", "from": 20, "why": "watch w1 fired", "turn_id": 20, "t": 124.0])
+        log.add(["id": 25, "type": "turn_done", "turn_id": 20, "final_id": 24, "steps": 1, "tools": 1, "duration": 4.0, "t": 124.0])
+
+        let nonDay = log.items.filter { if case .day = $0 { return false }; return true }
+        let ids = nonDay.map(\.id)
+        XCTAssertEqual(ids, ["e1", "e4", "e5", "e10", "e12", "e22", "e23", "frome20", "e24"])
     }
 
     func testCompactLegacyFoldsOldTurnsAndSkipsErrors() {
@@ -369,7 +417,7 @@ final class ChatTests: XCTestCase {
         log.compactLegacy(includeLast: true)
         let nonDay = log.items.filter { if case .day = $0 { return false }; return true }
         XCTAssertEqual(nonDay.map(\.id), ["e1", "e7", "e8", "e9", "e10", "e11"])
-        if case .msg(_, "assistant", "All green.", _, _, _, _, _, _, _, _, _, _, let trace) = nonDay[1] {
+        if case .msg(_, "assistant", "All green.", _, _, _, _, _, _, _, _, _, _, let trace, _) = nonDay[1] {
             XCTAssertEqual(trace?.steps, 3)
             XCTAssertEqual(trace?.duration, 12.0)
             XCTAssertEqual(turnTraceSummary(trace!), "3 steps \u{00B7} 12s")

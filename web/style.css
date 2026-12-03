@@ -212,6 +212,26 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .note[data-n]::after { content: attr(data-n); margin-left: 6px; opacity: .7; font-variant-numeric: tabular-nums; }
 .note.warn { color: var(--warn); }
 .note.error { color: var(--error); }
+.note.handoff { background: var(--container-high); color: var(--text-2); }
+
+.msg-tag {
+  display: inline-flex; align-items: center; gap: 4px; width: fit-content;
+  margin-bottom: 5px; padding: 1px 8px; border-radius: 999px;
+  font: 500 11px/16px var(--sans); letter-spacing: .01em;
+}
+.msg.user .msg-tag {
+  display: flex; margin-left: auto;
+  background: color-mix(in srgb, var(--on-primary-container) 14%, transparent);
+  color: var(--on-primary-container);
+}
+.msg.assistant.quick {
+  padding: 10px 14px; border-radius: 16px;
+  background: var(--container); box-shadow: inset 3px 0 0 var(--primary);
+}
+.msg.assistant.quick .msg-tag {
+  background: var(--primary-container); color: var(--on-primary-container);
+}
+.msg.assistant.quick > .rbtn { top: 6px; right: 6px; }
 
 .msg { overflow-wrap: anywhere; }
 .msg:not(.live) { content-visibility: auto; contain-intrinsic-size: auto 72px; }
@@ -443,18 +463,24 @@ div.tex .katex-display { margin: 0; }
 /* Live task progress strip above the composer while the dispatcher is busy */
 .taskbar {
   max-width: 720px; margin: 0 auto 8px; padding: 6px 8px 6px 12px;
-  display: flex; align-items: center; gap: 8px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
   background: var(--container); border-radius: 16px; font-size: 13px; color: var(--text-2);
 }
 .taskbar[hidden] { display: none; }
 .taskbar .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--primary); animation: pulse 1.6s ease-in-out infinite; }
-.taskbar .tlabel { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.taskbar .tmode {
-  flex: none; min-height: 28px; padding: 0 11px; border: 0; border-radius: 999px;
-  background: var(--primary-container); color: var(--on-primary-container);
-  font: 500 12px/1 var(--sans);
+.taskbar .tlabel { flex: 1 1 140px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.taskbar .tmodes {
+  flex: none; display: inline-flex; align-items: center; gap: 2px;
+  padding: 2px; border-radius: 999px; background: var(--surface-low);
 }
-.taskbar .tmode.steer { background: var(--tonal); color: var(--on-tonal); }
+.taskbar .tmode {
+  flex: none; min-height: 24px; padding: 0 9px; border: 0; border-radius: 999px;
+  background: transparent; color: var(--text-3);
+  font: 500 11.5px/1 var(--sans);
+}
+.taskbar .tmode.on { background: var(--primary-container); color: var(--on-primary-container); }
+.taskbar .tmode[data-mode="queue"].on { background: var(--container-highest); color: var(--text); }
+.taskbar .tmode[data-mode="steer"].on { background: var(--tonal); color: var(--on-tonal); }
 .taskbar .tstop {
   flex: none; width: 28px; height: 28px; border: 0; border-radius: 50%;
   background: var(--container-high); color: var(--text-2); display: grid; place-items: center;

@@ -14,12 +14,12 @@ const log = $('log');
 const thread = $('thread');
 const traj = $('traj');
 const older = $('older'), olderT = $('older-t'), working = $('working');
-const taskBar = $('task-bar'), taskLabel = $('task-label'), taskMode = $('task-mode'), taskStop = $('task-stop');
+const taskBar = $('task-bar'), taskLabel = $('task-label'), taskModes = $('task-modes'), taskStop = $('task-stop');
 const input = $('input'), sendBtn = $('send'), stopBtn = $('stop'), talkBtn = $('talk');
 
 // Active streaming replies by stream id ("main" for the dispatcher, "q:<id>" for concurrent quick replies).
 const streams = new Map();
-// How messages typed while the dispatcher is busy are sent: "parallel" (alongside) or "steer".
+// How messages typed while the dispatcher is busy are sent: "parallel" (alongside), "queue", or "steer".
 let sendMode = 'parallel';
 let taskTimer = 0;
 
@@ -983,8 +983,20 @@ function sentFile(ev) {
 
 function message(ev) {
   const node = el('div', `msg ${ev.type}`);
-  if (ev.type === 'assistant') rich(node, ev.text);
-  else {
+  if (ev.type === 'assistant') {
+    rich(node, ev.text);
+    if (ev.quick) {
+      node.classList.add('quick');
+      node.prepend(el('span', 'msg-tag quick', 'Alongside'));
+    }
+  } else {
+    if (ev.parallel) {
+      node.classList.add('parallel');
+      node.append(el('span', 'msg-tag parallel', 'Alongside'));
+    } else if (ev.queued) {
+      node.classList.add('queued');
+      node.append(el('span', 'msg-tag queued', 'Queued'));
+    }
     if (ev.quote) node.append(anchor(ev.quote, ev.quote_id, ev.quote_lane || 't'));
     if (ev.images?.length) {
       const pics = el('div', `pics n${Math.min(ev.images.length, 3)}${ev.text ? '' : ' only'}`);
@@ -1097,14 +1109,19 @@ function anchor(text, id, lane) {
 const AFTER_CARD = 300;
 
 export class Renderer {
-  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, global = false } = {}) {
+  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, pendingDone = null, global = false } = {}) {
     this.target = target;
     this.before = before;
     this.lane = lane;
     this.compact = compact && lane === 'c';
     this.global = global;
     this.completed = completed || new Map();
+    this.pendingDone = pendingDone || new Map();
     this.turns = new Map();
+    this.liveActivities = new Map();
+    this.seenFrom = new Map();
+    this.handoffNotes = new Map();
+    this.userNodes = new Map();
     this.legacy = null;
     this.day = null;
     this.activity = null;
@@ -1139,12 +1156,42 @@ export class Renderer {
     }
   }
 
+  insertHeader(node, child) {
+    const tag = node.querySelector(':scope > .msg-tag');
+    if (tag) tag.after(child);
+    else node.prepend(child);
+  }
+
   attachTrace(finalNode, trace) {
     if (!finalNode || !trace) return;
     finalNode.querySelector(':scope > .turn-trace')?.remove();
     const re = finalNode.querySelector(':scope > .re');
     if (re) re.after(trace.node);
-    else finalNode.prepend(trace.node);
+    else this.insertHeader(finalNode, trace.node);
+  }
+
+  upgradeUserToQueued(userId) {
+    if (userId == null) return;
+    const node = this.userNodes.get(userId) || this.target.querySelector(`.msg.user[data-id="${userId}"]`);
+    if (!node) return;
+    node.classList.remove('parallel');
+    node.classList.add('queued');
+    let tag = node.querySelector(':scope > .msg-tag');
+    if (tag) {
+      tag.className = 'msg-tag queued';
+      tag.textContent = 'Queued';
+    } else {
+      node.prepend(el('span', 'msg-tag queued', 'Queued'));
+    }
+  }
+
+  pruneAdjacentQuickAnchors() {
+    for (const q of this.target.querySelectorAll('.msg.assistant.quick[data-re]')) {
+      const prev = q.previousElementSibling;
+      if (prev?.dataset?.id != null && String(prev.dataset.id) === String(q.dataset.re)) {
+        q.querySelector(':scope > .re')?.remove();
+      }
+    }
   }
 
   releaseAdopted(items) {
@@ -1163,11 +1210,27 @@ export class Renderer {
   compactTurn(ev) {
     if (!this.compact) return;
     const tid = ev.turn_id;
+    const merged = Array.isArray(ev.merged_turn_ids) ? ev.merged_turn_ids : [];
+    const allTids = [...merged, tid].filter((id, i, arr) => id != null && arr.indexOf(id) === i);
     const finalNode = this.byId.get(String(ev.final_id))?.node
       || this.target.querySelector(`.msg.assistant[data-id="${ev.final_id}"]`);
-    if (!finalNode) return;
-    const bucket = this.turns.get(tid)?.items || [];
-    const traceItems = bucket.filter((it) => it.node && it.node !== finalNode);
+    if (!finalNode) {
+      if (tid != null) {
+        this.pendingDone.set(tid, ev);
+        capMap(this.pendingDone, 128);
+      }
+      return;
+    }
+    const seenNodes = new Set();
+    const traceItems = [];
+    for (const id of allTids) {
+      const bucket = this.turns.get(id)?.items || [];
+      for (const it of bucket) {
+        if (!it.node || it.node === finalNode || seenNodes.has(it.node)) continue;
+        seenNodes.add(it.node);
+        traceItems.push(it);
+      }
+    }
     const trace = new TurnTrace({
       steps: ev.steps || 0,
       thoughts: ev.thoughts || 0,
@@ -1176,15 +1239,32 @@ export class Renderer {
     trace.adopt(traceItems, false);
     this.releaseAdopted(traceItems);
     this.attachTrace(finalNode, trace);
-    this.completed.set(tid, { trace, ev });
+    for (const id of allTids) {
+      this.completed.set(id, { trace, ev });
+      this.turns.delete(id);
+      this.liveActivities.delete(id);
+      this.pendingDone.delete(id);
+      const tnode = this.seenFrom.get(id);
+      if (tnode && tnode.parentNode === finalNode.parentNode && tnode.nextElementSibling !== finalNode) {
+        finalNode.before(tnode);
+      }
+    }
     capMap(this.completed, 128);
-    this.turns.delete(tid);
-    if (this.activity?.turnId === tid) this.activity = null;
+    if (this.activity && allTids.includes(this.activity.turnId)) this.activity = null;
+    this.pruneAdjacentQuickAnchors();
   }
 
-  // Merge trace events from an older history page into a turn that already settled on a newer page.
+  // Merge trace events from an older history page into turns that already settled on a newer page.
   flushOlderCompleted() {
     if (!this.compact) return;
+    for (const [tid, pendingEv] of [...this.pendingDone.entries()]) {
+      const finalNode = this.byId.get(String(pendingEv.final_id))?.node
+        || this.target.querySelector(`.msg.assistant[data-id="${pendingEv.final_id}"]`);
+      if (finalNode) {
+        this.pendingDone.delete(tid);
+        this.compactTurn(pendingEv);
+      }
+    }
     for (const [tid, bucket] of [...this.turns.entries()]) {
       const done = this.completed.get(tid);
       if (!done) continue;
@@ -1238,11 +1318,11 @@ export class Renderer {
 
   trig(ev) {
     const label = foldLabel(ev);
-    if (ev.why && (ev.why === this.said || ev.why === label)) return;
+    if (ev.why && (ev.why === this.said || ev.why === label)) return null;
     const text = ev.why ? `after ${ev.why}` : 'on its own';
     const prev = this.before ? this.before.previousElementSibling : this.target.lastElementChild;
-    if (prev?.classList.contains('trig') && prev.textContent === text) return;
-    this.put(el('div', 'trig', text));
+    if (prev?.classList.contains('trig') && prev.textContent === text) return prev;
+    return this.put(el('div', 'trig', text));
   }
 
   daily(ev) {
@@ -1316,6 +1396,7 @@ export class Renderer {
     }
     if (ev.type === 'assistant' && hit.node) {
       if (ev.text) said.set(ev.id, ev.text);
+      const tag = hit.node.querySelector(':scope > .msg-tag');
       const re = hit.node.querySelector(':scope > .re');
       const trace = hit.node.querySelector(':scope > .turn-trace');
       const rbtn = hit.node.querySelector(':scope > .rbtn');
@@ -1323,6 +1404,7 @@ export class Renderer {
       hit.node.innerHTML = md(ev.text || '');
       if (trace) hit.node.prepend(trace);
       if (re) hit.node.prepend(re);
+      if (tag) hit.node.prepend(tag);
       if (rbtn) hit.node.append(rbtn);
       if (replyBtn) hit.node.append(replyBtn);
       if (quotable.has(ev.id)) quotable.get(ev.id).text = ev.text || '';
@@ -1353,6 +1435,23 @@ export class Renderer {
       return;
     }
     this.cur = ev.id;
+    if (ev.type === 'system' && ev.handoff) {
+      this.daily(ev);
+      this.upgradeUserToQueued(ev.re);
+      if (ev.turn_id != null) {
+        const pre = this.turns.get(ev.turn_id)?.items || [];
+        for (const it of pre) it.node?.remove();
+        this.releaseAdopted(pre);
+        this.turns.delete(ev.turn_id);
+        this.liveActivities.delete(ev.turn_id);
+      }
+      const node = this.put(el('div', 'note handoff', noteText(ev)));
+      if (ev.re != null) {
+        this.handoffNotes.set(ev.re, node);
+        capMap(this.handoffNotes, 128);
+      }
+      return;
+    }
     if (ev.type !== 'tool_result') this.folded = null;
     this.daily(ev);
     // Each dispatcher turn in the trajectory opens with what started it.
@@ -1361,25 +1460,38 @@ export class Renderer {
       this.activity = null;
       this.trig(ev);
     } else if (this.lane === 't' && !ev.turn) this.turn = null;
-    // The part of an event turn that came to the chat (a picture, a reply for the user) says what started it.
-    if (this.lane === 'c' && ev.from && ev.from !== this.from && ev.type !== 'tool_result' && ev.type !== 'user') {
-      this.from = ev.from;
-      this.activity = null;
-      this.trig(ev);
-    } else if (this.lane === 'c' && !ev.from) this.from = null;
+    // The part of an event turn that came to the chat (a picture, a reply for the user) says what started it once per turn.
+    if (this.lane === 'c' && ev.from && ev.type !== 'tool_result' && ev.type !== 'user') {
+      if (!this.seenFrom.has(ev.from)) {
+        this.activity = null;
+        const tnode = this.trig(ev);
+        this.seenFrom.set(ev.from, tnode);
+        capMap(this.seenFrom, 256);
+        if (this.compact && ev.turn_id == null) {
+          this.finishLegacy();
+          this.legacy = { fromId: ev.from, items: [], broken: false };
+        }
+      }
+    }
     // The summoned card already says it.
     if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion')) return;
     if (ev.type === 'tool') {
       const tid = ev.turn_id ?? null;
-      if (this.activity && this.activity.turnId !== tid) this.activity = null;
-      if (!this.activity) {
-        this.activity = new Activity();
-        this.activity.turnId = tid;
-        this.put(this.activity.node);
-        this.trackTurn(tid, { kind: 'activity', act: this.activity, node: this.activity.node, t: ev.t || 0 });
+      let act = tid != null ? this.liveActivities.get(tid) : (this.activity?.turnId === null ? this.activity : null);
+      if (act && !act.node.parentNode) act = null;
+      if (!act) {
+        act = new Activity();
+        act.turnId = tid;
+        this.put(act.node);
+        if (tid != null) {
+          this.liveActivities.set(tid, act);
+          capMap(this.liveActivities, 64);
+        }
+        this.trackTurn(tid, { kind: 'activity', act, node: act.node, t: ev.t || 0 });
       }
-      this.activity.add(ev);
-      this.tools.set(ev.tool_id, this.activity);
+      if (tid == null) this.activity = act;
+      act.add(ev);
+      this.tools.set(ev.tool_id, act);
       capMap(this.tools, 512);
       return;
     }
@@ -1392,29 +1504,42 @@ export class Renderer {
       const text = (ev.text || '').trim();
       if (!text) return;
       const tid = ev.turn_id ?? null;
-      if (this.activity && this.activity.turnId !== tid) this.activity = null;
-      if (!this.activity) {
-        this.activity = new Activity();
-        this.activity.turnId = tid;
-        this.put(this.activity.node);
-        this.trackTurn(tid, { kind: 'activity', act: this.activity, node: this.activity.node, t: ev.t || 0 });
+      let act = tid != null ? this.liveActivities.get(tid) : (this.activity?.turnId === null ? this.activity : null);
+      if (act && !act.node.parentNode) act = null;
+      if (!act) {
+        act = new Activity();
+        act.turnId = tid;
+        this.put(act.node);
+        if (tid != null) {
+          this.liveActivities.set(tid, act);
+          capMap(this.liveActivities, 64);
+        }
+        this.trackTurn(tid, { kind: 'activity', act, node: act.node, t: ev.t || 0 });
       }
-      const span = this.activity.addThought(text);
+      if (tid == null) this.activity = act;
+      const span = act.addThought(text);
       if (ev.id != null) {
         this.byId.set(String(ev.id), { type: ev.type, span });
         capMap(this.byId, 512);
       }
       return;
     }
-    this.activity = null;
+    if (!ev.parallel && !ev.quick) this.activity = null;
     // A voice call flows into the chat like typed messages, with a voice mark: no card, no summary.
     if (ev.type === 'voice_end' || ev.type === 'voice_summary') return;
     // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
     if (ev.type === 'voice') ev = { ...ev, type: ev.who === 'user' ? 'user' : 'assistant', voice: true };
     if (ev.type === 'user' || ev.type === 'assistant') {
-      if (ev.type === 'user' && this.compact) {
+      if (ev.type === 'user' && this.compact && !ev.parallel) {
         this.finishLegacy();
         this.legacy = { userId: ev.id, items: [], broken: false };
+      }
+      if (ev.type === 'assistant' && !ev.quick && ev.re != null && this.handoffNotes.has(ev.re)) {
+        this.handoffNotes.get(ev.re)?.remove();
+        this.handoffNotes.delete(ev.re);
+      }
+      if (ev.type === 'assistant' && ev.turn_id != null) {
+        this.liveActivities.delete(ev.turn_id);
       }
       if (this.global && ev.text) {
         said.set(ev.id, ev.text);
@@ -1425,13 +1550,19 @@ export class Renderer {
       // In a side thread: what seimei wrote to it, over its message
       if (ev.type === 'user' && ev.from) this.put(el('div', 'trig sender', ev.from === 'seimei' ? brand() : ev.from));
       const node = this.put(message(ev));
+      if (ev.type === 'user' && ev.id != null) {
+        this.userNodes.set(ev.id, node);
+        capMap(this.userNodes, 256);
+      }
       if (ev.type === 'assistant' && ev.id != null) {
         this.byId.set(String(ev.id), { type: 'assistant', node });
         capMap(this.byId, 512);
       }
       if (ev.type === 'assistant' && this.compact) {
         if (ev.turn_id != null) this.trackTurn(ev.turn_id, { kind: 'assistant', ev, node, t: ev.t || 0 });
-        else if (this.legacy && (!ev.re || ev.re === this.legacy.userId)) this.trackTurn(null, { kind: 'assistant', ev, node, t: ev.t || 0 });
+        else if (!ev.quick && this.legacy && (!ev.re || ev.re === this.legacy.userId || (ev.from && ev.from === this.legacy.fromId))) {
+          this.trackTurn(null, { kind: 'assistant', ev, node, t: ev.t || 0 });
+        }
       }
       if (ev.type === 'user' && ev.voice) {
         this.spoken.add(ev.id);
@@ -1439,12 +1570,23 @@ export class Renderer {
       }
       if (ev.voice || (ev.type === 'assistant' && this.spoken.has(ev.re))) node.classList.add('voiced');
       if (ev.type === 'user') {
-        this.lastUser = ev.id;
-        this.between = false;
+        if (ev.parallel) {
+          this.between = true;
+        } else {
+          this.lastUser = ev.id;
+          this.between = false;
+        }
+      } else if (ev.quick) {
+        if (ev.re != null) node.dataset.re = String(ev.re);
+        const prev = node.previousElementSibling;
+        const prevIsRe = ev.re != null && prev?.dataset?.id != null && String(prev.dataset.id) === String(ev.re);
+        if (!prevIsRe && ev.re && ((this.global && said.has(ev.re)) || ev.re_text)) {
+          this.insertHeader(node, anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
+        }
       } else if (ev.re && (ev.re_pin || ev.re !== this.lastUser || this.between) && ((this.global && said.has(ev.re)) || ev.re_text)) {
         // A reply far from what it answers says which message that was.
         // re_pin: seimei named the message (re:), so the chip shows even right after it.
-        node.prepend(anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
+        this.insertHeader(node, anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
         this.between = false;
       }
       if (this.global && ev.type === 'assistant') replyable(node, ev, ev.text || '');
@@ -1494,7 +1636,8 @@ export class Renderer {
 
 const asks = new Map();
 const completedTurns = new Map();
-export const main = new Renderer(thread, null, { asks, compact: true, completed: completedTurns, global: true });
+const pendingDoneTurns = new Map();
+export const main = new Renderer(thread, null, { asks, compact: true, completed: completedTurns, pendingDone: pendingDoneTurns, global: true });
 const trail = new Renderer(traj, null, { lane: 't', asks, global: true });
 
 // One event, drawn where it belongs: the trajectory gets it whole, the chat a fold line.
@@ -1530,7 +1673,7 @@ export function updateComposer() {
   const talk = !!(S.voice && !typing && !stop);
   const send = !stop && !talk;
   const placeholder = parallelBusy
-    ? (sendMode === 'parallel' ? 'Ask alongside\u2026' : 'Steer running task\u2026')
+    ? (sendMode === 'parallel' ? 'Ask alongside\u2026' : sendMode === 'queue' ? 'Queue after current task\u2026' : 'Steer running task\u2026')
     : `Message ${brand()}`;
   const key = `${typing}:${stop}:${talk}:${send}:${stopping}:${parallelBusy}:${sendMode}:${placeholder}`;
   if (key === lastComposer) return;
@@ -1556,6 +1699,8 @@ function updateTaskBarText() {
   if (steps > 0) parts.push(plural(steps, '1 step', 'steps'));
   if (S.session.turn_started) parts.push(elapsed(S.session.turn_started));
   if (S.session.turn_doing) parts.push(`${S.session.turn_doing}\u2026`);
+  const queued = S.session.queued || 0;
+  if (queued > 0) parts.push(`${queued} queued`);
   taskLabel.textContent = parts.join(' \u00B7 ');
 }
 
@@ -1569,13 +1714,13 @@ function syncTaskBar() {
   }
   if (show) {
     updateTaskBarText();
-    const isParallel = sendMode === 'parallel';
-    taskMode.textContent = isParallel ? 'Alongside' : 'Steer';
-    taskMode.classList.toggle('steer', !isParallel);
-    taskMode.setAttribute('aria-pressed', String(isParallel));
-    taskMode.title = isParallel
-      ? 'New messages answer alongside the running task - tap to steer instead'
-      : 'New messages steer the running task - tap to ask alongside instead';
+    if (taskModes) {
+      for (const b of taskModes.querySelectorAll('.tmode')) {
+        const active = b.dataset.mode === sendMode;
+        b.classList.toggle('on', active);
+        b.setAttribute('aria-pressed', String(active));
+      }
+    }
     taskStop.disabled = stopping;
     if (!taskTimer) taskTimer = setInterval(updateTaskBarText, 1000);
   } else if (taskTimer) {
@@ -1649,13 +1794,19 @@ export function onDelta(text, lane, streamKey = 'main', re = null) {
   let s = streams.get(streamKey);
   if (!s) {
     const parent = lane === 't' ? traj : thread;
-    const node = el('div', 'msg assistant live');
+    const isQuick = streamKey !== 'main';
+    const node = el('div', `msg assistant live${isQuick ? ' quick' : ''}`);
     node.hidden = lane !== (S.lane === 't' ? 't' : 'c');
     const stick = nearBottom();
     let frozenNodes = 0;
-    if (streamKey !== 'main' && re && said.has(re)) {
-      node.append(anchor(said.get(re), re, 'c'));
-      frozenNodes = 1;
+    if (isQuick) {
+      node.append(el('span', 'msg-tag quick', 'Alongside'));
+      frozenNodes++;
+      const last = parent.lastElementChild;
+      if (re && said.has(re) && String(last?.dataset?.id) !== String(re)) {
+        node.append(anchor(said.get(re), re, 'c'));
+        frozenNodes++;
+      }
     }
     s = { node, text, lane: lane === 't' ? 't' : 'c', re, frame: 0, stick, frozenAt: 0, frozenNodes };
     streams.set(streamKey, s);
@@ -1869,7 +2020,7 @@ export function loadHistory(r) {
   } finally {
     batching = false;
   }
-  if (!r.state?.busy) main.finishLegacy();
+  if (!r.fromCache && !r.state?.busy) main.finishLegacy();
   firstId = r.events[0]?.id ?? null;
   older.hidden = olderT.hidden = !firstId || firstId <= 1;
   hello();
@@ -1888,7 +2039,7 @@ async function loadOlder(limit = 200) {
     const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
     const frag = document.createDocumentFragment();
     const fragT = document.createDocumentFragment();
-    const page = new Renderer(frag, null, { asks, compact: true, completed: completedTurns, global: true });
+    const page = new Renderer(frag, null, { asks, compact: true, completed: completedTurns, pendingDone: pendingDoneTurns, global: true });
     const pageT = new Renderer(fragT, null, { lane: 't', asks, global: true });
     batching = true;
     try {
@@ -2024,8 +2175,15 @@ $('quote-x').addEventListener('click', quoteOff);
 // The message shows at once, dimmed, until the server echoes it back; a failed one offers a retry.
 const pending = new Map();
 
-function pendingBubble(cid, text, sending, reply) {
+function pendingBubble(cid, text, sending, reply, mode = null) {
   const node = el('div', 'msg user pending');
+  if (mode === 'parallel') {
+    node.classList.add('parallel');
+    node.append(el('span', 'msg-tag parallel', 'Alongside'));
+  } else if (mode === 'queue') {
+    node.classList.add('queued');
+    node.append(el('span', 'msg-tag queued', 'Queued'));
+  }
   if (reply) node.append(anchor(reply.text, reply.id, reply.lane || 't'));
   const imgs = sending.filter((a) => a.kind === 'image');
   if (imgs.length) {
@@ -2046,14 +2204,14 @@ function pendingBubble(cid, text, sending, reply) {
 
 async function deliver(text, sending, reply = null) {
   const cid = Math.random().toString(36).slice(2, 12);
-  const node = pendingBubble(cid, text, sending, reply);
+  const mode = (S.session.busy && waitingApprovals().length === 0) ? sendMode : 'steer';
+  const node = pendingBubble(cid, text, sending, reply, S.session.busy ? mode : null);
   pending.set(cid, node);
   if (S.lane !== 'c') showLane('c');
   thread.append(node);
   appendLiveNodes();
   hello();
   toBottom();
-  const mode = (S.session.busy && waitingApprovals().length === 0 && sendMode === 'parallel') ? 'parallel' : 'steer';
   try {
     // Files upload as soon as they are picked; wait for any still on the way.
     await Promise.all(sending.map((a) => a.upload).filter(Boolean));
@@ -2107,8 +2265,10 @@ async function requestStop() {
 }
 stopBtn.addEventListener('click', requestStop);
 taskStop?.addEventListener('click', requestStop);
-taskMode?.addEventListener('click', () => {
-  sendMode = sendMode === 'parallel' ? 'steer' : 'parallel';
+taskModes?.addEventListener('click', (e) => {
+  const btn = e.target.closest('.tmode[data-mode]');
+  if (!btn) return;
+  sendMode = btn.dataset.mode;
   updateComposer();
   input.focus();
 });

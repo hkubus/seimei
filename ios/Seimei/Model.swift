@@ -140,6 +140,7 @@ final class Model {
     private(set) var dispatcherConnected = false
     private(set) var dispatcherBusy = false
     private(set) var quickBusy = 0
+    private(set) var queuedCount = 0
     private(set) var turnStarted: Double = 0
     private(set) var turnSteps = 0
     private(set) var turnDoing = ""
@@ -648,6 +649,7 @@ final class Model {
         turnSteps = 0
         turnDoing = ""
         sendMode = "parallel"
+        queuedCount = 0
         dispatcherConnected = false
         online = false
         awaySince = nil
@@ -864,6 +866,7 @@ final class Model {
         dispatcherConnected = (st["connected"] as? Bool) ?? false
         dispatcherBusy = (st["busy"] as? Bool) ?? false
         quickBusy = max(0, Int(jsonInt64(st, "quick_busy")))
+        queuedCount = max(0, Int(jsonInt64(st, "queued")))
         turnStarted = jsonDouble(st, "turn_started")
         turnSteps = max(0, Int(jsonInt64(st, "turn_steps")))
         turnDoing = jsonStr(st, "turn_doing")
@@ -1570,7 +1573,7 @@ final class Model {
         let reply = replyTo
         replyTo = nil
         let mode: String? = dispatcherBusy
-            ? ((waitingApprovals == 0 && sendMode == "parallel") ? "parallel" : "steer")
+            ? (waitingApprovals == 0 ? sendMode : "steer")
             : nil
         let pending = PendingMessage(
             id: cid, text: trimmed, imageData: images,
