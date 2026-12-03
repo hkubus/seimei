@@ -1954,6 +1954,7 @@ dependencies = [
  "image",
  "imagesize",
  "libc",
+ "memchr",
  "openssl",
  "regex",
  "reqwest",

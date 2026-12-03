@@ -17,12 +17,13 @@ struct MallocConf(*const std::ffi::c_char);
 // SAFETY: points to a static NUL-terminated string read only by jemalloc at startup.
 unsafe impl Sync for MallocConf {}
 
-/// Keep jemalloc to one arena, immediate dirty/muzzy decay, no tcache, no THP and no background threads.
+/// Keep jemalloc to two arenas, bounded small-object tcache, 1s dirty decay, no muzzy pages, no THP and no background threads.
 #[cfg(target_os = "linux")]
 #[used]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 static MALLOC_CONF: MallocConf = MallocConf(
-    c"narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false,thp:never,background_thread:false".as_ptr(),
+    c"narenas:2,dirty_decay_ms:1000,muzzy_decay_ms:0,tcache:true,tcache_max:4096,thp:never,background_thread:false"
+        .as_ptr(),
 );
 
 /// Purges unused dirty pages across all jemalloc arenas (`MALLCTL_ARENAS_ALL` = 4096).
@@ -652,8 +653,8 @@ fn main() {
         tokio::spawn(app.uploads.clone().run());
         // Release startup churn right away, again once boot tasks settle, and every minute while idle.
         seimei_core::util::trim_heap();
-        let (trim_d, trim_pool, trim_cost, trim_asr) =
-            (app.dispatcher.clone(), app.pool.clone(), app.cost.clone(), app.asr.clone());
+        let (trim_d, trim_pool, trim_cost, trim_usage, trim_asr) =
+            (app.dispatcher.clone(), app.pool.clone(), app.cost.clone(), app.usage.clone(), app.asr.clone());
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
             seimei_core::util::trim_heap();
@@ -663,6 +664,7 @@ fn main() {
                 tick.tick().await;
                 if !trim_d.busy() && trim_pool.running() == 0 {
                     trim_cost.evict_idle();
+                    trim_usage.evict_idle();
                     seimei_core::agy::evict_idle();
                     if let Some(asr) = &trim_asr {
                         asr.evict_idle();
@@ -816,10 +818,10 @@ mod alloc_tests {
             p
         };
         let thp = unsafe { CStr::from_ptr(thp_ptr) }.to_str().unwrap();
-        assert_eq!(narenas, 1);
-        assert_eq!(dirty, 0);
+        assert_eq!(narenas, 2);
+        assert_eq!(dirty, 1000);
         assert_eq!(muzzy, 0);
-        assert!(!tcache);
+        assert!(tcache);
         assert_eq!(thp, "never");
         assert!(!bg);
         let purge_rc = unsafe {

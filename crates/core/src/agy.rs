@@ -1099,15 +1099,20 @@ fn secs(v: &Value) -> f64 {
 
 /// Tool calls still awaiting a matching completed result step at the end of `steps`.
 fn open_calls(steps: &[Value]) -> Vec<OpenCall> {
+    // Only the last USER_INPUT or PLANNER_RESPONSE can leave tool calls open; everything before it is cleared.
+    let start = steps
+        .iter()
+        .rposition(|s| matches!(s["type"].as_str(), Some("USER_INPUT" | "PLANNER_RESPONSE")))
+        .unwrap_or(steps.len());
     let mut open: VecDeque<OpenCall> = VecDeque::new();
-    for step in steps {
-        let idx = step["step_index"].as_u64().unwrap_or(0);
-        let ts = as_text(&step["created_at"]);
-        let since = secs(&step["created_at"]);
+    for step in &steps[start..] {
         match step["type"].as_str().unwrap_or("") {
             "USER_INPUT" => open.clear(),
             "PLANNER_RESPONSE" => {
                 open.clear();
+                let idx = step["step_index"].as_u64().unwrap_or(0);
+                let ts = as_text(&step["created_at"]);
+                let since = secs(&step["created_at"]);
                 for (i, tc) in step["tool_calls"].as_array().into_iter().flatten().enumerate() {
                     let name = as_text(&tc["name"]);
                     let input = decode_args(&tc["args"]);
@@ -1735,31 +1740,61 @@ pub fn context_used(root: Option<&Path>, sid: &str) -> i64 {
     }
     let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
     let path = transcript_path(&base, sid);
-    let Ok(file) = std::fs::File::open(&path) else {
+    let Ok(mut file) = std::fs::File::open(&path) else {
         return 0;
     };
-    let mut used = 0i64;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if line.contains("\"CHECKPOINT\"")
-            && let Ok(v) = serde_json::from_str::<Value>(&line)
-            && v["type"] == "CHECKPOINT"
-        {
-            used = 0;
-            continue;
-        }
-        if !line.contains("\"PLANNER_RESPONSE\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if v["type"] != "PLANNER_RESPONSE" {
-            continue;
-        }
-        let total = v["input_tokens"].as_i64().unwrap_or(0) + v["cache_read_tokens"].as_i64().unwrap_or(0);
-        if total > 0 {
-            used = total;
-        }
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return 0;
+    };
+    if len == 0 {
+        return 0;
     }
-    used
+    // Scan backwards from EOF in growing windows so large transcripts resolve in O(1) tail reads.
+    use std::io::Read;
+    let mut window = (64 * 1024u64).min(len);
+    let mut buf = Vec::new();
+    loop {
+        let start = len.saturating_sub(window);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return 0;
+        }
+        buf.clear();
+        if file.read_to_end(&mut buf).is_err() {
+            return 0;
+        }
+        let trusted = if start == 0 {
+            &buf[..]
+        } else {
+            match memchr::memchr(b'\n', &buf) {
+                Some(pos) => &buf[pos + 1..],
+                None => &[],
+            }
+        };
+        for line in trusted.rsplit(|&b| b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            if memchr::memmem::find(line, b"\"CHECKPOINT\"").is_some()
+                && let Ok(v) = serde_json::from_slice::<Value>(line)
+                && v["type"] == "CHECKPOINT"
+            {
+                return 0;
+            }
+            if memchr::memmem::find(line, b"\"PLANNER_RESPONSE\"").is_some()
+                && let Ok(v) = serde_json::from_slice::<Value>(line)
+                && v["type"] == "PLANNER_RESPONSE"
+            {
+                let total = v["input_tokens"].as_i64().unwrap_or(0) + v["cache_read_tokens"].as_i64().unwrap_or(0);
+                if total > 0 {
+                    return total;
+                }
+            }
+        }
+        if start == 0 {
+            return 0;
+        }
+        window = window.saturating_mul(2).min(len);
+    }
 }
 
 /// Number of `CHECKPOINT` (compaction) entries in an Antigravity transcript.

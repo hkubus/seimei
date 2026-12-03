@@ -265,18 +265,31 @@ function dateText(d) {
 // $ and the euro, pound, yen, ruble and rupee signs go in front.
 const CURRENCY = /^[$\u20ac\u00a3\u00a5\u20bd\u20b9]$/;
 
+const NUM_FMTS = new Map();
+function numFmt(short, minF, maxF) {
+  const key = `${short ? 1 : 0}:${minF}:${maxF}`;
+  let f = NUM_FMTS.get(key);
+  if (!f) {
+    f = new Intl.NumberFormat('en-US', {
+      notation: short ? 'compact' : 'standard',
+      minimumFractionDigits: minF,
+      maximumFractionDigits: maxF,
+    });
+    NUM_FMTS.set(key, f);
+  }
+  return f;
+}
+
 // 1,284, 12.9K, 0.42, $4.2M, 87%, 3.1 GiB. Compact from 1,000 up when `compact`, as on an axis.
 export function fmt(v, unit, compact = false) {
   const a = Math.abs(v);
   const short = compact && a >= 1000;
   const money = !!unit && CURRENCY.test(unit);
   const digits = short ? 1 : a >= 100 ? 0 : a >= 10 ? 1 : 2;
-  const n = new Intl.NumberFormat('en-US', {
-    notation: short ? 'compact' : 'standard',
-    // Money under 100 keeps its cents ($0.80), except on axis ticks.
-    minimumFractionDigits: money && !compact && a < 100 && v % 1 !== 0 ? 2 : 0,
-    maximumFractionDigits: money && !compact && a < 100 ? 2 : digits,
-  }).format(v);
+  // Money under 100 keeps its cents ($0.80), except on axis ticks.
+  const minF = money && !compact && a < 100 && v % 1 !== 0 ? 2 : 0;
+  const maxF = money && !compact && a < 100 ? 2 : digits;
+  const n = numFmt(short, minF, maxF).format(v);
   if (!unit) return n;
   if (money) return v < 0 ? `-${unit}${n.slice(1)}` : `${unit}${n}`;
   return unit === '%' ? `${n}%` : `${n} ${unit}`;
@@ -430,6 +443,7 @@ function frame(box, s, legend, height, width, table) {
 function interact(svg, n, back, fwd, pick, show) {
   let at = null;
   const set = (i) => {
+    if (i === at) return;
     at = i;
     show(i);
   };
@@ -457,12 +471,22 @@ function tipRow(value, name, mark, cls) {
   return row;
 }
 
+const STACK_TOTALS_CACHE = new WeakMap();
+function cachedStackTotals(s) {
+  let t = STACK_TOTALS_CACHE.get(s);
+  if (!t) {
+    t = stackTotals(s);
+    STACK_TOTALS_CACHE.set(s, t);
+  }
+  return t;
+}
+
 function seriesTip(tip, s, i) {
   const names = seriesNames(s);
   const single = s.series.length === 1;
   tip.replaceChildren(el('div', 'chart-tip-x', String(s.x[i])));
   s.series.forEach((se, si) => tip.append(tipRow(se.data[i] == null ? '–' : fmt(se.data[i], s.unit), single ? null : names[si], color(si))));
-  const total = isStacked(s) ? stackTotals(s)[i] : null;
+  const total = isStacked(s) ? cachedStackTotals(s)[i] : null;
   if (total != null) tip.append(tipRow(fmt(total, s.unit), 'total', null, 'total'));
 }
 

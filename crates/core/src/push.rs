@@ -249,24 +249,29 @@ pub struct Apns {
     pub sandbox: String,
     /// (team and key id, the JWT, when it was made).
     jwt: Mutex<(String, String, f64)>,
-    http: reqwest::Client,
+    http: std::sync::OnceLock<reqwest::Client>,
 }
 
 impl Apns {
     pub fn new(dir: PathBuf) -> Apns {
-        // APNs speaks only HTTP/2: TLS offers just h2 by ALPN, and a plain-http test server gets it by prior knowledge.
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .http2_prior_knowledge()
-            .build()
-            .expect("an HTTP client");
         Apns {
             dir,
             base: "https://api.push.apple.com".into(),
             sandbox: "https://api.sandbox.push.apple.com".into(),
             jwt: Mutex::new((String::new(), String::new(), 0.0)),
-            http,
+            http: std::sync::OnceLock::new(),
         }
+    }
+
+    fn client(&self) -> &reqwest::Client {
+        self.http.get_or_init(|| {
+            // APNs speaks only HTTP/2: TLS offers just h2 by ALPN, and a plain-http test server gets it by prior knowledge.
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .http2_prior_knowledge()
+                .build()
+                .expect("an HTTP client")
+        })
     }
 
     /// False until both files are there: iPhones get nothing then.
@@ -311,7 +316,7 @@ impl Apns {
             };
             let base = if rec["sandbox"] == true { &self.sandbox } else { &self.base };
             let r = self
-                .http
+                .client()
                 .post(format!("{base}/3/device/{}", rec["apns"].as_str().unwrap_or("")))
                 .header("authorization", format!("bearer {jwt}"))
                 .header("apns-topic", field("topic")?)
@@ -379,6 +384,7 @@ pub struct WebPush {
     /// VAPID's sub: who to tell if the sends misbehave (the server's own address).
     contact: String,
     key: Mutex<Option<EcKey<Private>>>,
+    pub_key: std::sync::OnceLock<String>,
     jwts: Mutex<HashMap<String, (String, f64)>>,
 }
 
@@ -389,7 +395,13 @@ impl WebPush {
         } else {
             "mailto:seimei@localhost".into()
         };
-        WebPush { key_path, contact, key: Mutex::new(None), jwts: Mutex::new(HashMap::new()) }
+        WebPush {
+            key_path,
+            contact,
+            key: Mutex::new(None),
+            pub_key: std::sync::OnceLock::new(),
+            jwts: Mutex::new(HashMap::new()),
+        }
     }
 
     /// The VAPID key, made and saved (0600) on first use. A file that does not parse is kept as .bad, so the new key outlives a restart.
@@ -423,7 +435,7 @@ impl WebPush {
 
     /// The VAPID public key, as the app hands it to its push app when registering.
     pub fn public(&self) -> String {
-        b64url(&point(&self.key()))
+        self.pub_key.get_or_init(|| b64url(&point(&self.key()))).clone()
     }
 
     fn jwt(&self, audience: &str) -> String {
@@ -1151,23 +1163,30 @@ impl Push {
                 this.ntfy.send(&ntfy_data, &this.brand).await;
             });
         }
+        // Send to all devices concurrently so one unreachable endpoint does not stall others.
+        let mut futs = Vec::with_capacity(phones.len());
         for (dev, rec) in phones {
             // A browser shows every push it gets: taking one back would show an empty one.
             if !self.can_send(&rec) || (dev.starts_with("b:") && data.contains_key("cancel")) {
                 continue;
             }
-            let out = match Self::way(&rec) {
-                "fcm" => self.fcm.send(rec.as_str().unwrap_or(""), &data, ttl).await,
-                "up" => self.webpush.send(&rec, &data, ttl).await,
-                "apns" => self.apns.send(&rec, &data, ttl).await,
-                _ => self.stream.send(&dev, &data, ttl),
-            };
-            if out == "gone"
-                && let Some(auth) = &self.auth
-            {
-                auth.set_push(&dev, None);
-            }
+            let this = &self;
+            let data = &data;
+            futs.push(async move {
+                let out = match Self::way(&rec) {
+                    "fcm" => this.fcm.send(rec.as_str().unwrap_or(""), data, ttl).await,
+                    "up" => this.webpush.send(&rec, data, ttl).await,
+                    "apns" => this.apns.send(&rec, data, ttl).await,
+                    _ => this.stream.send(&dev, data, ttl),
+                };
+                if out == "gone"
+                    && let Some(auth) = &this.auth
+                {
+                    auth.set_push(&dev, None);
+                }
+            });
         }
+        futures_util::future::join_all(futs).await;
     }
 
     fn fire(self: &Arc<Self>, data: Value, ttl: u64, only: Only) -> usize {

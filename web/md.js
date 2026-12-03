@@ -115,7 +115,21 @@ const startsBlock = (lines, i, live) =>
   FENCE.test(lines[i]) || /^#{1,6}\s/.test(lines[i]) || lines[i].startsWith('>') ||
   ITEM.test(lines[i]) || RULE.test(lines[i]) || isTable(lines, i) || !!display(lines, i, live);
 // Only blank lines from i on: a block that reaches here is still streaming in a [live] reply.
-const atEnd = (lines, i) => lines.slice(i).every((l) => !l.trim());
+function atEnd(lines, i) {
+  for (let j = i; j < lines.length; j++) if (lines[j].trim()) return false;
+  return true;
+}
+
+// Strip up to [max] leading whitespace characters without compiling a RegExp per line.
+function stripIndent(l, max) {
+  let k = 0;
+  while (k < max && k < l.length) {
+    const c = l.charCodeAt(k);
+    if (c === 32 || c === 9) k++;
+    else break;
+  }
+  return k ? l.slice(k) : l;
+}
 
 // Display maths from line i: $$ or \[ starting the line and its closing ending it, there or on a later line with no blank one between.
 // Unclosed at the end, it is maths still streaming in a [live] reply, and text in a finished one.
@@ -172,7 +186,7 @@ function list(lines, i, live) {
       const next = lines[i + 1];
       if (next === undefined || !(indent(next) > base || sameList(next))) break;
     } else if (indent(l) > base && items.length) {
-      items[items.length - 1].push(l.replace(new RegExp(`^\\s{0,${base + 4}}`), ''));
+      items[items.length - 1].push(stripIndent(l, base + 4));
     } else {
       break;
     }
@@ -186,10 +200,18 @@ function list(lines, i, live) {
   return [`<${tag}${start > 1 ? ` start="${start}"` : ''}>${lis.join('')}</${tag}>`, i];
 }
 
-// [live] is a reply still streaming.
-export function md(src, live = false) {
-  const lines = src.replace(/\r\n?/g, '\n').split('\n');
-  const out = [];
+// Top-level blocks with their character end offsets in normalized `src`, so streaming replies can freeze completed blocks.
+export function mdBlocks(src, live = false) {
+  const norm = src.replace(/\r\n?/g, '\n');
+  const lines = norm.split('\n');
+  const ends = new Int32Array(lines.length);
+  let pos = 0;
+  for (let k = 0; k < lines.length; k++) {
+    pos += lines[k].length;
+    ends[k] = pos;
+    pos += 1;
+  }
+  const blocks = [];
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
@@ -200,40 +222,61 @@ export function md(src, live = false) {
       const body = [];
       for (i++; i < lines.length && !lines[i].trim().startsWith(m[1]); i++) body.push(lines[i]);
       const open = live && i >= lines.length;
+      const lastLine = Math.min(i, lines.length - 1);
       i++;
       const text = body.join('\n');
-      if (m[2] === 'chart') out.push(chart(text, open));
-      else if (m[2] === 'math' && text.trim()) out.push(texBlock(text));
-      else out.push(`<pre><code>${esc(text)}</code></pre>`);
+      let html;
+      if (m[2] === 'chart') html = chart(text, open);
+      else if (m[2] === 'math' && text.trim()) html = texBlock(text);
+      else html = `<pre><code>${esc(text)}</code></pre>`;
+      blocks.push({ html, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
     } else if ((d = display(lines, i, live))) {
-      out.push(texBlock(d.tex));
       i = d.end + 1;
+      blocks.push({ html: texBlock(d.tex), endChar: ends[d.end] + (i < lines.length ? 1 : 0), isList: false });
     } else if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
       const level = Math.min(m[1].length + 2, 6);
-      out.push(`<h${level}>${inline(m[2])}</h${level}>`);
+      const lastLine = i;
       i++;
+      blocks.push({ html: `<h${level}>${inline(m[2])}</h${level}>`, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
     } else if (RULE.test(line)) {
-      out.push('<hr>');
+      const lastLine = i;
       i++;
+      blocks.push({ html: '<hr>', endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
     } else if (line.startsWith('>')) {
       const body = [];
       while (i < lines.length && lines[i].startsWith('>')) body.push(lines[i++].replace(/^>\s?/, ''));
-      out.push(`<blockquote>${md(body.join('\n'), live && atEnd(lines, i))}</blockquote>`);
+      const lastLine = i - 1;
+      blocks.push({ html: `<blockquote>${md(body.join('\n'), live && atEnd(lines, i))}</blockquote>`, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
     } else if (isTable(lines, i)) {
       const head = cells(lines[i]);
       const rows = [];
       for (i += 2; i < lines.length && lines[i].includes('|') && lines[i].trim(); i++) rows.push(cells(lines[i]));
+      const lastLine = i - 1;
       const tr = (cs, t) => `<tr>${cs.map((c) => `<${t}>${c}</${t}>`).join('')}</tr>`;
-      out.push(`<div class="table"><table><thead>${tr(head, 'th')}</thead><tbody>${rows.map((r) => tr(r, 'td')).join('')}</tbody></table></div>`);
+      blocks.push({
+        html: `<div class="table"><table><thead>${tr(head, 'th')}</thead><tbody>${rows.map((r) => tr(r, 'td')).join('')}</tbody></table></div>`,
+        endChar: ends[lastLine] + (i < lines.length ? 1 : 0),
+        isList: false,
+      });
     } else if (ITEM.test(line)) {
       const [html, next] = list(lines, i, live);
-      out.push(html);
       i = next;
+      const lastLine = i - 1;
+      blocks.push({ html, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: true });
     } else {
       const para = [line];
       for (i++; i < lines.length && lines[i].trim() && !startsBlock(lines, i, live); i++) para.push(lines[i]);
-      out.push(`<p>${para.map(inline).join('<br>')}</p>`);
+      const lastLine = i - 1;
+      blocks.push({ html: `<p>${para.map(inline).join('<br>')}</p>`, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
     }
   }
-  return out.join('');
+  return { norm, blocks };
+}
+
+// [live] is a reply still streaming.
+export function md(src, live = false) {
+  const { blocks } = mdBlocks(src, live);
+  let out = '';
+  for (let i = 0; i < blocks.length; i++) out += blocks[i].html;
+  return out;
 }
