@@ -1403,11 +1403,7 @@ function build(kind, id, row) {
   file.addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
   input.addEventListener('input', () => { autosize(); sendState(); });
   input.addEventListener('paste', (e) => {
-    const fs = [...(e.clipboardData?.files || [])];
-    if (fs.length) {
-      e.preventDefault();
-      addFiles(fs);
-    }
+    if (pasteFiles(e.clipboardData?.files)) e.preventDefault();
   });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && finePointer) {
@@ -1544,6 +1540,18 @@ export function openDraft(quote = null) {
   shown(false);
   requestAnimationFrame(() => P?.input.focus());
 }
+function pasteFiles(files) {
+  const fs = [...(files || [])];
+  if (!fs.length) return false;
+  addFiles(fs);
+  return true;
+}
+
+export function activePageComposer() {
+  if (!P || sp.hidden || closing !== null || !P.input?.isConnected || P.input.disabled) return null;
+  return { el: P.input, pasteFiles };
+}
+
 export const pageOpen = () => P !== null;
 
 export function closePage() {

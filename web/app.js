@@ -1,7 +1,8 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
 import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, snack, say } from './util.js';
-import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
-import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
+import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, mainComposer } from './chat.js';
+import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft, activePageComposer } from './agents.js';
+import { initAutofocus } from './autofocus.js';
 import { setThreads, showThreads, renderThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
 import { showWatches, showFiles, loadWatches } from './pages.js';
 import { showSearch } from './search.js';
@@ -141,6 +142,20 @@ document.addEventListener('keydown', (e) => {
   if (viewing()) closeView();
   else if (sheetOpen()) closeSheet();
   else if (drawerOpen()) closeDrawer();
+});
+
+// Unfocused printable typing and paste go straight into whichever composer is on screen.
+initAutofocus({
+  hasOverlay: () => viewing() || sheetOpen() || !$('sheet-wrap').hidden || drawerOpen()
+    || [...document.querySelectorAll('[aria-modal="true"]')].some((n) => !n.closest('[hidden]')),
+  activeComposer: () => {
+    if (pageOpen()) return activePageComposer();
+    if (S.tab !== 'chat' || S.lane === 'k' || S.onCall || document.body.classList.contains('offline')) return null;
+    const lane = S.lane === 't' ? $('traj') : $('thread');
+    // Never redirect typing or paste away from an unsettled secret card into the chat.
+    if (lane?.querySelector('.wcard.approval.secret:not(.settled)')) return null;
+    return mainComposer();
+  },
 });
 
 // ---------- header and drawer ----------

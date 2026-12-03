@@ -1993,13 +1993,17 @@ $('file').addEventListener('change', (e) => {
   addFiles([...e.target.files]);
   e.target.value = '';
 });
+function pasteFiles(files) {
+  const imgs = [...(files || [])].filter((f) => f.type.startsWith('image/'));
+  if (!imgs.length) return false;
+  addFiles(imgs);
+  return true;
+}
 input.addEventListener('paste', (e) => {
-  const imgs = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
-  if (imgs.length) {
-    e.preventDefault();
-    addFiles(imgs);
-  }
+  if (pasteFiles(e.clipboardData?.files)) e.preventDefault();
 });
+
+export const mainComposer = () => ({ el: input, pasteFiles });
 $('composer').addEventListener('dragover', (e) => e.preventDefault());
 $('composer').addEventListener('drop', (e) => {
   e.preventDefault();
