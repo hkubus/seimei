@@ -3,14 +3,44 @@ import SeimeiKit
 import SwiftUI
 import UIKit
 
+private final class MarkdownBlocksBox: NSObject {
+    let blocks: [MarkdownBlock]
+    init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
+}
+
+private enum MarkdownBlockCache {
+    static let cache: NSCache<NSString, MarkdownBlocksBox> = {
+        let c = NSCache<NSString, MarkdownBlocksBox>()
+        c.countLimit = 256
+        return c
+    }()
+
+    static func blocks(for text: String, live: Bool) -> [MarkdownBlock] {
+        if live {
+            return MarkdownParser.parse(text, live: true)
+        }
+        let key = text as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit.blocks
+        }
+        let parsed = MarkdownParser.parse(text, live: false)
+        cache.setObject(MarkdownBlocksBox(parsed), forKey: key)
+        return parsed
+    }
+}
+
 /// Native SwiftUI Markdown renderer matching Android's Markdown + Charts + Math rendering.
-struct MarkdownView: View {
+struct MarkdownView: View, Equatable {
     let text: String
     var live: Bool = false
     @Environment(\.tokens) private var t
 
+    static func == (lhs: MarkdownView, rhs: MarkdownView) -> Bool {
+        lhs.text == rhs.text && lhs.live == rhs.live
+    }
+
     private var blocks: [MarkdownBlock] {
-        MarkdownParser.parse(text, live: live)
+        MarkdownBlockCache.blocks(for: text, live: live)
     }
 
     var body: some View {
@@ -77,7 +107,7 @@ private struct MarkdownBlockView: View {
 
     private func mathBlockView(_ raw: String) -> some View {
         HorizontalScrollBox {
-            Text(MarkdownParser.prettifyTex(raw))
+            Text(raw)
                 .font(.system(size: 15, design: .serif))
                 .foregroundStyle(t.text)
                 .padding(.horizontal, 14)
@@ -643,6 +673,9 @@ private struct MatrixChartBody: View {
     @Environment(\.tokens) private var t
 
     var body: some View {
+        let bestPerCol = data.columns.enumerated().map { cIdx, col in
+            bestRow(col: cIdx, lower: col.lowerIsBetter)
+        }
         HorizontalScrollBox {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
@@ -662,9 +695,9 @@ private struct MatrixChartBody: View {
                             .lineLimit(1)
                             .frame(width: 96, alignment: .leading)
                         let vals = rIdx < data.values.count ? data.values[rIdx] : []
-                        ForEach(Array(data.columns.enumerated()), id: \.offset) { cIdx, col in
+                        ForEach(Array(data.columns.enumerated()), id: \.offset) { cIdx, _ in
                             let val = cIdx < vals.count ? vals[cIdx] : nil
-                            let isBest = bestRow(col: cIdx, lower: col.lowerIsBetter) == rIdx
+                            let isBest = bestPerCol[cIdx] == rIdx
                             Text(val.map(formatNum) ?? "-")
                                 .font(.system(size: 12, weight: isBest ? .semibold : .regular).monospacedDigit())
                                 .foregroundStyle(isBest ? t.onPrimaryContainer : t.text2)

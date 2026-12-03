@@ -1,5 +1,6 @@
 import Foundation
 import LocalAuthentication
+import Network
 import Observation
 import SeimeiKit
 import SwiftUI
@@ -109,7 +110,6 @@ final class Model {
     var chatLane: String = "c" {
         didSet {
             if chatLane == "c" && destination == .chat && navPath.isEmpty { unreadChat = 0 }
-            if chatLane == "k" { Task { await refreshTasks() } }
         }
     }
     var navPath: [DetailRoute] = [] {
@@ -170,7 +170,7 @@ final class Model {
     var gotoItemKey: String?
     var flashingItemKey: String?
     var chatDraft: String {
-        didSet { UserDefaults.standard.set(chatDraft, forKey: "chatDraft") }
+        didSet { scheduleDraftSave() }
     }
     var chatAttachedImages: [Data] = []
     var chatAttachedFiles: [(name: String, data: Data)] = []
@@ -212,30 +212,43 @@ final class Model {
     private(set) var searching = false
     private(set) var pushTestStatus: String?
 
-    // Internal stream, cache & log state
-    private var device: String?
-    private var pendingPushToken: Data?
-    private var pendingAnswers: [Answer] = []
-    private var away: Date? = .distantPast
-    private let http = URLSession(configuration: .ephemeral)
-    private let imageCache = NSCache<NSString, UIImage>()
-    private var streamTask: Task<Void, Never>?
-    private var awayGraceTask: Task<Void, Never>?
-    private var seenTask: Task<Void, Never>?
-    private var searchTask: Task<Void, Never>?
-    private var sessionPollTask: Task<Void, Never>?
-    private var searchSeq = 0
-    private var detailGen = 0
-    private var rawEvents: [[String: Any]] = []
-    private var lastEventId: Int64 = 0
-    private var firstEventId: Int64 = 0
-    private var chatLog = ChatLog(lane: "c", compactTurns: true)
-    private var trajLog = ChatLog(lane: "t")
-    private var asks = AsksTracker()
-    private var detailLog = ChatLog(lane: "c")
-    private var detailRawEvents: [[String: Any]] = []
-    private var detailLastEventId: Int64 = 0
-    private var detailGapAt: Int64 = 0
+    // Internal stream, cache & log state (non-UI, excluded from @Observable tracking).
+    @ObservationIgnored private var device: String?
+    @ObservationIgnored private var pendingPushToken: Data?
+    @ObservationIgnored private var pendingAnswers: [Answer] = []
+    @ObservationIgnored private var away: Date? = .distantPast
+    @ObservationIgnored private let http = URLSession(configuration: .ephemeral)
+    @ObservationIgnored private let imageCache = NSCache<NSString, UIImage>()
+    @ObservationIgnored private let thumbCache = NSCache<NSString, UIImage>()
+    @ObservationIgnored private let pathMonitor = NWPathMonitor()
+    @ObservationIgnored private var networkAvailable = true
+    @ObservationIgnored private var networkWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var awayGraceTask: Task<Void, Never>?
+    @ObservationIgnored private var seenTask: Task<Void, Never>?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var sessionPollTask: Task<Void, Never>?
+    @ObservationIgnored private var sessionRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var deltaFlushTask: Task<Void, Never>?
+    @ObservationIgnored private var draftSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var presenceTask: Task<Void, Never>?
+    @ObservationIgnored private var presenceBgTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var lastPresenceKey: String?
+    @ObservationIgnored private var watchesFetchedAt: Date = .distantPast
+    @ObservationIgnored private var pendingDeltas: [String: (text: String, lane: String, re: Int64)] = [:]
+    @ObservationIgnored private var searchSeq = 0
+    @ObservationIgnored private var detailGen = 0
+    @ObservationIgnored private var rawEvents: [[String: Any]] = []
+    @ObservationIgnored private var lastEventId: Int64 = 0
+    @ObservationIgnored private var firstEventId: Int64 = 0
+    @ObservationIgnored private var chatLog = ChatLog(lane: "c", compactTurns: true)
+    @ObservationIgnored private var trajLog = ChatLog(lane: "t")
+    @ObservationIgnored private var asks = AsksTracker()
+    @ObservationIgnored private var detailLog = ChatLog(lane: "c")
+    @ObservationIgnored private var detailRawEvents: [[String: Any]] = []
+    @ObservationIgnored private var detailIndexById: [Int64: Int] = [:]
+    @ObservationIgnored private var detailLastEventId: Int64 = 0
+    @ObservationIgnored private var detailGapAt: Int64 = 0
 
     private init() {
         let defaults = UserDefaults.standard
@@ -251,7 +264,50 @@ final class Model {
         chatDraft = defaults.string(forKey: "chatDraft") ?? ""
         imageCache.countLimit = 64
         imageCache.totalCostLimit = 64 * 1024 * 1024
+        thumbCache.countLimit = 32
         phase = device == nil ? .unpaired : .locked
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let available = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                self?.updateNetworkAvailability(available)
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "seimei.net", qos: .utility))
+    }
+
+    private func updateNetworkAvailability(_ available: Bool) {
+        networkAvailable = available
+        if available {
+            let waiters = networkWaiters
+            networkWaiters.removeAll()
+            for w in waiters { w.resume() }
+        }
+    }
+
+    private func waitForNetwork() async {
+        guard !networkAvailable else { return }
+        await withCheckedContinuation { cont in
+            if networkAvailable {
+                cont.resume()
+            } else {
+                networkWaiters.append(cont)
+            }
+        }
+    }
+
+    private func scheduleDraftSave() {
+        draftSaveTask?.cancel()
+        draftSaveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            UserDefaults.standard.set(self.chatDraft, forKey: "chatDraft")
+        }
+    }
+
+    private func flushDraftSave() {
+        draftSaveTask?.cancel()
+        draftSaveTask = nil
+        UserDefaults.standard.set(chatDraft, forKey: "chatDraft")
     }
 
     static var canFaceID: Bool {
@@ -321,24 +377,32 @@ final class Model {
 
     func scene(_ scene: ScenePhase) {
         switch scene {
+        case .inactive:
+            flushDraftSave()
+            sessionPollTask?.cancel()
+            sessionPollTask = nil
         case .background:
             away = Date()
+            flushDraftSave()
             stopStream()
-            sendPresence(focused: false)
+            sendPresence(focused: false, immediate: true)
         case .active:
             UNUserNotificationCenter.current().removeAllDeliveredNotifications()
-            guard away != nil else { return }
-            lockIfStale()
-            away = nil
-            if phase == .locked {
-                unlock()
-            } else if phase == .open {
-                startStream()
-                if detailKind == "session", let pid = detailId {
-                    startSessionPolling(pid: pid, gen: detailGen)
+            if away != nil {
+                lockIfStale()
+                away = nil
+                if phase == .locked {
+                    unlock()
+                } else if phase == .open {
+                    startStream()
+                    if detailKind == "session", let pid = detailId {
+                        startSessionPolling(pid: pid, gen: detailGen)
+                    }
                 }
+            } else if phase == .open, detailKind == "session", let pid = detailId, sessionPollTask == nil {
+                startSessionPolling(pid: pid, gen: detailGen)
             }
-        default:
+        @unknown default:
             break
         }
     }
@@ -722,11 +786,18 @@ final class Model {
         stopStream()
         scheduleAwayGrace()
         streamTask = Task { [weak self] in
-            var backoff: UInt64 = 1
+            var backoff: Double = 1
             while !Task.isCancelled {
                 guard let self else { return }
+                await self.waitForNetwork()
+                guard !Task.isCancelled else { return }
+                let openedAt = Date()
+                var didOpen = false
                 do {
-                    try await self.loadHistory()
+                    // Only download full history on cold start; subsequent reconnects resume incrementally via ?after=.
+                    if self.lastEventId == 0 {
+                        try await self.loadHistory()
+                    }
                     let after = self.lastEventId
                     let currentApi = self.api
                     try await currentApi.stream(
@@ -737,10 +808,8 @@ final class Model {
                                 self.awayGraceTask?.cancel()
                                 self.awaySince = nil
                                 self.online = true
-                                self.sendPresence(focused: true)
+                                self.sendPresence(focused: true, immediate: true)
                             }
-                            await self?.refreshTasks()
-                            await self?.refreshWatches()
                             if await self?.detailId != nil {
                                 await self?.refreshDetail(reset: false)
                             }
@@ -751,7 +820,7 @@ final class Model {
                             }
                         }
                     )
-                    backoff = 1
+                    didOpen = true
                 } catch ApiError.unauthorized {
                     self.lock()
                     return
@@ -762,13 +831,17 @@ final class Model {
                     if self.awaySince == nil {
                         self.scheduleAwayGrace()
                     }
-                    do {
-                        try await Task.sleep(nanoseconds: backoff * 1_000_000_000)
-                    } catch {
-                        return
-                    }
-                    backoff = min(backoff * 2, 10)
                 }
+                if didOpen && Date().timeIntervalSince(openedAt) > 10 {
+                    backoff = 1
+                }
+                let jittered = backoff * Double.random(in: 0.8...1.2)
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(jittered * 1_000_000_000))
+                } catch {
+                    return
+                }
+                backoff = min(backoff * 2, 60)
             }
         }
     }
@@ -789,6 +862,15 @@ final class Model {
         awayGraceTask = nil
         sessionPollTask?.cancel()
         sessionPollTask = nil
+        sessionRefreshTask?.cancel()
+        sessionRefreshTask = nil
+        deltaFlushTask?.cancel()
+        deltaFlushTask = nil
+        pendingDeltas.removeAll()
+        searchTask?.cancel()
+        searchTask = nil
+        presenceTask?.cancel()
+        presenceTask = nil
         online = false
     }
 
@@ -856,39 +938,77 @@ final class Model {
     }
 
     private func publishLogs() {
-        chatItems = chatLog.items
-        trajectoryItems = trajLog.items
-        waitingApprovals = chatLog.waitingApprovals
+        let nextChat = chatLog.items
+        if chatItems != nextChat { chatItems = nextChat }
+        let nextTraj = trajLog.items
+        if trajectoryItems != nextTraj { trajectoryItems = nextTraj }
+        let nextWaiting = chatLog.waitingApprovals
+        if waitingApprovals != nextWaiting { waitingApprovals = nextWaiting }
+    }
+
+    private func flushPendingDeltas() {
+        deltaFlushTask?.cancel()
+        deltaFlushTask = nil
+        guard !pendingDeltas.isEmpty else { return }
+        let batch = pendingDeltas
+        pendingDeltas.removeAll()
+        var next = liveStreams
+        for (streamKey, entry) in batch {
+            if let idx = next.firstIndex(where: { $0.id == streamKey }) {
+                next[idx].text += entry.text
+            } else {
+                next.append(LiveStream(id: streamKey, text: entry.text, lane: entry.lane, re: entry.re))
+            }
+        }
+        liveStreams = next
     }
 
     private func applyState(_ st: [String: Any]) {
         let wasBusy = dispatcherBusy
-        dispatcherConnected = (st["connected"] as? Bool) ?? false
-        dispatcherBusy = (st["busy"] as? Bool) ?? false
-        quickBusy = max(0, Int(jsonInt64(st, "quick_busy")))
-        queuedCount = max(0, Int(jsonInt64(st, "queued")))
-        turnStarted = jsonDouble(st, "turn_started")
-        turnSteps = max(0, Int(jsonInt64(st, "turn_steps")))
-        turnDoing = jsonStr(st, "turn_doing")
-        harness = jsonStr(st, "harness")
+        let nextConnected = (st["connected"] as? Bool) ?? false
+        let nextBusy = (st["busy"] as? Bool) ?? false
+        let nextQuick = max(0, Int(jsonInt64(st, "quick_busy")))
+        let nextQueued = max(0, Int(jsonInt64(st, "queued")))
+        let nextStarted = jsonDouble(st, "turn_started")
+        let nextSteps = max(0, Int(jsonInt64(st, "turn_steps")))
+        let nextDoing = jsonStr(st, "turn_doing")
+        let nextHarness = jsonStr(st, "harness")
+        if dispatcherConnected != nextConnected { dispatcherConnected = nextConnected }
+        if dispatcherBusy != nextBusy { dispatcherBusy = nextBusy }
+        if quickBusy != nextQuick { quickBusy = nextQuick }
+        if queuedCount != nextQueued { queuedCount = nextQueued }
+        if turnStarted != nextStarted { turnStarted = nextStarted }
+        if turnSteps != nextSteps { turnSteps = nextSteps }
+        if turnDoing != nextDoing { turnDoing = nextDoing }
+        if harness != nextHarness { harness = nextHarness }
         if !dispatcherBusy {
-            liveStreams.removeAll { $0.id == "main" }
-            sendMode = "parallel"
+            pendingDeltas.removeValue(forKey: "main")
+            if liveStreams.contains(where: { $0.id == "main" }) {
+                liveStreams.removeAll { $0.id == "main" }
+            }
+            if sendMode != "parallel" { sendMode = "parallel" }
             if wasBusy {
                 chatLog.compactLegacy(includeLast: true)
                 publishLogs()
             }
         }
         if quickBusy == 0 {
-            liveStreams.removeAll { $0.id.hasPrefix("q:") }
+            for k in pendingDeltas.keys where k.hasPrefix("q:") {
+                pendingDeltas.removeValue(forKey: k)
+            }
+            if liveStreams.contains(where: { $0.id.hasPrefix("q:") }) {
+                liveStreams.removeAll { $0.id.hasPrefix("q:") }
+            }
         }
     }
 
     private func applyThreads(_ obj: [String: Any]) {
         let list = (obj["list"] as? [[String: Any]]) ?? (obj["threads"] as? [[String: Any]]) ?? []
-        threads = list.compactMap(ThreadInfo.init)
+        let next = list.compactMap(ThreadInfo.init)
+        if threads != next { threads = next }
         if let n = (obj["archived"] as? NSNumber)?.intValue {
-            threadsArchived = max(0, n)
+            let clamped = max(0, n)
+            if threadsArchived != clamped { threadsArchived = clamped }
         }
     }
 
@@ -903,15 +1023,20 @@ final class Model {
                 let turnId = jsonInt64(ev, "turn_id")
                 let reId = jsonInt64(ev, "re")
                 let streamKey = isQuick ? "q:\(turnId > 0 ? turnId : reId)" : "main"
-                liveStreams.removeAll { $0.id == streamKey }
+                pendingDeltas.removeValue(forKey: streamKey)
+                if liveStreams.contains(where: { $0.id == streamKey }) {
+                    liveStreams.removeAll { $0.id == streamKey }
+                }
             }
             if type == "user" {
                 let cid = jsonStr(ev, "cid")
-                if !cid.isEmpty { pendingMessages.removeAll { $0.id == cid } }
+                if !cid.isEmpty && pendingMessages.contains(where: { $0.id == cid }) {
+                    pendingMessages.removeAll { $0.id == cid }
+                }
             }
             if type == "approval_done" {
                 let aid = jsonStr(ev, "aid")
-                decidingAids.remove(aid)
+                if decidingAids.contains(aid) { decidingAids.remove(aid) }
                 if !aid.isEmpty {
                     UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [aid])
                 }
@@ -933,34 +1058,79 @@ final class Model {
             let streamKey = rawStream.isEmpty ? "main" : rawStream
             let deltaLane = jsonStr(ev, "lane") == "t" ? "t" : "c"
             let chunk = jsonStr(ev, "text")
-            if let idx = liveStreams.firstIndex(where: { $0.id == streamKey }) {
-                liveStreams[idx].text += chunk
+            if var existing = pendingDeltas[streamKey] {
+                existing.text += chunk
+                pendingDeltas[streamKey] = existing
             } else {
-                liveStreams.append(LiveStream(id: streamKey, text: chunk, lane: deltaLane, re: jsonInt64(ev, "re")))
+                pendingDeltas[streamKey] = (text: chunk, lane: deltaLane, re: jsonInt64(ev, "re"))
+            }
+            // Coalesce high-frequency token deltas to ~15 Hz so Markdown/SwiftUI does not re-render per token.
+            if deltaFlushTask == nil {
+                deltaFlushTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 66_000_000)
+                    guard let self, !Task.isCancelled else { return }
+                    self.flushPendingDeltas()
+                }
             }
         case "workers":
             if let list = ev["list"] as? [[String: Any]] {
-                workers = list.compactMap(WorkerInfo.init)
+                let next = list.compactMap(WorkerInfo.init)
+                if workers != next { workers = next }
             }
         case "sessions":
             if let list = (ev["list"] as? [[String: Any]]) ?? (ev["sessions"] as? [[String: Any]]) {
-                sessions = list.compactMap(SessionInfo.init)
+                let next = list.compactMap(SessionInfo.init)
+                if sessions != next { sessions = next }
             }
         case "w":
             handleWorkerEvent(ev)
         case "s":
             if detailKind == "session", let pidStr = detailId, jsonStr(ev, "pid") == pidStr || "\(jsonInt64(ev, "pid"))" == pidStr {
-                Task { await refreshDetail(reset: false) }
+                scheduleSessionRefresh()
             }
         case "threads":
             applyThreads(ev)
         case "tasks":
-            taskBoard = TaskBoard(json: ev)
+            let next = TaskBoard(json: ev)
+            if taskBoard != next { taskBoard = next }
         case "usage":
             usageJSON = ev
         default:
             break
         }
+    }
+
+    private func scheduleSessionRefresh() {
+        guard sessionRefreshTask == nil else { return }
+        sessionRefreshTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.sessionRefreshTask = nil
+            await self.refreshDetail(reset: false)
+        }
+    }
+
+    /// Returns a cached downsampled thumbnail for local photo attachment Data so SwiftUI body never decodes multi-MB JPEGs repeatedly.
+    func thumbnailImage(for data: Data) -> UIImage? {
+        let head = data.prefix(16).base64EncodedString()
+        let key = "\(data.count):\(head)" as NSString
+        if let cached = thumbCache.object(forKey: key) {
+            return cached
+        }
+        guard let full = UIImage(data: data) else { return nil }
+        let maxSide: CGFloat = 160
+        let scale = min(1.0, maxSide / max(full.size.width, full.size.height, 1))
+        let thumb: UIImage
+        if scale < 1.0 {
+            let sz = CGSize(width: (full.size.width * scale).rounded(), height: (full.size.height * scale).rounded())
+            thumb = UIGraphicsImageRenderer(size: sz).image { _ in
+                full.draw(in: CGRect(origin: .zero, size: sz))
+            }
+        } else {
+            thumb = full
+        }
+        thumbCache.setObject(thumb, forKey: key)
+        return thumb
     }
 
     // MARK: - Image Cache & File Downloads
@@ -1105,6 +1275,7 @@ final class Model {
         detailLoadGeneration = 0
         detailPending = []
         detailRawEvents = []
+        detailIndexById = [:]
         detailLastEventId = 0
         detailGapAt = 0
         detailReach = nil
@@ -1114,14 +1285,17 @@ final class Model {
         detailLiveLines = []
         detailMetrics = nil
         detailLoading = false
+        sessionRefreshTask?.cancel()
+        sessionRefreshTask = nil
     }
 
     private func startSessionPolling(pid: String, gen: Int) {
         sessionPollTask?.cancel()
         sessionPollTask = Task { [weak self] in
             while !Task.isCancelled {
+                // SSE "s" events poke refresh immediately; this timer is only a low-frequency safety net.
                 let isWorking = self?.sessions.first(where: { String($0.pid) == pid })?.uiState == "work"
-                let interval: UInt64 = isWorking ? 4_000_000_000 : 15_000_000_000
+                let interval: UInt64 = isWorking ? 12_000_000_000 : 45_000_000_000
                 do {
                     try await Task.sleep(nanoseconds: interval)
                 } catch {
@@ -1180,7 +1354,8 @@ final class Model {
         }
         let evs = (r["events"] as? [[String: Any]]) ?? []
         let serverReset = (r["reset"] as? Bool) ?? false
-        applyDetailEvents(evs, reset: reset || serverReset || kind == "session")
+        let initialSessionReset = kind == "session" && detailRawEvents.isEmpty
+        applyDetailEvents(evs, reset: reset || serverReset || initialSessionReset)
         if kind == "thread" && detailLastEventId > 0 {
             scheduleMarkThreadSeen(id: id, last: detailLastEventId)
         }
@@ -1229,7 +1404,10 @@ final class Model {
                     let fid = jsonStr(res, "id")
                     if !fid.isEmpty { uploadedIds.append(fid) }
                 }
-                let encodedImages: [[String: String]] = pending.imageData.compactMap { encodePhotoPayload($0) }
+                let rawImages = pending.imageData
+                let encodedImages: [[String: String]] = await Task.detached(priority: .userInitiated) {
+                    rawImages.compactMap { Model.encodePhotoPayload($0) }
+                }.value
                 var body: [String: Any] = ["text": pending.text]
                 if !encodedImages.isEmpty { body["images"] = encodedImages }
                 if !uploadedIds.isEmpty { body["files"] = uploadedIds }
@@ -1376,7 +1554,10 @@ final class Model {
             do {
                 _ = try await api.post("api/threads/\(Api.escape(id))/\(action)")
                 await refreshThreads(includeArchived: true)
-                await refreshThreads(includeArchived: false)
+                if let all = allThreads {
+                    let open = all.filter { !$0.archived }
+                    if threads != open { threads = open }
+                }
                 showToast(archived ? "Archived" : "Unarchived", actionLabel: "Undo") { [weak self] in
                     self?.setThreadArchived(id: id, archived: !archived)
                 }
@@ -1444,32 +1625,30 @@ final class Model {
     private func applyDetailEvents(_ evs: [[String: Any]], reset: Bool) {
         if reset {
             detailRawEvents = evs
+            detailIndexById = [:]
             detailLastEventId = 0
             detailGapAt = 0
             detailLog = ChatLog(lane: "c")
-            for e in evs {
+            for (idx, e) in evs.enumerated() {
                 let eid = jsonInt64(e, "id")
+                if eid > 0 { detailIndexById[eid] = idx }
                 if eid > detailLastEventId { detailLastEventId = eid }
                 clearMatchingDetailPending(for: e, exactOnly: true)
                 detailLog.add(e)
             }
-            detailItems = detailLog.items
+            let nextItems = detailLog.items
+            if detailItems != nextItems { detailItems = nextItems }
             detailLoadGeneration += 1
             return
         }
         guard !evs.isEmpty else { return }
-        var byId: [Int64: Int] = [:]
-        for (idx, existing) in detailRawEvents.enumerated() {
-            let eid = jsonInt64(existing, "id")
-            if eid > 0 { byId[eid] = idx }
-        }
         var fresh: [[String: Any]] = []
         var replaced = false
         var outOfOrder = false
         for e in evs {
             clearMatchingDetailPending(for: e, exactOnly: false)
             let eid = jsonInt64(e, "id")
-            if eid > 0, let pos = byId[eid] {
+            if eid > 0, let pos = detailIndexById[eid] {
                 let prev = detailRawEvents[pos]
                 if jsonStr(e, "text") != jsonStr(prev, "text")
                     || jsonStr(e, "summary") != jsonStr(prev, "summary")
@@ -1481,14 +1660,20 @@ final class Model {
                 if eid > 0 {
                     if eid < detailLastEventId { outOfOrder = true }
                     if eid > detailLastEventId { detailLastEventId = eid }
-                    byId[eid] = detailRawEvents.count
+                    detailIndexById[eid] = detailRawEvents.count
                 }
                 detailRawEvents.append(e)
                 fresh.append(e)
             }
         }
+        guard !fresh.isEmpty || replaced else { return }
         if outOfOrder {
             detailRawEvents.sort { jsonInt64($0, "id") < jsonInt64($1, "id") }
+            detailIndexById = [:]
+            for (idx, e) in detailRawEvents.enumerated() {
+                let eid = jsonInt64(e, "id")
+                if eid > 0 { detailIndexById[eid] = idx }
+            }
         }
         if outOfOrder || replaced {
             detailLog = ChatLog(lane: "c")
@@ -1496,7 +1681,8 @@ final class Model {
         } else {
             for e in fresh { detailLog.add(e) }
         }
-        detailItems = detailLog.items
+        let nextItems = detailLog.items
+        if detailItems != nextItems { detailItems = nextItems }
     }
 
     private func clearMatchingDetailPending(for ev: [String: Any], exactOnly: Bool) {
@@ -1523,17 +1709,49 @@ final class Model {
         }
     }
 
-    private func sendPresence(focused: Bool) {
+    private func sendPresence(focused: Bool, immediate: Bool = false) {
         guard phase == .open, isAuthenticated else { return }
-        let currentApi = api
         let view = currentPresenceView
-        Task { _ = try? await currentApi.post("api/presence", ["view": view, "focused": focused]) }
+        let key = "\(view):\(focused)"
+        if !immediate && key == lastPresenceKey { return }
+        presenceTask?.cancel()
+        let currentApi = api
+        if immediate {
+            lastPresenceKey = key
+            if !focused {
+                endPresenceBgTask()
+                presenceBgTask = UIApplication.shared.beginBackgroundTask(withName: "presence") { [weak self] in
+                    Task { @MainActor in self?.endPresenceBgTask() }
+                }
+            }
+            Task { [weak self] in
+                _ = try? await currentApi.post("api/presence", ["view": view, "focused": focused])
+                if !focused { self?.endPresenceBgTask() }
+            }
+            return
+        }
+        presenceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard let self, !Task.isCancelled else { return }
+            let latestView = self.currentPresenceView
+            let latestKey = "\(latestView):\(focused)"
+            guard latestKey != self.lastPresenceKey else { return }
+            self.lastPresenceKey = latestKey
+            _ = try? await currentApi.post("api/presence", ["view": latestView, "focused": focused])
+        }
+    }
+
+    private func endPresenceBgTask() {
+        if presenceBgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(presenceBgTask)
+            presenceBgTask = .invalid
+        }
     }
 
     // MARK: - Chat Actions
 
     /// Scales an image down to max 1568 px and encodes JPEG 0.85 as raw base64 (server rejects data-URL prefixes).
-    private func encodePhotoPayload(_ data: Data) -> [String: String]? {
+    private nonisolated static func encodePhotoPayload(_ data: Data) -> [String: String]? {
         guard let image = UIImage(data: data) else { return nil }
         let maxDim: CGFloat = 1568
         let size = image.size
@@ -1561,6 +1779,7 @@ final class Model {
             return
         }
         chatDraft = ""
+        flushDraftSave()
         chatAttachedImages = []
         chatAttachedFiles = []
         sendMessage(text: trimmed, images: images, files: files)
@@ -1603,7 +1822,10 @@ final class Model {
                     let fid = jsonStr(res, "id")
                     if !fid.isEmpty { uploadedIds.append(fid) }
                 }
-                let encodedImages: [[String: String]] = pending.imageData.compactMap { encodePhotoPayload($0) }
+                let rawImages = pending.imageData
+                let encodedImages: [[String: String]] = await Task.detached(priority: .userInitiated) {
+                    rawImages.compactMap { Model.encodePhotoPayload($0) }
+                }.value
                 var body: [String: Any] = [
                     "text": pending.text,
                     "cid": pending.id,
@@ -1706,9 +1928,12 @@ final class Model {
         if let res = await c { costJSON = res }
     }
 
-    func refreshWatches() async {
+    func refreshWatches(force: Bool = true) async {
+        if !force && Date().timeIntervalSince(watchesFetchedAt) < 30 { return }
         if let r = try? await api.get("api/watches"), let list = r["watches"] as? [[String: Any]] {
-            watches = list.compactMap(WatchRule.init)
+            watchesFetchedAt = Date()
+            let next = list.compactMap(WatchRule.init)
+            if watches != next { watches = next }
         }
     }
 

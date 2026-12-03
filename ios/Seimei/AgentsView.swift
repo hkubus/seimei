@@ -124,38 +124,44 @@ struct AgentsView: View {
     }
 
     private var mainList: some View {
-        ScrollView {
+        let active = activeItems
+        let askList = active.filter { $0.uiState == "ask" }.sorted { $0.updated > $1.updated }
+        let workList = active.filter { $0.uiState == "work" }.sorted { $0.updated > $1.updated }
+        let idleList = active.filter { $0.uiState == "idle" }.sorted { $0.updated > $1.updated }
+        let doneList = finished
+        let archList = archivedItems
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                if activeItems.isEmpty && finished.isEmpty && archivedItems.isEmpty {
+                if active.isEmpty && doneList.isEmpty && archList.isEmpty {
                     Text("No shikigami or sessions yet")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(t.text3)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 80)
                 } else {
-                    if !asking.isEmpty {
+                    if !askList.isEmpty {
                         groupHeader("Needs you", color: t.warn)
-                        ForEach(Array(asking.enumerated()), id: \.element.id) { idx, item in
-                            agentRow(item, shape: segmentShape(index: idx, count: asking.count, outer: 28, inner: 8), warm: true)
+                        ForEach(Array(askList.enumerated()), id: \.element.id) { idx, item in
+                            agentRow(item, shape: segmentShape(index: idx, count: askList.count, outer: 28, inner: 8), warm: true)
                         }
                     }
 
-                    if !working.isEmpty {
+                    if !workList.isEmpty {
                         groupHeader("Working", color: t.primary)
-                        ForEach(Array(working.enumerated()), id: \.element.id) { idx, item in
-                            agentRow(item, shape: segmentShape(index: idx, count: working.count), warm: false)
+                        ForEach(Array(workList.enumerated()), id: \.element.id) { idx, item in
+                            agentRow(item, shape: segmentShape(index: idx, count: workList.count), warm: false)
                         }
                     }
 
-                    if !idle.isEmpty {
+                    if !idleList.isEmpty {
                         groupHeader("Idle", color: t.text3)
-                        ForEach(Array(idle.enumerated()), id: \.element.id) { idx, item in
-                            agentRow(item, shape: segmentShape(index: idx, count: idle.count), warm: false)
+                        ForEach(Array(idleList.enumerated()), id: \.element.id) { idx, item in
+                            agentRow(item, shape: segmentShape(index: idx, count: idleList.count), warm: false)
                         }
                     }
 
-                    if !finished.isEmpty {
-                        let shown = showAllDone ? finished : Array(finished.prefix(15))
+                    if !doneList.isEmpty {
+                        let shown = showAllDone ? doneList : Array(doneList.prefix(15))
                         groupHeader("Finished", color: t.text3)
                         ForEach(Array(shown.enumerated()), id: \.element.id) { idx, item in
                             agentRow(item, shape: segmentShape(index: idx, count: shown.count), warm: false)
@@ -169,11 +175,11 @@ struct AgentsView: View {
                                     }
                                 }
                         }
-                        if finished.count > shown.count {
+                        if doneList.count > shown.count {
                             Button {
                                 withAnimation(Motion.spring) { showAllDone = true }
                             } label: {
-                                Text("Show all \(finished.count)")
+                                Text("Show all \(doneList.count)")
                                     .font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(t.primary)
                                     .frame(maxWidth: .infinity, minHeight: 40)
@@ -183,9 +189,9 @@ struct AgentsView: View {
                         }
                     }
 
-                    if !archivedItems.isEmpty {
+                    if !archList.isEmpty {
                         ArchivedSectionRow(
-                            subtitle: "\(archivedItems.count) shikigami and session\(archivedItems.count == 1 ? "" : "s")"
+                            subtitle: "\(archList.count) shikigami and session\(archList.count == 1 ? "" : "s")"
                         ) {
                             withAnimation(Motion.snappy) { showArchive = true }
                         }
@@ -195,8 +201,8 @@ struct AgentsView: View {
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 24)
-            .animation(Motion.spring, value: model.workers)
-            .animation(Motion.spring, value: model.sessions)
+            .animation(Motion.spring, value: model.workers.map(\.id))
+            .animation(Motion.spring, value: model.sessions.map(\.pid))
         }
         .background(t.surfaceLow)
         .refreshable {

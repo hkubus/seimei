@@ -87,7 +87,7 @@ struct TasksView: View {
             .padding(.horizontal, 16)
             .padding(.top, 8)
             .padding(.bottom, 24)
-            .animation(Motion.spring, value: model.taskBoard)
+            .animation(Motion.spring, value: model.taskBoard?.tasks.count ?? 0)
         }
         .background(t.surfaceLow)
         .refreshable { await model.refreshTasks() }

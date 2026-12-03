@@ -10,7 +10,6 @@ struct MainView: View {
         case inactive
         case opening(CGFloat)
         case closing(CGFloat)
-        case rejected
     }
 
     private enum DragLock {
@@ -19,12 +18,17 @@ struct MainView: View {
         case rejected
     }
 
+    // Non-observed gesture tracker so rejected vertical scrolls never invalidate MainView.body.
+    private final class DrawerGestureTracker {
+        var openLock: DragLock = .none
+        var closeLock: DragLock = .none
+    }
+
     @State private var drawerOpen = false
     @State private var containerWidth: CGFloat = 390
     @GestureState(resetTransaction: Transaction(animation: Motion.spring))
     private var dragState: DrawerDragState = .inactive
-    @State private var openLock: DragLock = .none
-    @State private var closeLock: DragLock = .none
+    @State private var gestureTracker = DrawerGestureTracker()
 
     var body: some View {
         let width = min(312, max(280, containerWidth * 0.82))
@@ -38,7 +42,9 @@ struct MainView: View {
                     including: (!drawerOpen && model.navPath.isEmpty) ? .all : .subviews
                 )
 
-            drawerOverlay(progress: progress, width: width, drawerOffset: drawerOffset)
+            if drawerOpen || progress > 0 {
+                drawerOverlay(progress: progress, width: width, drawerOffset: drawerOffset)
+            }
         }
         // Measure width in a background reader so NavigationStack stays full-height through safe areas.
         .background {
@@ -52,13 +58,13 @@ struct MainView: View {
         .sensoryFeedback(.selection, trigger: model.destination)
         .onChange(of: drawerOpen) { _, isOpen in
             if isOpen {
-                Task { await model.refreshWatches() }
+                Task { await model.refreshWatches(force: false) }
             }
         }
         .onChange(of: dragState) { _, next in
             if next == .inactive {
-                openLock = .none
-                closeLock = .none
+                gestureTracker.openLock = .none
+                gestureTracker.closeLock = .none
             }
         }
     }
@@ -130,7 +136,7 @@ struct MainView: View {
 
     private var topHeader: some View {
         HStack(spacing: 10) {
-            menuButton
+            MenuBadgeButton(model: model, action: openDrawer)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -183,36 +189,6 @@ struct MainView: View {
         .padding(.top, 4)
         .padding(.bottom, 6)
         .animation(Motion.snappy, value: model.online)
-    }
-
-    private var menuButton: some View {
-        let count = model.drawerBadgeCount
-        return Button {
-            openDrawer()
-        } label: {
-            Image(systemName: "line.3.horizontal")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(t.text)
-                .frame(width: 42, height: 42)
-                .glassSurface(in: Circle(), tint: t.container, interactive: true)
-                .contentShape(Circle())
-                .overlay(alignment: .topTrailing) {
-                    if count > 0 {
-                        Text(count > 99 ? "99+" : "\(count)")
-                            .font(.system(size: 10, weight: .bold).monospacedDigit())
-                            .foregroundStyle(t.onPrimary)
-                            .padding(.horizontal, 5)
-                            .frame(minWidth: 18, minHeight: 18)
-                            .background(t.primary, in: Capsule())
-                            .offset(x: 4, y: -3)
-                            .allowsHitTesting(false)
-                            .transition(.scale.combined(with: .opacity))
-                    }
-                }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(count > 0 ? "Open sidebar, \(count) waiting" : "Open sidebar")
-        .animation(Motion.snappy, value: count)
     }
 
     /// Chat | Trajectory | Tasks lane tabs matching Android's LaneTabs.
@@ -289,48 +265,53 @@ struct MainView: View {
         switch dragState {
         case .opening(let dx): delta = dx
         case .closing(let dx): delta = dx
-        case .inactive, .rejected: delta = 0
+        case .inactive: delta = 0
         }
         return min(1, max(0, (base + delta) / width))
     }
 
     private func openDrawerGesture(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 20, coordinateSpace: .global)
+        let tracker = gestureTracker
+        return DragGesture(minimumDistance: 20, coordinateSpace: .global)
             .updating($dragState) { value, state, _ in
                 guard !drawerOpen && model.navPath.isEmpty else { return }
+                if tracker.openLock == .rejected { return }
                 switch state {
                 case .inactive:
                     let nearEdge = value.startLocation.x <= 48
                     let dx = value.translation.width
                     let dy = value.translation.height
                     if nearEdge && dx > 0 && abs(dx) > abs(dy) * 1.15 {
+                        tracker.openLock = .tracking
                         state = .opening(max(0, min(width, dx)))
                     } else {
-                        state = .rejected
+                        tracker.openLock = .rejected
                     }
                 case .opening:
                     state = .opening(max(0, min(width, value.translation.width)))
-                case .closing, .rejected:
+                case .closing:
                     break
                 }
             }
             .onChanged { value in
                 guard !drawerOpen && model.navPath.isEmpty else { return }
-                if openLock == .none {
+                if tracker.openLock == .none {
                     let nearEdge = value.startLocation.x <= 48
                     let dx = value.translation.width
                     let dy = value.translation.height
                     if nearEdge && dx > 0 && abs(dx) > abs(dy) * 1.15 {
-                        openLock = .tracking
+                        tracker.openLock = .tracking
                         dismissKeyboard()
                     } else {
-                        openLock = .rejected
+                        tracker.openLock = .rejected
                     }
+                } else if tracker.openLock == .tracking {
+                    dismissKeyboard()
                 }
             }
             .onEnded { value in
-                let wasTracking = openLock == .tracking
-                openLock = .none
+                let wasTracking = tracker.openLock == .tracking
+                tracker.openLock = .none
                 guard wasTracking else { return }
                 let shouldOpen = value.translation.width > width * 0.30
                     || value.predictedEndTranslation.width > width * 0.48
@@ -343,35 +324,38 @@ struct MainView: View {
     }
 
     private func closeDrawerGesture(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 20, coordinateSpace: .global)
+        let tracker = gestureTracker
+        return DragGesture(minimumDistance: 20, coordinateSpace: .global)
             .updating($dragState) { value, state, _ in
                 guard drawerOpen else { return }
+                if tracker.closeLock == .rejected { return }
                 switch state {
                 case .inactive:
                     let dx = value.translation.width
                     let dy = value.translation.height
                     if dx < 0 && abs(dx) > abs(dy) {
+                        tracker.closeLock = .tracking
                         state = .closing(min(0, max(-width, dx)))
                     } else {
-                        state = .rejected
+                        tracker.closeLock = .rejected
                     }
                 case .closing:
                     state = .closing(min(0, max(-width, value.translation.width)))
-                case .opening, .rejected:
+                case .opening:
                     break
                 }
             }
             .onChanged { value in
                 guard drawerOpen else { return }
-                if closeLock == .none {
+                if tracker.closeLock == .none {
                     let dx = value.translation.width
                     let dy = value.translation.height
-                    closeLock = (dx < 0 && abs(dx) > abs(dy)) ? .tracking : .rejected
+                    tracker.closeLock = (dx < 0 && abs(dx) > abs(dy)) ? .tracking : .rejected
                 }
             }
             .onEnded { value in
-                let wasTracking = closeLock == .tracking
-                closeLock = .none
+                let wasTracking = tracker.closeLock == .tracking
+                tracker.closeLock = .none
                 guard wasTracking else { return }
                 let shouldClose = value.translation.width < -width * 0.28
                     || value.predictedEndTranslation.width < -width * 0.45
@@ -878,6 +862,41 @@ private struct DrawerRowButtonStyle: ButtonStyle {
             return pressed ? tokens.primaryContainer.opacity(0.8) : tokens.primaryContainer
         }
         return pressed ? tokens.containerHigh.opacity(0.85) : Color.clear
+    }
+}
+
+/// Isolates drawer badge observation (threads, workers, sessions, unreadChat) from MainView.body.
+private struct MenuBadgeButton: View {
+    var model: Model
+    let action: () -> Void
+    @Environment(\.tokens) private var t
+
+    var body: some View {
+        let count = model.drawerBadgeCount
+        Button(action: action) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(t.text)
+                .frame(width: 42, height: 42)
+                .glassSurface(in: Circle(), tint: t.container, interactive: true)
+                .contentShape(Circle())
+                .overlay(alignment: .topTrailing) {
+                    if count > 0 {
+                        Text(count > 99 ? "99+" : "\(count)")
+                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                            .foregroundStyle(t.onPrimary)
+                            .padding(.horizontal, 5)
+                            .frame(minWidth: 18, minHeight: 18)
+                            .background(t.primary, in: Capsule())
+                            .offset(x: 4, y: -3)
+                            .allowsHitTesting(false)
+                            .transition(.scale.combined(with: .opacity))
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(count > 0 ? "Open sidebar, \(count) waiting" : "Open sidebar")
+        .animation(Motion.snappy, value: count)
     }
 }
 

@@ -109,7 +109,7 @@ public struct Api {
         onOpen: @Sendable () async -> Void,
         onEvent: @Sendable ([String: Any]) async -> Void
     ) async throws {
-        var request = try buildRequest("api/stream?after=\(after)", method: "GET", timeout: 45)
+        var request = try buildRequest("api/stream?after=\(after)", method: "GET", timeout: 120)
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         #if !canImport(FoundationNetworking)
         let (bytes, response) = try await session.bytes(for: request)
@@ -124,8 +124,11 @@ public struct Api {
             try Task.checkCancellation()
             if line.hasPrefix("data:") {
                 let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                // Drop keepalive pings on the stream task so they never wake the main actor.
+                if payload == #"{"type":"ping"}"# { continue }
                 if let data = payload.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if (obj["type"] as? String) == "ping" { continue }
                     await onEvent(obj)
                 }
             }
@@ -180,17 +183,66 @@ public struct Api {
     }
 
     private func sendRaw(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        try await withCheckedThrowingContinuation { done in
-            let task = session.dataTask(with: request) { data, response, error in
-                if let error {
-                    done.resume(throwing: ApiError.network(error.localizedDescription))
-                } else if let http = response as? HTTPURLResponse {
-                    done.resume(returning: (data ?? Data(), http))
-                } else {
-                    done.resume(throwing: ApiError.network("No answer"))
-                }
-            }
-            task.resume()
+        #if !canImport(FoundationNetworking)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw ApiError.network(error.localizedDescription)
         }
+        guard let http = response as? HTTPURLResponse else {
+            throw ApiError.network("No answer")
+        }
+        return (data, http)
+        #else
+        let box = DataTaskBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { done in
+                let task = session.dataTask(with: request) { data, response, error in
+                    if let error {
+                        done.resume(throwing: ApiError.network(error.localizedDescription))
+                    } else if let http = response as? HTTPURLResponse {
+                        done.resume(returning: (data ?? Data(), http))
+                    } else {
+                        done.resume(throwing: ApiError.network("No answer"))
+                    }
+                }
+                if !box.set(task) {
+                    task.cancel()
+                }
+                task.resume()
+            }
+        } onCancel: {
+            box.cancel()
+        }
+        #endif
     }
 }
+
+#if canImport(FoundationNetworking)
+private final class DataTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var cancelled = false
+
+    func set(_ task: URLSessionDataTask) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled { return false }
+        self.task = task
+        return true
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let current = task
+        lock.unlock()
+        current?.cancel()
+    }
+}
+#endif

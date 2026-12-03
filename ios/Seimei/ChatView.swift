@@ -34,23 +34,18 @@ struct ChatView: View {
         return "\(items.count):\(last?.id ?? ""):\(hasTrace)"
     }
 
-    private var canSend: Bool {
-        !model.chatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !model.chatAttachedImages.isEmpty
-            || !model.chatAttachedFiles.isEmpty
-    }
-
-    private var showStopButton: Bool {
-        model.dispatcherBusy && !canSend
-    }
-
     var body: some View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 messageScroll(proxy: proxy)
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         if lane == "c" || lane == "t" {
-                            composer
+                            ChatComposerView(
+                                model: model,
+                                lane: lane,
+                                pickingPhotos: $pickingPhotos,
+                                pickingFile: $pickingFile
+                            )
                         }
                     }
 
@@ -143,6 +138,7 @@ struct ChatView: View {
                         model: model,
                         lane: lane,
                         flashing: model.flashingItemKey == item.id,
+                        allowRunningSpinner: model.dispatcherBusy || model.quickBusy > 0,
                         onOpenImage: { lightboxFile = $0 },
                         onDownloadFile: { downloadFile($0) }
                     )
@@ -153,7 +149,10 @@ struct ChatView: View {
                     pendingBubbles
                 }
 
-                liveOrBusyRow
+                LiveStreamsSection(model: model, lane: lane, lastItemId: items.last?.id, onFallbackScroll: {
+                    guard pinState.pinned, !pinState.userInteracting, !pinState.hasGeometry else { return }
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                })
 
                 if !model.online, let since = model.awaySince {
                     awayCard(since: since)
@@ -246,11 +245,6 @@ struct ChatView: View {
         .onChange(of: model.pendingMessages.count) { oldCount, newCount in
             guard newCount > oldCount else { return }
             pinToBottom(proxy: proxy, animated: true, settle: true)
-        }
-        .onChange(of: model.liveTextTotalCount) { _, count in
-            guard count > 0, pinState.pinned, !pinState.userInteracting,
-                  model.liveStreams.contains(where: { $0.lane == lane }) else { return }
-            proxy.scrollTo("bottom", anchor: .bottom)
         }
         .onChange(of: model.dispatcherBusy) { _, busy in
             guard busy, lane == "c", pinState.pinned, !pinState.userInteracting else { return }
@@ -352,7 +346,7 @@ struct ChatView: View {
                         if !pending.imageData.isEmpty {
                             HStack(spacing: 6) {
                                 ForEach(Array(pending.imageData.enumerated()), id: \.offset) { _, data in
-                                    if let ui = UIImage(data: data) {
+                                    if let ui = model.thumbnailImage(for: data) {
                                         Image(uiImage: ui)
                                             .resizable()
                                             .scaledToFill()
@@ -423,66 +417,6 @@ struct ChatView: View {
         }
     }
 
-    @ViewBuilder
-    private var liveOrBusyRow: some View {
-        let activeStreams = model.liveStreams.filter { $0.lane == lane && !$0.text.isEmpty }
-        if !activeStreams.isEmpty {
-            ForEach(activeStreams) { stream in
-                let isQuick = stream.id != "main"
-                VStack(alignment: .leading, spacing: 6) {
-                    if isQuick {
-                        Text("Alongside")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(t.onPrimaryContainer)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background(t.primaryContainer, in: Capsule())
-                    }
-                    if isQuick, stream.re > 0, items.last?.id != "e\(stream.re)", let quoted = model.quoteText(for: stream.re) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrowshape.turn.up.left")
-                                .font(.system(size: 11))
-                                .foregroundStyle(t.text3.opacity(0.8))
-                            Text(anchorText(quoted))
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(t.text3)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(t.container, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    MarkdownView(text: stream.text, live: true)
-                }
-                .padding(isQuick ? 12 : 0)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    isQuick ? t.container : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
-                .overlay(alignment: .leading) {
-                    if isQuick {
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(t.primary)
-                            .frame(width: 3)
-                            .padding(.vertical, 6)
-                    }
-                }
-                .id("live-stream-\(stream.id)")
-            }
-        } else if (model.dispatcherBusy || model.quickBusy > 0) && lane == "c" && model.waitingApprovals == 0 {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small).tint(t.primary)
-                Text("Working\u{2026}")
-                    .font(.system(size: 13))
-                    .foregroundStyle(t.text3)
-            }
-            .padding(.vertical, 4)
-            .id("busy-dot")
-            .transition(.opacity)
-        }
-    }
-
     private var userBubbleShape: UnevenRoundedRectangle {
         UnevenRoundedRectangle(
             topLeadingRadius: 20, bottomLeadingRadius: 20,
@@ -491,7 +425,294 @@ struct ChatView: View {
         )
     }
 
-    // MARK: - Floating Liquid Glass Composer
+    // MARK: - Attachment Handlers
+
+    private func handlePhotoSelection(_ picked: [PhotosPickerItem]) {
+        guard !picked.isEmpty else { return }
+        Task {
+            for item in picked {
+                if let data = try? await item.loadTransferable(type: Data.self) {
+                    model.chatAttachedImages.append(data)
+                }
+            }
+            selectedPhotos = []
+        }
+    }
+
+    private func handleFileImport(_ result: Result<URL, Error>) {
+        guard case .success(let url) = result else { return }
+        let ok = url.startAccessingSecurityScopedResource()
+        defer { if ok { url.stopAccessingSecurityScopedResource() } }
+        if let data = try? Data(contentsOf: url) {
+            model.chatAttachedFiles.append((name: url.lastPathComponent, data: data))
+        }
+    }
+
+    private func downloadFile(_ file: FileRef) {
+        Task {
+            do {
+                let url = try await model.downloadUpload(file)
+                downloadShareURL = url
+            } catch {
+                model.showToast("Couldn't download \(file.name)")
+            }
+        }
+    }
+}
+
+// MARK: - Swipe Left To Reply
+
+/// Shared coordinate space and preferences so horizontally scrollable blocks suppress swipe-to-reply.
+enum SwipeToReplySpace {
+    static var space: NamedCoordinateSpace { .named("SwipeToReply") }
+}
+
+struct HorizontalScrollExclusionKey: PreferenceKey {
+    static let defaultValue: [CGRect] = []
+
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+struct HorizontalScrollActiveKey: PreferenceKey {
+    static let defaultValue = false
+
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
+struct SwipeToReply<Content: View>: View {
+    let enabled: Bool
+    let onReply: () -> Void
+    @ViewBuilder let content: () -> Content
+    @Environment(\.tokens) private var t
+
+    private enum DragPhase: Equatable {
+        case inactive
+        case pulling(CGFloat)
+    }
+
+    private enum DragLock {
+        case none
+        case pulling
+        case rejected
+    }
+
+    // Non-observed gesture tracker so rejected vertical scrolls never invalidate SwipeToReply.body.
+    private final class SwipeTracker {
+        var lock: DragLock = .none
+        var crossed = false
+        var excludedRects: [CGRect] = []
+        var horizontalScrollActive = false
+    }
+
+    @GestureState(resetTransaction: Transaction(animation: Motion.snappy))
+    private var phase: DragPhase = .inactive
+    @State private var tracker = SwipeTracker()
+    private let threshold: CGFloat = 60
+
+    private var dx: CGFloat {
+        if case .pulling(let v) = phase { return v }
+        return 0
+    }
+
+    private func isExcluded(_ point: CGPoint) -> Bool {
+        if tracker.horizontalScrollActive { return true }
+        return tracker.excludedRects.contains { $0.insetBy(dx: -2, dy: -2).contains(point) }
+    }
+
+    var body: some View {
+        let stateTracker = tracker
+        ZStack(alignment: .trailing) {
+            if dx > 4 {
+                Image(systemName: "arrowshape.turn.up.left.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(t.primary)
+                    .opacity(Double(min(1, dx / threshold)))
+                    .padding(.trailing, 8)
+            }
+            content()
+                .offset(x: -dx)
+        }
+        // Simultaneous gesture with direction lock and horizontal-scroll exclusion so vertical scroll, tables, and edge swipes stay unblocked.
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24, coordinateSpace: SwipeToReplySpace.space)
+                .updating($phase) { value, state, _ in
+                    guard enabled else { return }
+                    if stateTracker.lock == .rejected { return }
+                    switch state {
+                    case .inactive:
+                        if isExcluded(value.startLocation) {
+                            stateTracker.lock = .rejected
+                            return
+                        }
+                        let tx = value.translation.width
+                        let ty = value.translation.height
+                        if tx < 0 && abs(tx) > abs(ty) * 1.4 {
+                            stateTracker.lock = .pulling
+                            state = .pulling(min(threshold * 1.25, -tx))
+                        } else {
+                            stateTracker.lock = .rejected
+                        }
+                    case .pulling:
+                        if stateTracker.horizontalScrollActive {
+                            stateTracker.lock = .rejected
+                            state = .inactive
+                            return
+                        }
+                        state = .pulling(max(0, min(threshold * 1.25, -value.translation.width)))
+                    }
+                }
+                .onChanged { value in
+                    guard enabled else { return }
+                    if stateTracker.lock == .none {
+                        if isExcluded(value.startLocation) {
+                            stateTracker.lock = .rejected
+                            return
+                        }
+                        let tx = value.translation.width
+                        let ty = value.translation.height
+                        stateTracker.lock = (tx < 0 && abs(tx) > abs(ty) * 1.4) ? .pulling : .rejected
+                    }
+                    if stateTracker.horizontalScrollActive {
+                        stateTracker.lock = .rejected
+                        stateTracker.crossed = false
+                        return
+                    }
+                    guard stateTracker.lock == .pulling else { return }
+                    let pulled = min(threshold * 1.25, max(0, -value.translation.width))
+                    if pulled >= threshold && !stateTracker.crossed {
+                        stateTracker.crossed = true
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                }
+                .onEnded { value in
+                    let shouldReply = stateTracker.lock == .pulling && stateTracker.crossed && !stateTracker.horizontalScrollActive
+                        && -value.translation.width >= threshold * 0.8
+                    stateTracker.lock = .none
+                    stateTracker.crossed = false
+                    if shouldReply { onReply() }
+                },
+            including: enabled ? .all : .subviews
+        )
+        .coordinateSpace(SwipeToReplySpace.space)
+        .onPreferenceChange(HorizontalScrollExclusionKey.self) { rects in
+            if phase == .inactive {
+                stateTracker.excludedRects = rects
+            }
+        }
+        .onPreferenceChange(HorizontalScrollActiveKey.self) { active in
+            stateTracker.horizontalScrollActive = active
+            if active && stateTracker.lock == .pulling {
+                stateTracker.lock = .rejected
+                stateTracker.crossed = false
+            }
+        }
+        .onChange(of: phase) { _, next in
+            if next == .inactive {
+                stateTracker.lock = .none
+                stateTracker.crossed = false
+            }
+        }
+    }
+}
+
+// MARK: - Isolated Streaming & Composer Subviews
+
+/// Isolates high-frequency SSE streaming observation from ChatView's message list.
+private struct LiveStreamsSection: View {
+    var model: Model
+    let lane: String
+    let lastItemId: String?
+    let onFallbackScroll: () -> Void
+    @Environment(\.tokens) private var t
+
+    var body: some View {
+        let activeStreams = model.liveStreams.filter { $0.lane == lane && !$0.text.isEmpty }
+        Group {
+            if !activeStreams.isEmpty {
+                ForEach(activeStreams) { stream in
+                    let isQuick = stream.id != "main"
+                    VStack(alignment: .leading, spacing: 6) {
+                        if isQuick {
+                            Text("Alongside")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(t.onPrimaryContainer)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(t.primaryContainer, in: Capsule())
+                        }
+                        if isQuick, stream.re > 0, lastItemId != "e\(stream.re)", let quoted = model.quoteText(for: stream.re) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrowshape.turn.up.left")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(t.text3.opacity(0.8))
+                                Text(anchorText(quoted))
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(t.text3)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(t.container, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        MarkdownView(text: stream.text, live: true)
+                    }
+                    .padding(isQuick ? 12 : 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        isQuick ? t.container : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    )
+                    .overlay(alignment: .leading) {
+                        if isQuick {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(t.primary)
+                                .frame(width: 3)
+                                .padding(.vertical, 6)
+                        }
+                    }
+                    .id("live-stream-\(stream.id)")
+                }
+            } else if (model.dispatcherBusy || model.quickBusy > 0) && lane == "c" && model.waitingApprovals == 0 {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(t.primary)
+                    Text("Working\u{2026}")
+                        .font(.system(size: 13))
+                        .foregroundStyle(t.text3)
+                }
+                .padding(.vertical, 4)
+                .id("busy-dot")
+                .transition(.opacity)
+            }
+        }
+        .onChange(of: model.liveTextTotalCount) { _, count in
+            guard count > 0, model.liveStreams.contains(where: { $0.lane == lane }) else { return }
+            onFallbackScroll()
+        }
+    }
+}
+
+/// Isolates per-keystroke chatDraft observation from ChatView's ScrollView and message rows.
+private struct ChatComposerView: View {
+    @Bindable var model: Model
+    let lane: String
+    @Binding var pickingPhotos: Bool
+    @Binding var pickingFile: Bool
+    @Environment(\.tokens) private var t
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var canSend: Bool {
+        !model.chatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !model.chatAttachedImages.isEmpty
+            || !model.chatAttachedFiles.isEmpty
+    }
+
+    private var showStopButton: Bool {
+        model.dispatcherBusy && !canSend
+    }
 
     private var showTaskBar: Bool {
         model.online && model.dispatcherBusy && lane == "c" && model.waitingApprovals == 0
@@ -508,7 +729,7 @@ struct ChatView: View {
         return "Message \(model.brand)"
     }
 
-    private var composer: some View {
+    var body: some View {
         VStack(spacing: 8) {
             if showTaskBar {
                 taskProgressBar
@@ -533,103 +754,89 @@ struct ChatView: View {
     }
 
     private var taskProgressBar: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { ctx in
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(t.primary)
-                Text(taskProgressLabel(now: ctx.date.timeIntervalSince1970))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(t.text2)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 4)
-                let modeLabel: String = {
-                    switch model.sendMode {
-                    case "parallel": return "Alongside"
-                    case "queue": return "Queue"
-                    default: return "Steer"
-                    }
-                }()
-                let modeFg: Color = {
-                    switch model.sendMode {
-                    case "parallel": return t.onPrimaryContainer
-                    case "queue": return t.text
-                    default: return t.onWarnContainer
-                    }
-                }()
-                let modeBg: Color = {
-                    switch model.sendMode {
-                    case "parallel": return t.primaryContainer
-                    case "queue": return t.containerHighest
-                    default: return t.warnContainer
-                    }
-                }()
-                Menu {
-                    Button {
-                        withAnimation(Motion.snappy) { model.sendMode = "parallel" }
-                    } label: {
-                        Label("Alongside (quick answer)", systemImage: model.sendMode == "parallel" ? "checkmark" : "bolt")
-                    }
-                    Button {
-                        withAnimation(Motion.snappy) { model.sendMode = "queue" }
-                    } label: {
-                        Label("Queue (after current task)", systemImage: model.sendMode == "queue" ? "checkmark" : "text.append")
-                    }
-                    Button {
-                        withAnimation(Motion.snappy) { model.sendMode = "steer" }
-                    } label: {
-                        Label("Steer (redirect now)", systemImage: model.sendMode == "steer" ? "checkmark" : "arrow.turn.down.right")
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(modeLabel)
-                            .font(.system(size: 12, weight: .semibold))
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .foregroundStyle(modeFg)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(modeBg, in: Capsule())
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.mini)
+                .tint(t.primary)
+            TurnElapsedLabel(
+                steps: model.turnSteps,
+                started: model.turnStarted,
+                doing: model.turnDoing,
+                queuedCount: model.queuedCount,
+                active: scenePhase == .active
+            )
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(t.text2)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            Spacer(minLength: 4)
+            let modeLabel: String = {
+                switch model.sendMode {
+                case "parallel": return "Alongside"
+                case "queue": return "Queue"
+                default: return "Steer"
                 }
-                .accessibilityLabel("Send mode: \(modeLabel)")
-
+            }()
+            let modeFg: Color = {
+                switch model.sendMode {
+                case "parallel": return t.onPrimaryContainer
+                case "queue": return t.text
+                default: return t.onWarnContainer
+                }
+            }()
+            let modeBg: Color = {
+                switch model.sendMode {
+                case "parallel": return t.primaryContainer
+                case "queue": return t.containerHighest
+                default: return t.warnContainer
+                }
+            }()
+            Menu {
                 Button {
-                    model.interrupt()
+                    withAnimation(Motion.snappy) { model.sendMode = "parallel" }
                 } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(t.text2)
-                        .frame(width: 26, height: 26)
-                        .background(t.containerHigh, in: Circle())
+                    Label("Alongside (quick answer)", systemImage: model.sendMode == "parallel" ? "checkmark" : "bolt")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Stop running task")
+                Button {
+                    withAnimation(Motion.snappy) { model.sendMode = "queue" }
+                } label: {
+                    Label("Queue (after current task)", systemImage: model.sendMode == "queue" ? "checkmark" : "text.append")
+                }
+                Button {
+                    withAnimation(Motion.snappy) { model.sendMode = "steer" }
+                } label: {
+                    Label("Steer (redirect now)", systemImage: model.sendMode == "steer" ? "checkmark" : "arrow.turn.down.right")
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(modeLabel)
+                        .font(.system(size: 12, weight: .semibold))
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                .foregroundStyle(modeFg)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(modeBg, in: Capsule())
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .glassSurface(in: Capsule(), tint: t.container)
-            .padding(.horizontal, 14)
-        }
-    }
+            .accessibilityLabel("Send mode: \(modeLabel)")
 
-    private func taskProgressLabel(now: Double) -> String {
-        var parts = ["Working"]
-        if model.turnSteps > 0 {
-            parts.append(model.turnSteps == 1 ? "1 step" : "\(model.turnSteps) steps")
+            Button {
+                model.interrupt()
+            } label: {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(t.text2)
+                    .frame(width: 26, height: 26)
+                    .background(t.containerHigh, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Stop running task")
         }
-        if model.turnStarted > 0 {
-            let dur = formatTraceDuration(max(1, now - model.turnStarted))
-            if !dur.isEmpty { parts.append(dur) }
-        }
-        if !model.turnDoing.isEmpty {
-            parts.append("\(model.turnDoing)\u{2026}")
-        }
-        if model.queuedCount > 0 {
-            parts.append("\(model.queuedCount) queued")
-        }
-        return parts.joined(separator: " \u{00B7} ")
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .glassSurface(in: Capsule(), tint: t.container)
+        .padding(.horizontal, 14)
     }
 
     private func replyBanner(_ reply: ReplyTo) -> some View {
@@ -677,7 +884,7 @@ struct ChatView: View {
 
     private func imageAttachmentChip(idx: Int, data: Data) -> some View {
         ZStack(alignment: .topTrailing) {
-            if let ui = UIImage(data: data) {
+            if let ui = model.thumbnailImage(for: data) {
                 Image(uiImage: ui)
                     .resizable()
                     .scaledToFill()
@@ -801,192 +1008,42 @@ struct ChatView: View {
         .animation(Motion.snappy, value: showStopButton)
         .animation(Motion.snappy, value: canSend)
     }
-
-    // MARK: - Attachment Handlers
-
-    private func handlePhotoSelection(_ picked: [PhotosPickerItem]) {
-        guard !picked.isEmpty else { return }
-        Task {
-            for item in picked {
-                if let data = try? await item.loadTransferable(type: Data.self) {
-                    model.chatAttachedImages.append(data)
-                }
-            }
-            selectedPhotos = []
-        }
-    }
-
-    private func handleFileImport(_ result: Result<URL, Error>) {
-        guard case .success(let url) = result else { return }
-        let ok = url.startAccessingSecurityScopedResource()
-        defer { if ok { url.stopAccessingSecurityScopedResource() } }
-        if let data = try? Data(contentsOf: url) {
-            model.chatAttachedFiles.append((name: url.lastPathComponent, data: data))
-        }
-    }
-
-    private func downloadFile(_ file: FileRef) {
-        Task {
-            do {
-                let url = try await model.downloadUpload(file)
-                downloadShareURL = url
-            } catch {
-                model.showToast("Couldn't download \(file.name)")
-            }
-        }
-    }
 }
 
-// MARK: - Swipe Left To Reply
-
-/// Shared coordinate space and preferences so horizontally scrollable blocks suppress swipe-to-reply.
-enum SwipeToReplySpace {
-    static var space: NamedCoordinateSpace { .named("SwipeToReply") }
-}
-
-struct HorizontalScrollExclusionKey: PreferenceKey {
-    static let defaultValue: [CGRect] = []
-
-    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) {
-        value.append(contentsOf: nextValue())
-    }
-}
-
-struct HorizontalScrollActiveKey: PreferenceKey {
-    static let defaultValue = false
-
-    static func reduce(value: inout Bool, nextValue: () -> Bool) {
-        value = value || nextValue()
-    }
-}
-
-struct SwipeToReply<Content: View>: View {
-    let enabled: Bool
-    let onReply: () -> Void
-    @ViewBuilder let content: () -> Content
-    @Environment(\.tokens) private var t
-
-    private enum DragPhase: Equatable {
-        case inactive
-        case pulling(CGFloat)
-        case rejected
-    }
-
-    private enum DragLock {
-        case none
-        case pulling
-        case rejected
-    }
-
-    @GestureState(resetTransaction: Transaction(animation: Motion.snappy))
-    private var phase: DragPhase = .inactive
-    @State private var lock: DragLock = .none
-    @State private var crossed = false
-    @State private var excludedRects: [CGRect] = []
-    @State private var horizontalScrollActive = false
-    private let threshold: CGFloat = 60
-
-    private var dx: CGFloat {
-        if case .pulling(let v) = phase { return v }
-        return 0
-    }
-
-    private func isExcluded(_ point: CGPoint) -> Bool {
-        if horizontalScrollActive { return true }
-        return excludedRects.contains { $0.insetBy(dx: -2, dy: -2).contains(point) }
-    }
+/// Leaf elapsed-time label so 1 Hz ticks only rebuild this Text and pause when inactive or without a start timestamp.
+private struct TurnElapsedLabel: View {
+    let steps: Int
+    let started: Double
+    let doing: String
+    let queuedCount: Int
+    let active: Bool
 
     var body: some View {
-        ZStack(alignment: .trailing) {
-            if dx > 4 {
-                Image(systemName: "arrowshape.turn.up.left.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(t.primary)
-                    .opacity(Double(min(1, dx / threshold)))
-                    .padding(.trailing, 8)
+        if active && started > 0 {
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                Text(label(now: ctx.date.timeIntervalSince1970))
             }
-            content()
-                .offset(x: -dx)
+        } else {
+            Text(label(now: Date().timeIntervalSince1970))
         }
-        // Simultaneous gesture with direction lock and horizontal-scroll exclusion so vertical scroll, tables, and edge swipes stay unblocked.
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 24, coordinateSpace: SwipeToReplySpace.space)
-                .updating($phase) { value, state, _ in
-                    guard enabled else { return }
-                    switch state {
-                    case .inactive:
-                        if isExcluded(value.startLocation) {
-                            state = .rejected
-                            return
-                        }
-                        let tx = value.translation.width
-                        let ty = value.translation.height
-                        if tx < 0 && abs(tx) > abs(ty) * 1.4 {
-                            state = .pulling(min(threshold * 1.25, -tx))
-                        } else {
-                            state = .rejected
-                        }
-                    case .pulling:
-                        if horizontalScrollActive {
-                            state = .rejected
-                            return
-                        }
-                        state = .pulling(max(0, min(threshold * 1.25, -value.translation.width)))
-                    case .rejected:
-                        break
-                    }
-                }
-                .onChanged { value in
-                    guard enabled else { return }
-                    if lock == .none {
-                        if isExcluded(value.startLocation) {
-                            lock = .rejected
-                            return
-                        }
-                        let tx = value.translation.width
-                        let ty = value.translation.height
-                        lock = (tx < 0 && abs(tx) > abs(ty) * 1.4) ? .pulling : .rejected
-                    }
-                    if horizontalScrollActive {
-                        lock = .rejected
-                        crossed = false
-                        return
-                    }
-                    guard lock == .pulling else { return }
-                    let pulled = min(threshold * 1.25, max(0, -value.translation.width))
-                    if pulled >= threshold && !crossed {
-                        crossed = true
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    }
-                }
-                .onEnded { value in
-                    let shouldReply = lock == .pulling && crossed && !horizontalScrollActive
-                        && -value.translation.width >= threshold * 0.8
-                    lock = .none
-                    crossed = false
-                    if shouldReply { onReply() }
-                },
-            including: enabled ? .all : .subviews
-        )
-        .coordinateSpace(SwipeToReplySpace.space)
-        .onPreferenceChange(HorizontalScrollExclusionKey.self) { rects in
-            if phase == .inactive {
-                excludedRects = rects
-            }
+    }
+
+    private func label(now: Double) -> String {
+        var parts = ["Working"]
+        if steps > 0 {
+            parts.append(steps == 1 ? "1 step" : "\(steps) steps")
         }
-        .onPreferenceChange(HorizontalScrollActiveKey.self) { active in
-            horizontalScrollActive = active
-            if active && lock == .pulling {
-                lock = .rejected
-                crossed = false
-            }
+        if started > 0 {
+            let dur = formatTraceDuration(max(1, now - started))
+            if !dur.isEmpty { parts.append(dur) }
         }
-        .onChange(of: phase) { _, next in
-            if next == .inactive {
-                lock = .none
-                crossed = false
-            }
+        if !doing.isEmpty {
+            parts.append("\(doing)\u{2026}")
         }
+        if queuedCount > 0 {
+            parts.append("\(queuedCount) queued")
+        }
+        return parts.joined(separator: " \u{00B7} ")
     }
 }
 
@@ -997,6 +1054,7 @@ struct ChatRowView: View {
     @Bindable var model: Model
     let lane: String
     var flashing: Bool = false
+    var allowRunningSpinner: Bool = true
     var onOpenImage: ((String) -> Void)? = nil
     var onDownloadFile: ((FileRef) -> Void)? = nil
 
@@ -1429,7 +1487,7 @@ struct ChatRowView: View {
             if case .tool(let c) = s { return c }
             return nil
         }
-        let running = calls.contains { $0.running }
+        let running = allowRunningSpinner && calls.contains { $0.running }
         let label = activitySummary(steps: steps)
 
         return VStack(alignment: .leading, spacing: 6) {

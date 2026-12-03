@@ -68,7 +68,10 @@ struct InteractivePopEnabler: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: Controller, context: Context) {
+        let changed = controller.allowPop != enabled || controller.lastDepth != depth
         controller.allowPop = enabled
+        controller.lastDepth = depth
+        guard changed else { return }
         controller.attach()
         // Re-assert after NavigationStack finishes an animated push or pop transition.
         DispatchQueue.main.async { [weak controller] in
@@ -78,6 +81,7 @@ struct InteractivePopEnabler: UIViewControllerRepresentable {
 
     final class Controller: UIViewController, UIGestureRecognizerDelegate {
         var allowPop = false
+        var lastDepth = -1
 
         override func viewDidLoad() {
             super.viewDidLoad()

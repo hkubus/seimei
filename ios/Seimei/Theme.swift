@@ -26,7 +26,7 @@ enum ThemeMode: String, CaseIterable, Identifiable {
 }
 
 /// Exact port of Android's `Tokens.kt` and `web/themes/*.json` so iOS matches Android pixel-for-pixel in color.
-struct Tokens {
+struct Tokens: Equatable {
     let surface: Color
     let surfaceLow: Color
     let surfaceLowest: Color

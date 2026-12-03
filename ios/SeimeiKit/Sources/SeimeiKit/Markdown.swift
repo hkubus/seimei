@@ -229,7 +229,8 @@ public enum MarkdownBlock: Equatable, Sendable {
 /// Parses seimei's reply Markdown into blocks (headings, code, charts, math, tables, lists, quotes, paragraphs).
 public enum MarkdownParser {
     public static func parse(_ input: String, live: Bool = false) -> [MarkdownBlock] {
-        let lines = input.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let normalized = input.contains("\r") ? input.replacingOccurrences(of: "\r\n", with: "\n") : input
+        let lines = normalized.components(separatedBy: "\n")
         var blocks: [MarkdownBlock] = []
         var i = 0
 
@@ -421,22 +422,24 @@ public enum MarkdownParser {
         return t.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
+    private static let texReplacements: [(String, String)] = [
+        ("\\alpha", "\u{03B1}"), ("\\beta", "\u{03B2}"), ("\\gamma", "\u{03B3}"),
+        ("\\delta", "\u{03B4}"), ("\\epsilon", "\u{03B5}"), ("\\theta", "\u{03B8}"),
+        ("\\lambda", "\u{03BB}"), ("\\mu", "\u{03BC}"), ("\\pi", "\u{03C0}"),
+        ("\\sigma", "\u{03C3}"), ("\\omega", "\u{03C9}"), ("\\Delta", "\u{0394}"),
+        ("\\Sigma", "\u{03A3}"), ("\\Omega", "\u{03A9}"), ("\\times", "\u{00D7}"),
+        ("\\cdot", "\u{00B7}"), ("\\pm", "\u{00B1}"), ("\\neq", "\u{2260}"),
+        ("\\leq", "\u{2264}"), ("\\geq", "\u{2265}"), ("\\approx", "\u{2248}"),
+        ("\\infty", "\u{221E}"), ("\\to", "\u{2192}"), ("\\rightarrow", "\u{2192}"),
+        ("\\leftarrow", "\u{2190}"), ("\\sum", "\u{2211}"), ("\\int", "\u{222B}"),
+        ("\\sqrt", "\u{221A}"),
+    ]
+
     /// Replaces common LaTeX symbols with readable Unicode for native SwiftUI display.
     public static func prettifyTex(_ src: String) -> String {
-        let replacements: [(String, String)] = [
-            ("\\alpha", "\u{03B1}"), ("\\beta", "\u{03B2}"), ("\\gamma", "\u{03B3}"),
-            ("\\delta", "\u{03B4}"), ("\\epsilon", "\u{03B5}"), ("\\theta", "\u{03B8}"),
-            ("\\lambda", "\u{03BB}"), ("\\mu", "\u{03BC}"), ("\\pi", "\u{03C0}"),
-            ("\\sigma", "\u{03C3}"), ("\\omega", "\u{03C9}"), ("\\Delta", "\u{0394}"),
-            ("\\Sigma", "\u{03A3}"), ("\\Omega", "\u{03A9}"), ("\\times", "\u{00D7}"),
-            ("\\cdot", "\u{00B7}"), ("\\pm", "\u{00B1}"), ("\\neq", "\u{2260}"),
-            ("\\leq", "\u{2264}"), ("\\geq", "\u{2265}"), ("\\approx", "\u{2248}"),
-            ("\\infty", "\u{221E}"), ("\\to", "\u{2192}"), ("\\rightarrow", "\u{2192}"),
-            ("\\leftarrow", "\u{2190}"), ("\\sum", "\u{2211}"), ("\\int", "\u{222B}"),
-            ("\\sqrt", "\u{221A}"),
-        ]
+        guard src.contains("\\") else { return src }
         var out = src
-        for (k, v) in replacements {
+        for (k, v) in texReplacements {
             out = out.replacingOccurrences(of: k, with: v)
         }
         return out

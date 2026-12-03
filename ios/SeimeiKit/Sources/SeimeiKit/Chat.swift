@@ -407,20 +407,22 @@ public struct TaskProject: Identifiable, Equatable, Sendable {
     public var id: String { name }
 
     public var summaryParts: [(text: String, tone: String)] {
-        var out: [(String, String)] = []
-        let asks = live.filter { $0.state == "asks" }.count
-        if asks > 0 { out.append((asks == 1 ? "1 question" : "\(asks) questions", "warn")) }
-        let rev = live.filter { $0.state == "review" }.count
-        if rev > 0 { out.append(("\(rev) review", "warn")) }
-        let mine = live.filter { $0.isMine }.count
-        if mine > 0 { out.append(("\(mine) for you", "warn")) }
-        let run = live.filter { $0.state == "running" }.count
-        if run > 0 { out.append(("\(run) running", "run")) }
-        let open = live.filter { $0.state == "open" && !$0.isYou }.count
-        if open > 0 { out.append(("\(open) open", "")) }
-        if let maxStale = live.map(\.stale).max(), maxStale > 0 {
-            out.append(("untouched \(maxStale) days", "warn"))
+        var asks = 0, rev = 0, mine = 0, run = 0, open = 0, maxStale = 0
+        for item in live {
+            if item.state == "asks" { asks += 1 }
+            else if item.state == "review" { rev += 1 }
+            else if item.state == "running" { run += 1 }
+            else if item.state == "open" && !item.isYou { open += 1 }
+            if item.isMine { mine += 1 }
+            if item.stale > maxStale { maxStale = item.stale }
         }
+        var out: [(String, String)] = []
+        if asks > 0 { out.append((asks == 1 ? "1 question" : "\(asks) questions", "warn")) }
+        if rev > 0 { out.append(("\(rev) review", "warn")) }
+        if mine > 0 { out.append(("\(mine) for you", "warn")) }
+        if run > 0 { out.append(("\(run) running", "run")) }
+        if open > 0 { out.append(("\(open) open", "")) }
+        if maxStale > 0 { out.append(("untouched \(maxStale) days", "warn")) }
         return out
     }
 }
@@ -451,13 +453,22 @@ public struct TaskBoard: Equatable, Sendable {
 
     public func now() -> TaskNow {
         let ts = active.sorted { $0.pos < $1.pos }
-        return TaskNow(
-            asks: ts.filter { $0.state == "asks" },
-            review: ts.filter { $0.state == "review" },
-            mine: ts.filter { $0.isMine },
-            running: ts.filter { $0.state == "running" },
-            next: TaskBoard.nextOf(ts)
-        )
+        var asks: [TaskItem] = []
+        var review: [TaskItem] = []
+        var mine: [TaskItem] = []
+        var running: [TaskItem] = []
+        var next: [TaskItem] = []
+        var seenOwners = Set<String>()
+        for t in ts {
+            if t.state == "asks" { asks.append(t) }
+            if t.state == "review" { review.append(t) }
+            if t.isMine { mine.append(t) }
+            if t.state == "running" { running.append(t) }
+            if t.state == "open" && !t.isYou && seenOwners.insert(t.owner).inserted {
+                next.append(t)
+            }
+        }
+        return TaskNow(asks: asks, review: review, mine: mine, running: running, next: next)
     }
 
     public static func nextOf(_ ts: [TaskItem]) -> [TaskItem] {
@@ -682,18 +693,29 @@ public struct AuditEntry: Identifiable, Equatable, Sendable {
     public let tool: String
     public let input: String
     public let failed: Bool
+    public let shortTool: String
+    public let what: String
 
-    public var shortTool: String {
-        tool.replacingOccurrences(of: #"^mcp__.+?__"#, with: "", options: .regularExpression)
+    private static let whatKeys = [
+        "command", "file_path", "path", "pattern", "url", "query",
+        "description", "prompt", "to", "task", "worker", "session", "window",
+    ]
+
+    private static func computeShortTool(_ tool: String) -> String {
+        guard tool.hasPrefix("mcp__") else { return tool }
+        let afterPrefix = tool.index(tool.startIndex, offsetBy: 5)
+        if let sep = tool[afterPrefix...].range(of: "__"), sep.lowerBound > afterPrefix {
+            return String(tool[sep.upperBound...])
+        }
+        return tool
     }
 
-    public var what: String {
+    private static func computeWhat(_ input: String) -> String {
         guard let data = input.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return input == "{}" ? "" : input
         }
-        let keys = ["command", "file_path", "path", "pattern", "url", "query", "description", "prompt", "to", "task", "worker", "session", "window"]
-        for k in keys {
+        for k in whatKeys {
             if let v = obj[k] as? String {
                 let line = v.trimmingCharacters(in: .whitespacesAndNewlines)
                     .split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
@@ -708,12 +730,15 @@ public struct AuditEntry: Identifiable, Equatable, Sendable {
         let who = jsonStr(json, "who")
         if tool.isEmpty && who.isEmpty { return nil }
         let t = jsonDouble(json, "t")
+        let input = jsonStr(json, "input")
         self.id = "\(index):\(t):\(tool)"
         self.t = t
         self.who = who
         self.tool = tool
-        self.input = jsonStr(json, "input")
+        self.input = input
         self.failed = (json["failed"] as? Bool) ?? false
+        self.shortTool = AuditEntry.computeShortTool(tool)
+        self.what = AuditEntry.computeWhat(input)
     }
 }
 
@@ -1731,9 +1756,14 @@ public func doingPhrase(_ tool: String) -> String {
     }
 }
 
+private let pluginToolPrefixes = [
+    "mcp__desktop__", "mcp__browser__", "mcp__computer__", "mcp__music__", "mcp__queue__",
+]
+
 private func normalizeToolName(_ tool: String) -> String {
-    if let range = tool.range(of: #"^mcp__(desktop|browser|computer|music|queue)__"#, options: .regularExpression) {
-        return "mcp__seimei__" + tool[range.upperBound...]
+    guard tool.hasPrefix("mcp__") else { return tool }
+    for prefix in pluginToolPrefixes where tool.hasPrefix(prefix) {
+        return "mcp__seimei__" + tool.dropFirst(prefix.count)
     }
     return tool
 }

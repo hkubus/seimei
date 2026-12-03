@@ -753,7 +753,7 @@ struct DetailComposer: View {
                     HStack(spacing: 8) {
                         ForEach(Array(attachedImages.enumerated()), id: \.offset) { idx, data in
                             ZStack(alignment: .topTrailing) {
-                                if let ui = UIImage(data: data) {
+                                if let ui = Model.shared.thumbnailImage(for: data) {
                                     Image(uiImage: ui)
                                         .resizable().scaledToFill()
                                         .frame(width: 56, height: 56)
