@@ -453,7 +453,7 @@ struct WorkerDetailView: View {
                         .padding(.vertical, 4)
                     }
 
-                    Color.clear.frame(height: 14).id("bottom")
+                    Color.clear.frame(height: 1).id("bottom")
                         .onAppear {
                             if !pinState.hasGeometry && !pinState.userInteracting { pinState.pinned = true }
                         }
@@ -851,7 +851,7 @@ struct SessionDetailView: View {
                         .background(t.container, in: RoundedRectangle(cornerRadius: 14))
                     }
 
-                    Color.clear.frame(height: 14).id("bottom")
+                    Color.clear.frame(height: 1).id("bottom")
                         .onAppear {
                             if !pinState.hasGeometry && !pinState.userInteracting { pinState.pinned = true }
                         }

@@ -76,7 +76,7 @@ private struct MarkdownBlockView: View {
     }
 
     private func mathBlockView(_ raw: String) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        HorizontalScrollBox {
             Text(MarkdownParser.prettifyTex(raw))
                 .font(.system(size: 15, design: .serif))
                 .foregroundStyle(t.text)
@@ -206,7 +206,7 @@ private struct CodeBlockView: View {
             .padding(.vertical, 2)
             .background(t.containerHigh)
 
-            ScrollView(.horizontal, showsIndicators: false) {
+            HorizontalScrollBox {
                 Text(code)
                     .font(.system(size: 13, design: .monospaced))
                     .foregroundStyle(t.text)
@@ -228,7 +228,7 @@ private struct TableBlockView: View {
     @Environment(\.tokens) private var t
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        HorizontalScrollBox {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 0) {
                     ForEach(Array(headers.enumerated()), id: \.offset) { _, h in
@@ -263,6 +263,57 @@ private struct TableBlockView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(t.containerHighest, lineWidth: 1)
         )
+    }
+}
+
+/// Horizontal ScrollView that reports its frame and active drag state so SwipeToReply ignores sideways table/code scrolling.
+private struct HorizontalScrollBox<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @State private var viewportWidth: CGFloat = 0
+    @State private var contentWidth: CGFloat = 0
+    @State private var activeScroll = false
+
+    private var shouldExcludeSwipe: Bool {
+        // Default to excluded until measured so a drag on the first layout pass cannot hijack scrolling.
+        viewportWidth <= 0 || contentWidth <= 0 || contentWidth > viewportWidth + 1
+    }
+
+    var body: some View {
+        scrollView
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .background {
+                GeometryReader { outer in
+                    Color.clear
+                        .onAppear { viewportWidth = outer.size.width }
+                        .onChange(of: outer.size.width) { _, w in viewportWidth = w }
+                        .preference(
+                            key: HorizontalScrollExclusionKey.self,
+                            value: shouldExcludeSwipe ? [outer.frame(in: SwipeToReplySpace.space)] : []
+                        )
+                }
+            }
+            .preference(key: HorizontalScrollActiveKey.self, value: activeScroll)
+    }
+
+    @ViewBuilder
+    private var scrollView: some View {
+        let base = ScrollView(.horizontal, showsIndicators: false) {
+            content()
+                .background {
+                    GeometryReader { inner in
+                        Color.clear
+                            .onAppear { contentWidth = inner.size.width }
+                            .onChange(of: inner.size.width) { _, w in contentWidth = w }
+                    }
+                }
+        }
+        if #available(iOS 18.0, *) {
+            base.onScrollPhaseChange { _, phase in
+                activeScroll = phase == .tracking || phase == .interacting
+            }
+        } else {
+            base
+        }
     }
 }
 
@@ -592,7 +643,7 @@ private struct MatrixChartBody: View {
     @Environment(\.tokens) private var t
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        HorizontalScrollBox {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text("").frame(width: 96, alignment: .leading)
@@ -655,7 +706,7 @@ private struct CompareChartBody: View {
     @Environment(\.tokens) private var t
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        HorizontalScrollBox {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text("").frame(width: 96, alignment: .leading)
@@ -702,7 +753,7 @@ private struct CalendarChartBody: View {
         let maxV = max(1, days.map(\.value).max() ?? 1)
         let recent = Array(days.prefix(84).reversed())
         let cols = Array(repeating: GridItem(.fixed(11), spacing: 3), count: 12)
-        ScrollView(.horizontal, showsIndicators: false) {
+        HorizontalScrollBox {
             LazyVGrid(columns: cols, spacing: 3) {
                 ForEach(Array(recent.enumerated()), id: \.offset) { _, d in
                     let alpha = d.value <= 0 ? 0.12 : (0.25 + 0.75 * min(1, d.value / maxV))

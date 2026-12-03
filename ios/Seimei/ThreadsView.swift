@@ -394,7 +394,8 @@ struct DraftThreadView: View {
                 .accessibilityLabel("Send")
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.top, 4)
+            .padding(.bottom, 4)
         }
         .background(t.surfaceLow.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
@@ -493,7 +494,7 @@ struct ThreadDetailView: View {
                         .padding(.vertical, 4)
                     }
 
-                    Color.clear.frame(height: 14).id("bottom")
+                    Color.clear.frame(height: 1).id("bottom")
                         .onAppear {
                             if !pinState.hasGeometry && !pinState.userInteracting { pinState.pinned = true }
                         }
@@ -850,7 +851,8 @@ struct DetailComposer: View {
             }
             .glassGroup(spacing: 8)
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.top, 4)
+            .padding(.bottom, 4)
         }
     }
 }

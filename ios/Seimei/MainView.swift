@@ -20,38 +20,45 @@ struct MainView: View {
     }
 
     @State private var drawerOpen = false
+    @State private var containerWidth: CGFloat = 390
     @GestureState(resetTransaction: Transaction(animation: Motion.spring))
     private var dragState: DrawerDragState = .inactive
     @State private var openLock: DragLock = .none
     @State private var closeLock: DragLock = .none
 
     var body: some View {
-        GeometryReader { geo in
-            let width = min(312, max(280, geo.size.width * 0.82))
-            let progress = drawerProgress(width: width)
-            let drawerOffset = (progress - 1) * (width + 2)
+        let width = min(312, max(280, containerWidth * 0.82))
+        let progress = drawerProgress(width: width)
+        let drawerOffset = (progress - 1) * (width + 2)
 
-            ZStack(alignment: .leading) {
-                mainStack
-                    .simultaneousGesture(
-                        openDrawerGesture(width: width),
-                        including: (!drawerOpen && model.navPath.isEmpty) ? .all : .subviews
-                    )
+        ZStack(alignment: .leading) {
+            mainStack
+                .simultaneousGesture(
+                    openDrawerGesture(width: width),
+                    including: (!drawerOpen && model.navPath.isEmpty) ? .all : .subviews
+                )
 
-                drawerOverlay(progress: progress, width: width, drawerOffset: drawerOffset)
+            drawerOverlay(progress: progress, width: width, drawerOffset: drawerOffset)
+        }
+        // Measure width in a background reader so NavigationStack stays full-height through safe areas.
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { containerWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { _, w in containerWidth = w }
             }
-            .sensoryFeedback(.impact(weight: .light), trigger: drawerOpen)
-            .sensoryFeedback(.selection, trigger: model.destination)
-            .onChange(of: drawerOpen) { _, isOpen in
-                if isOpen {
-                    Task { await model.refreshWatches() }
-                }
+        }
+        .sensoryFeedback(.impact(weight: .light), trigger: drawerOpen)
+        .sensoryFeedback(.selection, trigger: model.destination)
+        .onChange(of: drawerOpen) { _, isOpen in
+            if isOpen {
+                Task { await model.refreshWatches() }
             }
-            .onChange(of: dragState) { _, next in
-                if next == .inactive {
-                    openLock = .none
-                    closeLock = .none
-                }
+        }
+        .onChange(of: dragState) { _, next in
+            if next == .inactive {
+                openLock = .none
+                closeLock = .none
             }
         }
     }
@@ -62,7 +69,7 @@ struct MainView: View {
         NavigationStack(path: $model.navPath) {
             destinationHost
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(t.surface.ignoresSafeArea())
+                .background(t.surfaceLow, ignoresSafeAreaEdges: .bottom)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     VStack(spacing: 0) {
                         topHeader
@@ -414,14 +421,15 @@ struct MainView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(t.surfaceLow)
-        .clipShape(
-            UnevenRoundedRectangle(
-                topLeadingRadius: 28, bottomLeadingRadius: 0,
-                bottomTrailingRadius: 0, topTrailingRadius: 28,
-                style: .continuous
-            )
-        )
+        .background(t.surfaceLow, ignoresSafeAreaEdges: .bottom)
+        // Round only the top corners against the header without clipping the bottom safe area.
+        .overlay(alignment: .top) {
+            TopCornerCutout(radius: 28)
+                .fill(t.surface, style: FillStyle(eoFill: true))
+                .frame(height: 44)
+                .clipped()
+                .allowsHitTesting(false)
+        }
         .animation(Motion.snappy, value: model.destination)
     }
 
@@ -870,5 +878,28 @@ private struct DrawerRowButtonStyle: ButtonStyle {
             return pressed ? tokens.primaryContainer.opacity(0.8) : tokens.primaryContainer
         }
         return pressed ? tokens.containerHigh.opacity(0.85) : Color.clear
+    }
+}
+
+/// Even-odd shape painting only the top-left and top-right rounded corner spandrels.
+private struct TopCornerCutout: Shape {
+    let radius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.addRect(rect)
+        // Extend below rect.maxY (paired with .clipped()) so no bottom edge seam appears.
+        let inner = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height + radius)
+        path.addPath(
+            UnevenRoundedRectangle(
+                topLeadingRadius: radius,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: radius,
+                style: .continuous
+            )
+            .path(in: inner)
+        )
+        return path
     }
 }

@@ -57,7 +57,7 @@ struct ChatView: View {
                 if !pinState.pinned && !items.isEmpty {
                     latestButton(proxy: proxy)
                         .padding(.trailing, 16)
-                        .padding(.bottom, 74)
+                        .padding(.bottom, 64)
                         .transition(.scale(scale: 0.85).combined(with: .opacity))
                 }
             }
@@ -160,7 +160,7 @@ struct ChatView: View {
                 }
 
                 Color.clear
-                    .frame(height: 14)
+                    .frame(height: 1)
                     .id("bottom")
                     .onAppear {
                         if !pinState.hasGeometry && !pinState.userInteracting {
@@ -723,8 +723,8 @@ struct ChatView: View {
         }
         .glassGroup(spacing: 8)
         .padding(.horizontal, 12)
-        .padding(.top, 6)
-        .padding(.bottom, 8)
+        .padding(.top, 4)
+        .padding(.bottom, 4)
         .animation(Motion.snappy, value: showStopButton)
         .animation(Motion.snappy, value: canSend)
     }
@@ -766,6 +766,27 @@ struct ChatView: View {
 
 // MARK: - Swipe Left To Reply
 
+/// Shared coordinate space and preferences so horizontally scrollable blocks suppress swipe-to-reply.
+enum SwipeToReplySpace {
+    static var space: NamedCoordinateSpace { .named("SwipeToReply") }
+}
+
+struct HorizontalScrollExclusionKey: PreferenceKey {
+    static let defaultValue: [CGRect] = []
+
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+struct HorizontalScrollActiveKey: PreferenceKey {
+    static let defaultValue = false
+
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 struct SwipeToReply<Content: View>: View {
     let enabled: Bool
     let onReply: () -> Void
@@ -788,11 +809,18 @@ struct SwipeToReply<Content: View>: View {
     private var phase: DragPhase = .inactive
     @State private var lock: DragLock = .none
     @State private var crossed = false
+    @State private var excludedRects: [CGRect] = []
+    @State private var horizontalScrollActive = false
     private let threshold: CGFloat = 60
 
     private var dx: CGFloat {
         if case .pulling(let v) = phase { return v }
         return 0
+    }
+
+    private func isExcluded(_ point: CGPoint) -> Bool {
+        if horizontalScrollActive { return true }
+        return excludedRects.contains { $0.insetBy(dx: -2, dy: -2).contains(point) }
     }
 
     var body: some View {
@@ -807,13 +835,17 @@ struct SwipeToReply<Content: View>: View {
             content()
                 .offset(x: -dx)
         }
-        // Simultaneous gesture with direction lock so vertical scroll and left-edge swipes stay unblocked.
+        // Simultaneous gesture with direction lock and horizontal-scroll exclusion so vertical scroll, tables, and edge swipes stay unblocked.
         .simultaneousGesture(
-            DragGesture(minimumDistance: 24)
+            DragGesture(minimumDistance: 24, coordinateSpace: SwipeToReplySpace.space)
                 .updating($phase) { value, state, _ in
                     guard enabled else { return }
                     switch state {
                     case .inactive:
+                        if isExcluded(value.startLocation) {
+                            state = .rejected
+                            return
+                        }
                         let tx = value.translation.width
                         let ty = value.translation.height
                         if tx < 0 && abs(tx) > abs(ty) * 1.4 {
@@ -822,6 +854,10 @@ struct SwipeToReply<Content: View>: View {
                             state = .rejected
                         }
                     case .pulling:
+                        if horizontalScrollActive {
+                            state = .rejected
+                            return
+                        }
                         state = .pulling(max(0, min(threshold * 1.25, -value.translation.width)))
                     case .rejected:
                         break
@@ -830,9 +866,18 @@ struct SwipeToReply<Content: View>: View {
                 .onChanged { value in
                     guard enabled else { return }
                     if lock == .none {
+                        if isExcluded(value.startLocation) {
+                            lock = .rejected
+                            return
+                        }
                         let tx = value.translation.width
                         let ty = value.translation.height
                         lock = (tx < 0 && abs(tx) > abs(ty) * 1.4) ? .pulling : .rejected
+                    }
+                    if horizontalScrollActive {
+                        lock = .rejected
+                        crossed = false
+                        return
                     }
                     guard lock == .pulling else { return }
                     let pulled = min(threshold * 1.25, max(0, -value.translation.width))
@@ -842,13 +887,27 @@ struct SwipeToReply<Content: View>: View {
                     }
                 }
                 .onEnded { value in
-                    let shouldReply = lock == .pulling && crossed && -value.translation.width >= threshold * 0.8
+                    let shouldReply = lock == .pulling && crossed && !horizontalScrollActive
+                        && -value.translation.width >= threshold * 0.8
                     lock = .none
                     crossed = false
                     if shouldReply { onReply() }
                 },
             including: enabled ? .all : .subviews
         )
+        .coordinateSpace(SwipeToReplySpace.space)
+        .onPreferenceChange(HorizontalScrollExclusionKey.self) { rects in
+            if phase == .inactive {
+                excludedRects = rects
+            }
+        }
+        .onPreferenceChange(HorizontalScrollActiveKey.self) { active in
+            horizontalScrollActive = active
+            if active && lock == .pulling {
+                lock = .rejected
+                crossed = false
+            }
+        }
         .onChange(of: phase) { _, next in
             if next == .inactive {
                 lock = .none
