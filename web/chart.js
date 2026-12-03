@@ -382,6 +382,12 @@ const sizes = new ResizeObserver((entries) => {
   }
 });
 
+export function unobserveCharts(root) {
+  if (!root) return;
+  if (root.matches?.('.chart.drawn')) sizes.unobserve(root);
+  for (const box of root.querySelectorAll('.chart.drawn')) sizes.unobserve(box);
+}
+
 // Draws each chart block md() left in [root], at its width, again when the width changes.
 // A drawn one keeps its source, so a reply still streaming can keep it while the text around it grows.
 export function drawCharts(root) {

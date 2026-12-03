@@ -1,6 +1,6 @@
 // The conversation with seimei: rendering events, live text, approval cards, and the composer.
 import { md, mdBlocks } from './md.js';
-import { drawCharts } from './chart.js';
+import { drawCharts, unobserveCharts } from './chart.js';
 import { drawMaths } from './tex.js';
 import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash } from './util.js';
 import { openWorker, openThread, openDraft } from './agents.js';
@@ -362,6 +362,14 @@ class Activity {
     this.label();
   }
 
+  finish() {
+    if (this.live_) this.unlive();
+    if (!this.running) return;
+    for (const r of this.rows.values()) r.row.classList.remove('run');
+    this.running = 0;
+    this.label();
+  }
+
   result(ev) {
     const r = this.rows.get(ev.tool_id);
     if (ev.tool_id === this.live_) this.unlive();
@@ -487,11 +495,15 @@ function richLive(s) {
     const frag = tpl.content;
     restoreDrawn(frag);
     const added = frag.childNodes.length;
-    const inserted = [...frag.children];
+    const hasChart = frozenHtml.includes('class="chart"');
+    const hasTex = frozenHtml.includes('class="tex"');
+    const inserted = (hasChart || hasTex) ? [...frag.children] : null;
     node.append(frag);
-    for (const elNode of inserted) {
-      drawCharts(elNode);
-      drawMaths(elNode);
+    if (inserted) {
+      for (const elNode of inserted) {
+        if (hasChart) drawCharts(elNode);
+        if (hasTex) drawMaths(elNode);
+      }
     }
     s.frozenNodes = keepFrom + added;
     // Advance frozenAt in normalized coordinates by matching the raw prefix consumed.
@@ -506,13 +518,18 @@ function richLive(s) {
     tpl.innerHTML = liveHtml;
     const frag = tpl.content;
     restoreDrawn(frag);
-    const inserted = [...frag.children];
+    const hasChart = liveHtml.includes('class="chart"');
+    const hasTex = liveHtml.includes('class="tex"');
+    const inserted = (hasChart || hasTex) ? [...frag.children] : null;
     node.append(frag);
-    for (const elNode of inserted) {
-      drawCharts(elNode);
-      drawMaths(elNode);
+    if (inserted) {
+      for (const elNode of inserted) {
+        if (hasChart) drawCharts(elNode);
+        if (hasTex) drawMaths(elNode);
+      }
     }
   }
+  for (const leftover of drawn.values()) unobserveCharts(leftover);
 }
 
 // A quiet line naming a shikigami, one tap from its page: what seimei's own sentence above didn't say.
@@ -593,6 +610,12 @@ function workerCard(ev) {
 
 // Long card bodies get "Show more", right under the text (above a question's buttons).
 // Watched while the card lives: a card drawn on a hidden tab has no size yet, and a new text size can clip a body or free it.
+export function unobserveClips(root) {
+  if (!root) return;
+  if (root.matches?.('.rbody, .body')) clipWatch.unobserve(root);
+  for (const b of root.querySelectorAll('.rbody, .body')) clipWatch.unobserve(b);
+}
+
 const clipWatch = new ResizeObserver((entries) => {
   // Batch layout reads before DOM writes so a burst of cards does not thrash layout.
   const updates = [];
@@ -1242,6 +1265,7 @@ export class Renderer {
     for (const id of allTids) {
       this.completed.set(id, { trace, ev });
       this.turns.delete(id);
+      this.liveActivities.get(id)?.finish();
       this.liveActivities.delete(id);
       this.pendingDone.delete(id);
       const tnode = this.seenFrom.get(id);
@@ -1276,6 +1300,8 @@ export class Renderer {
 
   // Compact historical multi-step turns logged before `turn_done` existed.
   finishLegacy() {
+    this.activity?.finish();
+    this.activity = null;
     const leg = this.legacy;
     this.legacy = null;
     if (!this.compact || !leg || leg.broken || leg.items.length < 2) return;
@@ -1401,7 +1427,10 @@ export class Renderer {
       const trace = hit.node.querySelector(':scope > .turn-trace');
       const rbtn = hit.node.querySelector(':scope > .rbtn');
       const replyBtn = hit.node.querySelector(':scope > .reply-btn');
+      unobserveCharts(hit.node);
       hit.node.innerHTML = md(ev.text || '');
+      drawCharts(hit.node);
+      drawMaths(hit.node);
       if (trace) hit.node.prepend(trace);
       if (re) hit.node.prepend(re);
       if (tag) hit.node.prepend(tag);
@@ -1457,12 +1486,14 @@ export class Renderer {
     // Each dispatcher turn in the trajectory opens with what started it.
     if (this.lane === 't' && ev.turn && ev.turn !== this.turn && ev.type !== 'tool_result') {
       this.turn = ev.turn;
+      this.activity?.finish();
       this.activity = null;
       this.trig(ev);
     } else if (this.lane === 't' && !ev.turn) this.turn = null;
     // The part of an event turn that came to the chat (a picture, a reply for the user) says what started it once per turn.
     if (this.lane === 'c' && ev.from && ev.type !== 'tool_result' && ev.type !== 'user') {
       if (!this.seenFrom.has(ev.from)) {
+        this.activity?.finish();
         this.activity = null;
         const tnode = this.trig(ev);
         this.seenFrom.set(ev.from, tnode);
@@ -1722,12 +1753,18 @@ function syncTaskBar() {
       }
     }
     taskStop.disabled = stopping;
-    if (!taskTimer) taskTimer = setInterval(updateTaskBarText, 1000);
+    const needTick = !document.hidden && S.tab === 'chat' && !document.body.classList.contains('spage-open') && !!S.session.turn_started;
+    if (needTick && !taskTimer) taskTimer = setInterval(updateTaskBarText, 1000);
+    else if (!needTick && taskTimer) {
+      clearInterval(taskTimer);
+      taskTimer = 0;
+    }
   } else if (taskTimer) {
     clearInterval(taskTimer);
     taskTimer = 0;
   }
 }
+hooks.syncTaskBar = syncTaskBar;
 
 function anyLiveIn(parent) {
   for (const s of streams.values()) {
@@ -1766,10 +1803,50 @@ export function render() {
   hooks.chrome();
 }
 
+const STREAM_FLUSH_MS = 50;
+
+function flushStream(s) {
+  s.frame = 0;
+  s.timer = 0;
+  s.dirty = false;
+  s.lastFlush = performance.now();
+  const stick = s.stick || pinned;
+  s.stick = false;
+  if (s.node) richLive(s);
+  if (stick) toBottom();
+}
+
+function scheduleStream(s) {
+  s.dirty = true;
+  if (document.hidden || s.frame || s.timer) return;
+  const wait = Math.max(0, STREAM_FLUSH_MS - (performance.now() - (s.lastFlush || 0)));
+  if (wait <= 4) {
+    s.frame = requestAnimationFrame(() => flushStream(s));
+  } else {
+    s.timer = setTimeout(() => {
+      s.timer = 0;
+      if (!document.hidden && s.dirty && !s.frame) s.frame = requestAnimationFrame(() => flushStream(s));
+    }, wait);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  syncTaskBar();
+  if (document.hidden) return;
+  for (const s of streams.values()) {
+    if (s.dirty) scheduleStream(s);
+  }
+});
+
 export function clearLive(streamKey = null) {
   const drop = (k, s) => {
     if (s.frame) cancelAnimationFrame(s.frame);
-    s.node?.remove();
+    if (s.timer) clearTimeout(s.timer);
+    if (s.node) {
+      unobserveCharts(s.node);
+      unobserveClips(s.node);
+      s.node.remove();
+    }
     streams.delete(k);
   };
   if (streamKey === null) {
@@ -1797,7 +1874,7 @@ export function onDelta(text, lane, streamKey = 'main', re = null) {
     const isQuick = streamKey !== 'main';
     const node = el('div', `msg assistant live${isQuick ? ' quick' : ''}`);
     node.hidden = lane !== (S.lane === 't' ? 't' : 'c');
-    const stick = nearBottom();
+    const stick = pinned;
     let frozenNodes = 0;
     if (isQuick) {
       node.append(el('span', 'msg-tag quick', 'Alongside'));
@@ -1808,24 +1885,19 @@ export function onDelta(text, lane, streamKey = 'main', re = null) {
         frozenNodes++;
       }
     }
-    s = { node, text, lane: lane === 't' ? 't' : 'c', re, frame: 0, stick, frozenAt: 0, frozenNodes };
+    s = { node, text, lane: lane === 't' ? 't' : 'c', re, frame: 0, timer: 0, dirty: false, lastFlush: 0, stick, frozenAt: 0, frozenNodes };
     streams.set(streamKey, s);
-    richLive(s);
     parent.append(node);
     syncWorking();
-    if (stick) toBottom();
+    if (document.hidden) {
+      s.dirty = true;
+    } else {
+      flushStream(s);
+    }
     return;
   }
   s.text += text;
-  if (!s.frame) {
-    s.frame = requestAnimationFrame(() => {
-      s.frame = 0;
-      const stick = s.stick || nearBottom();
-      s.stick = false;
-      if (s.node) richLive(s);
-      if (stick) toBottom();
-    });
-  }
+  scheduleStream(s);
 }
 
 const MAX_DOM = 600;
@@ -1983,7 +2055,10 @@ export function showLane(lane, goto = null) {
       $(id).setAttribute('aria-selected', String(l === lane));
     }
     log.setAttribute('aria-label', { c: 'Chat', t: 'Trajectory', k: 'Tasks' }[lane]);
-    if (lane === 'k') renderTasks();
+    if (lane === 'k') {
+      hooks.ensureTasks?.();
+      renderTasks();
+    }
     for (const s of streams.values()) {
       s.node.hidden = s.lane !== (lane === 't' ? 't' : 'c');
     }
