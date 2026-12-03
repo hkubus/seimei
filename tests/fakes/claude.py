@@ -398,6 +398,10 @@ async def dispatcher(self: Fake, text: str, images: int):
         await self.tool("Bash", {"command": "ls ~/src"}, "seimei\nyah\nhrx")
         await self.tool("Read", {"file_path": f"{HOME}/src/yah/README.md"}, "# yah")
         await self.say("Listed it.")
+    elif t == "watchchat":
+        await self.say("chat: Checking the watch target.")
+        await self.tool("Bash", {"command": "echo check-watch"}, "healthy")
+        await self.say("Watch check complete: all green.")
     elif t == "multistep":
         self.think("Checking the first source.")
         await self.tool("Bash", {"command": "echo source1"}, "ok 1")
@@ -555,12 +559,14 @@ async def shikigami(self: Fake, text: str):
 
 
 async def quick(self: Fake, text: str):
-    """A concurrent quick-lane answer: echoes or runs one read-only lookup."""
+    """A concurrent quick-lane answer: echoes, runs one read-only lookup, or hands off an action."""
     t = command(text)
     if t == "quicktool":
         self.think("Looking up the file.")
         await self.tool("Read", {"file_path": f"{HOME}/README.md"}, "# readme")
         await self.say("Quick looked it up.")
+    elif t == "quickhandoff":
+        await self.say("handoff: start the requested task")
     else:
         q = text.strip().split("\n\n")[-1].strip()
         await self.say(f"Quick: {q[:200]}")

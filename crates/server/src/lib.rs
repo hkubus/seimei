@@ -2056,17 +2056,23 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
         }
         None => None,
     };
-    let parallel = b["mode"].as_str() == Some("parallel");
-    if parallel && app.dispatcher.busy() && !app.approvals.dispatcher_open() {
-        let id = app.quick.send(QuickRequest {
-            text: said,
-            names,
-            images: saved,
-            files: infos,
-            cid,
-            reply: reply.map(|e| (*e).clone()),
-        });
-        return ok(json!({"ok": true, "mode": "parallel", "id": id}));
+    let mode = b["mode"].as_str().unwrap_or("");
+    if app.dispatcher.busy() && !app.approvals.dispatcher_open() {
+        if mode == "parallel" {
+            let id = app.quick.send(QuickRequest {
+                text: said,
+                names,
+                images: saved,
+                files: infos,
+                cid,
+                reply: reply.map(|e| (*e).clone()),
+            });
+            return ok(json!({"ok": true, "mode": "parallel", "id": id}));
+        }
+        if mode == "queue" {
+            let id = app.dispatcher.queue(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
+            return ok(json!({"ok": true, "mode": "queue", "id": id}));
+        }
     }
     app.approvals.chat();
     app.dispatcher.send(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());

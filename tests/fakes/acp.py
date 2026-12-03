@@ -153,6 +153,9 @@ def turn(sid: str, text: str, req_id: int) -> str:
         update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_st2", "status": "completed",
                      "content": [{"type": "content", "content": {"type": "text", "text": "step 2"}}]})
         say(sid, "Slow task complete.")
+    elif cmd == "!quickhandoff":
+        for part in ["han", "doff:", " run the action"]:
+            say(sid, part)
     elif cmd == "!quickread":
         call = {"toolCallId": "call_qr", "title": "Read README", "kind": "read", "status": "pending",
                 "rawInput": {"file_path": "/tmp/README.md"}}

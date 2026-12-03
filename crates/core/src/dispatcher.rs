@@ -93,6 +93,8 @@ fn asks(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::asks;
 
     /// [dispatcher] model and effort as the CLI gets them: fable named as the plan's, an unknown effort left to the CLI.
@@ -535,6 +537,136 @@ mod tests {
         assert_eq!(h_none.compacted, 0);
         let _ = std::fs::remove_dir_all(&dir_none);
     }
+
+    #[tokio::test]
+    async fn queued_messages_run_one_turn_at_a_time_and_clear_on_interrupt() {
+        let (dir, events, mut t) = test_turns("");
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let d = t.d.clone();
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+            (h.sent, t.queued.len())
+        });
+
+        // Start turn 1, then queue two follow-ups while busy.
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "first".into(), images: vec![], src: Some(super::Source::User(1)) })
+            .unwrap();
+        ev_tx.send(super::Ev::Step).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        cmd_tx
+            .send(super::Cmd::Queue { text: "second".into(), images: vec![], src: Some(super::Source::User(2)) })
+            .unwrap();
+        cmd_tx
+            .send(super::Cmd::Queue { text: "third".into(), images: vec![], src: Some(super::Source::User(3)) })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert_eq!(d.state()["queued"], json!(2));
+
+        // Ending turn 1 pops ONLY "second", leaving "third" queued.
+        ev_tx.send(super::Ev::Reply("done 1".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert_eq!(d.state()["queued"], json!(1));
+
+        // Interrupting turn 2 clears remaining queued messages.
+        ev_tx.send(super::Ev::Step).unwrap();
+        cmd_tx.send(super::Cmd::Interrupt).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert_eq!(d.state()["queued"], json!(0));
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        let (sent, queued_left) = handle.await.unwrap();
+        assert_eq!(queued_left, 0);
+        assert_eq!(sent.len(), 2, "only first and second should have been sent: {sent:?}");
+        assert!(sent[0].contains("first") && sent[1].contains("second"));
+        assert!(events.after(0).iter().any(|e| e["type"] == "assistant" && e["text"] == "done 1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mid_turn_steer_emits_or_merges_turn_done_without_orphans() {
+        let (dir, events, mut t) = test_turns("");
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+        });
+
+        // Case 1: Pre-steer turn ran a tool with no reply yet -> merged_turn_ids carries turn 10 into turn 11.
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "task 10".into(), images: vec![], src: Some(super::Source::User(10)) })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx
+            .send(super::Ev::Tool {
+                id: "t1".into(),
+                name: "Bash".into(),
+                input: json!({"command": "echo hi"}),
+                agent: None,
+            })
+            .unwrap();
+        ev_tx.send(super::Ev::Result { id: "t1".into(), text: "hi".into(), error: false }).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "steer 11".into(), images: vec![], src: Some(super::Source::User(11)) })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("Steered answer.".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Case 2: Pre-steer turn had a tool + reply -> turn_done emitted immediately for turn 20 when steered by 21.
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "task 20".into(), images: vec![], src: Some(super::Source::User(20)) })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx
+            .send(super::Ev::Tool {
+                id: "t2".into(),
+                name: "Read".into(),
+                input: json!({"file_path": "/tmp/a"}),
+                agent: None,
+            })
+            .unwrap();
+        ev_tx.send(super::Ev::Result { id: "t2".into(), text: "ok".into(), error: false }).unwrap();
+        ev_tx.send(super::Ev::Reply("Partial 20.".into())).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "steer 21".into(), images: vec![], src: Some(super::Source::User(21)) })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("Final 21.".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        handle.await.unwrap();
+
+        let evs = events.after(0);
+        let d11 = evs.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == json!(11)).expect("turn_done 11");
+        assert_eq!(d11["merged_turn_ids"], json!([10]));
+        assert_eq!(d11["tools"], json!(1));
+        let d20 = evs.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == json!(20)).expect("turn_done 20");
+        assert_eq!(d20["tools"], json!(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Lowercase, one space between words.
@@ -696,6 +828,12 @@ enum Cmd {
         images: Vec<(String, String)>,
         src: Option<Source>,
     },
+    /// Runs as its own clean turn after the active turn finishes (or at once when idle).
+    Queue {
+        text: String,
+        images: Vec<(String, String)>,
+        src: Option<Source>,
+    },
     Note {
         text: String,
         key: Option<String>,
@@ -817,6 +955,8 @@ pub struct Dispatcher {
     busy: AtomicBool,
     /// Active concurrent quick-answer turns running alongside the dispatcher.
     pub quick_busy: Arc<AtomicUsize>,
+    /// Follow-up user messages queued to run cleanly once the active turn finishes.
+    pub queued_count: Arc<AtomicUsize>,
     progress: std::sync::Mutex<Option<TurnProgress>>,
     tx: mpsc::UnboundedSender<Cmd>,
     rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Cmd>>>,
@@ -863,6 +1003,7 @@ impl Dispatcher {
             connected: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             quick_busy: Arc::new(AtomicUsize::new(0)),
+            queued_count: Arc::new(AtomicUsize::new(0)),
             progress: std::sync::Mutex::new(None),
             tx,
             rx: std::sync::Mutex::new(Some(rx)),
@@ -894,6 +1035,7 @@ impl Dispatcher {
             "busy": self.busy.load(Ordering::Relaxed),
             "harness": self.cfg.harness,
             "quick_busy": self.quick_busy.load(Ordering::Relaxed),
+            "queued": self.queued_count.load(Ordering::Relaxed),
         });
         if let Some(p) = self.progress.lock().unwrap().as_ref() {
             s["turn_id"] = json!(p.id);
@@ -990,22 +1132,40 @@ impl Dispatcher {
         cid: Option<&str>,
         reply: Option<&Value>,
     ) {
-        self.post(text, names, images, files, cid, reply, None, None);
+        self.post(text, names, images, files, cid, reply, None, None, false);
+    }
+
+    /// Logs the user's message with a queued mark and runs it as its own turn after the active turn finishes.
+    pub fn queue(
+        &self,
+        text: &str,
+        names: &[String],
+        images: Vec<(String, String)>,
+        files: &[Value],
+        cid: Option<&str>,
+        reply: Option<&Value>,
+    ) -> i64 {
+        self.post(text, names, images, files, cid, reply, None, None, true)
+    }
+
+    /// Enqueues a user message that is already in the event log (used by QuickLane handoff).
+    pub fn enqueue_existing(&self, user_id: i64, text: String, images: Vec<(String, String)>) {
+        let _ = self.tx.send(Cmd::Queue { text, images, src: Some(Source::User(user_id)) });
     }
 
     /// The user sends a side thread's summary: their message, tagged with the thread (id, name), answering what the thread started from.
     pub fn send_from_thread(&self, text: &str, thread: (&str, &str), reply: Option<&Value>) {
-        self.post(text, &[], vec![], &[], None, reply, Some(thread), None);
+        self.post(text, &[], vec![], &[], None, reply, Some(thread), None, false);
     }
 
     /// The voice partner's ask_seimei: the request in the thread as the user's, marked voice, and to the dispatcher with a [voice] tag. Returns its event id: the reply answers it.
     pub fn send_voice(&self, text: &str) -> i64 {
-        self.post(text, &[], vec![], &[], None, None, None, Some(("", false)))
+        self.post(text, &[], vec![], &[], None, None, None, Some(("", false)), false)
     }
 
     /// What the user said in a direct voice call: in the thread marked spoken, and to the dispatcher with a [voice call] tag and `extra` after it. Returns its event id: the reply answers it.
     pub fn send_spoken(&self, text: &str, extra: &str) -> i64 {
-        self.post(text, &[], vec![], &[], None, None, None, Some((extra, true)))
+        self.post(text, &[], vec![], &[], None, None, None, Some((extra, true)), false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1020,9 +1180,14 @@ impl Dispatcher {
         thread: Option<(&str, &str)>,
         // A voice message: what goes to the dispatcher after the text, and whether the user said it in a direct call.
         voice: Option<(&str, bool)>,
+        queued: bool,
     ) -> i64 {
         let (shown, said) = reply.map(quoted).unwrap_or_default();
         let mut ev = json!({"type": "user", "text": text});
+        if queued {
+            ev["lane"] = json!("c");
+            ev["queued"] = json!(true);
+        }
         if let Some((_, spoken)) = voice {
             ev["voice"] = json!(true);
             if spoken {
@@ -1084,7 +1249,12 @@ impl Dispatcher {
             text += &lines.join("\n");
         }
         let id = ev["id"].as_i64().unwrap_or(0);
-        let _ = self.tx.send(Cmd::Deliver { text, images, src: Some(Source::User(id)) });
+        let cmd = if queued {
+            Cmd::Queue { text, images, src: Some(Source::User(id)) }
+        } else {
+            Cmd::Deliver { text, images, src: Some(Source::User(id)) }
+        };
+        let _ = self.tx.send(cmd);
         id
     }
 
@@ -1379,6 +1549,8 @@ struct TurnMeta {
     tools: usize,
     thoughts: usize,
     replies: Vec<i64>,
+    /// Earlier turn_ids whose pre-steer steps belong to this turn's final compaction trace.
+    merged_turn_ids: Vec<i64>,
     doing: String,
     prompt: String,
 }
@@ -1398,10 +1570,14 @@ struct Turns {
     compact_after_used: Option<i64>,
     /// Active chat-lane turn metadata for progress reporting and post-turn compaction.
     turn_meta: Option<TurnMeta>,
+    /// Start time of an event/watch turn so its promoted chat trace reports full duration.
+    event_turn_started: Option<f64>,
     /// Messages that came while there was no session.
     pending: Vec<Content>,
     /// Deliveries that arrived while `compacting` was true.
     after_compact: Vec<Deferred>,
+    /// Queued user messages held until the running turn settles, then executed one turn at a time.
+    queued: Vec<Deferred>,
     /// Notes for the next message, each "\0key\0text" or plain.
     notes: Vec<String>,
     notes_due: Option<Instant>,
@@ -1481,8 +1657,10 @@ impl Turns {
             turn_compacted: false,
             compact_after_used: None,
             turn_meta: None,
+            event_turn_started: None,
             pending: vec![],
             after_compact: vec![],
+            queued: vec![],
             notes: vec![],
             notes_due: None,
             idle_due: None,
@@ -1614,6 +1792,62 @@ impl Turns {
         }
     }
 
+    /// Updates `queued_count` on `Dispatcher` and optionally flashes a state update.
+    fn sync_queued(&self, flash: bool) {
+        self.d.queued_count.store(self.queued.len(), Ordering::Relaxed);
+        if flash {
+            self.events.flash(self.d.state());
+        }
+    }
+
+    /// Emits `turn_done` for a completed chat-lane turn when it has steps, thoughts, or merged pre-steer turns.
+    fn emit_turn_done(&self, meta: TurnMeta) {
+        let Some(final_id) = meta.replies.last().copied() else { return };
+        let interim = meta.replies.len().saturating_sub(1);
+        let steps = meta.tools + interim;
+        if steps == 0 && meta.thoughts == 0 && meta.merged_turn_ids.is_empty() {
+            return;
+        }
+        let duration = ((crate::util::now() - meta.started).max(0.0) * 10.0).round() / 10.0;
+        let mut done = json!({
+            "type": "turn_done",
+            "lane": "c",
+            "turn_id": meta.id,
+            "final_id": final_id,
+            "steps": steps,
+            "tools": meta.tools,
+            "interim": interim,
+            "thoughts": meta.thoughts,
+            "duration": duration,
+        });
+        if let Some(re) = meta.re {
+            done["re"] = json!(re);
+        }
+        if !meta.merged_turn_ids.is_empty() {
+            done["merged_turn_ids"] = json!(meta.merged_turn_ids);
+        }
+        self.events.add(done);
+    }
+
+    /// Pops and sends the next queued user message as its own clean turn.
+    fn pop_queued(&mut self, h: &mut dyn Harness) -> Result<bool, String> {
+        if self.queued.is_empty() {
+            return Ok(false);
+        }
+        let next = self.queued.remove(0);
+        self.sync_queued(false);
+        if let Some(c) = self.deliver(next.text, next.images, next.src) {
+            if let Err(e) = send_or_requeue(&mut self.pending, c, h) {
+                self.sync_queued(true);
+                return Err(e);
+            }
+            self.sync_queued(true);
+            return Ok(true);
+        }
+        self.sync_queued(true);
+        Ok(false)
+    }
+
     /// Ensures `turn_meta` is initialized when an event turn was promoted to the chat lane.
     fn ensure_chat_meta(&mut self, ev: &Value) -> Option<&mut TurnMeta> {
         if ev["lane"] != "c" {
@@ -1624,10 +1858,11 @@ impl Turns {
             self.turn_meta = Some(TurnMeta {
                 id,
                 re: ev["re"].as_i64(),
-                started: crate::util::now(),
+                started: self.event_turn_started.unwrap_or_else(crate::util::now),
                 tools: 0,
                 thoughts: 0,
                 replies: vec![],
+                merged_turn_ids: vec![],
                 doing: String::new(),
                 prompt: ev["why"].as_str().unwrap_or("").to_string(),
             });
@@ -1650,6 +1885,13 @@ impl Turns {
         if let Err(e) = flush_pending(&mut self.pending, h) {
             return e;
         }
+        if !self.busy
+            && !self.compacting
+            && !self.queued.is_empty()
+            && let Err(e) = self.pop_queued(h)
+        {
+            return e;
+        }
         loop {
             let notes_due = self.notes_due;
             let idle_due = self.idle_due;
@@ -1658,6 +1900,8 @@ impl Turns {
                     Some(Cmd::Interrupt) => {
                         self.pending.clear();
                         self.after_compact.clear();
+                        self.queued.clear();
+                        self.sync_queued(true);
                         if self.connected && self.busy {
                             self.stopping = true;
                             if let Err(e) = h.interrupt().await {
@@ -1682,6 +1926,17 @@ impl Turns {
                     }
                     Some(Cmd::Deliver { text, images, src }) if self.compacting => {
                         self.after_compact.push(Deferred { text, images, src });
+                    }
+                    Some(Cmd::Queue { text, images, src }) if self.busy || self.compacting => {
+                        self.queued.push(Deferred { text, images, src });
+                        self.sync_queued(true);
+                    }
+                    Some(Cmd::Queue { text, images, src }) => {
+                        if let Some(c) = self.deliver(text, images, src)
+                            && let Err(e) = send_or_requeue(&mut self.pending, c, h)
+                        {
+                            return e;
+                        }
                     }
                     Some(cmd) => {
                         if let Some(c) = self.command(cmd)
@@ -1711,7 +1966,7 @@ impl Turns {
                             {
                                 return e;
                             }
-                            let started_next = if !self.after_compact.is_empty() && self.handoff.is_none() {
+                            let mut started_next = if !self.after_compact.is_empty() && self.handoff.is_none() {
                                 match self.flush_after_compact(h) {
                                     Ok(sent) => sent,
                                     Err(e) => return e,
@@ -1721,6 +1976,12 @@ impl Turns {
                             } else {
                                 false
                             };
+                            if !started_next && !self.queued.is_empty() && self.handoff.is_none() && !self.compacting {
+                                match self.pop_queued(h) {
+                                    Ok(sent) => started_next = sent,
+                                    Err(e) => return e,
+                                }
+                            }
                             if !started_next && !was_compacting {
                                 self.idle_due = Some(Instant::now() + IDLE_COMPACT);
                             }
@@ -1750,20 +2011,29 @@ impl Turns {
 
     /// A command while there is no session: messages wait for the next one.
     fn offline(&mut self, cmd: Cmd) {
-        if matches!(cmd, Cmd::Interrupt) {
-            self.pending.clear();
-            self.after_compact.clear();
-            self.inputs.clear();
-            self.stopping = false;
-            if self.busy {
-                self.events.add(json!({"type": "system", "text": "Stopped", "lane": "c"}));
-                self.events.set_turn(Map::new());
-                self.set(None, Some(false));
+        match cmd {
+            Cmd::Interrupt => {
+                self.pending.clear();
+                self.after_compact.clear();
+                self.queued.clear();
+                self.sync_queued(true);
+                self.inputs.clear();
+                self.stopping = false;
+                if self.busy {
+                    self.events.add(json!({"type": "system", "text": "Stopped", "lane": "c"}));
+                    self.events.set_turn(Map::new());
+                    self.set(None, Some(false));
+                }
             }
-            return;
-        }
-        if let Some(c) = self.command(cmd) {
-            self.pending.push(c);
+            Cmd::Queue { text, images, src } => {
+                self.queued.push(Deferred { text, images, src });
+                self.sync_queued(true);
+            }
+            other => {
+                if let Some(c) = self.command(other) {
+                    self.pending.push(c);
+                }
+            }
         }
     }
 
@@ -1771,6 +2041,7 @@ impl Turns {
     fn command(&mut self, cmd: Cmd) -> Option<Content> {
         match cmd {
             Cmd::Deliver { text, images, src } => self.deliver(text, images, src),
+            Cmd::Queue { .. } => None,
             Cmd::Note { text, key } => {
                 let text = match key {
                     Some(k) => {
@@ -1942,6 +2213,7 @@ impl Turns {
             || !self.connected
             || !self.pending.is_empty()
             || !self.after_compact.is_empty()
+            || !self.queued.is_empty()
             || !self.notes.is_empty()
         {
             return;
@@ -2142,33 +2414,13 @@ impl Turns {
         if cancelled {
             self.pending.clear();
             self.after_compact.clear();
+            self.queued.clear();
+            self.sync_queued(false);
             self.inputs.clear();
         }
         let meta = self.turn_meta.take();
-        if !is_failed
-            && let Some(meta) = meta
-            && let Some(final_id) = meta.replies.last().copied()
-        {
-            let interim = meta.replies.len().saturating_sub(1);
-            let steps = meta.tools + interim;
-            if steps > 0 || meta.thoughts > 0 {
-                let duration = ((crate::util::now() - meta.started).max(0.0) * 10.0).round() / 10.0;
-                let mut done = json!({
-                    "type": "turn_done",
-                    "lane": "c",
-                    "turn_id": meta.id,
-                    "final_id": final_id,
-                    "steps": steps,
-                    "tools": meta.tools,
-                    "interim": interim,
-                    "thoughts": meta.thoughts,
-                    "duration": duration,
-                });
-                if let Some(re) = meta.re {
-                    done["re"] = json!(re);
-                }
-                self.events.add(done);
-            }
+        if !is_failed && let Some(meta) = meta {
+            self.emit_turn_done(meta);
         }
         if let Some(why) = failed {
             let lane = self.events.turn().get("lane").cloned().unwrap_or(json!("c"));
@@ -2181,6 +2433,7 @@ impl Turns {
         }
         self.stopping = false;
         self.class = Class::Noise;
+        self.event_turn_started = None;
         self.events.set_turn(Map::new());
         self.set(None, Some(false));
         After::Idle { failed: is_failed }
@@ -2203,6 +2456,26 @@ impl Turns {
             }
         }
         if let Some(id) = user {
+            let mut carried_tools = 0usize;
+            let mut carried_thoughts = 0usize;
+            let mut carried_started = None;
+            let mut merged_turn_ids = vec![];
+            if let Some(old) = self.turn_meta.take()
+                && old.id != id
+            {
+                if !old.replies.is_empty() {
+                    // Pre-steer work already produced a reply: compact it cleanly onto that reply.
+                    self.emit_turn_done(old);
+                } else if old.tools > 0 || old.thoughts > 0 || !old.merged_turn_ids.is_empty() {
+                    // Pre-steer work had only tools/thoughts: fold its turn_id into the steered turn's trace.
+                    carried_tools = old.tools;
+                    carried_thoughts = old.thoughts;
+                    carried_started = Some(old.started);
+                    merged_turn_ids = old.merged_turn_ids;
+                    merged_turn_ids.push(old.id);
+                }
+            }
+            self.event_turn_started = None;
             let mut turn = Map::new();
             turn.insert("lane".into(), json!("c"));
             turn.insert("re".into(), json!(id));
@@ -2216,10 +2489,11 @@ impl Turns {
             self.turn_meta = Some(TurnMeta {
                 id,
                 re: Some(id),
-                started: crate::util::now(),
-                tools: 0,
-                thoughts: 0,
+                started: carried_started.unwrap_or_else(crate::util::now),
+                tools: carried_tools,
+                thoughts: carried_thoughts,
                 replies: vec![],
+                merged_turn_ids,
                 doing: String::new(),
                 prompt,
             });
@@ -2233,6 +2507,7 @@ impl Turns {
                     self.own.take().unwrap_or_else(|| "a notice from the agent".into())
                 }
             };
+            self.event_turn_started = Some(crate::util::now());
             let mut turn = Map::new();
             turn.insert("lane".into(), json!("t"));
             turn.insert("turn".into(), json!(self.events.last_id() + 1));

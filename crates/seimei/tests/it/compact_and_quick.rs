@@ -270,6 +270,112 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
         "open approval card must route to dispatcher, not quick lane: {evs:?}"
     );
 
+    // Explicit queue mode logs queued=true and runs cleanly as its own turn after the active task finishes.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            after(&srv, from).iter().any(|e| e["type"] == "assistant" && e["text"] == "Halfway through the long task.")
+        })
+        .await
+    );
+    send_api(port, json!({"text": "queued follow-up", "mode": "queue"})).await;
+    assert!(
+        until(15, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy()
+                && srv.dispatcher.state()["queued"] == json!(0)
+                && evs
+                    .iter()
+                    .any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("queued follow-up"))
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    let evs = after(&srv, from);
+    let q_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "queued follow-up").unwrap();
+    assert_eq!(q_user["queued"], json!(true));
+    let slow_done = evs
+        .iter()
+        .find(|e| e["type"] == "turn_done" && e["turn_id"] != q_user["id"])
+        .expect("slowtask should finish cleanly before queued follow-up");
+    let follow_reply = evs
+        .iter()
+        .find(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("queued follow-up"))
+        .unwrap();
+    assert!(
+        slow_done["id"].as_i64().unwrap() < follow_reply["id"].as_i64().unwrap(),
+        "queued follow-up should run after slow task completes: {evs:?}"
+    );
+    assert_eq!(follow_reply["re"], q_user["id"]);
+    assert_eq!(follow_reply["turn_id"], q_user["id"]);
+
+    // Quick-lane handoff: actionable Alongside request emits compact handoff note (no refusal bubble) and runs after main task.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            after(&srv, from).iter().any(|e| e["type"] == "assistant" && e["text"] == "Halfway through the long task.")
+        })
+        .await
+    );
+    send_api(port, json!({"text": "!quickhandoff please deploy", "mode": "parallel"})).await;
+    assert!(
+        until(15, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy()
+                && srv.dispatcher.state()["quick_busy"] == json!(0)
+                && srv.dispatcher.state()["queued"] == json!(0)
+                && evs
+                    .iter()
+                    .any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("!quickhandoff"))
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    let evs = after(&srv, from);
+    let h_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "!quickhandoff please deploy").unwrap();
+    let h_sys = evs
+        .iter()
+        .find(|e| e["type"] == "system" && e["handoff"] == json!(true))
+        .expect("handoff system event emitted");
+    assert_eq!(h_sys["re"], h_user["id"]);
+    assert!(h_sys["text"].as_str().unwrap_or("").contains("start the requested task"), "{h_sys}");
+    assert!(
+        !evs.iter().any(|e| e["type"] == "assistant" && e["quick"] == json!(true)),
+        "handoff must not emit a quick refusal assistant bubble: {evs:?}"
+    );
+    let h_reply = evs
+        .iter()
+        .find(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("!quickhandoff"))
+        .unwrap();
+    assert_eq!(h_reply["re"], h_user["id"]);
+    assert!(h_reply.get("quick").is_none(), "{h_reply}");
+
+    // Multi-step watch/event turn promoted to chat compacts cleanly with turn_done.
+    let from = srv.events.last_id();
+    srv.dispatcher.wake("watch w1234 fired: check target\n!watchchat");
+    assert!(
+        until(10, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy()
+                && evs.iter().any(|e| e["type"] == "assistant" && e["text"] == "Watch check complete: all green.")
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    let evs = after(&srv, from);
+    let w_final =
+        evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "Watch check complete: all green.").unwrap();
+    let w_done =
+        evs.iter().find(|e| e["type"] == "turn_done" && e["final_id"] == w_final["id"]).expect("watch turn_done");
+    assert_eq!(w_done["tools"], json!(1));
+    assert_eq!(w_done["interim"], json!(1));
+    assert_eq!(w_done["steps"], json!(2));
+
     disp.abort();
     http.abort();
 }
@@ -367,6 +473,41 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     assert_eq!(slow_done["tools"], json!(2));
     assert_eq!(slow_done["interim"], json!(1));
     assert_eq!(slow_done["steps"], json!(3));
+
+    // ACP quick-lane handoff: streams "handoff: ..." suppressed and queues onto main dispatcher cleanly.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            srv.dispatcher.busy()
+                && after(&srv, from).iter().any(|e| e["type"] == "tool_result" && e["tool_id"] == "call_st1")
+        })
+        .await
+    );
+    send_api(port, json!({"text": "!quickhandoff run action", "mode": "parallel"})).await;
+    assert!(
+        until(15, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy()
+                && srv.dispatcher.state()["quick_busy"] == json!(0)
+                && srv.dispatcher.state()["queued"] == json!(0)
+                && evs.iter().any(|e| e["type"] == "system" && e["handoff"] == json!(true))
+                && evs.iter().filter(|e| e["type"] == "assistant" && e["text"] == "Slow task complete.").count() == 1
+                && evs.iter().any(|e| {
+                    e["type"] == "assistant"
+                        && e["quick"].is_null()
+                        && e["text"].as_str().unwrap_or("").contains("run the action")
+                })
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    let evs = after(&srv, from);
+    assert!(
+        !evs.iter().any(|e| e["type"] == "assistant" && e["quick"] == json!(true)),
+        "ACP handoff must not emit a quick refusal assistant bubble: {evs:?}"
+    );
 
     // Give spawned session/close a moment before tearing down the runtime.
     tokio::time::sleep(Duration::from_millis(50)).await;
