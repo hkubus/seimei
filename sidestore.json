@@ -19,11 +19,11 @@
       "versions": [
         {
           "version": "1.0",
-          "buildVersion": "863",
-          "date": "2026-12-03T23:25:44Z",
-          "localizedDescription": "Unsigned iOS IPA built from commit 7fe36b5.",
+          "buildVersion": "866",
+          "date": "2026-12-03T23:59:31Z",
+          "localizedDescription": "Unsigned iOS IPA built from commit de20598.",
           "downloadURL": "https://github.com/hkubus/seimei/releases/download/ios-latest/Seimei-unsigned.ipa",
-          "size": 2438813,
+          "size": 2467012,
           "minOSVersion": "17.0"
         }
       ]
