@@ -142,15 +142,44 @@ pub fn run_text(r: &Value, timeout: i64) -> String {
     } else {
         format!("exit {}", as_text(&r["code"]))
     };
+    let mut count = out.chars().count();
+    let mut cut = false;
     for k in ["stdout", "stderr"] {
-        let s = as_text(&r[k]);
+        let owned;
+        let s = match r.get(k) {
+            Some(Value::String(v)) => v.as_str(),
+            Some(v) if !v.is_null() => {
+                owned = as_text(v);
+                owned.as_str()
+            }
+            _ => "",
+        };
         let s = s.trim_end_matches(['\n', '\r']);
-        if !s.is_empty() {
-            out += &format!("\n[{k}]\n{s}");
+        if s.is_empty() {
+            continue;
         }
+        let header = format!("\n[{k}]\n");
+        let hlen = header.chars().count();
+        if count + hlen >= RUN_MAX {
+            let take = RUN_MAX.saturating_sub(count);
+            out.extend(header.chars().take(take));
+            cut = true;
+            break;
+        }
+        out += &header;
+        count += hlen;
+        let room = RUN_MAX - count;
+        let mut iter = s.char_indices();
+        if let Some((idx, _)) = iter.nth(room) {
+            out += &s[..idx];
+            cut = true;
+            break;
+        }
+        out += s;
+        count += s.chars().count();
     }
-    if out.chars().count() > RUN_MAX {
-        return chars(&out, RUN_MAX) + &format!("\n[Cut: the output is longer than {RUN_MAX} characters.]");
+    if cut {
+        out += &format!("\n[Cut: the output is longer than {RUN_MAX} characters.]");
     }
     out
 }

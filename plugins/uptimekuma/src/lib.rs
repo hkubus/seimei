@@ -6,7 +6,7 @@ mod write;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use regex::Regex;
@@ -282,8 +282,9 @@ pub struct Kuma {
     key_file: String,
     login: Option<(String, String)>,
     http: reqwest::Client,
-    /// For wss://: the system's CAs and ca_file's.
-    tls: native_tls::TlsConnector,
+    /// For wss://: the system's CAs and ca_file's, built lazily when a write tool opens the socket.
+    ca_file: Option<String>,
+    tls: OnceLock<native_tls::TlsConnector>,
     /// How long one request or one answer may take.
     wait: Duration,
     /// The logged-in socket, while calls keep using it.
@@ -386,7 +387,7 @@ impl Kuma {
             }
         };
         let mut http = reqwest::Client::builder().timeout(TIMEOUT);
-        let mut tls = native_tls::TlsConnector::builder();
+        let mut ca_file = None;
         // Its own certificates, beside the system's: SSL_CERT_FILE would replace the system's for all of seimei.
         if !s("ca_file").is_empty() {
             let ca = expand(&s("ca_file"));
@@ -397,9 +398,8 @@ impl Kuma {
                 return Err(format!("ca_file {ca}: no PEM certificate in it"));
             }
             http = http.tls_certs_merge(certs);
-            for c in native_tls::Certificate::stack_from_pem(&pem).map_err(|e| format!("ca_file {ca}: {e}"))? {
-                tls.add_root_certificate(c);
-            }
+            native_tls::Certificate::stack_from_pem(&pem).map_err(|e| format!("ca_file {ca}: {e}"))?;
+            ca_file = Some(ca);
         }
         Ok(Kuma {
             base,
@@ -408,7 +408,8 @@ impl Kuma {
             key_file,
             login,
             http: http.build().map_err(failure)?,
-            tls: tls.build().map_err(|e| e.to_string())?,
+            ca_file,
+            tls: OnceLock::new(),
             wait: TIMEOUT,
             socket: tokio::sync::Mutex::default(),
             looked: Mutex::new(0.0),
@@ -432,7 +433,8 @@ impl Kuma {
                     return Err(format!("Uptime Kuma's answer is over {} MB", MAX_BODY >> 20));
                 }
             }
-            Ok((res.status().as_u16(), String::from_utf8_lossy(&body).into_owned()))
+            let text = String::from_utf8(body).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            Ok((res.status().as_u16(), text))
         };
         let late = format!("Uptime Kuma did not answer within {wait:?}");
         tokio::time::timeout(wait, read).await.map_err(|_| late)?

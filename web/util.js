@@ -364,6 +364,7 @@ export const viewing = () => !viewer.hidden;
 export function closeView(fromHistory = false) {
   if (viewer.hidden) return;
   viewer.hidden = true;
+  vimg.removeAttribute('src');
   token++;
   if (!fromHistory && history.state?.viewer) history.back();
 }

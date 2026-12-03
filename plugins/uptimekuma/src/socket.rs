@@ -238,6 +238,7 @@ async fn read(
         }
     }
     drop(end);
+    *pushed.lock().unwrap() = Pushed::default();
     let _ = tokio::time::timeout(CLOSING, ws.close(None)).await;
 }
 
@@ -260,7 +261,11 @@ async fn packet(t: &str, ws: &mut Ws, acks: &Acks, pushed: &Mutex<Pushed>, wait:
     let rest = chars.as_str();
     // ASCII digits: their count is their length in bytes.
     let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-    let body: Value = serde_json::from_str(&rest[digits..]).unwrap_or(json!([]));
+    let payload = &rest[digits..];
+    if kind == '2' && skip_event(payload) {
+        return true;
+    }
+    let body: Value = serde_json::from_str(payload).unwrap_or(json!([]));
     match kind {
         '3' => {
             let waiting = rest[..digits].parse().ok().and_then(|id: u64| acks.lock().unwrap().remove(&id));
@@ -272,6 +277,26 @@ async fn packet(t: &str, ws: &mut Ws, acks: &Acks, pushed: &Mutex<Pushed>, wait:
         _ => {}
     }
     true
+}
+
+/// Skip Socket.IO events we ignore (like multi-MB heartbeatList payloads) before JSON parsing.
+fn skip_event(payload: &str) -> bool {
+    let Some(after) = payload.trim_start().strip_prefix("[\"") else { return false };
+    let Some(end) = after.find('"') else { return false };
+    let name = &after[..end];
+    if name.contains('\\') {
+        return false;
+    }
+    !matches!(
+        name,
+        "monitorList"
+            | "updateMonitorIntoList"
+            | "deleteMonitorFromList"
+            | "statusPageList"
+            | "notificationList"
+            | "proxyList"
+            | "info"
+    )
 }
 
 /// What Kuma pushes: its lists, which it sends whole or one monitor at a time.

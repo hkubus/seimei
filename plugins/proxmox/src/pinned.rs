@@ -1,6 +1,7 @@
 //! A Proxmox server's API over a connection pinned to its certificate: Proxmox VE and Backup Server ship a self-signed one.
 //! The certificate is checked before the token goes out. Its SHA-256 fingerprint matches the pin, or a CA the system or ca_file trusts signed it for the host's name.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -44,8 +45,8 @@ pub struct Pinned {
     /// The fingerprint as uppercase hex without colons; empty: none pinned.
     pin: String,
     auth: String,
-    /// Takes any certificate: the pin decides.
-    open: TlsConnector,
+    /// Takes any certificate: the pin decides; built lazily when needed.
+    open: OnceLock<TlsConnector>,
     /// Takes a certificate the system or ca_file trusts for the host's name.
     trusted: TlsConnector,
 }
@@ -116,11 +117,6 @@ impl Pinned {
             }
         }
         let trusted = trusted.build().map_err(|e| e.to_string())?;
-        let open = native_tls::TlsConnector::builder()
-            .danger_accept_invalid_certs(true)
-            .danger_accept_invalid_hostnames(true)
-            .build()
-            .map_err(|e| e.to_string())?;
         Ok(Pinned {
             name: s.name,
             key: s.key,
@@ -129,9 +125,22 @@ impl Pinned {
             port,
             pin,
             auth: (s.auth)(&id, &secret),
-            open: open.into(),
+            open: OnceLock::new(),
             trusted: trusted.into(),
         })
+    }
+
+    fn open(&self) -> Result<&TlsConnector, String> {
+        if let Some(c) = self.open.get() {
+            return Ok(c);
+        }
+        let c: TlsConnector = native_tls::TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_hostnames(true)
+            .build()
+            .map_err(|e| e.to_string())?
+            .into();
+        Ok(self.open.get_or_init(|| c))
     }
 
     /// Its address as the prompt shows it: never a user or password.
@@ -150,7 +159,7 @@ impl Pinned {
         let cant = |e: native_tls::Error| format!("Cannot reach {}: {e}", self.name);
         let mut seen = None;
         if !self.pin.is_empty() {
-            let tls = self.open.connect(&self.host, self.tcp().await?).await.map_err(cant)?;
+            let tls = self.open()?.connect(&self.host, self.tcp().await?).await.map_err(cant)?;
             let fp = peer(&tls);
             if bare(&fp) == self.pin {
                 return Ok(tls);
@@ -164,7 +173,7 @@ impl Pinned {
         // Refused: what the server shows, for the error, read on a connection nothing is sent on.
         let seen = match seen {
             Some(fp) => fp,
-            None => peer(&self.open.connect(&self.host, self.tcp().await?).await.map_err(cant)?),
+            None => peer(&self.open()?.connect(&self.host, self.tcp().await?).await.map_err(cant)?),
         };
         let seen = if seen.is_empty() { "no certificate".to_string() } else { seen };
         // Worded for the user: the agent that reads it is not to pin what it saw, which could be an impostor's.
@@ -235,8 +244,8 @@ impl Pinned {
         if status.as_u16() != 200 {
             return Err(format!("{} said {} {}{}", self.name, status.as_u16(), reason.trim(), said(&body)));
         }
-        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        Ok(body["data"].clone())
+        let mut body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        Ok(body.get_mut("data").map(Value::take).unwrap_or(Value::Null))
     }
 }
 

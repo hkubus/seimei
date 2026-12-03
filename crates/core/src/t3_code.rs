@@ -61,6 +61,23 @@ static CONFIG_CACHE: LazyLock<Mutex<Option<ConfigCache>>> = LazyLock::new(Defaul
 /// Latest rows from `live()`, reused by `inbox_rows` so the inbox loop never polls the network.
 static LAST_LIVE: LazyLock<Mutex<Vec<Live>>> = LazyLock::new(Default::default);
 
+/// Drop idle T3 Code caches so inactive periods release heap memory.
+pub fn evict_idle() {
+    let mut stamps = API_STAMPS.lock().unwrap();
+    stamps.clear();
+    stamps.shrink_to_fit();
+    drop(stamps);
+    let mut projs = PROJECTS_CACHE.lock().unwrap();
+    if projs.1.elapsed() >= PROJECTS_TTL {
+        projs.2.clear();
+        projs.2.shrink_to_fit();
+    }
+    drop(projs);
+    let mut live = LAST_LIVE.lock().unwrap();
+    live.clear();
+    live.shrink_to_fit();
+}
+
 /// Dedicated single-threaded tokio runtime on its own OS thread for sync `SessionSource` calls.
 /// This avoids panicking when `sessions::live` is called from inside an async tokio worker thread.
 static SYNC_RT: LazyLock<tokio::runtime::Handle> = LazyLock::new(|| {

@@ -597,6 +597,10 @@ const clipWatch = new ResizeObserver((entries) => {
   // Batch layout reads before DOM writes so a burst of cards does not thrash layout.
   const updates = [];
   for (const { target: body } of entries) {
+    if (!body.isConnected) {
+      clipWatch.unobserve(body);
+      continue;
+    }
     const card = body.parentElement;
     if (!card || !body.clientHeight || card.classList.contains('open')) continue;
     updates.push([card, body, body.scrollHeight > body.clientHeight + 4]);
@@ -616,6 +620,19 @@ const clipWatch = new ResizeObserver((entries) => {
     if (more) more.hidden = !clipped;
   }
 });
+
+function capMap(map, limit, keep = null) {
+  if (map.size <= limit) return;
+  for (const k of map.keys()) {
+    if (map.size <= limit) break;
+    if (keep && keep(k)) continue;
+    map.delete(k);
+  }
+}
+
+function capSet(set, limit) {
+  while (set.size > limit) set.delete(set.values().next().value);
+}
 
 // Cards by approval id, and outcomes seen so far (an older page can load a card after its outcome).
 const approvals = new Map();
@@ -745,6 +762,7 @@ function secretCard(ev) {
   });
   card.expires = ev.expires || 0;
   approvals.set(ev.aid, card);
+  capMap(approvals, 256, (k) => openApprovals.has(k));
   if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid));
   return card;
 }
@@ -854,6 +872,7 @@ function approvalCard(ev) {
   // 0 for a shikigami's permission card, which waits.
   card.expires = ev.expires || 0;
   approvals.set(ev.aid, card);
+  capMap(approvals, 256, (k) => openApprovals.has(k));
   if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid));
   else openApprovals.add(ev.aid);
   return card;
@@ -864,6 +883,7 @@ let batching = false;
 
 function settle(done) {
   outcomes.set(done.aid, done);
+  capMap(outcomes, 512);
   openApprovals.delete(done.aid);
   const card = approvals.get(done.aid);
   if (!card) return;
@@ -1046,6 +1066,7 @@ const VERB = { done: 'finished' };
 
 function replyable(node, ev, text) {
   quotable.set(ev.id, { text, lane: ev.lane === 't' ? 't' : 'c', type: ev.type });
+  capMap(quotable, 600);
   node.classList.add('replyable');
   node.dataset.rid = ev.id;
   const b = el('button', 'rbtn sl');
@@ -1076,11 +1097,12 @@ function anchor(text, id, lane) {
 const AFTER_CARD = 300;
 
 export class Renderer {
-  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null } = {}) {
+  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, global = false } = {}) {
     this.target = target;
     this.before = before;
     this.lane = lane;
     this.compact = compact && lane === 'c';
+    this.global = global;
     this.completed = completed || new Map();
     this.turns = new Map();
     this.legacy = null;
@@ -1125,6 +1147,19 @@ export class Renderer {
     else finalNode.prepend(trace.node);
   }
 
+  releaseAdopted(items) {
+    for (const it of items) {
+      if (it.kind === 'activity' && it.act) {
+        for (const tid of it.act.rows.keys()) {
+          if (this.tools.get(tid) === it.act) this.tools.delete(tid);
+        }
+      } else if (it.kind === 'assistant' && it.ev?.id != null) {
+        const key = String(it.ev.id);
+        if (this.byId.get(key)?.node === it.node) this.byId.delete(key);
+      }
+    }
+  }
+
   compactTurn(ev) {
     if (!this.compact) return;
     const tid = ev.turn_id;
@@ -1139,8 +1174,10 @@ export class Renderer {
       duration: ev.duration || 0,
     });
     trace.adopt(traceItems, false);
+    this.releaseAdopted(traceItems);
     this.attachTrace(finalNode, trace);
     this.completed.set(tid, { trace, ev });
+    capMap(this.completed, 128);
     this.turns.delete(tid);
     if (this.activity?.turnId === tid) this.activity = null;
   }
@@ -1152,6 +1189,7 @@ export class Renderer {
       const done = this.completed.get(tid);
       if (!done) continue;
       done.trace.adopt(bucket.items, true);
+      this.releaseAdopted(bucket.items);
       this.turns.delete(tid);
     }
   }
@@ -1184,6 +1222,7 @@ export class Renderer {
     const dur = firstT && finalItem.t ? Math.max(0, finalItem.t - firstT) : 0;
     const trace = new TurnTrace({ steps, thoughts, duration: dur });
     trace.adopt(traceItems, false);
+    this.releaseAdopted(traceItems);
     this.attachTrace(finalItem.node, trace);
   }
 
@@ -1251,6 +1290,7 @@ export class Renderer {
     }
     const node = this.put(el('div', `note ${ev.level || ''}`, noteText(ev)));
     this.notes.set(ev.text, { node, t: ev.t || 0, n: 1 });
+    capMap(this.notes, 256);
   }
 
   // The call that runs now (a session's open tool call); false when it is not drawn here.
@@ -1340,6 +1380,7 @@ export class Renderer {
       }
       this.activity.add(ev);
       this.tools.set(ev.tool_id, this.activity);
+      capMap(this.tools, 512);
       return;
     }
     if (ev.type === 'tool_result') {
@@ -1359,7 +1400,10 @@ export class Renderer {
         this.trackTurn(tid, { kind: 'activity', act: this.activity, node: this.activity.node, t: ev.t || 0 });
       }
       const span = this.activity.addThought(text);
-      if (ev.id != null) this.byId.set(String(ev.id), { type: ev.type, span });
+      if (ev.id != null) {
+        this.byId.set(String(ev.id), { type: ev.type, span });
+        capMap(this.byId, 512);
+      }
       return;
     }
     this.activity = null;
@@ -1372,29 +1416,38 @@ export class Renderer {
         this.finishLegacy();
         this.legacy = { userId: ev.id, items: [], broken: false };
       }
-      if (ev.text) said.set(ev.id, ev.text);
+      if (this.global && ev.text) {
+        said.set(ev.id, ev.text);
+        capMap(said, 600);
+      }
       // Sent from a side thread: the thread's name above the message, one tap from it
       if (ev.type === 'user' && ev.thread) this.put(threadLine(ev));
       // In a side thread: what seimei wrote to it, over its message
       if (ev.type === 'user' && ev.from) this.put(el('div', 'trig sender', ev.from === 'seimei' ? brand() : ev.from));
       const node = this.put(message(ev));
-      if (ev.type === 'assistant' && ev.id != null) this.byId.set(String(ev.id), { type: 'assistant', node });
+      if (ev.type === 'assistant' && ev.id != null) {
+        this.byId.set(String(ev.id), { type: 'assistant', node });
+        capMap(this.byId, 512);
+      }
       if (ev.type === 'assistant' && this.compact) {
         if (ev.turn_id != null) this.trackTurn(ev.turn_id, { kind: 'assistant', ev, node, t: ev.t || 0 });
         else if (this.legacy && (!ev.re || ev.re === this.legacy.userId)) this.trackTurn(null, { kind: 'assistant', ev, node, t: ev.t || 0 });
       }
-      if (ev.type === 'user' && ev.voice) this.spoken.add(ev.id);
+      if (ev.type === 'user' && ev.voice) {
+        this.spoken.add(ev.id);
+        capSet(this.spoken, 512);
+      }
       if (ev.voice || (ev.type === 'assistant' && this.spoken.has(ev.re))) node.classList.add('voiced');
       if (ev.type === 'user') {
         this.lastUser = ev.id;
         this.between = false;
-      } else if (ev.re && (ev.re_pin || ev.re !== this.lastUser || this.between) && (said.has(ev.re) || ev.re_text)) {
+      } else if (ev.re && (ev.re_pin || ev.re !== this.lastUser || this.between) && ((this.global && said.has(ev.re)) || ev.re_text)) {
         // A reply far from what it answers says which message that was.
         // re_pin: seimei named the message (re:), so the chip shows even right after it.
-        node.prepend(anchor(said.get(ev.re) || ev.re_text, ev.re, 'c'));
+        node.prepend(anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
         this.between = false;
       }
-      if (ev.type === 'assistant') replyable(node, ev, ev.text || '');
+      if (this.global && ev.type === 'assistant') replyable(node, ev, ev.text || '');
       if (this.lane === 't' && ev.type === 'assistant') {
         const b = el('button', 'reply-btn sl', 'Reply in chat');
         b.type = 'button';
@@ -1441,8 +1494,8 @@ export class Renderer {
 
 const asks = new Map();
 const completedTurns = new Map();
-export const main = new Renderer(thread, null, { asks, compact: true, completed: completedTurns });
-const trail = new Renderer(traj, null, { lane: 't', asks });
+export const main = new Renderer(thread, null, { asks, compact: true, completed: completedTurns, global: true });
+const trail = new Renderer(traj, null, { lane: 't', asks, global: true });
 
 // One event, drawn where it belongs: the trajectory gets it whole, the chat a fold line.
 function route(ev, chat = main, t = trail) {
@@ -1624,6 +1677,40 @@ export function onDelta(text, lane, streamKey = 'main', re = null) {
   }
 }
 
+const MAX_DOM = 600;
+const TRIM_TO = 450;
+
+function trimLiveDom() {
+  const big = thread.childElementCount > MAX_DOM ? thread : traj.childElementCount > MAX_DOM ? traj : null;
+  if (!big) return;
+  const kids = big.children;
+  let cutId = 0;
+  for (let i = Math.max(0, kids.length - TRIM_TO); i < kids.length; i++) {
+    const id = Number(kids[i].dataset.id);
+    if (id > 0) { cutId = id; break; }
+  }
+  if (!cutId) return;
+  for (const box of [thread, traj]) {
+    let cur = box.firstElementChild;
+    while (cur) {
+      const next = cur.nextElementSibling;
+      const id = Number(cur.dataset.id);
+      if (id >= cutId) break;
+      const keep = cur.classList.contains('older') || cur.classList.contains('empty')
+        || cur.classList.contains('traj-empty') || cur.classList.contains('live')
+        || cur.classList.contains('asking')
+        || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
+      if (!keep) {
+        cur.querySelectorAll('.rbody, .body').forEach((b) => clipWatch.unobserve(b));
+        cur.remove();
+      }
+      cur = next;
+    }
+  }
+  if (!firstId || cutId > firstId) firstId = cutId;
+  older.hidden = olderT.hidden = firstId <= 1;
+}
+
 // A logged event: draw it, keep the streaming replies last, and follow the bottom.
 export function addEvent(ev) {
   // The user's own message always comes into view, even sent while scrolled up.
@@ -1640,7 +1727,10 @@ export function addEvent(ev) {
   route(ev);
   appendLiveNodes();
   hello();
-  if (stick) toBottom();
+  if (stick) {
+    trimLiveDom();
+    toBottom();
+  }
   else if (/^(user|assistant|approval|worker|image)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
     missed++;
     jumpState();
@@ -1798,8 +1888,8 @@ async function loadOlder(limit = 200) {
     const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
     const frag = document.createDocumentFragment();
     const fragT = document.createDocumentFragment();
-    const page = new Renderer(frag, null, { asks, compact: true, completed: completedTurns });
-    const pageT = new Renderer(fragT, null, { lane: 't', asks });
+    const page = new Renderer(frag, null, { asks, compact: true, completed: completedTurns, global: true });
+    const pageT = new Renderer(fragT, null, { lane: 't', asks, global: true });
     batching = true;
     try {
       r.events.forEach((ev) => route(ev, page, pageT));

@@ -118,7 +118,11 @@ impl<'a> Export<'a> {
         secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         let alts: Vec<String> =
             std::iter::once(PRIVATE_KEY.into()).chain(secrets.into_iter().map(regex::escape)).collect();
-        let hide = RegexBuilder::new(&alts.join("|")).size_limit(1 << 26).build().map_err(io::Error::other)?;
+        let hide = RegexBuilder::new(&alts.join("|"))
+            .size_limit(1 << 24)
+            .dfa_size_limit(2 << 20)
+            .build()
+            .map_err(io::Error::other)?;
         Ok(Export { deny, hide })
     }
 
@@ -164,8 +168,15 @@ impl<'a> Export<'a> {
     /// A JSON Lines file, a line for each of its lines; a line that does not parse (cut off by a full disk, or not UTF-8) is left out.
     fn log(&self, out: &mut impl Write, path: &Path, name: &str) -> io::Result<()> {
         let Some(f) = self.open(path) else { return Ok(()) };
-        for l in io::BufReader::new(f).split(b'\n') {
-            let Ok(mut v) = serde_json::from_slice::<Value>(&l?) else { continue };
+        let mut reader = io::BufReader::new(f);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let Ok(mut v) = serde_json::from_slice::<Value>(buf.trim_ascii()) else { continue };
             self.hide(&mut v);
             line(out, &json!({"file": name, "line": v}))?;
         }

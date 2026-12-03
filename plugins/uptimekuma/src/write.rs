@@ -307,6 +307,21 @@ fn names(list: &[Value]) -> String {
 }
 
 impl Kuma {
+    fn tls(&self) -> Result<native_tls::TlsConnector, String> {
+        if let Some(c) = self.tls.get() {
+            return Ok(c.clone());
+        }
+        let mut b = native_tls::TlsConnector::builder();
+        if let Some(ca) = &self.ca_file {
+            let pem = std::fs::read(ca).map_err(|e| format!("ca_file {ca}: {e}"))?;
+            for c in native_tls::Certificate::stack_from_pem(&pem).map_err(|e| format!("ca_file {ca}: {e}"))? {
+                b.add_root_certificate(c);
+            }
+        }
+        let built = b.build().map_err(|e| e.to_string())?;
+        Ok(self.tls.get_or_init(|| built).clone())
+    }
+
     /// The logged-in socket, opened again when it closed or sat idle.
     async fn socket(&self) -> Result<Arc<Socket>, String> {
         let Some((user, password)) = &self.login else { return Err(NO_LOGIN.into()) };
@@ -315,7 +330,7 @@ impl Kuma {
             return Ok(s.clone());
         }
         *held = None;
-        let s = Arc::new(Socket::connect(&self.ws, self.tls.clone(), user, password, self.wait).await?);
+        let s = Arc::new(Socket::connect(&self.ws, self.tls()?, user, password, self.wait).await?);
         *held = Some(s.clone());
         Ok(s)
     }
