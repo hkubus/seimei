@@ -325,8 +325,12 @@ class MdStream(private val md: Markdown) {
         // and on [live]. So a text that holds one, or a [live] that changed, is parsed whole.
         var keep = 0
         val text = Markdown.norm(src)
-        val whole = live != this.live || "\$\$" in text || "\\[" in text
-        if (!whole && src.startsWith(this.src)) while (keep + 1 < starts.size && starts[keep + 1] <= firm) keep++
+        if (live == this.live && src.startsWith(this.src)) {
+            while (keep + 1 < starts.size && starts[keep + 1] <= firm) keep++
+            // Display maths spanning blocks in the mutable tail still requires reparsing from the start.
+            val checkFrom = if (keep > 0) starts[keep] else 0
+            if (text.indexOf("\$\$", checkFrom) >= 0 || text.indexOf("\\[", checkFrom) >= 0) keep = 0
+        }
         val from = if (keep > 0) starts[keep] else 0
         val ls = text.substring(from).split('\n')
         val at = ArrayList<Int>()
