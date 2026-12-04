@@ -144,7 +144,6 @@ final class Model {
     private(set) var turnStarted: Double = 0
     private(set) var turnSteps = 0
     private(set) var turnDoing = ""
-    var sendMode: String = "parallel"
     private(set) var harness = ""
     private(set) var liveStreams: [LiveStream] = []
     private(set) var unreadChat = 0
@@ -712,7 +711,6 @@ final class Model {
         turnStarted = 0
         turnSteps = 0
         turnDoing = ""
-        sendMode = "parallel"
         queuedCount = 0
         dispatcherConnected = false
         online = false
@@ -986,7 +984,6 @@ final class Model {
             if liveStreams.contains(where: { $0.id == "main" }) {
                 liveStreams.removeAll { $0.id == "main" }
             }
-            if sendMode != "parallel" { sendMode = "parallel" }
             if wasBusy {
                 chatLog.compactLegacy(includeLast: true)
                 publishLogs()
@@ -1792,7 +1789,7 @@ final class Model {
         let reply = replyTo
         replyTo = nil
         let mode: String? = dispatcherBusy
-            ? (waitingApprovals == 0 ? sendMode : "steer")
+            ? (waitingApprovals == 0 ? "parallel" : "steer")
             : nil
         let pending = PendingMessage(
             id: cid, text: trimmed, imageData: images,

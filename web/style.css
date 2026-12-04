@@ -469,18 +469,6 @@ div.tex .katex-display { margin: 0; }
 .taskbar[hidden] { display: none; }
 .taskbar .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--primary); animation: pulse 1.6s ease-in-out infinite; }
 .taskbar .tlabel { flex: 1 1 140px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.taskbar .tmodes {
-  flex: none; display: inline-flex; align-items: center; gap: 2px;
-  padding: 2px; border-radius: 999px; background: var(--surface-low);
-}
-.taskbar .tmode {
-  flex: none; min-height: 24px; padding: 0 9px; border: 0; border-radius: 999px;
-  background: transparent; color: var(--text-3);
-  font: 500 11.5px/1 var(--sans);
-}
-.taskbar .tmode.on { background: var(--primary-container); color: var(--on-primary-container); }
-.taskbar .tmode[data-mode="queue"].on { background: var(--container-highest); color: var(--text); }
-.taskbar .tmode[data-mode="steer"].on { background: var(--tonal); color: var(--on-tonal); }
 .taskbar .tstop {
   flex: none; width: 28px; height: 28px; border: 0; border-radius: 50%;
   background: var(--container-high); color: var(--text-2); display: grid; place-items: center;

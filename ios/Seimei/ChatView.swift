@@ -720,11 +720,7 @@ private struct ChatComposerView: View {
 
     private var composerPlaceholder: String {
         if model.dispatcherBusy && model.waitingApprovals == 0 {
-            switch model.sendMode {
-            case "parallel": return "Ask alongside\u{2026}"
-            case "queue": return "Queue after current task\u{2026}"
-            default: return "Steer running task\u{2026}"
-            }
+            return "Send alongside or follow up\u{2026}"
         }
         return "Message \(model.brand)"
     }
@@ -770,57 +766,6 @@ private struct ChatComposerView: View {
             .lineLimit(1)
             .truncationMode(.tail)
             Spacer(minLength: 4)
-            let modeLabel: String = {
-                switch model.sendMode {
-                case "parallel": return "Alongside"
-                case "queue": return "Queue"
-                default: return "Steer"
-                }
-            }()
-            let modeFg: Color = {
-                switch model.sendMode {
-                case "parallel": return t.onPrimaryContainer
-                case "queue": return t.text
-                default: return t.onWarnContainer
-                }
-            }()
-            let modeBg: Color = {
-                switch model.sendMode {
-                case "parallel": return t.primaryContainer
-                case "queue": return t.containerHighest
-                default: return t.warnContainer
-                }
-            }()
-            Menu {
-                Button {
-                    withAnimation(Motion.snappy) { model.sendMode = "parallel" }
-                } label: {
-                    Label("Alongside (quick answer)", systemImage: model.sendMode == "parallel" ? "checkmark" : "bolt")
-                }
-                Button {
-                    withAnimation(Motion.snappy) { model.sendMode = "queue" }
-                } label: {
-                    Label("Queue (after current task)", systemImage: model.sendMode == "queue" ? "checkmark" : "text.append")
-                }
-                Button {
-                    withAnimation(Motion.snappy) { model.sendMode = "steer" }
-                } label: {
-                    Label("Steer (redirect now)", systemImage: model.sendMode == "steer" ? "checkmark" : "arrow.turn.down.right")
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Text(modeLabel)
-                        .font(.system(size: 12, weight: .semibold))
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                }
-                .foregroundStyle(modeFg)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(modeBg, in: Capsule())
-            }
-            .accessibilityLabel("Send mode: \(modeLabel)")
-
             Button {
                 model.interrupt()
             } label: {
@@ -1167,7 +1112,8 @@ struct ChatRowView: View {
                 Spacer(minLength: 42)
                 VStack(alignment: .leading, spacing: 6) {
                     if let tag {
-                        Text(tag == .alongside ? "Alongside" : "Queued")
+                        let label = tag == .alongside ? "Alongside" : (tag == .steered ? "Steered" : "Queued")
+                        Text(label)
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(t.onPrimaryContainer)
                             .padding(.horizontal, 8)

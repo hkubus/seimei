@@ -98,10 +98,11 @@ public struct ReplyTo: Equatable, Sendable {
     public let lane: String
 }
 
-/// Subtle lane badge shown on Alongside and Queued messages.
+/// Subtle lane badge shown on Alongside, Queued, and Steered messages.
 public enum MessageTag: String, Equatable, Sendable {
     case alongside
     case queued
+    case steered
 }
 
 /// One row of the chat or trajectory, built from logged events.
@@ -767,8 +768,22 @@ public final class ChatLog {
     private var dayKey: String?
     private var activityIndex: Int?
     private var activityTurnId: Int64 = 0
+    private struct WatchEntry {
+        var msgKey: String
+        var msgId: Int64
+        var trigKey: String?
+        var baseWhy: String
+        var count: Int
+        var updatedAt: Double
+        var appliedIds: Set<Int64>
+    }
+
     private var liveActivityByTurn: [Int64: Int] = [:]
     private var seenFrom: [Int64: String] = [:]
+    private var watchEntries: [String: WatchEntry] = [:]
+    private var watchByMsgId: [Int64: String] = [:]
+    private var turnWatchId: [Int64: String] = [:]
+    private var turnWhy: [Int64: String] = [:]
     private var handoffNoteKey: [Int64: String] = [:]
     private var quickRe: [String: Int64] = [:]
     private var tools: [String: Int] = [:]
@@ -959,7 +974,10 @@ public final class ChatLog {
                     finalId: jsonInt64(ev, "final_id"),
                     steps: Int(jsonInt64(ev, "steps")),
                     thoughts: Int(jsonInt64(ev, "thoughts")),
-                    duration: jsonDouble(ev, "duration")
+                    duration: jsonDouble(ev, "duration"),
+                    watchId: jsonStr(ev, "watch_id"),
+                    replaces: jsonInt64(ev, "replaces"),
+                    evT: t
                 )
             }
             return
@@ -968,11 +986,12 @@ public final class ChatLog {
         if type == "system" && ((ev["handoff"] as? Bool) ?? false) {
             daily(t)
             let re = jsonInt64(ev, "re")
+            let upgradedTag: MessageTag = jsonStr(ev, "handoff_action") == "steer" ? .steered : .queued
             if re > 0, let idx = msgAt[re],
                case .msg(let k, "user", let txt, let imgs, let mt, let files, let anc, let rep, let th, let tn, let snd, let off, let v, let tr, _) = items[idx] {
                 items[idx] = .msg(
                     key: k, role: "user", text: txt, images: imgs, t: mt, files: files, anchor: anc,
-                    reply: rep, thread: th, threadName: tn, sender: snd, offer: off, voiced: v, trace: tr, tag: .queued
+                    reply: rep, thread: th, threadName: tn, sender: snd, offer: off, voiced: v, trace: tr, tag: upgradedTag
                 )
             }
             let hTurnId = jsonInt64(ev, "turn_id")
@@ -1004,10 +1023,22 @@ public final class ChatLog {
         }
 
         let fId = jsonInt64(ev, "from")
+        let evTurnId = jsonInt64(ev, "turn_id")
+        let evWatchId = jsonStr(ev, "watch_id")
+        let evWhy = jsonStr(ev, "why")
+        if !evWatchId.isEmpty {
+            if evTurnId > 0 { turnWatchId[evTurnId] = evWatchId }
+            if fId > 0 { turnWatchId[fId] = evWatchId }
+        }
+        if !evWhy.isEmpty {
+            if evTurnId > 0 { turnWhy[evTurnId] = evWhy }
+            if fId > 0 { turnWhy[fId] = evWhy }
+        }
+
         if lane == "c" && fId > 0 && type != "tool_result" && type != "user" {
             if seenFrom[fId] == nil {
                 activityIndex = nil
-                if let tk = addTrig(key: "from\(key)", why: jsonStr(ev, "why")) {
+                if let tk = addTrig(key: "from\(key)", why: evWhy) {
                     seenFrom[fId] = tk
                 } else {
                     seenFrom[fId] = ""
@@ -1019,7 +1050,6 @@ public final class ChatLog {
             return
         }
 
-        let evTurnId = jsonInt64(ev, "turn_id")
         if type == "tool" {
             let call = ToolCall(
                 id: jsonStr(ev, "tool_id"),
@@ -1129,6 +1159,38 @@ public final class ChatLog {
             if type == "assistant" && evTurnId > 0 {
                 liveActivityByTurn.removeValue(forKey: evTurnId)
             }
+            let replaces = jsonInt64(ev, "replaces")
+            if type == "assistant" && compactTurns && !evWatchId.isEmpty && replaces > 0 {
+                let resolvedWid = watchEntries[evWatchId] != nil ? evWatchId : (watchByMsgId[replaces] ?? evWatchId)
+                if var entry = watchEntries[resolvedWid], !entry.appliedIds.contains(id),
+                   let rootIdx = msgAt[entry.msgId],
+                   case .msg(let rk, let rRole, _, let rImgs, _, let rFiles, let rAnc, let rRep, let rTh, let rTn, let rSnd, let rOffer, let rVoiced, _, let rTag) = items[rootIdx] {
+                    items[rootIdx] = .msg(
+                        key: rk, role: rRole, text: text, images: rImgs, t: t > 0 ? t : entry.updatedAt,
+                        files: rFiles, anchor: rAnc, reply: rRep, thread: rTh, threadName: rTn,
+                        sender: rSnd, offer: rOffer, voiced: rVoiced, trace: nil, tag: rTag
+                    )
+                    said[entry.msgId] = text
+                    entry.count += 1
+                    if t > 0 { entry.updatedAt = t }
+                    if id > 0 {
+                        entry.appliedIds.insert(id)
+                        watchByMsgId[id] = resolvedWid
+                    }
+                    var snapNeeded = false
+                    let snap = snapshotIndexKeys()
+                    if fId > 0, let dupKey = seenFrom[fId], !dupKey.isEmpty, dupKey != entry.trigKey {
+                        items.removeAll { $0.id == dupKey }
+                        snapNeeded = true
+                    }
+                    if updateWatchTrig(entry: &entry) {
+                        snapNeeded = true
+                    }
+                    if snapNeeded { reindex(snap) }
+                    watchEntries[resolvedWid] = entry
+                    return
+                }
+            }
             let anchor: Anchor?
             if type == "user" && !jsonStr(ev, "quote").isEmpty {
                 let qLane = jsonStr(ev, "quote_lane")
@@ -1177,6 +1239,15 @@ public final class ChatLog {
             if id > 0 { msgAt[id] = at }
             if type == "assistant" && evTurnId > 0 { itemTurnId[key] = evTurnId }
             if type == "assistant" && isQuick && re > 0 { quickRe[key] = re }
+            if type == "assistant" && compactTurns && !evWatchId.isEmpty && watchEntries[evWatchId] == nil && evTurnId == 0 {
+                let trigKey = (fId > 0 ? seenFrom[fId] : nil).flatMap { $0.isEmpty ? nil : $0 }
+                watchEntries[evWatchId] = WatchEntry(
+                    msgKey: key, msgId: id, trigKey: trigKey,
+                    baseWhy: evWhy, count: 1, updatedAt: t,
+                    appliedIds: id > 0 ? [id] : []
+                )
+                if id > 0 { watchByMsgId[id] = evWatchId }
+            }
             return
         }
 
@@ -1293,24 +1364,45 @@ public final class ChatLog {
         }
     }
 
-    /// Folds activity blocks and interim replies from a tracked turn (and any merged pre-steer turns) into a TurnTrace on its final reply.
-    private func compactTrackedTurn(
-        turnId: Int64, mergedTurnIds: [Int64] = [], finalId: Int64, steps: Int, thoughts: Int, duration: Double
-    ) {
-        guard turnId > 0, finalId > 0, let finalIdx = msgAt[finalId] else { return }
-        guard case .msg(
-            let fk, let fRole, let fText, let fImgs, let fT, let fFiles, let fAnc,
-            let fRep, let fTh, let fTn, let fSnd, let fOffer, let fVoiced, _, let fTag
-        ) = items[finalIdx], fRole == "assistant" else {
-            return
+    /// Updates (or inserts) the living trigger header for a recurring watch entry; returns true if indices shifted.
+    @discardableResult
+    private func updateWatchTrig(entry: inout WatchEntry) -> Bool {
+        let label = watchHeaderText(why: entry.baseWhy, updatedAt: entry.updatedAt, count: entry.count)
+        if let tk = entry.trigKey, let tIdx = items.firstIndex(where: { $0.id == tk }) {
+            items[tIdx] = .trig(key: tk, text: label)
+            return false
         }
+        if entry.count > 1, let mIdx = items.firstIndex(where: { $0.id == entry.msgKey }) {
+            let tk = "from\(entry.msgKey)"
+            items.insert(.trig(key: tk, text: label), at: mIdx)
+            entry.trigKey = tk
+            return true
+        }
+        return false
+    }
 
+    /// Folds activity blocks and interim replies from a tracked turn (and any merged pre-steer turns) into a TurnTrace on its final reply.
+    /// Recurring watch turns with the same `watch_id` edit their existing chat message in place instead of leaving duplicate bubbles.
+    private func compactTrackedTurn(
+        turnId: Int64, mergedTurnIds: [Int64] = [], finalId: Int64,
+        steps: Int, thoughts: Int, duration: Double,
+        watchId: String = "", replaces: Int64 = 0, evT: Double = 0
+    ) {
+        guard turnId > 0, finalId > 0 else { return }
+        let resolvedWatchId = !watchId.isEmpty
+            ? watchId
+            : (turnWatchId[turnId] ?? (replaces > 0 ? (watchByMsgId[replaces] ?? "") : ""))
+        let existingEntry = resolvedWatchId.isEmpty ? nil : watchEntries[resolvedWatchId]
+        let alreadyApplied = existingEntry?.appliedIds.contains(finalId) ?? false
+        guard alreadyApplied || msgAt[finalId] != nil else { return }
+
+        let fk = "e\(finalId)"
         let allTurns = Set(mergedTurnIds + [turnId])
         var traceItems: [ActivityStep] = []
         var removeKeys: Set<String> = []
         for item in items {
             let k = item.id
-            guard k != fk, let itTurn = itemTurnId[k], allTurns.contains(itTurn) else { continue }
+            guard k != fk, k != existingEntry?.msgKey, let itTurn = itemTurnId[k], allTurns.contains(itTurn) else { continue }
             switch item {
             case .activity(_, let actSteps):
                 traceItems.append(contentsOf: actSteps)
@@ -1347,18 +1439,73 @@ public final class ChatLog {
         }
         let totalSteps = steps > 0 ? steps : (toolSteps + interimSteps)
         let totalThoughts = thoughts > 0 ? thoughts : thoughtSteps
-        guard !traceItems.isEmpty || totalSteps > 0 || totalThoughts > 0 else { return }
+        let trace: TurnTrace? = (!traceItems.isEmpty || totalSteps > 0 || totalThoughts > 0)
+            ? TurnTrace(
+                steps: totalSteps, thoughts: totalThoughts, duration: duration, failed: failedCount, items: traceItems
+            )
+            : nil
 
-        let trace = TurnTrace(
-            steps: totalSteps, thoughts: totalThoughts, duration: duration, failed: failedCount, items: traceItems
-        )
+        for tid in allTurns { liveActivityByTurn.removeValue(forKey: tid) }
+
+        if var entry = existingEntry, let rootIdx = msgAt[entry.msgId],
+           case .msg(let rk, let rRole, let rText, let rImgs, let rT, let rFiles, let rAnc, let rRep, let rTh, let rTn, let rSnd, let rOffer, let rVoiced, _, let rTag) = items[rootIdx] {
+            var nextText = rText
+            var nextImgs = rImgs
+            var nextT = rT
+            var nextFiles = rFiles
+            if !alreadyApplied, let finalIdx = msgAt[finalId],
+               case .msg(_, "assistant", let fText, let fImgs, let fT, let fFiles, _, _, _, _, _, _, _, _, _) = items[finalIdx] {
+                nextText = fText
+                nextImgs = fImgs
+                nextT = fT > 0 ? fT : (evT > 0 ? evT : rT)
+                nextFiles = fFiles
+                said[entry.msgId] = fText
+                entry.count += 1
+                if nextT > 0 { entry.updatedAt = nextT }
+                entry.appliedIds.insert(finalId)
+                if fk != rk { removeKeys.insert(fk) }
+                watchByMsgId[finalId] = resolvedWatchId
+            }
+            items[rootIdx] = .msg(
+                key: rk, role: rRole, text: nextText, images: nextImgs, t: nextT, files: nextFiles,
+                anchor: rAnc, reply: rRep, thread: rTh, threadName: rTn, sender: rSnd,
+                offer: rOffer, voiced: rVoiced, trace: trace, tag: rTag
+            )
+            for tid in allTurns {
+                if let dupTrig = seenFrom[tid], !dupTrig.isEmpty, dupTrig != entry.trigKey {
+                    removeKeys.insert(dupTrig)
+                }
+            }
+            let snap = snapshotIndexKeys()
+            var mutated = false
+            if !removeKeys.isEmpty {
+                items.removeAll { removeKeys.contains($0.id) }
+                for k in removeKeys { itemTurnId.removeValue(forKey: k) }
+                mutated = true
+            }
+            if updateWatchTrig(entry: &entry) { mutated = true }
+            watchEntries[resolvedWatchId] = entry
+            if mutated { reindex(snap) }
+            pruneAdjacentQuickAnchors()
+            return
+        }
+
+        guard let finalIdx = msgAt[finalId],
+              case .msg(
+                _, let fRole, let fText, let fImgs, let fT, let fFiles, let fAnc,
+                let fRep, let fTh, let fTn, let fSnd, let fOffer, let fVoiced, _, let fTag
+              ) = items[finalIdx], fRole == "assistant" else {
+            return
+        }
+        if resolvedWatchId.isEmpty && trace == nil {
+            return
+        }
+
         items[finalIdx] = .msg(
             key: fk, role: fRole, text: fText, images: fImgs, t: fT, files: fFiles, anchor: fAnc,
             reply: fRep, thread: fTh, threadName: fTn, sender: fSnd, offer: fOffer, voiced: fVoiced,
             trace: trace, tag: fTag
         )
-
-        for tid in allTurns { liveActivityByTurn.removeValue(forKey: tid) }
 
         var mutated = false
         let snap = snapshotIndexKeys()
@@ -1368,16 +1515,28 @@ public final class ChatLog {
             mutated = true
         }
         // Keep a promoted watch/event turn's trigger header directly above its compacted final reply.
+        var foundTrigKey: String? = nil
         for tid in allTurns {
             if let trigKey = seenFrom[tid], !trigKey.isEmpty,
                let tIdx = items.firstIndex(where: { $0.id == trigKey }),
-               let fIdx = items.firstIndex(where: { $0.id == fk }),
-               tIdx + 1 != fIdx {
-                let trigItem = items.remove(at: tIdx)
-                let targetIdx = items.firstIndex(where: { $0.id == fk }) ?? items.count
-                items.insert(trigItem, at: targetIdx)
-                mutated = true
+               let fIdx = items.firstIndex(where: { $0.id == fk }) {
+                foundTrigKey = trigKey
+                if tIdx + 1 != fIdx {
+                    let trigItem = items.remove(at: tIdx)
+                    let targetIdx = items.firstIndex(where: { $0.id == fk }) ?? items.count
+                    items.insert(trigItem, at: targetIdx)
+                    mutated = true
+                }
             }
+        }
+        if !resolvedWatchId.isEmpty {
+            let baseWhy = turnWhy[turnId] ?? ""
+            watchEntries[resolvedWatchId] = WatchEntry(
+                msgKey: fk, msgId: finalId, trigKey: foundTrigKey,
+                baseWhy: baseWhy, count: 1, updatedAt: fT > 0 ? fT : evT,
+                appliedIds: [finalId]
+            )
+            watchByMsgId[finalId] = resolvedWatchId
         }
         if mutated {
             reindex(snap)
@@ -1851,6 +2010,16 @@ public func formatTraceDuration(_ seconds: Double) -> String {
     let h = m / 60
     let rm = m % 60
     return rm > 0 ? "\(h)h \(rm)m" : "\(h)h"
+}
+
+/// Trigger header text for a watch/event turn; appends update time and count on recurring edits.
+public func watchHeaderText(why: String, updatedAt: Double, count: Int) -> String {
+    let head = why.isEmpty ? "on its own" : "after \(why)"
+    guard count > 1 else { return head }
+    var parts = [head]
+    if updatedAt > 0 { parts.append("updated \(shortClock(updatedAt))") }
+    parts.append("\u{00D7}\(count)")
+    return parts.joined(separator: " \u{00B7} ")
 }
 
 /// Compact pill label for a completed multi-step turn (e.g. "24 steps" and duration).

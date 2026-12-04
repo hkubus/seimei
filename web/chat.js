@@ -14,13 +14,11 @@ const log = $('log');
 const thread = $('thread');
 const traj = $('traj');
 const older = $('older'), olderT = $('older-t'), working = $('working');
-const taskBar = $('task-bar'), taskLabel = $('task-label'), taskModes = $('task-modes'), taskStop = $('task-stop');
+const taskBar = $('task-bar'), taskLabel = $('task-label'), taskStop = $('task-stop');
 const input = $('input'), sendBtn = $('send'), stopBtn = $('stop'), talkBtn = $('talk');
 
 // Active streaming replies by stream id ("main" for the dispatcher, "q:<id>" for concurrent quick replies).
 const streams = new Map();
-// How messages typed while the dispatcher is busy are sent: "parallel" (alongside), "queue", or "steer".
-let sendMode = 'parallel';
 let taskTimer = 0;
 
 export const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 120;
@@ -1131,8 +1129,17 @@ function anchor(text, id, lane) {
 // What the trajectory does within this long after a card settles is the card's own doing: its outcome line says it, no fold line.
 const AFTER_CARD = 300;
 
+function watchTrigText(baseWhy, updatedAt, count) {
+  const head = baseWhy ? `after ${baseWhy}` : 'on its own';
+  if (count <= 1) return head;
+  const parts = [head];
+  if (updatedAt) parts.push(`updated ${clock(updatedAt)}`);
+  parts.push(`\u00D7${count}`);
+  return parts.join(' \u00B7 ');
+}
+
 export class Renderer {
-  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, pendingDone = null, global = false } = {}) {
+  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, pendingDone = null, watchMessages = null, newerWatches = null, global = false } = {}) {
     this.target = target;
     this.before = before;
     this.lane = lane;
@@ -1140,6 +1147,11 @@ export class Renderer {
     this.global = global;
     this.completed = completed || new Map();
     this.pendingDone = pendingDone || new Map();
+    this.watchMessages = watchMessages || new Map();
+    this.newerWatches = newerWatches;
+    this.watchByMsgId = new Map();
+    this.turnWatchId = new Map();
+    this.turnWhy = new Map();
     this.turns = new Map();
     this.liveActivities = new Map();
     this.seenFrom = new Map();
@@ -1193,18 +1205,73 @@ export class Renderer {
     else this.insertHeader(finalNode, trace.node);
   }
 
-  upgradeUserToQueued(userId) {
+  upgradeUserHandoff(userId, action = 'queue') {
     if (userId == null) return;
     const node = this.userNodes.get(userId) || this.target.querySelector(`.msg.user[data-id="${userId}"]`);
     if (!node) return;
-    node.classList.remove('parallel');
-    node.classList.add('queued');
+    const isSteer = action === 'steer';
+    const cls = isSteer ? 'steered' : 'queued';
+    const label = isSteer ? 'Steered' : 'Queued';
+    node.classList.remove('parallel', 'queued', 'steered');
+    node.classList.add(cls);
     let tag = node.querySelector(':scope > .msg-tag');
     if (tag) {
-      tag.className = 'msg-tag queued';
-      tag.textContent = 'Queued';
+      tag.className = `msg-tag ${cls}`;
+      tag.textContent = label;
     } else {
-      node.prepend(el('span', 'msg-tag queued', 'Queued'));
+      node.prepend(el('span', `msg-tag ${cls}`, label));
+    }
+  }
+
+  setAssistantContent(node, text, t, rootId) {
+    const tag = node.querySelector(':scope > .msg-tag');
+    const re = node.querySelector(':scope > .re');
+    const trace = node.querySelector(':scope > .turn-trace');
+    const rbtn = node.querySelector(':scope > .rbtn');
+    const replyBtn = node.querySelector(':scope > .reply-btn');
+    const timeEl = node.querySelector(':scope > .time');
+    unobserveCharts(node);
+    node.innerHTML = md(text || '');
+    drawCharts(node);
+    drawMaths(node);
+    if (trace) node.prepend(trace);
+    if (re) node.prepend(re);
+    if (tag) node.prepend(tag);
+    if (rbtn) node.append(rbtn);
+    if (replyBtn) node.append(replyBtn);
+    if (t) node.dataset.t = String(t);
+    if (timeEl) {
+      if (t) timeEl.textContent = clock(t);
+      node.append(timeEl);
+    }
+    if (rootId != null) {
+      if (this.global && text) said.set(rootId, text);
+      if (quotable.has(rootId)) quotable.get(rootId).text = text || '';
+    }
+  }
+
+  findWatchEntry(watchId, replaces = null) {
+    const direct = watchId && this.watchMessages.get(watchId);
+    if (direct && direct.node?.parentNode) return direct;
+    if (replaces != null) {
+      const mapped = this.watchByMsgId.get(replaces);
+      const via = mapped && this.watchMessages.get(mapped);
+      if (via && via.node?.parentNode) return via;
+    }
+    return null;
+  }
+
+  ensureWatchTrig(entry) {
+    const label = watchTrigText(entry.baseWhy, entry.updatedAt, entry.count);
+    if (entry.trigNode && entry.trigNode.parentNode) {
+      entry.trigNode.textContent = label;
+      return;
+    }
+    if (entry.count > 1 && entry.node?.parentNode) {
+      const tnode = el('div', 'trig', label);
+      if (entry.baseWhy) tnode.dataset.why = entry.baseWhy;
+      entry.node.before(tnode);
+      entry.trigNode = tnode;
     }
   }
 
@@ -1235,8 +1302,15 @@ export class Renderer {
     const tid = ev.turn_id;
     const merged = Array.isArray(ev.merged_turn_ids) ? ev.merged_turn_ids : [];
     const allTids = [...merged, tid].filter((id, i, arr) => id != null && arr.indexOf(id) === i);
-    const finalNode = this.byId.get(String(ev.final_id))?.node
-      || this.target.querySelector(`.msg.assistant[data-id="${ev.final_id}"]`);
+    const watchId = ev.watch_id
+      || (tid != null ? this.turnWatchId.get(tid) : null)
+      || (ev.replaces != null ? this.watchByMsgId.get(ev.replaces) : null)
+      || null;
+    const existingWatch = watchId ? this.findWatchEntry(watchId, ev.replaces) : null;
+    const finalHit = this.byId.get(String(ev.final_id));
+    const finalNode = finalHit?.node
+      || this.target.querySelector(`.msg.assistant[data-id="${ev.final_id}"]`)
+      || (existingWatch && existingWatch.appliedIds.has(ev.final_id) ? existingWatch.node : null);
     if (!finalNode) {
       if (tid != null) {
         this.pendingDone.set(tid, ev);
@@ -1249,29 +1323,85 @@ export class Renderer {
     for (const id of allTids) {
       const bucket = this.turns.get(id)?.items || [];
       for (const it of bucket) {
-        if (!it.node || it.node === finalNode || seenNodes.has(it.node)) continue;
+        if (!it.node || it.node === finalNode || (existingWatch && it.node === existingWatch.node) || seenNodes.has(it.node)) continue;
         seenNodes.add(it.node);
         traceItems.push(it);
       }
     }
-    const trace = new TurnTrace({
-      steps: ev.steps || 0,
-      thoughts: ev.thoughts || 0,
-      duration: ev.duration || 0,
-    });
-    trace.adopt(traceItems, false);
+    const hasTrace = (ev.steps || 0) > 0 || (ev.thoughts || 0) > 0 || traceItems.length > 0;
+    let trace = null;
+    if (hasTrace) {
+      trace = new TurnTrace({
+        steps: ev.steps || 0,
+        thoughts: ev.thoughts || 0,
+        duration: ev.duration || 0,
+      });
+      trace.adopt(traceItems, false);
+    }
     this.releaseAdopted(traceItems);
-    this.attachTrace(finalNode, trace);
+
+    if (watchId && existingWatch && (existingWatch.node !== finalNode || existingWatch.appliedIds.has(ev.final_id))) {
+      const targetNode = existingWatch.node;
+      if (!existingWatch.appliedIds.has(ev.final_id)) {
+        const newText = finalHit?.text ?? (this.global ? said.get(ev.final_id) : '') ?? '';
+        const newT = finalHit?.t || (finalNode.dataset?.t ? Number(finalNode.dataset.t) : 0) || ev.t || 0;
+        this.setAssistantContent(targetNode, newText, newT, existingWatch.rootId);
+        existingWatch.count += 1;
+        if (newT) existingWatch.updatedAt = newT;
+        if (ev.final_id != null) existingWatch.appliedIds.add(ev.final_id);
+        if (finalNode !== targetNode) {
+          unobserveCharts(finalNode);
+          finalNode.remove();
+        }
+      }
+      if (trace) this.attachTrace(targetNode, trace);
+      else targetNode.querySelector(':scope > .turn-trace')?.remove();
+      for (const id of allTids) {
+        const tnode = this.seenFrom.get(id);
+        if (tnode && tnode !== existingWatch.trigNode) tnode.remove();
+      }
+      this.ensureWatchTrig(existingWatch);
+      if (ev.final_id != null) {
+        this.watchByMsgId.set(ev.final_id, watchId);
+        this.byId.set(String(ev.final_id), { type: 'assistant', node: targetNode, text: finalHit?.text ?? '', t: existingWatch.updatedAt, watchId });
+      }
+    } else {
+      if (trace) this.attachTrace(finalNode, trace);
+      let trigNode = null;
+      for (const id of allTids) {
+        const tnode = this.seenFrom.get(id);
+        if (tnode && tnode.parentNode === finalNode.parentNode) {
+          if (tnode.nextElementSibling !== finalNode) finalNode.before(tnode);
+          trigNode = tnode;
+        }
+      }
+      if (watchId) {
+        const baseWhy = (tid != null ? this.turnWhy.get(tid) : '') || (trigNode?.dataset?.why ?? '');
+        const t = finalHit?.t || (finalNode.dataset?.t ? Number(finalNode.dataset.t) : 0) || ev.t || 0;
+        this.watchMessages.set(watchId, {
+          watchId,
+          rootId: ev.final_id,
+          node: finalNode,
+          trigNode,
+          baseWhy,
+          count: 1,
+          updatedAt: t,
+          appliedIds: new Set(ev.final_id != null ? [ev.final_id] : []),
+        });
+        capMap(this.watchMessages, 128);
+        if (ev.final_id != null) {
+          this.watchByMsgId.set(ev.final_id, watchId);
+          capMap(this.watchByMsgId, 256);
+        }
+      }
+    }
+
     for (const id of allTids) {
-      this.completed.set(id, { trace, ev });
+      if (trace) this.completed.set(id, { trace, ev });
       this.turns.delete(id);
       this.liveActivities.get(id)?.finish();
       this.liveActivities.delete(id);
       this.pendingDone.delete(id);
-      const tnode = this.seenFrom.get(id);
-      if (tnode && tnode.parentNode === finalNode.parentNode && tnode.nextElementSibling !== finalNode) {
-        finalNode.before(tnode);
-      }
     }
     capMap(this.completed, 128);
     if (this.activity && allTids.includes(this.activity.turnId)) this.activity = null;
@@ -1295,6 +1425,25 @@ export class Renderer {
       done.trace.adopt(bucket.items, true);
       this.releaseAdopted(bucket.items);
       this.turns.delete(tid);
+    }
+    if (this.newerWatches) {
+      for (const [wid, oldEntry] of this.watchMessages.entries()) {
+        const newer = this.newerWatches.get(wid);
+        if (newer && newer.node?.parentNode) {
+          if (oldEntry.node && oldEntry.node !== newer.node) {
+            unobserveCharts(oldEntry.node);
+            oldEntry.node.remove();
+          }
+          if (oldEntry.trigNode && oldEntry.trigNode !== newer.trigNode) {
+            oldEntry.trigNode.remove();
+          }
+          newer.count += oldEntry.count;
+          this.ensureWatchTrig(newer);
+        } else {
+          this.newerWatches.set(wid, oldEntry);
+          capMap(this.newerWatches, 128);
+        }
+      }
     }
   }
 
@@ -1348,7 +1497,9 @@ export class Renderer {
     const text = ev.why ? `after ${ev.why}` : 'on its own';
     const prev = this.before ? this.before.previousElementSibling : this.target.lastElementChild;
     if (prev?.classList.contains('trig') && prev.textContent === text) return prev;
-    return this.put(el('div', 'trig', text));
+    const node = this.put(el('div', 'trig', text));
+    if (ev.why) node.dataset.why = ev.why;
+    return node;
   }
 
   daily(ev) {
@@ -1466,7 +1617,7 @@ export class Renderer {
     this.cur = ev.id;
     if (ev.type === 'system' && ev.handoff) {
       this.daily(ev);
-      this.upgradeUserToQueued(ev.re);
+      this.upgradeUserHandoff(ev.re, ev.handoff_action || 'queue');
       if (ev.turn_id != null) {
         const pre = this.turns.get(ev.turn_id)?.items || [];
         for (const it of pre) it.node?.remove();
@@ -1480,6 +1631,26 @@ export class Renderer {
         capMap(this.handoffNotes, 128);
       }
       return;
+    }
+    if (ev.watch_id) {
+      if (ev.turn_id != null) {
+        this.turnWatchId.set(ev.turn_id, ev.watch_id);
+        capMap(this.turnWatchId, 256);
+      }
+      if (ev.from != null) {
+        this.turnWatchId.set(ev.from, ev.watch_id);
+        capMap(this.turnWatchId, 256);
+      }
+    }
+    if (ev.why) {
+      if (ev.turn_id != null) {
+        this.turnWhy.set(ev.turn_id, ev.why);
+        capMap(this.turnWhy, 256);
+      }
+      if (ev.from != null) {
+        this.turnWhy.set(ev.from, ev.why);
+        capMap(this.turnWhy, 256);
+      }
     }
     if (ev.type !== 'tool_result') this.folded = null;
     this.daily(ev);
@@ -1576,6 +1747,28 @@ export class Renderer {
         said.set(ev.id, ev.text);
         capMap(said, 600);
       }
+      if (ev.type === 'assistant' && this.compact && ev.watch_id && ev.replaces != null) {
+        const existingWatch = this.findWatchEntry(ev.watch_id, ev.replaces);
+        if (existingWatch && !existingWatch.appliedIds.has(ev.id)) {
+          this.setAssistantContent(existingWatch.node, ev.text || '', ev.t || 0, existingWatch.rootId);
+          existingWatch.node.querySelector(':scope > .turn-trace')?.remove();
+          existingWatch.count += 1;
+          if (ev.t) existingWatch.updatedAt = ev.t;
+          if (ev.id != null) {
+            existingWatch.appliedIds.add(ev.id);
+            this.watchByMsgId.set(ev.id, ev.watch_id);
+            capMap(this.watchByMsgId, 256);
+            this.byId.set(String(ev.id), { type: 'assistant', node: existingWatch.node, text: ev.text || '', t: ev.t || 0, watchId: ev.watch_id });
+            capMap(this.byId, 512);
+          }
+          if (ev.from != null) {
+            const dupTrig = this.seenFrom.get(ev.from);
+            if (dupTrig && dupTrig !== existingWatch.trigNode) dupTrig.remove();
+          }
+          this.ensureWatchTrig(existingWatch);
+          return;
+        }
+      }
       // Sent from a side thread: the thread's name above the message, one tap from it
       if (ev.type === 'user' && ev.thread) this.put(threadLine(ev));
       // In a side thread: what seimei wrote to it, over its message
@@ -1586,8 +1779,26 @@ export class Renderer {
         capMap(this.userNodes, 256);
       }
       if (ev.type === 'assistant' && ev.id != null) {
-        this.byId.set(String(ev.id), { type: 'assistant', node });
+        this.byId.set(String(ev.id), { type: 'assistant', node, text: ev.text || '', t: ev.t || 0, watchId: ev.watch_id || null });
         capMap(this.byId, 512);
+      }
+      if (ev.type === 'assistant' && this.compact && ev.watch_id && !this.watchMessages.has(ev.watch_id) && ev.turn_id == null) {
+        const trigNode = ev.from != null ? this.seenFrom.get(ev.from) : null;
+        this.watchMessages.set(ev.watch_id, {
+          watchId: ev.watch_id,
+          rootId: ev.id,
+          node,
+          trigNode,
+          baseWhy: ev.why || trigNode?.dataset?.why || '',
+          count: 1,
+          updatedAt: ev.t || 0,
+          appliedIds: new Set(ev.id != null ? [ev.id] : []),
+        });
+        capMap(this.watchMessages, 128);
+        if (ev.id != null) {
+          this.watchByMsgId.set(ev.id, ev.watch_id);
+          capMap(this.watchByMsgId, 256);
+        }
       }
       if (ev.type === 'assistant' && this.compact) {
         if (ev.turn_id != null) this.trackTurn(ev.turn_id, { kind: 'assistant', ev, node, t: ev.t || 0 });
@@ -1668,7 +1879,8 @@ export class Renderer {
 const asks = new Map();
 const completedTurns = new Map();
 const pendingDoneTurns = new Map();
-export const main = new Renderer(thread, null, { asks, compact: true, completed: completedTurns, pendingDone: pendingDoneTurns, global: true });
+const watchMessages = new Map();
+export const main = new Renderer(thread, null, { asks, compact: true, completed: completedTurns, pendingDone: pendingDoneTurns, watchMessages, global: true });
 const trail = new Renderer(traj, null, { lane: 't', asks, global: true });
 
 // One event, drawn where it belongs: the trajectory gets it whole, the chat a fold line.
@@ -1694,7 +1906,6 @@ function clearStopping() {
 export function updateComposer() {
   if (!S.session.busy) {
     if (stopping) clearStopping();
-    sendMode = 'parallel';
   }
   const waiting = waitingApprovals().length > 0;
   const parallelBusy = !!(S.session.busy && !waiting);
@@ -1703,10 +1914,8 @@ export function updateComposer() {
   // An empty composer offers a voice call in place of a send that could not send.
   const talk = !!(S.voice && !typing && !stop);
   const send = !stop && !talk;
-  const placeholder = parallelBusy
-    ? (sendMode === 'parallel' ? 'Ask alongside\u2026' : sendMode === 'queue' ? 'Queue after current task\u2026' : 'Steer running task\u2026')
-    : `Message ${brand()}`;
-  const key = `${typing}:${stop}:${talk}:${send}:${stopping}:${parallelBusy}:${sendMode}:${placeholder}`;
+  const placeholder = parallelBusy ? 'Send alongside or follow up\u2026' : `Message ${brand()}`;
+  const key = `${typing}:${stop}:${talk}:${send}:${stopping}:${parallelBusy}:${placeholder}`;
   if (key === lastComposer) return;
   lastComposer = key;
   stopBtn.hidden = !stop;
@@ -1745,13 +1954,6 @@ function syncTaskBar() {
   }
   if (show) {
     updateTaskBarText();
-    if (taskModes) {
-      for (const b of taskModes.querySelectorAll('.tmode')) {
-        const active = b.dataset.mode === sendMode;
-        b.classList.toggle('on', active);
-        b.setAttribute('aria-pressed', String(active));
-      }
-    }
     taskStop.disabled = stopping;
     const needTick = !document.hidden && S.tab === 'chat' && !document.body.classList.contains('spage-open') && !!S.session.turn_started;
     if (needTick && !taskTimer) taskTimer = setInterval(updateTaskBarText, 1000);
@@ -2114,7 +2316,7 @@ async function loadOlder(limit = 200) {
     const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
     const frag = document.createDocumentFragment();
     const fragT = document.createDocumentFragment();
-    const page = new Renderer(frag, null, { asks, compact: true, completed: completedTurns, pendingDone: pendingDoneTurns, global: true });
+    const page = new Renderer(frag, null, { asks, compact: true, completed: completedTurns, pendingDone: pendingDoneTurns, newerWatches: watchMessages, global: true });
     const pageT = new Renderer(fragT, null, { lane: 't', asks, global: true });
     batching = true;
     try {
@@ -2279,7 +2481,7 @@ function pendingBubble(cid, text, sending, reply, mode = null) {
 
 async function deliver(text, sending, reply = null) {
   const cid = Math.random().toString(36).slice(2, 12);
-  const mode = (S.session.busy && waitingApprovals().length === 0) ? sendMode : 'steer';
+  const mode = (S.session.busy && waitingApprovals().length === 0) ? 'parallel' : 'steer';
   const node = pendingBubble(cid, text, sending, reply, S.session.busy ? mode : null);
   pending.set(cid, node);
   if (S.lane !== 'c') showLane('c');
@@ -2340,13 +2542,6 @@ async function requestStop() {
 }
 stopBtn.addEventListener('click', requestStop);
 taskStop?.addEventListener('click', requestStop);
-taskModes?.addEventListener('click', (e) => {
-  const btn = e.target.closest('.tmode[data-mode]');
-  if (!btn) return;
-  sendMode = btn.dataset.mode;
-  updateComposer();
-  input.focus();
-});
 
 // ---------- images ----------
 

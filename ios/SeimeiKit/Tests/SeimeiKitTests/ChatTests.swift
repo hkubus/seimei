@@ -397,6 +397,98 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(ids, ["e1", "e4", "e5", "e10", "e12", "e22", "e23", "frome20", "e24"])
     }
 
+    func testAutoSteerUpgradesAlongsideBubbleAndRecurringWatchEditsInPlace() {
+        let log = ChatLog(lane: "c", compactTurns: true)
+
+        // 1. Auto-steer handoff upgrades Alongside user bubble to .steered and clears transient note on main reply.
+        log.add(["id": 1, "type": "user", "text": "deploy server", "t": 1_700_000_000.0])
+        log.add(["id": 2, "type": "tool", "tool_id": "t1", "name": "Bash", "summary": "deploy.sh", "turn_id": 1, "t": 1_700_000_002.0])
+        log.add(["id": 3, "type": "tool_result", "tool_id": "t1", "text": "ok", "error": false, "turn_id": 1, "t": 1_700_000_003.0])
+        log.add(["id": 4, "type": "user", "text": "also reset stuck rows", "parallel": true, "t": 1_700_000_004.0])
+        log.add([
+            "id": 5, "type": "system", "level": "handoff", "handoff": true, "handoff_action": "steer",
+            "re": 4, "turn_id": 4, "text": "Steered running task: reset stuck rows", "t": 1_700_000_005.0,
+        ])
+        if let u4 = log.items.first(where: { $0.id == "e4" }),
+           case .msg(_, "user", _, _, _, _, _, _, _, _, _, _, _, _, let tag) = u4 {
+            XCTAssertEqual(tag, .steered)
+        } else {
+            XCTFail("Expected user 4 upgraded to .steered")
+        }
+        XCTAssertTrue(log.items.contains { $0.id == "e5" })
+        log.add(["id": 6, "type": "assistant", "text": "Deployed and reset stuck rows.", "re": 4, "turn_id": 4, "t": 1_700_000_010.0])
+        log.add(["id": 7, "type": "turn_done", "turn_id": 4, "merged_turn_ids": [1], "final_id": 6, "steps": 1, "tools": 1, "duration": 10.0, "t": 1_700_000_010.0])
+        XCTAssertFalse(log.items.contains { $0.id == "e5" }, "Steer handoff note should clear when main replies")
+
+        // 2. Recurring watch w1f3a0 firing #1: creates one trigger + assistant bubble with trace.
+        log.add(["id": 20, "type": "tool", "tool_id": "wt1", "name": "Bash", "summary": "check ipa #1", "from": 20, "why": "watch w1f3a0 fired", "turn_id": 20, "watch_id": "w1f3a0", "t": 1_700_000_100.0])
+        log.add(["id": 21, "type": "tool_result", "tool_id": "wt1", "text": "running", "error": false, "from": 20, "turn_id": 20, "watch_id": "w1f3a0", "t": 1_700_000_101.0])
+        log.add(["id": 22, "type": "assistant", "text": "ios-ipa build still running (step 2/6).", "from": 20, "why": "watch w1f3a0 fired", "turn_id": 20, "watch_id": "w1f3a0", "t": 1_700_000_102.0])
+        log.add(["id": 23, "type": "turn_done", "turn_id": 20, "final_id": 22, "watch_id": "w1f3a0", "steps": 1, "tools": 1, "duration": 2.0, "t": 1_700_000_102.0])
+
+        // Interleaved user chat between firings stays in place.
+        log.add(["id": 24, "type": "user", "text": "thanks", "t": 1_700_000_200.0])
+        log.add(["id": 25, "type": "assistant", "text": "Anytime.", "re": 24, "t": 1_700_000_202.0])
+
+        // Recurring watch w1f3a0 firing #2: edits e22 in place, updates trace and header, removes duplicates.
+        log.add(["id": 30, "type": "tool", "tool_id": "wt2", "name": "Bash", "summary": "check ipa #2", "from": 30, "why": "watch w1f3a0 fired", "turn_id": 30, "watch_id": "w1f3a0", "t": 1_700_000_460.0])
+        log.add(["id": 31, "type": "tool_result", "tool_id": "wt2", "text": "ok", "error": false, "from": 30, "turn_id": 30, "watch_id": "w1f3a0", "t": 1_700_000_461.0])
+        log.add(["id": 32, "type": "tool", "tool_id": "wt3", "name": "Bash", "summary": "verify ipa", "from": 30, "turn_id": 30, "watch_id": "w1f3a0", "t": 1_700_000_462.0])
+        log.add(["id": 33, "type": "tool_result", "tool_id": "wt3", "text": "ok", "error": false, "from": 30, "turn_id": 30, "watch_id": "w1f3a0", "t": 1_700_000_463.0])
+        log.add(["id": 34, "type": "assistant", "text": "ios-ipa build succeeded!", "from": 30, "why": "watch w1f3a0 fired", "turn_id": 30, "watch_id": "w1f3a0", "t": 1_700_000_465.0])
+        log.add(["id": 35, "type": "turn_done", "turn_id": 30, "final_id": 34, "watch_id": "w1f3a0", "replaces": 22, "steps": 2, "tools": 2, "duration": 5.0, "t": 1_700_000_465.0])
+
+        // Non-recurring watch w99999 firing once renders cleanly without update suffix.
+        log.add(["id": 40, "type": "assistant", "text": "One-shot alert.", "from": 40, "why": "watch w99999 fired", "turn_id": 40, "watch_id": "w99999", "t": 1_700_000_500.0])
+        log.add(["id": 41, "type": "turn_done", "turn_id": 40, "final_id": 40, "watch_id": "w99999", "steps": 0, "tools": 0, "duration": 0.5, "t": 1_700_000_500.0])
+
+        let nonDay = log.items.filter { if case .day = $0 { return false }; return true }
+        XCTAssertEqual(nonDay.map(\.id), ["e1", "e4", "e6", "frome20", "e22", "e24", "e25", "frome40", "e40"])
+
+        if case .trig(_, let hdr) = nonDay[3] {
+            XCTAssertTrue(hdr.hasPrefix("after watch w1f3a0 fired"), hdr)
+            XCTAssertTrue(hdr.contains("updated "), hdr)
+            XCTAssertTrue(hdr.contains("\u{00D7}2"), hdr)
+        } else {
+            XCTFail("Expected updated watch trigger header at index 3")
+        }
+        if case .msg(_, "assistant", let text, _, _, _, _, _, _, _, _, _, _, let trace, _) = nonDay[4] {
+            XCTAssertEqual(text, "ios-ipa build succeeded!")
+            XCTAssertEqual(trace?.steps, 2)
+            XCTAssertEqual(trace?.duration, 5.0)
+        } else {
+            XCTFail("Expected in-place edited watch assistant message at index 4")
+        }
+        if case .trig(_, let onceHdr) = nonDay[7] {
+            XCTAssertEqual(onceHdr, "after watch w99999 fired")
+        } else {
+            XCTFail("Expected clean single-fire watch header at index 7")
+        }
+        if case .msg(_, "assistant", let onceText, _, _, _, _, _, _, _, _, _, _, let onceTrace, _) = nonDay[8] {
+            XCTAssertEqual(onceText, "One-shot alert.")
+            XCTAssertNil(onceTrace)
+        } else {
+            XCTFail("Expected single-fire watch message at index 8")
+        }
+
+        // Firing #3 via immediate `replaces` on single-reply assistant + 0-step turn_done updates to x3 and clears old trace.
+        log.add(["id": 50, "type": "assistant", "text": "ios-ipa uploaded.", "from": 50, "why": "watch w1f3a0 fired", "turn_id": 50, "watch_id": "w1f3a0", "replaces": 34, "t": 1_700_000_825.0])
+        log.add(["id": 51, "type": "turn_done", "turn_id": 50, "final_id": 50, "watch_id": "w1f3a0", "replaces": 34, "steps": 0, "tools": 0, "duration": 0.4, "t": 1_700_000_825.0])
+        let afterThird = log.items.filter { if case .day = $0 { return false }; return true }
+        XCTAssertEqual(afterThird.map(\.id), ["e1", "e4", "e6", "frome20", "e22", "e24", "e25", "frome40", "e40"])
+        if case .trig(_, let hdr3) = afterThird[3] {
+            XCTAssertTrue(hdr3.contains("\u{00D7}3"), hdr3)
+        } else {
+            XCTFail("Expected x3 watch header after 3rd firing")
+        }
+        if case .msg(_, "assistant", let text3, _, _, _, _, _, _, _, _, _, _, let trace3, _) = afterThird[4] {
+            XCTAssertEqual(text3, "ios-ipa uploaded.")
+            XCTAssertNil(trace3)
+        } else {
+            XCTFail("Expected updated watch message after 3rd firing")
+        }
+    }
+
     func testCompactLegacyFoldsOldTurnsAndSkipsErrors() {
         let log = ChatLog(lane: "c", compactTurns: true)
         // Old completed turn without turn_id / turn_done.
