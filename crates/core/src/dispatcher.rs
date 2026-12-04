@@ -667,6 +667,149 @@ mod tests {
         assert_eq!(d20["tools"], json!(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn steer_existing_and_recent_tools_track_active_progress() {
+        let (dir, events, mut t) = test_turns("");
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let d = t.d.clone();
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+            h.sent
+        });
+
+        let u1 = events.add(json!({"type": "user", "text": "deploy app", "lane": "c"}))["id"].as_i64().unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "deploy app".into(), images: vec![], src: Some(super::Source::User(u1)) })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx
+            .send(super::Ev::Tool {
+                id: "t1".into(),
+                name: "Bash".into(),
+                input: json!({"command": "cargo build --release"}),
+                agent: None,
+            })
+            .unwrap();
+        ev_tx.send(super::Ev::Result { id: "t1".into(), text: "ok".into(), error: false }).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let prog = d.active_progress().expect("active progress while busy");
+        assert_eq!(prog.prompt, "deploy app");
+        assert_eq!(prog.recent_tools, vec!["Bash: cargo build --release"]);
+
+        // Auto-steer delivers existing user_id without adding a duplicate user event.
+        let u2 =
+            events.add(json!({"type": "user", "text": "also reset stuck rows", "lane": "c", "parallel": true}))["id"]
+                .as_i64()
+                .unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver {
+                text: "also reset stuck rows".into(),
+                images: vec![],
+                src: Some(super::Source::User(u2)),
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("Deployed and reset stuck rows.".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        let sent = handle.await.unwrap();
+        assert_eq!(sent.len(), 2);
+        let evs = events.after(0);
+        assert_eq!(evs.iter().filter(|e| e["type"] == "user" && e["text"] == "also reset stuck rows").count(), 1);
+        let done =
+            evs.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == json!(u2)).expect("steered turn_done");
+        assert_eq!(done["merged_turn_ids"], json!([u1]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recurring_watch_turns_stamp_watch_id_and_replaces_across_restarts() {
+        async fn fire_watch(
+            cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::Cmd>,
+            ev_tx: &tokio::sync::mpsc::UnboundedSender<super::Ev>,
+            wid: &str,
+            reply: &str,
+        ) {
+            let text = format!("watch {wid} fired: check build");
+            cmd_tx
+                .send(super::Cmd::Deliver {
+                    text: format!("[seimei] {text}"),
+                    images: vec![],
+                    src: Some(super::Source::Event(
+                        super::why(&text),
+                        super::class(&text),
+                        crate::watches::watch_id(&text),
+                    )),
+                })
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            ev_tx.send(super::Ev::Step).unwrap();
+            ev_tx.send(super::Ev::Reply(reply.into())).unwrap();
+            ev_tx.send(super::Ev::End(None)).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let (dir, events, mut t) = test_turns("");
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+            t.d
+        });
+
+        // Firing #1: watch_id set, no replaces.
+        fire_watch(&cmd_tx, &ev_tx, "w1f3a0", "Build step 1/3.").await;
+        // Firing #2: replaces points to firing #1's final assistant event id.
+        fire_watch(&cmd_tx, &ev_tx, "w1f3a0", "Build step 2/3.").await;
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        let d = handle.await.unwrap();
+
+        // Simulate a server restart with a fresh Turns (empty watch_last): recovers firing #2 from events.
+        let mut t2 = super::Turns::new(d);
+        let ctx2 = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h2, ev_tx2) = MockHarness::new(ctx2, None, false);
+        let (cmd_tx2, mut cmd_rx2) = tokio::sync::mpsc::unbounded_channel();
+        t2.set(Some(true), Some(false));
+        let handle2 = tokio::spawn(async move {
+            let _ = t2.session(&mut h2, &mut cmd_rx2).await;
+        });
+        fire_watch(&cmd_tx2, &ev_tx2, "w1f3a0", "Build succeeded.").await;
+        let (close_tx2, close_rx2) = tokio::sync::oneshot::channel();
+        cmd_tx2.send(super::Cmd::Close(close_tx2)).unwrap();
+        let _ = close_rx2.await;
+        handle2.await.unwrap();
+
+        let evs = events.after(0);
+        let replies: Vec<&serde_json::Value> =
+            evs.iter().filter(|e| e["type"] == "assistant" && e["watch_id"] == "w1f3a0").map(|e| &**e).collect();
+        let dones: Vec<&serde_json::Value> =
+            evs.iter().filter(|e| e["type"] == "turn_done" && e["watch_id"] == "w1f3a0").map(|e| &**e).collect();
+        assert_eq!(replies.len(), 3, "{evs:?}");
+        assert_eq!(dones.len(), 3, "{evs:?}");
+        assert!(replies[0].get("replaces").is_none());
+        assert!(dones[0].get("replaces").is_none());
+        assert_eq!(replies[1]["replaces"], replies[0]["id"]);
+        assert_eq!(dones[1]["replaces"], replies[0]["id"]);
+        assert_eq!(replies[2]["replaces"], replies[1]["id"]);
+        assert_eq!(dones[2]["replaces"], replies[1]["id"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Lowercase, one space between words.
@@ -776,11 +919,11 @@ struct Content {
     images: Vec<(String, String)>,
 }
 
-/// What started a turn: the user's message (its event id) or events (what to call the turn, and their class).
+/// What started a turn: the user's message (its event id) or events (what to call the turn, their class, and optional watch id).
 #[derive(Clone)]
 pub enum Source {
     User(i64),
-    Event(String, Class),
+    Event(String, Class, Option<String>),
 }
 
 /// Where an event turn's closing reply goes, by what started it.
@@ -913,6 +1056,7 @@ pub struct TurnProgress {
     pub steps: usize,
     pub doing: String,
     pub prompt: String,
+    pub recent_tools: Vec<String>,
 }
 
 /// Short live label for a tool call shown in the task progress bar.
@@ -1153,6 +1297,11 @@ impl Dispatcher {
         let _ = self.tx.send(Cmd::Queue { text, images, src: Some(Source::User(user_id)) });
     }
 
+    /// Steers the running turn with a user message that is already in the event log (used by QuickLane auto-steer).
+    pub fn steer_existing(&self, user_id: i64, text: String, images: Vec<(String, String)>) {
+        let _ = self.tx.send(Cmd::Deliver { text, images, src: Some(Source::User(user_id)) });
+    }
+
     /// The user sends a side thread's summary: their message, tagged with the thread (id, name), answering what the thread started from.
     pub fn send_from_thread(&self, text: &str, thread: (&str, &str), reply: Option<&Value>) {
         self.post(text, &[], vec![], &[], None, reply, Some(thread), None, false);
@@ -1266,13 +1415,13 @@ impl Dispatcher {
 
     /// Something the dispatcher should act on now.
     pub fn wake(&self, text: &str) {
-        let src = Source::Event(why(text), class(text));
+        let src = Source::Event(why(text), class(text), crate::watches::watch_id(text));
         let _ = self.tx.send(Cmd::Deliver { text: format!("[seimei] {text}"), images: vec![], src: Some(src) });
     }
 
     /// Something the dispatcher should do on its own: the user need not see it, so its reply stays in the trajectory.
     pub fn chore(&self, text: &str) {
-        let src = Source::Event(why(text), Class::Noise);
+        let src = Source::Event(why(text), Class::Noise, None);
         let _ = self.tx.send(Cmd::Deliver { text: format!("[seimei] {text}"), images: vec![], src: Some(src) });
     }
 
@@ -1553,6 +1702,8 @@ struct TurnMeta {
     merged_turn_ids: Vec<i64>,
     doing: String,
     prompt: String,
+    recent_tools: Vec<String>,
+    watch_id: Option<String>,
 }
 
 /// Everything about the dispatcher's turns, owned by its task.
@@ -1607,6 +1758,8 @@ struct Turns {
     handoff_marked: bool,
     /// The connected session's id, for the audit and rate limits.
     session: String,
+    /// Last chat-lane final assistant event id per watch rule id, for in-place recurring watch updates.
+    watch_last: std::collections::HashMap<String, i64>,
     /// seimei stops: who waits for the session to close.
     closing: Option<oneshot::Sender<()>>,
 }
@@ -1677,6 +1830,7 @@ impl Turns {
             handoff_later: None,
             handoff_marked: false,
             session: String::new(),
+            watch_last: Default::default(),
             closing: None,
         }
     }
@@ -1740,7 +1894,7 @@ impl Turns {
              reply to this message, with your notes and the After compaction block. Reply with only the \
              \"## Must survive\" section this checklist asks for:\n\n{CHECKLIST}"
         );
-        let src = Some(Source::Event("seimei restarts".into(), Class::Noise));
+        let src = Some(Source::Event("seimei restarts".into(), Class::Noise, None));
         match self.deliver(ask, vec![], src) {
             Some(c) => h.send(&c.text, &c.images),
             None => Ok(()),
@@ -1785,6 +1939,7 @@ impl Turns {
             steps: m.tools + m.replies.len().saturating_sub(1),
             doing: m.doing.clone(),
             prompt: m.prompt.clone(),
+            recent_tools: m.recent_tools.clone(),
         });
         self.d.set_progress(snap);
         if flash {
@@ -1800,12 +1955,27 @@ impl Turns {
         }
     }
 
-    /// Emits `turn_done` for a completed chat-lane turn when it has steps, thoughts, or merged pre-steer turns.
-    fn emit_turn_done(&self, meta: TurnMeta) {
+    /// Previous chat-lane final reply id for a watch rule, falling back to the event log after a restart.
+    fn prev_watch_reply(&self, watch_id: &str, before_id: i64) -> Option<i64> {
+        self.watch_last
+            .get(watch_id)
+            .copied()
+            .filter(|&id| id < before_id)
+            .or_else(|| self.events.last_watch_reply(watch_id, Some(before_id)))
+    }
+
+    /// Emits `turn_done` for a completed chat-lane turn when it has steps, thoughts, merged pre-steer turns, or a watch id.
+    fn emit_turn_done(&mut self, meta: TurnMeta) {
         let Some(final_id) = meta.replies.last().copied() else { return };
         let interim = meta.replies.len().saturating_sub(1);
         let steps = meta.tools + interim;
-        if steps == 0 && meta.thoughts == 0 && meta.merged_turn_ids.is_empty() {
+        let replaces = meta.watch_id.as_deref().and_then(|wid| {
+            let cutoff = meta.replies.first().copied().unwrap_or(final_id).min(meta.id);
+            let prev = self.prev_watch_reply(wid, cutoff);
+            self.watch_last.insert(wid.to_string(), final_id);
+            prev
+        });
+        if steps == 0 && meta.thoughts == 0 && meta.merged_turn_ids.is_empty() && meta.watch_id.is_none() {
             return;
         }
         let duration = ((crate::util::now() - meta.started).max(0.0) * 10.0).round() / 10.0;
@@ -1825,6 +1995,12 @@ impl Turns {
         }
         if !meta.merged_turn_ids.is_empty() {
             done["merged_turn_ids"] = json!(meta.merged_turn_ids);
+        }
+        if let Some(wid) = &meta.watch_id {
+            done["watch_id"] = json!(wid);
+        }
+        if let Some(prev) = replaces {
+            done["replaces"] = json!(prev);
         }
         self.events.add(done);
     }
@@ -1865,7 +2041,14 @@ impl Turns {
                 merged_turn_ids: vec![],
                 doing: String::new(),
                 prompt: ev["why"].as_str().unwrap_or("").to_string(),
+                recent_tools: vec![],
+                watch_id: ev["watch_id"].as_str().map(String::from),
             });
+        } else if let Some(m) = self.turn_meta.as_mut()
+            && m.watch_id.is_none()
+            && let Some(wid) = ev["watch_id"].as_str()
+        {
+            m.watch_id = Some(wid.to_string());
         }
         self.turn_meta.as_mut()
     }
@@ -1993,7 +2176,7 @@ impl Turns {
                     self.notes_due = None;
                     if !self.notes.is_empty() {
                         let notes: Vec<&str> = self.notes.iter().map(|n| n.rsplit('\0').next().unwrap_or(n)).collect();
-                        let src = Some(Source::Event("notes waited 30 min".into(), class(&notes.join("\n"))));
+                        let src = Some(Source::Event("notes waited 30 min".into(), class(&notes.join("\n")), None));
                         if let Some(c) = self.deliver(String::new(), vec![], src)
                             && let Err(e) = send_or_requeue(&mut self.pending, c, h)
                         {
@@ -2147,7 +2330,7 @@ impl Turns {
             self.set(None, Some(false));
             return false;
         }
-        self.inputs.push(Source::Event("compacting context".into(), Class::Noise));
+        self.inputs.push(Source::Event("compacting context".into(), Class::Noise, None));
         true
     }
 
@@ -2287,6 +2470,16 @@ impl Turns {
                     {
                         m.tools += 1;
                         m.doing = tool_doing(&name);
+                        let short = name.strip_prefix("mcp__").and_then(|s| s.rsplit("__").next()).unwrap_or(&name);
+                        let step = if summary.is_empty() {
+                            short.to_string()
+                        } else {
+                            format!("{short}: {}", chars(&summary, 80))
+                        };
+                        if m.recent_tools.len() >= 5 {
+                            m.recent_tools.remove(0);
+                        }
+                        m.recent_tools.push(step);
                         self.sync_progress(true);
                     }
                 }
@@ -2451,7 +2644,7 @@ impl Turns {
             Source::Event(..) => None,
         });
         for s in &took {
-            if let Source::Event(_, c) = s {
+            if let Source::Event(_, c, _) = s {
                 self.class = self.class.max(*c);
             }
         }
@@ -2460,6 +2653,7 @@ impl Turns {
             let mut carried_thoughts = 0usize;
             let mut carried_started = None;
             let mut merged_turn_ids = vec![];
+            let mut carried_recent = vec![];
             if let Some(old) = self.turn_meta.take()
                 && old.id != id
             {
@@ -2473,6 +2667,7 @@ impl Turns {
                     carried_started = Some(old.started);
                     merged_turn_ids = old.merged_turn_ids;
                     merged_turn_ids.push(old.id);
+                    carried_recent = old.recent_tools;
                 }
             }
             self.event_turn_started = None;
@@ -2484,7 +2679,7 @@ impl Turns {
             let prompt = self
                 .events
                 .get(id)
-                .and_then(|e| e["text"].as_str().map(|t| chars(&flat_case(t), 200)))
+                .and_then(|e| e["text"].as_str().map(|t| chars(&flat_case(t), 300)))
                 .unwrap_or_default();
             self.turn_meta = Some(TurnMeta {
                 id,
@@ -2496,15 +2691,17 @@ impl Turns {
                 merged_turn_ids,
                 doing: String::new(),
                 prompt,
+                recent_tools: carried_recent,
+                watch_id: None,
             });
             self.sync_progress(true);
         } else if self.events.turn().is_empty() {
-            let why = match took.first() {
-                Some(Source::Event(w, _)) => w.clone(),
+            let (why, watch_id) = match took.first() {
+                Some(Source::Event(w, _, wid)) => (w.clone(), wid.clone()),
                 _ => {
                     // The harness's own input started it: not noise. The chat names it, or says it came from the harness.
                     self.class = self.class.max(Class::Other);
-                    self.own.take().unwrap_or_else(|| "a notice from the agent".into())
+                    (self.own.take().unwrap_or_else(|| "a notice from the agent".into()), None)
                 }
             };
             self.event_turn_started = Some(crate::util::now());
@@ -2512,6 +2709,9 @@ impl Turns {
             turn.insert("lane".into(), json!("t"));
             turn.insert("turn".into(), json!(self.events.last_id() + 1));
             turn.insert("why".into(), json!(why));
+            if let Some(wid) = watch_id {
+                turn.insert("watch_id".into(), json!(wid));
+            }
             self.events.set_turn(turn);
         }
     }
@@ -2528,6 +2728,11 @@ impl Turns {
             ev.insert("why".into(), why);
             if !from.is_null() {
                 ev.insert("turn_id".into(), from);
+            }
+            if let Some(wid) = ev.get("watch_id").and_then(Value::as_str).map(String::from)
+                && let Some(prev) = self.prev_watch_reply(&wid, i64::MAX)
+            {
+                ev.insert("replaces".into(), json!(prev));
             }
         }
         let added = self.events.add(Value::Object(ev));

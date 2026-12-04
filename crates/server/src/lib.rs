@@ -2058,7 +2058,7 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
     };
     let mode = b["mode"].as_str().unwrap_or("");
     if app.dispatcher.busy() && !app.approvals.dispatcher_open() {
-        if mode == "parallel" {
+        if mode.is_empty() || mode == "parallel" {
             let id = app.quick.send(QuickRequest {
                 text: said,
                 names,

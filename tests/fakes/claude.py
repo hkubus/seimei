@@ -399,9 +399,15 @@ async def dispatcher(self: Fake, text: str, images: int):
         await self.tool("Read", {"file_path": f"{HOME}/src/yah/README.md"}, "# yah")
         await self.say("Listed it.")
     elif t == "watchchat":
+        line = next(ln for ln in text.splitlines() if ln.startswith("!"))
+        rest = line.split(" ", 1)[1].strip() if " " in line else "all green."
         await self.say("chat: Checking the watch target.")
         await self.tool("Bash", {"command": "echo check-watch"}, "healthy")
-        await self.say("Watch check complete: all green.")
+        await self.say(f"Watch check complete: {rest}")
+    elif t == "watchplain":
+        line = next(ln for ln in text.splitlines() if ln.startswith("!"))
+        rest = line.split(" ", 1)[1].strip() if " " in line else "Watch ping ok."
+        await self.say(rest)
     elif t == "multistep":
         self.think("Checking the first source.")
         await self.tool("Bash", {"command": "echo source1"}, "ok 1")
@@ -567,6 +573,8 @@ async def quick(self: Fake, text: str):
         await self.say("Quick looked it up.")
     elif t == "quickhandoff":
         await self.say("handoff: start the requested task")
+    elif t == "quicksteer":
+        await self.say("steer: redirect the active task")
     else:
         q = text.strip().split("\n\n")[-1].strip()
         await self.say(f"Quick: {q[:200]}")

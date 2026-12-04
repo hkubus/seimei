@@ -342,6 +342,7 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
         .find(|e| e["type"] == "system" && e["handoff"] == json!(true))
         .expect("handoff system event emitted");
     assert_eq!(h_sys["re"], h_user["id"]);
+    assert_eq!(h_sys["handoff_action"], json!("queue"));
     assert!(h_sys["text"].as_str().unwrap_or("").contains("start the requested task"), "{h_sys}");
     assert!(
         !evs.iter().any(|e| e["type"] == "assistant" && e["quick"] == json!(true)),
@@ -354,7 +355,56 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
     assert_eq!(h_reply["re"], h_user["id"]);
     assert!(h_reply.get("quick").is_none(), "{h_reply}");
 
-    // Multi-step watch/event turn promoted to chat compacts cleanly with turn_done.
+    // Default busy send (no explicit mode) auto-routes through quick lane; `steer:` steers the running task in place.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            after(&srv, from).iter().any(|e| e["type"] == "assistant" && e["text"] == "Halfway through the long task.")
+        })
+        .await
+    );
+    send_api(port, json!({"text": "!quicksteer use postgres instead"})).await;
+    assert!(
+        until(15, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy()
+                && srv.dispatcher.state()["quick_busy"] == json!(0)
+                && evs
+                    .iter()
+                    .any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("!quicksteer"))
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    let evs = after(&srv, from);
+    assert_eq!(
+        evs.iter().filter(|e| e["type"] == "user" && e["text"] == "!quicksteer use postgres instead").count(),
+        1,
+        "auto-steer must not duplicate the user event: {evs:?}"
+    );
+    let s_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "!quicksteer use postgres instead").unwrap();
+    assert_eq!(s_user["parallel"], json!(true));
+    let s_sys = evs
+        .iter()
+        .find(|e| e["type"] == "system" && e["handoff"] == json!(true))
+        .expect("steer handoff system event emitted");
+    assert_eq!(s_sys["re"], s_user["id"]);
+    assert_eq!(s_sys["handoff_action"], json!("steer"));
+    assert!(s_sys["text"].as_str().unwrap_or("").contains("redirect the active task"), "{s_sys}");
+    assert!(
+        !evs.iter().any(|e| e["type"] == "assistant" && e["quick"] == json!(true)),
+        "auto-steer must not emit a quick assistant bubble: {evs:?}"
+    );
+    let s_reply = evs
+        .iter()
+        .find(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("!quicksteer"))
+        .unwrap();
+    assert_eq!(s_reply["re"], s_user["id"]);
+    assert!(s_reply.get("quick").is_none(), "{s_reply}");
+
+    // Multi-step recurring watch/event turns carry watch_id and stamp replaces on subsequent firings.
     let from = srv.events.last_id();
     srv.dispatcher.wake("watch w1234 fired: check target\n!watchchat");
     assert!(
@@ -370,11 +420,65 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
     let evs = after(&srv, from);
     let w_final =
         evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "Watch check complete: all green.").unwrap();
+    assert_eq!(w_final["watch_id"], json!("w1234"));
     let w_done =
         evs.iter().find(|e| e["type"] == "turn_done" && e["final_id"] == w_final["id"]).expect("watch turn_done");
+    assert_eq!(w_done["watch_id"], json!("w1234"));
+    assert!(w_done.get("replaces").is_none(), "first firing has no replaces: {w_done}");
     assert_eq!(w_done["tools"], json!(1));
     assert_eq!(w_done["interim"], json!(1));
     assert_eq!(w_done["steps"], json!(2));
+
+    let from2 = srv.events.last_id();
+    srv.dispatcher.wake("watch w1234 fired: check target\n!watchchat build passed.");
+    assert!(
+        until(10, || {
+            let evs = after(&srv, from2);
+            !srv.dispatcher.busy() && evs.iter().any(|e| e["type"] == "turn_done" && e["watch_id"] == json!("w1234"))
+        })
+        .await,
+        "{:?}",
+        after(&srv, from2)
+    );
+    let evs2 = after(&srv, from2);
+    let w2_final =
+        evs2.iter().find(|e| e["type"] == "assistant" && e["text"] == "Watch check complete: build passed.").unwrap();
+    let w2_done =
+        evs2.iter().find(|e| e["type"] == "turn_done" && e["final_id"] == w2_final["id"]).expect("watch 2 turn_done");
+    assert_eq!(w2_done["watch_id"], json!("w1234"));
+    assert_eq!(w2_done["replaces"], w_final["id"]);
+
+    // Single-reply recurring watch (via held-reply promotion) stamps replaces on both assistant and turn_done.
+    let from3 = srv.events.last_id();
+    srv.dispatcher.wake("watch w9a8b7 fired: ping\n!watchplain Run 1 running");
+    assert!(
+        until(10, || {
+            let evs = after(&srv, from3);
+            !srv.dispatcher.busy() && evs.iter().any(|e| e["type"] == "turn_done" && e["watch_id"] == json!("w9a8b7"))
+        })
+        .await
+    );
+    let evs3 = after(&srv, from3);
+    let p1 = evs3.iter().find(|e| e["type"] == "assistant" && e["text"] == "Run 1 running").unwrap();
+    assert_eq!(p1["watch_id"], json!("w9a8b7"));
+    assert!(p1.get("replaces").is_none());
+
+    let from4 = srv.events.last_id();
+    srv.dispatcher.wake("watch w9a8b7 fired: ping\n!watchplain Run 2 passed");
+    assert!(
+        until(10, || {
+            let evs = after(&srv, from4);
+            !srv.dispatcher.busy() && evs.iter().any(|e| e["type"] == "turn_done" && e["watch_id"] == json!("w9a8b7"))
+        })
+        .await
+    );
+    let evs4 = after(&srv, from4);
+    let p2 = evs4.iter().find(|e| e["type"] == "assistant" && e["text"] == "Run 2 passed").unwrap();
+    let p2_done = evs4.iter().find(|e| e["type"] == "turn_done" && e["final_id"] == p2["id"]).unwrap();
+    assert_eq!(p2["watch_id"], json!("w9a8b7"));
+    assert_eq!(p2["replaces"], p1["id"]);
+    assert_eq!(p2_done["watch_id"], json!("w9a8b7"));
+    assert_eq!(p2_done["replaces"], p1["id"]);
 
     disp.abort();
     http.abort();
@@ -504,9 +608,49 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
         after(&srv, from)
     );
     let evs = after(&srv, from);
+    let acp_h_sys = evs.iter().find(|e| e["type"] == "system" && e["handoff"] == json!(true)).unwrap();
+    assert_eq!(acp_h_sys["handoff_action"], json!("queue"));
     assert!(
         !evs.iter().any(|e| e["type"] == "assistant" && e["quick"] == json!(true)),
         "ACP handoff must not emit a quick refusal assistant bubble: {evs:?}"
+    );
+
+    // ACP quick-lane auto-steer: streams "st", "eer:", "..." suppressed and steers main without duplicating user event.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            srv.dispatcher.busy()
+                && after(&srv, from).iter().any(|e| e["type"] == "tool_result" && e["tool_id"] == "call_st1")
+        })
+        .await
+    );
+    send_api(port, json!({"text": "!quicksteer redirect task"})).await;
+    assert!(
+        until(15, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy()
+                && srv.dispatcher.state()["quick_busy"] == json!(0)
+                && evs.iter().any(|e| e["type"] == "system" && e["handoff_action"] == json!("steer"))
+                && evs.iter().any(|e| {
+                    e["type"] == "assistant"
+                        && e["quick"].is_null()
+                        && e["text"].as_str().unwrap_or("").contains("redirect the active task")
+                })
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    let evs = after(&srv, from);
+    assert_eq!(
+        evs.iter().filter(|e| e["type"] == "user" && e["text"] == "!quicksteer redirect task").count(),
+        1,
+        "ACP auto-steer must not duplicate the user event: {evs:?}"
+    );
+    assert!(
+        !evs.iter().any(|e| e["type"] == "assistant" && e["quick"] == json!(true)),
+        "ACP auto-steer must not emit a quick assistant bubble: {evs:?}"
     );
 
     // Give spawned session/close a moment before tearing down the runtime.

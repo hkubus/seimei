@@ -575,6 +575,53 @@ impl EventLog {
         self.inner.lock().unwrap().turn_to_chat();
     }
 
+    /// Most recent chat-lane final reply id for a watch rule, scanning memory first and then recent disk lines.
+    pub fn last_watch_reply(&self, watch_id: &str, before_id: Option<i64>) -> Option<i64> {
+        let pick = |ev: &Value| -> Option<i64> {
+            if ev["lane"] != "c" || ev["watch_id"].as_str() != Some(watch_id) {
+                return None;
+            }
+            let fid = match ev["type"].as_str() {
+                Some("turn_done") => ev["final_id"].as_i64(),
+                Some("assistant") => ev["id"].as_i64(),
+                _ => None,
+            }?;
+            (fid > 0 && before_id.is_none_or(|b| fid < b)).then_some(fid)
+        };
+        let has_older = {
+            let g = self.inner.lock().unwrap();
+            for (ev, _) in g.events.iter().rev() {
+                if let Some(fid) = pick(ev) {
+                    return Some(fid);
+                }
+            }
+            g.has_older
+        };
+        if !has_older {
+            return None;
+        }
+        let mut found = None;
+        let mut seen = 0usize;
+        let wid_bytes = watch_id.as_bytes();
+        self.for_each_line_rev(|line| {
+            seen += 1;
+            if seen > 2000 {
+                return false;
+            }
+            if !has_bytes(line, b"\"watch_id\"") || !has_bytes(line, wid_bytes) {
+                return true;
+            }
+            if let Ok(ev) = serde_json::from_slice::<Value>(line)
+                && let Some(fid) = pick(&ev)
+            {
+                found = Some(fid);
+                return false;
+            }
+            true
+        });
+        found
+    }
+
     /// Tool calls a restart cut off never get a result; give them one, so they stop looking busy.
     pub fn close_open_tools(&self, why: &str) -> usize {
         #[derive(serde::Deserialize)]
@@ -891,12 +938,16 @@ impl Inner {
         if self.turn.get("lane").and_then(Value::as_str) == Some("t") {
             let why = self.turn.get("why").cloned().unwrap_or(json!(""));
             let from = self.turn.get("turn").cloned().unwrap_or(Value::Null);
+            let watch_id = self.turn.get("watch_id").cloned();
             self.turn = Map::from_iter([
                 ("lane".into(), json!("c")),
                 ("from".into(), from.clone()),
                 ("why".into(), why),
                 ("turn_id".into(), from),
             ]);
+            if let Some(wid) = watch_id {
+                self.turn.insert("watch_id".into(), wid);
+            }
         }
     }
 
@@ -1218,6 +1269,38 @@ mod tests {
         assert_eq!(client.recv().await.unwrap()["text"], "hi");
         drop(client);
         assert!(!l.has_subscribers());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn turn_to_chat_preserves_watch_id_and_last_watch_reply_recovers_from_disk() {
+        let (l, p) = log("watch-id");
+        l.set_turn(Map::from_iter([
+            ("lane".into(), json!("t")),
+            ("turn".into(), json!(1)),
+            ("why".into(), json!("watch w1f3a0 fired")),
+            ("watch_id".into(), json!("w1f3a0")),
+        ]));
+        l.to_chat();
+        let a1 = l.add(json!({"type": "assistant", "text": "Build queued."}));
+        assert_eq!(a1["lane"], "c");
+        assert_eq!(a1["watch_id"], "w1f3a0");
+        let a1_id = a1["id"].as_i64().unwrap();
+        l.add(json!({
+            "type": "turn_done",
+            "lane": "c",
+            "turn_id": 1,
+            "final_id": a1_id,
+            "watch_id": "w1f3a0",
+            "steps": 1,
+        }));
+        assert_eq!(l.last_watch_reply("w1f3a0", None), Some(a1_id));
+        assert_eq!(l.last_watch_reply("w1f3a0", Some(a1_id)), None);
+        assert_eq!(l.last_watch_reply("wother", None), None);
+
+        // Cold cache falls back to scanning disk lines.
+        l.set_cache(0);
+        assert_eq!(l.last_watch_reply("w1f3a0", None), Some(a1_id));
         let _ = std::fs::remove_file(&p);
     }
 }

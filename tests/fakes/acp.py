@@ -156,6 +156,9 @@ def turn(sid: str, text: str, req_id: int) -> str:
     elif cmd == "!quickhandoff":
         for part in ["han", "doff:", " run the action"]:
             say(sid, part)
+    elif cmd == "!quicksteer":
+        for part in ["st", "eer:", " redirect the active task"]:
+            say(sid, part)
     elif cmd == "!quickread":
         call = {"toolCallId": "call_qr", "title": "Read README", "kind": "read", "status": "pending",
                 "rawInput": {"file_path": "/tmp/README.md"}}

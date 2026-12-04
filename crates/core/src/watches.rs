@@ -10,9 +10,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
+use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::archive::ENDED;
@@ -76,6 +77,13 @@ const HOOK_FIELDS: usize = 10;
 const FIELD_CHARS: usize = 200;
 /// The headers that name a delivery's event.
 const HOOK_EVENT: [&str; 4] = ["x-github-event", "x-gitea-event", "x-forgejo-event", "x-seimei-event"];
+
+/// Extracts the watch rule id from a watch wake line (e.g. `"watch w1f3a0 fired: ..."` -> `"w1f3a0"`).
+pub fn watch_id(text: &str) -> Option<String> {
+    static WATCH_ID: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^(?:\[seimei\]\s*)?(?:-\s*)?watch\s+([A-Za-z0-9_-]+)\s+fired\b").unwrap());
+    WATCH_ID.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string())
+}
 
 /// "40s", "12 min", "3 h 5 min".
 pub fn mins(s: f64) -> String {
@@ -1214,5 +1222,19 @@ impl Watches {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::watch_id;
+
+    #[test]
+    fn watch_id_extracts_id_from_fired_watch_lines() {
+        assert_eq!(watch_id("watch w1f3a0 fired: it is Tue 01:28"), Some("w1f3a0".into()));
+        assert_eq!(watch_id("[seimei] watch w1234 fired: check target\nYour note: check"), Some("w1234".into()));
+        assert_eq!(watch_id("Events:\n- watch w_a1-2 fired: done"), Some("w_a1-2".into()));
+        assert_eq!(watch_id("watch w1f3a0 (time 6m) expired without firing"), None);
+        assert_eq!(watch_id("shikigami runner (ab12) finished: ok"), None);
     }
 }

@@ -28,24 +28,37 @@ const CONTEXT_CHARS: usize = 5000;
 const NOTES_CHARS: usize = 2500;
 
 const HANDOFF_PREFIX: &str = "handoff:";
+const STEER_PREFIX: &str = "steer:";
+const MARKER_PREFIXES: [&str; 2] = [HANDOFF_PREFIX, STEER_PREFIX];
 
 const PROMPT: &str = "\
-You are {brand}, answering a quick message in the main chat while your main session is busy with another task on the user's {about}. Today is {today}.
-Lead with the answer, keep it short and phone-friendly, and avoid wide tables. Every line you write follows the user's [style].
-You have read-only lookup tools (web search, web fetch, reading local files). You cannot run commands, edit files, or call action plugins.
-If the user asks you to perform an action you cannot do read-only (run commands, edit files, start a thread or shikigami, use plugins, change settings), do not apologize or refuse. Reply with ONLY this single marker line:
+You are {brand}, routing and answering a message sent in the main chat while your main session is busy with another task on the user's {about}. Today is {today}.
+Check `[Main task currently running: ...]` and pick one of three outcomes:
+1. Answer inline: for pure questions, status or explanation lookups, or quick chat you can answer from context or read-only lookup tools (web search, web fetch, reading local files). Lead with the answer, keep it short and phone-friendly, avoid wide tables, and follow the user's [style].
+2. Steer the running task: when the user's message modifies, redirects, adds constraints to, or corrects the currently running task. Do not answer or apologize. Reply with ONLY this single marker line:
+steer: <short 3-8 word note of the change>
+3. Queue for after the current task: when the user's message is a separate follow-up task or action you cannot do read-only (run commands, edit files, start a thread or shikigami, use plugins, change settings) that should run after the current task finishes. Do not answer or apologize. Reply with ONLY this single marker line:
 handoff: <short 3-8 word summary of the action>
-The system will automatically queue the user's request for your main session as soon as the current task finishes.
+You are strictly read-only: you cannot run commands, edit files, or call action plugins.
 ";
 
-/// Parses a `handoff: <summary>` marker reply from the quick lane.
-pub fn parse_handoff(text: &str) -> Option<String> {
+/// How the quick lane hands a message back to the main dispatcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoffKind {
+    Queue,
+    Steer,
+}
+
+/// Parses a `steer: <note>` or `handoff: <summary>` marker reply from the quick lane.
+pub fn parse_handoff(text: &str) -> Option<(HandoffKind, String)> {
     let lead = text.trim_start();
-    if lead.len() < HANDOFF_PREFIX.len() || !lead[..HANDOFF_PREFIX.len()].eq_ignore_ascii_case(HANDOFF_PREFIX) {
-        return None;
+    for (prefix, kind) in [(STEER_PREFIX, HandoffKind::Steer), (HANDOFF_PREFIX, HandoffKind::Queue)] {
+        if lead.len() >= prefix.len() && lead[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            let rest = lead[prefix.len()..].lines().next().unwrap_or("").trim();
+            return Some((kind, chars(&flat_case(rest), 120)));
+        }
     }
-    let rest = lead[HANDOFF_PREFIX.len()..].lines().next().unwrap_or("").trim();
-    Some(chars(&flat_case(rest), 120))
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,7 +68,7 @@ enum GateState {
     Suppressed,
 }
 
-/// Buffers the first few streamed characters until we know whether the reply is a `handoff:` marker.
+/// Buffers the first few streamed characters until we know whether the reply is a `steer:` or `handoff:` marker.
 struct HandoffGate {
     buf: String,
     state: GateState,
@@ -85,12 +98,12 @@ impl HandoffGate {
                     return None;
                 }
                 let low = trimmed.to_ascii_lowercase();
-                if low.starts_with(HANDOFF_PREFIX) {
+                if MARKER_PREFIXES.iter().any(|p| low.starts_with(p)) {
                     self.state = GateState::Suppressed;
                     self.buf.clear();
                     return None;
                 }
-                if low.len() < HANDOFF_PREFIX.len() && HANDOFF_PREFIX.starts_with(&low) {
+                if MARKER_PREFIXES.iter().any(|p| low.len() < p.len() && p.starts_with(&low)) {
                     return None;
                 }
                 self.state = GateState::Streaming;
@@ -102,7 +115,7 @@ impl HandoffGate {
 
 enum QuickOutcome {
     Answered(String),
-    Handoff(String),
+    Handoff(HandoffKind, String),
     Empty,
 }
 
@@ -192,13 +205,27 @@ impl QuickLane {
                 );
                 self.dispatcher.note(&note, None);
             }
-            Ok(QuickOutcome::Handoff(summary)) => {
+            Ok(QuickOutcome::Handoff(kind, summary)) => {
                 let body = handoff_body(&req, &reply_quote);
-                self.dispatcher.enqueue_existing(user_id, body, req.images);
-                let text = if summary.is_empty() {
-                    "Queued for after current task".to_string()
-                } else {
-                    format!("Queued for after current task: {summary}")
+                let (action, text) = match kind {
+                    HandoffKind::Steer => {
+                        self.dispatcher.steer_existing(user_id, body, req.images);
+                        let t = if summary.is_empty() {
+                            "Steered running task".to_string()
+                        } else {
+                            format!("Steered running task: {summary}")
+                        };
+                        ("steer", t)
+                    }
+                    HandoffKind::Queue => {
+                        self.dispatcher.enqueue_existing(user_id, body, req.images);
+                        let t = if summary.is_empty() {
+                            "Queued for after current task".to_string()
+                        } else {
+                            format!("Queued for after current task: {summary}")
+                        };
+                        ("queue", t)
+                    }
                 };
                 self.events.add(json!({
                     "type": "system",
@@ -208,6 +235,7 @@ impl QuickLane {
                     "re": user_id,
                     "quick": true,
                     "handoff": true,
+                    "handoff_action": action,
                     "summary": summary,
                     "text": text,
                 }));
@@ -239,14 +267,16 @@ impl QuickLane {
         let mut parts = vec![];
         if let Some(p) = self.dispatcher.active_progress() {
             let doing = if p.doing.is_empty() { "working" } else { p.doing.as_str() };
-            if p.prompt.is_empty() {
-                parts.push(format!("[Main task currently running: {} steps so far, {doing}]", p.steps));
+            let mut line = if p.prompt.is_empty() {
+                format!("[Main task currently running: {} steps so far, {doing}", p.steps)
             } else {
-                parts.push(format!(
-                    "[Main task currently running: \"{}\" ({} steps so far, {doing})]",
-                    p.prompt, p.steps
-                ));
+                format!("[Main task currently running: \"{}\" ({} steps so far, {doing})", p.prompt, p.steps)
+            };
+            if !p.recent_tools.is_empty() {
+                line += &format!("\nRecent steps: {}", p.recent_tools.join(" | "));
             }
+            line.push(']');
+            parts.push(line);
         }
         let recent = self.recent_chat(user_id);
         if !recent.is_empty() {
@@ -432,7 +462,7 @@ impl QuickLane {
         let mut thoughts = 0usize;
         let mut replies = vec![];
         let mut last_answer = String::new();
-        let mut handoff: Option<String> = None;
+        let mut handoff: Option<(HandoffKind, String)> = None;
         let mut gate = HandoffGate::new();
         let mut failed: Option<String> = None;
 
@@ -486,9 +516,9 @@ impl QuickLane {
                             ContentBlock::Text { text } if agent.is_none() && !text.trim().is_empty() => {
                                 let trimmed = text.trim();
                                 if replies.is_empty()
-                                    && let Some(summary) = parse_handoff(trimmed)
+                                    && let Some(parsed) = parse_handoff(trimmed)
                                 {
-                                    handoff = Some(summary);
+                                    handoff = Some(parsed);
                                 } else {
                                     last_answer = trimmed.to_string();
                                     self.emit_reply(user_id, &last_answer, re_text, &mut replies);
@@ -536,8 +566,8 @@ impl QuickLane {
                         && let Some(text) = r.result.filter(|t| !t.trim().is_empty())
                     {
                         let trimmed = text.trim();
-                        if let Some(summary) = parse_handoff(trimmed) {
-                            handoff = Some(summary);
+                        if let Some(parsed) = parse_handoff(trimmed) {
+                            handoff = Some(parsed);
                         } else {
                             last_answer = trimmed.to_string();
                             self.emit_reply(user_id, &last_answer, re_text, &mut replies);
@@ -552,10 +582,10 @@ impl QuickLane {
         if let Some(why) = failed {
             return Err(why);
         }
-        if let Some(summary) = handoff
+        if let Some((kind, summary)) = handoff
             && replies.is_empty()
         {
-            return Ok(QuickOutcome::Handoff(summary));
+            return Ok(QuickOutcome::Handoff(kind, summary));
         }
         self.emit_turn_done(user_id, started, tools, thoughts, &replies);
         Ok(if last_answer.is_empty() { QuickOutcome::Empty } else { QuickOutcome::Answered(last_answer) })
@@ -634,7 +664,7 @@ impl QuickLane {
         let mut buf_reply = String::new();
         let mut buf_thought = String::new();
         let mut last_answer = String::new();
-        let mut handoff: Option<String> = None;
+        let mut handoff: Option<(HandoffKind, String)> = None;
         let mut gate = HandoffGate::new();
         let mut failed: Option<String> = None;
 
@@ -655,15 +685,15 @@ impl QuickLane {
         let flush_reply = |buf: &mut String,
                            last: &mut String,
                            replies: &mut Vec<i64>,
-                           handoff: &mut Option<String>,
+                           handoff: &mut Option<(HandoffKind, String)>,
                            gate: &mut HandoffGate| {
             let t = std::mem::take(buf);
             let trimmed = t.trim();
             if !trimmed.is_empty() {
                 if replies.is_empty()
-                    && let Some(summary) = parse_handoff(trimmed)
+                    && let Some(parsed) = parse_handoff(trimmed)
                 {
-                    *handoff = Some(summary);
+                    *handoff = Some(parsed);
                 } else {
                     *last = trimmed.to_string();
                     self.emit_reply(user_id, trimmed, re_text, replies);
@@ -749,10 +779,10 @@ impl QuickLane {
         if let Some(why) = failed {
             return Err(why);
         }
-        if let Some(summary) = handoff
+        if let Some((kind, summary)) = handoff
             && replies.is_empty()
         {
-            return Ok(QuickOutcome::Handoff(summary));
+            return Ok(QuickOutcome::Handoff(kind, summary));
         }
         self.emit_turn_done(user_id, started, tools, thoughts, &replies);
         Ok(if last_answer.is_empty() { QuickOutcome::Empty } else { QuickOutcome::Answered(last_answer) })
@@ -789,7 +819,7 @@ impl Handler for QuickDefaultHandler {
     fn can_use_tool(&self, _req: PermissionRequest) -> BoxFuture<Permission> {
         Box::pin(async {
             Permission::Deny {
-                message: "Quick replies are read-only. Reply with ONLY `handoff: <short summary>` to queue this for the main session.".into(),
+                message: "Quick replies are read-only. Reply with ONLY `steer: <short note>` to redirect the running task, or `handoff: <short summary>` to queue a separate follow-up task for the main session.".into(),
                 interrupt: false,
             }
         })
@@ -867,19 +897,35 @@ fn flat_case(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{HandoffGate, parse_handoff};
+    use super::{HandoffGate, HandoffKind, parse_handoff};
 
     #[test]
-    fn parse_handoff_extracts_summary_and_ignores_normal_text() {
-        assert_eq!(parse_handoff("handoff: start a build thread"), Some("start a build thread".into()));
-        assert_eq!(parse_handoff("  HANDOFF:   run   cargo test\nextra line"), Some("run cargo test".into()));
-        assert_eq!(parse_handoff("handoff:"), Some(String::new()));
+    fn parse_handoff_extracts_steer_and_queue_markers_and_ignores_normal_text() {
+        assert_eq!(
+            parse_handoff("handoff: start a build thread"),
+            Some((HandoffKind::Queue, "start a build thread".into()))
+        );
+        assert_eq!(
+            parse_handoff("  HANDOFF:   run   cargo test\nextra line"),
+            Some((HandoffKind::Queue, "run cargo test".into()))
+        );
+        assert_eq!(parse_handoff("handoff:"), Some((HandoffKind::Queue, String::new())));
+        assert_eq!(
+            parse_handoff("steer: use postgres instead"),
+            Some((HandoffKind::Steer, "use postgres instead".into()))
+        );
+        assert_eq!(
+            parse_handoff("  STEER:   reset  stuck rows\nignored"),
+            Some((HandoffKind::Steer, "reset stuck rows".into()))
+        );
+        assert_eq!(parse_handoff("steer:"), Some((HandoffKind::Steer, String::new())));
         assert_eq!(parse_handoff("Here is your answer."), None);
         assert_eq!(parse_handoff("Hand off is not a marker"), None);
+        assert_eq!(parse_handoff("Steering the boat"), None);
     }
 
     #[test]
-    fn handoff_gate_buffers_marker_prefix_and_releases_normal_text() {
+    fn handoff_gate_buffers_marker_prefixes_and_releases_normal_text() {
         let mut g = HandoffGate::new();
         assert_eq!(g.push("han"), None);
         assert_eq!(g.push("doff"), None);
@@ -887,8 +933,19 @@ mod tests {
         assert_eq!(g.push(" later"), None);
 
         g.reset();
+        assert_eq!(g.push("st"), None);
+        assert_eq!(g.push("eer"), None);
+        assert_eq!(g.push(": use postgres"), None);
+        assert_eq!(g.push(" instead"), None);
+
+        g.reset();
         assert_eq!(g.push("han"), None);
         assert_eq!(g.push("dy answer"), Some("handy answer".into()));
         assert_eq!(g.push(" more"), Some(" more".into()));
+
+        g.reset();
+        assert_eq!(g.push("st"), None);
+        assert_eq!(g.push("atus looks good"), Some("status looks good".into()));
+        assert_eq!(g.push("!"), Some("!".into()));
     }
 }
