@@ -11,10 +11,17 @@ struct ChatView: View {
     @Environment(\.tokens) private var t
     @Environment(\.scenePhase) private var scenePhase
 
+    // Non-observed visibility tracker so normal scrolling never invalidates ChatView.body.
+    private final class VisibleRowsTracker {
+        var visibleKeys: Set<String> = []
+    }
+
     @State private var pickingPhotos = false
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var pickingFile = false
     @State private var pinState = BottomPinState(pinned: true)
+    @State private var pingState = OffscreenPingState()
+    @State private var visibility = VisibleRowsTracker()
     @State private var settleTask: Task<Void, Never>?
     @State private var lightboxFile: String?
     @State private var downloadShareURL: URL?
@@ -56,7 +63,15 @@ struct ChatView: View {
                         .transition(.scale(scale: 0.85).combined(with: .opacity))
                 }
             }
+            .overlay(alignment: .top) {
+                if lane == "c" && !pingState.isEmpty {
+                    offscreenPingPill
+                        .padding(.top, 10)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
             .animation(Motion.snappy, value: pinState.pinned)
+            .animation(Motion.snappy, value: pingState)
         }
         .photosPicker(isPresented: $pickingPhotos, selection: $selectedPhotos, maxSelectionCount: 4, matching: .images)
         .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.data, .item]) { result in
@@ -78,6 +93,7 @@ struct ChatView: View {
         .onDisappear {
             settleTask?.cancel()
             settleTask = nil
+            visibility.visibleKeys.removeAll()
         }
     }
 
@@ -121,6 +137,64 @@ struct ChatView: View {
         .buttonStyle(.plain)
     }
 
+    private var offscreenPingPill: some View {
+        HStack(spacing: 0) {
+            Button {
+                jumpToOffscreenPing()
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(t.primary)
+                        .frame(width: 6, height: 6)
+                        .overlay(
+                            Circle()
+                                .stroke(t.primary.opacity(0.28), lineWidth: 3)
+                        )
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(pingState.label)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(t.text)
+                .padding(.leading, 12)
+                .padding(.trailing, 8)
+                .frame(height: 34)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Jump to \(pingState.label)")
+
+            Button {
+                withAnimation(Motion.snappy) {
+                    pingState.clear()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(t.text3)
+                    .frame(width: 28, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss")
+        }
+        .padding(.trailing, 4)
+        .glassSurface(in: Capsule(), tint: t.containerHigh, interactive: true)
+        .shadow(color: Color.black.opacity(0.14), radius: 6, y: 2)
+    }
+
+    private func jumpToOffscreenPing() {
+        var next = pingState
+        guard let target = next.popTarget(orderedIds: items.map(\.id)) else { return }
+        withAnimation(Motion.snappy) {
+            pingState = next
+        }
+        pinState.unpin()
+        settleTask?.cancel()
+        model.jumpToItem(target.key)
+    }
+
     private func messageScroll(proxy: ScrollViewProxy) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
@@ -143,6 +217,24 @@ struct ChatView: View {
                         onDownloadFile: { downloadFile($0) }
                     )
                     .id(item.id)
+                    .onAppear {
+                        visibility.visibleKeys.insert(item.id)
+                        if lane == "c" && !pingState.isEmpty {
+                            var next = pingState
+                            if next.markVisible(
+                                key: item.id,
+                                orderedIds: items.map(\.id),
+                                visibleKeys: visibility.visibleKeys
+                            ) {
+                                withAnimation(Motion.snappy) {
+                                    pingState = next
+                                }
+                            }
+                        }
+                    }
+                    .onDisappear {
+                        visibility.visibleKeys.remove(item.id)
+                    }
                 }
 
                 if lane == "c" {
@@ -210,9 +302,34 @@ struct ChatView: View {
             }
         }
         .onChange(of: model.historyGeneration) { _, _ in
+            if !pingState.isEmpty { pingState.clear() }
             guard model.gotoItemKey == nil else { return }
             if pinState.pinned {
                 pinToBottom(proxy: proxy, animated: false, settle: true)
+            }
+        }
+        .onChange(of: model.liveRowUpdateBatch) { _, batch in
+            guard lane == "c", !batch.updates.isEmpty, !model.loadingOlder else { return }
+            let orderedIds = items.map(\.id)
+            var next = pingState
+            var changed = false
+            for update in batch.updates {
+                if next.record(
+                    key: update.key,
+                    kind: update.kind,
+                    orderedIds: orderedIds,
+                    visibleKeys: visibility.visibleKeys
+                ) {
+                    changed = true
+                }
+            }
+            if next.prune(orderedIds: orderedIds, visibleKeys: visibility.visibleKeys) {
+                changed = true
+            }
+            if changed {
+                withAnimation(Motion.snappy) {
+                    pingState = next
+                }
             }
         }
         .onChange(of: model.gotoItemKey) { _, target in
@@ -1029,6 +1146,10 @@ struct ChatRowView: View {
             .background(
                 flashing ? t.primary.opacity(0.18) : Color.clear,
                 in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(flashing ? t.primary.opacity(0.55) : Color.clear, lineWidth: 1.5)
             )
             .animation(Motion.snappy, value: flashing)
     }

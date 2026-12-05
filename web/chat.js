@@ -9,6 +9,7 @@ import { sheet, showSheet, closeSheet } from './sheet.js';
 import { renderTasks } from './tasks.js';
 import { sentDictated } from './mic.js';
 import { tintLoader } from './loader.js';
+import { createOffscreenPing } from './ping.js';
 
 const log = $('log');
 const thread = $('thread');
@@ -88,7 +89,52 @@ jump.addEventListener('click', () => {
 addEventListener('resize', () => {
   jumpState();
   if (!jump.hidden) positionJump();
+  offscreenPing.position();
 });
+
+// Subtle top pill for live edits and finished turns scrolled above the chat viewport.
+function flashPingTarget(node) {
+  if (!node) return;
+  node.classList.remove('ping-flash');
+  void node.offsetWidth;
+  node.classList.add('ping-flash');
+  node.addEventListener('animationend', () => node.classList.remove('ping-flash'), { once: true });
+}
+
+const upPingEl = el('div', 'up-ping');
+upPingEl.id = 'up-ping';
+upPingEl.setAttribute('role', 'status');
+upPingEl.setAttribute('aria-live', 'polite');
+upPingEl.hidden = true;
+const upPingGo = el('button', 'up-ping-go sl');
+upPingGo.type = 'button';
+const upPingDot = el('span', 'up-ping-dot');
+upPingDot.setAttribute('aria-hidden', 'true');
+const upPingLabel = el('span', 'up-ping-label', 'updated above');
+upPingGo.append(upPingDot, svg('M12 19V5M6 11l6-6 6 6', 14), upPingLabel);
+const upPingClose = el('button', 'up-ping-x sl');
+upPingClose.type = 'button';
+upPingClose.setAttribute('aria-label', 'Dismiss');
+upPingClose.title = 'Dismiss';
+upPingClose.append(svg(ICON.close, 12));
+upPingEl.append(upPingGo, upPingClose);
+document.body.append(upPingEl);
+
+const offscreenPing = createOffscreenPing({
+  container: log,
+  pill: upPingEl,
+  labelEl: upPingLabel,
+  goBtn: upPingGo,
+  closeBtn: upPingClose,
+  isActive: () => S.tab === 'chat' && S.lane === 'c' && !thread.hidden && !document.body.classList.contains('spage-open'),
+  onJump: (node) => {
+    pinned = false;
+    node.scrollIntoView({ block: 'center', behavior: reduced() ? 'auto' : 'smooth' });
+    flashPingTarget(node);
+    jumpState();
+  },
+});
+hooks.syncPing = () => offscreenPing.refreshVisibility();
 // Pictures loading, fonts swapping in and card buttons all grow the thread after it is drawn.
 const grow = new ResizeObserver(() => { if (pinned) log.scrollTop = log.scrollHeight; });
 grow.observe(thread);
@@ -1139,12 +1185,14 @@ function watchTrigText(baseWhy, updatedAt, count) {
 }
 
 export class Renderer {
-  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, pendingDone = null, watchMessages = null, newerWatches = null, global = false } = {}) {
+  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, pendingDone = null, watchMessages = null, newerWatches = null, global = false, onRowEvent = null, onRowRemoved = null } = {}) {
     this.target = target;
     this.before = before;
     this.lane = lane;
     this.compact = compact && lane === 'c';
     this.global = global;
+    this.onRowEvent = onRowEvent;
+    this.onRowRemoved = onRowRemoved;
     this.completed = completed || new Map();
     this.pendingDone = pendingDone || new Map();
     this.watchMessages = watchMessages || new Map();
@@ -1286,6 +1334,7 @@ export class Renderer {
 
   releaseAdopted(items) {
     for (const it of items) {
+      if (it.node) this.onRowRemoved?.(it.node);
       if (it.kind === 'activity' && it.act) {
         for (const tid of it.act.rows.keys()) {
           if (this.tools.get(tid) === it.act) this.tools.delete(tid);
@@ -1350,6 +1399,7 @@ export class Renderer {
         if (newT) existingWatch.updatedAt = newT;
         if (ev.final_id != null) existingWatch.appliedIds.add(ev.final_id);
         if (finalNode !== targetNode) {
+          this.onRowRemoved?.(finalNode);
           unobserveCharts(finalNode);
           finalNode.remove();
         }
@@ -1365,6 +1415,7 @@ export class Renderer {
         this.watchByMsgId.set(ev.final_id, watchId);
         this.byId.set(String(ev.final_id), { type: 'assistant', node: targetNode, text: finalHit?.text ?? '', t: existingWatch.updatedAt, watchId });
       }
+      this.onRowEvent?.({ node: targetNode, id: existingWatch.rootId ?? ev.final_id, kind: 'updated' });
     } else {
       if (trace) this.attachTrace(finalNode, trace);
       let trigNode = null;
@@ -1394,6 +1445,7 @@ export class Renderer {
           capMap(this.watchByMsgId, 256);
         }
       }
+      this.onRowEvent?.({ node: finalNode, id: ev.final_id, kind: 'finished' });
     }
 
     for (const id of allTids) {
@@ -1479,6 +1531,7 @@ export class Renderer {
     trace.adopt(traceItems, false);
     this.releaseAdopted(traceItems);
     this.attachTrace(finalItem.node, trace);
+    this.onRowEvent?.({ node: finalItem.node, id: finalItem.ev?.id ?? finalItem.node.dataset?.id, kind: 'finished' });
   }
 
   put(node) {
@@ -1588,6 +1641,7 @@ export class Renderer {
       if (rbtn) hit.node.append(rbtn);
       if (replyBtn) hit.node.append(replyBtn);
       if (quotable.has(ev.id)) quotable.get(ev.id).text = ev.text || '';
+      this.onRowEvent?.({ node: hit.node, id: ev.id, kind: 'updated' });
       return true;
     }
     return false;
@@ -1766,6 +1820,7 @@ export class Renderer {
             if (dupTrig && dupTrig !== existingWatch.trigNode) dupTrig.remove();
           }
           this.ensureWatchTrig(existingWatch);
+          this.onRowEvent?.({ node: existingWatch.node, id: existingWatch.rootId ?? ev.id, kind: 'updated', inPlace: true });
           return;
         }
       }
@@ -1838,6 +1893,9 @@ export class Renderer {
         b.dataset.reply = ev.id;
         node.append(b);
       }
+      if (this.lane === 'c' && ev.type === 'assistant') {
+        this.onRowEvent?.({ node, id: ev.id, kind: 'finished' });
+      }
       return;
     }
     // What the turn itself shows (lane c: a summoned card, a picture) does not come between.
@@ -1880,7 +1938,18 @@ const asks = new Map();
 const completedTurns = new Map();
 const pendingDoneTurns = new Map();
 const watchMessages = new Map();
-export const main = new Renderer(thread, null, { asks, compact: true, completed: completedTurns, pendingDone: pendingDoneTurns, watchMessages, global: true });
+// Only non-null while processing a live event so history replay and scrollback never ping.
+let liveRowEvents = null;
+export const main = new Renderer(thread, null, {
+  asks,
+  compact: true,
+  completed: completedTurns,
+  pendingDone: pendingDoneTurns,
+  watchMessages,
+  global: true,
+  onRowEvent: (info) => { if (liveRowEvents) liveRowEvents.push(info); },
+  onRowRemoved: (node) => offscreenPing.removeNode(node),
+});
 const trail = new Renderer(traj, null, { lane: 't', asks, global: true });
 
 // One event, drawn where it belongs: the trajectory gets it whole, the chat a fold line.
@@ -1998,7 +2067,19 @@ export function render() {
   if (away && $('away').hidden) requestAnimationFrame(toBottom);
   $('away').hidden = !away;
   if (S.awaySince) $('away-since').textContent = `Since ${clock(S.awaySince / 1000)}. Reconnects on its own.`;
-  if (!S.session.busy) main.finishLegacy();
+  if (!S.session.busy) {
+    if (S.online && !batching) {
+      liveRowEvents = [];
+      try {
+        main.finishLegacy();
+        for (const info of liveRowEvents) offscreenPing.notify(info.node, info.kind, info.id);
+      } finally {
+        liveRowEvents = null;
+      }
+    } else {
+      main.finishLegacy();
+    }
+  }
   syncWorking();
   syncTaskBar();
   updateComposer();
@@ -2126,6 +2207,7 @@ function trimLiveDom() {
         || cur.classList.contains('asking')
         || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
       if (!keep) {
+        offscreenPing.removeNode(cur);
         cur.querySelectorAll('.rbody, .body').forEach((b) => clipWatch.unobserve(b));
         cur.remove();
       }
@@ -2149,16 +2231,26 @@ export function addEvent(ev) {
   if (ev.type === 'assistant') {
     clearLive(ev.quick ? `q:${ev.turn_id ?? ev.re}` : 'main');
   }
-  route(ev);
-  appendLiveNodes();
-  hello();
-  if (stick) {
-    trimLiveDom();
-    toBottom();
-  }
-  else if (/^(user|assistant|approval|worker|image)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
-    missed++;
-    jumpState();
+  liveRowEvents = [];
+  let editedInPlace = false;
+  try {
+    route(ev);
+    editedInPlace = liveRowEvents.some((info) => info.inPlace);
+    appendLiveNodes();
+    hello();
+    if (stick) {
+      trimLiveDom();
+      toBottom();
+    }
+    else if (!editedInPlace && /^(user|assistant|approval|worker|image)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
+      missed++;
+      jumpState();
+    }
+    for (const info of liveRowEvents) {
+      offscreenPing.notify(info.node, info.kind, info.id);
+    }
+  } finally {
+    liveRowEvents = null;
   }
   say(spoken(ev));
 }
@@ -2273,6 +2365,7 @@ export function showLane(lane, goto = null) {
       pinned = nearBottom();
     }
     jumpState();
+    offscreenPing.refreshVisibility();
     slideOut(out, was, dir);
     const into = { c: thread, t: traj, k: $('tasks') }[lane];
     enter(into, `translateX(${dir * 25}%)`);

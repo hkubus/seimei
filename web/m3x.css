@@ -973,6 +973,36 @@ code, .wcard.approval .body.cmd, .arow code, .report .rbody code { font-size: 14
 .btn.busy::before { content: ""; flex: none; width: 16px; height: 16px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin .8s linear infinite; }
 .jump { position: fixed; left: 50%; right: auto; transform: translateX(-50%); bottom: 96px; display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 18px 0 14px; border: 0; border-radius: var(--shape-full); background: var(--tonal); color: var(--on-tonal); font: 500 14px/20px var(--sans); box-shadow: 0 2px 8px rgb(0 0 0 / .28); z-index: 5; }
 .jump b { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--primary); color: var(--on-primary); font: 600 12px/20px var(--sans); text-align: center; font-variant-numeric: tabular-nums; }
+/* Off-screen unread-above floating pill at the top of the chat viewport */
+.up-ping {
+  position: fixed; left: 50%; top: 120px; transform: translateX(-50%);
+  display: inline-flex; align-items: center; height: 34px; padding: 0 4px 0 0;
+  border-radius: var(--shape-full); background: var(--container-high); color: var(--text);
+  border: 1px solid color-mix(in srgb, var(--outline) 28%, transparent);
+  box-shadow: 0 2px 10px rgb(0 0 0 / .24);
+  font: 500 12.5px/16px var(--sans); font-variant-numeric: tabular-nums;
+  z-index: 5; animation: upPingIn .2s var(--ease);
+}
+.up-ping[hidden] { display: none; }
+.up-ping-go {
+  display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 8px 0 12px;
+  border: 0; border-radius: var(--shape-full) 0 0 var(--shape-full);
+  background: none; color: inherit; font: inherit; white-space: nowrap;
+}
+.up-ping-go svg { flex: none; opacity: .85; }
+.up-ping-dot {
+  flex: none; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 24%, transparent);
+}
+.up-ping-x {
+  flex: none; width: 26px; height: 26px; border: 0; border-radius: 50%;
+  background: none; color: var(--text-3); display: grid; place-items: center;
+}
+@keyframes upPingIn {
+  from { opacity: 0; transform: translate(-50%, -6px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
 
 /* Contrast and touch-target fixes */
 
@@ -1279,6 +1309,7 @@ body.lifted:not([data-tab="chat"]) .bar, body.lifted[data-tab="chat"] .ltabs { b
 body.lifted .log, body.lifted .page { border-radius: 0; }
 /* Jump to latest (chat.js) lives on the chat lanes only; its bottom is set above the composer */
 body:not([data-tab="chat"]) .jump, body[data-lane="k"] .jump, body.spage-open .jump { display: none; }
+body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-lane="k"] .up-ping, body.spage-open .up-ping { display: none; }
 /* The one live region: read, not seen */
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 /* The M3 dialog (util.js ask): what can't be undone */
@@ -1288,7 +1319,7 @@ body:not([data-tab="chat"]) .jump, body[data-lane="k"] .jump, body.spage-open .j
 .dlg p { margin: 0 0 24px; font: 400 14px/20px var(--sans); color: var(--text-2); }
 .dlg .acts { display: flex; justify-content: flex-end; gap: 8px; }
 .dlg .btn.text { min-height: 48px; padding: 0 12px; border: 0; border-radius: 24px; background: none; color: var(--primary); font: 500 14px/20px var(--sans); }
-@media (prefers-reduced-motion: reduce) { .thread > * { animation: fadeIn .2s; } }
+@media (prefers-reduced-motion: reduce) { .thread > * { animation: fadeIn .2s; } .up-ping, .ping-flash { animation: none; } }
 /* Focus moved by the app (a page title, a settled card's outcome) shows no ring; the keyboard's own focus does */
 [tabindex="-1"]:focus:not(:focus-visible) { outline: none; }
 h1[tabindex="-1"]:focus { outline: none; }
@@ -1365,7 +1396,7 @@ h1[tabindex="-1"]:focus { outline: none; }
     background: var(--surface); border-right: 1px solid var(--container-high);
   }
   body:not(.login) .spage { left: 280px; }
-  body:not(.login) .jump { left: calc(50% + 140px); }
+  body:not(.login) .jump, body:not(.login) .up-ping { left: calc(50% + 140px); }
 }
 
 /* Files: day headers aligned on the 16px grid, segmented file lists matching the rest of the app */

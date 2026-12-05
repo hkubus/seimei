@@ -185,6 +185,12 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .msg.user .re { margin-left: auto; background: color-mix(in srgb, var(--on-primary-container) 12%, transparent); color: var(--on-primary-container); white-space: nowrap; }
 .flash { animation: flash 1.2s var(--ease); }
 @keyframes flash { 0%, 40% { box-shadow: 0 0 0 3px var(--primary); } 100% { box-shadow: 0 0 0 3px transparent; } }
+.ping-flash { animation: pingFlash 1.4s var(--ease); }
+.msg.assistant:not(.quick).ping-flash { border-radius: 12px; }
+@keyframes pingFlash {
+  0%, 35% { box-shadow: 0 0 0 2px var(--primary), 0 0 0 6px color-mix(in srgb, var(--primary) 16%, transparent); }
+  100% { box-shadow: 0 0 0 2px transparent, 0 0 0 6px transparent; }
+}
 .quote {
   max-width: 720px; margin: 0 auto 8px; display: flex; align-items: center; gap: 8px; padding: 4px 4px 4px 12px;
   border-radius: 14px; background: var(--container-high); color: var(--text-2); font-size: 13px;

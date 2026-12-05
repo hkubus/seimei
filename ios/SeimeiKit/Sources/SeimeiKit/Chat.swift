@@ -105,6 +105,34 @@ public enum MessageTag: String, Equatable, Sendable {
     case steered
 }
 
+/// Kind of off-screen row change eligible for an unread-above ping.
+public enum OffscreenPingKind: String, Equatable, Sendable {
+    case updated
+    case finished
+}
+
+/// Live row mutation emitted by ChatLog when a message is edited in place or a turn finishes.
+public struct ChatRowUpdate: Equatable, Sendable {
+    public let key: String
+    public let kind: OffscreenPingKind
+
+    public init(key: String, kind: OffscreenPingKind) {
+        self.key = key
+        self.kind = kind
+    }
+}
+
+/// One off-screen row above the viewport waiting to be viewed.
+public struct OffscreenPing: Equatable, Sendable {
+    public let key: String
+    public let kind: OffscreenPingKind
+
+    public init(key: String, kind: OffscreenPingKind) {
+        self.key = key
+        self.kind = kind
+    }
+}
+
 /// One row of the chat or trajectory, built from logged events.
 public enum ChatItem: Identifiable, Equatable, Sendable {
     case day(key: String, t: Double)
@@ -797,6 +825,7 @@ public final class ChatLog {
     private var spoken: Set<Int64> = []
     private var seq = 0
     private var lastSaid: String?
+    private var pendingUpdates: [ChatRowUpdate] = []
 
     public static let repeatSeconds: Double = 900.0
     public static let afterCardSeconds: Double = 300.0
@@ -819,6 +848,14 @@ public final class ChatLog {
 
     public var waitingApprovals: Int {
         approvals.keys.filter { outcomes[$0] == nil }.count
+    }
+
+    /// Returns and clears row updates produced since the last drain; history replay discards them.
+    public func drainUpdates() -> [ChatRowUpdate] {
+        guard !pendingUpdates.isEmpty else { return [] }
+        let out = pendingUpdates
+        pendingUpdates.removeAll(keepingCapacity: true)
+        return out
     }
 
     @discardableResult
@@ -1188,6 +1225,7 @@ public final class ChatLog {
                     }
                     if snapNeeded { reindex(snap) }
                     watchEntries[resolvedWid] = entry
+                    if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: rk, kind: .updated)) }
                     return
                 }
             }
@@ -1247,6 +1285,9 @@ public final class ChatLog {
                     appliedIds: id > 0 ? [id] : []
                 )
                 if id > 0 { watchByMsgId[id] = evWatchId }
+            }
+            if lane == "c" && type == "assistant" {
+                pendingUpdates.append(ChatRowUpdate(key: key, kind: .finished))
             }
             return
         }
@@ -1487,6 +1528,7 @@ public final class ChatLog {
             watchEntries[resolvedWatchId] = entry
             if mutated { reindex(snap) }
             pruneAdjacentQuickAnchors()
+            if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: rk, kind: .updated)) }
             return
         }
 
@@ -1498,6 +1540,7 @@ public final class ChatLog {
             return
         }
         if resolvedWatchId.isEmpty && trace == nil {
+            if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: fk, kind: .finished)) }
             return
         }
 
@@ -1542,6 +1585,7 @@ public final class ChatLog {
             reindex(snap)
         }
         pruneAdjacentQuickAnchors()
+        if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: fk, kind: .finished)) }
     }
 
     /// Compacts pre-turn_done historical turns (user and promoted watch/event turns) that have activity steps before a final reply.
@@ -1660,6 +1704,11 @@ public final class ChatLog {
         items.removeAll { removeKeys.contains($0.id) }
         reindex(snap)
         pruneAdjacentQuickAnchors()
+        if lane == "c" {
+            for item in items where traceByFinalKey[item.id] != nil {
+                pendingUpdates.append(ChatRowUpdate(key: item.id, kind: .finished))
+            }
+        }
     }
 
     private func reindex(_ snap: IndexSnapshot) {
@@ -2124,5 +2173,118 @@ public struct BottomPinState: Equatable, Sendable {
             pinned = true
         }
         return false
+    }
+}
+
+/// Pure event-driven tracker for live message edits and finished turns scrolled above the viewport.
+public struct OffscreenPingState: Equatable, Sendable {
+    public private(set) var entries: [OffscreenPing] = []
+
+    public init() {}
+
+    public var isEmpty: Bool { entries.isEmpty }
+    public var count: Int { entries.count }
+
+    public var label: String {
+        guard let first = entries.first else { return "" }
+        if entries.count == 1 {
+            return first.kind == .finished ? "task finished" : "updated above"
+        }
+        let allFinished = entries.allSatisfy { $0.kind == .finished }
+        return allFinished ? "\(entries.count) tasks finished" : "\(entries.count) updated above"
+    }
+
+    /// Records a live update only when `key` sits strictly above the visible viewport slice.
+    @discardableResult
+    public mutating func record(
+        key: String,
+        kind: OffscreenPingKind,
+        orderedIds: [String],
+        visibleKeys: Set<String>
+    ) -> Bool {
+        guard !key.isEmpty, !visibleKeys.isEmpty, !visibleKeys.contains(key) else { return false }
+        var targetIdx: Int?
+        var minVisibleIdx: Int?
+        for (i, id) in orderedIds.enumerated() {
+            if id == key { targetIdx = i }
+            if minVisibleIdx == nil && visibleKeys.contains(id) { minVisibleIdx = i }
+        }
+        guard let tIdx = targetIdx, let minVis = minVisibleIdx, tIdx < minVis else { return false }
+        if let existingIdx = entries.firstIndex(where: { $0.key == key }) {
+            let nextKind: OffscreenPingKind = (entries[existingIdx].kind == .updated || kind == .updated) ? .updated : .finished
+            let updated = OffscreenPing(key: key, kind: nextKind)
+            if entries[existingIdx] == updated { return false }
+            entries[existingIdx] = updated
+            return true
+        }
+        entries.append(OffscreenPing(key: key, kind: kind))
+        return true
+    }
+
+    /// Clears `key` when it enters the viewport, plus any queued row now below the visible range.
+    @discardableResult
+    public mutating func markVisible(
+        key: String,
+        orderedIds: [String],
+        visibleKeys: Set<String>
+    ) -> Bool {
+        guard !entries.isEmpty else { return false }
+        let before = entries
+        var maxVisibleIdx: Int?
+        var indexById: [String: Int] = [:]
+        for (i, id) in orderedIds.enumerated() {
+            indexById[id] = i
+            if visibleKeys.contains(id) || id == key {
+                maxVisibleIdx = i
+            }
+        }
+        entries.removeAll { entry in
+            if entry.key == key || visibleKeys.contains(entry.key) { return true }
+            guard let idx = indexById[entry.key] else { return true }
+            if let maxVis = maxVisibleIdx, idx > maxVis { return true }
+            return false
+        }
+        return entries != before
+    }
+
+    /// Drops entries whose rows were removed from the feed or are no longer above the viewport.
+    @discardableResult
+    public mutating func prune(orderedIds: [String], visibleKeys: Set<String>) -> Bool {
+        guard !entries.isEmpty else { return false }
+        let before = entries
+        var indexById: [String: Int] = [:]
+        var minVisibleIdx: Int?
+        for (i, id) in orderedIds.enumerated() {
+            indexById[id] = i
+            if minVisibleIdx == nil && visibleKeys.contains(id) { minVisibleIdx = i }
+        }
+        entries.removeAll { entry in
+            guard let idx = indexById[entry.key] else { return true }
+            if visibleKeys.contains(entry.key) { return true }
+            if let minVis = minVisibleIdx, idx >= minVis { return true }
+            return false
+        }
+        return entries != before
+    }
+
+    /// Pops the queued entry closest above the viewport so repeated taps step upward in order.
+    public mutating func popTarget(orderedIds: [String]) -> OffscreenPing? {
+        guard !entries.isEmpty else { return nil }
+        var indexById: [String: Int] = [:]
+        for (i, id) in orderedIds.enumerated() { indexById[id] = i }
+        var bestPos = entries.count - 1
+        var bestOrder = -1
+        for (pos, entry) in entries.enumerated() {
+            let ord = indexById[entry.key] ?? -1
+            if ord >= bestOrder {
+                bestOrder = ord
+                bestPos = pos
+            }
+        }
+        return entries.remove(at: bestPos)
+    }
+
+    public mutating func clear() {
+        entries.removeAll()
     }
 }

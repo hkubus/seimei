@@ -51,6 +51,7 @@ function show(tab) {
   chrome();
   lift();
   hooks.syncTaskBar?.();
+  hooks.syncPing?.();
 }
 
 // The top bar fills with surface-container once its screen has moved off its rest (M3 app bars on scroll).

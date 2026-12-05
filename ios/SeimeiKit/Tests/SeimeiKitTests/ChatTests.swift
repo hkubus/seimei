@@ -629,4 +629,79 @@ final class ChatTests: XCTestCase {
         ios17.setUserInteracting(false)
         XCTAssertFalse(ios17.pinned)
     }
+
+    func testOffscreenPingStateTracksAboveViewportEditsFinishesAndClears() {
+        var state = OffscreenPingState()
+        let ids = ["e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8"]
+        let bottomVisible: Set<String> = ["e6", "e7", "e8"]
+
+        // Empty visibleKeys or visible/below rows never trigger.
+        XCTAssertFalse(state.record(key: "e2", kind: .updated, orderedIds: ids, visibleKeys: []))
+        XCTAssertFalse(state.record(key: "e6", kind: .finished, orderedIds: ids, visibleKeys: bottomVisible))
+        XCTAssertFalse(state.record(key: "e8", kind: .finished, orderedIds: ids, visibleKeys: bottomVisible))
+        XCTAssertFalse(state.record(key: "e7", kind: .finished, orderedIds: ids, visibleKeys: ["e4", "e5"]))
+        XCTAssertTrue(state.isEmpty)
+
+        // Watch edit strictly above viewport triggers and deduplicates follow-up updates.
+        XCTAssertTrue(state.record(key: "e2", kind: .updated, orderedIds: ids, visibleKeys: bottomVisible))
+        XCTAssertEqual(state.count, 1)
+        XCTAssertEqual(state.label, "updated above")
+        XCTAssertFalse(state.record(key: "e2", kind: .finished, orderedIds: ids, visibleKeys: bottomVisible))
+        XCTAssertEqual(state.count, 1)
+        XCTAssertEqual(state.label, "updated above")
+
+        // Earlier task finishing above viewport joins queue with plural label.
+        XCTAssertTrue(state.record(key: "e4", kind: .finished, orderedIds: ids, visibleKeys: bottomVisible))
+        XCTAssertEqual(state.count, 2)
+        XCTAssertEqual(state.label, "2 updated above")
+
+        // Tapping jumps closest-above first (e4 before e2), leaving e2 above.
+        XCTAssertEqual(state.popTarget(orderedIds: ids), OffscreenPing(key: "e4", kind: .finished))
+        XCTAssertEqual(state.count, 1)
+        XCTAssertEqual(state.label, "updated above")
+
+        // Scrolling up until e2 enters viewport clears it automatically.
+        XCTAssertTrue(state.markVisible(key: "e2", orderedIds: ids, visibleKeys: ["e2", "e3", "e4"]))
+        XCTAssertTrue(state.isEmpty)
+
+        // Two finished tasks show plural finished label and fast scroll past them clears both.
+        XCTAssertTrue(state.record(key: "e3", kind: .finished, orderedIds: ids, visibleKeys: bottomVisible))
+        XCTAssertEqual(state.label, "task finished")
+        XCTAssertTrue(state.record(key: "e5", kind: .finished, orderedIds: ids, visibleKeys: bottomVisible))
+        XCTAssertEqual(state.label, "2 tasks finished")
+        XCTAssertTrue(state.markVisible(key: "e1", orderedIds: ids, visibleKeys: ["e1", "e2"]))
+        XCTAssertTrue(state.isEmpty)
+
+        // Pruning drops rows removed by compaction.
+        XCTAssertTrue(state.record(key: "e3", kind: .finished, orderedIds: ids, visibleKeys: bottomVisible))
+        let compactedIds = ["e1", "e2", "e4", "e5", "e6", "e7", "e8"]
+        XCTAssertTrue(state.prune(orderedIds: compactedIds, visibleKeys: bottomVisible))
+        XCTAssertTrue(state.isEmpty)
+    }
+
+    func testChatLogDrainUpdatesReportsWatchEditsAndTurnDoneOnlyWhenDrainedLive() {
+        let log = ChatLog(lane: "c", compactTurns: true)
+
+        // Initial history replay: discard drained updates so replay never pings.
+        log.add(["id": 1, "type": "assistant", "lane": "c", "from": 100, "why": "check disk", "watch_id": "w1", "turn_id": 100, "text": "90% free", "t": 1000.0])
+        log.add(["id": 2, "type": "turn_done", "lane": "c", "turn_id": 100, "final_id": 1, "watch_id": "w1", "steps": 1, "duration": 2.0, "t": 1002.0])
+        _ = log.drainUpdates()
+
+        // Live recurring watch reply edits e1 in place -> .updated on e1.
+        log.add(["id": 3, "type": "assistant", "lane": "c", "from": 200, "why": "check disk", "watch_id": "w1", "turn_id": 200, "replaces": 1, "text": "88% free", "t": 2000.0])
+        XCTAssertEqual(log.drainUpdates(), [ChatRowUpdate(key: "e1", kind: .updated)])
+
+        // Live turn_done for the watch updates e1 trace in place -> .updated on e1.
+        log.add(["id": 4, "type": "turn_done", "lane": "c", "turn_id": 200, "final_id": 3, "watch_id": "w1", "replaces": 1, "steps": 1, "duration": 1.5, "t": 2001.5])
+        XCTAssertEqual(log.drainUpdates(), [ChatRowUpdate(key: "e1", kind: .updated)])
+
+        // Live multi-step task finishes via turn_done -> .finished on final message.
+        log.add(["id": 10, "type": "user", "lane": "c", "text": "build it", "t": 3000.0])
+        log.add(["id": 11, "type": "tool", "lane": "c", "turn_id": 10, "tool_id": "t1", "name": "Bash", "summary": "cargo test", "t": 3001.0])
+        log.add(["id": 12, "type": "tool_result", "lane": "c", "turn_id": 10, "tool_id": "t1", "text": "ok", "t": 3005.0])
+        log.add(["id": 13, "type": "assistant", "lane": "c", "turn_id": 10, "re": 10, "text": "Build passed.", "t": 3006.0])
+        _ = log.drainUpdates()
+        log.add(["id": 14, "type": "turn_done", "lane": "c", "turn_id": 10, "final_id": 13, "steps": 1, "duration": 6.0, "t": 3006.5])
+        XCTAssertEqual(log.drainUpdates(), [ChatRowUpdate(key: "e13", kind: .finished)])
+    }
 }

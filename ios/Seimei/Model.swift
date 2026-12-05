@@ -157,9 +157,15 @@ final class Model {
     }
 
     // Chat & trajectory feeds + persisted composer state
+    struct LiveRowUpdateBatch: Equatable {
+        let seq: Int
+        let updates: [ChatRowUpdate]
+    }
+
     private(set) var chatItems: [ChatItem] = []
     private(set) var trajectoryItems: [ChatItem] = []
     private(set) var historyGeneration = 0
+    private(set) var liveRowUpdateBatch = LiveRowUpdateBatch(seq: 0, updates: [])
     private(set) var pendingMessages: [PendingMessage] = []
     private(set) var hasOlder = false
     private(set) var loadingOlder = false
@@ -922,6 +928,8 @@ final class Model {
             routeEvent(ev)
         }
         chatLog.compactLegacy(includeLast: !dispatcherBusy)
+        // History replay and scrollback must never trigger live off-screen pings.
+        _ = chatLog.drainUpdates()
         publishLogs()
     }
 
@@ -987,6 +995,10 @@ final class Model {
             if wasBusy {
                 chatLog.compactLegacy(includeLast: true)
                 publishLogs()
+                let updates = chatLog.drainUpdates()
+                if historyGeneration > 0 && !updates.isEmpty {
+                    liveRowUpdateBatch = LiveRowUpdateBatch(seq: liveRowUpdateBatch.seq + 1, updates: updates)
+                }
             }
         }
         if quickBusy == 0 {
@@ -1045,6 +1057,10 @@ final class Model {
             rawEvents.append(ev)
             routeEvent(ev)
             publishLogs()
+            let updates = chatLog.drainUpdates()
+            if !updates.isEmpty {
+                liveRowUpdateBatch = LiveRowUpdateBatch(seq: liveRowUpdateBatch.seq + 1, updates: updates)
+            }
             return
         }
         switch type {
