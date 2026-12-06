@@ -5,13 +5,13 @@
 //! The WAKES triggers wake the dispatcher with its own note instead, and ping only with a title. Plugins add triggers of their own (the queue's).
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -45,7 +45,7 @@ pub const TRIGGERS: [(&str, &str); 12] = [
     ),
     (
         "time",
-        "wakes you at target (HH:MM, YYYY-MM-DD HH:MM, or a delay like 30m or 2h), and again each every when given",
+        "wakes you at target (HH:MM, YYYY-MM-DD HH:MM, or a delay like 30m or 2h), and again each every when given; with check (a shell command, approved on a card first), seimei runs it niced on each tick and wakes you only when it exits non-zero or its stdout changes",
     ),
     (
         "after_reboot",
@@ -77,6 +77,14 @@ const HOOK_FIELDS: usize = 10;
 const FIELD_CHARS: usize = 200;
 /// The headers that name a delivery's event.
 const HOOK_EVENT: [&str; 4] = ["x-github-event", "x-gitea-event", "x-forgejo-event", "x-seimei-event"];
+/// A scheduled check command times out after this long and its process group is killed.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum characters of check stdout kept in rule state and included in wake notes.
+const CHECK_OUT_CHARS: usize = 2000;
+/// Maximum characters of check stderr included in wake notes on non-zero exit.
+const CHECK_ERR_CHARS: usize = 1000;
+/// Maximum raw bytes buffered in memory from a check command's stdout or stderr pipe.
+const CHECK_CAPTURE_BYTES: usize = 64 * 1024;
 
 /// Extracts the watch rule id from a watch wake line (e.g. `"watch w1f3a0 fired: ..."` -> `"w1f3a0"`).
 pub fn watch_id(text: &str) -> Option<String> {
@@ -122,6 +130,8 @@ pub struct NewRule {
     pub note: String,
     /// time: the repeat, like 1d.
     pub every: String,
+    /// time: shell command run niced outside the LLM on each tick; wakes only on non-zero exit or changed stdout.
+    pub check: String,
     /// after_reboot: one of the user's sessions to resume, {id, name, cwd, message}.
     pub session: Value,
     /// webhook: one of AUTHS (signature unless given), and the JSON paths of a delivery the dispatcher hears, like pull_request.title.
@@ -234,6 +244,15 @@ pub fn card_for(rule: &Value, brand: &str) -> Result<Option<Value>, String> {
             ));
             "run a command once"
         }
+        "time" if !as_text(&rule["check"]).is_empty() => {
+            let cmd = as_text(&rule["check"]);
+            let recurring = rule["every"].as_f64().filter(|e| *e > 0.0);
+            let cad = recurring.map(|e| format!("every {}", span_text(e))).unwrap_or_else(|| "once".into());
+            says.push(format!(
+                "It runs `{cmd}` {cad}, on the server as you, niced and apart from every session, and wakes {brand} only when it exits non-zero or its output changes."
+            ));
+            if recurring.is_some() { "run a check command on a schedule" } else { "run a check command once" }
+        }
         "webhook" => {
             let proof = if rule["auth"] == "token" {
                 "a secret token in its Authorization header or its URL"
@@ -258,6 +277,9 @@ pub fn card_for(rule: &Value, brand: &str) -> Result<Option<Value>, String> {
         says.push("The URL and secret show on your Watches page.".into());
         says.push("This approval covers every later delivery, until the rule is removed.".into());
     }
+    if trigger == "time" && rule["every"].as_f64().is_some_and(|e| e > 0.0) {
+        says.push("This approval covers every scheduled run, until the rule is removed.".into());
+    }
     let detail = says.join("\n");
     if detail.chars().count() > crate::approvals::DETAIL {
         return Err("the card could not show all of it: shorten the command, the title or the note".into());
@@ -276,6 +298,119 @@ fn field(body: &Value, path: &str) -> Option<String> {
         Value::String(s) => Some(s.clone()),
         v => Some(v.to_string()),
     }
+}
+
+/// Outcome of running a scheduled `time` watch's `check` shell command.
+struct CheckResult {
+    exit_code: Option<i32>,
+    timed_out: bool,
+    stdout_hash: String,
+    stdout: String,
+    stdout_truncated: bool,
+    stderr: String,
+    stderr_truncated: bool,
+}
+
+fn read_stream(mut pipe: impl Read, hash: bool) -> (String, String, bool) {
+    let mut hasher = hash.then(openssl::sha::Sha256::new);
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(h) = hasher.as_mut() {
+                    h.update(&chunk[..n]);
+                }
+                if buf.len() < CHECK_CAPTURE_BYTES {
+                    let take = n.min(CHECK_CAPTURE_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let digest = hasher.map(|h| hex(&h.finish())).unwrap_or_default();
+    (digest, String::from_utf8_lossy(&buf).into_owned(), truncated)
+}
+
+/// Runs a `time` watch's check command niced in its own session with a bounded timeout and stdout hash.
+fn run_check_with_timeout(command: &str, timeout: Duration) -> CheckResult {
+    let mut c = std::process::Command::new("sh");
+    c.args(["-c", command])
+        .current_dir(crate::paths::home())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: setsid and nice only change this child's session and priority; they run between fork and exec.
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            libc::nice(19);
+            Ok(())
+        });
+    }
+    let mut child = match c.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return CheckResult {
+                exit_code: None,
+                timed_out: false,
+                stdout_hash: crate::util::sha256_hex(b""),
+                stdout: String::new(),
+                stdout_truncated: false,
+                stderr: format!("could not start check: {e}"),
+                stderr_truncated: false,
+            };
+        }
+    };
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || match out_pipe {
+        Some(p) => read_stream(p, true),
+        None => (crate::util::sha256_hex(b""), String::new(), false),
+    });
+    let err_thread = std::thread::spawn(move || match err_pipe {
+        Some(p) => {
+            let (_, text, trunc) = read_stream(p, false);
+            (text, trunc)
+        }
+        None => (String::new(), false),
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    let pid = child.id() as i32;
+                    // SAFETY: kill only sends SIGKILL to the child's own session group.
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+            }
+            Err(_) => break None,
+        }
+    };
+    let (stdout_hash, stdout, stdout_truncated) =
+        out_thread.join().unwrap_or_else(|_| (crate::util::sha256_hex(b""), String::new(), false));
+    let (stderr, stderr_truncated) = err_thread.join().unwrap_or_default();
+    CheckResult { exit_code, timed_out, stdout_hash, stdout, stdout_truncated, stderr, stderr_truncated }
 }
 
 /// Output and bodies in watch/ go after a week.
@@ -429,6 +564,9 @@ impl Watches {
                 rule["note"] = json!(chars(&r.note, 2000));
             }
         }
+        if !r.check.trim().is_empty() && r.trigger != "time" {
+            return Err("check is only for time watches".into());
+        }
         match r.trigger.as_str() {
             "command_exits" => {
                 if target.is_empty() || target == "*" {
@@ -444,6 +582,10 @@ impl Watches {
                     rule["every"] =
                         json!(every.ok_or(format!("every is a repeat of 1m or more, like 1d, not \"{}\"", r.every))?);
                     rule["repeat"] = json!(true);
+                }
+                let check = r.check.trim();
+                if !check.is_empty() {
+                    rule["check"] = json!(check);
                 }
             }
             "webhook" => {
@@ -680,6 +822,65 @@ impl Watches {
                 None if !self.take(&r["id"]) => continue,
                 None => {}
             }
+            let check_cmd = as_text(&r["check"]);
+            if !check_cmd.is_empty() {
+                let res = run_check_with_timeout(&check_cmd, CHECK_TIMEOUT);
+                let prev_hash = r["last_hash"].as_str();
+                let failed = res.exit_code != Some(0);
+                let changed = prev_hash != Some(res.stdout_hash.as_str());
+                if every.is_some() {
+                    let mut rules = self.rules.lock().unwrap();
+                    let Some(x) = rules.iter_mut().find(|x| x["id"] == r["id"]) else { continue };
+                    x["last_checked"] = json!(at);
+                    x["last_exit"] = res.exit_code.map_or(Value::Null, |c| json!(c));
+                    x["last_hash"] = json!(res.stdout_hash);
+                    x["last_output"] = json!(chars(&res.stdout, CHECK_OUT_CHARS));
+                    save_json(&self.path, &*rules);
+                }
+                if !failed && !changed {
+                    continue;
+                }
+                let cmd = chars(&check_cmd, 200);
+                let next = every.map(|e| format!(" It comes again every {}.", mins(e))).unwrap_or_default();
+                let what = if res.timed_out {
+                    format!("check `{cmd}` timed out after {}s.{next}", CHECK_TIMEOUT.as_secs())
+                } else {
+                    match res.exit_code {
+                        Some(0) if prev_hash.is_some() => format!("check `{cmd}` output changed (exit 0).{next}"),
+                        Some(c) => format!("check `{cmd}` exited with {c}.{next}"),
+                        None => format!("check `{cmd}` ended without an exit code.{next}"),
+                    }
+                };
+                let mut more = String::new();
+                let out_trimmed = res.stdout.trim_end();
+                let out_cut = res.stdout_truncated || out_trimmed.chars().count() > CHECK_OUT_CHARS;
+                if out_trimmed.is_empty() {
+                    more += "\nStdout was empty.";
+                } else if out_cut {
+                    more += &format!(
+                        "\nStdout (truncated to {CHECK_OUT_CHARS} chars):\n```\n{}\n```",
+                        fenced(out_trimmed, CHECK_OUT_CHARS)
+                    );
+                } else {
+                    more += &format!("\nStdout:\n```\n{}\n```", fenced(out_trimmed, CHECK_OUT_CHARS));
+                }
+                if failed {
+                    let err_trimmed = res.stderr.trim_end();
+                    if !err_trimmed.is_empty() {
+                        let err_cut = res.stderr_truncated || err_trimmed.chars().count() > CHECK_ERR_CHARS;
+                        if err_cut {
+                            more += &format!(
+                                "\nStderr (truncated to {CHECK_ERR_CHARS} chars):\n```\n{}\n```",
+                                fenced(err_trimmed, CHECK_ERR_CHARS)
+                            );
+                        } else {
+                            more += &format!("\nStderr:\n```\n{}\n```", fenced(err_trimmed, CHECK_ERR_CHARS));
+                        }
+                    }
+                }
+                self.woke(&r, &as_text(&r["target"]), &what, &what, &more);
+                continue;
+            }
             let late = if at - when > LATE {
                 format!(" (it was due {}, while seimei was not running)", local_time(when, "%a %H:%M"))
             } else {
@@ -810,6 +1011,15 @@ impl Watches {
         self.rules.lock().unwrap().clone()
     }
 
+    /// Records the last check timestamp on an existing watch rule without waking the dispatcher.
+    pub fn record_checked(&self, id: &str, at: f64) -> bool {
+        let mut rules = self.rules.lock().unwrap();
+        let Some(r) = rules.iter_mut().find(|r| r["id"] == id) else { return false };
+        r["last_checked"] = json!(at);
+        save_json(&self.path, &*rules);
+        true
+    }
+
     /// Removes a rule; a command_exits rule's command is stopped with it, and a webhook's secret goes.
     pub fn remove(&self, id: &str) -> bool {
         let gone = self.rules.lock().unwrap().iter().find(|r| r["id"] == id).cloned();
@@ -839,7 +1049,15 @@ impl Watches {
             let any = |what: &str| if target == "*" { format!("any {what}") } else { target.clone() };
             let brand = self.push.brand();
             let (group, head, sub, at) = match trigger.as_str() {
-                "time" => ("time", or(&note, or(&title, format!("at {target}"))), or(&by, brand.into()), &r["due"]),
+                "time" => {
+                    let check_line = line(&r["check"]);
+                    (
+                        "time",
+                        or(&note, or(&title, or(&check_line, format!("at {target}")))),
+                        or(&by, brand.into()),
+                        &r["due"],
+                    )
+                }
                 "command_exits" => ("exits", crate::workers::first_line(&target, 120), note.clone(), &r["started"]),
                 "webhook" => {
                     let sub = format!("/hooks/{} by {}", as_text(&r["id"]), as_text(&r["auth"]));
@@ -883,6 +1101,9 @@ impl Watches {
             let every = r["every"].as_f64().map(span_text);
             let mut row = json!({"id": r["id"], "group": group, "title": head, "sub": sub, "at": at,
                 "every": every, "running": running});
+            if r["last_checked"].is_number() {
+                row["last_checked"] = r["last_checked"].clone();
+            }
             if trigger == "webhook" {
                 let id = as_text(&r["id"]);
                 row["hook"] =
@@ -963,7 +1184,17 @@ impl Watches {
             "time" => {
                 let due = local_time(r["due"].as_f64().unwrap_or(0.0), "%a %Y-%m-%d %H:%M");
                 let every = r["every"].as_f64().map(|e| format!(", then every {}", mins(e))).unwrap_or_default();
-                format!("{id}: time {target}, next {due}{every}")
+                let check = as_text(&r["check"]);
+                let check_part =
+                    if check.is_empty() { String::new() } else { format!(", check `{}`", chars(&check, 120)) };
+                let checked = r["last_checked"]
+                    .as_f64()
+                    .map(|t| {
+                        let code = r["last_exit"].as_i64().map(|c| format!(" (exit {c})")).unwrap_or_default();
+                        format!(", last checked {}{code}", local_time(t, "%a %H:%M"))
+                    })
+                    .unwrap_or_default();
+                format!("{id}: time {target}, next {due}{every}{check_part}{checked}")
             }
             "webhook" => {
                 let fields: Vec<String> = r["fields"].as_array().into_iter().flatten().map(as_text).collect();
@@ -1215,7 +1446,8 @@ impl Watches {
                 },
                 _ = self.ended.notified() => self.check_commands(),
                 _ = every.tick() => {
-                    self.tick();
+                    let w = self.clone();
+                    let _ = tokio::task::spawn_blocking(move || w.tick()).await;
                     if let Some(p) = self.plugins.get() {
                         p.watch(&self).await;
                     }
@@ -1227,7 +1459,33 @@ impl Watches {
 
 #[cfg(test)]
 mod tests {
-    use super::watch_id;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::{CHECK_OUT_CHARS, NewRule, Watches, card, run_check_with_timeout, watch_id};
+    use crate::events::EventLog;
+    use crate::push::{Apns, Fcm, Push, WebPush};
+
+    fn test_watches(name: &str) -> (std::path::PathBuf, Watches, Arc<Mutex<Vec<String>>>) {
+        let dir = std::env::temp_dir().join(format!("seimei-watch-unit-{name}-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let push = Push::new(
+            events,
+            None,
+            Fcm::new(dir.join("fcm.json")),
+            WebPush::new(dir.join("vapid.pem"), "x"),
+            Apns::new(dir.join("apns")),
+        );
+        let woke: Arc<Mutex<Vec<String>>> = Arc::default();
+        let w_tell = woke.clone();
+        let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |l| w_tell.lock().unwrap().push(l.into())));
+        let w_wake = woke.clone();
+        let _ = w.wake.set(Box::new(move |l| w_wake.lock().unwrap().push(l.into())));
+        (dir, w, woke)
+    }
 
     #[test]
     fn watch_id_extracts_id_from_fired_watch_lines() {
@@ -1236,5 +1494,158 @@ mod tests {
         assert_eq!(watch_id("Events:\n- watch w_a1-2 fired: done"), Some("w_a1-2".into()));
         assert_eq!(watch_id("watch w1f3a0 (time 6m) expired without firing"), None);
         assert_eq!(watch_id("shikigami runner (ab12) finished: ok"), None);
+    }
+
+    #[test]
+    fn check_watch_requires_approval_card_and_rejects_non_time_triggers() {
+        let (dir, w, _woke) = test_watches("card");
+
+        // Plain time watch needs no card.
+        let plain = w
+            .check(&NewRule {
+                trigger: "time".into(),
+                target: "5m".into(),
+                every: "5m".into(),
+                note: "ping".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(card(&plain).unwrap(), None);
+
+        // Pre-checked time watch requires a command approval card naming the command and schedule.
+        let checked = w
+            .check(&NewRule {
+                trigger: "time".into(),
+                target: "5m".into(),
+                every: "10m".into(),
+                check: "git status --short".into(),
+                note: "report changes".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let c = card(&checked).unwrap().expect("check watch must require approval card");
+        assert_eq!(c["action"], json!("command"));
+        assert_eq!(c["target"], json!("run a check command on a schedule"));
+        let detail = c["detail"].as_str().unwrap();
+        assert!(detail.contains("`git status --short`"), "{detail}");
+        assert!(detail.contains("every 10m"), "{detail}");
+        assert!(detail.contains("every scheduled run"), "{detail}");
+
+        // Overlong check command is rejected when the card cannot show it whole.
+        let too_long = w
+            .check(&NewRule {
+                trigger: "time".into(),
+                target: "5m".into(),
+                every: "5m".into(),
+                check: "x".repeat(crate::approvals::DETAIL + 10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(card(&too_long).unwrap_err().contains("shorten"));
+
+        // Non-time trigger rejects `check`.
+        let err = w
+            .check(&NewRule {
+                trigger: "shikigami_done".into(),
+                target: "*".into(),
+                title: "done".into(),
+                check: "echo hi".into(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("only for time watches"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prechecked_watch_skips_unchanged_and_wakes_on_change_or_nonzero() {
+        let (dir, w, woke) = test_watches("poll");
+        let state_file = dir.join("out.txt");
+        let code_file = dir.join("code.txt");
+        std::fs::write(&state_file, "status: green\n").unwrap();
+        std::fs::write(&code_file, "0").unwrap();
+
+        let cmd = format!(
+            "cat '{}'; c=$(cat '{}'); [ \"$c\" -eq 0 ] || echo 'boom err' >&2; exit \"$c\"",
+            state_file.display(),
+            code_file.display()
+        );
+        let r = w
+            .add(NewRule {
+                trigger: "time".into(),
+                target: "1m".into(),
+                every: "5m".into(),
+                check: cmd,
+                note: "inspect status".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = r["id"].as_str().unwrap().to_string();
+        let due0 = r["due"].as_f64().unwrap();
+
+        // Tick 1: first observation wakes with exit 0 and stdout, and persists state.
+        w.tick_at(due0 + 1.0);
+        let got = std::mem::take(&mut *woke.lock().unwrap());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains(&format!("watch {id} fired:")), "{}", got[0]);
+        assert!(got[0].contains("exited with 0"), "{}", got[0]);
+        assert!(got[0].contains("status: green"), "{}", got[0]);
+        assert!(got[0].contains("Your note: inspect status"), "{}", got[0]);
+        let cur = w.rules().into_iter().find(|x| x["id"] == id).unwrap();
+        assert_eq!(cur["last_checked"].as_f64(), Some(due0 + 1.0));
+        assert_eq!(cur["last_exit"], json!(0));
+        let h1 = cur["last_hash"].as_str().unwrap().to_string();
+        assert_eq!(cur["last_output"], json!("status: green\n"));
+        assert!(w.listing().contains("last checked"), "{}", w.listing());
+
+        // Tick 2: unchanged stdout + exit 0 skips waking silently and updates last_checked.
+        let due1 = cur["due"].as_f64().unwrap();
+        w.tick_at(due1 + 2.0);
+        assert!(woke.lock().unwrap().is_empty(), "unchanged output must not wake LLM");
+        let cur2 = w.rules().into_iter().find(|x| x["id"] == id).unwrap();
+        assert_eq!(cur2["last_checked"].as_f64(), Some(due1 + 2.0));
+        assert_eq!(cur2["last_hash"].as_str(), Some(h1.as_str()));
+        assert_eq!(cur2["last_exit"], json!(0));
+
+        // Tick 3: changed stdout (with fence chars and long tail) wakes with truncated fenced stdout.
+        let long_out = format!("changed ``` {}", "a".repeat(CHECK_OUT_CHARS + 50));
+        std::fs::write(&state_file, &long_out).unwrap();
+        let due2 = cur2["due"].as_f64().unwrap();
+        w.tick_at(due2 + 3.0);
+        let got = std::mem::take(&mut *woke.lock().unwrap());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains("output changed (exit 0)"), "{}", got[0]);
+        assert!(got[0].contains("truncated"), "{}", got[0]);
+        assert!(got[0].contains("changed ''' "), "{}", got[0]);
+        let cur3 = w.rules().into_iter().find(|x| x["id"] == id).unwrap();
+        assert_ne!(cur3["last_hash"].as_str(), Some(h1.as_str()));
+        assert_eq!(cur3["last_checked"].as_f64(), Some(due2 + 3.0));
+
+        // Tick 4: non-zero exit with UNCHANGED stdout still wakes and includes exit code and stderr.
+        std::fs::write(&code_file, "2").unwrap();
+        let due3 = cur3["due"].as_f64().unwrap();
+        w.tick_at(due3 + 4.0);
+        let got = std::mem::take(&mut *woke.lock().unwrap());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains("exited with 2"), "{}", got[0]);
+        assert!(got[0].contains("boom err"), "{}", got[0]);
+        let cur4 = w.rules().into_iter().find(|x| x["id"] == id).unwrap();
+        assert_eq!(cur4["last_exit"], json!(2));
+        assert_eq!(cur4["last_checked"].as_f64(), Some(due3 + 4.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_command_runs_niced_and_enforces_timeout() {
+        let ok = run_check_with_timeout("nice", Duration::from_secs(5));
+        assert_eq!(ok.exit_code, Some(0));
+        assert!(!ok.timed_out);
+        let niceness: i32 = ok.stdout.trim().parse().unwrap_or(0);
+        assert!(niceness > 0, "expected positive niceness, got {:?}", ok.stdout);
+
+        let slow = run_check_with_timeout("sleep 5", Duration::from_millis(100));
+        assert!(slow.timed_out);
+        assert_eq!(slow.exit_code, None);
     }
 }

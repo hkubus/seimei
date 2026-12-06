@@ -60,6 +60,7 @@ fn watch_cases() {
                 repeat: a["repeat"] == true,
                 note: s("note"),
                 every: s("every"),
+                check: s("check"),
                 session: a["session"].clone(),
                 by: s("by"),
                 auth: s("auth"),

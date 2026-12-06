@@ -997,6 +997,7 @@ impl Tools {
                     repeat: flag(&a["repeat"]),
                     note: arg(a, "note"),
                     every: arg(a, "every"),
+                    check: arg(a, "check"),
                     session: Value::Null,
                     by: String::new(),
                     auth: arg(a, "auth"),
@@ -1315,5 +1316,109 @@ mod tests {
         assert!(events.after(0).is_empty(), "refused share must not emit chat events");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn watch_tool_gates_prechecked_time_watch_behind_approval_card() {
+        let dir = std::env::temp_dir().join(format!("seimei-watch-tool-card-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(&dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit,
+            terminal: String::new(),
+            plugins,
+        };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let push = Push::new(
+            events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            crate::push::Apns::new(dir.join("apns")),
+        );
+        let watches = Arc::new(Watches::new(&dir.join("watches.json"), push.clone(), Box::new(|_| {})));
+        let tools = Arc::new(Tools {
+            line: Default::default(),
+            adopter: Adopter::new(pool.clone(), approvals.clone(), &dir),
+            watches: watches.clone(),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            pool,
+            worker_events: Arc::new(WorkerEvents::new(events.clone())),
+            events: events.clone(),
+            board,
+            usage,
+            cost: Arc::new(Cost::new(&dir)),
+            push,
+            secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
+            ask: false,
+            offer: Default::default(),
+        });
+
+        let mut sub = events.subscribe();
+        let req = |id: i64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "watch",
+                    "arguments": {
+                        "action": "add",
+                        "trigger": "time",
+                        "target": "5m",
+                        "every": "5m",
+                        "check": "echo healthy",
+                        "note": "watch health"
+                    }
+                }
+            })
+        };
+
+        // Denying the approval card prevents the rule from being added.
+        let t1 = tokio::spawn({
+            let tools = tools.clone();
+            async move { tools.handle(req(1)).await.unwrap() }
+        });
+        let card1 = loop {
+            let ev = sub.recv().await.unwrap();
+            if ev["type"] == "approval" {
+                break ev;
+            }
+        };
+        assert_eq!(card1["action"], json!("command"));
+        assert!(card1["detail"].as_str().unwrap().contains("echo healthy"), "{card1}");
+        assert!(approvals.decide(card1["aid"].as_str().unwrap(), false, Some("deny".into()), None));
+        let res1 = t1.await.unwrap();
+        assert!(res1["result"]["content"][0]["text"].as_str().unwrap().contains("Not added"), "{res1}");
+        assert!(watches.rules().is_empty());
+
+        // Approving the card adds the pre-checked rule.
+        let t2 = tokio::spawn({
+            let tools = tools.clone();
+            async move { tools.handle(req(2)).await.unwrap() }
+        });
+        let card2 = loop {
+            let ev = sub.recv().await.unwrap();
+            if ev["type"] == "approval" {
+                break ev;
+            }
+        };
+        assert!(approvals.decide(card2["aid"].as_str().unwrap(), true, Some("once".into()), None));
+        let res2 = t2.await.unwrap();
+        assert!(res2["result"]["content"][0]["text"].as_str().unwrap().contains("Added "), "{res2}");
+        assert_eq!(watches.rules().len(), 1);
+        assert_eq!(watches.rules()[0]["check"], json!("echo healthy"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -91,6 +91,16 @@ fn asks(text: &str) -> bool {
     text.trim_end().rsplit("\n\n").next().is_some_and(|p| p.contains('?'))
 }
 
+/// Whether a watch turn's reply is a pure no-op acknowledgement that should stay out of chat.
+pub fn is_noop_watch_reply(text: &str) -> bool {
+    let t = text.trim().trim_end_matches(['.', '!']).trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("ok")
+        || t.eq_ignore_ascii_case("okay")
+        || t.eq_ignore_ascii_case("noop")
+        || t.eq_ignore_ascii_case("no-op")
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -808,6 +818,145 @@ mod tests {
         assert_eq!(dones[1]["replaces"], replies[0]["id"]);
         assert_eq!(replies[2]["replaces"], replies[1]["id"]);
         assert_eq!(dones[2]["replaces"], replies[1]["id"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn noop_watch_reply_classification() {
+        for noop in ["", "   \n ", "ok", "OK", "Ok.", " ok! ", "okay", "Okay.", "noop", "NO-OP."] {
+            assert!(super::is_noop_watch_reply(noop), "expected noop: {noop:?}");
+        }
+        for real in ["ok?", "all ok", "ok, build failed", "Build succeeded.", "2 alerts pending"] {
+            assert!(!super::is_noop_watch_reply(real), "expected non-noop: {real:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recurring_watch_noop_replies_suppress_chat_and_record_check_time() {
+        async fn fire_watch(
+            cmd_tx: &tokio::sync::mpsc::UnboundedSender<super::Cmd>,
+            ev_tx: &tokio::sync::mpsc::UnboundedSender<super::Ev>,
+            wid: &str,
+            with_tool: bool,
+            reply: Option<&str>,
+        ) {
+            let text = format!("watch {wid} fired: check build");
+            cmd_tx
+                .send(super::Cmd::Deliver {
+                    text: format!("[seimei] {text}"),
+                    images: vec![],
+                    src: Some(super::Source::Event(
+                        super::why(&text),
+                        super::class(&text),
+                        crate::watches::watch_id(&text),
+                    )),
+                })
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            ev_tx.send(super::Ev::Step).unwrap();
+            if with_tool {
+                ev_tx
+                    .send(super::Ev::Tool {
+                        id: format!("tool-{wid}"),
+                        name: "Bash".into(),
+                        input: json!({"command": "true"}),
+                        agent: None,
+                    })
+                    .unwrap();
+                ev_tx.send(super::Ev::Result { id: format!("tool-{wid}"), text: "ok".into(), error: false }).unwrap();
+            }
+            if let Some(r) = reply {
+                ev_tx.send(super::Ev::Reply(r.into())).unwrap();
+            }
+            ev_tx.send(super::Ev::End(None)).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let (dir, events, mut t) = test_turns("");
+        let rule =
+            t.d.tools
+                .watches
+                .add(crate::watches::NewRule {
+                    trigger: "time".into(),
+                    target: "5m".into(),
+                    every: "5m".into(),
+                    note: "check build".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        let wid = rule["id"].as_str().unwrap().to_string();
+        assert!(rule.get("last_checked").is_none());
+
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let watches = t.d.tools.watches.clone();
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+        });
+
+        // Firing #1: real status update lands in chat and sets last_checked.
+        fire_watch(&cmd_tx, &ev_tx, &wid, false, Some("Build step 1/3.")).await;
+        let checked1 = watches.rules()[0]["last_checked"].as_f64().expect("last_checked set");
+
+        // Firing #2 ("ok"), #3 ("  OK.\n" after a tool), #4 ("chat: ok"), #5 (empty reply): all suppressed from chat.
+        let before_noops = events.last_id();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        fire_watch(&cmd_tx, &ev_tx, &wid, false, Some("ok")).await;
+        fire_watch(&cmd_tx, &ev_tx, &wid, true, Some("  OK.\n")).await;
+        fire_watch(&cmd_tx, &ev_tx, &wid, false, Some("chat: ok")).await;
+        fire_watch(&cmd_tx, &ev_tx, &wid, false, Some("")).await;
+        fire_watch(&cmd_tx, &ev_tx, &wid, false, None).await;
+
+        let checked2 = watches.rules()[0]["last_checked"].as_f64().expect("last_checked updated");
+        assert!(checked2 > checked1, "expected check time to advance: {checked1} -> {checked2}");
+
+        let during_noops = events.after(before_noops);
+        assert!(
+            !during_noops.iter().any(|e| e["type"] == "assistant"),
+            "no-op watch replies must not emit assistant events: {during_noops:?}"
+        );
+        assert!(
+            !during_noops.iter().any(|e| e["type"] == "turn_done"),
+            "no-op watch replies must not emit turn_done events: {during_noops:?}"
+        );
+        assert!(
+            !during_noops.iter().any(|e| e["lane"] == "c"),
+            "no-op watch replies must not emit chat-lane events: {during_noops:?}"
+        );
+
+        // Firing #6: next real status update replaces Firing #1 in place cleanly.
+        fire_watch(&cmd_tx, &ev_tx, &wid, false, Some("Build step 2/3.")).await;
+
+        // Regular user turn replying "ok" is NOT suppressed.
+        let u_id = events.add(json!({"type": "user", "text": "confirm?", "lane": "c"}))["id"].as_i64().unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "confirm?".into(), images: vec![], src: Some(super::Source::User(u_id)) })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("ok".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        handle.await.unwrap();
+
+        let evs = events.after(0);
+        let watch_replies: Vec<&serde_json::Value> =
+            evs.iter().filter(|e| e["type"] == "assistant" && e["watch_id"] == wid).map(|e| &**e).collect();
+        assert_eq!(watch_replies.len(), 2, "{watch_replies:?}");
+        assert_eq!(watch_replies[0]["text"], json!("Build step 1/3."));
+        assert_eq!(watch_replies[1]["text"], json!("Build step 2/3."));
+        assert_eq!(watch_replies[1]["replaces"], watch_replies[0]["id"]);
+
+        assert!(
+            evs.iter().any(|e| e["type"] == "assistant" && e["re"] == json!(u_id) && e["text"] == json!("ok")),
+            "user turn ok reply must still surface in chat: {evs:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2548,11 +2697,18 @@ impl Turns {
     /// A whole reply: its markers decide where it goes.
     fn reply(&mut self, text: &str) {
         let (lanes, quote, text) = head(text.trim(), true).expect("a final head");
+        let turn = self.events.turn();
+        let text = text.trim().to_string();
+        // A pure no-op reply on a watch turn ("ok" or empty) stays silent instead of bumping chat or unread.
+        if turn.contains_key("watch_id") && is_noop_watch_reply(&text) {
+            self.block_lane = None;
+            return;
+        }
         // More of the turn: the held reply did not end it.
         self.route_held(false);
         // trajectory: is for noise; a reply that asks the user something, or answers what needs them, goes to the chat anyway.
         let asking = asks(&text);
-        let needs_user = self.class == Class::User && self.events.turn().get("lane").is_some_and(|l| l == "t");
+        let needs_user = self.class == Class::User && turn.get("lane").is_some_and(|l| l == "t");
         let lanes: Vec<&str> = lanes.into_iter().filter(|m| *m == "chat:" || !needs_user).collect();
         let mut place = Map::new();
         for m in &lanes {
@@ -2570,7 +2726,6 @@ impl Turns {
         }
         self.block_lane = None;
         let turn = self.events.turn();
-        let text = text.trim().to_string();
         let event_turn = turn.get("lane").is_some_and(|l| l == "t") && turn.contains_key("turn");
         let mut ev = Map::from_iter([("type".into(), json!("assistant")), ("text".into(), json!(text))]);
         if !text.is_empty() && event_turn && (lanes.is_empty() || asking) {
@@ -2597,6 +2752,7 @@ impl Turns {
     }
 
     fn end(&mut self, failed: Option<String>) -> After {
+        let turn_watch_id = self.events.turn().get("watch_id").and_then(Value::as_str).map(String::from);
         // The held reply ended the turn: it is what the turn has to say, so it goes to the chat, unless only noise started the turn.
         self.route_held(self.class != Class::Noise);
         if self.d.tools.offer.swap(false, Ordering::SeqCst) {
@@ -2614,6 +2770,9 @@ impl Turns {
         let meta = self.turn_meta.take();
         if !is_failed && let Some(meta) = meta {
             self.emit_turn_done(meta);
+        }
+        if !is_failed && let Some(wid) = turn_watch_id {
+            self.d.tools.watches.record_checked(&wid, crate::util::now());
         }
         if let Some(why) = failed {
             let lane = self.events.turn().get("lane").cloned().unwrap_or(json!("c"));

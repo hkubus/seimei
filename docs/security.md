@@ -56,6 +56,7 @@ Some tools of seimei's ask the user themselves, whatever the permission mode. A 
 - Asking the user for a secret: see [Secrets the user gives](#secrets-the-user-gives).
 - Adding a webhook watch rule, which opens a URL to the internet: see [Webhooks](#webhooks).
 - Adding a command_exits watch rule. The card shows the command first and whole, then its ping title and its note, and a rule too long to show whole is refused. The command runs once.
+- Adding a time watch rule with a check command. The card shows the command first and whole, its schedule, its ping title and its note, and a rule too long to show whole is refused. For a recurring rule, the approval covers every scheduled run until the rule is removed.
 - The browser plugin acts or navigates in a tab the user opened only after their card, once per tab and site. It never reads or fills password, payment card, one-time code or file fields.
 - The browser plugin closes a tab the user opened only after their card.
 - The desktop plugin closes a window seimei did not open, or ends the desktop session, only after the user's card.
@@ -166,7 +167,7 @@ The voice partner, when `[voice] on`, never acts: its tools only read, and `ask_
 
 In bypass mode, approval cards protect against mistakes and casual prompt injection, not against a determined agent with a shell. A real boundary needs a sandbox or a separate user for the agents, which seimei does not set up.
 
-Such an agent runs as the user and can reach what the user can: seimei's state, its sockets and the local port. Ask mode, `default`, puts shell commands behind cards. The watch tool's command_exits commands have a card of their own in every mode.
+Such an agent runs as the user and can reach what the user can: seimei's state, its sockets and the local port. Ask mode, `default`, puts shell commands behind cards. The watch tool's command_exits and time check commands have a card of their own in every mode.
 
 seimei's server reads dsh web's cookie secret from dsh's `.credentials.yaml` to read and message the user's dsh sessions, see [architecture.md](architecture.md). It keeps the secret only for the call, and sends the cookie only to 127.0.0.1.
 
@@ -180,6 +181,6 @@ Uploads from the phone come with an "untrusted files" note.
 
 When a plugin's watch trigger fires, such as `uptimekuma_down` or `ha_state`, the dispatcher hears the name and the ping only on one line each, fenced and marked as data from outside, since a device, a guest or a monitor names itself.
 
-A command_exits command runs as the user at nice 19 once the user approves its card, see [Cards of seimei's own tools](#cards-of-seimeis-own-tools).
+A command_exits or time check command runs as the user at nice 19 once the user approves its card, see [Cards of seimei's own tools](#cards-of-seimeis-own-tools).
 
 A webhook delivery is untrusted as a whole, from its headers to its body: see [Webhooks](#webhooks).
