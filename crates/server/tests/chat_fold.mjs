@@ -1,0 +1,489 @@
+// DOM-stub tests for web/chat.js Renderer: trajectory reply folding, chat-reply suppression, and in-place/hidden fold continuity.
+import { registerHooks } from 'node:module';
+
+function makeClassList(el) {
+  const set = new Set();
+  const sync = () => { el._className = [...set].join(' '); };
+  return {
+    add(...cls) { for (const c of cls) if (c) set.add(c); sync(); },
+    remove(...cls) { for (const c of cls) set.delete(c); sync(); },
+    toggle(c, force) {
+      const on = force === undefined ? !set.has(c) : !!force;
+      if (on) set.add(c); else set.delete(c);
+      sync();
+      return on;
+    },
+    contains(c) { return set.has(c); },
+    replace(a, b) { if (set.has(a)) { set.delete(a); set.add(b); sync(); return true; } return false; },
+    get _set() { return set; },
+    _reset(str) { set.clear(); for (const c of String(str || '').split(/\s+/).filter(Boolean)) set.add(c); sync(); },
+  };
+}
+
+function matchSingle(node, sel) {
+  if (!node || node.nodeType !== 1) return false;
+  let rest = sel.trim();
+  const tagM = rest.match(/^([a-zA-Z0-9_-]+)/);
+  if (tagM) {
+    if (node.tagName !== tagM[1].toUpperCase()) return false;
+    rest = rest.slice(tagM[0].length);
+  }
+  for (const m of rest.matchAll(/\.([a-zA-Z0-9_-]+)/g)) {
+    if (!node.classList.contains(m[1])) return false;
+  }
+  for (const m of rest.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)) {
+    const attr = m[1];
+    const want = m[2];
+    let val = null;
+    if (attr.startsWith('data-')) {
+      const key = attr.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      val = node.dataset[key] !== undefined ? String(node.dataset[key]) : null;
+    } else if (attr === 'hidden') {
+      val = node.hidden ? '' : null;
+    } else {
+      val = node._attrs.get(attr) ?? null;
+    }
+    if (val === null) return false;
+    if (want !== undefined && val !== want) return false;
+  }
+  return true;
+}
+
+function query(root, sel, firstOnly) {
+  const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  const walk = (parent, directOnly, singleSel) => {
+    for (const ch of parent.childNodes) {
+      if (ch.nodeType !== 1) continue;
+      if (matchSingle(ch, singleSel)) {
+        out.push(ch);
+        if (firstOnly) return true;
+      }
+      if (!directOnly && walk(ch, false, singleSel) && firstOnly) return true;
+    }
+    return false;
+  };
+  for (const p of parts) {
+    const direct = p.startsWith(':scope >');
+    const clean = direct ? p.slice(':scope >'.length).trim() : p;
+    if (walk(root, direct, clean) && firstOnly) return out[0] ?? null;
+  }
+  return firstOnly ? (out[0] ?? null) : out;
+}
+
+function makeNode(tag = 'div', cls = null, text = null) {
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    childNodes: [],
+    parentNode: null,
+    dataset: {},
+    style: {},
+    hidden: false,
+    disabled: false,
+    value: '',
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 600,
+    _attrs: new Map(),
+    _className: '',
+    _text: '',
+    get children() { return this.childNodes.filter((n) => n.nodeType === 1); },
+    get childElementCount() { return this.children.length; },
+    get firstElementChild() { return this.children[0] ?? null; },
+    get lastElementChild() { return this.children.at(-1) ?? null; },
+    get lastChild() { return this.childNodes.at(-1) ?? null; },
+    get nextElementSibling() {
+      if (!this.parentNode) return null;
+      const kids = this.parentNode.children;
+      const i = kids.indexOf(this);
+      return i >= 0 ? (kids[i + 1] ?? null) : null;
+    },
+    get previousElementSibling() {
+      if (!this.parentNode) return null;
+      const kids = this.parentNode.children;
+      const i = kids.indexOf(this);
+      return i > 0 ? kids[i - 1] : null;
+    },
+    get isConnected() {
+      let cur = this;
+      while (cur.parentNode) cur = cur.parentNode;
+      return cur._isRoot === true;
+    },
+    get className() { return this._className; },
+    set className(v) { this.classList._reset(v); },
+    get textContent() {
+      if (this.childNodes.length === 0) return this._text;
+      return this.childNodes.map((n) => n.textContent ?? '').join('');
+    },
+    set textContent(v) {
+      this.childNodes = [];
+      this._text = String(v ?? '');
+    },
+    get innerHTML() { return this._html ?? this.textContent; },
+    set innerHTML(v) {
+      this.childNodes = [];
+      this._html = String(v ?? '');
+      this._text = this._html.replace(/<[^>]*>/g, '');
+    },
+    setAttribute(k, v) { this._attrs.set(k, String(v)); },
+    getAttribute(k) { return this._attrs.get(k) ?? null; },
+    removeAttribute(k) { this._attrs.delete(k); },
+    addEventListener() {},
+    removeEventListener() {},
+    getBoundingClientRect() { return { top: 0, bottom: 40, height: 40, width: 320 }; },
+    matches(sel) { return sel.split(',').some((s) => matchSingle(this, s.trim())); },
+    closest(sel) {
+      let cur = this;
+      while (cur && cur.nodeType === 1) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    },
+    querySelector(sel) { return query(this, sel, true); },
+    querySelectorAll(sel) { return query(this, sel, false); },
+    insertBefore(node, ref) {
+      const items = node.nodeType === 11 ? [...node.childNodes] : [node];
+      for (const item of items) {
+        item.remove?.();
+        item.parentNode = this;
+        const idx = ref ? this.childNodes.indexOf(ref) : -1;
+        if (idx >= 0) this.childNodes.splice(idx, 0, item);
+        else this.childNodes.push(item);
+      }
+      if (node.nodeType === 11) node.childNodes = [];
+      return node;
+    },
+    append(...nodes) {
+      for (const n of nodes) {
+        const item = typeof n === 'string' ? makeText(n) : n;
+        if (item) this.insertBefore(item, null);
+      }
+    },
+    prepend(...nodes) {
+      const first = this.childNodes[0] ?? null;
+      for (const n of nodes) {
+        const item = typeof n === 'string' ? makeText(n) : n;
+        if (item) this.insertBefore(item, first);
+      }
+    },
+    before(...nodes) {
+      if (!this.parentNode) return;
+      for (const n of nodes) {
+        const item = typeof n === 'string' ? makeText(n) : n;
+        if (item) this.parentNode.insertBefore(item, this);
+      }
+    },
+    after(...nodes) {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      const ref = idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+      for (const n of nodes) {
+        const item = typeof n === 'string' ? makeText(n) : n;
+        if (item) this.parentNode.insertBefore(item, ref);
+      }
+    },
+    replaceChildren(...nodes) {
+      for (const ch of this.childNodes) ch.parentNode = null;
+      this.childNodes = [];
+      this._text = '';
+      this.append(...nodes);
+    },
+    replaceWith(node) {
+      if (!this.parentNode) return;
+      this.before(node);
+      this.remove();
+    },
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    },
+  };
+  el.classList = makeClassList(el);
+  if (cls) el.className = cls;
+  if (text != null) el._text = String(text);
+  return el;
+}
+
+function makeText(text) {
+  return {
+    nodeType: 3,
+    textContent: String(text),
+    parentNode: null,
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    },
+  };
+}
+
+function makeFragment() {
+  const frag = makeNode('#fragment');
+  frag.nodeType = 11;
+  return frag;
+}
+
+const byElId = new Map();
+const getById = (id) => {
+  if (!byElId.has(id)) {
+    const n = makeNode('div');
+    n.id = id;
+    n._isRoot = true;
+    byElId.set(id, n);
+  }
+  return byElId.get(id);
+};
+
+const body = makeNode('body');
+body._isRoot = true;
+globalThis.document = {
+  body,
+  hidden: false,
+  activeElement: body,
+  getElementById: getById,
+  createElement: (tag) => makeNode(tag),
+  createTextNode: (t) => makeText(t),
+  createDocumentFragment: () => makeFragment(),
+  addEventListener() {},
+};
+globalThis.addEventListener = () => {};
+globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+globalThis.cancelAnimationFrame = () => {};
+globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.innerHeight = 900;
+
+const utilStub = `
+export const $ = (id) => globalThis.document.getElementById(id);
+export const S = { tab: 'chat', lane: 'c', online: true, session: {}, sessions: [], voice: false };
+export const hooks = { chrome() {} };
+export const brand = () => 'seimei';
+export const whoName = (w) => w || 'seimei';
+export const el = (tag, cls, text) => {
+  const n = globalThis.document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+};
+export const svg = () => globalThis.document.createElement('svg');
+export const clock = (t) => '12:00';
+export const dayKey = (t) => String(Math.floor(t / 86400));
+export const dayLabel = (t) => 'Day ' + Math.floor(t / 86400);
+export const fmtPct = (v) => Math.round(v * 100) + '%';
+export const home = (p) => p || '';
+export const humanEffort = (e) => e || '';
+export const humanModel = (m) => m || '';
+export const plural = (n, one, many) => n === 1 ? one : n + ' ' + many;
+export const post = async () => ({});
+export const view = () => {};
+export const snack = () => {};
+export const finePointer = true;
+export const toLogin = () => {};
+export const ICON = { close: '', down: '' };
+export const wearShape = () => {};
+export const say = () => {};
+export const enter = () => {};
+export const leave = () => ({ finished: Promise.resolve() });
+export const reduced = () => true;
+export const flash = () => false;
+`;
+
+const noopStubs = {
+  './util.js': utilStub,
+  './md.js': 'export const md = (t) => String(t || ""); export const mdBlocks = (t) => ({ norm: String(t || ""), blocks: [] });',
+  './chart.js': 'export const drawCharts = () => {}; export const unobserveCharts = () => {};',
+  './tex.js': 'export const drawMaths = () => {};',
+  './agents.js': 'export const openWorker = () => {}; export const openThread = () => {}; export const openDraft = () => {};',
+  './threads.js': 'export const THR = "";',
+  './sheet.js': 'export const sheet = {}; export const showSheet = () => {}; export const closeSheet = () => {};',
+  './tasks.js': 'export const renderTasks = () => {};',
+  './mic.js': 'export const sentDictated = () => {};',
+  './loader.js': 'export const tintLoader = () => {};',
+  './ping.js': 'export const createOffscreenPing = () => ({ position() {}, refreshVisibility() {}, notify() {}, removeNode() {} });',
+};
+
+registerHooks({
+  resolve(spec, ctx, next) {
+    if (Object.hasOwn(noopStubs, spec)) {
+      return { url: `data:text/javascript;charset=utf-8,${encodeURIComponent(noopStubs[spec])}`, shortCircuit: true };
+    }
+    return next(spec, ctx);
+  },
+});
+
+const root = new URL('../../../', import.meta.url);
+const { Renderer } = await import(new URL('web/chat.js', root));
+
+const fails = [];
+const check = (what, want, got) => {
+  if (JSON.stringify(want) !== JSON.stringify(got)) {
+    fails.push(`${what}\n  want ${JSON.stringify(want)}\n  got  ${JSON.stringify(got)}`);
+  }
+};
+
+function makePair(opts = {}) {
+  const chatBox = makeNode('div');
+  chatBox._isRoot = true;
+  const trajBox = makeNode('div');
+  trajBox._isRoot = true;
+  const asks = new Map();
+  const chat = new Renderer(chatBox, null, { asks, compact: true, global: true, ...opts });
+  const traj = new Renderer(trajBox, null, { lane: 't', asks, global: true });
+  const route = (ev) => {
+    if (ev.lane === 't') {
+      traj.add(ev);
+      chat.fold(ev);
+    } else {
+      chat.add(ev);
+    }
+  };
+  const folds = () => chatBox.children.filter((n) => n.classList.contains('fold')).map((n) => ({
+    text: n.querySelector('span')?.textContent ?? '',
+    goto: String(n.dataset.goto ?? ''),
+  }));
+  const msgs = (box = chatBox) => box.children.filter((n) => n.classList.contains('msg')).map((n) => ({
+    id: String(n.dataset.id ?? ''),
+    role: n.classList.contains('user') ? 'user' : 'assistant',
+    text: n.textContent,
+    hasTrace: !!n.querySelector(':scope > .turn-trace'),
+    hasAnchor: !!n.querySelector(':scope > .re'),
+  }));
+  return { chatBox, trajBox, chat, traj, route, folds, msgs };
+}
+
+// 1. Production scenario (events 4570-4638): in-place replaced chat bubble + 5 interleaved trajectory: replies.
+{
+  const events = [
+    { id: 4570, type: 'user', text: 'check deploys', lane: 'c', t: 1700000000 },
+    { id: 4571, type: 'assistant', text: 'Checking...', lane: 'c', re: 4570, turn_id: 4570, t: 1700000001 },
+    { id: 4580, type: 'tool', tool_id: 't1', name: 'Bash', summary: 'status 1', lane: 'c', turn_id: 4570, t: 1700000002 },
+    { id: 4581, type: 'tool_result', tool_id: 't1', text: 'ok', error: false, lane: 'c', turn_id: 4570, t: 1700000003 },
+    { id: 4591, type: 'assistant', text: 'Step 2...', lane: 'c', re: 4570, turn_id: 4570, replaces: 4571, t: 1700000004 },
+    { id: 4602, type: 'assistant', text: 'traj status 1', lane: 't', re: 4570, why: 'your message', turn: 4602, t: 1700000005 },
+    { id: 4610, type: 'update', text: 'reviewing logs', lane: 'c', turn_id: 4570, t: 1700000006 },
+    { id: 4612, type: 'assistant', text: 'Step 3...', lane: 'c', re: 4570, turn_id: 4570, replaces: 4591, t: 1700000007 },
+    { id: 4618, type: 'assistant', text: 'traj status 2', lane: 't', re: 4570, why: 'your message', turn: 4618, t: 1700000008 },
+    { id: 4620, type: 'tool', tool_id: 't2', name: 'Read', summary: 'deploy.log', lane: 'c', turn_id: 4570, t: 1700000009 },
+    { id: 4621, type: 'tool_result', tool_id: 't2', text: 'ok', error: false, lane: 'c', turn_id: 4570, t: 1700000010 },
+    { id: 4623, type: 'assistant', text: 'traj status 3', lane: 't', re: 4570, why: 'your message', turn: 4623, t: 1700000011 },
+    { id: 4629, type: 'assistant', text: 'traj status 4', lane: 't', re: 4570, why: 'your message', turn: 4629, t: 1700000012 },
+    { id: 4635, type: 'assistant', text: 'traj status 5', lane: 't', re: 4570, why: 'your message', turn: 4635, t: 1700000013 },
+    { id: 4638, type: 'assistant', text: 'All deploys healthy.', lane: 'c', re: 4570, turn_id: 4570, replaces: 4612, t: 1700000014 },
+    { id: 4639, type: 'turn_done', lane: 'c', turn_id: 4570, final_id: 4638, re: 4570, steps: 5, tools: 2, interim: 3, thoughts: 1, duration: 14, t: 1700000014 },
+  ];
+  const live = makePair();
+  for (const ev of events) live.route(ev);
+  check('prod scenario: zero fold pills in chat', [], live.folds());
+  check('prod scenario: single user and single assistant bubble', ['4570', '4571'], live.msgs().map((m) => m.id));
+  check('prod scenario: assistant bubble updated in place with trace', true, live.msgs()[1].hasTrace);
+  check('prod scenario: all 5 trajectory replies live in trajectory tab', 5, live.msgs(live.trajBox).length);
+
+  // Replay yields identical result.
+  const replay = makePair();
+  events.forEach(replay.route);
+  check('prod scenario replay: zero fold pills', [], replay.folds());
+  check('prod scenario replay: same messages', live.msgs().map((m) => m.id), replay.msgs().map((m) => m.id));
+}
+
+// 2. Live order where trajectory: replies arrive BEFORE the first lane:"c" reply for ev.re.
+{
+  const p = makePair();
+  p.route({ id: 100, type: 'user', text: 'start build', lane: 'c', t: 1700000100 });
+  p.route({ id: 101, type: 'assistant', text: 'traj 1', lane: 't', re: 100, why: 'your message', turn: 101, t: 1700000101 });
+  check('traj-first: temporary single pill while no chat reply yet', [{ text: 'a reply to you', goto: '101' }], p.folds());
+  p.route({ id: 102, type: 'tool', tool_id: 'b1', name: 'Bash', summary: 'build', lane: 'c', turn_id: 100, t: 1700000102 });
+  p.route({ id: 103, type: 'tool_result', tool_id: 'b1', text: 'ok', error: false, lane: 'c', turn_id: 100, t: 1700000103 });
+  p.route({ id: 104, type: 'assistant', text: 'traj 2', lane: 't', re: 100, why: 'your message', turn: 104, t: 1700000104 });
+  check('traj-first: second traj reply does not stack a second pill', [{ text: 'a reply to you', goto: '101' }], p.folds());
+  p.route({ id: 105, type: 'assistant', text: 'Build green.', lane: 'c', re: 100, turn_id: 100, t: 1700000105 });
+  p.route({ id: 106, type: 'turn_done', lane: 'c', turn_id: 100, final_id: 105, re: 100, steps: 1, tools: 1, duration: 5, t: 1700000105 });
+  check('traj-first: chat reply removes temporary fold pill', [], p.folds());
+  check('traj-first: chat reply has no spurious quote anchor', false, p.msgs()[1].hasAnchor);
+  check('traj-first: both trajectory replies kept in trajectory tab', 2, p.msgs(p.trajBox).length);
+}
+
+// 3. Mixed fold pill (trajectory reply + worker done) keeps worker label and updates goto when chat reply arrives.
+{
+  const p = makePair();
+  p.route({ id: 200, type: 'user', text: 'deploy', lane: 'c', t: 1700000200 });
+  p.route({ id: 201, type: 'assistant', text: 'working', lane: 't', re: 200, why: 'your message', turn: 201, t: 1700000201 });
+  p.route({ id: 202, type: 'worker', event: 'done', name: 'dev', worker: 'w1', text: 'ok', lane: 't', t: 1700000202 });
+  check('mixed fold before chat reply', [{ text: 'dev finished and 1 more', goto: '201' }], p.folds());
+  p.route({ id: 203, type: 'assistant', text: 'Deployed.', lane: 'c', re: 200, turn_id: 200, t: 1700000203 });
+  check('mixed fold strips reply-to-you and points goto at worker', [{ text: 'dev finished', goto: '202' }], p.folds());
+}
+
+// 4. Trajectory-only user turn (zero lane:"c" replies, multiple interleaved trajectory: replies) -> at most one pill.
+{
+  const p = makePair();
+  p.route({ id: 300, type: 'user', text: 'quiet check', lane: 'c', t: 1700000300 });
+  p.route({ id: 301, type: 'assistant', text: 'traj A', lane: 't', re: 300, why: 'your message', turn: 301, t: 1700000301 });
+  p.route({ id: 302, type: 'tool', tool_id: 'q1', name: 'Read', summary: 'a.txt', lane: 'c', turn_id: 300, t: 1700000302 });
+  p.route({ id: 303, type: 'tool_result', tool_id: 'q1', text: 'ok', error: false, lane: 'c', turn_id: 300, t: 1700000303 });
+  p.route({ id: 304, type: 'assistant', text: 'traj B', lane: 't', re: 300, why: 'your message', turn: 304, t: 1700000304 });
+  p.route({ id: 305, type: 'update', text: 'still checking', lane: 'c', turn_id: 300, t: 1700000305 });
+  p.route({ id: 306, type: 'assistant', text: 'traj C', lane: 't', re: 300, why: 'your message', turn: 306, t: 1700000306 });
+  check('trajectory-only turn: at most one fold pill', [{ text: 'a reply to you', goto: '301' }], p.folds());
+  check('trajectory-only turn: all 3 replies in trajectory tab', 3, p.msgs(p.trajBox).length);
+}
+
+// 5. In-place replaces edits and hidden/trace-only events do not split an open fold pill into adjacent duplicates.
+{
+  const p = makePair();
+  p.route({ id: 400, type: 'user', text: 'run task', lane: 'c', t: 1700000400 });
+  p.route({ id: 401, type: 'assistant', text: 'Working...', lane: 'c', re: 400, turn_id: 400, t: 1700000401 });
+  p.route({ id: 402, type: 'worker', event: 'done', name: 'alpha', worker: 'wa', text: 'ok', lane: 't', t: 1700000402 });
+  p.route({ id: 403, type: 'assistant', text: 'Progress...', lane: 'c', re: 400, turn_id: 400, replaces: 401, t: 1700000403 });
+  p.route({ id: 404, type: 'tool', tool_id: 'ts', name: 'mcp__seimei__summon', summary: 'x', lane: 'c', turn_id: 400, t: 1700000404 });
+  p.route({ id: 405, type: 'tool', tool_id: 'tb', name: 'Bash', summary: 'check', lane: 'c', turn_id: 400, t: 1700000405 });
+  p.route({ id: 406, type: 'tool_result', tool_id: 'tb', text: 'ok', error: false, lane: 'c', turn_id: 400, t: 1700000406 });
+  p.route({ id: 407, type: 'voice_end', lane: 'c', t: 1700000407 });
+  p.route({ id: 408, type: 'worker', event: 'replied', name: 'alpha', worker: 'wa', lane: 'c', t: 1700000408 });
+  p.route({ id: 409, type: 'worker', event: 'done', name: 'beta', worker: 'wb', text: 'ok', lane: 't', t: 1700000409 });
+  p.route({ id: 410, type: 'assistant', text: 'Done.', lane: 'c', re: 400, turn_id: 400, replaces: 403, t: 1700000410 });
+  p.route({ id: 411, type: 'turn_done', lane: 'c', turn_id: 400, final_id: 410, re: 400, steps: 3, tools: 1, interim: 2, duration: 10, t: 1700000410 });
+  check('in-place and hidden events keep one merged fold pill', [{ text: 'alpha finished, beta finished', goto: '402' }], p.folds());
+}
+
+// 6. Scrollback page boundary (DocumentFragment) sharing chatRepliedTo and replyFolds suppresses across pages.
+{
+  const chatRepliedTo = new Set();
+  const replyFolds = new Map();
+  const newer = makePair({ chatRepliedTo, replyFolds });
+  // Newer page has chat reply for 500 and traj-only reply for 600.
+  newer.route({ id: 505, type: 'assistant', text: 'Final 500.', lane: 'c', re: 500, turn_id: 500, t: 1700000505 });
+  newer.route({ id: 605, type: 'assistant', text: 'traj 600', lane: 't', re: 600, why: 'your message', turn: 605, t: 1700000605 });
+  check('scrollback newer: temporary pill for 600 before older page loads', [{ text: 'a reply to you', goto: '605' }], newer.folds());
+
+  const frag = makeFragment();
+  const page = new Renderer(frag, null, { compact: true, chatRepliedTo, replyFolds, global: true });
+  // Older page has traj reply for 500 (suppressed because newer saw chat reply 505) and chat reply for 600 (clears newer's pill).
+  page.fold({ id: 501, type: 'assistant', text: 'traj 500', lane: 't', re: 500, why: 'your message', turn: 501, t: 1700000501 });
+  page.add({ id: 601, type: 'assistant', text: 'Chat 600.', lane: 'c', re: 600, turn_id: 600, t: 1700000601 });
+  check('scrollback older: zero fold pills on older page', [], frag.children.filter((n) => n.classList.contains('fold')));
+  check('scrollback newer: stale pill for 600 removed when older page loads chat reply', [], newer.folds());
+}
+
+// 7. Trajectory reply before an interleaved Alongside Q&A still clears when the main chat reply arrives, keeping its quote anchor.
+{
+  const p = makePair();
+  p.route({ id: 700, type: 'user', text: 'main task', lane: 'c', t: 1700000700 });
+  p.route({ id: 701, type: 'assistant', text: 'working', lane: 't', re: 700, why: 'your message', turn: 701, t: 1700000701 });
+  p.route({ id: 702, type: 'user', text: 'quick q', lane: 'c', parallel: true, t: 1700000702 });
+  p.route({ id: 703, type: 'assistant', text: 'quick a', lane: 'c', re: 702, quick: true, turn_id: 702, t: 1700000703 });
+  p.route({ id: 704, type: 'assistant', text: 'Main done.', lane: 'c', re: 700, turn_id: 700, t: 1700000704 });
+  check('interleaved parallel: temporary fold pill cleared even after fold closed', [], p.folds());
+  check('interleaved parallel: main reply keeps quote anchor because parallel msg intervened', true, p.msgs().at(-1).hasAnchor);
+}
+
+if (fails.length) {
+  console.log(fails.join('\n'));
+  console.log(`chat_fold: ${fails.length} failed`);
+  process.exit(1);
+}
+console.log('chat_fold: all checks passed');

@@ -1104,6 +1104,65 @@ mod tests {
         assert!(r4.get("replaces").is_none(), "new user request must start a fresh bubble: {r4}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn trajectory_updates_during_user_turn_keep_re_and_preserve_chat_replaces_chain() {
+        let (dir, events, mut t) = test_turns("");
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+        });
+
+        let u1 = events.add(json!({"type": "user", "text": "check status", "lane": "c"}))["id"].as_i64().unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver {
+                text: "check status".into(),
+                images: vec![],
+                src: Some(super::Source::User(u1)),
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("Checking...".into())).unwrap();
+        ev_tx.send(super::Ev::Reply("trajectory: intermediate note 1".into())).unwrap();
+        ev_tx.send(super::Ev::Reply("Still checking...".into())).unwrap();
+        ev_tx.send(super::Ev::Reply("trajectory: intermediate note 2".into())).unwrap();
+        ev_tx.send(super::Ev::Reply("All clear.".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        handle.await.unwrap();
+
+        let evs = events.after(0);
+        let chat_replies: Vec<_> = evs.iter().filter(|e| e["type"] == "assistant" && e["lane"] == "c").collect();
+        let traj_replies: Vec<_> = evs.iter().filter(|e| e["type"] == "assistant" && e["lane"] == "t").collect();
+
+        assert_eq!(chat_replies.len(), 3);
+        assert_eq!(chat_replies[0]["re"], json!(u1));
+        assert!(chat_replies[0].get("replaces").is_none());
+        assert_eq!(chat_replies[1]["re"], json!(u1));
+        assert_eq!(chat_replies[1]["replaces"], chat_replies[0]["id"]);
+        assert_eq!(chat_replies[2]["re"], json!(u1));
+        assert_eq!(chat_replies[2]["replaces"], chat_replies[1]["id"]);
+
+        assert_eq!(traj_replies.len(), 2);
+        for tr in &traj_replies {
+            assert_eq!(tr["re"], json!(u1));
+            assert_eq!(tr["why"], json!("your message"));
+            assert!(tr.get("replaces").is_none());
+        }
+
+        let done = evs.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == json!(u1)).expect("turn_done");
+        assert_eq!(done["final_id"], chat_replies[2]["id"]);
+        assert_eq!(done["interim"], json!(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Lowercase, one space between words.

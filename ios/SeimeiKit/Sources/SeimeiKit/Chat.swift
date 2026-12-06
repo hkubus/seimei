@@ -866,9 +866,20 @@ public final class ChatLog {
     private let calendar: Calendar
     private let compactTurns: Bool
 
+    private struct FoldState {
+        var key: String
+        var goto: String
+        var otherGoto: String? = nil
+        var reports: [String] = []
+        var notes: [String] = []
+        var replyRes: Set<Int64> = []
+    }
+
     private var foldIndex: Int?
-    private var reports: [String] = []
-    private var notesSeen: [String] = []
+    private var foldStates: [String: FoldState] = [:]
+    private var chatRepliedTo: Set<Int64> = []
+    private var replyFoldKey: [Int64: String] = [:]
+    private var betweenFoldKey: String?
     private var lastUser: Int64 = 0
     private var between = false
     private var turn: Int64 = 0
@@ -943,7 +954,8 @@ public final class ChatLog {
     }
 
     @discardableResult
-    private func put(_ item: ChatItem) -> Int {
+    private func put(_ item: ChatItem, keepFold: Bool = false) -> Int {
+        if !keepFold { foldIndex = nil }
         items.append(item)
         lastSaid = nil
         card = nil
@@ -1001,11 +1013,54 @@ public final class ChatLog {
         items[index] = .worker(key: k, event: ev, name: name, worker: w, text: txt, model: m, cwd: cwd, effort: eff, settled: word)
     }
 
+    private func foldText(for state: FoldState) -> String {
+        let all = state.reports + state.notes
+        let shown = Array(all.prefix(max(1, min(3, state.reports.count))))
+        let rest = all.count - shown.count
+        let suffix = rest > 0 ? "\(shown.count > 1 ? "," : "") and \(rest) more" : ""
+        return shown.joined(separator: ", ") + suffix
+    }
+
+    /// Records a chat-lane reply for a user turn and removes any "a reply to you" fold pill already emitted for it.
+    private func markChatReplied(_ re: Int64) {
+        guard lane == "c", re > 0 else { return }
+        chatRepliedTo.insert(re)
+        guard let fKey = replyFoldKey.removeValue(forKey: re),
+              var state = foldStates[fKey] else { return }
+        state.replyRes.remove(re)
+        if state.replyRes.isEmpty {
+            state.notes.removeAll { $0 == "a reply to you" }
+            if let other = state.otherGoto {
+                state.goto = other
+            }
+        }
+        if state.reports.isEmpty && state.notes.isEmpty {
+            foldStates.removeValue(forKey: fKey)
+            let snap = snapshotIndexKeys()
+            items.removeAll { $0.id == fKey }
+            reindex(snap)
+            if betweenFoldKey == fKey {
+                between = false
+                betweenFoldKey = nil
+            }
+        } else {
+            foldStates[fKey] = state
+            if let idx = items.firstIndex(where: { $0.id == fKey }) {
+                items[idx] = .fold(key: fKey, text: foldText(for: state), goto: state.goto)
+            }
+        }
+    }
+
     /// Trajectory events folded into a single summary line in the chat lane.
     public func fold(_ ev: [String: Any]) {
         let type = jsonStr(ev, "type")
         if type == "tool_result" || type == "approval_done" { return }
         if let (_, done) = card, done > 0, jsonDouble(ev, "t") - done <= ChatLog.afterCardSeconds { return }
+        let replyRe: Int64 = (type == "assistant") ? jsonInt64(ev, "re") : 0
+        if replyRe > 0 {
+            if chatRepliedTo.contains(replyRe) { return }
+            if let existingKey = replyFoldKey[replyRe], foldStates[existingKey] != nil { return }
+        }
         let label: String
         switch type {
         case "worker":
@@ -1017,7 +1072,7 @@ public final class ChatLog {
         case "rate_limit":
             label = limitText(ev)
         case "assistant":
-            label = jsonInt64(ev, "re") > 0 ? "a reply to you" : ""
+            label = replyRe > 0 ? "a reply to you" : ""
         default:
             label = ""
         }
@@ -1025,26 +1080,31 @@ public final class ChatLog {
         daily(jsonDouble(ev, "t"))
         let key = keyOf(ev)
         if foldIndex == nil {
-            reports.removeAll()
-            notesSeen.removeAll()
-            foldIndex = put(.fold(key: "f\(key)", text: "", goto: key))
+            let fKey = "f\(key)"
+            foldIndex = put(.fold(key: fKey, text: "", goto: key), keepFold: true)
+            foldStates[fKey] = FoldState(key: fKey, goto: key)
             activityIndex = nil
+            betweenFoldKey = between ? nil : fKey
             between = true
+        }
+        guard let idx = foldIndex, idx < items.count,
+              case .fold(let fKey, _, _) = items[idx],
+              var state = foldStates[fKey] else { return }
+        if replyRe > 0 {
+            state.replyRes.insert(replyRe)
+            replyFoldKey[replyRe] = fKey
+        } else if !label.isEmpty && state.otherGoto == nil {
+            state.otherGoto = key
         }
         if !label.isEmpty {
             if type == "worker" {
-                if !reports.contains(label) { reports.append(label) }
+                if !state.reports.contains(label) { state.reports.append(label) }
             } else {
-                if !notesSeen.contains(label) { notesSeen.append(label) }
+                if !state.notes.contains(label) { state.notes.append(label) }
             }
         }
-        let all = reports + notesSeen
-        let shown = Array(all.prefix(max(1, min(3, reports.count))))
-        let rest = all.count - shown.count
-        let suffix = rest > 0 ? "\(shown.count > 1 ? "," : "") and \(rest) more" : ""
-        if let idx = foldIndex, case .fold(let k, _, let goto) = items[idx] {
-            items[idx] = .fold(key: k, text: shown.joined(separator: ", ") + suffix, goto: goto)
-        }
+        foldStates[fKey] = state
+        items[idx] = .fold(key: fKey, text: foldText(for: state), goto: state.goto)
     }
 
     public func add(_ ev: [String: Any]) {
@@ -1131,18 +1191,6 @@ public final class ChatLog {
             return
         }
 
-        if type != "tool_result" { foldIndex = nil }
-        daily(t)
-
-        let turnId = jsonInt64(ev, "turn")
-        if lane == "t" && turnId > 0 && turnId != turn && type != "tool_result" {
-            turn = turnId
-            activityIndex = nil
-            addTrig(key: "g\(key)", why: jsonStr(ev, "why"))
-        } else if lane == "t" && turnId == 0 {
-            turn = 0
-        }
-
         let fId = jsonInt64(ev, "from")
         let evTurnId = jsonInt64(ev, "turn_id")
         let evWatchId = jsonStr(ev, "watch_id")
@@ -1165,6 +1213,22 @@ public final class ChatLog {
             }
             return resolveRootMsgId(replaces) != nil
         }()
+        let hidden = type == "tool_result"
+            || (type == "tool" && (jsonStr(ev, "name") == "mcp__seimei__summon" || jsonStr(ev, "name") == "AskUserQuestion"))
+            || ((type == "update" || type == "reasoning") && jsonStr(ev, "text").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            || type == "voice_end" || type == "voice_summary"
+            || (type == "worker" && (jsonStr(ev, "event") == "replied" || jsonStr(ev, "event") == "settled"))
+        if !willReplaceInPlace && !hidden { daily(t) }
+
+        let turnId = jsonInt64(ev, "turn")
+        if lane == "t" && turnId > 0 && turnId != turn && type != "tool_result" {
+            turn = turnId
+            activityIndex = nil
+            addTrig(key: "g\(key)", why: jsonStr(ev, "why"))
+        } else if lane == "t" && turnId == 0 {
+            turn = 0
+        }
+
         if lane == "c" && fId > 0 && type != "tool_result" && type != "user" {
             if seenFrom[fId] == nil && !willReplaceInPlace {
                 activityIndex = nil
@@ -1205,7 +1269,7 @@ public final class ChatLog {
                 items[idx] = .activity(key: k, steps: steps + [step])
                 tools[call.id] = idx
             } else {
-                let idx = put(.activity(key: key, steps: [step]))
+                let idx = put(.activity(key: key, steps: [step]), keepFold: compactTurns)
                 if evTurnId > 0 {
                     itemTurnId[key] = evTurnId
                     liveActivityByTurn[evTurnId] = idx
@@ -1251,7 +1315,7 @@ public final class ChatLog {
             if let idx = existingIdx, case .activity(let k, let steps) = items[idx] {
                 items[idx] = .activity(key: k, steps: steps + [step])
             } else {
-                let idx = put(.activity(key: key, steps: [step]))
+                let idx = put(.activity(key: key, steps: [step]), keepFold: compactTurns)
                 if evTurnId > 0 {
                     itemTurnId[key] = evTurnId
                     liveActivityByTurn[evTurnId] = idx
@@ -1281,6 +1345,10 @@ public final class ChatLog {
             let text = jsonStr(ev, "text")
             if id > 0 { said[id] = text }
             let re = jsonInt64(ev, "re")
+            if type == "assistant" {
+                if re > 0 { markChatReplied(re) }
+                if fId == 0 && evTurnId > 0 { markChatReplied(evTurnId) }
+            }
             if type == "assistant" && !isQuick && re > 0, let hKey = handoffNoteKey.removeValue(forKey: re) {
                 let snap = snapshotIndexKeys()
                 items.removeAll { $0.id == hKey }
@@ -1389,12 +1457,15 @@ public final class ChatLog {
             if type == "user" {
                 if isParallel {
                     between = true
+                    betweenFoldKey = nil
                 } else {
                     lastUser = id
                     between = false
+                    betweenFoldKey = nil
                 }
             } else if anchor != nil && !isQuick {
                 between = false
+                betweenFoldKey = nil
             }
             let isVoice = (ev["voice"] as? Bool) ?? false
             if type == "user" && isVoice { spoken.insert(id) }
@@ -1433,7 +1504,10 @@ public final class ChatLog {
             return
         }
 
-        if jsonStr(ev, "lane") != "c" { between = true }
+        if jsonStr(ev, "lane") != "c" {
+            between = true
+            betweenFoldKey = nil
+        }
 
         switch type {
         case "system":

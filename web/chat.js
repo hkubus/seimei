@@ -1199,7 +1199,7 @@ function watchTrigText(baseWhy, updatedAt, count) {
 }
 
 export class Renderer {
-  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, pendingDone = null, watchMessages = null, newerWatches = null, replacedIds = null, newerReplaces = null, global = false, onRowEvent = null, onRowRemoved = null } = {}) {
+  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, pendingDone = null, watchMessages = null, newerWatches = null, replacedIds = null, newerReplaces = null, chatRepliedTo = null, replyFolds = null, global = false, onRowEvent = null, onRowRemoved = null } = {}) {
     this.target = target;
     this.before = before;
     this.lane = lane;
@@ -1213,6 +1213,8 @@ export class Renderer {
     this.newerWatches = newerWatches;
     this.replacedIds = replacedIds || new Map();
     this.newerReplaces = newerReplaces;
+    this.chatRepliedTo = chatRepliedTo || new Set();
+    this.replyFolds = replyFolds || new Map();
     this.watchByMsgId = new Map();
     this.turnWatchId = new Map();
     this.turnWhy = new Map();
@@ -1232,6 +1234,7 @@ export class Renderer {
     this.asks = asks;
     // Chat: the open fold line, the last message of the user's, and whether something sits after it.
     this.folded = null;
+    this.betweenFold = null;
     this.lastUser = null;
     this.between = false;
     // Trajectory: the dispatcher turn being drawn.
@@ -1690,7 +1693,8 @@ export class Renderer {
     this.onRowEvent?.({ node: finalItem.node, id: finalItem.ev?.id ?? finalItem.node.dataset?.id, kind: 'finished' });
   }
 
-  put(node) {
+  put(node, { keepFold = false } = {}) {
+    if (!keepFold) this.folded = null;
     // The last thing drawn, when it is an approval card (add sets it after this)
     this.card = null;
     if (this.cur && !node.dataset.id) node.dataset.id = this.cur;
@@ -1718,32 +1722,80 @@ export class Renderer {
     }
   }
 
+  renderFold(f) {
+    const all = [...f.reports, ...f.notes];
+    const shown = all.slice(0, Math.max(1, Math.min(3, f.reports.length)));
+    const what = shown.join(', ') + (all.length > shown.length ? `${shown.length > 1 ? ',' : ''} and ${all.length - shown.length} more` : '');
+    f.node.replaceChildren(el('span', null, what), el('b', null, 'Trajectory'));
+  }
+
+  // Record a chat reply for a user turn and drop any "a reply to you" fold pill already emitted for it.
+  markChatReplied(re) {
+    if (this.lane !== 'c' || re == null || re === 0) return;
+    const key = String(re);
+    this.chatRepliedTo.add(key);
+    capSet(this.chatRepliedTo, 512);
+    const f = this.replyFolds.get(key);
+    if (!f) return;
+    this.replyFolds.delete(key);
+    f.replyRes.delete(key);
+    if (f.replyRes.size === 0) {
+      const idx = f.notes.indexOf('a reply to you');
+      if (idx >= 0) f.notes.splice(idx, 1);
+      if (f.otherGoto != null) f.node.dataset.goto = f.otherGoto;
+    }
+    if (f.reports.length === 0 && f.notes.length === 0) {
+      this.onRowRemoved?.(f.node);
+      f.node.remove();
+      if (this.folded === f) this.folded = null;
+      if (this.betweenFold === f) {
+        this.between = false;
+        this.betweenFold = null;
+      }
+    } else if (f.node.parentNode) {
+      this.renderFold(f);
+    }
+  }
+
   // An event of the trajectory, seen from the chat: one line per run, naming what happened.
   // A run with nothing to name (seimei handling the user's sessions on its own, say) leaves no line: the trajectory has it.
   fold(ev) {
     if (ev.type === 'tool_result' || ev.type === 'approval_done') return;
     if (this.card?.done && (ev.t || 0) - this.card.done <= AFTER_CARD) return;
+    const replyRe = ev.type === 'assistant' && ev.re != null && ev.re !== 0 ? String(ev.re) : null;
+    if (replyRe) {
+      // Skip trajectory-lane replies for a user turn that already has a chat reply or a fold pill.
+      if (this.chatRepliedTo.has(replyRe)) return;
+      const existing = this.replyFolds.get(replyRe);
+      if (existing && existing.node.parentNode) return;
+      if (existing) this.replyFolds.delete(replyRe);
+    }
     const l = foldLabel(ev);
-    if (!l && !this.folded?.node.isConnected) return;
+    if (!l && !this.folded?.node.parentNode) return;
     this.cur = ev.id;
     this.daily(ev);
-    if (!this.folded?.node.isConnected) {
-      const node = this.put(el('button', 'fold sl'));
+    if (!this.folded?.node.parentNode) {
+      const node = this.put(el('button', 'fold sl'), { keepFold: true });
       node.type = 'button';
       node.dataset.goto = ev.id;
       node.dataset.lane = 't';
-      this.folded = { node, reports: [], notes: [] };
+      this.folded = { node, reports: [], notes: [], replyRes: new Set(), otherGoto: null };
       this.activity = null;
+      this.betweenFold = this.between ? null : this.folded;
       this.between = true;
     }
     // Shikigami reports are named first; notes only when nothing else happened.
     const f = this.folded;
+    if (replyRe) {
+      f.replyRes.add(replyRe);
+      this.replyFolds.set(replyRe, f);
+      capMap(this.replyFolds, 256);
+    } else if (l && f.otherGoto == null) {
+      f.otherGoto = ev.id;
+    }
     const list = ev.type === 'worker' ? f.reports : f.notes;
     if (l && !list.includes(l)) list.push(l);
-    const all = [...f.reports, ...f.notes];
-    const shown = all.slice(0, Math.max(1, Math.min(3, f.reports.length)));
-    const what = shown.join(', ') + (all.length > shown.length ? `${shown.length > 1 ? ',' : ''} and ${all.length - shown.length} more` : '');
-    f.node.replaceChildren(el('span', null, what), el('b', null, 'Trajectory'));
+    this.renderFold(f);
   }
 
   note(ev) {
@@ -1862,8 +1914,17 @@ export class Renderer {
         capMap(this.turnWhy, 256);
       }
     }
-    if (ev.type !== 'tool_result') this.folded = null;
-    this.daily(ev);
+    // The part of an event turn that came to the chat (a picture, a reply for the user) says what started it once per turn.
+    const willReplaceInPlace = ev.type === 'assistant' && this.compact && ev.replaces != null && (
+      (ev.watch_id && !!this.findWatchEntry(ev.watch_id, ev.replaces))
+      || !!this.findReplacedEntry(ev.replaces)
+    );
+    const hidden = ev.type === 'tool_result'
+      || (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion'))
+      || ((ev.type === 'update' || ev.type === 'reasoning') && !(ev.text || '').trim())
+      || ev.type === 'voice_end' || ev.type === 'voice_summary'
+      || (ev.type === 'worker' && (ev.event === 'replied' || ev.event === 'settled'));
+    if (!willReplaceInPlace && !hidden) this.daily(ev);
     // Each dispatcher turn in the trajectory opens with what started it.
     if (this.lane === 't' && ev.turn && ev.turn !== this.turn && ev.type !== 'tool_result') {
       this.turn = ev.turn;
@@ -1871,11 +1932,6 @@ export class Renderer {
       this.activity = null;
       this.trig(ev);
     } else if (this.lane === 't' && !ev.turn) this.turn = null;
-    // The part of an event turn that came to the chat (a picture, a reply for the user) says what started it once per turn.
-    const willReplaceInPlace = ev.type === 'assistant' && this.compact && ev.replaces != null && (
-      (ev.watch_id && !!this.findWatchEntry(ev.watch_id, ev.replaces))
-      || !!this.findReplacedEntry(ev.replaces)
-    );
     if (this.lane === 'c' && ev.from && ev.type !== 'tool_result' && ev.type !== 'user') {
       if (!this.seenFrom.has(ev.from) && !willReplaceInPlace) {
         this.activity?.finish();
@@ -1898,7 +1954,7 @@ export class Renderer {
       if (!act) {
         act = new Activity();
         act.turnId = tid;
-        this.put(act.node);
+        this.put(act.node, { keepFold: this.compact });
         if (tid != null) {
           this.liveActivities.set(tid, act);
           capMap(this.liveActivities, 64);
@@ -1925,7 +1981,7 @@ export class Renderer {
       if (!act) {
         act = new Activity();
         act.turnId = tid;
-        this.put(act.node);
+        this.put(act.node, { keepFold: this.compact });
         if (tid != null) {
           this.liveActivities.set(tid, act);
           capMap(this.liveActivities, 64);
@@ -1946,6 +2002,10 @@ export class Renderer {
     // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
     if (ev.type === 'voice') ev = { ...ev, type: ev.who === 'user' ? 'user' : 'assistant', voice: true };
     if (ev.type === 'user' || ev.type === 'assistant') {
+      if (ev.type === 'assistant') {
+        if (ev.re != null && ev.re !== 0) this.markChatReplied(ev.re);
+        if (!ev.from && ev.turn_id != null && ev.turn_id !== 0) this.markChatReplied(ev.turn_id);
+      }
       if (ev.type === 'user' && this.compact && !ev.parallel) {
         this.finishLegacy();
         this.legacy = { userId: ev.id, items: [], broken: false };
@@ -2097,9 +2157,11 @@ export class Renderer {
       if (ev.type === 'user') {
         if (ev.parallel) {
           this.between = true;
+          this.betweenFold = null;
         } else {
           this.lastUser = ev.id;
           this.between = false;
+          this.betweenFold = null;
         }
       } else if (ev.quick) {
         if (ev.re != null) node.dataset.re = String(ev.re);
@@ -2113,6 +2175,7 @@ export class Renderer {
         // re_pin: seimei named the message (re:), so the chip shows even right after it.
         this.insertHeader(node, anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
         this.between = false;
+        this.betweenFold = null;
       }
       if (this.global && ev.type === 'assistant') replyable(node, ev, ev.text || '');
       if (this.lane === 't' && ev.type === 'assistant') {
@@ -2127,7 +2190,10 @@ export class Renderer {
       return;
     }
     // What the turn itself shows (lane c: a summoned card, a picture) does not come between.
-    if (ev.lane !== 'c') this.between = true;
+    if (ev.lane !== 'c') {
+      this.between = true;
+      this.betweenFold = null;
+    }
     if (ev.type === 'system') {
       if (this.legacy && (ev.level === 'error' || ev.text === 'Stopped')) this.legacy.broken = true;
       this.note(ev);
@@ -2167,6 +2233,8 @@ const completedTurns = new Map();
 const pendingDoneTurns = new Map();
 const watchMessages = new Map();
 const replacedMessages = new Map();
+const chatRepliedTo = new Set();
+const replyFolds = new Map();
 // Only non-null while processing a live event so history replay and scrollback never ping.
 let liveRowEvents = null;
 export const main = new Renderer(thread, null, {
@@ -2176,6 +2244,8 @@ export const main = new Renderer(thread, null, {
   pendingDone: pendingDoneTurns,
   watchMessages,
   replacedIds: replacedMessages,
+  chatRepliedTo,
+  replyFolds,
   global: true,
   onRowEvent: (info) => { if (liveRowEvents) liveRowEvents.push(info); },
   onRowRemoved: (node) => offscreenPing.removeNode(node),
@@ -2639,7 +2709,7 @@ async function loadOlder(limit = 200) {
     const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
     const frag = document.createDocumentFragment();
     const fragT = document.createDocumentFragment();
-    const page = new Renderer(frag, null, { asks, compact: true, completed: completedTurns, pendingDone: pendingDoneTurns, newerWatches: watchMessages, newerReplaces: replacedMessages, global: true });
+    const page = new Renderer(frag, null, { asks, compact: true, completed: completedTurns, pendingDone: pendingDoneTurns, newerWatches: watchMessages, newerReplaces: replacedMessages, chatRepliedTo, replyFolds, global: true });
     const pageT = new Renderer(fragT, null, { lane: 't', asks, global: true });
     batching = true;
     try {
