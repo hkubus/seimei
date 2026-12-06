@@ -1088,6 +1088,21 @@ mark { background: color-mix(in srgb, var(--primary) 30%, transparent); color: i
 .archbar svg { flex: none; color: var(--text-3); }
 .archbar span { flex: 1; }
 .archbar button { flex: none; min-height: 40px; padding: 0 12px; border: 0; border-radius: 20px; background: none; color: var(--primary); font: 500 14px var(--sans); white-space: nowrap; }
+.diffbar { flex: none; width: calc(100% - 32px); max-width: 720px; margin: 0 auto 6px; border-radius: 14px; background: var(--container); color: var(--text-2); font-size: 13px; }
+.diffbar[hidden] { display: none; }
+.diffsum { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; cursor: pointer; list-style: none; user-select: none; }
+.diffsum::-webkit-details-marker { display: none; }
+.diff-branch { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 12px; }
+.diff-files { color: var(--text-2); font-weight: 500; }
+.diff-add { color: var(--ok); font-weight: 500; }
+.diff-del { color: var(--error); font-weight: 500; }
+.diff-ui { margin-left: auto; padding: 1px 8px; border-radius: 999px; background: var(--primary-container); color: var(--primary); font-size: 11.5px; font-weight: 600; }
+.diff-list { max-height: 220px; overflow-y: auto; padding: 4px 12px 10px; border-top: 1px solid color-mix(in srgb, var(--outline) 25%, transparent); display: flex; flex-direction: column; gap: 4px; }
+.diff-row { display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 1.35; }
+.diff-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.diff-tag { flex: none; padding: 0 5px; border-radius: 6px; background: var(--primary-container); color: var(--primary); font-size: 10.5px; font-weight: 600; }
+.diff-stat { flex: none; white-space: nowrap; color: var(--text-3); }
+.diff-more { color: var(--text-3); font-size: 12px; padding-top: 2px; }
 .dbtn.tonal { background: var(--container-high); color: var(--text); }
 .mwho { padding: 0 8px 10px; color: var(--text-3); font-size: 14px; }
 .mopt { display: flex; gap: 16px; align-items: flex-start; width: 100%; padding: 12px 8px; border: 0; border-radius: 14px; background: none; color: var(--text); text-align: left; font-size: 16px; }

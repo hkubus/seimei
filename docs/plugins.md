@@ -394,7 +394,7 @@ Copy the MCP URL from T3 Code's Settings under Sharing & access, and issue a sco
 
 - `t3_projects` lists registered projects, `t3_threads` lists or searches threads, and `t3_models` lists available providers and models.
 - `t3_launch` starts a new coding thread in a project or a scratch folder, optionally in a new git worktree.
-- `t3_read` reads recent messages or activity, `t3_send` sends or steers a follow-up, `t3_interrupt` stops a running turn, `t3_settle` settles or unsettles a finished thread, and `t3_pending` lists, reads or responds to pending user questions.
+- `t3_read` reads recent messages or activity (with optional `include_diff`), `t3_diff` returns a compact diff stat and `ui_files_changed` review summary, `t3_send` sends or steers a follow-up, `t3_interrupt` stops a running turn, `t3_settle` settles or unsettles a finished thread, and `t3_pending` lists, reads or responds to pending user questions.
 
 Responding to a pending question with `t3_pending` asks the user with a card first. Thread content comes from agents and repositories and is marked untrusted.
 

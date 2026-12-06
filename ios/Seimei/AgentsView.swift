@@ -812,6 +812,7 @@ struct SessionDetailView: View {
     @State private var attachedFiles: [(name: String, data: Data)] = []
     @State private var pinState = BottomPinState(pinned: true)
     @State private var settleTask: Task<Void, Never>?
+    @State private var diffExpanded = false
 
     private var session: SessionInfo? { model.session(pid: pid) }
 
@@ -827,6 +828,10 @@ struct SessionDetailView: View {
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(t.container, in: RoundedRectangle(cornerRadius: 14))
+                    }
+
+                    if let diff = model.detailDiff, diff.totalFiles > 0 {
+                        diffSummaryCard(diff)
                     }
 
                     if model.detailLoading && model.detailItems.isEmpty {
@@ -968,5 +973,91 @@ struct SessionDetailView: View {
         .onDisappear {
             model.closeDetail(id: "\(pid)")
         }
+    }
+
+    @ViewBuilder
+    private func diffSummaryCard(_ diff: SessionDiffSummary) -> some View {
+        let uiSet = Set(diff.uiFilesChanged)
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(Motion.snappy) { diffExpanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    if let br = diff.branch {
+                        Text(br)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(t.text)
+                            .lineLimit(1)
+                    }
+                    Text("\(diff.totalFiles) \(diff.totalFiles == 1 ? "file" : "files")")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(t.text2)
+                    Text("+\(diff.totalAdditions)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(t.ok)
+                    Text("-\(diff.totalDeletions)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(t.error)
+                    Spacer(minLength: 4)
+                    if diff.totalUIFiles > 0 {
+                        Text("\(diff.totalUIFiles) UI")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(t.primary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(t.primaryContainer, in: Capsule())
+                    }
+                    Image(systemName: diffExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(t.text3)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if diffExpanded {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(diff.files) { f in
+                        HStack(spacing: 6) {
+                            Text(f.path)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(t.text)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            if uiSet.contains(f.path) {
+                                Text("UI")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(t.primary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(t.primaryContainer, in: Capsule())
+                            }
+                            if f.binary {
+                                Text("binary")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(t.text3)
+                            } else {
+                                Text("+\(f.additions)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(t.ok)
+                                Text("-\(f.deletions)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(t.error)
+                            }
+                        }
+                    }
+                    if diff.truncatedFiles > 0 {
+                        Text("+\(diff.truncatedFiles) more \(diff.truncatedFiles == 1 ? "file" : "files")")
+                            .font(.caption2)
+                            .foregroundStyle(t.text3)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(t.container, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }

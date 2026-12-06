@@ -312,6 +312,68 @@ public struct SessionInfo: Identifiable, Equatable, Hashable, Sendable {
     }
 }
 
+/// One changed file in a compact session diff summary.
+public struct SessionDiffFile: Equatable, Hashable, Sendable, Identifiable {
+    public let path: String
+    public let kind: String?
+    public let additions: Int
+    public let deletions: Int
+    public let binary: Bool
+
+    public var id: String { path }
+
+    public init(path: String, kind: String? = nil, additions: Int, deletions: Int, binary: Bool = false) {
+        self.path = path
+        self.kind = kind
+        self.additions = additions
+        self.deletions = deletions
+        self.binary = binary
+    }
+
+    public init?(json: [String: Any]) {
+        let p = jsonStr(json, "path")
+        guard !p.isEmpty else { return nil }
+        self.path = p
+        let k = jsonStr(json, "kind")
+        self.kind = k.isEmpty ? nil : k
+        self.additions = Int(jsonInt64(json, "additions"))
+        self.deletions = Int(jsonInt64(json, "deletions"))
+        self.binary = (json["binary"] as? Bool) ?? false
+    }
+}
+
+/// Compact diff stat and UI-file summary attached to a T3 Code session page.
+public struct SessionDiffSummary: Equatable, Hashable, Sendable {
+    public let branch: String?
+    public let source: String
+    public let totalFiles: Int
+    public let totalAdditions: Int
+    public let totalDeletions: Int
+    public let files: [SessionDiffFile]
+    public let truncatedFiles: Int
+    public let uiFilesChanged: [String]
+    public let uiFilesTruncated: Int
+
+    public var totalUIFiles: Int { uiFilesChanged.count + uiFilesTruncated }
+
+    public init?(json: [String: Any]) {
+        let total = Int(jsonInt64(json, "total_files"))
+        let br = jsonStr(json, "branch")
+        guard total > 0 || !br.isEmpty else { return nil }
+        self.branch = br.isEmpty ? nil : br
+        let src = jsonStr(json, "source")
+        self.source = src.isEmpty ? "checkpoint" : src
+        self.totalFiles = total
+        self.totalAdditions = Int(jsonInt64(json, "total_additions"))
+        self.totalDeletions = Int(jsonInt64(json, "total_deletions"))
+        let rawFiles = (json["files"] as? [[String: Any]]) ?? []
+        self.files = rawFiles.compactMap(SessionDiffFile.init(json:))
+        self.truncatedFiles = Int(jsonInt64(json, "truncated_files"))
+        self.uiFilesChanged = (json["ui_files_changed"] as? [String]) ?? []
+        self.uiFilesTruncated = Int(jsonInt64(json, "ui_files_truncated"))
+    }
+}
+
 /// Summary of a side thread from `api/threads` or SSE `threads`.
 public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
     public let id: String

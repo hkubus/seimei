@@ -750,4 +750,33 @@ final class ChatTests: XCTestCase {
         log.add(["id": 14, "type": "turn_done", "lane": "c", "turn_id": 10, "final_id": 13, "steps": 1, "duration": 6.0, "t": 3006.5])
         XCTAssertEqual(log.drainUpdates(), [ChatRowUpdate(key: "e13", kind: .finished)])
     }
+
+    func testSessionDiffSummaryDecodesStatsUIFilesAndTruncation() {
+        XCTAssertNil(SessionDiffSummary(json: [:]))
+        let payload: [String: Any] = [
+            "branch": "feat/review-summary",
+            "source": "checkpoint",
+            "total_files": 4,
+            "total_additions": 92,
+            "total_deletions": 11,
+            "truncated_files": 2,
+            "ui_files_changed": ["web/agents.js", "ios/Seimei/AgentsView.swift"],
+            "ui_files_truncated": 1,
+            "files": [
+                ["path": "web/agents.js", "kind": "modified", "additions": 30, "deletions": 5, "binary": false],
+                ["path": "web/icon.png", "kind": "added", "additions": 0, "deletions": 0, "binary": true],
+            ],
+        ]
+        let diff = SessionDiffSummary(json: payload)
+        XCTAssertNotNil(diff)
+        XCTAssertEqual(diff?.branch, "feat/review-summary")
+        XCTAssertEqual(diff?.totalFiles, 4)
+        XCTAssertEqual(diff?.totalAdditions, 92)
+        XCTAssertEqual(diff?.totalDeletions, 11)
+        XCTAssertEqual(diff?.truncatedFiles, 2)
+        XCTAssertEqual(diff?.totalUIFiles, 3)
+        XCTAssertEqual(diff?.files.count, 2)
+        XCTAssertEqual(diff?.files.first?.additions, 30)
+        XCTAssertEqual(diff?.files.last?.binary, true)
+    }
 }
