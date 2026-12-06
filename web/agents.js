@@ -1629,6 +1629,7 @@ export async function refreshPage(after = null) {
 }
 
 export const openWorker = (id) => openPage('worker', id);
+export const openSession = (pid) => openPage('session', pid);
 // A search hit on a side thread or shikigami (search.js): its page opens at the message, when the page holds it.
 export async function openAt(kind, id, event) {
   await openPage(kind, id);

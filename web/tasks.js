@@ -3,7 +3,7 @@
 // All tasks: one row per project; done items fold into "N done", and work done over a day ago goes to the Archived row.
 // The user ticks their own tasks (with Undo); a task with a shikigami opens its page.
 import { $, el, svg, post, keep, snack, clock, plural, wearShape, getJSON, dayLabel, ICON } from './util.js';
-import { openWorker, marked } from './agents.js';
+import { openWorker, openSession, marked } from './agents.js';
 
 let board = keep.read('tasks') || { tasks: [], projects: [], archived: 0 };
 const VIEW = 'seimei.tb.view';
@@ -98,8 +98,26 @@ function bar(t) {
   return b;
 }
 
-// Supporting text with the board id pinned in its own non-shrinking slot so "#91" never truncates.
-function sub(parts, t) {
+const isT3 = (t) => t?.source === 't3code';
+
+function ownerLabel(t) {
+  if (!isT3(t)) return t.owner;
+  const m = t.owner?.match(/^t3code \((.+)\)$/);
+  if (m) return m[1];
+  return t.owner === 't3code' ? '' : t.owner;
+}
+
+function metaParts(t, showProject) {
+  const out = [];
+  if (showProject && isT3(t) && t.project) out.push(t.project);
+  if (t.branch) out.push(t.branch);
+  const o = ownerLabel(t);
+  if (o && o !== 'you' && (showProject || o !== t.project)) out.push(o);
+  return out;
+}
+
+// Supporting text with the board id or source badge pinned in its own non-shrinking slot.
+function sub(parts, t, { ref = false } = {}) {
   const wrap = el('span', 'ts-row');
   const s = el('span', 'ts');
   parts.filter(Boolean).forEach((p, i) => {
@@ -107,12 +125,14 @@ function sub(parts, t) {
     s.append(p);
   });
   wrap.append(s);
-  if (t?.id?.startsWith('#')) wrap.append(el('span', 'ref', t.id));
+  if (isT3(t)) wrap.append(el('span', 'tbadge', 'T3 Code'));
+  if (ref && t?.id?.startsWith('#')) wrap.append(el('span', 'ref', t.id));
   return wrap;
 }
 
 // Days since a parked item (paused, or of a paused project) was touched, when that is STALE or more
 function stale(t) {
+  if (t.source) return 0;
   const parked = t.state === 'paused' || board.projects.some((p) => p.paused && p.name === t.project);
   const idle = Date.now() / 1000 - Math.max(t.since || 0, t.updated || 0);
   return t.state !== 'done' && parked && idle >= STALE ? Math.floor(idle / 86400) : 0;
@@ -123,12 +143,15 @@ const untouched = (days) => el('span', 'sw', `untouched ${days} days`);
 // A row: optional tile, title, supporting line, optional bar
 function row(t, kind, parts, { tile = true, run = false, cls = '', q = '' } = {}) {
   const r = el('div', `tr k-${kind}${cls}`);
-  if (t.worker) {
+  const open = t.worker
+    ? () => openWorker(t.worker)
+    : (t.session_pid != null && t.state !== 'done' ? () => openSession(t.session_pid) : null);
+  if (open) {
     r.classList.add('go');
     r.tabIndex = 0;
     r.setAttribute('role', 'button');
-    r.addEventListener('click', () => openWorker(t.worker));
-    r.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openWorker(t.worker); } });
+    r.addEventListener('click', open);
+    r.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
   }
   if (tile && kind === 'ask') {
     const tt = el('span', 'tt ask');
@@ -162,7 +185,7 @@ function row(t, kind, parts, { tile = true, run = false, cls = '', q = '' } = {}
   const tx = el('span', 'tx');
   const tl = el('span', 'tl');
   tl.append(...marked(t.title, q));
-  tx.append(tl, sub(parts, cls ? t : null));
+  tx.append(tl, sub(parts, t, { ref: Boolean(cls) }));
   if (run) tx.append(bar(t));
   r.append(tx);
   return r;
@@ -190,8 +213,8 @@ function now(ts) {
   if (needs) {
     clearSince = null;
     const rows = [
-      ...asks.map((t) => row(t, 'ask', [t.owner, 'question'])),
-      ...review.map((t) => row(t, 'review', [t.owner, 'review'])),
+      ...asks.map((t) => row(t, 'ask', [...metaParts(t, true), 'question'])),
+      ...review.map((t) => row(t, 'review', [...metaParts(t, true), 'review'])),
       ...(moreMine ? yours : yours.slice(0, 1)).map((t) => row(t, 'you', ['your task'])),
     ];
     if (yours.length > 1 && !moreMine) {
@@ -215,7 +238,7 @@ function now(ts) {
   }
   if (running.length) {
     out.push(head('Running', running.length, 'run'),
-      group(null, running.map((t) => row(t, 'run', [t.owner, ...(steps(t)?.cur ? [steps(t).cur] : [])], { run: true }))));
+      group(null, running.map((t) => row(t, 'run', [...metaParts(t, true), ...(steps(t)?.cur ? [steps(t).cur] : [])], { run: true }))));
   }
   const next = nexts(ts);
   if (next.length) out.push(head('Up next', next.length), group(null, next.map((t) => row(t, 'open', [t.owner]))));
@@ -276,7 +299,7 @@ function project(p, live, done, next) {
   });
   out.push(b);
   if (!open) return out;
-  const own = (t) => (t.owner === t.project || t.owner === 'you' ? [] : [t.owner]);
+  const own = (t) => metaParts(t, false);
   // Done first, quiet and folded, oldest at the top: the timeline runs down into the current item
   if (done.length) {
     const shown = doneShown.has(p.name);
@@ -417,7 +440,7 @@ function renderArch(box) {
   const list = [...board.tasks.filter((t) => t.state === 'done' && !seen.has(t.id)), ...archList]
     .sort((a, b) => (b.done_at || b.updated || 0) - (a.done_at || a.updated || 0));
   const q = archQuery.trim().toLowerCase();
-  const hits = q ? list.filter((t) => [t.id, t.title, t.project, t.owner].some((f) => f && f.toLowerCase().includes(q))) : list;
+  const hits = q ? list.filter((t) => [t.id, t.title, t.project, t.owner, t.branch, t.source].some((f) => f && f.toLowerCase().includes(q))) : list;
   ui.count.textContent = q ? `${hits.length} of ${list.length}` : `${list.length}`;
   if (ui.input.value !== archQuery) ui.input.value = archQuery;
   if (box.firstElementChild !== ui.head) box.replaceChildren(ui.head, ui.search);
@@ -431,8 +454,9 @@ function renderArch(box) {
   for (const t of hits) {
     const d = dayLabel(t.done_at || t.updated);
     if (d !== day) { flush(); day = d; }
-    const by = t.owner === 'you' || t.owner === t.project ? [] : [t.owner];
-    rows.push(row(t, 'done', [t.project, ...by], { tile: false, cls: ' in', q }));
+    const o = ownerLabel(t);
+    const by = o && o !== 'you' && o !== t.project ? [o] : [];
+    rows.push(row(t, 'done', [t.project, ...(t.branch ? [t.branch] : []), ...by], { tile: false, cls: ' in', q }));
   }
   flush();
   box.append(...parts);
