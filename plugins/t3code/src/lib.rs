@@ -7,7 +7,9 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use seimei_core::plugins::{Builtin, Factory, Fut, Session, int};
-use seimei_core::t3_code::{Client, Config, token_present};
+use seimei_core::t3_code::{
+    Client, Config, DEFAULT_MAX_FILES, MAX_FILES_LIMIT, diff_summary, diff_summary_from_read, token_present,
+};
 use seimei_core::tools::text;
 use seimei_core::util::{as_text, chars, truthy};
 
@@ -162,6 +164,16 @@ impl T3Code {
         let view = a["view"].as_str().filter(|v| *v == "messages" || *v == "activity").unwrap_or("messages");
         let limit = if a["limit"].is_null() { 20 } else { int(&a["limit"])?.clamp(1, 100) };
         let max_chars = if a["max_chars"].is_null() { 4000 } else { int(&a["max_chars"])?.clamp(200, 20000) };
+        let include_diff = if a["include_diff"].is_null() {
+            false
+        } else {
+            a["include_diff"].as_bool().ok_or("include_diff must be a boolean")?
+        };
+        let max_files = if a["max_files"].is_null() {
+            DEFAULT_MAX_FILES
+        } else {
+            int(&a["max_files"])?.clamp(1, MAX_FILES_LIMIT as i64) as usize
+        };
         let mut args = json!({
             "threadId": tid,
             "view": view,
@@ -173,14 +185,31 @@ impl T3Code {
         }
         let val = self.client.call_tool("t3_thread_read", args, TIMEOUT).await?;
         let t = &val["thread"];
+        let branch_part = t["branch"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|b| format!(", branch: {b}"))
+            .unwrap_or_default();
         let mut out = format!(
-            "Thread {} [{}] (model: {}, items: {}, pending: {})\n[untrusted thread content below]\n",
+            "Thread {} [{}] (model: {}, items: {}, pending: {}{branch_part})\n[untrusted thread content below]\n",
             as_text(&t["title"]),
             as_text(&t["status"]),
             as_text(&t["model"]),
             t["itemCount"].as_u64().unwrap_or(0),
             t["pendingRequestCount"].as_u64().unwrap_or(0),
         );
+        if include_diff {
+            let summary = if view == "activity" {
+                Ok(diff_summary_from_read(&self.client, &val, tid, max_files, None, TIMEOUT).await)
+            } else {
+                diff_summary(&self.client, tid, max_files, None, TIMEOUT).await
+            };
+            match summary {
+                Ok(diff) => out.push_str(&format!("\n{}\n", diff.format_compact())),
+                Err(err) => out.push_str(&format!("\nDiff summary unavailable: {err}\n")),
+            }
+        }
         for item in val["items"].as_array().into_iter().flatten() {
             let pos = item["position"].as_u64().unwrap_or(0);
             let kind = as_text(&item["type"]);
@@ -191,6 +220,27 @@ impl T3Code {
             out.push_str(&format!("\n#{pos} [{kind}]:\n{txt}\n"));
         }
         Ok(truncate(&out))
+    }
+
+    async fn diff(&self, a: &Value) -> Result<String, String> {
+        let tid = req_str(a, "thread_id")?;
+        let max_files = if a["max_files"].is_null() {
+            DEFAULT_MAX_FILES
+        } else {
+            int(&a["max_files"])?.clamp(1, MAX_FILES_LIMIT as i64) as usize
+        };
+        let base_ref = a["base_ref"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let format = if a["format"].is_null() {
+            "text"
+        } else {
+            a["format"].as_str().filter(|f| *f == "text" || *f == "json").ok_or("format must be text or json")?
+        };
+        let summary = diff_summary(&self.client, tid, max_files, base_ref, TIMEOUT).await?;
+        if format == "json" {
+            let val = serde_json::to_value(&summary).map_err(|e| format!("t3_diff: serialize: {e}"))?;
+            return Ok(format_json(&val));
+        }
+        Ok(truncate(&format!("[untrusted thread content below]\n{}", summary.format_compact())))
     }
 
     async fn send(&self, a: &Value) -> Result<String, String> {
@@ -295,6 +345,7 @@ impl Builtin for T3Code {
                 "t3_models" => self.models(args).await,
                 "t3_launch" => self.launch(args).await,
                 "t3_read" => self.read(args).await,
+                "t3_diff" => self.diff(args).await,
                 "t3_send" => self.send(args).await,
                 "t3_interrupt" => self.interrupt(args).await,
                 "t3_settle" => self.settle(args).await,
@@ -356,10 +407,43 @@ mod tests {
                     "tools/call" => {
                         let name = rpc["params"]["name"].as_str().unwrap_or("").to_string();
                         let args = rpc["params"]["arguments"].clone();
-                        calls.push((name.clone(), args));
+                        calls.push((name.clone(), args.clone()));
                         let inner = match name.as_str() {
                             "t3_project_list" => json!({"projects": [{"id": "p1", "title": "seimei", "workspaceRoot": "/repo/seimei"}]}),
                             "t3_thread_launch" => json!({"threadId": "th-42", "link": "[Fix](t3-thread://v2/e/th-42)"}),
+                            "t3_thread_read" => {
+                                let view = args["view"].as_str().unwrap_or("messages");
+                                let mut items = vec![json!({
+                                    "position": 1,
+                                    "type": "assistant_message",
+                                    "text": "Done updating web view.",
+                                    "updatedAt": "2026-12-06T00:00:00Z"
+                                })];
+                                if view == "activity" {
+                                    items.push(json!({
+                                        "position": 2,
+                                        "itemId": "cp-1",
+                                        "type": "checkpoint",
+                                        "status": "completed",
+                                        "text": r#"[{"path":"crates/core/src/t3_code.rs","kind":"modified","additions":30,"deletions":4},{"path":"web/agents.js","kind":"modified","additions":18,"deletions":2},{"path":"ios/Seimei/AgentsView.swift","kind":"modified","additions":25,"deletions":0}]"#,
+                                        "updatedAt": "2026-12-06T00:00:01Z"
+                                    }));
+                                }
+                                json!({
+                                    "thread": {
+                                        "threadId": "th-42",
+                                        "title": "Compact review summary",
+                                        "status": "completed",
+                                        "model": "test-model",
+                                        "branch": "feat/review-summary",
+                                        "worktreePath": "/remote-only/worktree/does-not-exist",
+                                        "itemCount": 2,
+                                        "pendingRequestCount": 0,
+                                        "pullRequests": [{"number": 14, "state": "open", "url": "https://example.com/pr/14"}]
+                                    },
+                                    "items": items
+                                })
+                            }
                             "t3_thread_organize" => json!({"ok": true}),
                             "t3_pending_request" => json!({"ok": true}),
                             _ => json!({"ok": true}),
@@ -470,5 +554,75 @@ mod tests {
         let bad_flag = plugin.call("t3_settle", &json!({"thread_id": "th-1", "settled": "false"}), &sess).await;
         assert_eq!(bad_flag["isError"], true);
         assert!(bad_flag["content"][0]["text"].as_str().unwrap().contains("settled must be a boolean"));
+    }
+
+    #[tokio::test]
+    async fn diff_returns_compact_text_and_json_with_ui_detection() {
+        let (url, handle) = mock_server(2);
+        let plugin = plugin_for(&url);
+        let sess = FakeSession { outcome: "denied", asked: AtomicBool::new(false) };
+
+        let text_res = plugin.call("t3_diff", &json!({"thread_id": "th-42", "max_files": 2}), &sess).await;
+        assert_eq!(text_res["isError"], false);
+        let body = text_res["content"][0]["text"].as_str().unwrap();
+        assert!(body.contains("Branch: feat/review-summary"));
+        assert!(body.contains("Totals: 3 files (+73/-6) [source: checkpoint]"));
+        assert!(body.contains("ui_files_changed (2): ios/Seimei/AgentsView.swift, web/agents.js"));
+        assert!(body.contains("... and 1 more file"));
+
+        let json_res = plugin.call("t3_diff", &json!({"thread_id": "th-42", "format": "json"}), &sess).await;
+        assert_eq!(json_res["isError"], false);
+        let parsed: Value = serde_json::from_str(json_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["branch"], "feat/review-summary");
+        assert_eq!(parsed["total_files"], 3);
+        assert_eq!(parsed["total_additions"], 73);
+        assert_eq!(parsed["total_deletions"], 6);
+        assert_eq!(parsed["ui_files_changed"], json!(["ios/Seimei/AgentsView.swift", "web/agents.js"]));
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_with_include_diff_reuses_activity_or_fetches_summary() {
+        let (url, handle) = mock_server(3);
+        let plugin = plugin_for(&url);
+        let sess = FakeSession { outcome: "denied", asked: AtomicBool::new(false) };
+
+        // view = "activity" + include_diff reuses the single t3_thread_read call.
+        let act = plugin
+            .call("t3_read", &json!({"thread_id": "th-42", "view": "activity", "include_diff": true}), &sess)
+            .await;
+        assert_eq!(act["isError"], false);
+        let act_text = act["content"][0]["text"].as_str().unwrap();
+        assert!(act_text.contains("branch: feat/review-summary"));
+        assert!(act_text.contains("Totals: 3 files (+73/-6) [source: checkpoint]"));
+        assert!(act_text.contains("ui_files_changed (2): ios/Seimei/AgentsView.swift, web/agents.js"));
+
+        // view = "messages" + include_diff makes a second call for activity diff stats.
+        let msg =
+            plugin.call("t3_read", &json!({"thread_id": "th-42", "include_diff": true, "max_files": 1}), &sess).await;
+        assert_eq!(msg["isError"], false);
+        let msg_text = msg["content"][0]["text"].as_str().unwrap();
+        assert!(msg_text.contains("... and 2 more files"));
+        assert!(msg_text.contains("Done updating web view."));
+
+        let calls = handle.join().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].1["view"], "activity");
+        assert_eq!(calls[1].1["view"], "messages");
+        assert_eq!(calls[2].1["view"], "activity");
+    }
+
+    #[tokio::test]
+    async fn diff_and_read_validate_inputs() {
+        let plugin = plugin_for("http://127.0.0.1:1/mcp");
+        let sess = FakeSession { outcome: "approved", asked: AtomicBool::new(false) };
+
+        let bad_fmt = plugin.call("t3_diff", &json!({"thread_id": "th-1", "format": "xml"}), &sess).await;
+        assert_eq!(bad_fmt["isError"], true);
+        assert!(bad_fmt["content"][0]["text"].as_str().unwrap().contains("format must be text or json"));
+
+        let bad_flag = plugin.call("t3_read", &json!({"thread_id": "th-1", "include_diff": "yes"}), &sess).await;
+        assert_eq!(bad_flag["isError"], true);
+        assert!(bad_flag["content"][0]["text"].as_str().unwrap().contains("include_diff must be a boolean"));
     }
 }

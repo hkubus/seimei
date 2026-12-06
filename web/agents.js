@@ -535,7 +535,50 @@ function head() {
     P.banner.replaceChildren(svg(ARCH, 20), el('span', null, P.kind === 'worker'
       ? 'Archived. A message brings it back.' : 'Archived, still running'), un);
   }
+  renderDiffBar();
   composerState();
+}
+
+function renderDiffBar() {
+  if (!P?.diffbar) return;
+  const d = P.kind === 'session' ? P.row.diff : null;
+  if (!d || !d.total_files) {
+    P.diffbar.hidden = true;
+    P.diffKey = '';
+    return;
+  }
+  const key = JSON.stringify(d);
+  P.diffbar.hidden = false;
+  if (key === P.diffKey) return;
+  P.diffKey = key;
+  const wasOpen = P.diffbar.open;
+  const uiSet = new Set(d.ui_files_changed || []);
+  const uiTotal = uiSet.size + (d.ui_files_truncated || 0);
+  const sum = el('summary', 'diffsum');
+  if (d.branch) sum.append(el('span', 'diff-branch mono', d.branch));
+  sum.append(el('span', 'diff-files', plural(d.total_files, 'file')));
+  sum.append(el('span', 'diff-add', `+${d.total_additions || 0}`));
+  sum.append(el('span', 'diff-del', `-${d.total_deletions || 0}`));
+  if (uiTotal > 0) sum.append(el('span', 'diff-ui', `${uiTotal} UI`));
+  const list = el('div', 'diff-list');
+  for (const f of d.files || []) {
+    const row = el('div', 'diff-row');
+    row.append(el('span', 'diff-path mono', f.path));
+    if (uiSet.has(f.path)) row.append(el('span', 'diff-tag', 'UI'));
+    const stat = el('span', 'diff-stat mono');
+    if (f.binary) {
+      stat.textContent = 'binary';
+    } else {
+      stat.append(el('span', 'diff-add', `+${f.additions || 0}`), ' ', el('span', 'diff-del', `-${f.deletions || 0}`));
+    }
+    row.append(stat);
+    list.append(row);
+  }
+  if (d.truncated_files > 0) {
+    list.append(el('div', 'diff-more', `+${d.truncated_files} more ${d.truncated_files === 1 ? 'file' : 'files'}`));
+  }
+  P.diffbar.replaceChildren(sum, list);
+  P.diffbar.open = wasOpen;
 }
 
 // A side thread's header: its model and state, Send while it can be sent, and why the composer is closed when it is.
@@ -1088,7 +1131,7 @@ async function poll(soon = false) {
   }
   pollBackoff = 4000;
   p.next = r.next;
-  p.row = { ...p.row, ...r.session, reach: r.reach, via: r.via };
+  p.row = { ...p.row, ...r.session, reach: r.reach, via: r.via, diff: r.diff || p.row.diff };
   add(r.events, !!r.reset);
   p.renderer.live(r.doing && { ...r.doing, output: r.live?.output });
   syncLiveTick();
@@ -1217,6 +1260,14 @@ function details() {
   fact('Folder', home(r.cwd), 'mono');
   const wt = r.worktree;
   fact('Worktree', wt && `${wt.branch} of ${home(wt.repo)}${wt.removed ? ' (removed)' : ''}`, 'mono');
+  if (P.kind === 'session' && r.diff) {
+    if (!wt && r.diff.branch) fact('Branch', r.diff.branch, 'mono');
+    if (r.diff.total_files > 0) {
+      const uiN = (r.diff.ui_files_changed?.length || 0) + (r.diff.ui_files_truncated || 0);
+      const uiPart = uiN > 0 ? `, ${uiN} UI` : '';
+      fact('Changes', `${plural(r.diff.total_files, 'file')} (+${r.diff.total_additions || 0}/-${r.diff.total_deletions || 0}${uiPart})`);
+    }
+  }
   if (!tunable) {
     fact('Model', r.model && humanModel(r.model));
     fact('Effort', effort && effortText);
@@ -1481,14 +1532,16 @@ function build(kind, id, row) {
   foot.append(noteEl, quote, trayEl, form);
   const banner = el('div', 'archbar');
   banner.hidden = true;
-  sp.replaceChildren(bar, banner, main, foot);
+  const diffbar = el('details', 'diffbar');
+  diffbar.hidden = true;
+  sp.replaceChildren(bar, banner, diffbar, main, foot);
 
   if (P) {
     clearStopping(P);
     P.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   }
   P?.grow?.disconnect();
-  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, badge, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
+  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, diffbar, diffKey: '', badge, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
     files: [], next: null, ask: null, askKey: undefined, pinned: true, renderer: new Renderer(thread), byId: new Map(), raw: [], last: 0, pending: [],
     stopping: false, stopTimer: 0 };
 

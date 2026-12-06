@@ -188,6 +188,7 @@ final class Model {
     private(set) var detailPending: [PendingMessage] = []
     private(set) var detailLoading = false
     private(set) var detailReach: String?
+    private(set) var detailDiff: SessionDiffSummary?
     private(set) var detailVia: String?
     private(set) var detailLiveTool: String?
     private(set) var detailLiveWhat: String?
@@ -1262,6 +1263,7 @@ final class Model {
         detailLastEventId = 0
         detailGapAt = 0
         detailReach = nil
+        detailDiff = nil
         detailVia = nil
         detailLiveTool = nil
         detailLiveWhat = nil
@@ -1292,6 +1294,7 @@ final class Model {
         detailLastEventId = 0
         detailGapAt = 0
         detailReach = nil
+        detailDiff = nil
         detailVia = nil
         detailLiveTool = nil
         detailLiveWhat = nil
@@ -1353,6 +1356,9 @@ final class Model {
             }
             let reach = jsonStr(r, "reach")
             detailReach = reach.isEmpty ? nil : reach
+            if let diffObj = r["diff"] as? [String: Any], let parsed = SessionDiffSummary(json: diffObj) {
+                detailDiff = parsed
+            }
             let via = jsonStr(r, "via")
             detailVia = via.isEmpty ? nil : via
             if let live = r["live"] as? [String: Any] {
