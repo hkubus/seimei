@@ -751,6 +751,79 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(log.drainUpdates(), [ChatRowUpdate(key: "e13", kind: .finished)])
     }
 
+    func testNonWatchReplacesChainedEditsIntraTurnAndReloadParity() {
+        let events: [[String: Any]] = [
+            // User request -> multi-step initial turn with live intra-turn replacement (e11 -> e14).
+            ["id": 10, "type": "user", "lane": "c", "text": "do x", "t": 1_700_000_000.0],
+            ["id": 11, "type": "assistant", "lane": "c", "re": 10, "turn_id": 10, "text": "Checking setup...", "t": 1_700_000_001.0],
+            ["id": 12, "type": "tool", "lane": "c", "turn_id": 10, "tool_id": "c1", "name": "Bash", "summary": "start thread", "t": 1_700_000_002.0],
+            ["id": 13, "type": "tool_result", "lane": "c", "turn_id": 10, "tool_id": "c1", "text": "started", "error": false, "t": 1_700_000_003.0],
+            ["id": 14, "type": "assistant", "lane": "c", "re": 10, "turn_id": 10, "replaces": 11, "text": "Started T3 thread.", "t": 1_700_000_004.0],
+            ["id": 15, "type": "turn_done", "lane": "c", "turn_id": 10, "final_id": 14, "steps": 2, "tools": 1, "interim": 1, "duration": 4.0, "t": 1_700_000_004.0],
+
+            // Autonomous continuation #1 (R2 replaces R1=e14) with a tool call, no watch_id.
+            ["id": 20, "type": "tool", "lane": "c", "from": 20, "why": "a notice from the agent", "turn_id": 20, "tool_id": "c2", "name": "Bash", "summary": "check status", "t": 1_700_000_030.0],
+            ["id": 21, "type": "tool_result", "lane": "c", "from": 20, "turn_id": 20, "tool_id": "c2", "text": "50%", "error": false, "t": 1_700_000_032.0],
+            ["id": 22, "type": "assistant", "lane": "c", "from": 20, "why": "a notice from the agent", "turn_id": 20, "replaces": 14, "text": "Halfway done.", "t": 1_700_000_033.0],
+            ["id": 23, "type": "turn_done", "lane": "c", "turn_id": 20, "final_id": 22, "replaces": 14, "steps": 1, "tools": 1, "duration": 3.0, "t": 1_700_000_033.0],
+
+            // Autonomous continuation #2 (R3 replaces R2=e22) with 0 chat-lane steps preserves merged trace and adds no trigger.
+            ["id": 30, "type": "assistant", "lane": "c", "from": 30, "why": "a notice from the agent", "turn_id": 30, "replaces": 22, "text": "All done!", "t": 1_700_000_060.0],
+            ["id": 31, "type": "turn_done", "lane": "c", "turn_id": 30, "final_id": 30, "replaces": 22, "steps": 0, "tools": 0, "duration": 0.5, "t": 1_700_000_060.0],
+
+            // New user message starts a brand-new bubble.
+            ["id": 40, "type": "user", "lane": "c", "text": "do y", "t": 1_700_000_100.0],
+            ["id": 41, "type": "assistant", "lane": "c", "re": 40, "turn_id": 40, "text": "Starting y.", "t": 1_700_000_101.0],
+        ]
+
+        // Live streaming delivery: verify single-bubble invariant mid-turn and update pings.
+        let live = ChatLog(lane: "c", compactTurns: true)
+        for ev in events[0...4] { live.add(ev) }
+        let midNonDay = live.items.filter { if case .day = $0 { return false }; return true }
+        let midAssistants = midNonDay.filter {
+            if case .msg(_, "assistant", _, _, _, _, _, _, _, _, _, _, _, _, _) = $0 { return true }
+            return false
+        }
+        XCTAssertEqual(midAssistants.count, 1, "intra-turn edit must not stack visible assistant bubbles before turn_done")
+        _ = live.drainUpdates()
+
+        live.add(events[5]) // turn_done for turn 10
+        XCTAssertEqual(live.drainUpdates(), [ChatRowUpdate(key: "e11", kind: .finished)])
+
+        for ev in events[6...8] { live.add(ev) } // tool + R2
+        XCTAssertEqual(live.drainUpdates(), [ChatRowUpdate(key: "e11", kind: .updated)])
+
+        live.add(events[9]) // turn_done for turn 20
+        XCTAssertEqual(live.drainUpdates(), [ChatRowUpdate(key: "e11", kind: .updated)])
+
+        live.add(events[10]) // R3
+        XCTAssertEqual(live.drainUpdates(), [ChatRowUpdate(key: "e11", kind: .updated)])
+
+        live.add(events[11]) // turn_done for turn 30
+        XCTAssertEqual(live.drainUpdates(), [ChatRowUpdate(key: "e11", kind: .updated)])
+
+        live.add(events[12])
+        live.add(events[13])
+
+        // Full history reload produces the exact same items as live delivery.
+        let replayed = ChatLog(lane: "c", compactTurns: true)
+        for ev in events { replayed.add(ev) }
+        XCTAssertEqual(live.items, replayed.items)
+
+        let nonDay = replayed.items.filter { if case .day = $0 { return false }; return true }
+        XCTAssertEqual(nonDay.map(\.id), ["e10", "e11", "e40", "e41"])
+
+        if case .msg(_, "assistant", let text, _, _, _, _, _, _, _, _, _, _, let trace, _) = nonDay[1] {
+            XCTAssertEqual(text, "All done!")
+            XCTAssertEqual(trace?.steps, 3)
+            XCTAssertEqual(trace?.duration, 7.0)
+            XCTAssertEqual(trace?.items.count, 3) // interim e11, tool c1, tool c2
+        } else {
+            XCTFail("Expected single merged assistant bubble at index 1")
+        }
+        XCTAssertEqual(replayed.said[11], "All done!")
+    }
+
     func testSessionDiffSummaryDecodesStatsUIFilesAndTruncation() {
         XCTAssertNil(SessionDiffSummary(json: [:]))
         let payload: [String: Any] = [

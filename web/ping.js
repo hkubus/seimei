@@ -117,8 +117,20 @@ export function createOffscreenPing({
   function notify(node, kind = 'updated', key = null) {
     if (!node || !node.isConnected) return false;
     if (isActive && !isActive()) return false;
-    if (!isAboveViewport(node, container)) return false;
     const k = key != null ? String(key) : node;
+    if (!isAboveViewport(node, container)) {
+      const removedNode = removeNode(node);
+      const removedKey = deleteKey(k);
+      if (removedKey && !removedNode) sync();
+      return false;
+    }
+    // Re-keying the same DOM node across chained edits keeps one entry and one observer binding.
+    const prevKey = nodeToKey.get(node);
+    let nextKind = kind;
+    if (prevKey !== undefined && prevKey !== k) {
+      if (items.get(prevKey)?.kind === 'updated') nextKind = 'updated';
+      items.delete(prevKey);
+    }
     const existing = items.get(k);
     if (existing) {
       if (existing.node !== node) {
@@ -127,11 +139,11 @@ export function createOffscreenPing({
         nodeToKey.set(node, k);
         ensureObserver()?.observe(node);
       }
-      // Keep 'updated' if either event was an in-place edit (e.g. watch reply followed by turn_done).
-      const nextKind = existing.kind === 'updated' || kind === 'updated' ? 'updated' : 'finished';
+      // Keep 'updated' if either event was an in-place edit (e.g. edited reply followed by turn_done).
+      nextKind = existing.kind === 'updated' || nextKind === 'updated' ? 'updated' : 'finished';
       items.set(k, { key: k, node, kind: nextKind });
     } else {
-      items.set(k, { key: k, node, kind });
+      items.set(k, { key: k, node, kind: nextKind });
       nodeToKey.set(node, k);
       ensureObserver()?.observe(node);
     }

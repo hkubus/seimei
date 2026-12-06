@@ -287,6 +287,20 @@ class TurnTrace {
     this.refresh();
   }
 
+  merge(other, prepend = false) {
+    if (!other) return;
+    this.meta.steps += other.meta.steps || 0;
+    this.meta.thoughts += other.meta.thoughts || 0;
+    this.meta.duration += other.meta.duration || 0;
+    this.meta.failed += other.meta.failed || 0;
+    const kids = [...other.body.childNodes];
+    if (kids.length) {
+      if (prepend) this.body.prepend(...kids);
+      else this.body.append(...kids);
+    }
+    this.refresh();
+  }
+
   refresh() {
     this.lbl.textContent = tracePillLabel(this.meta);
     this.pill.classList.toggle('err', this.meta.failed > 0);
@@ -1185,7 +1199,7 @@ function watchTrigText(baseWhy, updatedAt, count) {
 }
 
 export class Renderer {
-  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, pendingDone = null, watchMessages = null, newerWatches = null, global = false, onRowEvent = null, onRowRemoved = null } = {}) {
+  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, pendingDone = null, watchMessages = null, newerWatches = null, replacedIds = null, newerReplaces = null, global = false, onRowEvent = null, onRowRemoved = null } = {}) {
     this.target = target;
     this.before = before;
     this.lane = lane;
@@ -1197,6 +1211,8 @@ export class Renderer {
     this.pendingDone = pendingDone || new Map();
     this.watchMessages = watchMessages || new Map();
     this.newerWatches = newerWatches;
+    this.replacedIds = replacedIds || new Map();
+    this.newerReplaces = newerReplaces;
     this.watchByMsgId = new Map();
     this.turnWatchId = new Map();
     this.turnWhy = new Map();
@@ -1227,15 +1243,34 @@ export class Renderer {
 
   trackTurn(turnId, item) {
     if (!this.compact) return;
+    const match = (x) => (item.node ? x.node === item.node : x.node == null && item.ev?.id != null && x.ev?.id === item.ev.id);
     if (turnId != null) {
       let bucket = this.turns.get(turnId);
       if (!bucket) {
         bucket = { items: [] };
         this.turns.set(turnId, bucket);
       }
-      if (!bucket.items.some((x) => x.node === item.node)) bucket.items.push(item);
+      if (!bucket.items.some(match)) bucket.items.push(item);
     } else if (this.legacy) {
-      if (!this.legacy.items.some((x) => x.node === item.node)) this.legacy.items.push(item);
+      if (!this.legacy.items.some(match)) this.legacy.items.push(item);
+    }
+  }
+
+  // Preserves an in-place overwritten interim reply chronologically so turn_done folds it into the trace.
+  recordDetachedInterim(turnId, targetNode, prevId, prevText, prevT) {
+    if (!this.compact || turnId == null) return;
+    const text = (prevText || '').trim();
+    if (!text) return;
+    let bucket = this.turns.get(turnId);
+    if (!bucket) {
+      bucket = { items: [] };
+      this.turns.set(turnId, bucket);
+    }
+    const detached = { kind: 'assistant', ev: { id: prevId, text: prevText }, node: null, t: prevT || 0 };
+    const idx = bucket.items.findIndex((x) => x.node === targetNode);
+    if (idx >= 0) bucket.items.splice(idx, 1, detached);
+    else if (!bucket.items.some((x) => x.node == null && prevId != null && x.ev?.id === prevId)) {
+      bucket.items.push(detached);
     }
   }
 
@@ -1309,6 +1344,33 @@ export class Renderer {
     return null;
   }
 
+  findReplacedEntry(replacesId) {
+    if (replacesId == null) return null;
+    const hit = this.byId.get(String(replacesId));
+    if (hit && hit.type === 'assistant' && hit.node?.parentNode) return hit;
+    const node = this.target.querySelector(`.msg.assistant[data-id="${replacesId}"]`);
+    if (node?.parentNode) {
+      const rootId = Number(node.dataset.id) || replacesId;
+      const entry = {
+        type: 'assistant',
+        node,
+        rootId,
+        text: (this.global && said.get(rootId)) || '',
+        t: node.dataset.t ? Number(node.dataset.t) : 0,
+        watchId: null,
+        turnId: null,
+        trigNode: null,
+        trace: null,
+        appliedIds: new Set([rootId]),
+      };
+      this.byId.set(String(rootId), entry);
+      if (rootId !== replacesId) this.byId.set(String(replacesId), entry);
+      capMap(this.byId, 512);
+      return entry;
+    }
+    return null;
+  }
+
   ensureWatchTrig(entry) {
     const label = watchTrigText(entry.baseWhy, entry.updatedAt, entry.count);
     if (entry.trigNode && entry.trigNode.parentNode) {
@@ -1356,10 +1418,12 @@ export class Renderer {
       || (ev.replaces != null ? this.watchByMsgId.get(ev.replaces) : null)
       || null;
     const existingWatch = watchId ? this.findWatchEntry(watchId, ev.replaces) : null;
+    const replacedTarget = !watchId && ev.replaces != null ? this.findReplacedEntry(ev.replaces) : null;
     const finalHit = this.byId.get(String(ev.final_id));
     const finalNode = finalHit?.node
       || this.target.querySelector(`.msg.assistant[data-id="${ev.final_id}"]`)
-      || (existingWatch && existingWatch.appliedIds.has(ev.final_id) ? existingWatch.node : null);
+      || (existingWatch && existingWatch.appliedIds.has(ev.final_id) ? existingWatch.node : null)
+      || (replacedTarget && replacedTarget.appliedIds?.has(ev.final_id) ? replacedTarget.node : null);
     if (!finalNode) {
       if (tid != null) {
         this.pendingDone.set(tid, ev);
@@ -1372,8 +1436,10 @@ export class Renderer {
     for (const id of allTids) {
       const bucket = this.turns.get(id)?.items || [];
       for (const it of bucket) {
-        if (!it.node || it.node === finalNode || (existingWatch && it.node === existingWatch.node) || seenNodes.has(it.node)) continue;
-        seenNodes.add(it.node);
+        if (it.node) {
+          if (it.node === finalNode || (existingWatch && it.node === existingWatch.node) || (replacedTarget && it.node === replacedTarget.node) || seenNodes.has(it.node)) continue;
+          seenNodes.add(it.node);
+        }
         traceItems.push(it);
       }
     }
@@ -1395,7 +1461,14 @@ export class Renderer {
         const newText = finalHit?.text ?? (this.global ? said.get(ev.final_id) : '') ?? '';
         const newT = finalHit?.t || (finalNode.dataset?.t ? Number(finalNode.dataset.t) : 0) || ev.t || 0;
         this.setAssistantContent(targetNode, newText, newT, existingWatch.rootId);
-        existingWatch.count += 1;
+        existingWatch.text = newText;
+        if (tid == null || !existingWatch.countedTurns?.has(tid)) {
+          existingWatch.count += 1;
+          if (tid != null) {
+            existingWatch.countedTurns ??= new Set();
+            existingWatch.countedTurns.add(tid);
+          }
+        }
         if (newT) existingWatch.updatedAt = newT;
         if (ev.final_id != null) existingWatch.appliedIds.add(ev.final_id);
         if (finalNode !== targetNode) {
@@ -1413,11 +1486,59 @@ export class Renderer {
       this.ensureWatchTrig(existingWatch);
       if (ev.final_id != null) {
         this.watchByMsgId.set(ev.final_id, watchId);
-        this.byId.set(String(ev.final_id), { type: 'assistant', node: targetNode, text: finalHit?.text ?? '', t: existingWatch.updatedAt, watchId });
+        this.byId.set(String(ev.final_id), {
+          type: 'assistant',
+          node: targetNode,
+          rootId: existingWatch.rootId,
+          text: existingWatch.text ?? finalHit?.text ?? '',
+          t: existingWatch.updatedAt,
+          watchId,
+          turnId: tid ?? null,
+          trigNode: existingWatch.trigNode,
+          trace: null,
+          appliedIds: existingWatch.appliedIds,
+        });
       }
-      this.onRowEvent?.({ node: targetNode, id: existingWatch.rootId ?? ev.final_id, kind: 'updated' });
+      this.onRowEvent?.({ node: targetNode, id: existingWatch.rootId ?? ev.final_id, kind: 'updated', inPlace: true });
+    } else if (!watchId && replacedTarget && (replacedTarget.node !== finalNode || replacedTarget.appliedIds?.has(ev.final_id))) {
+      const targetNode = replacedTarget.node;
+      replacedTarget.appliedIds ??= new Set(replacedTarget.rootId != null ? [replacedTarget.rootId] : []);
+      if (!replacedTarget.appliedIds.has(ev.final_id)) {
+        const newText = finalHit?.text ?? (this.global ? said.get(ev.final_id) : '') ?? '';
+        const newT = finalHit?.t || (finalNode.dataset?.t ? Number(finalNode.dataset.t) : 0) || ev.t || 0;
+        this.setAssistantContent(targetNode, newText, newT, replacedTarget.rootId);
+        replacedTarget.text = newText;
+        if (newT) replacedTarget.t = newT;
+        if (ev.final_id != null) replacedTarget.appliedIds.add(ev.final_id);
+        if (finalNode !== targetNode) {
+          this.onRowRemoved?.(finalNode);
+          unobserveCharts(finalNode);
+          finalNode.remove();
+        }
+      }
+      if (trace) {
+        if (replacedTarget.trace) {
+          replacedTarget.trace.merge(trace);
+          if (replacedTarget.trace.node.parentNode !== targetNode) this.attachTrace(targetNode, replacedTarget.trace);
+        } else {
+          replacedTarget.trace = trace;
+          this.attachTrace(targetNode, trace);
+        }
+      }
+      for (const id of allTids) {
+        const tnode = this.seenFrom.get(id);
+        if (tnode && tnode !== replacedTarget.trigNode) tnode.remove();
+      }
+      if (ev.final_id != null) {
+        this.byId.set(String(ev.final_id), replacedTarget);
+        capMap(this.byId, 512);
+      }
+      this.onRowEvent?.({ node: targetNode, id: replacedTarget.rootId ?? ev.final_id, kind: 'updated', inPlace: true });
     } else {
-      if (trace) this.attachTrace(finalNode, trace);
+      if (trace) {
+        this.attachTrace(finalNode, trace);
+        if (finalHit) finalHit.trace = trace;
+      }
       let trigNode = null;
       for (const id of allTids) {
         const tnode = this.seenFrom.get(id);
@@ -1426,26 +1547,35 @@ export class Renderer {
           trigNode = tnode;
         }
       }
+      if (trigNode && finalHit && !finalHit.trigNode) finalHit.trigNode = trigNode;
       if (watchId) {
         const baseWhy = (tid != null ? this.turnWhy.get(tid) : '') || (trigNode?.dataset?.why ?? '');
         const t = finalHit?.t || (finalNode.dataset?.t ? Number(finalNode.dataset.t) : 0) || ev.t || 0;
+        const rootId = finalHit?.rootId ?? ev.final_id;
+        const applied = new Set([rootId, ev.final_id].filter((x) => x != null));
         this.watchMessages.set(watchId, {
           watchId,
-          rootId: ev.final_id,
+          rootId,
           node: finalNode,
           trigNode,
           baseWhy,
+          text: finalHit?.text ?? '',
+          turnId: tid ?? null,
           count: 1,
+          countedTurns: new Set(tid != null ? [tid] : []),
           updatedAt: t,
-          appliedIds: new Set(ev.final_id != null ? [ev.final_id] : []),
+          appliedIds: applied,
         });
         capMap(this.watchMessages, 128);
-        if (ev.final_id != null) {
-          this.watchByMsgId.set(ev.final_id, watchId);
+        for (const mid of applied) {
+          this.watchByMsgId.set(mid, watchId);
           capMap(this.watchByMsgId, 256);
         }
+      } else if (ev.replaces != null && finalHit) {
+        this.replacedIds.set(ev.replaces, finalHit);
+        capMap(this.replacedIds, 256);
       }
-      this.onRowEvent?.({ node: finalNode, id: ev.final_id, kind: 'finished' });
+      this.onRowEvent?.({ node: finalNode, id: finalHit?.rootId ?? ev.final_id, kind: 'finished' });
     }
 
     for (const id of allTids) {
@@ -1494,6 +1624,32 @@ export class Renderer {
         } else {
           this.newerWatches.set(wid, oldEntry);
           capMap(this.newerWatches, 128);
+        }
+      }
+    }
+    if (this.newerReplaces) {
+      for (const [oldId, newer] of this.newerReplaces.entries()) {
+        if (!newer?.node?.parentNode) continue;
+        const oldEntry = this.byId.get(String(oldId));
+        if (!oldEntry || !oldEntry.node || oldEntry.node === newer.node) continue;
+        if (oldEntry.trace) {
+          if (newer.trace) {
+            newer.trace.merge(oldEntry.trace, true);
+          } else {
+            newer.trace = oldEntry.trace;
+            this.attachTrace(newer.node, oldEntry.trace);
+          }
+        }
+        unobserveCharts(oldEntry.node);
+        oldEntry.node.remove();
+        if (oldEntry.trigNode && oldEntry.trigNode !== newer.trigNode) {
+          oldEntry.trigNode.remove();
+        }
+      }
+      for (const [oldId, entry] of this.replacedIds.entries()) {
+        if (!this.newerReplaces.has(oldId)) {
+          this.newerReplaces.set(oldId, entry);
+          capMap(this.newerReplaces, 256);
         }
       }
     }
@@ -1716,8 +1872,12 @@ export class Renderer {
       this.trig(ev);
     } else if (this.lane === 't' && !ev.turn) this.turn = null;
     // The part of an event turn that came to the chat (a picture, a reply for the user) says what started it once per turn.
+    const willReplaceInPlace = ev.type === 'assistant' && this.compact && ev.replaces != null && (
+      (ev.watch_id && !!this.findWatchEntry(ev.watch_id, ev.replaces))
+      || !!this.findReplacedEntry(ev.replaces)
+    );
     if (this.lane === 'c' && ev.from && ev.type !== 'tool_result' && ev.type !== 'user') {
-      if (!this.seenFrom.has(ev.from)) {
+      if (!this.seenFrom.has(ev.from) && !willReplaceInPlace) {
         this.activity?.finish();
         this.activity = null;
         const tnode = this.trig(ev);
@@ -1804,15 +1964,38 @@ export class Renderer {
       if (ev.type === 'assistant' && this.compact && ev.watch_id && ev.replaces != null) {
         const existingWatch = this.findWatchEntry(ev.watch_id, ev.replaces);
         if (existingWatch && !existingWatch.appliedIds.has(ev.id)) {
+          const sameTurn = ev.turn_id != null && existingWatch.turnId === ev.turn_id;
+          if (sameTurn) {
+            this.recordDetachedInterim(ev.turn_id, existingWatch.node, ev.replaces, existingWatch.text, existingWatch.updatedAt);
+          }
           this.setAssistantContent(existingWatch.node, ev.text || '', ev.t || 0, existingWatch.rootId);
-          existingWatch.node.querySelector(':scope > .turn-trace')?.remove();
-          existingWatch.count += 1;
+          if (!sameTurn) existingWatch.node.querySelector(':scope > .turn-trace')?.remove();
+          existingWatch.text = ev.text || '';
+          if (ev.turn_id != null) existingWatch.turnId = ev.turn_id;
+          if (ev.turn_id == null || !existingWatch.countedTurns?.has(ev.turn_id)) {
+            existingWatch.count += 1;
+            if (ev.turn_id != null) {
+              existingWatch.countedTurns ??= new Set();
+              existingWatch.countedTurns.add(ev.turn_id);
+            }
+          }
           if (ev.t) existingWatch.updatedAt = ev.t;
           if (ev.id != null) {
             existingWatch.appliedIds.add(ev.id);
             this.watchByMsgId.set(ev.id, ev.watch_id);
             capMap(this.watchByMsgId, 256);
-            this.byId.set(String(ev.id), { type: 'assistant', node: existingWatch.node, text: ev.text || '', t: ev.t || 0, watchId: ev.watch_id });
+            this.byId.set(String(ev.id), {
+              type: 'assistant',
+              node: existingWatch.node,
+              rootId: existingWatch.rootId,
+              text: ev.text || '',
+              t: ev.t || 0,
+              watchId: ev.watch_id,
+              turnId: ev.turn_id ?? null,
+              trigNode: existingWatch.trigNode,
+              trace: null,
+              appliedIds: existingWatch.appliedIds,
+            });
             capMap(this.byId, 512);
           }
           if (ev.from != null) {
@@ -1821,6 +2004,32 @@ export class Renderer {
           }
           this.ensureWatchTrig(existingWatch);
           this.onRowEvent?.({ node: existingWatch.node, id: existingWatch.rootId ?? ev.id, kind: 'updated', inPlace: true });
+          return;
+        }
+      }
+      if (ev.type === 'assistant' && this.compact && ev.replaces != null) {
+        const target = this.findReplacedEntry(ev.replaces);
+        if (target && !target.appliedIds?.has(ev.id)) {
+          const sameTurn = ev.turn_id != null && target.turnId === ev.turn_id;
+          if (sameTurn) {
+            this.recordDetachedInterim(ev.turn_id, target.node, ev.replaces, target.text, target.t);
+          }
+          this.setAssistantContent(target.node, ev.text || '', ev.t || 0, target.rootId);
+          target.text = ev.text || '';
+          if (ev.t) target.t = ev.t;
+          if (ev.turn_id != null) target.turnId = ev.turn_id;
+          if (ev.watch_id && !target.watchId) target.watchId = ev.watch_id;
+          target.appliedIds ??= new Set(target.rootId != null ? [target.rootId] : []);
+          if (ev.id != null) {
+            target.appliedIds.add(ev.id);
+            this.byId.set(String(ev.id), target);
+            capMap(this.byId, 512);
+          }
+          if (ev.from != null) {
+            const dupTrig = this.seenFrom.get(ev.from);
+            if (dupTrig && dupTrig !== target.trigNode) dupTrig.remove();
+          }
+          this.onRowEvent?.({ node: target.node, id: target.rootId ?? ev.id, kind: 'updated', inPlace: true });
           return;
         }
       }
@@ -1834,8 +2043,24 @@ export class Renderer {
         capMap(this.userNodes, 256);
       }
       if (ev.type === 'assistant' && ev.id != null) {
-        this.byId.set(String(ev.id), { type: 'assistant', node, text: ev.text || '', t: ev.t || 0, watchId: ev.watch_id || null });
+        const entry = {
+          type: 'assistant',
+          node,
+          rootId: ev.id,
+          text: ev.text || '',
+          t: ev.t || 0,
+          watchId: ev.watch_id || null,
+          turnId: ev.turn_id ?? null,
+          trigNode: ev.from != null ? (this.seenFrom.get(ev.from) || null) : null,
+          trace: null,
+          appliedIds: new Set([ev.id]),
+        };
+        this.byId.set(String(ev.id), entry);
         capMap(this.byId, 512);
+        if (this.compact && !ev.watch_id && ev.replaces != null) {
+          this.replacedIds.set(ev.replaces, entry);
+          capMap(this.replacedIds, 256);
+        }
       }
       if (ev.type === 'assistant' && this.compact && ev.watch_id && !this.watchMessages.has(ev.watch_id) && ev.turn_id == null) {
         const trigNode = ev.from != null ? this.seenFrom.get(ev.from) : null;
@@ -1845,7 +2070,10 @@ export class Renderer {
           node,
           trigNode,
           baseWhy: ev.why || trigNode?.dataset?.why || '',
+          text: ev.text || '',
+          turnId: null,
           count: 1,
+          countedTurns: new Set(),
           updatedAt: ev.t || 0,
           appliedIds: new Set(ev.id != null ? [ev.id] : []),
         });
@@ -1938,6 +2166,7 @@ const asks = new Map();
 const completedTurns = new Map();
 const pendingDoneTurns = new Map();
 const watchMessages = new Map();
+const replacedMessages = new Map();
 // Only non-null while processing a live event so history replay and scrollback never ping.
 let liveRowEvents = null;
 export const main = new Renderer(thread, null, {
@@ -1946,6 +2175,7 @@ export const main = new Renderer(thread, null, {
   completed: completedTurns,
   pendingDone: pendingDoneTurns,
   watchMessages,
+  replacedIds: replacedMessages,
   global: true,
   onRowEvent: (info) => { if (liveRowEvents) liveRowEvents.push(info); },
   onRowRemoved: (node) => offscreenPing.removeNode(node),
@@ -2409,7 +2639,7 @@ async function loadOlder(limit = 200) {
     const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
     const frag = document.createDocumentFragment();
     const fragT = document.createDocumentFragment();
-    const page = new Renderer(frag, null, { asks, compact: true, completed: completedTurns, pendingDone: pendingDoneTurns, newerWatches: watchMessages, global: true });
+    const page = new Renderer(frag, null, { asks, compact: true, completed: completedTurns, pendingDone: pendingDoneTurns, newerWatches: watchMessages, newerReplaces: replacedMessages, global: true });
     const pageT = new Renderer(fragT, null, { lane: 't', asks, global: true });
     batching = true;
     try {

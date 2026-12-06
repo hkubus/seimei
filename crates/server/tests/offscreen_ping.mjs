@@ -202,6 +202,18 @@ ping.notify(r3, 'updated', 50);
 check('removeNode clears entry', true, ping.removeNode(r3));
 check('removeNode hides pill and disconnects', false, ping.hasObserver());
 
+// Re-keying the same DOM node across chained edits keeps one entry and preserves 'updated'.
+const chainRow = makeNode({ top: -200, height: 50 });
+check('initial finished ping on chainRow', true, ping.notify(chainRow, 'finished', 60));
+check('in-place edit re-keyed on same DOM node', true, ping.notify(chainRow, 'updated', 61));
+check('chained re-key keeps single entry', 1, ping.count());
+check('chained re-key upgrades label to updated above', 'updated above', labelEl.textContent);
+// If a subsequent edit grows the node into the viewport, it clears immediately.
+chainRow.setRect(140, 80);
+check('edit now visible returns false and clears', false, ping.notify(chainRow, 'updated', 62));
+check('visible edit cleared count to 0', 0, ping.count());
+check('visible edit disconnects observer', false, ping.hasObserver());
+
 ping.destroy();
 
 if (fails.length) {

@@ -91,7 +91,7 @@ fn asks(text: &str) -> bool {
     text.trim_end().rsplit("\n\n").next().is_some_and(|p| p.contains('?'))
 }
 
-/// Whether a watch turn's reply is a pure no-op acknowledgement that should stay out of chat.
+/// Whether a watch or autonomous turn's reply is a pure no-op acknowledgement that should stay out of chat.
 pub fn is_noop_watch_reply(text: &str) -> bool {
     let t = text.trim().trim_end_matches(['.', '!']).trim();
     t.is_empty()
@@ -957,6 +957,151 @@ mod tests {
             evs.iter().any(|e| e["type"] == "assistant" && e["re"] == json!(u_id) && e["text"] == json!("ok")),
             "user turn ok reply must still surface in chat: {evs:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn autonomous_continuations_edit_single_bubble_suppress_noops_and_survive_watches_and_restarts() {
+        let (dir, events, mut t) = test_turns("");
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+            t.d
+        });
+
+        // 1. User request -> multi-step user turn (interim R1a -> tool -> final R1b) edits live into R1a.
+        let u1 = events.add(json!({"type": "user", "text": "do x", "lane": "c"}))["id"].as_i64().unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "do x".into(), images: vec![], src: Some(super::Source::User(u1)) })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("Checking setup...".into())).unwrap();
+        ev_tx
+            .send(super::Ev::Tool {
+                id: "t1".into(),
+                name: "Bash".into(),
+                input: json!({"command": "echo start"}),
+                agent: None,
+            })
+            .unwrap();
+        ev_tx.send(super::Ev::Result { id: "t1".into(), text: "start".into(), error: false }).unwrap();
+        ev_tx.send(super::Ev::Reply("Started background job.".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let after_u1 = events.after(0);
+        let r1a =
+            after_u1.iter().find(|e| e["type"] == "assistant" && e["text"] == "Checking setup...").unwrap().clone();
+        let r1b = after_u1
+            .iter()
+            .find(|e| e["type"] == "assistant" && e["text"] == "Started background job.")
+            .unwrap()
+            .clone();
+        let d1 = after_u1.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == json!(u1)).unwrap().clone();
+        assert!(r1a.get("replaces").is_none());
+        assert_eq!(r1b["replaces"], r1a["id"], "intra-turn final reply edits interim bubble live: {r1b}");
+        assert_eq!(d1["final_id"], r1b["id"]);
+        assert!(d1.get("replaces").is_none(), "initial user turn_done has no inter-turn replaces: {d1}");
+
+        // 2. Unsolicited autonomous no-op turns ("ok", "noop", "chat: ok", empty) are fully suppressed.
+        let before_noops = events.last_id();
+        for noop in ["ok", "  OK.\n", "noop", "chat: ok", ""] {
+            ev_tx.send(super::Ev::Own("timer wakeup".into())).unwrap();
+            ev_tx.send(super::Ev::Step).unwrap();
+            ev_tx.send(super::Ev::Reply(noop.into())).unwrap();
+            ev_tx.send(super::Ev::End(None)).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let during_noops = events.after(before_noops);
+        assert!(
+            !during_noops.iter().any(|e| e["type"] == "assistant" || e["type"] == "turn_done" || e["lane"] == "c"),
+            "autonomous no-op replies must stay completely silent: {during_noops:?}"
+        );
+
+        // 3. A recurring watch firing in between uses its own watch_last and must not clobber active_reply_id.
+        let wtext = "watch w77777 fired: check disk";
+        cmd_tx
+            .send(super::Cmd::Deliver {
+                text: format!("[seimei] {wtext}"),
+                images: vec![],
+                src: Some(super::Source::Event(
+                    super::why(wtext),
+                    super::class(wtext),
+                    crate::watches::watch_id(wtext),
+                )),
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("Disk 80% free.".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // 4. Autonomous continuation update R2 replaces R1b on both assistant and turn_done.
+        ev_tx.send(super::Ev::Own("background update".into())).unwrap();
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("Progress: 50% done.".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Close session and simulate a server restart before R3 arrives.
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        let d = handle.await.unwrap();
+
+        let mut t2 = super::Turns::new(d);
+        let ctx2 = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h2, ev_tx2) = MockHarness::new(ctx2, None, false);
+        let (cmd_tx2, mut cmd_rx2) = tokio::sync::mpsc::unbounded_channel();
+        t2.set(Some(true), Some(false));
+        let handle2 = tokio::spawn(async move {
+            let _ = t2.session(&mut h2, &mut cmd_rx2).await;
+        });
+
+        // 5. After restart, autonomous final reply R3 chains replaces -> R2.
+        ev_tx2.send(super::Ev::Own("job finished".into())).unwrap();
+        ev_tx2.send(super::Ev::Step).unwrap();
+        ev_tx2.send(super::Ev::Reply("All done!".into())).unwrap();
+        ev_tx2.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // 6. A new user message resets active_reply_id so the next task starts a fresh bubble.
+        let u2 = events.add(json!({"type": "user", "text": "do y", "lane": "c"}))["id"].as_i64().unwrap();
+        cmd_tx2
+            .send(super::Cmd::Deliver { text: "do y".into(), images: vec![], src: Some(super::Source::User(u2)) })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx2.send(super::Ev::Step).unwrap();
+        ev_tx2.send(super::Ev::Reply("Starting y.".into())).unwrap();
+        ev_tx2.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let (close_tx2, close_rx2) = tokio::sync::oneshot::channel();
+        cmd_tx2.send(super::Cmd::Close(close_tx2)).unwrap();
+        let _ = close_rx2.await;
+        handle2.await.unwrap();
+
+        let evs = events.after(0);
+        let w1 = evs.iter().find(|e| e["type"] == "assistant" && e["watch_id"] == "w77777").unwrap();
+        assert!(w1.get("replaces").is_none(), "first watch firing must not replace user reply: {w1}");
+
+        let r2 = evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "Progress: 50% done.").unwrap();
+        let d2 = evs.iter().find(|e| e["type"] == "turn_done" && e["final_id"] == r2["id"]).expect("R2 turn_done");
+        assert_eq!(r2["replaces"], r1b["id"]);
+        assert_eq!(d2["replaces"], r1b["id"]);
+
+        let r3 = evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "All done!").unwrap();
+        let d3 = evs.iter().find(|e| e["type"] == "turn_done" && e["final_id"] == r3["id"]).expect("R3 turn_done");
+        assert_eq!(r3["replaces"], r2["id"]);
+        assert_eq!(d3["replaces"], r2["id"]);
+
+        let r4 = evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "Starting y.").unwrap();
+        assert!(r4.get("replaces").is_none(), "new user request must start a fresh bubble: {r4}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1839,6 +1984,16 @@ struct Deferred {
     src: Option<Source>,
 }
 
+/// What triggered the currently running dispatcher turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TurnKind {
+    #[default]
+    None,
+    User,
+    Watch,
+    Autonomous,
+}
+
 /// Per-turn counters and metadata for a chat-lane turn, used for live progress and `turn_done` compaction.
 struct TurnMeta {
     id: i64,
@@ -1853,6 +2008,8 @@ struct TurnMeta {
     prompt: String,
     recent_tools: Vec<String>,
     watch_id: Option<String>,
+    /// Chat-lane assistant reply id from a prior turn that this turn edits in place.
+    replaces: Option<i64>,
 }
 
 /// Everything about the dispatcher's turns, owned by its task.
@@ -1907,6 +2064,10 @@ struct Turns {
     handoff_marked: bool,
     /// The connected session's id, for the audit and rate limits.
     session: String,
+    /// What triggered the active turn, so autonomous continuations edit the current task bubble instead of spawning new ones.
+    turn_kind: TurnKind,
+    /// Active chat-lane assistant reply id for the current user request (reset on new user messages, untouched by watches).
+    active_reply_id: Option<i64>,
     /// Last chat-lane final assistant event id per watch rule id, for in-place recurring watch updates.
     watch_last: std::collections::HashMap<String, i64>,
     /// seimei stops: who waits for the session to close.
@@ -1949,6 +2110,7 @@ fn send_or_requeue(pending: &mut Vec<Content>, c: Content, h: &mut dyn Harness) 
 
 impl Turns {
     fn new(d: Arc<Dispatcher>) -> Turns {
+        let active_reply_id = d.events.last_active_reply(None);
         Turns {
             events: d.events.clone(),
             d,
@@ -1979,6 +2141,8 @@ impl Turns {
             handoff_later: None,
             handoff_marked: false,
             session: String::new(),
+            turn_kind: TurnKind::None,
+            active_reply_id,
             watch_last: Default::default(),
             closing: None,
         }
@@ -2113,18 +2277,27 @@ impl Turns {
             .or_else(|| self.events.last_watch_reply(watch_id, Some(before_id)))
     }
 
-    /// Emits `turn_done` for a completed chat-lane turn when it has steps, thoughts, merged pre-steer turns, or a watch id.
+    /// Emits `turn_done` for a completed chat-lane turn when it has steps, thoughts, merged pre-steer turns, a watch id, or an in-place replacement.
     fn emit_turn_done(&mut self, meta: TurnMeta) {
         let Some(final_id) = meta.replies.last().copied() else { return };
         let interim = meta.replies.len().saturating_sub(1);
         let steps = meta.tools + interim;
-        let replaces = meta.watch_id.as_deref().and_then(|wid| {
+        let replaces = if let Some(wid) = meta.watch_id.as_deref() {
             let cutoff = meta.replies.first().copied().unwrap_or(final_id).min(meta.id);
             let prev = self.prev_watch_reply(wid, cutoff);
             self.watch_last.insert(wid.to_string(), final_id);
             prev
-        });
-        if steps == 0 && meta.thoughts == 0 && meta.merged_turn_ids.is_empty() && meta.watch_id.is_none() {
+        } else {
+            let prev = meta.replaces.filter(|&p| p < final_id);
+            self.active_reply_id = Some(final_id);
+            prev
+        };
+        if steps == 0
+            && meta.thoughts == 0
+            && meta.merged_turn_ids.is_empty()
+            && meta.watch_id.is_none()
+            && replaces.is_none()
+        {
             return;
         }
         let duration = ((crate::util::now() - meta.started).max(0.0) * 10.0).round() / 10.0;
@@ -2192,6 +2365,7 @@ impl Turns {
                 prompt: ev["why"].as_str().unwrap_or("").to_string(),
                 recent_tools: vec![],
                 watch_id: ev["watch_id"].as_str().map(String::from),
+                replaces: None,
             });
         } else if let Some(m) = self.turn_meta.as_mut()
             && m.watch_id.is_none()
@@ -2429,6 +2603,9 @@ impl Turns {
             text = "(photo)".into();
         }
         let content = Content { text, images };
+        if !self.busy && matches!(src, Some(Source::User(_))) {
+            self.active_reply_id = None;
+        }
         self.set(None, Some(true));
         if let Some(s) = src {
             self.inputs.push(s);
@@ -2699,8 +2876,9 @@ impl Turns {
         let (lanes, quote, text) = head(text.trim(), true).expect("a final head");
         let turn = self.events.turn();
         let text = text.trim().to_string();
-        // A pure no-op reply on a watch turn ("ok" or empty) stays silent instead of bumping chat or unread.
-        if turn.contains_key("watch_id") && is_noop_watch_reply(&text) {
+        // A pure no-op reply on a watch or autonomous turn ("ok" or empty) stays silent instead of bumping chat or unread.
+        let autonomous = self.turn_kind != TurnKind::User && !turn.contains_key("re");
+        if autonomous && is_noop_watch_reply(&text) {
             self.block_lane = None;
             return;
         }
@@ -2738,10 +2916,30 @@ impl Turns {
             }
         } else if !text.is_empty() {
             ev.extend(place);
+            let going_to_chat = ev.get("lane").or_else(|| turn.get("lane")).and_then(Value::as_str) != Some("t");
+            let mut turn_replaces = None;
+            if going_to_chat {
+                if let Some(prev) = self.turn_meta.as_ref().and_then(|m| m.replies.last().copied()) {
+                    ev.insert("replaces".into(), json!(prev));
+                } else if let Some(wid) = turn.get("watch_id").and_then(Value::as_str) {
+                    if let Some(prev) = self.prev_watch_reply(wid, i64::MAX) {
+                        ev.insert("replaces".into(), json!(prev));
+                        turn_replaces = Some(prev);
+                    }
+                } else if self.turn_kind == TurnKind::Autonomous
+                    && let Some(prev) = self.active_reply_id
+                {
+                    ev.insert("replaces".into(), json!(prev));
+                    turn_replaces = Some(prev);
+                }
+            }
             let added = self.events.add(Value::Object(ev));
             if let Some(id) = added["id"].as_i64()
                 && let Some(m) = self.ensure_chat_meta(&added)
             {
+                if m.replaces.is_none() && turn_replaces.is_some() {
+                    m.replaces = turn_replaces;
+                }
                 m.replies.push(id);
                 let multi = m.replies.len() > 1;
                 if multi {
@@ -2785,6 +2983,7 @@ impl Turns {
         }
         self.stopping = false;
         self.class = Class::Noise;
+        self.turn_kind = TurnKind::None;
         self.event_turn_started = None;
         self.events.set_turn(Map::new());
         self.set(None, Some(false));
@@ -2829,6 +3028,8 @@ impl Turns {
                     carried_recent = old.recent_tools;
                 }
             }
+            self.turn_kind = TurnKind::User;
+            self.active_reply_id = None;
             self.event_turn_started = None;
             let mut turn = Map::new();
             turn.insert("lane".into(), json!("c"));
@@ -2852,6 +3053,7 @@ impl Turns {
                 prompt,
                 recent_tools: carried_recent,
                 watch_id: None,
+                replaces: None,
             });
             self.sync_progress(true);
         } else if self.events.turn().is_empty() {
@@ -2863,6 +3065,7 @@ impl Turns {
                     (self.own.take().unwrap_or_else(|| "a notice from the agent".into()), None)
                 }
             };
+            self.turn_kind = if watch_id.is_some() { TurnKind::Watch } else { TurnKind::Autonomous };
             self.event_turn_started = Some(crate::util::now());
             let mut turn = Map::new();
             turn.insert("lane".into(), json!("t"));
@@ -2878,6 +3081,7 @@ impl Turns {
     /// The held reply goes to the chat, or stays in the trajectory with the rest of its event turn.
     fn route_held(&mut self, chat: bool) {
         let Some(mut ev) = self.held.take() else { return };
+        let mut turn_replaces = None;
         if chat {
             let from = ev.remove("turn").unwrap_or(Value::Null);
             let why = ev.remove("why").unwrap_or(json!(""));
@@ -2888,10 +3092,18 @@ impl Turns {
             if !from.is_null() {
                 ev.insert("turn_id".into(), from);
             }
-            if let Some(wid) = ev.get("watch_id").and_then(Value::as_str).map(String::from)
-                && let Some(prev) = self.prev_watch_reply(&wid, i64::MAX)
+            if let Some(prev) = self.turn_meta.as_ref().and_then(|m| m.replies.last().copied()) {
+                ev.insert("replaces".into(), json!(prev));
+            } else if let Some(wid) = ev.get("watch_id").and_then(Value::as_str).map(String::from) {
+                if let Some(prev) = self.prev_watch_reply(&wid, i64::MAX) {
+                    ev.insert("replaces".into(), json!(prev));
+                    turn_replaces = Some(prev);
+                }
+            } else if self.turn_kind == TurnKind::Autonomous
+                && let Some(prev) = self.active_reply_id
             {
                 ev.insert("replaces".into(), json!(prev));
+                turn_replaces = Some(prev);
             }
         }
         let added = self.events.add(Value::Object(ev));
@@ -2899,6 +3111,9 @@ impl Turns {
             && let Some(id) = added["id"].as_i64()
             && let Some(m) = self.ensure_chat_meta(&added)
         {
+            if m.replaces.is_none() && turn_replaces.is_some() {
+                m.replaces = turn_replaces;
+            }
             m.replies.push(id);
         }
     }

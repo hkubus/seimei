@@ -881,6 +881,7 @@ public final class ChatLog {
         var trigKey: String?
         var baseWhy: String
         var count: Int
+        var countedTurns: Set<Int64>
         var updatedAt: Double
         var appliedIds: Set<Int64>
     }
@@ -891,6 +892,10 @@ public final class ChatLog {
     private var watchByMsgId: [Int64: String] = [:]
     private var turnWatchId: [Int64: String] = [:]
     private var turnWhy: [Int64: String] = [:]
+    private var msgRootId: [Int64: Int64] = [:]
+    private var appliedMsgIds: [Int64: Set<Int64>] = [:]
+    private var msgTrigKey: [Int64: String] = [:]
+    private var detachedInterimByTurn: [Int64: [ActivityStep]] = [:]
     private var handoffNoteKey: [Int64: String] = [:]
     private var quickRe: [String: Int64] = [:]
     private var tools: [String: Int] = [:]
@@ -1142,6 +1147,7 @@ public final class ChatLog {
         let evTurnId = jsonInt64(ev, "turn_id")
         let evWatchId = jsonStr(ev, "watch_id")
         let evWhy = jsonStr(ev, "why")
+        let replaces = jsonInt64(ev, "replaces")
         if !evWatchId.isEmpty {
             if evTurnId > 0 { turnWatchId[evTurnId] = evWatchId }
             if fId > 0 { turnWatchId[fId] = evWatchId }
@@ -1151,8 +1157,16 @@ public final class ChatLog {
             if fId > 0 { turnWhy[fId] = evWhy }
         }
 
+        let willReplaceInPlace: Bool = {
+            guard type == "assistant" && compactTurns && replaces > 0 else { return false }
+            if !evWatchId.isEmpty {
+                let resolvedWid = watchEntries[evWatchId] != nil ? evWatchId : (watchByMsgId[replaces] ?? evWatchId)
+                if let entry = watchEntries[resolvedWid], msgAt[entry.msgId] != nil { return true }
+            }
+            return resolveRootMsgId(replaces) != nil
+        }()
         if lane == "c" && fId > 0 && type != "tool_result" && type != "user" {
-            if seenFrom[fId] == nil {
+            if seenFrom[fId] == nil && !willReplaceInPlace {
                 activityIndex = nil
                 if let tk = addTrig(key: "from\(key)", why: evWhy) {
                     seenFrom[fId] = tk
@@ -1275,23 +1289,34 @@ public final class ChatLog {
             if type == "assistant" && evTurnId > 0 {
                 liveActivityByTurn.removeValue(forKey: evTurnId)
             }
-            let replaces = jsonInt64(ev, "replaces")
             if type == "assistant" && compactTurns && !evWatchId.isEmpty && replaces > 0 {
                 let resolvedWid = watchEntries[evWatchId] != nil ? evWatchId : (watchByMsgId[replaces] ?? evWatchId)
                 if var entry = watchEntries[resolvedWid], !entry.appliedIds.contains(id),
                    let rootIdx = msgAt[entry.msgId],
-                   case .msg(let rk, let rRole, _, let rImgs, _, let rFiles, let rAnc, let rRep, let rTh, let rTn, let rSnd, let rOffer, let rVoiced, _, let rTag) = items[rootIdx] {
+                   case .msg(let rk, let rRole, let rText, let rImgs, _, let rFiles, let rAnc, let rRep, let rTh, let rTn, let rSnd, let rOffer, let rVoiced, let rTrace, let rTag) = items[rootIdx] {
+                    let sameTurn = evTurnId > 0 && itemTurnId[rk] == evTurnId
+                    if sameTurn {
+                        let trimmed = rText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            detachedInterimByTurn[evTurnId, default: []].append(.interim(id: replaces, text: rText))
+                        }
+                    }
                     items[rootIdx] = .msg(
                         key: rk, role: rRole, text: text, images: rImgs, t: t > 0 ? t : entry.updatedAt,
                         files: rFiles, anchor: rAnc, reply: rRep, thread: rTh, threadName: rTn,
-                        sender: rSnd, offer: rOffer, voiced: rVoiced, trace: nil, tag: rTag
+                        sender: rSnd, offer: rOffer, voiced: rVoiced, trace: sameTurn ? rTrace : nil, tag: rTag
                     )
                     said[entry.msgId] = text
-                    entry.count += 1
+                    if evTurnId == 0 || !entry.countedTurns.contains(evTurnId) {
+                        entry.count += 1
+                        if evTurnId > 0 { entry.countedTurns.insert(evTurnId) }
+                    }
+                    if evTurnId > 0 { itemTurnId[rk] = evTurnId }
                     if t > 0 { entry.updatedAt = t }
                     if id > 0 {
                         entry.appliedIds.insert(id)
                         watchByMsgId[id] = resolvedWid
+                        msgRootId[id] = entry.msgId
                     }
                     var snapNeeded = false
                     let snap = snapshotIndexKeys()
@@ -1307,6 +1332,37 @@ public final class ChatLog {
                     if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: rk, kind: .updated)) }
                     return
                 }
+            }
+            if type == "assistant" && compactTurns && replaces > 0,
+               let rootId = resolveRootMsgId(replaces),
+               !(appliedMsgIds[rootId]?.contains(id) ?? false),
+               let rootIdx = msgAt[rootId],
+               case .msg(let rk, let rRole, let rText, let rImgs, let rT, let rFiles, let rAnc, let rRep, let rTh, let rTn, let rSnd, let rOffer, let rVoiced, let rTrace, let rTag) = items[rootIdx] {
+                let sameTurn = evTurnId > 0 && itemTurnId[rk] == evTurnId
+                if sameTurn {
+                    let trimmed = rText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        detachedInterimByTurn[evTurnId, default: []].append(.interim(id: replaces, text: rText))
+                    }
+                }
+                items[rootIdx] = .msg(
+                    key: rk, role: rRole, text: text, images: rImgs, t: t > 0 ? t : rT,
+                    files: rFiles, anchor: rAnc, reply: rRep, thread: rTh, threadName: rTn,
+                    sender: rSnd, offer: rOffer, voiced: rVoiced, trace: rTrace, tag: rTag
+                )
+                said[rootId] = text
+                if id > 0 {
+                    msgRootId[id] = rootId
+                    appliedMsgIds[rootId, default: [rootId]].insert(id)
+                }
+                if evTurnId > 0 { itemTurnId[rk] = evTurnId }
+                if fId > 0, let dupKey = seenFrom[fId], !dupKey.isEmpty, dupKey != msgTrigKey[rootId] {
+                    let snap = snapshotIndexKeys()
+                    items.removeAll { $0.id == dupKey }
+                    reindex(snap)
+                }
+                if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: rk, kind: .updated)) }
+                return
             }
             let anchor: Anchor?
             if type == "user" && !jsonStr(ev, "quote").isEmpty {
@@ -1354,13 +1410,19 @@ public final class ChatLog {
                 sender: sender, offer: false, voiced: voiced, trace: nil, tag: tag
             ))
             if id > 0 { msgAt[id] = at }
+            if type == "assistant" && id > 0 {
+                appliedMsgIds[id] = [id]
+                if fId > 0, let tk = seenFrom[fId], !tk.isEmpty {
+                    msgTrigKey[id] = tk
+                }
+            }
             if type == "assistant" && evTurnId > 0 { itemTurnId[key] = evTurnId }
             if type == "assistant" && isQuick && re > 0 { quickRe[key] = re }
             if type == "assistant" && compactTurns && !evWatchId.isEmpty && watchEntries[evWatchId] == nil && evTurnId == 0 {
                 let trigKey = (fId > 0 ? seenFrom[fId] : nil).flatMap { $0.isEmpty ? nil : $0 }
                 watchEntries[evWatchId] = WatchEntry(
                     msgKey: key, msgId: id, trigKey: trigKey,
-                    baseWhy: evWhy, count: 1, updatedAt: t,
+                    baseWhy: evWhy, count: 1, countedTurns: [], updatedAt: t,
                     appliedIds: id > 0 ? [id] : []
                 )
                 if id > 0 { watchByMsgId[id] = evWatchId }
@@ -1501,8 +1563,15 @@ public final class ChatLog {
         return false
     }
 
+    /// Resolves any event id in a replacement chain (`R1 <- R2 <- R3`) to its mounted root message id.
+    private func resolveRootMsgId(_ id: Int64) -> Int64? {
+        guard id > 0 else { return nil }
+        let root = msgRootId[id] ?? id
+        return msgAt[root] != nil ? root : nil
+    }
+
     /// Folds activity blocks and interim replies from a tracked turn (and any merged pre-steer turns) into a TurnTrace on its final reply.
-    /// Recurring watch turns with the same `watch_id` edit their existing chat message in place instead of leaving duplicate bubbles.
+    /// Any chat-lane turn carrying `replaces` (recurring watches or autonomous continuation turns) edits its target bubble in place.
     private func compactTrackedTurn(
         turnId: Int64, mergedTurnIds: [Int64] = [], finalId: Int64,
         steps: Int, thoughts: Int, duration: Double,
@@ -1513,16 +1582,49 @@ public final class ChatLog {
             ? watchId
             : (turnWatchId[turnId] ?? (replaces > 0 ? (watchByMsgId[replaces] ?? "") : ""))
         let existingEntry = resolvedWatchId.isEmpty ? nil : watchEntries[resolvedWatchId]
-        let alreadyApplied = existingEntry?.appliedIds.contains(finalId) ?? false
+        let replacedRootId: Int64? = {
+            if !resolvedWatchId.isEmpty {
+                if existingEntry == nil && msgAt[finalId] == nil {
+                    return resolveRootMsgId(finalId)
+                }
+                return nil
+            }
+            if replaces > 0 {
+                return resolveRootMsgId(replaces)
+            }
+            return msgAt[finalId] == nil ? resolveRootMsgId(finalId) : nil
+        }()
+        let isNonWatchReplace = resolvedWatchId.isEmpty && replaces > 0 && replacedRootId != nil
+        let alreadyApplied: Bool = {
+            if let existingEntry { return existingEntry.appliedIds.contains(finalId) }
+            if let rootId = replacedRootId { return appliedMsgIds[rootId]?.contains(finalId) ?? false }
+            return false
+        }()
         guard alreadyApplied || msgAt[finalId] != nil else { return }
 
         let fk = "e\(finalId)"
-        let allTurns = Set(mergedTurnIds + [turnId])
+        let targetRootId = existingEntry?.msgId ?? replacedRootId ?? finalId
+        let targetKey = "e\(targetRootId)"
+        let orderedTurns = mergedTurnIds + [turnId]
+        let allTurns = Set(orderedTurns)
+        var detachedInterims: [ActivityStep] = []
+        for tid in orderedTurns {
+            if let saved = detachedInterimByTurn.removeValue(forKey: tid) {
+                detachedInterims.append(contentsOf: saved)
+            }
+        }
         var traceItems: [ActivityStep] = []
         var removeKeys: Set<String> = []
         for item in items {
             let k = item.id
-            guard k != fk, k != existingEntry?.msgKey, let itTurn = itemTurnId[k], allTurns.contains(itTurn) else { continue }
+            if k == targetKey {
+                if !detachedInterims.isEmpty {
+                    traceItems.append(contentsOf: detachedInterims)
+                    detachedInterims.removeAll()
+                }
+                continue
+            }
+            guard k != fk, let itTurn = itemTurnId[k], allTurns.contains(itTurn) else { continue }
             switch item {
             case .activity(_, let actSteps):
                 traceItems.append(contentsOf: actSteps)
@@ -1539,6 +1641,9 @@ public final class ChatLog {
             default:
                 break
             }
+        }
+        if !detachedInterims.isEmpty {
+            traceItems.append(contentsOf: detachedInterims)
         }
 
         let toolSteps = traceItems.reduce(0) { acc, s in
@@ -1580,11 +1685,15 @@ public final class ChatLog {
                 nextT = fT > 0 ? fT : (evT > 0 ? evT : rT)
                 nextFiles = fFiles
                 said[entry.msgId] = fText
-                entry.count += 1
+                if !entry.countedTurns.contains(turnId) {
+                    entry.count += 1
+                    entry.countedTurns.insert(turnId)
+                }
                 if nextT > 0 { entry.updatedAt = nextT }
                 entry.appliedIds.insert(finalId)
                 if fk != rk { removeKeys.insert(fk) }
                 watchByMsgId[finalId] = resolvedWatchId
+                msgRootId[finalId] = entry.msgId
             }
             items[rootIdx] = .msg(
                 key: rk, role: rRole, text: nextText, images: nextImgs, t: nextT, files: nextFiles,
@@ -1611,7 +1720,61 @@ public final class ChatLog {
             return
         }
 
-        guard let finalIdx = msgAt[finalId],
+        if isNonWatchReplace, let rootId = replacedRootId, let rootIdx = msgAt[rootId],
+           case .msg(let rk, let rRole, let rText, let rImgs, let rT, let rFiles, let rAnc, let rRep, let rTh, let rTn, let rSnd, let rOffer, let rVoiced, let rTrace, let rTag) = items[rootIdx] {
+            var nextText = rText
+            var nextImgs = rImgs
+            var nextT = rT
+            var nextFiles = rFiles
+            if !alreadyApplied, let finalIdx = msgAt[finalId],
+               case .msg(_, "assistant", let fText, let fImgs, let fT, let fFiles, _, _, _, _, _, _, _, _, _) = items[finalIdx] {
+                nextText = fText
+                nextImgs = fImgs
+                nextT = fT > 0 ? fT : (evT > 0 ? evT : rT)
+                nextFiles = fFiles
+                said[rootId] = fText
+                appliedMsgIds[rootId, default: [rootId]].insert(finalId)
+                msgRootId[finalId] = rootId
+                if fk != rk { removeKeys.insert(fk) }
+            }
+            let mergedTrace: TurnTrace?
+            if let newTrace = trace {
+                if let existingTrace = rTrace {
+                    mergedTrace = TurnTrace(
+                        steps: existingTrace.steps + newTrace.steps,
+                        thoughts: existingTrace.thoughts + newTrace.thoughts,
+                        duration: existingTrace.duration + newTrace.duration,
+                        failed: existingTrace.failed + newTrace.failed,
+                        items: existingTrace.items + newTrace.items
+                    )
+                } else {
+                    mergedTrace = newTrace
+                }
+            } else {
+                mergedTrace = rTrace
+            }
+            items[rootIdx] = .msg(
+                key: rk, role: rRole, text: nextText, images: nextImgs, t: nextT, files: nextFiles,
+                anchor: rAnc, reply: rRep, thread: rTh, threadName: rTn, sender: rSnd,
+                offer: rOffer, voiced: rVoiced, trace: mergedTrace, tag: rTag
+            )
+            for tid in allTurns {
+                if let dupTrig = seenFrom[tid], !dupTrig.isEmpty, dupTrig != msgTrigKey[rootId] {
+                    removeKeys.insert(dupTrig)
+                }
+            }
+            let snap = snapshotIndexKeys()
+            if !removeKeys.isEmpty {
+                items.removeAll { removeKeys.contains($0.id) }
+                for k in removeKeys { itemTurnId.removeValue(forKey: k) }
+                reindex(snap)
+            }
+            pruneAdjacentQuickAnchors()
+            if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: rk, kind: .updated)) }
+            return
+        }
+
+        guard let finalIdx = msgAt[targetRootId],
               case .msg(
                 _, let fRole, let fText, let fImgs, let fT, let fFiles, let fAnc,
                 let fRep, let fTh, let fTn, let fSnd, let fOffer, let fVoiced, _, let fTag
@@ -1619,12 +1782,12 @@ public final class ChatLog {
             return
         }
         if resolvedWatchId.isEmpty && trace == nil {
-            if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: fk, kind: .finished)) }
+            if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: targetKey, kind: .finished)) }
             return
         }
 
         items[finalIdx] = .msg(
-            key: fk, role: fRole, text: fText, images: fImgs, t: fT, files: fFiles, anchor: fAnc,
+            key: targetKey, role: fRole, text: fText, images: fImgs, t: fT, files: fFiles, anchor: fAnc,
             reply: fRep, thread: fTh, threadName: fTn, sender: fSnd, offer: fOffer, voiced: fVoiced,
             trace: trace, tag: fTag
         )
@@ -1641,30 +1804,34 @@ public final class ChatLog {
         for tid in allTurns {
             if let trigKey = seenFrom[tid], !trigKey.isEmpty,
                let tIdx = items.firstIndex(where: { $0.id == trigKey }),
-               let fIdx = items.firstIndex(where: { $0.id == fk }) {
+               let fIdx = items.firstIndex(where: { $0.id == targetKey }) {
                 foundTrigKey = trigKey
                 if tIdx + 1 != fIdx {
                     let trigItem = items.remove(at: tIdx)
-                    let targetIdx = items.firstIndex(where: { $0.id == fk }) ?? items.count
+                    let targetIdx = items.firstIndex(where: { $0.id == targetKey }) ?? items.count
                     items.insert(trigItem, at: targetIdx)
                     mutated = true
                 }
             }
         }
+        if let foundTrigKey, msgTrigKey[targetRootId] == nil {
+            msgTrigKey[targetRootId] = foundTrigKey
+        }
         if !resolvedWatchId.isEmpty {
             let baseWhy = turnWhy[turnId] ?? ""
+            let applied: Set<Int64> = Set([targetRootId, finalId].filter { $0 > 0 })
             watchEntries[resolvedWatchId] = WatchEntry(
-                msgKey: fk, msgId: finalId, trigKey: foundTrigKey,
-                baseWhy: baseWhy, count: 1, updatedAt: fT > 0 ? fT : evT,
-                appliedIds: [finalId]
+                msgKey: targetKey, msgId: targetRootId, trigKey: foundTrigKey,
+                baseWhy: baseWhy, count: 1, countedTurns: [turnId], updatedAt: fT > 0 ? fT : evT,
+                appliedIds: applied
             )
-            watchByMsgId[finalId] = resolvedWatchId
+            for mid in applied { watchByMsgId[mid] = resolvedWatchId }
         }
         if mutated {
             reindex(snap)
         }
         pruneAdjacentQuickAnchors()
-        if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: fk, kind: .finished)) }
+        if lane == "c" { pendingUpdates.append(ChatRowUpdate(key: targetKey, kind: .finished)) }
     }
 
     /// Compacts pre-turn_done historical turns (user and promoted watch/event turns) that have activity steps before a final reply.
