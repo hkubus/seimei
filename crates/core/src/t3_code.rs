@@ -17,8 +17,9 @@ use tokio::sync::oneshot;
 
 use crate::paths::expand;
 use crate::sessions::{self, Live, OpenCall, Own, Pending, SendOutcome, SessionSource};
+use crate::tasks::ExternalTask;
 use crate::transcripts::summary;
-use crate::util::{as_text, chars, config_file};
+use crate::util::{as_text, chars, config_file, sha256_hex};
 
 /// The kind its rows carry in the session list.
 pub const KIND: &str = "t3code";
@@ -37,7 +38,13 @@ const PROJECTS_TTL: Duration = Duration::from_secs(60);
 pub struct Source;
 pub static SOURCE: Source = Source;
 
-type ProjectsEntry = (String, Instant, HashMap<String, String>);
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProjectInfo {
+    pub(crate) title: String,
+    pub(crate) root: String,
+}
+
+type ProjectsEntry = (String, Instant, HashMap<String, ProjectInfo>);
 type ClientEntry = Option<(Config, Arc<Client>)>;
 type FileStamp = Option<(u64, Option<SystemTime>)>;
 
@@ -51,7 +58,7 @@ struct ConfigCache {
 
 /// Cached API fingerprint per thread id so intermediate follow ticks avoid remote calls.
 static API_STAMPS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
-/// Cached `projectId -> workspaceRoot` map keyed by server URL.
+/// Cached `projectId -> ProjectInfo` map keyed by server URL.
 static PROJECTS_CACHE: LazyLock<Mutex<ProjectsEntry>> =
     LazyLock::new(|| Mutex::new((String::new(), Instant::now() - PROJECTS_TTL * 2, HashMap::new())));
 /// Cached shared client keyed by `(url, token, ca_file)` so HTTP/2 and MCP sessions are reused.
@@ -60,6 +67,13 @@ static CLIENT_CACHE: LazyLock<Mutex<ClientEntry>> = LazyLock::new(Default::defau
 static CONFIG_CACHE: LazyLock<Mutex<Option<ConfigCache>>> = LazyLock::new(Default::default);
 /// Latest rows from `live()`, reused by `inbox_rows` so the inbox loop never polls the network.
 static LAST_LIVE: LazyLock<Mutex<Vec<Live>>> = LazyLock::new(Default::default);
+/// Latest authoritative board snapshot from `live()`, consumed by `Watcher::run` to sync the task board.
+static LAST_BOARD_SYNC: LazyLock<Mutex<Option<Vec<ExternalTask>>>> = LazyLock::new(Default::default);
+
+/// Take the latest active T3 Code thread snapshot produced by `live()`, if a poll succeeded since the last call.
+pub fn take_board_snapshot() -> Option<Vec<ExternalTask>> {
+    LAST_BOARD_SYNC.lock().unwrap().take()
+}
 
 /// Drop idle T3 Code caches so inactive periods release heap memory.
 pub fn evict_idle() {
@@ -76,6 +90,7 @@ pub fn evict_idle() {
     let mut live = LAST_LIVE.lock().unwrap();
     live.clear();
     live.shrink_to_fit();
+    *LAST_BOARD_SYNC.lock().unwrap() = None;
 }
 
 /// Dedicated single-threaded tokio runtime on its own OS thread for sync `SessionSource` calls.
@@ -414,8 +429,122 @@ fn map_status(status: &str, pending_count: u64) -> String {
     }
 }
 
-/// Fetch and cache `projectId -> workspaceRoot` for the configured server.
-fn project_roots(client: &Arc<Client>) -> HashMap<String, String> {
+/// Map T3 Code's thread status to seimei's task board states.
+pub fn map_task_state(status: &str, pending_count: u64) -> &'static str {
+    if pending_count > 0 || status == "waiting" {
+        return "asks";
+    }
+    match status {
+        "running" | "starting" | "preparing" | "queued" => "running",
+        "interrupted" | "failed" | "error" | "cancelled" | "rolled_back" => "paused",
+        _ => "review",
+    }
+}
+
+/// Deterministic task board id for T3 Code thread `tid`, distinct from `#NN` and `tNN`.
+pub fn task_id(tid: &str) -> String {
+    format!("t3:{}", &sha256_hex(tid.as_bytes())[..8])
+}
+
+fn non_empty_str(v: &Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn path_leaf(p: &str) -> Option<String> {
+    Path::new(p).file_name().and_then(|n| n.to_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+}
+
+/// Extract git branch or worktree label from a T3 Code thread payload, when present.
+pub(crate) fn extract_branch(t: &Value) -> Option<String> {
+    if let Some(b) = [
+        non_empty_str(&t["branch"]),
+        non_empty_str(&t["gitBranch"]),
+        non_empty_str(&t["workspace"]["branch"]),
+        non_empty_str(&t["worktreeName"]),
+        non_empty_str(&t["worktree"]["branch"]),
+        non_empty_str(&t["worktree"]["name"]),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    {
+        return Some(b.to_string());
+    }
+    if let Some(wt) = non_empty_str(&t["worktree"]) {
+        return if wt.starts_with('/') || wt.starts_with('~') { path_leaf(wt) } else { Some(wt.to_string()) };
+    }
+    [
+        non_empty_str(&t["worktreePath"]),
+        non_empty_str(&t["workspace"]["worktreePath"]),
+        non_empty_str(&t["worktree"]["path"]),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(path_leaf)
+}
+
+/// Owner label for a mirrored T3 Code task.
+pub(crate) fn board_owner(model: Option<&str>) -> String {
+    match model.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) => format!("{KIND} ({m})"),
+        None => KIND.into(),
+    }
+}
+
+fn project_name(t: &Value, info: Option<&ProjectInfo>) -> String {
+    if let Some(title) = info.map(|p| p.title.trim()).filter(|s| !s.is_empty()) {
+        return title.to_string();
+    }
+    for field in ["projectTitle", "projectName"] {
+        if let Some(name) = non_empty_str(&t[field]) {
+            return name.to_string();
+        }
+    }
+    if let Some(root) = info.map(|p| p.root.as_str()).filter(|s| !s.is_empty())
+        && let Some(leaf) = path_leaf(root)
+    {
+        return leaf;
+    }
+    KIND.into()
+}
+
+/// Build task board entries for active (unsettled, top-level) T3 Code threads.
+pub(crate) fn external_tasks_from_threads(
+    threads: &[Value],
+    projects: &HashMap<String, ProjectInfo>,
+    own: &Own,
+) -> Vec<ExternalTask> {
+    let mut out = vec![];
+    for t in threads {
+        let tid = as_text(&t["threadId"]);
+        if tid.is_empty() || t["parentThreadId"].is_string() || own.contains_key(&tid) {
+            continue;
+        }
+        if t["settled"].as_bool() == Some(true) {
+            continue;
+        }
+        let title = t["title"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let name = title.map_or_else(|| format!("t3 {}", chars(&tid, 8)), String::from);
+        let pid_str = as_text(&t["projectId"]);
+        let project = project_name(t, projects.get(&pid_str));
+        let status_raw = t["status"].as_str().unwrap_or("idle");
+        let pending = t["pendingRequestCount"].as_u64().unwrap_or(0);
+        out.push(ExternalTask {
+            id: task_id(&tid),
+            external_id: tid.clone(),
+            title: name,
+            project,
+            owner: board_owner(t["model"].as_str()),
+            state: map_task_state(status_raw, pending).to_string(),
+            branch: extract_branch(t),
+            session_pid: Some(key(&tid)),
+        });
+    }
+    out
+}
+
+/// Fetch and cache `projectId -> ProjectInfo` for the configured server.
+fn projects(client: &Arc<Client>) -> HashMap<String, ProjectInfo> {
     {
         let cache = PROJECTS_CACHE.lock().unwrap();
         if cache.0 == client.url() && cache.1.elapsed() < PROJECTS_TTL {
@@ -429,9 +558,10 @@ fn project_roots(client: &Arc<Client>) -> HashMap<String, String> {
     if let Ok(val) = fetched {
         for p in val["projects"].as_array().into_iter().flatten() {
             let id = as_text(&p["id"]);
+            let title = as_text(&p["title"]);
             let root = as_text(&p["workspaceRoot"]);
-            if !id.is_empty() && !root.is_empty() {
-                map.insert(id, root);
+            if !id.is_empty() && (!title.is_empty() || !root.is_empty()) {
+                map.insert(id, ProjectInfo { title, root });
             }
         }
     }
@@ -444,12 +574,14 @@ fn project_roots(client: &Arc<Client>) -> HashMap<String, String> {
 pub fn live(own: &Own) -> Vec<Live> {
     let Some(cfg) = configured() else {
         LAST_LIVE.lock().unwrap().clear();
+        *LAST_BOARD_SYNC.lock().unwrap() = None;
         return vec![];
     };
     let Ok(client) = shared_client(&cfg) else {
+        *LAST_BOARD_SYNC.lock().unwrap() = None;
         return vec![];
     };
-    let roots = project_roots(&client);
+    let projs = projects(&client);
     let settled = cfg.settled;
     let c = client.clone();
     let res = run_sync(async move {
@@ -460,10 +592,15 @@ pub fn live(own: &Own) -> Vec<Live> {
         c.call_tool("t3_thread_list", args, Duration::from_secs(6)).await
     });
     let Ok(val) = res else {
+        *LAST_BOARD_SYNC.lock().unwrap() = None;
         return vec![];
     };
+    let threads = val["threads"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let board_tasks = external_tasks_from_threads(threads, &projs, own);
+    *LAST_BOARD_SYNC.lock().unwrap() = Some(board_tasks);
+
     let mut all_rows = vec![];
-    for t in val["threads"].as_array().into_iter().flatten() {
+    for t in threads {
         let tid = as_text(&t["threadId"]);
         if tid.is_empty() || t["parentThreadId"].is_string() {
             continue;
@@ -471,7 +608,7 @@ pub fn live(own: &Own) -> Vec<Live> {
         let title = t["title"].as_str().map(str::trim).filter(|s| !s.is_empty());
         let name = title.map_or_else(|| format!("t3 {}", chars(&tid, 8)), String::from);
         let pid_str = as_text(&t["projectId"]);
-        let cwd = roots.get(&pid_str).cloned().unwrap_or_default();
+        let cwd = projs.get(&pid_str).map(|p| p.root.clone()).unwrap_or_default();
         let created = parse_rfc3339(&t["createdAt"]);
         let updated = parse_rfc3339(&t["updatedAt"]);
         let status_raw = t["status"].as_str().unwrap_or("idle");
@@ -824,6 +961,122 @@ mod tests {
         assert_eq!(map_status("failed", 0), "failed");
         assert_eq!(map_status("completed", 0), "idle");
         assert_eq!(map_status("idle", 0), "idle");
+    }
+
+    #[test]
+    fn task_state_mapping_covers_all_thread_states() {
+        assert_eq!(map_task_state("running", 0), "running");
+        assert_eq!(map_task_state("starting", 0), "running");
+        assert_eq!(map_task_state("preparing", 0), "running");
+        assert_eq!(map_task_state("queued", 0), "running");
+        assert_eq!(map_task_state("waiting", 0), "asks");
+        assert_eq!(map_task_state("running", 1), "asks");
+        assert_eq!(map_task_state("idle", 2), "asks");
+        assert_eq!(map_task_state("idle", 0), "review");
+        assert_eq!(map_task_state("completed", 0), "review");
+        assert_eq!(map_task_state("interrupted", 0), "paused");
+        assert_eq!(map_task_state("failed", 0), "paused");
+        assert_eq!(map_task_state("error", 0), "paused");
+        assert_eq!(map_task_state("cancelled", 0), "paused");
+        assert_eq!(map_task_state("rolled_back", 0), "paused");
+    }
+
+    #[test]
+    fn extract_branch_reads_branch_and_worktree_fields() {
+        assert_eq!(
+            extract_branch(&json!({"branch": "feat/t3code-tasks-sync"})).as_deref(),
+            Some("feat/t3code-tasks-sync")
+        );
+        assert_eq!(extract_branch(&json!({"gitBranch": "fix/auth"})).as_deref(), Some("fix/auth"));
+        assert_eq!(extract_branch(&json!({"workspace": {"branch": "main"}})).as_deref(), Some("main"));
+        assert_eq!(extract_branch(&json!({"worktreeName": "wt-login"})).as_deref(), Some("wt-login"));
+        assert_eq!(
+            extract_branch(&json!({"worktreePath": "/opt/worktrees/app/feat-sync"})).as_deref(),
+            Some("feat-sync")
+        );
+        assert_eq!(extract_branch(&json!({"worktree": "/tmp/wt/demo"})).as_deref(), Some("demo"));
+        assert_eq!(extract_branch(&json!({"worktree": "demo-wt"})).as_deref(), Some("demo-wt"));
+        assert_eq!(extract_branch(&json!({"branch": "   "})), None);
+        assert_eq!(extract_branch(&json!({})), None);
+    }
+
+    #[test]
+    fn external_tasks_filters_settled_subagents_and_own_and_maps_fields() {
+        let mut projs = HashMap::new();
+        projs.insert("p1".into(), ProjectInfo { title: "seimei".into(), root: "/repo/seimei".into() });
+        projs.insert("p2".into(), ProjectInfo { title: String::new(), root: "/srv/worker-app".into() });
+        let mut own = Own::new();
+        own.insert("th-own".into(), "shikigami dev".into());
+
+        let threads = vec![
+            json!({
+                "threadId": "th-active",
+                "projectId": "p1",
+                "title": "Sync tasks board",
+                "status": "running",
+                "model": "model-a",
+                "branch": "feat/sync",
+                "settled": false
+            }),
+            json!({
+                "threadId": "th-ask",
+                "projectId": "p2",
+                "title": "Clarify config",
+                "status": "idle",
+                "pendingRequestCount": 1,
+                "settled": false
+            }),
+            json!({
+                "threadId": "th-settled",
+                "projectId": "p1",
+                "title": "Already finished",
+                "status": "completed",
+                "settled": true
+            }),
+            json!({
+                "threadId": "th-sub",
+                "parentThreadId": "th-active",
+                "projectId": "p1",
+                "title": "Subagent helper",
+                "status": "running",
+                "settled": false
+            }),
+            json!({
+                "threadId": "th-own",
+                "projectId": "p1",
+                "title": "Owned by shikigami",
+                "status": "running",
+                "settled": false
+            }),
+            json!({
+                "threadId": "th-scratch",
+                "title": "",
+                "status": "interrupted",
+                "settled": false
+            }),
+        ];
+
+        let tasks = external_tasks_from_threads(&threads, &projs, &own);
+        assert_eq!(tasks.len(), 3);
+
+        assert_eq!(tasks[0].id, task_id("th-active"));
+        assert!(tasks[0].id.starts_with("t3:"));
+        assert_eq!(tasks[0].external_id, "th-active");
+        assert_eq!(tasks[0].project, "seimei");
+        assert_eq!(tasks[0].title, "Sync tasks board");
+        assert_eq!(tasks[0].owner, "t3code (model-a)");
+        assert_eq!(tasks[0].state, "running");
+        assert_eq!(tasks[0].branch.as_deref(), Some("feat/sync"));
+        assert_eq!(tasks[0].session_pid, Some(key("th-active")));
+
+        assert_eq!(tasks[1].project, "worker-app");
+        assert_eq!(tasks[1].owner, "t3code");
+        assert_eq!(tasks[1].state, "asks");
+        assert_eq!(tasks[1].branch, None);
+
+        assert_eq!(tasks[2].project, "t3code");
+        assert_eq!(tasks[2].title, "t3 th-scrat");
+        assert_eq!(tasks[2].state, "paused");
     }
 
     #[test]

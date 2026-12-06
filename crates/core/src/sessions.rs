@@ -1313,6 +1313,9 @@ impl Watcher {
             let scanned = tokio::task::spawn_blocking(move || {
                 let own = me.pool.own_sessions();
                 let (mut rows, targets) = listing_with_targets(&own);
+                if let Some(t3_tasks) = t3_code::take_board_snapshot() {
+                    me.pool.board.lock().unwrap().sync_external(t3_code::KIND, &t3_tasks);
+                }
                 let lines = me.happenings.lock().unwrap().scan(&rows);
                 me.mark(&mut rows);
                 *me.targets.lock().unwrap() = targets;

@@ -100,8 +100,8 @@ struct TasksView: View {
             taskGroupHeader("Needs you", count: now.needsCount, color: t.warn)
             let mineShown = moreMine ? now.mine : Array(now.mine.prefix(1))
             let rows: [(TaskItem, String, String)] =
-                now.asks.map { ($0, "ask", "\($0.owner) \u{00B7} question") }
-                + now.review.map { ($0, "review", "\($0.owner) \u{00B7} review") }
+                now.asks.map { ($0, "ask", taskSubtitle($0, suffix: "question", includeProject: true)) }
+                + now.review.map { ($0, "review", taskSubtitle($0, suffix: "review", includeProject: true)) }
                 + mineShown.map { ($0, "you", "your task") }
             let extraMine = now.mine.count - mineShown.count
             let total = rows.count + (extraMine > 0 ? 1 : 0)
@@ -153,7 +153,7 @@ struct TasksView: View {
         if !now.running.isEmpty {
             taskGroupHeader("Running", count: now.running.count, color: t.primary)
             ForEach(Array(now.running.enumerated()), id: \.element.id) { idx, item in
-                let sub = [item.owner, item.currentStep].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
+                let sub = taskSubtitle(item, suffix: item.currentStep, includeProject: true)
                 taskCard(
                     item,
                     kind: "run",
@@ -308,7 +308,7 @@ struct TasksView: View {
                 let baseDoneIdx = proj.done.isEmpty ? 1 : 2
                 ForEach(Array(doneRows.enumerated()), id: \.element.id) { idx, item in
                     taskCard(
-                        item, kind: "done", sub: "done",
+                        item, kind: "done", sub: taskSubtitle(item, suffix: "done", includeProject: false),
                         shape: segmentShape(index: baseDoneIdx + idx, count: rowCount),
                         warm: false, showBar: false
                     )
@@ -316,8 +316,9 @@ struct TasksView: View {
 
                 let baseLiveIdx = baseDoneIdx + doneRows.count
                 ForEach(Array(proj.live.enumerated()), id: \.element.id) { idx, item in
-                    let kind = item.state == "asks" ? "ask" : (item.state == "running" ? "run" : (item.isYou ? "you" : "open"))
-                    let sub = item.currentStep ?? (nextIds.contains(item.id) ? "next" : item.state)
+                    let kind = item.state == "asks" ? "ask" : (item.state == "review" ? "review" : (item.state == "running" ? "run" : (item.isYou ? "you" : "open")))
+                    let tail = item.currentStep ?? (nextIds.contains(item.id) ? "next" : item.state)
+                    let sub = taskSubtitle(item, suffix: tail, includeProject: false)
                     taskCard(
                         item, kind: kind, sub: sub,
                         shape: segmentShape(index: baseLiveIdx + idx, count: rowCount),
@@ -328,69 +329,120 @@ struct TasksView: View {
         }
     }
 
+    private func taskSubtitle(_ task: TaskItem, suffix: String? = nil, includeProject: Bool) -> String {
+        var parts: [String] = []
+        if includeProject && task.isT3Code && !task.project.isEmpty {
+            parts.append(task.project)
+        }
+        if let branch = task.branch, !branch.isEmpty {
+            parts.append(branch)
+        }
+        let owner = task.displayOwner
+        if !owner.isEmpty && !task.isYou && (includeProject || owner != task.project) {
+            parts.append(owner)
+        }
+        if let suffix, !suffix.isEmpty {
+            parts.append(suffix)
+        }
+        return parts.joined(separator: " \u{00B7} ")
+    }
+
+    @ViewBuilder
     private func taskCard(
         _ task: TaskItem, kind: String, sub: String,
         shape: UnevenRoundedRectangle, warm: Bool, showBar: Bool
     ) -> some View {
         let fg = warm ? t.onWarnContainer : (task.isDone ? t.text3 : t.text)
         let subFg = warm ? t.onWarnContainer.opacity(0.8) : t.text3
-        return Button {
-            if let wid = task.worker {
-                model.openWorker(wid)
-            } else {
-                model.toggleTask(task)
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center, spacing: 12) {
-                    taskGlyph(task: task, kind: kind, warm: warm)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(task.title)
-                            .font(.system(size: 15, weight: .semibold))
-                            .strikethrough(task.isDone)
-                            .foregroundStyle(fg)
-                            .multilineTextAlignment(.leading)
-                        if !sub.isEmpty {
-                            Text(sub)
-                                .font(.system(size: 13))
-                                .foregroundStyle(subFg)
-                                .lineLimit(1)
-                        }
+        let liveSessionPid: Int64? = (!task.isDone ? task.sessionPid : nil)
+        let canTap = task.worker != nil || liveSessionPid != nil || task.isYou
+        let card = VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                taskGlyph(task: task, kind: kind, warm: warm)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(task.title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .strikethrough(task.isDone)
+                        .foregroundStyle(fg)
+                        .multilineTextAlignment(.leading)
+                    if !sub.isEmpty {
+                        Text(sub)
+                            .font(.system(size: 13))
+                            .foregroundStyle(subFg)
+                            .lineLimit(1)
                     }
-                    Spacer(minLength: 4)
                 }
-
-                if showBar && !task.steps.isEmpty {
-                    HStack(spacing: 10) {
-                        WavyProgressBar(
-                            fraction: Double(task.stepsDone) / Double(max(1, task.steps.count)),
-                            color: t.primary,
-                            track: t.containerHighest
+                Spacer(minLength: 4)
+                if task.isT3Code {
+                    Text("T3 Code")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(warm ? t.onWarnContainer : t.text2)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            warm ? t.onWarnContainer.opacity(0.14) : t.containerHigh,
+                            in: Capsule()
                         )
-                        Text("\(task.stepsDone) of \(task.steps.count)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(t.text3)
-                    }
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(warm ? t.warnContainer : t.container, in: shape)
-            .contentShape(shape)
+
+            if showBar && !task.steps.isEmpty {
+                HStack(spacing: 10) {
+                    WavyProgressBar(
+                        fraction: Double(task.stepsDone) / Double(max(1, task.steps.count)),
+                        color: t.primary,
+                        track: t.containerHighest
+                    )
+                    Text("\(task.stepsDone) of \(task.steps.count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(t.text3)
+                }
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(warm ? t.warnContainer : t.container, in: shape)
+        .contentShape(shape)
+
+        Group {
+            if canTap {
+                Button {
+                    if let wid = task.worker {
+                        model.openWorker(wid)
+                    } else if let pid = liveSessionPid {
+                        model.openSession(pid)
+                    } else if task.isYou {
+                        model.toggleTask(task)
+                    }
+                } label: {
+                    card
+                }
+                .buttonStyle(.plain)
+            } else {
+                card
+            }
+        }
         .contextMenu {
-            Button {
-                model.toggleTask(task)
-            } label: {
-                Label(task.isDone ? "Reopen" : "Mark done", systemImage: task.isDone ? "arrow.uturn.backward" : "checkmark.circle")
+            if task.isYou {
+                Button {
+                    model.toggleTask(task)
+                } label: {
+                    Label(task.isDone ? "Reopen" : "Mark done", systemImage: task.isDone ? "arrow.uturn.backward" : "checkmark.circle")
+                }
             }
             if let wid = task.worker {
                 Button {
                     model.openWorker(wid)
                 } label: {
                     Label("Open shikigami", systemImage: "sparkles")
+                }
+            }
+            if let pid = liveSessionPid {
+                Button {
+                    model.openSession(pid)
+                } label: {
+                    Label("Open T3 Code thread", systemImage: "arrow.up.right.square")
                 }
             }
         }
@@ -414,17 +466,24 @@ struct TasksView: View {
                 Image(systemName: "eye").font(.system(size: 14, weight: .bold)).foregroundStyle(t.onWarn)
             }
         case "you", "done":
-            Button {
-                model.toggleTask(task)
-            } label: {
-                Image(systemName: task.isDone ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 24))
-                    .foregroundStyle(task.isDone ? t.ok : (warm ? t.warn : t.outline))
-                    .frame(width: 40, height: 40)
-                    .contentShape(Circle())
+            if task.isYou {
+                Button {
+                    model.toggleTask(task)
+                } label: {
+                    Image(systemName: task.isDone ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 24))
+                        .foregroundStyle(task.isDone ? t.ok : (warm ? t.warn : t.outline))
+                        .frame(width: 40, height: 40)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(task.isDone ? "Mark not done" : "Mark done")
+            } else {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(t.ok)
+                    .frame(width: 34, height: 34)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(task.isDone ? "Mark not done" : "Mark done")
         default:
             EmptyView()
         }
@@ -452,7 +511,11 @@ struct TasksView: View {
         let all = (boardDone.filter { !oldIds.contains($0.id) } + model.taskArchive).sorted { $0.doneAt > $1.doneAt }
         let q = archiveQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let hits = q.isEmpty ? all : all.filter {
-            $0.title.lowercased().contains(q) || $0.project.lowercased().contains(q) || $0.id.lowercased().contains(q)
+            $0.title.lowercased().contains(q)
+                || $0.project.lowercased().contains(q)
+                || $0.id.lowercased().contains(q)
+                || ($0.branch?.lowercased().contains(q) ?? false)
+                || ($0.source?.lowercased().contains(q) ?? false)
         }
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
@@ -501,7 +564,7 @@ struct TasksView: View {
                 ForEach(Array(hits.enumerated()), id: \.element.id) { idx, item in
                     taskCard(
                         item, kind: "done",
-                        sub: [item.project, whenText(item.doneAt)].filter { !$0.isEmpty }.joined(separator: " \u{00B7} "),
+                        sub: [item.project, item.branch, item.displayOwner != item.project && !item.isYou ? item.displayOwner : nil, whenText(item.doneAt)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{00B7} "),
                         shape: segmentShape(index: idx, count: hits.count),
                         warm: false, showBar: false
                     )

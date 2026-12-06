@@ -393,6 +393,9 @@ public struct TaskItem: Identifiable, Equatable, Sendable {
     public let owner: String
     public let state: String
     public let worker: String?
+    public let source: String?
+    public let branch: String?
+    public let sessionPid: Int64?
     public let pos: Int
     public let steps: [TaskStep]
     public let doneAt: Double
@@ -401,6 +404,14 @@ public struct TaskItem: Identifiable, Equatable, Sendable {
     public var isDone: Bool { state == "done" }
     public var isYou: Bool { owner == "you" }
     public var isMine: Bool { isYou && state == "open" }
+    public var isT3Code: Bool { source == "t3code" }
+    public var displayOwner: String {
+        guard isT3Code else { return owner }
+        if owner.hasPrefix("t3code ("), owner.hasSuffix(")") {
+            return String(owner.dropFirst("t3code (".count).dropLast())
+        }
+        return owner == "t3code" ? "" : owner
+    }
     public var stepsDone: Int { steps.filter { $0.state == "completed" }.count }
     public var currentStep: String? { steps.first { $0.state == "in_progress" }?.title }
 
@@ -416,13 +427,19 @@ public struct TaskItem: Identifiable, Equatable, Sendable {
         self.state = st
         let w = jsonStr(json, "worker")
         self.worker = w.isEmpty ? nil : w
+        let src = jsonStr(json, "source")
+        self.source = src.isEmpty ? nil : src
+        let br = jsonStr(json, "branch")
+        self.branch = br.isEmpty ? nil : br
+        let spid = jsonInt64(json, "session_pid")
+        self.sessionPid = spid != 0 ? spid : nil
         self.pos = Int(jsonInt64(json, "pos"))
         let rawSteps = (json["steps"] as? [[String: Any]]) ?? []
         self.steps = rawSteps.map { TaskStep(title: jsonStr($0, "title"), state: jsonStr($0, "state")) }
         self.doneAt = jsonDouble(json, "done_at")
         let since = max(jsonDouble(json, "since"), jsonDouble(json, "updated"))
         let idle = since > 0 ? (now - since) : 0
-        let parked = st != "done" && (st == "paused" || heldProjects.contains(proj))
+        let parked = src.isEmpty && st != "done" && (st == "paused" || heldProjects.contains(proj))
         self.stale = (parked && idle >= 3 * 86400.0) ? Int(idle / 86400.0) : 0
     }
 }

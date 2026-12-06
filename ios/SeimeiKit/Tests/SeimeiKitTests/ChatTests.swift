@@ -226,6 +226,52 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(parseContextCap("1m"), 1_000_000)
     }
 
+    func testMirroredT3CodeTaskParsing() {
+        let old = Date().timeIntervalSince1970 - 5 * 86400
+        let board = TaskBoard(json: [
+            "projects": [["name": "seimei", "paused": false]],
+            "tasks": [
+                [
+                    "id": "t3:11223344",
+                    "project": "seimei",
+                    "title": "Sync active threads",
+                    "owner": "t3code (model-a)",
+                    "state": "paused",
+                    "pos": 1,
+                    "source": "t3code",
+                    "branch": "feat/t3code-tasks-sync",
+                    "session_pid": 17_179_869_200,
+                    "since": old,
+                    "updated": old,
+                ],
+                [
+                    "id": "t3:55667788",
+                    "project": "seimei",
+                    "title": "Bare owner thread",
+                    "owner": "t3code",
+                    "state": "review",
+                    "pos": 2,
+                    "source": "t3code",
+                ],
+            ],
+            "archived": 0,
+        ])
+        XCTAssertEqual(board.tasks.count, 2)
+        let first = board.tasks[0]
+        XCTAssertTrue(first.isT3Code)
+        XCTAssertNil(first.worker)
+        XCTAssertEqual(first.branch, "feat/t3code-tasks-sync")
+        XCTAssertEqual(first.sessionPid, 17_179_869_200)
+        XCTAssertEqual(first.displayOwner, "model-a")
+        XCTAssertEqual(first.stale, 0)
+
+        let second = board.tasks[1]
+        XCTAssertTrue(second.isT3Code)
+        XCTAssertEqual(second.displayOwner, "")
+        XCTAssertNil(second.sessionPid)
+        XCTAssertEqual(board.now().review.count, 1)
+    }
+
     func testActivitySummaryAndAllChartSpecs() {
         let log = ChatLog(lane: "c")
         log.add(["id": 1, "type": "tool", "tool_id": "t1", "name": "Read", "summary": "a.swift"])

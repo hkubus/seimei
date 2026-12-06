@@ -377,7 +377,7 @@ With an `http://` url, the API key and the password cross the network unencrypte
 
 ### T3 Code
 
-The t3code plugin lets the dispatcher launch, read, steer, interrupt and settle coding threads on a T3 Code server over its external streamable HTTP MCP endpoint. Active T3 Code threads also appear in the Sessions list on the page and the apps when `[plugins.t3code]` is configured.
+The t3code plugin lets the dispatcher launch, read, steer, interrupt and settle coding threads on a T3 Code server over its external streamable HTTP MCP endpoint. Active unsettled T3 Code threads also appear in the Sessions list and mirror onto the Tasks tab on the page and the apps when `[plugins.t3code]` is configured.
 
 ```toml
 [plugins]

@@ -667,10 +667,12 @@ body.offline .hello, body.offline #fp-card { display: none; }
 .tr .ts-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .tr .ts-row .ts { flex: 1; min-width: 0; }
 .tr .ref { flex: none; font-size: 12px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.tr .tbadge { flex: none; font-size: 11px; line-height: 16px; font-weight: 500; padding: 1px 7px; border-radius: var(--shape-full); background: var(--container-high); color: var(--text-2); }
 .tr .tc, .prow .tc { flex: none; width: 24px; color: var(--text-3); display: grid; place-items: center; }
 .prow .pcnt { flex: none; min-width: 24px; height: 24px; padding: 0 8px; border-radius: var(--shape-full); background: var(--container-highest); color: var(--text-2); font: 500 12px/24px var(--sans); text-align: center; font-variant-numeric: tabular-nums; }
 .tgrp.needs .tr .ts { color: color-mix(in srgb, var(--on-warn-container) 85%, transparent); }
 .tgrp.needs .tr .ref { color: color-mix(in srgb, var(--on-warn-container) 85%, transparent); }
+.tgrp.needs .tr .tbadge { background: color-mix(in srgb, var(--on-warn-container) 12%, transparent); color: var(--on-warn-container); }
 /* What needs the user is worth two lines; an ellipsis would hide the half that says what to decide */
 .tgrp.needs .tr .ts { white-space: normal; }
 .tgrp.needs .tr .tl, .tr.k-ask .tl, .tr.k-review .tl { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
