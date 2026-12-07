@@ -979,4 +979,41 @@ final class ChatTests: XCTestCase {
             XCTFail("Expected main assistant reply with quote anchor")
         }
     }
+
+    func testServerContextIntegerParsingAndPreservation() {
+        let w = WorkerInfo(json: ["id": "w1", "name": "alpha", "state": "running", "context": 67])
+        XCTAssertEqual(w?.contextPercent, 67)
+
+        let wZero = WorkerInfo(json: ["id": "w2", "name": "beta", "state": "running", "context": 0])
+        XCTAssertEqual(wZero?.contextPercent, 0)
+
+        let wBool = WorkerInfo(json: ["id": "w3", "name": "gamma", "state": "running", "context": true])
+        XCTAssertNil(wBool?.contextPercent)
+
+        let wWithoutContext = WorkerInfo(json: ["id": "w1", "name": "alpha", "state": "done"])
+        XCTAssertNil(wWithoutContext?.contextPercent)
+        XCTAssertEqual(wWithoutContext?.preservingContext(from: w).contextPercent, 67)
+
+        let s = SessionInfo(json: ["pid": 42, "name": "dev", "status": "busy", "context": 84.4, "waiting_for": "permission"])
+        XCTAssertEqual(s?.contextPercent, 84)
+        XCTAssertEqual(s?.uiState, "ask")
+
+        let th = ThreadInfo(json: ["id": "t1", "name": "side", "state": "idle", "context": 23])
+        XCTAssertEqual(th?.contextPercent, 23)
+    }
+
+    func testInlineMathProtectsBacktickCodeSpans() {
+        XCTAssertEqual(
+            MarkdownParser.replaceInlineMath(#"Use `$HOME` and `$PATH`, where $\alpha + \beta$."#),
+            "Use `$HOME` and `$PATH`, where \u{03B1} + \u{03B2}."
+        )
+        XCTAssertEqual(
+            MarkdownParser.replaceInlineMath(#"Double ``$a + $b`` stays literal while \(\pi \times 2\) formats."#),
+            "Double ``$a + $b`` stays literal while \u{03C0} \u{00D7} 2 formats."
+        )
+        XCTAssertEqual(
+            MarkdownParser.replaceInlineMath(#"Costs $5 and $10 with `echo $USER`"#),
+            #"Costs $5 and $10 with `echo $USER`"#
+        )
+    }
 }

@@ -148,54 +148,29 @@ private struct MarkdownBlockView: View {
     }
 
     private func inlineText(_ raw: String) -> Text {
-        let prepared = replaceInlineMath(raw)
-        if var attr = try? AttributedString(
-            markdown: prepared,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            for run in attr.runs {
-                if let intent = run.inlinePresentationIntent, intent.contains(.code) {
-                    attr[run.range].foregroundColor = t.primary
-                    attr[run.range].backgroundColor = t.containerHigh
-                    attr[run.range].font = .system(size: 14, design: .monospaced)
-                } else if run.link != nil {
-                    attr[run.range].foregroundColor = t.primary
-                    attr[run.range].underlineStyle = .single
-                }
-            }
-            return Text(attr)
-        }
-        return Text(prepared)
+        markdownInlineText(raw, tokens: t)
     }
+}
 
-    private static let parenMathRegex = try? NSRegularExpression(pattern: #"\\\((.+?)\\\)"#)
-    private static let dollarMathRegex = try? NSRegularExpression(
-        pattern: #"(?<![\\$])\$([^\s$][^$\n]*?[^\s$]|[^\s$\d])\$(?!\d)"#
-    )
-
-    private func replaceInlineMath(_ src: String) -> String {
-        guard src.contains("$") || src.contains("\\(") else { return src }
-        var out = src
-        // Replace \( ... \) inline math.
-        if let regex = Self.parenMathRegex {
-            let ns = out as NSString
-            let matches = regex.matches(in: out, range: NSRange(location: 0, length: ns.length))
-            for m in matches.reversed() {
-                let inner = ns.substring(with: m.range(at: 1))
-                out = (out as NSString).replacingCharacters(in: m.range, with: MarkdownParser.prettifyTex(inner))
+private func markdownInlineText(_ raw: String, tokens t: Tokens) -> Text {
+    let prepared = MarkdownParser.replaceInlineMath(raw)
+    if var attr = try? AttributedString(
+        markdown: prepared,
+        options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+    ) {
+        for run in attr.runs {
+            if let intent = run.inlinePresentationIntent, intent.contains(.code) {
+                attr[run.range].foregroundColor = t.primary
+                attr[run.range].backgroundColor = t.containerHigh
+                attr[run.range].font = .system(size: 14, design: .monospaced)
+            } else if run.link != nil {
+                attr[run.range].foregroundColor = t.primary
+                attr[run.range].underlineStyle = .single
             }
         }
-        // Replace $...$ when not starting/ending with space or digits like "$5 and $10".
-        if let regex = Self.dollarMathRegex {
-            let ns = out as NSString
-            let matches = regex.matches(in: out, range: NSRange(location: 0, length: ns.length))
-            for m in matches.reversed() {
-                let inner = ns.substring(with: m.range(at: 1))
-                out = (out as NSString).replacingCharacters(in: m.range, with: MarkdownParser.prettifyTex(inner))
-            }
-        }
-        return out
+        return Text(attr)
     }
+    return Text(prepared)
 }
 
 private struct CodeBlockView: View {
@@ -257,31 +232,40 @@ private struct TableBlockView: View {
     let rows: [[String]]
     @Environment(\.tokens) private var t
 
+    private var columnCount: Int {
+        max(headers.count, rows.map(\.count).max() ?? 0)
+    }
+
     var body: some View {
+        let cols = columnCount
         HorizontalScrollBox {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 0) {
-                    ForEach(Array(headers.enumerated()), id: \.offset) { _, h in
-                        Text(h)
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow {
+                    ForEach(0..<cols, id: \.self) { cIdx in
+                        let text = cIdx < headers.count ? headers[cIdx] : ""
+                        markdownInlineText(text, tokens: t)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(t.text)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
-                            .frame(minWidth: 110, alignment: .leading)
+                            .frame(minWidth: 80, alignment: .leading)
                     }
                 }
                 .background(t.containerHigh)
 
                 ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
-                    Divider().overlay(t.containerHighest)
-                    HStack(spacing: 0) {
-                        ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                            Text(cell)
+                    Divider()
+                        .overlay(t.containerHighest)
+                        .gridCellUnsizedAxes(.horizontal)
+                    GridRow {
+                        ForEach(0..<cols, id: \.self) { cIdx in
+                            let cell = cIdx < row.count ? row[cIdx] : ""
+                            markdownInlineText(cell, tokens: t)
                                 .font(.system(size: 13))
                                 .foregroundStyle(t.text2)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 7)
-                                .frame(minWidth: 110, alignment: .leading)
+                                .frame(minWidth: 80, alignment: .leading)
                         }
                     }
                     .background(rIdx.isMultiple(of: 2) ? t.container : t.surfaceLow)
@@ -488,18 +472,41 @@ private struct BarChartBody: View {
 
     var body: some View {
         if horizontal {
+            let rowCount = stacked ? Set(points.map(\.x)).count : points.count
             Chart {
                 ForEach(points) { pt in
-                    BarMark(
-                        x: .value("Value", pt.y),
-                        y: .value("Category", pt.x)
-                    )
-                    .foregroundStyle(by: .value("Series", pt.series))
-                    .cornerRadius(4)
+                    if stacked {
+                        BarMark(
+                            x: .value("Value", pt.y),
+                            y: .value("Category", pt.x)
+                        )
+                        .foregroundStyle(by: .value("Series", pt.series))
+                        .cornerRadius(3)
+                    } else {
+                        BarMark(
+                            x: .value("Value", pt.y),
+                            y: .value("Category", pt.x)
+                        )
+                        .foregroundStyle(by: .value("Series", pt.series))
+                        .position(by: .value("Series", pt.series))
+                        .cornerRadius(4)
+                    }
+                }
+                ForEach(Array(refs.enumerated()), id: \.offset) { _, ref in
+                    RuleMark(x: .value(ref.label, ref.value))
+                        .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 4]))
+                        .foregroundStyle(t.warn)
+                        .annotation(position: .top, alignment: .leading) {
+                            if !ref.label.isEmpty {
+                                Text(ref.label)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(t.warn)
+                            }
+                        }
                 }
             }
             .chartForegroundStyleScale(range: palette)
-            .frame(height: CGFloat(max(140, min(320, points.count * 34))))
+            .frame(height: CGFloat(max(140, min(320, rowCount * 34))))
         } else {
             Chart {
                 ForEach(points) { pt in
@@ -524,6 +531,13 @@ private struct BarChartBody: View {
                     RuleMark(y: .value(ref.label, ref.value))
                         .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 4]))
                         .foregroundStyle(t.warn)
+                        .annotation(position: .top, alignment: .trailing) {
+                            if !ref.label.isEmpty {
+                                Text(ref.label)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(t.warn)
+                            }
+                        }
                 }
             }
             .chartForegroundStyleScale(range: palette)

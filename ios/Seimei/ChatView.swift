@@ -25,6 +25,7 @@ struct ChatView: View {
     @State private var settleTask: Task<Void, Never>?
     @State private var lightboxFile: String?
     @State private var downloadShareURL: URL?
+    @State private var composerHeight: CGFloat = 68
 
     private var items: [ChatItem] {
         lane == "t" ? model.trajectoryItems : model.chatItems
@@ -53,13 +54,20 @@ struct ChatView: View {
                                 pickingPhotos: $pickingPhotos,
                                 pickingFile: $pickingFile
                             )
+                            .background {
+                                GeometryReader { geo in
+                                    Color.clear
+                                        .onAppear { updateComposerHeight(geo.size.height) }
+                                        .onChange(of: geo.size.height) { _, h in updateComposerHeight(h) }
+                                }
+                            }
                         }
                     }
 
                 if !pinState.pinned && !items.isEmpty {
                     latestButton(proxy: proxy)
                         .padding(.trailing, 16)
-                        .padding(.bottom, 64)
+                        .padding(.bottom, max(64, composerHeight + 12))
                         .transition(.scale(scale: 0.85).combined(with: .opacity))
                 }
             }
@@ -94,6 +102,16 @@ struct ChatView: View {
             settleTask?.cancel()
             settleTask = nil
             visibility.visibleKeys.removeAll()
+        }
+    }
+
+    private func updateComposerHeight(_ height: CGFloat) {
+        guard height > 0 else { return }
+        if abs(composerHeight - height) > 0.5 {
+            composerHeight = height
+        }
+        if model.chatLane == lane && abs(model.composerHeight - height) > 0.5 {
+            model.composerHeight = height
         }
     }
 
@@ -284,7 +302,7 @@ struct ChatView: View {
             }
         )
         .onAppear {
-            if let target = model.gotoItemKey {
+            if model.chatLane == lane, let target = model.gotoItemKey {
                 model.gotoItemKey = nil
                 pinState.unpin()
                 settleTask?.cancel()
@@ -294,6 +312,20 @@ struct ChatView: View {
                 }
             } else {
                 pinToBottom(proxy: proxy, animated: false, settle: true)
+            }
+        }
+        .onChange(of: model.chatLane) { _, activeLane in
+            guard activeLane == lane else { return }
+            if abs(model.composerHeight - composerHeight) > 0.5 {
+                model.composerHeight = composerHeight
+            }
+            if let target = model.gotoItemKey {
+                model.gotoItemKey = nil
+                pinState.unpin()
+                settleTask?.cancel()
+                withAnimation(Motion.spring) {
+                    proxy.scrollTo(target, anchor: .center)
+                }
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -333,7 +365,7 @@ struct ChatView: View {
             }
         }
         .onChange(of: model.gotoItemKey) { _, target in
-            guard let target else { return }
+            guard model.chatLane == lane, let target else { return }
             model.gotoItemKey = nil
             pinState.unpin()
             settleTask?.cancel()
@@ -1185,10 +1217,10 @@ struct ChatRowView: View {
             shownRow(file: file, caption: caption, w: w, h: h, from: from, worker: worker)
         case .sent(_, let file, let caption, let ts, let from, let worker):
             sentRow(file: file, caption: caption, ts: ts, from: from, worker: worker)
-        case .approval(_, let aid, let who, let action, let target, let detail, _, let outcome, let options, let sub, let subagent, let done, let secret):
+        case .approval(_, let aid, let who, let action, let target, let detail, let expires, let outcome, let options, let sub, let subagent, let done, let secret):
             approvalRow(
                 aid: aid, who: who, action: action, target: target, detail: detail,
-                outcome: outcome, options: options, sub: sub, subagent: subagent,
+                expires: expires, outcome: outcome, options: options, sub: sub, subagent: subagent,
                 done: done, secret: secret
             )
         }
@@ -1864,7 +1896,7 @@ struct ChatRowView: View {
     @ViewBuilder
     private func approvalRow(
         aid: String, who: String, action: String, target: String, detail: String,
-        outcome: String?, options: [ApprovalOption], sub: String, subagent: Bool,
+        expires: Double, outcome: String?, options: [ApprovalOption], sub: String, subagent: Bool,
         done: ApprovalDone?, secret: SecretRequest?
     ) -> some View {
         let settled = outcome != nil
@@ -1964,12 +1996,16 @@ struct ChatRowView: View {
                 }
             }
 
+            if !settled && expires > 0 {
+                ApprovalExpiryView(expires: expires)
+            }
+
             if settled {
-                settledBadge(outcome: outcome ?? "", done: done)
+                settledBadge(action: action, outcome: outcome ?? "", done: done, secret: secret, expires: expires)
             } else if let secret {
                 secretCardBody(aid: aid, secret: secret, busy: busy)
             } else {
-                approvalActions(aid: aid, isQuestion: isQuestion, options: options, busy: busy)
+                approvalActions(aid: aid, action: action, isQuestion: isQuestion, options: options, busy: busy)
             }
         }
         .padding(14)
@@ -2002,17 +2038,64 @@ struct ChatRowView: View {
         .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private func settledBadge(outcome: String, done: ApprovalDone?) -> some View {
+    private func settledBadge(
+        action: String, outcome: String, done: ApprovalDone?, secret: SecretRequest?, expires: Double
+    ) -> some View {
         let ok = outcome == "approved"
+        let neutral = outcome == "cancelled" || outcome == "restart"
+        let chosen = done?.chosen ?? ""
+        let note = done?.note ?? ""
+        let by = done?.by ?? ""
         let label: String = {
-            if let d = done, !d.chosen.isEmpty {
-                return d.note.isEmpty ? d.chosen : "\(d.chosen) \u{2014} \(d.note)"
+            if secret != nil || action == "secret" {
+                switch outcome {
+                case "approved":
+                    let name = secret?.name ?? ""
+                    return name.isEmpty ? "Given" : "Given, saved as \(name)"
+                case "denied": return "Refused"
+                case "expired": return "No answer in time, not given"
+                default: break
+                }
             }
-            return ok ? "Allowed" : (outcome == "expired" ? "Expired" : "Denied")
+            if action == "question" {
+                switch outcome {
+                case "approved":
+                    if !chosen.isEmpty { return "Answered: \(chosen)" }
+                    if !note.isEmpty { return "Answered: \u{201C}\(note)\u{201D}" }
+                    return "Answered"
+                case "expired": return "No answer in time"
+                case "denied": return by == "chat" ? "You answered in the chat" : "Skipped"
+                default: break
+                }
+            }
+            if outcome == "approved" {
+                if action == "plan" && (chosen.isEmpty || chosen == "Allow") {
+                    return "Went ahead"
+                }
+                if chosen == "Allow" { return "Allowed once" }
+                if !chosen.isEmpty {
+                    let formatted = chosen
+                        .replacingOccurrences(of: "Always allow", with: "Always allowed")
+                        .replacingOccurrences(of: "Allow ", with: "Allowed ")
+                    return note.isEmpty ? formatted : "\(formatted) \u{2014} \(note)"
+                }
+                return "Allowed"
+            }
+            if outcome == "denied" {
+                if by == "chat" { return "Denied: you wrote in the chat" }
+                if !note.isEmpty { return "Denied: \u{201C}\(note)\u{201D}" }
+                return "Denied"
+            }
+            if outcome == "expired" {
+                return expires > 0 ? "No answer in time, denied" : "No answer, denied"
+            }
+            if outcome == "restart" { return "Canceled by a restart" }
+            if outcome == "cancelled" { return "Canceled" }
+            return outcome
         }()
         return HStack(spacing: 6) {
-            Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                .foregroundStyle(ok ? t.ok : t.error)
+            Image(systemName: ok ? "checkmark.circle.fill" : (neutral ? "minus.circle.fill" : "xmark.circle.fill"))
+                .foregroundStyle(ok ? t.ok : (neutral ? t.text3 : t.error))
             Text(label)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(t.text2)
@@ -2020,17 +2103,19 @@ struct ChatRowView: View {
     }
 
     @ViewBuilder
-    private func approvalActions(aid: String, isQuestion: Bool, options: [ApprovalOption], busy: Bool) -> some View {
+    private func approvalActions(aid: String, action: String, isQuestion: Bool, options: [ApprovalOption], busy: Bool) -> some View {
         let extra = options.filter { $0.kind != "allow" && $0.kind != "once" && $0.kind != "deny" }
         let allowOpt = options.first { $0.kind == "allow" || $0.kind == "once" }
         let denyOpt = options.first { $0.kind == "deny" }
+        let trimmedNote = noteInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let writingDenyNote = !isQuestion && !trimmedNote.isEmpty
 
         if !extra.isEmpty {
             VStack(spacing: 2) {
                 ForEach(Array(extra.enumerated()), id: \.element.id) { idx, opt in
                     let shape = segmentShape(index: idx, count: extra.count, outer: 16, inner: 4)
                     Button {
-                        model.decideApproval(aid: aid, approve: true, option: opt.id, note: noteInput)
+                        model.decideApproval(aid: aid, approve: true, option: opt.id, note: trimmedNote)
                     } label: {
                         HStack(spacing: 10) {
                             if opt.broad {
@@ -2059,7 +2144,7 @@ struct ChatRowView: View {
                         .contentShape(shape)
                     }
                     .buttonStyle(.plain)
-                    .disabled(busy)
+                    .disabled(busy || writingDenyNote)
                 }
             }
         }
@@ -2087,37 +2172,45 @@ struct ChatRowView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(isQuestion ? "Write an answer" : "Add a note")
 
+            let denyLabel: String = {
+                if writingDenyNote {
+                    return action == "plan" ? "Keep planning" : "Deny with note"
+                }
+                return denyOpt?.label ?? (isQuestion ? "Skip" : "Deny")
+            }()
             Button {
-                model.decideApproval(aid: aid, approve: false, option: denyOpt?.id, note: noteInput)
+                model.decideApproval(aid: aid, approve: false, option: denyOpt?.id ?? "deny", note: trimmedNote)
             } label: {
-                Text(denyOpt?.label ?? (isQuestion ? "Skip" : "Deny"))
+                Text(denyLabel)
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(t.onTonal)
+                    .foregroundStyle(writingDenyNote ? t.onPrimary : t.onTonal)
                     .frame(maxWidth: .infinity)
                     .frame(height: 42)
-                    .background(t.tonal, in: Capsule())
+                    .background(writingDenyNote ? t.primary : t.tonal, in: Capsule())
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .disabled(busy)
 
-            if !isQuestion || !noteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || allowOpt != nil {
+            if !isQuestion || showNoteField || !trimmedNote.isEmpty || allowOpt != nil {
+                let allowDisabled = busy || writingDenyNote || (isQuestion && allowOpt == nil && trimmedNote.isEmpty)
                 Button {
-                    model.decideApproval(aid: aid, approve: true, option: allowOpt?.id, note: noteInput)
+                    let chosenOption = isQuestion ? (allowOpt?.id ?? "other") : (allowOpt?.id ?? "once")
+                    model.decideApproval(aid: aid, approve: true, option: chosenOption, note: trimmedNote)
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "checkmark").font(.system(size: 13, weight: .bold))
-                        Text(allowOpt?.label ?? (isQuestion ? "Send" : "Allow"))
+                        Text(allowOpt?.label ?? (isQuestion ? "Answer" : "Allow"))
                             .font(.system(size: 14, weight: .semibold))
                     }
-                    .foregroundStyle(t.onPrimary)
+                    .foregroundStyle(allowDisabled ? t.text3 : t.onPrimary)
                     .frame(maxWidth: .infinity)
                     .frame(height: 42)
-                    .background(t.primary, in: Capsule())
+                    .background(allowDisabled ? t.containerHigh : t.primary, in: Capsule())
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(busy)
+                .disabled(allowDisabled)
             }
         }
     }
@@ -2197,6 +2290,36 @@ struct ChatRowView: View {
                 .disabled(busy || secretInput.isEmpty)
             }
         }
+    }
+}
+
+// MARK: - Approval Expiry Countdown
+
+private struct ApprovalExpiryView: View {
+    let expires: Double
+    @Environment(\.tokens) private var t
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let rem = Int(ceil(expires - context.date.timeIntervalSince1970))
+            let color: Color = rem <= 10 ? t.error : (rem <= 30 ? t.warn : t.text3)
+            HStack(spacing: 4) {
+                Image(systemName: "clock")
+                    .font(.system(size: 11))
+                Text(Self.format(remaining: rem))
+                    .font(.caption.monospacedDigit())
+            }
+            .foregroundStyle(color)
+        }
+    }
+
+    private static func format(remaining: Int) -> String {
+        if remaining <= 0 { return "Expiring\u{2026}" }
+        if remaining < 60 { return "\(remaining)s left" }
+        if remaining < 3600 {
+            return String(format: "%d:%02d left", remaining / 60, remaining % 60)
+        }
+        return "\(remaining / 3600)h \((remaining % 3600) / 60)m left"
     }
 }
 

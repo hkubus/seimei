@@ -58,9 +58,12 @@ struct Tokens: Equatable {
     let chart1: Color
     let chart2: Color
     let chart3: Color
+    let chart4: Color
+    let chart5: Color
+    let chart6: Color
     let tints: [Color]
 
-    var chartPalette: [Color] { [chart1, chart2, chart3] }
+    var chartPalette: [Color] { [chart1, chart2, chart3, chart4, chart5, chart6] }
 
     func withAccent(_ a: CatppuccinAccent.Palette) -> Tokens {
         Tokens(
@@ -75,7 +78,10 @@ struct Tokens: Equatable {
             warnContainer: warnContainer, onWarnContainer: onWarnContainer,
             okContainer: okContainer, onOkContainer: onOkContainer,
             errorContainer: errorContainer, onErrorContainer: onErrorContainer,
-            onWarn: onWarn, chart1: chart1, chart2: chart2, chart3: chart3, tints: tints
+            onWarn: onWarn,
+            chart1: chart1, chart2: chart2, chart3: chart3,
+            chart4: chart4, chart5: chart5, chart6: chart6,
+            tints: tints
         )
     }
 
@@ -245,6 +251,7 @@ struct SeimeiTheme: Identifiable {
             errorContainer: Color(hex: 0x45293A), onErrorContainer: Color(hex: 0xFFD0DC),
             onWarn: Color(hex: 0x3B2313),
             chart1: Color(hex: 0x3987E5), chart2: Color(hex: 0xD95926), chart3: Color(hex: 0x199E70),
+            chart4: Color(hex: 0xA87FFB), chart5: Color(hex: 0xE86399), chart6: Color(hex: 0xE5B53B),
             tints: darkTints
         ),
         light: Tokens(
@@ -262,6 +269,7 @@ struct SeimeiTheme: Identifiable {
             errorContainer: Color(hex: 0xEBD1DB), onErrorContainer: Color(hex: 0x69081C),
             onWarn: Color(hex: 0xFFFFFF),
             chart1: Color(hex: 0x2A78D6), chart2: Color(hex: 0xC85A22), chart3: Color(hex: 0x138A60),
+            chart4: Color(hex: 0x7C4DFF), chart5: Color(hex: 0xC93772), chart6: Color(hex: 0xB8820E),
             tints: lightTints
         )
     )
@@ -283,6 +291,7 @@ struct SeimeiTheme: Identifiable {
             errorContainer: Color(hex: 0x3F2738), onErrorContainer: Color(hex: 0xF6BDCD),
             onWarn: Color(hex: 0x362A1A),
             chart1: Color(hex: 0x3987E5), chart2: Color(hex: 0xD95926), chart3: Color(hex: 0x199E70),
+            chart4: Color(hex: 0xA87FFB), chart5: Color(hex: 0xE86399), chart6: Color(hex: 0xE5B53B),
             tints: darkTints
         ),
         light: Tokens(
@@ -300,6 +309,7 @@ struct SeimeiTheme: Identifiable {
             errorContainer: Color(hex: 0xF0E0DD), onErrorContainer: Color(hex: 0x5A323D),
             onWarn: Color(hex: 0xFFFFFF),
             chart1: Color(hex: 0x2A78D6), chart2: Color(hex: 0xC85A22), chart3: Color(hex: 0x138A60),
+            chart4: Color(hex: 0x7C4DFF), chart5: Color(hex: 0xC93772), chart6: Color(hex: 0xB8820E),
             tints: lightTints
         )
     )
@@ -321,6 +331,7 @@ struct SeimeiTheme: Identifiable {
             errorContainer: Color(hex: 0x4E2E2A), onErrorContainer: Color(hex: 0xFDABA2),
             onWarn: Color(hex: 0x381C06),
             chart1: Color(hex: 0x3987E5), chart2: Color(hex: 0xD95926), chart3: Color(hex: 0x199E70),
+            chart4: Color(hex: 0xA87FFB), chart5: Color(hex: 0xE86399), chart6: Color(hex: 0xE5B53B),
             tints: darkTints
         ),
         light: Tokens(
@@ -338,6 +349,7 @@ struct SeimeiTheme: Identifiable {
             errorContainer: Color(hex: 0xEECFBC), onErrorContainer: Color(hex: 0x4E0003),
             onWarn: Color(hex: 0xFFFFFF),
             chart1: Color(hex: 0x2A78D6), chart2: Color(hex: 0xC85A22), chart3: Color(hex: 0x138A60),
+            chart4: Color(hex: 0x7C4DFF), chart5: Color(hex: 0xC93772), chart6: Color(hex: 0xB8820E),
             tints: lightTints
         )
     )
@@ -359,6 +371,7 @@ struct SeimeiTheme: Identifiable {
             errorContainer: Color(hex: 0x483C48), onErrorContainer: Color(hex: 0xE2B6BA),
             onWarn: Color(hex: 0x2E1E19),
             chart1: Color(hex: 0x3987E5), chart2: Color(hex: 0xD95926), chart3: Color(hex: 0x199E70),
+            chart4: Color(hex: 0xA87FFB), chart5: Color(hex: 0xE86399), chart6: Color(hex: 0xE5B53B),
             tints: darkTints
         ),
         light: Tokens(
@@ -376,6 +389,7 @@ struct SeimeiTheme: Identifiable {
             errorContainer: Color(hex: 0xE6DBE1), onErrorContainer: Color(hex: 0x603035),
             onWarn: Color(hex: 0xFFFFFF),
             chart1: Color(hex: 0x2A78D6), chart2: Color(hex: 0xC85A22), chart3: Color(hex: 0x138A60),
+            chart4: Color(hex: 0x7C4DFF), chart5: Color(hex: 0xC93772), chart6: Color(hex: 0xB8820E),
             tints: lightTints
         )
     )

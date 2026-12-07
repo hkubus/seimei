@@ -26,6 +26,8 @@ struct MainView: View {
 
     @State private var drawerOpen = false
     @State private var containerWidth: CGFloat = 390
+    @State private var visitedTrajectory = false
+    @State private var visitedTasks = false
     @GestureState(resetTransaction: Transaction(animation: Motion.spring))
     private var dragState: DrawerDragState = .inactive
     @State private var gestureTracker = DrawerGestureTracker()
@@ -419,13 +421,35 @@ struct MainView: View {
 
     @ViewBuilder
     private var chatLanesContent: some View {
-        switch model.chatLane {
-        case "t":
-            ChatView(model: model, lane: "t")
-        case "k":
-            TasksView(model: model)
-        default:
+        ZStack {
+            let isChat = model.chatLane != "t" && model.chatLane != "k"
             ChatView(model: model, lane: "c")
+                .opacity(isChat ? 1 : 0)
+                .allowsHitTesting(isChat)
+                .accessibilityHidden(!isChat)
+                .zIndex(isChat ? 1 : 0)
+
+            if visitedTrajectory || model.chatLane == "t" {
+                let isTraj = model.chatLane == "t"
+                ChatView(model: model, lane: "t")
+                    .opacity(isTraj ? 1 : 0)
+                    .allowsHitTesting(isTraj)
+                    .accessibilityHidden(!isTraj)
+                    .zIndex(isTraj ? 1 : 0)
+            }
+
+            if visitedTasks || model.chatLane == "k" {
+                let isTasks = model.chatLane == "k"
+                TasksView(model: model)
+                    .opacity(isTasks ? 1 : 0)
+                    .allowsHitTesting(isTasks)
+                    .accessibilityHidden(!isTasks)
+                    .zIndex(isTasks ? 1 : 0)
+            }
+        }
+        .onChange(of: model.chatLane, initial: true) { _, lane in
+            if lane == "t" { visitedTrajectory = true }
+            if lane == "k" { visitedTasks = true }
         }
     }
 
@@ -606,10 +630,13 @@ struct DrawerSheet: View {
             }
         }
         if model.threadsArchived > 0 {
-            drawerItem(label: "Archived", selected: false) {
+            drawerItem(label: "Archived", selected: model.destination == .threads && model.showArchivedThreads && model.navPath.isEmpty) {
                 Image(systemName: "archivebox").font(.system(size: 16))
             } action: {
-                select(.threads)
+                withAnimation(Motion.snappy) {
+                    model.navigate(to: .threads, archivedThreads: true)
+                }
+                close()
                 Task { await model.refreshThreads(includeArchived: true) }
             }
         }

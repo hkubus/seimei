@@ -27,7 +27,7 @@ struct RootView: View {
                     model.dismissToast()
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, 76)
+                .padding(.bottom, max(76, model.composerHeight + 16))
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .zIndex(20)
             }

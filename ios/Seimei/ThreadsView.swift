@@ -8,8 +8,9 @@ import UniformTypeIdentifiers
 struct ThreadsView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
-    @State private var showArchive = false
     @State private var archiveQuery = ""
+
+    private var showArchive: Bool { model.showArchivedThreads }
 
     private var activeThreads: [ThreadInfo] {
         model.threads.filter { !$0.archived }.sorted { $0.updated > $1.updated }
@@ -62,7 +63,7 @@ struct ThreadsView: View {
                         ArchivedSectionRow(
                             subtitle: "\(model.threadsArchived) thread\(model.threadsArchived == 1 ? "" : "s")"
                         ) {
-                            withAnimation(Motion.snappy) { showArchive = true }
+                            withAnimation(Motion.snappy) { model.showArchivedThreads = true }
                             Task { await model.refreshThreads(includeArchived: true) }
                         }
                         .padding(.top, 12)
@@ -93,7 +94,7 @@ struct ThreadsView: View {
                 HStack(spacing: 8) {
                     Button {
                         withAnimation(Motion.snappy) {
-                            showArchive = false
+                            model.showArchivedThreads = false
                             archiveQuery = ""
                         }
                     } label: {
@@ -372,7 +373,11 @@ struct DraftThreadView: View {
                     creating = true
                     Task {
                         if let created = await model.createThread(text: msg, quoteId: quoteId, quoteText: quoteText) {
-                            model.navPath = [.thread(created.id)]
+                            if !model.navPath.isEmpty {
+                                model.navPath[model.navPath.count - 1] = .thread(created.id)
+                            } else {
+                                model.navPath = [.thread(created.id)]
+                            }
                         }
                         creating = false
                     }

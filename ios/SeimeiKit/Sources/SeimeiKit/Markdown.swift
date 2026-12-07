@@ -444,4 +444,91 @@ public enum MarkdownParser {
         }
         return out
     }
+
+    private static let parenMathRegex = try? NSRegularExpression(pattern: #"\\\((.+?)\\\)"#)
+    private static let dollarMathRegex = try? NSRegularExpression(
+        pattern: #"(?<![\\$])\$([^\s$][^$\n]*?[^\s$]|[^\s$\d])\$(?!\d)"#
+    )
+
+    /// Applies inline math substitution outside backtick code spans so shell variables like `$HOME` stay intact.
+    public static func replaceInlineMath(_ src: String) -> String {
+        guard src.contains("$") || src.contains("\\(") else { return src }
+        guard src.contains("`") else { return replaceMathInPlainSegment(src) }
+
+        var result = ""
+        var segmentStart = src.startIndex
+        var idx = src.startIndex
+
+        while idx < src.endIndex {
+            if src[idx] == "`" {
+                var tickEnd = idx
+                var ticks = 0
+                while tickEnd < src.endIndex && src[tickEnd] == "`" {
+                    ticks += 1
+                    tickEnd = src.index(after: tickEnd)
+                }
+                if let closeRange = findClosingBackticks(in: src, from: tickEnd, count: ticks) {
+                    if segmentStart < idx {
+                        result += replaceMathInPlainSegment(String(src[segmentStart..<idx]))
+                    }
+                    result += String(src[idx..<closeRange.upperBound])
+                    idx = closeRange.upperBound
+                    segmentStart = idx
+                    continue
+                } else {
+                    idx = tickEnd
+                    continue
+                }
+            }
+            idx = src.index(after: idx)
+        }
+
+        if segmentStart < src.endIndex {
+            result += replaceMathInPlainSegment(String(src[segmentStart..<src.endIndex]))
+        }
+        return result
+    }
+
+    private static func findClosingBackticks(in src: String, from start: String.Index, count: Int) -> Range<String.Index>? {
+        var idx = start
+        while idx < src.endIndex {
+            if src[idx] == "`" {
+                var end = idx
+                var n = 0
+                while end < src.endIndex && src[end] == "`" {
+                    n += 1
+                    end = src.index(after: end)
+                }
+                if n == count {
+                    return idx..<end
+                }
+                idx = end
+            } else {
+                idx = src.index(after: idx)
+            }
+        }
+        return nil
+    }
+
+    private static func replaceMathInPlainSegment(_ src: String) -> String {
+        guard src.contains("$") || src.contains("\\(") else { return src }
+        var out = src
+        if let regex = parenMathRegex {
+            let ns = out as NSString
+            let matches = regex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() {
+                let inner = ns.substring(with: m.range(at: 1))
+                out = (out as NSString).replacingCharacters(in: m.range, with: prettifyTex(inner))
+            }
+        }
+        if let regex = dollarMathRegex {
+            let ns = out as NSString
+            let matches = regex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() {
+                let inner = ns.substring(with: m.range(at: 1))
+                out = (out as NSString).replacingCharacters(in: m.range, with: prettifyTex(inner))
+            }
+        }
+        return out
+    }
 }
