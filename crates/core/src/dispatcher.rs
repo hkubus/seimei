@@ -101,6 +101,16 @@ pub fn is_noop_watch_reply(text: &str) -> bool {
         || t.eq_ignore_ascii_case("no-op")
 }
 
+/// Whether a streaming prefix on an autonomous or watch turn could still finish as a no-op acknowledgement.
+fn could_be_noop_watch_reply(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || is_noop_watch_reply(t) {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    ["ok", "okay", "noop", "no-op"].iter().any(|w| w.starts_with(low.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -309,6 +319,7 @@ mod tests {
             cost: Arc::new(crate::cost::Cost::new(&dir)),
             push,
             secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
+            memory: Arc::new(crate::memory::MemoryIndex::new(dir.join("memory"), dir.join("notes.md"))),
             ask: false,
             offer: Default::default(),
         });
@@ -908,6 +919,32 @@ mod tests {
         fire_watch(&cmd_tx, &ev_tx, &wid, false, Some("chat: ok")).await;
         fire_watch(&cmd_tx, &ev_tx, &wid, false, Some("")).await;
         fire_watch(&cmd_tx, &ev_tx, &wid, false, None).await;
+
+        // Firing with streamed deltas ("chat: " + "OK.") must not promote the turn or flash chat-lane deltas.
+        let mut live_sub = events.subscribe();
+        let stream_text = format!("watch {wid} fired: check build");
+        cmd_tx
+            .send(super::Cmd::Deliver {
+                text: format!("[seimei] {stream_text}"),
+                images: vec![],
+                src: Some(super::Source::Event(
+                    super::why(&stream_text),
+                    super::class(&stream_text),
+                    crate::watches::watch_id(&stream_text),
+                )),
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Text("chat: ".into())).unwrap();
+        ev_tx.send(super::Ev::Text("OK.".into())).unwrap();
+        ev_tx.send(super::Ev::Reply("chat: OK.".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        while let Ok(ev) = live_sub.try_recv() {
+            assert_ne!(ev["type"], json!("delta"), "quiet watch ack must not flash deltas: {ev:?}");
+            assert_ne!(ev["lane"], json!("c"), "quiet watch ack must not promote to chat lane: {ev:?}");
+        }
 
         let checked2 = watches.rules()[0]["last_checked"].as_f64().expect("last_checked updated");
         assert!(checked2 > checked1, "expected check time to advance: {checked1} -> {checked2}");
@@ -2916,6 +2953,11 @@ impl Turns {
             // Hold the start of a reply until it shows whether it is marked.
             h.push_str(&text);
             let Some(got) = head(h, false) else { return };
+            // Hold a short potential no-op on a watch or autonomous turn until it proves substantive.
+            let autonomous = self.turn_kind != TurnKind::User && !self.events.turn().contains_key("re");
+            if autonomous && could_be_noop_watch_reply(&got.2) {
+                return;
+            }
             text = self.release(got);
         }
         self.delta(&text);
@@ -2926,6 +2968,11 @@ impl Turns {
         self.in_text = false;
         let Some(h) = self.head.take().filter(|h| !h.is_empty()) else { return };
         let got = head(&h, true).expect("a final head");
+        let autonomous = self.turn_kind != TurnKind::User && !self.events.turn().contains_key("re");
+        if autonomous && is_noop_watch_reply(&got.2) {
+            self.block_lane = None;
+            return;
+        }
         let text = self.release(got);
         self.delta(&text);
     }

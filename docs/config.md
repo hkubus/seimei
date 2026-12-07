@@ -26,6 +26,7 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `fable` | `claude-fable-5-2` | the model behind the `fable` choice |
 | `[host]` | `about` | `computer` | how prompts name the machine |
 | `[sessions]` | `terminal` | see below | the terminal a session opens in for the user |
+| `[memory]` | `dir` | `~/memory` | markdown memory folder searched by `memory_search` alongside `notes.md` |
 | `[approvals]` | `dispatcher` | `default` | the dispatcher's permission mode |
 | | `shikigami` | `default` | the permission mode and ceiling for shikigami |
 | | `deny_paths` | `[]` | paths no agent may read or edit, besides seimei's own secrets |

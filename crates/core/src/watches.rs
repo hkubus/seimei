@@ -24,7 +24,7 @@ use crate::plugins::Plugins;
 use crate::push::Push;
 use crate::util::{as_text, chars, hex, local_time, now, random_bytes, read_json, save_json, stat_field};
 
-pub const TRIGGERS: [(&str, &str); 12] = [
+pub const TRIGGERS: [(&str, &str); 13] = [
     ("shikigami_done", "a shikigami (target: its name, or * for any) finishes its task"),
     ("shikigami_failed", "a shikigami fails"),
     ("shikigami_asks", "a shikigami asks a question"),
@@ -35,6 +35,10 @@ pub const TRIGGERS: [(&str, &str); 12] = [
     ),
     ("session_asks", "one of the user's sessions (target: its name, or *) asks a question or waits on a prompt"),
     ("session_idle", "a session finishes its turn (busy -> idle or failed)"),
+    (
+        "session_all_idle",
+        "every session in target (names, ids, or aliases, comma-separated) is no longer busy (idle, failed, or ended), counting those already idle before the rule, and it fires once",
+    ),
     (
         "command_exits",
         "seimei runs target as a shell command once the user approves it on a card, niced and apart from every session, and wakes you with its exit code and last lines when it ends (remove stops it)",
@@ -57,7 +61,8 @@ pub const TRIGGERS: [(&str, &str); 12] = [
     ),
 ];
 /// The triggers that wake the dispatcher with its note; a title pings the user too.
-pub const WAKES: [&str; 5] = ["command_exits", "time", "after_reboot", "after_restart", "shikigami_all_done"];
+pub const WAKES: [&str; 6] =
+    ["command_exits", "time", "after_reboot", "after_restart", "shikigami_all_done", "session_all_idle"];
 /// Event triggers that can ping with a title, wake the dispatcher with a note, or both.
 pub const NOTE_TRIGGERS: [&str; 6] =
     ["shikigami_done", "shikigami_failed", "shikigami_asks", "shikigami_ends", "session_asks", "session_idle"];
@@ -77,8 +82,10 @@ const HOOK_FIELDS: usize = 10;
 const FIELD_CHARS: usize = 200;
 /// The headers that name a delivery's event.
 const HOOK_EVENT: [&str; 4] = ["x-github-event", "x-gitea-event", "x-forgejo-event", "x-seimei-event"];
-/// A scheduled check command times out after this long and its process group is killed.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default, minimum, and maximum timeout (seconds) for a `time` watch's `check` command.
+pub const CHECK_TIMEOUT_SECS: u64 = 30;
+pub const CHECK_TIMEOUT_MIN_SECS: u64 = 5;
+pub const CHECK_TIMEOUT_MAX_SECS: u64 = 300;
 /// Maximum characters of check stdout kept in rule state and included in wake notes.
 const CHECK_OUT_CHARS: usize = 2000;
 /// Maximum characters of check stderr included in wake notes on non-zero exit.
@@ -109,9 +116,23 @@ pub fn mins(s: f64) -> String {
 pub type Line = Box<dyn Fn(&str) + Send + Sync>;
 /// Looks up a shikigami's current state by id, including released or aged-out workers omitted from `listing()`.
 pub type WorkerState = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Looks up a user session's current state by id, returning `"ended"` once gone from live scans.
+pub type SessionState = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 fn worker_done(state: &str) -> bool {
     ENDED.contains(&state) || state == "released"
+}
+
+fn session_done(state: &str) -> bool {
+    state == "idle" || state == "ended" || state == "failed" || state.starts_with("failed:")
+}
+
+fn row_session_id(x: &Value) -> String {
+    if crate::util::truthy(&x["session_id"]) { as_text(&x["session_id"]) } else { as_text(&x["pid"]) }
+}
+
+fn check_timeout_secs(rule: &Value) -> u64 {
+    rule["timeout"].as_u64().unwrap_or(CHECK_TIMEOUT_SECS).clamp(CHECK_TIMEOUT_MIN_SECS, CHECK_TIMEOUT_MAX_SECS)
 }
 
 /// A new rule, as the watch tool asks for it.
@@ -132,6 +153,8 @@ pub struct NewRule {
     pub every: String,
     /// time: shell command run niced outside the LLM on each tick; wakes only on non-zero exit or changed stdout.
     pub check: String,
+    /// time with check: timeout in seconds before killing the check command (clamped to 5..=300, default 30).
+    pub timeout: Option<u64>,
     /// after_reboot: one of the user's sessions to resume, {id, name, cwd, message}.
     pub session: Value,
     /// webhook: one of AUTHS (signature unless given), and the JSON paths of a delivery the dispatcher hears, like pull_request.title.
@@ -141,6 +164,8 @@ pub struct NewRule {
     pub by: String,
     /// shikigami_all_done: the shikigami target names, as (id, name, state now).
     pub shikigami: Vec<(String, String, String)>,
+    /// session_all_idle: the sessions target names, as (id, name, state now).
+    pub sessions: Vec<(String, String, String)>,
 }
 
 /// "30m", "6h", "1d" or "1d12h" for a repeat.
@@ -450,6 +475,8 @@ pub struct Watches {
     pub detach: OnceLock<Vec<String>>,
     /// Looks up a shikigami's live state by id so `shikigami_all_done` observes released workers and add-time races.
     pub worker_state: OnceLock<WorkerState>,
+    /// Looks up a user session's live state by id so `session_all_idle` observes ended sessions and add-time races.
+    pub session_state: OnceLock<SessionState>,
     /// A command seimei started ended: look now, not at the next tick.
     ended: Arc<tokio::sync::Notify>,
     /// The webhook rules' secrets and the deliveries they took, in hooks.json.
@@ -470,6 +497,7 @@ impl Watches {
             wake: OnceLock::new(),
             detach: OnceLock::new(),
             worker_state: OnceLock::new(),
+            session_state: OnceLock::new(),
             ended: Arc::default(),
             hooks: Hooks::new(&path.with_file_name("hooks.json")),
         }
@@ -532,6 +560,30 @@ impl Watches {
                 rule["fired"] = json!(true);
             }
         }
+        if r.trigger == "session_all_idle" {
+            if let Some(lookup) = self.session_state.get() {
+                let mut rules = self.rules.lock().unwrap();
+                if let Some(stored) = rules.iter_mut().find(|x| x["id"] == rule["id"]) {
+                    let mut moved = false;
+                    for s in stored["sessions"].as_array_mut().into_iter().flatten() {
+                        let id = s["id"].as_str().unwrap_or("");
+                        if let Some(state) = lookup(id)
+                            && s["state"].as_str() != Some(state.as_str())
+                        {
+                            s["state"] = json!(state);
+                            moved = true;
+                        }
+                    }
+                    if moved {
+                        rule["sessions"] = stored["sessions"].clone();
+                        save_json(&self.path, &*rules);
+                    }
+                }
+            }
+            if self.all_sessions_idle(&rule) {
+                rule["fired"] = json!(true);
+            }
+        }
         Ok(rule)
     }
 
@@ -567,6 +619,9 @@ impl Watches {
         if !r.check.trim().is_empty() && r.trigger != "time" {
             return Err("check is only for time watches".into());
         }
+        if r.timeout.is_some() && (r.trigger != "time" || r.check.trim().is_empty()) {
+            return Err("timeout is only for time watches with check".into());
+        }
         match r.trigger.as_str() {
             "command_exits" => {
                 if target.is_empty() || target == "*" {
@@ -585,7 +640,10 @@ impl Watches {
                 }
                 let check = r.check.trim();
                 if !check.is_empty() {
+                    let timeout =
+                        r.timeout.unwrap_or(CHECK_TIMEOUT_SECS).clamp(CHECK_TIMEOUT_MIN_SECS, CHECK_TIMEOUT_MAX_SECS);
                     rule["check"] = json!(check);
+                    rule["timeout"] = json!(timeout);
                 }
             }
             "webhook" => {
@@ -623,6 +681,23 @@ impl Watches {
                 rule["target"] = json!(names.join(","));
                 rule["shikigami"] = r
                     .shikigami
+                    .iter()
+                    .map(|(id, name, state)| json!({"id": id, "name": name, "state": state}))
+                    .collect();
+            }
+            "session_all_idle" => {
+                if r.sessions.is_empty() {
+                    return Err("session_all_idle waits on named sessions: give their names, ids, or aliases in target, \
+                                comma-separated"
+                        .into());
+                }
+                if r.note.trim().is_empty() && r.title.trim().is_empty() {
+                    return Err("session_all_idle needs a note for you, or a title to ping the user".into());
+                }
+                let names: Vec<&str> = r.sessions.iter().map(|(_, name, _)| name.as_str()).collect();
+                rule["target"] = json!(names.join(","));
+                rule["sessions"] = r
+                    .sessions
                     .iter()
                     .map(|(id, name, state)| json!({"id": id, "name": name, "state": state}))
                     .collect();
@@ -684,6 +759,77 @@ impl Watches {
         }
         for r in ready {
             self.all_ended(&r);
+        }
+    }
+
+    /// Fires a session_all_idle rule whose sessions are all no longer busy; false when some still work or it is gone.
+    fn all_sessions_idle(&self, r: &Value) -> bool {
+        let them = r["sessions"].as_array().cloned().unwrap_or_default();
+        if !them.iter().all(|s| session_done(s["state"].as_str().unwrap_or(""))) || !self.take(&r["id"]) {
+            return false;
+        }
+        let each: Vec<String> =
+            them.iter().map(|s| format!("{} {}", as_text(&s["name"]), as_text(&s["state"]))).collect();
+        let what = format!("every session you listed is no longer busy: {}.", each.join(", "));
+        self.woke(r, &as_text(&r["target"]), &what, &what, "");
+        true
+    }
+
+    /// Updates session_all_idle rules from a live sessions snapshot (`Some`) or lookup callback (`None`) and fires ready rules.
+    fn check_sessions_all_idle(&self, list: Option<&[Value]>) {
+        let mut ready = vec![];
+        let mut any_moved = false;
+        {
+            let mut rules = self.rules.lock().unwrap();
+            for r in rules.iter_mut().filter(|r| r["trigger"] == "session_all_idle") {
+                let mut moved = false;
+                for s in r["sessions"].as_array_mut().into_iter().flatten() {
+                    let id = s["id"].as_str().unwrap_or("");
+                    let state = match list {
+                        Some(rows) => {
+                            let found = rows.iter().find(|x| row_session_id(x) == id || as_text(&x["pid"]) == id);
+                            match found {
+                                Some(x) => {
+                                    let st = as_text(&x["status"]);
+                                    let line = as_text(&x["line"]);
+                                    if st == "idle" && (line == "Failed" || line.starts_with("Failed:")) {
+                                        Some("failed".into())
+                                    } else {
+                                        Some(st)
+                                    }
+                                }
+                                None => self
+                                    .session_state
+                                    .get()
+                                    .and_then(|lookup| lookup(id))
+                                    .or_else(|| Some("ended".into())),
+                            }
+                        }
+                        None => self.session_state.get().and_then(|lookup| lookup(id)),
+                    };
+                    if let Some(state) = state
+                        && s["state"].as_str() != Some(state.as_str())
+                    {
+                        s["state"] = json!(state);
+                        moved = true;
+                    }
+                }
+                if moved {
+                    any_moved = true;
+                }
+                let done = r["sessions"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().all(|s| session_done(s["state"].as_str().unwrap_or(""))));
+                if moved || done {
+                    ready.push(r.clone());
+                }
+            }
+            if any_moved {
+                save_json(&self.path, &*rules);
+            }
+        }
+        for r in ready {
+            self.all_sessions_idle(&r);
         }
     }
 
@@ -824,7 +970,8 @@ impl Watches {
             }
             let check_cmd = as_text(&r["check"]);
             if !check_cmd.is_empty() {
-                let res = run_check_with_timeout(&check_cmd, CHECK_TIMEOUT);
+                let timeout_secs = check_timeout_secs(&r);
+                let res = run_check_with_timeout(&check_cmd, Duration::from_secs(timeout_secs));
                 let prev_hash = r["last_hash"].as_str();
                 let failed = res.exit_code != Some(0);
                 let changed = prev_hash != Some(res.stdout_hash.as_str());
@@ -843,7 +990,7 @@ impl Watches {
                 let cmd = chars(&check_cmd, 200);
                 let next = every.map(|e| format!(" It comes again every {}.", mins(e))).unwrap_or_default();
                 let what = if res.timed_out {
-                    format!("check `{cmd}` timed out after {}s.{next}", CHECK_TIMEOUT.as_secs())
+                    format!("check `{cmd}` timed out after {timeout_secs}s.{next}")
                 } else {
                     match res.exit_code {
                         Some(0) if prev_hash.is_some() => format!("check `{cmd}` output changed (exit 0).{next}"),
@@ -1091,6 +1238,7 @@ impl Watches {
                         "shikigami_all_done" => format!("when {} have all ended", target.replace(',', ", ")),
                         "session_asks" => format!("when {} asks", any("session")),
                         "session_idle" => format!("when {} goes idle", any("session")),
+                        "session_all_idle" => format!("when {} are all idle", target.replace(',', ", ")),
                         _ => format!("{} {target}", t.replace('_', " ")),
                     };
                     // The title is the notification's template: the page says when it pings.
@@ -1103,6 +1251,9 @@ impl Watches {
                 "every": every, "running": running});
             if r["last_checked"].is_number() {
                 row["last_checked"] = r["last_checked"].clone();
+            }
+            if r["timeout"].is_number() {
+                row["timeout"] = r["timeout"].clone();
             }
             if trigger == "webhook" {
                 let id = as_text(&r["id"]);
@@ -1181,12 +1332,26 @@ impl Watches {
                 let expires = mins(r["expires"].as_f64().unwrap_or(0.0) - at);
                 format!("{id}: shikigami_all_done {target}, waiting on {}, expires in {expires}", left.join(", "))
             }
+            "session_all_idle" => {
+                let them = r["sessions"].as_array().cloned().unwrap_or_default();
+                let left: Vec<String> = (them.iter())
+                    .filter(|s| !session_done(s["state"].as_str().unwrap_or("")))
+                    .map(|s| format!("{} ({})", as_text(&s["name"]), as_text(&s["state"])))
+                    .collect();
+                let expires = mins(r["expires"].as_f64().unwrap_or(0.0) - at);
+                format!("{id}: session_all_idle {target}, waiting on {}, expires in {expires}", left.join(", "))
+            }
             "time" => {
                 let due = local_time(r["due"].as_f64().unwrap_or(0.0), "%a %Y-%m-%d %H:%M");
                 let every = r["every"].as_f64().map(|e| format!(", then every {}", mins(e))).unwrap_or_default();
                 let check = as_text(&r["check"]);
-                let check_part =
-                    if check.is_empty() { String::new() } else { format!(", check `{}`", chars(&check, 120)) };
+                let check_part = if check.is_empty() {
+                    String::new()
+                } else {
+                    let t = check_timeout_secs(r);
+                    let t_part = if t != CHECK_TIMEOUT_SECS { format!(" (timeout {t}s)") } else { String::new() };
+                    format!(", check `{}`{t_part}", chars(&check, 120))
+                };
                 let checked = r["last_checked"]
                     .as_f64()
                     .map(|t| {
@@ -1397,6 +1562,7 @@ impl Watches {
                         self.fire_with_id("session_idle", &name, &sid, detail);
                     }
                 }
+                self.check_sessions_all_idle(Some(ev["list"].as_array().map(Vec::as_slice).unwrap_or_default()));
             }
             _ => {}
         }
@@ -1412,6 +1578,7 @@ impl Watches {
         self.check_times(at);
         self.check_commands();
         self.check_all_done(&[]);
+        self.check_sessions_all_idle(None);
         // A rule with no expiry (a time or a command) stays until it fires or is removed.
         let past = |r: &Value| r["expires"].as_f64().is_some_and(|e| e <= at);
         let gone: Vec<Value> = {
@@ -1647,5 +1814,163 @@ mod tests {
         let slow = run_check_with_timeout("sleep 5", Duration::from_millis(100));
         assert!(slow.timed_out);
         assert_eq!(slow.exit_code, None);
+    }
+
+    #[test]
+    fn check_timeout_clamps_persists_and_rejects_without_check() {
+        let (dir, w, _woke) = test_watches("timeout");
+
+        // Timeout without check is rejected.
+        let err = w
+            .check(&NewRule {
+                trigger: "time".into(),
+                target: "5m".into(),
+                timeout: Some(60),
+                note: "ping".into(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("only for time watches with check"), "{err}");
+
+        // Default timeout is 30s; values outside 5..=300 are clamped.
+        let def = w
+            .check(&NewRule {
+                trigger: "time".into(),
+                target: "5m".into(),
+                check: "echo ok".into(),
+                note: "n".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(def["timeout"], json!(30));
+
+        let low = w
+            .add(NewRule {
+                trigger: "time".into(),
+                target: "5m".into(),
+                every: "5m".into(),
+                check: "echo low".into(),
+                timeout: Some(1),
+                note: "n".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(low["timeout"], json!(5));
+
+        let high = w
+            .add(NewRule {
+                trigger: "time".into(),
+                target: "5m".into(),
+                every: "5m".into(),
+                check: "echo high".into(),
+                timeout: Some(999),
+                note: "n".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(high["timeout"], json!(300));
+        assert!(w.listing().contains("(timeout 5s)"), "{}", w.listing());
+        assert!(w.listing().contains("(timeout 300s)"), "{}", w.listing());
+
+        // Reload from watches.json preserves persisted timeout.
+        let events = Arc::new(EventLog::open(&dir.join("events2.jsonl")).unwrap());
+        let push = Push::new(
+            events,
+            None,
+            Fcm::new(dir.join("fcm.json")),
+            WebPush::new(dir.join("vapid.pem"), "x"),
+            Apns::new(dir.join("apns")),
+        );
+        let reloaded = Watches::new(&dir.join("watches.json"), push, Box::new(|_| {}));
+        let found = reloaded.rules().into_iter().find(|r| r["id"] == high["id"]).unwrap();
+        assert_eq!(found["timeout"], json!(300));
+        let row = reloaded.rows().into_iter().find(|r| r["id"] == high["id"]).unwrap();
+        assert_eq!(row["timeout"], json!(300));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_all_idle_waits_for_busy_counts_already_idle_and_handles_failed_and_ended() {
+        let (dir, w, woke) = test_watches("session-all-idle");
+
+        // Rejects empty target or missing note/title.
+        assert!(
+            w.add(NewRule { trigger: "session_all_idle".into(), note: "go".into(), hours: 1.0, ..Default::default() })
+                .unwrap_err()
+                .contains("named sessions")
+        );
+        assert!(
+            w.add(NewRule {
+                trigger: "session_all_idle".into(),
+                sessions: vec![("s1".into(), "alpha".into(), "busy".into())],
+                hours: 1.0,
+                ..Default::default()
+            })
+            .unwrap_err()
+            .contains("note")
+        );
+
+        // Rule with one already-idle session and two busy/waiting sessions waits until all finish.
+        let r = w
+            .add(NewRule {
+                trigger: "session_all_idle".into(),
+                note: "review all".into(),
+                hours: 2.0,
+                sessions: vec![
+                    ("s1".into(), "alpha".into(), "idle".into()),
+                    ("s2".into(), "beta".into(), "busy".into()),
+                    ("s3".into(), "gamma".into(), "waiting".into()),
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(r.get("fired").is_none());
+        let listing = w.listing();
+        assert!(
+            listing.contains("session_all_idle alpha,beta,gamma, waiting on beta (busy), gamma (waiting)"),
+            "{listing}"
+        );
+        let row = w.rows().into_iter().find(|x| x["id"] == r["id"]).unwrap();
+        assert_eq!(row["title"], json!("when alpha, beta, gamma are all idle"));
+
+        // beta fails while gamma is still busy -> does not fire yet.
+        w.handle(&json!({"type": "sessions", "list": [
+            {"session_id": "s1", "pid": 1, "name": "alpha", "status": "idle", "line": ""},
+            {"session_id": "s2", "pid": 2, "name": "beta", "status": "idle", "line": "Failed: exit 1"},
+            {"session_id": "s3", "pid": 3, "name": "gamma", "status": "busy", "line": ""}
+        ]}));
+        assert!(woke.lock().unwrap().is_empty());
+
+        // gamma disappears from live sessions list -> counted as ended, fires once and removes rule.
+        w.handle(&json!({"type": "sessions", "list": [
+            {"session_id": "s1", "pid": 1, "name": "alpha", "status": "idle", "line": ""},
+            {"session_id": "s2", "pid": 2, "name": "beta", "status": "idle", "line": "Failed: exit 1"}
+        ]}));
+        let got = std::mem::take(&mut *woke.lock().unwrap());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains("alpha idle, beta failed, gamma ended"), "{}", got[0]);
+        assert!(got[0].contains("Your note: review all"), "{}", got[0]);
+        assert!(w.rules().is_empty());
+
+        // Already-idle rule fires immediately on add().
+        let immediate = w
+            .add(NewRule {
+                trigger: "session_all_idle".into(),
+                note: "already done".into(),
+                hours: 1.0,
+                sessions: vec![
+                    ("s1".into(), "alpha".into(), "idle".into()),
+                    ("s2".into(), "beta".into(), "failed".into()),
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(immediate["fired"], json!(true));
+        let got2 = std::mem::take(&mut *woke.lock().unwrap());
+        assert_eq!(got2.len(), 1, "{got2:?}");
+        assert!(w.rules().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

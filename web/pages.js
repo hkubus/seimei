@@ -61,6 +61,8 @@ function watchRow(w) {
   const sub = el('span', 'sub');
   if (w.sub) sub.append(el('span', 'line', w.sub));
   if (w.group === 'time' && w.every) sub.append(el('span', 'wmeta', `Every ${w.every}`));
+  if (w.group === 'time' && w.timeout && w.timeout !== 30) sub.append(el('span', 'wmeta', `Timeout ${w.timeout}s`));
+  if (w.group === 'time' && w.last_checked) sub.append(el('span', 'wmeta', `Checked ${ago(w.last_checked)}`));
   const txt = el('span', 'txt');
   txt.append(top, sub);
   b.append(t, txt);

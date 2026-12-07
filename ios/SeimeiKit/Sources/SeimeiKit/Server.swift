@@ -81,3 +81,42 @@ public enum Server {
         return "seimei=\(token); Path=/; HttpOnly; SameSite=Lax"
     }
 }
+
+/// Build metadata advertised by the server on connect so native clients can detect stale builds.
+public struct ServerBuildInfo: Equatable, Sendable {
+    public let buildCommit: String?
+    public let clientProtocol: Int?
+
+    public init(buildCommit: String? = nil, clientProtocol: Int? = nil) {
+        let trimmed = buildCommit?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.buildCommit = trimmed.flatMap { ($0.isEmpty || $0 == "unknown") ? nil : $0 }
+        self.clientProtocol = clientProtocol.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    public init(json: [String: Any]) {
+        let commit = json["build_commit"] as? String
+        let proto: Int?
+        if let n = json["client_protocol"] as? Int {
+            proto = n
+        } else if let n = json["client_protocol"] as? Int64 {
+            proto = Int(n)
+        } else if let n = json["client_protocol"] as? NSNumber {
+            proto = n.intValue
+        } else {
+            proto = nil
+        }
+        self.init(buildCommit: commit, clientProtocol: proto)
+    }
+
+    /// True when the server's client protocol is higher than this app build's protocol.
+    public func isServerAhead(of localProtocol: Int) -> Bool {
+        guard let remote = clientProtocol else { return false }
+        return remote > localProtocol
+    }
+
+    /// True when the dismissible banner should show for this server protocol.
+    public func shouldShowBanner(localProtocol: Int, dismissedProtocol: Int) -> Bool {
+        guard let remote = clientProtocol else { return false }
+        return remote > localProtocol && remote > dismissedProtocol
+    }
+}

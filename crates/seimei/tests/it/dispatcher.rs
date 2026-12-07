@@ -69,6 +69,7 @@ pub(crate) fn app_full(
         plugins,
         asr,
         voice,
+        memory: seimei_core::memory::Config::default(),
     })
     .unwrap()
 }

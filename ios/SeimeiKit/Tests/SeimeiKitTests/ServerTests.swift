@@ -76,4 +76,28 @@ final class ServerTests: XCTestCase {
         XCTAssertEqual(message, Data("seimei device login\nn0nce".utf8))
         XCTAssertEqual(message.count, 20 + 5)
     }
+
+    func testServerBuildFreshness() {
+        let ahead = ServerBuildInfo(json: ["build_commit": "abc1234", "client_protocol": 3])
+        XCTAssertEqual(ahead.buildCommit, "abc1234")
+        XCTAssertEqual(ahead.clientProtocol, 3)
+        XCTAssertTrue(ahead.isServerAhead(of: 2))
+        XCTAssertTrue(ahead.shouldShowBanner(localProtocol: 2, dismissedProtocol: 0))
+        XCTAssertFalse(ahead.shouldShowBanner(localProtocol: 2, dismissedProtocol: 3))
+        XCTAssertTrue(ahead.shouldShowBanner(localProtocol: 2, dismissedProtocol: 2))
+
+        let same = ServerBuildInfo(json: ["build_commit": "abc1234", "client_protocol": 2])
+        XCTAssertFalse(same.isServerAhead(of: 2))
+        XCTAssertFalse(same.shouldShowBanner(localProtocol: 2, dismissedProtocol: 0))
+
+        let unknown = ServerBuildInfo(json: ["build_commit": "unknown", "client_protocol": 0])
+        XCTAssertNil(unknown.buildCommit)
+        XCTAssertNil(unknown.clientProtocol)
+        XCTAssertFalse(unknown.isServerAhead(of: 2))
+
+        let legacy = ServerBuildInfo(json: ["name": "meimei"])
+        XCTAssertNil(legacy.buildCommit)
+        XCTAssertNil(legacy.clientProtocol)
+        XCTAssertFalse(legacy.isServerAhead(of: 2))
+    }
 }

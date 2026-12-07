@@ -147,6 +147,8 @@ final class Model {
     private(set) var turnSteps = 0
     private(set) var turnDoing = ""
     private(set) var harness = ""
+    private(set) var serverBuild = ServerBuildInfo()
+    private(set) var dismissedServerProtocol: Int
     private(set) var liveStreams: [LiveStream] = []
     private(set) var unreadChat = 0
 
@@ -272,6 +274,7 @@ final class Model {
         themeMode = ThemeMode(rawValue: defaults.string(forKey: "themeMode") ?? "") ?? .system
         catppuccinAccent = defaults.string(forKey: "catppuccinAccent") ?? CatppuccinAccent.defaultId
         chatDraft = defaults.string(forKey: "chatDraft") ?? ""
+        dismissedServerProtocol = defaults.integer(forKey: "dismissedServerProtocol")
         imageCache.countLimit = 64
         imageCache.totalCostLimit = 64 * 1024 * 1024
         thumbCache.countLimit = 32
@@ -330,6 +333,25 @@ final class Model {
 
     var isAuthenticated: Bool {
         token != nil || cookie != nil
+    }
+
+    /// True when the connected server reports a higher `client_protocol` than this Xcode build.
+    var isServerAhead: Bool {
+        serverBuild.isServerAhead(of: AppInfo.clientProtocol)
+    }
+
+    /// True when the subtle top update banner should show in MainView.
+    var showUpdateBanner: Bool {
+        serverBuild.shouldShowBanner(
+            localProtocol: AppInfo.clientProtocol,
+            dismissedProtocol: dismissedServerProtocol
+        )
+    }
+
+    func dismissUpdateBanner() {
+        guard let remote = serverBuild.clientProtocol else { return }
+        dismissedServerProtocol = remote
+        UserDefaults.standard.set(remote, forKey: "dismissedServerProtocol")
     }
 
     /// Total waiting items for the drawer badge: unread threads, asking agents, and unread chat out of view.
@@ -721,6 +743,7 @@ final class Model {
         turnDoing = ""
         queuedCount = 0
         dispatcherConnected = false
+        serverBuild = ServerBuildInfo()
         online = false
         awaySince = nil
         unreadChat = 0
@@ -886,6 +909,7 @@ final class Model {
     private func loadHistory() async throws {
         let r = try await api.get("api/history?limit=200")
         if let serverBrand = r["name"] as? String { setBrand(serverBrand) }
+        applyServerBuild(r)
         let evs = (r["events"] as? [[String: Any]]) ?? []
         rawEvents = evs
         lastEventId = jsonInt64(r, "last")
@@ -974,7 +998,20 @@ final class Model {
         liveStreams = next
     }
 
+    private func applyServerBuild(_ obj: [String: Any]) {
+        guard obj["build_commit"] != nil || obj["client_protocol"] != nil else { return }
+        let parsed = ServerBuildInfo(json: obj)
+        let merged = ServerBuildInfo(
+            buildCommit: parsed.buildCommit ?? serverBuild.buildCommit,
+            clientProtocol: parsed.clientProtocol ?? serverBuild.clientProtocol
+        )
+        if merged != serverBuild {
+            serverBuild = merged
+        }
+    }
+
     private func applyState(_ st: [String: Any]) {
+        applyServerBuild(st)
         let wasBusy = dispatcherBusy
         let nextConnected = (st["connected"] as? Bool) ?? false
         let nextBusy = (st["busy"] as? Bool) ?? false

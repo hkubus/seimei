@@ -64,6 +64,8 @@ pub struct Tools {
     pub line: Arc<crate::voice::Line>,
     /// The secrets the user gave on a card, for the secret tool.
     pub secrets: Arc<crate::secrets::Secrets>,
+    /// Fast local markdown memory index for `memory_search`.
+    pub memory: Arc<crate::memory::MemoryIndex>,
 }
 
 pub fn text(t: &str, error: bool) -> Value {
@@ -840,6 +842,7 @@ impl Tools {
             }
             "alias" => self.alias(a),
             "watch" => self.watch(a),
+            "memory_search" => self.memory_search(a),
             "session_peek" => self.session_peek(a),
             "session_message" => self.session_message(a),
             _ => text(&format!("Tool '{name}' not found"), true),
@@ -985,6 +988,40 @@ impl Tools {
                     },
                     _ => DEFAULT_HOURS,
                 };
+                let timeout = match &a["timeout"] {
+                    Value::Null => None,
+                    Value::Number(n) => match n.as_i64() {
+                        Some(v) => Some(
+                            v.clamp(watches::CHECK_TIMEOUT_MIN_SECS as i64, watches::CHECK_TIMEOUT_MAX_SECS as i64)
+                                as u64,
+                        ),
+                        None => {
+                            return text(
+                                &format!("Could not add: timeout must be an integer number of seconds, not \"{n}\""),
+                                true,
+                            );
+                        }
+                    },
+                    Value::String(t) if !t.trim().is_empty() => match t.trim().parse::<i64>() {
+                        Ok(v) => Some(
+                            v.clamp(watches::CHECK_TIMEOUT_MIN_SECS as i64, watches::CHECK_TIMEOUT_MAX_SECS as i64)
+                                as u64,
+                        ),
+                        Err(_) => {
+                            return text(
+                                &format!("Could not add: timeout must be an integer number of seconds, not \"{t}\""),
+                                true,
+                            );
+                        }
+                    },
+                    Value::String(_) => None,
+                    other => {
+                        return text(
+                            &format!("Could not add: timeout must be an integer number of seconds, not \"{other}\""),
+                            true,
+                        );
+                    }
+                };
                 let mut rule = NewRule {
                     trigger: arg(a, "trigger"),
                     target: or("target", "*"),
@@ -998,6 +1035,7 @@ impl Tools {
                     note: arg(a, "note"),
                     every: arg(a, "every"),
                     check: arg(a, "check"),
+                    timeout,
                     session: Value::Null,
                     by: String::new(),
                     auth: arg(a, "auth"),
@@ -1006,6 +1044,7 @@ impl Tools {
                         f => as_text(f).split(',').map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect(),
                     },
                     shikigami: vec![],
+                    sessions: vec![],
                 };
                 let wakes = WAKES.contains(&rule.trigger.as_str());
                 let hook = rule.trigger == "webhook";
@@ -1040,6 +1079,19 @@ impl Tools {
                         }
                     }
                 }
+                if rule.trigger == "session_all_idle" && rule.target != "*" {
+                    let own = self.pool.own_sessions();
+                    let rows = sessions::all(&own);
+                    for key in rule.target.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+                        let Some(s) = sessions::find_among(key, &rows, Some(&self.pool.aliases)) else {
+                            return text(&format!("Could not add: no single running session matches \"{key}\"."), true);
+                        };
+                        let sid = if !s.session_id.is_empty() { s.session_id.clone() } else { s.pid.to_string() };
+                        if !rule.sessions.iter().any(|(id, _, _)| *id == sid) {
+                            rule.sessions.push((sid, s.name.clone(), s.status.clone()));
+                        }
+                    }
+                }
                 let card = match self.watches.check(&rule).and_then(|r| watches::card_for(&r, self.push.brand())) {
                     Ok(card) => card,
                     Err(e) => return text(&format!("Could not add: {e}"), true),
@@ -1059,7 +1111,12 @@ impl Tools {
                 };
                 let id = r["id"].as_str().unwrap_or("");
                 if r["fired"] == true {
-                    return text(&format!("Added {id}: they have all ended already, so it fired now."), false);
+                    let msg = if r["trigger"] == "session_all_idle" {
+                        format!("Added {id}: they are all idle already, so it fired now.")
+                    } else {
+                        format!("Added {id}: they have all ended already, so it fired now.")
+                    };
+                    return text(&msg, false);
                 }
                 if wakes {
                     return text(&format!("Added {}.", Watches::wake_line(&r, now())), false);
@@ -1085,6 +1142,31 @@ impl Tools {
             }
             _ => text("action is add, list or remove.", true),
         }
+    }
+
+    /// Fast local search across `[memory] dir` and `notes.md`.
+    fn memory_search(&self, a: &Value) -> Value {
+        let query = arg(a, "query");
+        if query.trim().is_empty() {
+            return text("query is required", true);
+        }
+        let limit = match &a["limit"] {
+            Value::Null => None,
+            Value::Number(n) => match n.as_i64() {
+                Some(v) => Some(v.clamp(1, crate::memory::MAX_LIMIT as i64) as usize),
+                None => return text(&format!("limit must be an integer, not \"{n}\""), true),
+            },
+            Value::String(s) if !s.trim().is_empty() => match s.trim().parse::<i64>() {
+                Ok(v) => Some(v.clamp(1, crate::memory::MAX_LIMIT as i64) as usize),
+                Err(_) => return text(&format!("limit must be an integer, not \"{s}\""), true),
+            },
+            Value::String(_) => None,
+            other => return text(&format!("limit must be an integer, not \"{other}\""), true),
+        };
+        let path_prefix = Some(arg(a, "path_prefix")).filter(|p| !p.trim().is_empty());
+        let hits = self.memory.search(&query, limit, path_prefix.as_deref(), &self.pool.denied());
+        let out = serde_json::to_string_pretty(&json!({"results": hits})).unwrap_or_else(|_| "{\"results\":[]}".into());
+        text(&out, false)
     }
 
     /// Name a session, drop a name, or list the names.
@@ -1360,6 +1442,7 @@ mod tests {
             cost: Arc::new(Cost::new(&dir)),
             push,
             secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
+            memory: Arc::new(crate::memory::MemoryIndex::new(dir.join("memory"), dir.join("notes.md"))),
             ask: false,
             offer: Default::default(),
         });
@@ -1378,6 +1461,7 @@ mod tests {
                         "target": "5m",
                         "every": "5m",
                         "check": "echo healthy",
+                        "timeout": 90,
                         "note": "watch health"
                     }
                 }
@@ -1418,6 +1502,47 @@ mod tests {
         assert!(res2["result"]["content"][0]["text"].as_str().unwrap().contains("Added "), "{res2}");
         assert_eq!(watches.rules().len(), 1);
         assert_eq!(watches.rules()[0]["check"], json!("echo healthy"));
+        assert_eq!(watches.rules()[0]["timeout"], json!(90));
+
+        // memory_search MCP tool returns ranked hits across memory dir and notes.md.
+        std::fs::create_dir_all(dir.join("memory/infra")).unwrap();
+        std::fs::write(dir.join("memory/infra/deploy.md"), "# Deploy Pipeline\nRun musl release builds.\n").unwrap();
+        std::fs::write(dir.join("notes.md"), "# Notes\nCheck musl target before shipping.\n").unwrap();
+        let mem_res = tools
+            .clone()
+            .handle(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_search",
+                    "arguments": {"query": "musl", "limit": 5}
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(mem_res["result"]["isError"], json!(false), "{mem_res}");
+        let parsed: Value = serde_json::from_str(mem_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let results = parsed["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2, "{parsed}");
+        assert!(results.iter().any(|h| h["path"] == "infra/deploy.md" && h["heading"] == "Deploy Pipeline"));
+        assert!(results.iter().any(|h| h["path"] == "notes.md" && h["start_line"] == 1));
+
+        let filtered = tools
+            .handle(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_search",
+                    "arguments": {"query": "musl", "path_prefix": "infra/"}
+                }
+            }))
+            .await
+            .unwrap();
+        let parsed_f: Value = serde_json::from_str(filtered["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_f["results"].as_array().unwrap().len(), 1, "{parsed_f}");
+        assert_eq!(parsed_f["results"][0]["path"], json!("infra/deploy.md"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

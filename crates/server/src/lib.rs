@@ -164,6 +164,7 @@ pub struct Setup {
     pub plugins: Arc<seimei_core::plugins::Plugins>,
     pub asr: Option<Arc<seimei_core::asr::Asr>>,
     pub voice: seimei_core::voice::Config,
+    pub memory: seimei_core::memory::Config,
 }
 
 impl App {
@@ -181,6 +182,7 @@ impl App {
             plugins,
             asr,
             voice,
+            memory,
         } = setup;
         let state = state.as_path();
         let brand = push.brand().to_string();
@@ -243,8 +245,10 @@ impl App {
         let _ = watches.worker_state.set(Box::new(move |id| p.get(id).map(|w| w.state())));
         let line = Arc::new(seimei_core::voice::Line::default());
         let secrets = Arc::new(Secrets::new(state, events.clone(), approvals.clone()));
+        let memory_index = Arc::new(seimei_core::memory::MemoryIndex::new(memory.dir, state.join("notes.md")));
         let tools = Arc::new(Tools {
             secrets: secrets.clone(),
+            memory: memory_index,
             line: line.clone(),
             adopter: adopter.clone(),
             watches: watches.clone(),
@@ -292,6 +296,8 @@ impl App {
         let _ = pool.watches.set(watches.clone());
         let _ = pool.push.set(push.clone());
         let watcher = Arc::new(Watcher::new(events.clone(), pool.clone()));
+        let w_sessions = watcher.clone();
+        let _ = watches.session_state.set(Box::new(move |id| w_sessions.session_state(id)));
         Ok(App {
             brand,
             events,
@@ -366,7 +372,12 @@ impl App {
     }
 
     fn state(&self) -> Value {
-        self.dispatcher.state()
+        let mut st = self.dispatcher.state();
+        if let Some(obj) = st.as_object_mut() {
+            obj.insert("build_commit".into(), json!(seimei_core::build::BUILD_COMMIT));
+            obj.insert("client_protocol".into(), json!(seimei_core::build::CLIENT_PROTOCOL));
+        }
+        st
     }
 
     fn workers(&self) -> Value {
@@ -1005,8 +1016,13 @@ async fn register(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Respo
 }
 
 async fn me(State(app): Shared) -> Response {
-    ok(json!({"auth": app.auth.is_some(), "passkeys": app.auth.as_ref().map(|a| a.passkey_count()).unwrap_or(0),
-              "name": app.brand}))
+    ok(json!({
+        "auth": app.auth.is_some(),
+        "passkeys": app.auth.as_ref().map(|a| a.passkey_count()).unwrap_or(0),
+        "name": app.brand,
+        "build_commit": seimei_core::build::BUILD_COMMIT,
+        "client_protocol": seimei_core::build::CLIENT_PROTOCOL,
+    }))
 }
 
 async fn pair(State(app): Shared, headers: HeaderMap) -> Response {
@@ -1293,6 +1309,10 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let _ = serde_json::to_writer(&mut buf, &app.pool.thread_listing());
     buf.extend_from_slice(b",\"name\":");
     let _ = serde_json::to_writer(&mut buf, &app.brand);
+    buf.extend_from_slice(b",\"build_commit\":");
+    let _ = serde_json::to_writer(&mut buf, seimei_core::build::BUILD_COMMIT);
+    buf.extend_from_slice(b",\"client_protocol\":");
+    let _ = serde_json::to_writer(&mut buf, &seimei_core::build::CLIENT_PROTOCOL);
     buf.push(b'}');
     ok_json_bytes(buf)
 }
@@ -2677,6 +2697,7 @@ mod tests {
                 plugins,
                 asr: None,
                 voice: seimei_core::voice::Config::from_toml(None),
+                memory: seimei_core::memory::Config::default(),
             })
             .unwrap(),
         );
@@ -2788,6 +2809,7 @@ mod tests {
                 plugins,
                 asr: None,
                 voice: seimei_core::voice::Config::from_toml(None),
+                memory: seimei_core::memory::Config::default(),
             })
             .unwrap(),
         );
@@ -2842,6 +2864,7 @@ mod tests {
                 plugins,
                 asr: None,
                 voice: seimei_core::voice::Config::from_toml(None),
+                memory: seimei_core::memory::Config::default(),
             })
             .unwrap(),
         );
@@ -2885,6 +2908,7 @@ mod tests {
                 plugins,
                 asr: None,
                 voice: seimei_core::voice::Config::from_toml(None),
+                memory: seimei_core::memory::Config::default(),
             })
             .unwrap(),
         );
@@ -2934,6 +2958,7 @@ mod tests {
                     plugins,
                     asr: None,
                     voice: seimei_core::voice::Config::from_toml(None),
+                    memory: seimei_core::memory::Config::default(),
                 })
                 .unwrap(),
             );
@@ -2949,8 +2974,16 @@ mod tests {
         let (def, dir_def) = make(None);
         assert_eq!(def.brand, "meimei");
         assert_eq!(body_json(hello(State(def.clone())).await).await, json!({"seimei": 1, "name": "meimei"}));
-        assert_eq!(body_json(me(State(def.clone())).await).await["name"], "meimei");
-        assert_eq!(body_json(history(State(def.clone()), Query(HashMap::new())).await).await["name"], "meimei");
+        let hist = body_json(history(State(def.clone()), Query(HashMap::new())).await).await;
+        assert_eq!(hist["name"], "meimei");
+        assert_eq!(hist["build_commit"], json!(seimei_core::build::BUILD_COMMIT));
+        assert_eq!(hist["client_protocol"], json!(seimei_core::build::CLIENT_PROTOCOL));
+        assert_eq!(hist["state"]["build_commit"], json!(seimei_core::build::BUILD_COMMIT));
+        assert_eq!(hist["state"]["client_protocol"], json!(seimei_core::build::CLIENT_PROTOCOL));
+        let me_body = body_json(me(State(def.clone())).await).await;
+        assert_eq!(me_body["name"], "meimei");
+        assert_eq!(me_body["build_commit"], json!(seimei_core::build::BUILD_COMMIT));
+        assert_eq!(me_body["client_protocol"], json!(seimei_core::build::CLIENT_PROTOCOL));
         assert_eq!(body_json(threads::gallery(State(def.clone())).await).await["items"][0]["from"], "meimei");
         fn asset_text(asset: &Asset) -> String {
             let raw = if asset.gzip { gunzip_bytes(&asset.bytes).unwrap() } else { asset.bytes.clone() };

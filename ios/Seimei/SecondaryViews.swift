@@ -1437,36 +1437,60 @@ struct SettingsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 2) {
-                let rows: [(label: String, icon: String, action: () -> Void)] = [
-                    ("About \(model.brand)", "info.circle", { showAbout = true }),
-                    ("Notifications", "bell", { showNotifications = true }),
-                    ("Theme", "paintpalette", { showTheme = true }),
-                    ("Activity log", "shield", { showAudit = true }),
-                    ("Secrets", "key", { showSecrets = true }),
-                    (exporting ? "Exporting data\u{2026}" : "Export data", "arrow.down.circle", exportData),
-                    ("Log out", "rectangle.portrait.and.arrow.right", { model.lock() }),
-                ]
-                ForEach(Array(rows.enumerated()), id: \.offset) { idx, row in
-                    let shape = segmentShape(index: idx, count: rows.count)
-                    Button(action: row.action) {
-                        HStack(spacing: 16) {
-                            Image(systemName: row.icon)
-                                .font(.system(size: 18))
-                                .foregroundStyle(t.text3)
-                                .frame(width: 24)
-                            Text(row.label)
-                                .font(.system(size: 16))
-                                .foregroundStyle(t.text)
-                            Spacer()
+            VStack(spacing: 12) {
+                if model.isServerAhead {
+                    HStack(spacing: 14) {
+                        Image(systemName: "arrow.up.circle")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(t.onPrimaryContainer)
+                            .frame(width: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("iOS build is behind server")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(t.onPrimaryContainer)
+                            Text(buildStatusSubtitle)
+                                .font(.system(size: 13).monospacedDigit())
+                                .foregroundStyle(t.onPrimaryContainer.opacity(0.82))
                         }
-                        .padding(.horizontal, 16)
-                        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                        .background(t.container, in: shape)
-                        .contentShape(shape)
+                        Spacer()
                     }
-                    .buttonStyle(.plain)
-                    .disabled(exporting && row.icon == "arrow.down.circle")
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(t.primaryContainer, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+
+                VStack(spacing: 2) {
+                    let rows: [(label: String, icon: String, action: () -> Void)] = [
+                        ("About \(model.brand)", "info.circle", { showAbout = true }),
+                        ("Notifications", "bell", { showNotifications = true }),
+                        ("Theme", "paintpalette", { showTheme = true }),
+                        ("Activity log", "shield", { showAudit = true }),
+                        ("Secrets", "key", { showSecrets = true }),
+                        (exporting ? "Exporting data\u{2026}" : "Export data", "arrow.down.circle", exportData),
+                        ("Log out", "rectangle.portrait.and.arrow.right", { model.lock() }),
+                    ]
+                    ForEach(Array(rows.enumerated()), id: \.offset) { idx, row in
+                        let shape = segmentShape(index: idx, count: rows.count)
+                        Button(action: row.action) {
+                            HStack(spacing: 16) {
+                                Image(systemName: row.icon)
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(t.text3)
+                                    .frame(width: 24)
+                                Text(row.label)
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(t.text)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                            .background(t.container, in: shape)
+                            .contentShape(shape)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(exporting && row.icon == "arrow.down.circle")
+                    }
                 }
             }
             .padding(.horizontal, 12)
@@ -1482,6 +1506,12 @@ struct SettingsView: View {
         .sheet(isPresented: Binding(get: { exportURL != nil }, set: { if !$0 { exportURL = nil } })) {
             if let url = exportURL { ShareSheet(items: [url]) }
         }
+    }
+
+    private var buildStatusSubtitle: String {
+        let remote = model.serverBuild.clientProtocol.map { "v\($0)" } ?? "newer"
+        let commit = model.serverBuild.buildCommit.map { " (\($0))" } ?? ""
+        return "Server \(remote)\(commit), app v\(AppInfo.clientProtocol). Rebuild in Xcode to update."
     }
 
     private func exportData() {
@@ -1525,6 +1555,12 @@ private struct AboutSheet: View {
                     infoRow("Server", Server.shown(model.server))
                     if !model.name.isEmpty { infoRow("Device", model.name) }
                     if !model.harness.isEmpty { infoRow("Harness", model.harness) }
+                    if let commit = model.serverBuild.buildCommit { infoRow("Server build", commit) }
+                    if let remote = model.serverBuild.clientProtocol {
+                        let status = remote > AppInfo.clientProtocol ? "v\(AppInfo.clientProtocol) (server v\(remote))" : "v\(AppInfo.clientProtocol)"
+                        infoRow("Protocol", status)
+                    }
+                    if let localCommit = AppInfo.buildCommit { infoRow("App build", localCommit) }
                 }
                 .padding(14)
                 .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 16, style: .continuous))

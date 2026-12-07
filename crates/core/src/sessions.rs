@@ -4,6 +4,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -591,7 +592,7 @@ pub fn find_any(key: &str, own: &Own, aliases: Option<&Aliases>) -> Option<Live>
     find_among(key, &all(own), aliases)
 }
 
-fn find_among(key: &str, rows: &[Live], aliases: Option<&Aliases>) -> Option<Live> {
+pub fn find_among(key: &str, rows: &[Live], aliases: Option<&Aliases>) -> Option<Live> {
     let key = key.trim();
     if let Some(s) = aliases.and_then(|a| a.resolve(key, rows)) {
         return Some(s.clone());
@@ -1192,6 +1193,8 @@ pub struct Watcher {
     events: Arc<EventLog>,
     pool: Arc<Pool>,
     list: Mutex<Vec<Value>>,
+    /// True once `run` has stored at least one live session scan, so absence means ended.
+    seeded: AtomicBool,
     happenings: Mutex<SessionEvents>,
     /// Each listed session's follow target as of the last scan: follow watches these.
     targets: Mutex<Vec<FollowTarget>>,
@@ -1256,6 +1259,7 @@ impl Watcher {
             events,
             pool,
             list: Mutex::default(),
+            seeded: AtomicBool::new(false),
             happenings: Mutex::default(),
             targets: Mutex::default(),
             viewed: Mutex::default(),
@@ -1285,6 +1289,30 @@ impl Watcher {
 
     pub fn snapshot(&self) -> Value {
         json!({"type": "sessions", "list": *self.list.lock().unwrap()})
+    }
+
+    /// Current status of a session by `session_id` or `pid` once seeded, or `"ended"` when gone from the last scan.
+    pub fn session_state(&self, id: &str) -> Option<String> {
+        if !self.seeded.load(Ordering::Relaxed) {
+            return None;
+        }
+        let rows = self.list.lock().unwrap();
+        for x in rows.iter() {
+            let sid = if crate::util::truthy(&x["session_id"]) {
+                as_text(&x["session_id"])
+            } else {
+                as_text(&x["pid"])
+            };
+            if sid == id || as_text(&x["pid"]) == id {
+                let status = as_text(&x["status"]);
+                let line = as_text(&x["line"]);
+                if status == "idle" && (line == "Failed" || line.starts_with("Failed:")) {
+                    return Some("failed".into());
+                }
+                return Some(status);
+            }
+        }
+        Some("ended".into())
     }
 
     /// The row the page has for this session.
@@ -1334,7 +1362,10 @@ impl Watcher {
                         let seen_rows = rows.clone();
                         let _ = tokio::task::spawn_blocking(move || crate::boot::seen(&state_dir, &seen_rows)).await;
                         *self.list.lock().unwrap() = rows;
+                        self.seeded.store(true, Ordering::Relaxed);
                         self.events.flash(self.snapshot());
+                    } else {
+                        self.seeded.store(true, Ordering::Relaxed);
                     }
                 }
                 Err(e) => eprintln!("seimei: session scan failed: {e}"),

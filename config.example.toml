@@ -27,6 +27,9 @@ about = "computer"                  # how the prompts name this machine, e.g. "d
 [sessions]
 # terminal = "foot -D {cwd} -T {title}"   # opens a session for the user (a release, a loan); default: the one setup found
 
+[memory]
+# dir = "~/memory"                  # markdown memory folder indexed by memory_search alongside notes.md
+
 # Permission modes, by Claude Code's names: default, acceptEdits, plan, auto, dontAsk or bypassPermissions. What Claude Code would ask in a terminal becomes a card on the phone.
 # The shikigami mode is also a ceiling: summon may only pick a stricter one, and only you raise it (on the Agents page).
 [approvals]

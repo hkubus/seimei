@@ -84,8 +84,12 @@ struct MainView: View {
                         if model.destination == .chat {
                             laneTabs
                         }
+                        if model.showUpdateBanner {
+                            updateBanner
+                        }
                     }
                     .background(t.surface)
+                    .animation(Motion.snappy, value: model.showUpdateBanner)
                 }
                 .toolbar(.hidden, for: .navigationBar)
                 .background(
@@ -191,6 +195,52 @@ struct MainView: View {
         .padding(.top, 4)
         .padding(.bottom, 6)
         .animation(Motion.snappy, value: model.online)
+    }
+
+    private var updateBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.up.circle")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(t.onPrimaryContainer)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Server is ahead of this iOS build")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(t.onPrimaryContainer)
+                    .lineLimit(1)
+                Text(updateBannerDetail)
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(t.onPrimaryContainer.opacity(0.8))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button {
+                withAnimation(Motion.snappy) {
+                    model.dismissUpdateBanner()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(t.onPrimaryContainer.opacity(0.8))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss update notice")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(t.primaryContainer, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
+        .transition(.move(edge: .top).combined(with: .opacity))
+    }
+
+    private var updateBannerDetail: String {
+        let proto = model.serverBuild.clientProtocol.map { "v\($0)" } ?? ""
+        let commit = model.serverBuild.buildCommit.map { " (\($0))" } ?? ""
+        let prefix = proto.isEmpty ? "Rebuild in Xcode" : "Server \(proto)\(commit) · app v\(AppInfo.clientProtocol) - rebuild in Xcode"
+        return prefix
     }
 
     /// Chat | Trajectory | Tasks lane tabs matching Android's LaneTabs.

@@ -61,11 +61,13 @@ fn watch_cases() {
                 note: s("note"),
                 every: s("every"),
                 check: s("check"),
+                timeout: a["timeout"].as_u64(),
                 session: a["session"].clone(),
                 by: s("by"),
                 auth: s("auth"),
                 fields: vec![],
                 shikigami: vec![],
+                sessions: vec![],
             };
             match w.add(rule) {
                 Ok(r) => {
