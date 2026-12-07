@@ -1114,8 +1114,22 @@ struct UsageView: View {
     @State private var selectedHarness = "all"
 
     private var harnessKeys: [String] {
-        guard let byH = model.usageJSON["by_harness"] as? [String: Any] else { return [] }
-        return byH.keys.sorted()
+        var keys = Set<String>()
+        if let byH = model.usageJSON["by_harness"] as? [String: Any] { keys.formUnion(byH.keys) }
+        if let byH = model.costJSON["by_harness"] as? [String: Any] { keys.formUnion(byH.keys) }
+        if let byH = model.usageTodayJSON["by_harness"] as? [String: Any] { keys.formUnion(byH.keys) }
+        return keys.sorted()
+    }
+
+    private func harnessTitle(_ key: String) -> String {
+        for source in [model.usageJSON, model.costJSON, model.usageTodayJSON] {
+            if let byH = source["by_harness"] as? [String: Any],
+               let h = byH[key] as? [String: Any] {
+                let title = jsonStr(h, "title")
+                if !title.isEmpty { return title }
+            }
+        }
+        return key
     }
 
     private struct QuotaRow: Identifiable {
@@ -1125,6 +1139,15 @@ struct UsageView: View {
         let resetsAt: Double
     }
 
+    private struct TodaySessionRow: Identifiable {
+        let id: String
+        let name: String
+        let calls: Int64
+        let output: Int64
+        let cacheRead: Int64
+        let usd: Double
+    }
+
     private var quotaSections: [(title: String, rows: [QuotaRow])] {
         if let byH = model.usageJSON["by_harness"] as? [String: Any], !byH.isEmpty {
             let keys = selectedHarness == "all" ? byH.keys.sorted() : [selectedHarness]
@@ -1132,7 +1155,7 @@ struct UsageView: View {
                 guard let h = byH[key] as? [String: Any],
                       let windows = h["windows"] as? [String: Any] else { return nil }
                 let rows = parseWindows(windows, prefix: key)
-                return rows.isEmpty ? nil : (key, rows)
+                return rows.isEmpty ? nil : (harnessTitle(key), rows)
             }
         }
         if let windows = model.usageJSON["windows"] as? [String: Any] {
@@ -1173,30 +1196,101 @@ struct UsageView: View {
         }
     }
 
-    private var todaySessions: [(name: String, turns: Int64, output: Int64, cacheRead: Int64)] {
-        let root = (model.usageTodayJSON["sessions"] as? [String: Any])
-            ?? ((model.usageJSON["today"] as? [String: Any])?["sessions"] as? [String: Any])
-            ?? [:]
-        return root.compactMap { name, raw in
-            guard let obj = raw as? [String: Any] else { return nil }
-            return (
-                name: name,
-                turns: jsonInt64(obj, "turns"),
-                output: jsonInt64(obj, "output"),
-                cacheRead: jsonInt64(obj, "cache_read")
-            )
-        }.sorted { $0.turns > $1.turns }
+    private func parseSessionRow(_ obj: [String: Any], fallbackName: String, idx: Int) -> TodaySessionRow {
+        let rawName = jsonStr(obj, "name")
+        let name = rawName.isEmpty ? fallbackName : rawName
+        let sid = jsonStr(obj, "id")
+        let harness = jsonStr(obj, "harness")
+        let rowId = sid.isEmpty ? "\(harness):\(name):\(idx)" : "\(harness):\(sid)"
+        let calls = jsonInt64(obj, "calls")
+        let turns = calls > 0 ? calls : jsonInt64(obj, "turns")
+        return TodaySessionRow(
+            id: rowId,
+            name: name,
+            calls: turns,
+            output: jsonInt64(obj, "output"),
+            cacheRead: jsonInt64(obj, "cache_read"),
+            usd: jsonDouble(obj, "usd")
+        )
+    }
+
+    private var todaySessions: [TodaySessionRow] {
+        var rows: [TodaySessionRow] = []
+        if let byH = model.usageTodayJSON["by_harness"] as? [String: Any], !byH.isEmpty {
+            let keys = selectedHarness == "all" ? byH.keys.sorted() : [selectedHarness]
+            for key in keys {
+                guard let h = byH[key] as? [String: Any],
+                      let day = h["day"] as? [[String: Any]] else { continue }
+                for (idx, obj) in day.enumerated() {
+                    rows.append(parseSessionRow(obj, fallbackName: key, idx: idx))
+                }
+            }
+        }
+        if rows.isEmpty, let list = model.usageTodayJSON["sessions"] as? [[String: Any]] {
+            for (idx, obj) in list.enumerated() {
+                let h = jsonStr(obj, "harness")
+                if selectedHarness != "all" && !h.isEmpty && h != selectedHarness { continue }
+                rows.append(parseSessionRow(obj, fallbackName: "Session \(idx + 1)", idx: idx))
+            }
+        }
+        if rows.isEmpty {
+            let legacy = (model.usageTodayJSON["sessions"] as? [String: Any])
+                ?? ((model.usageJSON["today"] as? [String: Any])?["sessions"] as? [String: Any])
+                ?? [:]
+            for (idx, pair) in legacy.enumerated() {
+                guard let obj = pair.value as? [String: Any] else { continue }
+                rows.append(parseSessionRow(obj, fallbackName: pair.key, idx: idx))
+            }
+        }
+        return rows.sorted { a, b in
+            if a.usd != b.usd { return a.usd > b.usd }
+            if a.calls != b.calls { return a.calls > b.calls }
+            return a.output > b.output
+        }
+    }
+
+    private func periodUsd(_ raw: Any?) -> Double {
+        if let dict = raw as? [String: Any] {
+            return jsonDouble(dict, "usd")
+        }
+        if let n = raw as? NSNumber {
+            return n.doubleValue
+        }
+        return 0
+    }
+
+    private var costTotals: (today: Double, week: Double, all: Double)? {
+        guard !model.costJSON.isEmpty else { return nil }
+        if let byH = model.costJSON["by_harness"] as? [String: Any], !byH.isEmpty {
+            let keys = selectedHarness == "all" ? Array(byH.keys) : [selectedHarness]
+            var day = 0.0
+            var week = 0.0
+            var all = 0.0
+            var found = false
+            for key in keys {
+                guard let h = byH[key] as? [String: Any] else { continue }
+                found = true
+                day += periodUsd(h["day"])
+                week += periodUsd(h["week"])
+                all += periodUsd(h["all"])
+            }
+            if found { return (day, week, all) }
+        }
+        let day = periodUsd(model.costJSON["day"] ?? model.costJSON["today"])
+        let week = periodUsd(model.costJSON["week"])
+        let all = periodUsd(model.costJSON["all"] ?? model.costJSON["month"])
+        return (day, week, all)
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if harnessKeys.count > 1 {
-                    let opts: [(String, String)] = [("all", "All")] + harnessKeys.map { ($0, $0) }
+                    let opts: [(String, String)] = [("all", "All")] + harnessKeys.map { ($0, harnessTitle($0)) }
                     ConnectedSegmentGroup(options: opts, selection: $selectedHarness)
                 }
 
-                if quotaSections.isEmpty && todaySessions.isEmpty {
+                if quotaSections.isEmpty && todaySessions.isEmpty && costTotals == nil {
                     Text("No usage data yet")
                         .font(.system(size: 14))
                         .foregroundStyle(t.text3)
@@ -1216,8 +1310,8 @@ struct UsageView: View {
                         }
                     }
 
-                    if !model.costJSON.isEmpty {
-                        costSection
+                    if let totals = costTotals {
+                        costSection(totals)
                     }
 
                     if !todaySessions.isEmpty {
@@ -1227,18 +1321,26 @@ struct UsageView: View {
                                 .foregroundStyle(t.text2)
                                 .padding(.leading, 10)
                                 .padding(.bottom, 6)
-                            ForEach(Array(todaySessions.enumerated()), id: \.element.name) { idx, s in
+                            ForEach(Array(todaySessions.enumerated()), id: \.element.id) { idx, s in
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(s.name).font(.system(size: 15, weight: .medium)).foregroundStyle(t.text)
-                                        Text("\(s.turns) turns \u{00B7} \(formatTokens(s.cacheRead)) cached")
+                                            .lineLimit(1)
+                                        Text("\(s.calls) \(s.calls == 1 ? "turn" : "turns") \u{00B7} \(formatTokens(s.cacheRead)) cached")
                                             .font(.caption.monospacedDigit())
                                             .foregroundStyle(t.text3)
                                     }
                                     Spacer()
-                                    Text("\(formatTokens(s.output)) out")
-                                        .font(.caption.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(t.text2)
+                                    VStack(alignment: .trailing, spacing: 2) {
+                                        if s.usd > 0 {
+                                            Text(String(format: "$%.2f", s.usd))
+                                                .font(.caption.weight(.semibold).monospacedDigit())
+                                                .foregroundStyle(t.text)
+                                        }
+                                        Text("\(formatTokens(s.output)) out")
+                                            .font(.caption.weight(s.usd > 0 ? .regular : .semibold).monospacedDigit())
+                                            .foregroundStyle(s.usd > 0 ? t.text3 : t.text2)
+                                    }
                                 }
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 12)
@@ -1286,19 +1388,16 @@ struct UsageView: View {
         .background(t.container, in: shape)
     }
 
-    private var costSection: some View {
-        let today = jsonDouble(model.costJSON, "today")
-        let week = jsonDouble(model.costJSON, "week")
-        let month = jsonDouble(model.costJSON, "month")
-        return VStack(alignment: .leading, spacing: 6) {
+    private func costSection(_ totals: (today: Double, week: Double, all: Double)) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
             Text("API-equivalent")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(t.text2)
                 .padding(.leading, 10)
             HStack(spacing: 8) {
-                costTile("Today", value: today)
-                costTile("7 days", value: week)
-                costTile("30 days", value: month)
+                costTile("Today", value: totals.today)
+                costTile("7 days", value: totals.week)
+                costTile("All time", value: totals.all)
             }
         }
     }

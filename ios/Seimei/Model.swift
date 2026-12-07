@@ -118,6 +118,8 @@ final class Model {
             sendPresence(focused: true)
         }
     }
+    var showArchivedThreads = false
+    var composerHeight: CGFloat = 68
     var themeId: String {
         didSet { UserDefaults.standard.set(themeId, forKey: "themeId") }
     }
@@ -255,6 +257,8 @@ final class Model {
     @ObservationIgnored private var detailIndexById: [Int64: Int] = [:]
     @ObservationIgnored private var detailLastEventId: Int64 = 0
     @ObservationIgnored private var detailGapAt: Int64 = 0
+    @ObservationIgnored private var detailSessionNext: Int64?
+    @ObservationIgnored private var detailSessionId: String?
 
     private init() {
         let defaults = UserDefaults.standard
@@ -365,12 +369,11 @@ final class Model {
             toast = ToastItem(message: message, actionLabel: actionLabel, action: action)
         }
         let currentId = toast?.id
-        if action == nil {
-            toastTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 3_200_000_000)
-                guard let self, self.toast?.id == currentId else { return }
-                withAnimation(Motion.snappy) { self.toast = nil }
-            }
+        let durationNs: UInt64 = action == nil ? 3_200_000_000 : 5_000_000_000
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: durationNs)
+            guard let self, self.toast?.id == currentId else { return }
+            withAnimation(Motion.snappy) { self.toast = nil }
         }
     }
 
@@ -533,14 +536,12 @@ final class Model {
                 setBrand(serverBrand)
                 let (_, sessionCookie) = try await baseApi.postAsPage("api/auth/password", ["password": password])
                 let authed = Api(server: origin, cookie: sessionCookie, session: http)
-                let key = try PhoneKey.create(faceID: faceID)
-                let ans = try await authed.post("api/devices/pair", [
-                    "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
-                    "public_key": Base64URL.encode(key.publicKeyDER),
-                ])
-                guard let device = ans["device"] as? String, !device.isEmpty else {
+                let pairAns = try await authed.post("api/devices/pair")
+                guard let code = pairAns["code"] as? String, !code.isEmpty else {
                     throw ApiError.badAnswer
                 }
+                let key = try PhoneKey.create(faceID: faceID)
+                let device = try await Pairing(api: baseApi).claim(code: code, name: name, key: key)
                 _ = try? await authed.post("api/auth/logout")
                 remember(server: origin, device: device, name: name, faceID: faceID)
             } catch {
@@ -731,9 +732,12 @@ final class Model {
         detailRawEvents = []
         detailLastEventId = 0
         detailGapAt = 0
+        detailSessionNext = nil
+        detailSessionId = nil
         detailLoading = false
         detailMetrics = nil
         navPath = []
+        showArchivedThreads = false
         destination = .chat
         chatLane = "c"
         workers = []
@@ -1180,8 +1184,9 @@ final class Model {
 
     // MARK: - Navigation & Jumping
 
-    func navigate(to dest: Destination) {
+    func navigate(to dest: Destination, archivedThreads: Bool = false) {
         navPath = []
+        showArchivedThreads = dest == .threads ? archivedThreads : false
         destination = dest
     }
 
@@ -1206,23 +1211,23 @@ final class Model {
     }
 
     func openThread(_ id: String) {
-        destination = .threads
-        navPath = [.thread(id)]
+        let route = DetailRoute.thread(id)
+        if navPath.last != route { navPath.append(route) }
     }
 
     func openDraftThread(quote: ReplyTo? = nil) {
-        destination = .threads
-        navPath = [.draftThread(quoteId: quote?.id ?? 0, quoteText: quote?.text ?? "")]
+        let route = DetailRoute.draftThread(quoteId: quote?.id ?? 0, quoteText: quote?.text ?? "")
+        if navPath.last != route { navPath.append(route) }
     }
 
     func openWorker(_ id: String) {
-        destination = .agents
-        navPath = [.worker(id)]
+        let route = DetailRoute.worker(id)
+        if navPath.last != route { navPath.append(route) }
     }
 
     func openSession(_ pid: Int64) {
-        destination = .agents
-        navPath = [.session(pid)]
+        let route = DetailRoute.session(pid)
+        if navPath.last != route { navPath.append(route) }
     }
 
     func openHit(_ hit: SearchHit) {
@@ -1262,6 +1267,8 @@ final class Model {
         detailRawEvents = []
         detailLastEventId = 0
         detailGapAt = 0
+        detailSessionNext = nil
+        detailSessionId = nil
         detailReach = nil
         detailDiff = nil
         detailVia = nil
@@ -1293,6 +1300,8 @@ final class Model {
         detailIndexById = [:]
         detailLastEventId = 0
         detailGapAt = 0
+        detailSessionNext = nil
+        detailSessionId = nil
         detailReach = nil
         detailDiff = nil
         detailVia = nil
@@ -1334,8 +1343,14 @@ final class Model {
         default: base = "api/workers/\(Api.escape(id))"
         }
         let path: String
-        if reset || kind == "session" {
+        if reset {
             path = base
+        } else if kind == "session" {
+            if let next = detailSessionNext {
+                path = "\(base)?from=\(next)"
+            } else {
+                path = base
+            }
         } else {
             let cursor = after ?? detailLastEventId
             path = cursor > 0 ? "\(base)?after=\(cursor)" : base
@@ -1345,14 +1360,30 @@ final class Model {
                 detailLoading = false
             }
         }
-        guard let r = try? await api.get(path), detailGen == gen, detailKind == kind && detailId == id else { return }
-        if kind == "thread", let row = r["thread"] as? [String: Any], let updated = ThreadInfo(json: row) {
-            upsertThread(updated)
-        } else if kind == "worker", let row = r["worker"] as? [String: Any], let updated = WorkerInfo(json: row) {
-            upsertWorker(updated)
-        } else if kind == "session" {
-            if let row = r["session"] as? [String: Any], let updated = SessionInfo(json: row) {
-                upsertSession(updated)
+        guard var r = try? await api.get(path), detailGen == gen, detailKind == kind && detailId == id else { return }
+        var forceReset = reset
+        if kind == "session" {
+            let row = r["session"] as? [String: Any]
+            let incomingSid = row.map { jsonStr($0, "session_id") } ?? ""
+            let incomingNext = (r["next"] as? NSNumber)?.int64Value
+            let serverReset = (r["reset"] as? Bool) ?? false
+            let sidChanged = !incomingSid.isEmpty && detailSessionId != nil && detailSessionId != incomingSid
+            let shrunk = detailSessionNext != nil && incomingNext != nil && incomingNext! < detailSessionNext!
+            if (sidChanged || shrunk) && !serverReset && !reset {
+                // Transcript switched or truncated: refetch from the beginning in place.
+                guard let fresh = try? await api.get(base), detailGen == gen, detailKind == kind && detailId == id else { return }
+                r = fresh
+                forceReset = true
+            }
+            if let freshRow = r["session"] as? [String: Any] {
+                let sid = jsonStr(freshRow, "session_id")
+                if !sid.isEmpty { detailSessionId = sid }
+                if let updated = SessionInfo(json: freshRow) {
+                    upsertSession(updated)
+                }
+            }
+            if let next = (r["next"] as? NSNumber)?.int64Value {
+                detailSessionNext = next
             }
             let reach = jsonStr(r, "reach")
             detailReach = reach.isEmpty ? nil : reach
@@ -1361,20 +1392,31 @@ final class Model {
             }
             let via = jsonStr(r, "via")
             detailVia = via.isEmpty ? nil : via
-            if let live = r["live"] as? [String: Any] {
-                detailLiveTool = jsonStr(live, "tool")
-                detailLiveWhat = jsonStr(live, "what")
-                detailLiveLines = (live["lines"] as? [String]) ?? []
+            let doing = r["doing"] as? [String: Any]
+            let live = r["live"] as? [String: Any]
+            let tool = doing.map { jsonStr($0, "tool") } ?? ""
+            let what = doing.map { jsonStr($0, "what") } ?? ""
+            let outputStr = live.map { jsonStr($0, "output") } ?? ""
+            let outputLines: [String]
+            if !outputStr.isEmpty {
+                outputLines = outputStr.components(separatedBy: "\n").filter { !$0.isEmpty }
+            } else if let lines = live?["lines"] as? [String] {
+                outputLines = lines
             } else {
-                detailLiveTool = nil
-                detailLiveWhat = nil
-                detailLiveLines = []
+                outputLines = []
             }
+            detailLiveTool = tool.isEmpty ? nil : tool
+            detailLiveWhat = what.isEmpty ? nil : what
+            detailLiveLines = outputLines
+        } else if kind == "thread", let row = r["thread"] as? [String: Any], let updated = ThreadInfo(json: row) {
+            upsertThread(updated)
+        } else if kind == "worker", let row = r["worker"] as? [String: Any], let updated = WorkerInfo(json: row) {
+            upsertWorker(updated)
         }
         let evs = (r["events"] as? [[String: Any]]) ?? []
         let serverReset = (r["reset"] as? Bool) ?? false
         let initialSessionReset = kind == "session" && detailRawEvents.isEmpty
-        applyDetailEvents(evs, reset: reset || serverReset || initialSessionReset)
+        applyDetailEvents(evs, reset: forceReset || serverReset || initialSessionReset)
         if kind == "thread" && detailLastEventId > 0 {
             scheduleMarkThreadSeen(id: id, last: detailLastEventId)
         }
@@ -1424,11 +1466,15 @@ final class Model {
                     if !fid.isEmpty { uploadedIds.append(fid) }
                 }
                 let rawImages = pending.imageData
-                let encodedImages: [[String: String]] = await Task.detached(priority: .userInitiated) {
-                    rawImages.compactMap { Model.encodePhotoPayload($0) }
+                let preparedImages: [Data] = await Task.detached(priority: .userInitiated) {
+                    rawImages.map { Model.encodePhotoJPEG($0) ?? $0 }
                 }.value
+                for (idx, jpegData) in preparedImages.enumerated() {
+                    let res = try await api.upload(name: "photo-\(idx + 1).jpg", data: jpegData)
+                    let fid = jsonStr(res, "id")
+                    if !fid.isEmpty { uploadedIds.append(fid) }
+                }
                 var body: [String: Any] = ["text": pending.text]
-                if !encodedImages.isEmpty { body["images"] = encodedImages }
                 if !uploadedIds.isEmpty { body["files"] = uploadedIds }
                 _ = try await api.post(path, body)
                 if detailKind == kind && detailId == id {
@@ -1449,7 +1495,7 @@ final class Model {
 
     func loadWorkerMetrics(id: String) async {
         if let r = try? await api.get("api/workers/\(Api.escape(id))/metrics"), detailId == id {
-            detailMetrics = r
+            detailMetrics = (r["metrics"] as? [String: Any]) ?? r
         }
     }
 
@@ -1471,10 +1517,9 @@ final class Model {
     }
 
     func setWorkerArchived(id: String, archived: Bool) {
-        let action = archived ? "archive" : "unarchive"
         Task {
             do {
-                _ = try await api.post("api/workers/\(Api.escape(id))/\(action)")
+                _ = try await api.post("api/workers/\(Api.escape(id))/archive", ["archived": archived])
                 await refreshWorkers()
                 showToast(archived ? "Archived" : "Unarchived", actionLabel: "Undo") { [weak self] in
                     self?.setWorkerArchived(id: id, archived: !archived)
@@ -1513,8 +1558,7 @@ final class Model {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         var body: [String: Any] = ["text": trimmed]
-        if quoteId > 0 { body["quote_id"] = quoteId }
-        if !quoteText.isEmpty { body["quote"] = quoteText }
+        if quoteId > 0 { body["quote"] = quoteId }
         guard let r = try? await api.post("api/threads", body),
               let row = r["thread"] as? [String: Any],
               let created = ThreadInfo(json: row) else {
@@ -1528,7 +1572,8 @@ final class Model {
     func threadSummary(id: String) async -> Result<String, Error> {
         do {
             let r = try await api.post("api/threads/\(Api.escape(id))/summary")
-            return .success(jsonStr(r, "summary"))
+            let text = jsonStr(r, "text")
+            return .success(text.isEmpty ? jsonStr(r, "summary") : text)
         } catch {
             return .failure(error)
         }
@@ -1568,10 +1613,9 @@ final class Model {
     }
 
     func setThreadArchived(id: String, archived: Bool) {
-        let action = archived ? "archive" : "unarchive"
         Task {
             do {
-                _ = try await api.post("api/threads/\(Api.escape(id))/\(action)")
+                _ = try await api.post("api/threads/\(Api.escape(id))/archive", ["archived": archived])
                 await refreshThreads(includeArchived: true)
                 if let all = allThreads {
                     let open = all.filter { !$0.archived }
@@ -1606,7 +1650,7 @@ final class Model {
 
     private func upsertWorker(_ row: WorkerInfo) {
         if let idx = workers.firstIndex(where: { $0.id == row.id }) {
-            workers[idx] = row
+            workers[idx] = row.preservingContext(from: workers[idx])
         } else if !row.archived {
             workers.insert(row, at: 0)
         }
@@ -1769,8 +1813,8 @@ final class Model {
 
     // MARK: - Chat Actions
 
-    /// Scales an image down to max 1568 px and encodes JPEG 0.85 as raw base64 (server rejects data-URL prefixes).
-    private nonisolated static func encodePhotoPayload(_ data: Data) -> [String: String]? {
+    /// Scales an image down to max 1568 px and encodes JPEG 0.85 bytes.
+    private nonisolated static func encodePhotoJPEG(_ data: Data) -> Data? {
         guard let image = UIImage(data: data) else { return nil }
         let maxDim: CGFloat = 1568
         let size = image.size
@@ -1783,7 +1827,12 @@ final class Model {
         } else {
             target = image
         }
-        guard let jpeg = target.jpegData(compressionQuality: 0.85) else { return nil }
+        return target.jpegData(compressionQuality: 0.85)
+    }
+
+    /// Scales an image down to max 1568 px and encodes JPEG 0.85 as raw base64 (server rejects data-URL prefixes).
+    private nonisolated static func encodePhotoPayload(_ data: Data) -> [String: String]? {
+        guard let jpeg = encodePhotoJPEG(data) else { return nil }
         return ["data": jpeg.base64EncodedString(), "media_type": "image/jpeg"]
     }
 
@@ -1796,6 +1845,9 @@ final class Model {
         if !online {
             showToast("Can't reach the server yet")
             return
+        }
+        if destination == .chat && chatLane == "t" {
+            chatLane = "c"
         }
         chatDraft = ""
         flushDraftSave()

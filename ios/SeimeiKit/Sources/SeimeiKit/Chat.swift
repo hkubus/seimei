@@ -206,6 +206,24 @@ public func parseContextCap(_ raw: String) -> Int64 {
     return Int64(s) ?? 0
 }
 
+/// Parses a numeric percentage (0...100) from a server `"context"` field, ignoring booleans and strings.
+private func jsonContextPercent(_ obj: [String: Any]) -> Int? {
+    guard let raw = obj["context"], !(raw is NSNull) else { return nil }
+    #if os(macOS) || os(iOS) || os(tvOS) || os(watchOS)
+    if let n = raw as? NSNumber, type(of: n) === type(of: NSNumber(value: true)) { return nil }
+    #else
+    if raw is Bool { return nil }
+    #endif
+    if let i = raw as? Int { return min(100, max(0, i)) }
+    if let i = raw as? Int64 { return min(100, max(0, Int(i))) }
+    if let d = raw as? Double { return min(100, max(0, Int(d.rounded()))) }
+    if let n = raw as? NSNumber {
+        let v = Int(n.doubleValue.rounded())
+        return min(100, max(0, v))
+    }
+    return nil
+}
+
 /// Summary of a shikigami worker from `api/workers` or SSE `workers`.
 public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
@@ -224,11 +242,13 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
     public let updated: Double
     public let tokens: Int64
     public let contextCap: String
+    public let context: Int?
     public let archived: Bool
 
     public var isActive: Bool { activeWorkerStates.contains(state) }
 
     public var contextPercent: Int? {
+        if let context { return context }
         let cap = parseContextCap(contextCap)
         guard cap > 0, tokens > 0 else { return nil }
         return min(100, max(1, Int((Double(tokens) / Double(cap) * 100.0).rounded())))
@@ -244,7 +264,8 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
         self.harness = jsonStr(json, "harness")
         let cwd = jsonStr(json, "cwd")
         self.cwd = cwd
-        self.project = cwd.isEmpty ? "" : URL(fileURLWithPath: cwd).lastPathComponent
+        let proj = jsonStr(json, "project")
+        self.project = !proj.isEmpty ? proj : (cwd.isEmpty ? "" : URL(fileURLWithPath: cwd).lastPathComponent)
         self.task = jsonStr(json, "task")
         self.summary = jsonStr(json, "summary")
         self.question = jsonStr(json, "question")
@@ -253,7 +274,31 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
         self.updated = jsonDouble(json, "updated")
         self.tokens = jsonInt64(json, "tokens")
         self.contextCap = jsonStr(json, "context_cap")
+        self.context = jsonContextPercent(json)
         self.archived = (json["archived"] as? Bool) ?? false
+    }
+
+    public func preservingContext(from previous: WorkerInfo?) -> WorkerInfo {
+        guard context == nil, let prevContext = previous?.context else { return self }
+        return WorkerInfo(
+            id: id, name: name, state: state, model: model, effort: effort, harness: harness,
+            cwd: cwd, project: project, task: task, summary: summary, question: question,
+            doing: doing, created: created, updated: updated, tokens: tokens,
+            contextCap: contextCap, context: prevContext, archived: archived
+        )
+    }
+
+    private init(
+        id: String, name: String, state: String, model: String, effort: String, harness: String,
+        cwd: String, project: String, task: String, summary: String, question: String,
+        doing: String, created: Double, updated: Double, tokens: Int64,
+        contextCap: String, context: Int?, archived: Bool
+    ) {
+        self.id = id; self.name = name; self.state = state; self.model = model
+        self.effort = effort; self.harness = harness; self.cwd = cwd; self.project = project
+        self.task = task; self.summary = summary; self.question = question; self.doing = doing
+        self.created = created; self.updated = updated; self.tokens = tokens
+        self.contextCap = contextCap; self.context = context; self.archived = archived
     }
 }
 
@@ -267,6 +312,7 @@ public struct SessionInfo: Identifiable, Equatable, Hashable, Sendable {
     public let updated: Double
     public let tokens: Int64
     public let contextCap: String
+    public let context: Int?
     public let waitingFor: String
     public let question: Bool
     public let reach: String?
@@ -282,6 +328,7 @@ public struct SessionInfo: Identifiable, Equatable, Hashable, Sendable {
     }
 
     public var contextPercent: Int? {
+        if let context { return context }
         let cap = parseContextCap(contextCap)
         guard cap > 0, tokens > 0 else { return nil }
         return min(100, max(1, Int((Double(tokens) / Double(cap) * 100.0).rounded())))
@@ -302,7 +349,9 @@ public struct SessionInfo: Identifiable, Equatable, Hashable, Sendable {
         self.updated = upd > 1e12 ? upd / 1000.0 : upd
         self.tokens = jsonInt64(json, "tokens")
         self.contextCap = jsonStr(json, "context_cap")
-        self.waitingFor = jsonStr(json, "waitingFor")
+        self.context = jsonContextPercent(json)
+        let wait = jsonStr(json, "waitingFor")
+        self.waitingFor = wait.isEmpty ? jsonStr(json, "waiting_for") : wait
         self.question = (json["question"] as? Bool) ?? !self.waitingFor.isEmpty
         let r = jsonStr(json, "reach")
         self.reach = r.isEmpty ? nil : r
@@ -390,10 +439,12 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
     public let updated: Double
     public let tokens: Int64
     public let contextCap: String
+    public let context: Int?
     public let last: String
     public let doing: String
 
     public var contextPercent: Int? {
+        if let context { return context }
         let cap = parseContextCap(contextCap)
         guard cap > 0, tokens > 0 else { return nil }
         return min(100, max(1, Int((Double(tokens) / Double(cap) * 100.0).rounded())))
@@ -430,6 +481,7 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
         self.updated = jsonDouble(json, "updated")
         self.tokens = jsonInt64(json, "tokens")
         self.contextCap = jsonStr(json, "context_cap")
+        self.context = jsonContextPercent(json)
         self.last = jsonStr(json, "last")
         self.doing = doingText(json["doing"])
     }

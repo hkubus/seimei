@@ -691,10 +691,13 @@ private struct WorkerDetailsSheet: View {
                         if !worker.cwd.isEmpty { factRow("Folder", value: worker.cwd) }
                         if let pct = worker.contextPercent { factRow("Context", value: "\(pct)% used") }
                         if worker.created > 0 { factRow("Started", value: whenText(worker.created)) }
-                        if let m = model.detailMetrics {
+                        if let raw = model.detailMetrics {
+                            let m = (raw["metrics"] as? [String: Any]) ?? raw
                             let turns = jsonInt64(m, "turns")
-                            if turns > 0 { factRow("Turns", value: "\(turns)") }
-                            let cost = jsonDouble(m, "cost_usd")
+                            let calls = turns > 0 ? turns : jsonInt64(m, "calls")
+                            if calls > 0 { factRow(turns > 0 ? "Turns" : "Calls", value: "\(calls)") }
+                            let usd = jsonDouble(m, "usd")
+                            let cost = usd > 0 ? usd : jsonDouble(m, "cost_usd")
                             if cost > 0 { factRow("Cost", value: String(format: "$%.2f", cost)) }
                         }
                     }
@@ -810,9 +813,14 @@ struct SessionDetailView: View {
     @State private var draft = ""
     @State private var attachedImages: [Data] = []
     @State private var attachedFiles: [(name: String, data: Data)] = []
+    @State private var pickingPhotos = false
+    @State private var selectedPhotos: [PhotosPickerItem] = []
+    @State private var pickingFile = false
     @State private var pinState = BottomPinState(pinned: true)
     @State private var settleTask: Task<Void, Never>?
     @State private var diffExpanded = false
+    @State private var lightboxFile: String?
+    @State private var downloadShareURL: URL?
 
     private var session: SessionInfo? { model.session(pid: pid) }
 
@@ -838,15 +846,36 @@ struct SessionDetailView: View {
                         ProgressView().tint(t.primary).frame(maxWidth: .infinity).padding(.top, 48)
                     } else {
                         ForEach(model.detailItems) { item in
-                            ChatRowView(item: item, model: model, lane: "c").id(item.id)
+                            ChatRowView(
+                                item: item,
+                                model: model,
+                                lane: "c",
+                                onOpenImage: { lightboxFile = $0 },
+                                onDownloadFile: { file in
+                                    Task {
+                                        if let url = try? await model.downloadUpload(file) {
+                                            downloadShareURL = url
+                                        }
+                                    }
+                                }
+                            )
+                            .id(item.id)
                         }
                     }
 
-                    if let tool = model.detailLiveTool, !tool.isEmpty {
+                    ForEach(model.detailPending) { pending in
+                        DetailPendingBubble(pending: pending) {
+                            model.retryDetailPending(kind: "session", id: "\(pid)", pending)
+                        }
+                    }
+
+                    if (model.detailLiveTool?.isEmpty == false) || !model.detailLiveLines.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.mini).tint(t.primary)
-                                Text(tool).font(.caption.weight(.semibold)).foregroundStyle(t.primary)
+                                Text(model.detailLiveTool ?? "Running")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(t.primary)
                                 if let what = model.detailLiveWhat, !what.isEmpty {
                                     Text(what).font(.caption.monospaced()).foregroundStyle(t.text2).lineLimit(1)
                                 }
@@ -921,14 +950,18 @@ struct SessionDetailView: View {
                         attachedImages: $attachedImages,
                         attachedFiles: $attachedFiles,
                         isBusy: false,
-                        onPickPhotos: {},
-                        onPickFile: {},
+                        onPickPhotos: { pickingPhotos = true },
+                        onPickFile: { pickingFile = true },
                         onStop: nil,
                         onSend: {
                             let msg = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !msg.isEmpty else { return }
+                            let imgs = attachedImages
+                            let fls = attachedFiles
+                            guard !msg.isEmpty || !imgs.isEmpty || !fls.isEmpty else { return }
                             draft = ""
-                            model.sendDetailMessage(kind: "session", id: "\(pid)", text: msg)
+                            attachedImages = []
+                            attachedFiles = []
+                            model.sendDetailMessage(kind: "session", id: "\(pid)", text: msg, images: imgs, files: fls)
                         }
                     )
                 }
@@ -967,6 +1000,32 @@ struct SessionDetailView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+        .photosPicker(isPresented: $pickingPhotos, selection: $selectedPhotos, maxSelectionCount: 4, matching: .images)
+        .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.data, .item]) { result in
+            guard case .success(let url) = result else { return }
+            let ok = url.startAccessingSecurityScopedResource()
+            defer { if ok { url.stopAccessingSecurityScopedResource() } }
+            if let data = try? Data(contentsOf: url) {
+                attachedFiles.append((name: url.lastPathComponent, data: data))
+            }
+        }
+        .onChange(of: selectedPhotos) { _, picked in
+            guard !picked.isEmpty else { return }
+            Task {
+                for item in picked {
+                    if let data = try? await item.loadTransferable(type: Data.self) {
+                        attachedImages.append(data)
+                    }
+                }
+                selectedPhotos = []
+            }
+        }
+        .fullScreenCover(isPresented: Binding(get: { lightboxFile != nil }, set: { if !$0 { lightboxFile = nil } })) {
+            if let file = lightboxFile { ImageLightboxView(file: file, model: model) { lightboxFile = nil } }
+        }
+        .sheet(isPresented: Binding(get: { downloadShareURL != nil }, set: { if !$0 { downloadShareURL = nil } })) {
+            if let url = downloadShareURL { ShareSheet(items: [url]) }
+        }
         .task(id: pid) {
             await model.openDetail(kind: "session", id: "\(pid)")
         }
