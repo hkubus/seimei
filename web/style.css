@@ -207,7 +207,7 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .thread { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
 .thread > * { animation: rise .35s var(--ease); }
 .older {
-  align-self: center; min-height: 36px; padding: 0 16px; border: 0; border-radius: 999px;
+  align-self: center; min-height: 40px; padding: 0 16px; border: 0; border-radius: 999px;
   background: var(--tonal); color: var(--on-tonal); font-size: 13px; font-weight: 500;
 }
 .note {
@@ -476,10 +476,10 @@ div.tex .katex-display { margin: 0; }
 .taskbar .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--primary); animation: pulse 1.6s ease-in-out infinite; }
 .taskbar .tlabel { flex: 1 1 140px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .taskbar .tstop {
-  flex: none; width: 28px; height: 28px; border: 0; border-radius: 50%;
+  flex: none; width: 40px; height: 40px; border: 0; border-radius: 50%;
   background: var(--container-high); color: var(--text-2); display: grid; place-items: center;
 }
-.taskbar .tstop .square { width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
+.taskbar .tstop .square { width: 11px; height: 11px; border-radius: 2px; background: currentColor; }
 .taskbar .tstop:disabled { opacity: .5; cursor: default; }
 
 /* Working indicator and the away card */
@@ -752,6 +752,9 @@ body:not([data-tab="chat"]) .callbar { background: var(--container); border-radi
 .wcard.approval .body.task { max-height: 9em; overflow: auto; }
 .wcard.approval .foot { display: flex; align-items: center; gap: 4px; margin: 2px -6px -4px 0; min-height: 40px; }
 .wcard.approval .foot .left { flex: 1; font-size: 13px; color: var(--text-3); }
+.wcard.approval .foot .left.expires { font-variant-numeric: tabular-nums; }
+.wcard.approval .foot .left.expires.soon { color: var(--warn); }
+.wcard.approval .foot .left.expires.urgent { color: var(--error); }
 .wcard.approval .body .path { color: var(--text-3); }
 .wcard.approval .body .del { color: var(--error); }
 .wcard.approval .body .add { color: var(--ok); }
@@ -764,6 +767,10 @@ body:not([data-tab="chat"]) .callbar { background: var(--container); border-radi
 .wcard.approval textarea.note { font: inherit; font-size: 14px; color: var(--text); background: none; border: 1.5px solid var(--primary); border-radius: 12px; padding: 8px 10px; resize: vertical; }
 .wcard.approval .btn.icon { background: none; color: var(--text-2); width: 40px; height: 40px; padding: 0; border-radius: 20px; display: grid; place-items: center; }
 .wcard.approval.settled .body { max-height: 4.4em; overflow: hidden; color: var(--text-2); -webkit-mask-image: linear-gradient(#000 55%, transparent); mask-image: linear-gradient(#000 55%, transparent); }
+.wcard.approval.open .body, .wcard.approval.settled.open .body { max-height: none; overflow: visible; -webkit-mask-image: none; mask-image: none; }
+.wcard.approval.open .body.cmd, .wcard.approval.settled.open .body.cmd { overflow-x: auto; }
+.wcard.approval > .more { align-self: flex-start; min-height: 40px; padding: 0 8px; margin: -4px 0 0 -8px; border: 0; border-radius: 20px; background: none; color: var(--primary); font: 500 13px var(--sans); cursor: pointer; }
+.wcard.approval > .more[hidden] { display: none; }
 .wcard.approval.approved .foot .left { color: var(--ok); }
 .wcard.approval.denied .foot .left, .wcard.approval.expired .foot .left { color: var(--error); }
 .wcard.approval.approved .badge { background: var(--ok-container); color: var(--ok); }
@@ -773,6 +780,11 @@ body:not([data-tab="chat"]) .callbar { background: var(--container); border-radi
 .wcard.approval.secret .body p { margin: 4px 0 0; color: var(--text-2); }
 .wcard.approval .secret-box p.warn { margin: 0 0 4px; font-size: 14px; color: var(--warn); }
 .wcard.approval .secret-box { display: flex; flex-direction: column; gap: 4px; }
+.wcard.approval .secret-field { display: flex; align-items: center; gap: 4px; background: var(--surface); border: 1.5px solid var(--container-highest); border-radius: 12px; padding-right: 4px; }
+.wcard.approval .secret-field:focus-within { border-color: var(--primary); }
+.wcard.approval .secret-field .secret-value { flex: 1; min-width: 0; border: 0; background: none; }
+.wcard.approval .secret-eye { flex: none; width: 40px; height: 40px; border: 0; border-radius: 20px; background: none; color: var(--text-2); display: grid; place-items: center; cursor: pointer; }
+.wcard.approval .secret-eye:disabled { opacity: .5; cursor: default; }
 .wcard.approval .secret-value { font: 14px var(--mono); color: var(--text); background: var(--surface); border: 1.5px solid var(--container-highest); border-radius: 12px; padding: 10px 12px; outline: none; resize: vertical; }
 .wcard.approval .secret-value:focus { border-color: var(--primary); }
 .wcard.approval .secret-box .err { min-height: 0; font-size: 13px; }
@@ -990,7 +1002,7 @@ body:not([data-tab="chat"]) .composer { display: none; }
 }
 body.spage-open { overflow: hidden; }
 .sbar { flex: none; display: flex; align-items: center; gap: 4px; min-height: 64px; padding: 8px 8px 8px 4px; max-width: 760px; width: 100%; margin: 0 auto; }
-.sbar .handoff { flex: none; height: 32px; padding: 0 12px; margin-right: 4px; border: 0; border-radius: 16px; background: var(--tonal); color: var(--on-tonal); font: 500 13px var(--sans); white-space: nowrap; cursor: pointer; }
+.sbar .handoff { flex: none; min-height: 40px; padding: 0 14px; margin-right: 4px; border: 0; border-radius: 20px; background: var(--tonal); color: var(--on-tonal); font: 500 13px var(--sans); white-space: nowrap; cursor: pointer; }
 .sbar .handoff:disabled { opacity: .5; }
 .sbar .back, .sbar .ring { flex: none; width: 48px; height: 48px; border-radius: 24px; border: 0; background: none; display: grid; place-items: center; color: var(--text); }
 .sbar .titles { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
@@ -1012,6 +1024,17 @@ body.spage-open { overflow: hidden; }
 .stl > * { width: 100%; max-width: 720px; margin-left: auto; margin-right: auto; }
 .sthread { margin-top: auto; display: flex; flex-direction: column; gap: 12px; font-size: 14.5px; }
 .sthread .msg.user { max-width: 88%; }
+.spage .sjump {
+  position: absolute; left: 50%; transform: translateX(-50%); bottom: 84px; z-index: 2;
+  display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 18px 0 14px; border: 0; border-radius: 999px;
+  background: var(--tonal); color: var(--on-tonal); font: 500 14px/20px var(--sans); box-shadow: 0 2px 8px rgb(0 0 0 / .28);
+}
+.spage .sjump[hidden] { display: none; }
+.spage .sjump b {
+  min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px;
+  background: var(--primary); color: var(--on-primary); font: 600 12px/20px var(--sans); text-align: center; font-variant-numeric: tabular-nums;
+}
+.spage .sjump b[hidden] { display: none; }
 .qcard { margin-top: 12px; display: flex; flex-direction: column; gap: 10px; padding: 16px; border-radius: 24px; background: var(--tint); box-shadow: inset 0 0 0 1.5px var(--warn); }
 .qhead { display: flex; align-items: center; gap: 10px; }
 .qic { flex: none; width: 34px; height: 34px; border-radius: 11px; display: grid; place-items: center; color: var(--warn); background: color-mix(in srgb, var(--warn) 18%, transparent); }

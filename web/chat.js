@@ -674,6 +674,34 @@ export function unobserveClips(root) {
   for (const b of root.querySelectorAll('.rbody, .body')) clipWatch.unobserve(b);
 }
 
+function syncClip(card, body) {
+  if (!card || !body || !body.isConnected || !body.clientHeight) return;
+  if (card.classList.contains('open')) {
+    const more = card.querySelector(':scope > .more');
+    if (more) {
+      more.hidden = false;
+      more.textContent = 'Show less';
+    }
+    return;
+  }
+  const clipped = body.scrollHeight > body.clientHeight + 4;
+  card.classList.toggle('clipped', clipped);
+  let more = card.querySelector(':scope > .more');
+  if (clipped && !more) {
+    more = el('button', 'more sl', 'Show more');
+    more.type = 'button';
+    more.addEventListener('click', () => {
+      card.classList.toggle('open');
+      more.textContent = card.classList.contains('open') ? 'Show less' : 'Show more';
+    });
+    body.after(more);
+  }
+  if (more) {
+    more.hidden = !clipped;
+    more.textContent = 'Show more';
+  }
+}
+
 const clipWatch = new ResizeObserver((entries) => {
   // Batch layout reads before DOM writes so a burst of cards does not thrash layout.
   const updates = [];
@@ -698,7 +726,10 @@ const clipWatch = new ResizeObserver((entries) => {
       });
       body.after(more);
     }
-    if (more) more.hidden = !clipped;
+    if (more) {
+      more.hidden = !clipped;
+      if (!card.classList.contains('open')) more.textContent = 'Show more';
+    }
   }
 });
 
@@ -725,6 +756,65 @@ const OUTCOME = { approved: 'Allowed', denied: 'Denied', restart: 'Canceled by a
 const ALLOW = 'M5 12.5l4.5 4.5L19 7.5';
 const ASKS = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1';
 const KEY = 'M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0 1 14.5 3.5zM16.5 7.5h.01';
+const EYE = 'M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z';
+const EYE_OFF = 'M3 3l18 18M10.6 10.6a2.5 2.5 0 0 0 2.8 2.8M9.9 5.2A10.4 10.4 0 0 1 12 5.5c6.5 0 10 6.5 10 6.5a17 17 0 0 1-3.3 4.3M6.2 6.8C3.6 8.6 2 12 2 12s3.5 6.5 10 6.5c1.5 0 2.9-.3 4.1-.9';
+
+function formatExpiry(expires) {
+  const rem = Math.ceil(expires - Date.now() / 1000);
+  const tone = rem <= 10 ? 'urgent' : rem <= 30 ? 'soon' : '';
+  if (rem <= 0) return { text: 'Expiring\u2026', tone: 'urgent' };
+  if (rem < 60) return { text: `${rem}s left`, tone };
+  if (rem < 3600) return { text: `${Math.floor(rem / 60)}:${String(rem % 60).padStart(2, '0')} left`, tone };
+  return { text: `${Math.floor(rem / 3600)}h ${Math.floor((rem % 3600) / 60)}m left`, tone };
+}
+
+function renderExpiry(card) {
+  if (!card || card.classList.contains('settled') || !card.expires) return;
+  const left = card.querySelector(':scope > .foot > .left');
+  if (!left) return;
+  const { text, tone } = formatExpiry(card.expires);
+  left.textContent = text;
+  left.classList.add('expires');
+  left.classList.toggle('soon', tone === 'soon');
+  left.classList.toggle('urgent', tone === 'urgent');
+}
+
+let expiryTimer = 0;
+function tickExpiries() {
+  let active = 0;
+  for (const aid of openApprovals) {
+    const card = approvals.get(aid);
+    if (card?.expires && !card.classList.contains('settled')) {
+      renderExpiry(card);
+      active++;
+    }
+  }
+  if (!active && expiryTimer) {
+    clearInterval(expiryTimer);
+    expiryTimer = 0;
+  }
+}
+
+function syncExpiryTimer() {
+  let hasExpiring = false;
+  if (!document.hidden) {
+    for (const aid of openApprovals) {
+      const card = approvals.get(aid);
+      if (card?.expires && !card.classList.contains('settled')) {
+        hasExpiring = true;
+        break;
+      }
+    }
+  }
+  if (hasExpiring && !expiryTimer) {
+    tickExpiries();
+    expiryTimer = setInterval(tickExpiries, 1000);
+  } else if (!hasExpiring && expiryTimer) {
+    clearInterval(expiryTimer);
+    expiryTimer = 0;
+  }
+}
+document.addEventListener('visibilitychange', syncExpiryTimer);
 
 const SUB = { desktop: 'a desktop action', computer: 'a computer action' };
 
@@ -794,7 +884,28 @@ function secretCard(ev) {
   const box = el('div', 'secret-box');
   // The warning sits by the field, never below a long reason's scroll.
   if (s.replaces) box.append(el('p', 'warn', `It replaces the secret given before as ${s.name}.`));
-  box.append(field, el('small', null, 'It goes to a file your agents use by path, never to the chat'), err);
+  let eye = null;
+  if (s.multiline) {
+    box.append(field);
+  } else {
+    const wrap = el('div', 'secret-field');
+    eye = el('button', 'secret-eye sl');
+    eye.type = 'button';
+    eye.setAttribute('aria-label', 'Show secret');
+    eye.setAttribute('aria-pressed', 'false');
+    eye.append(svg(EYE, 18));
+    eye.addEventListener('click', () => {
+      const reveal = field.type === 'password';
+      field.type = reveal ? 'text' : 'password';
+      eye.setAttribute('aria-label', reveal ? 'Hide secret' : 'Show secret');
+      eye.setAttribute('aria-pressed', String(reveal));
+      eye.replaceChildren(svg(reveal ? EYE_OFF : EYE, 18));
+      field.focus();
+    });
+    wrap.append(field, eye);
+    box.append(wrap);
+  }
+  box.append(el('small', null, 'It goes to a file your agents use by path, never to the chat'), err);
   const foot = el('div', 'foot');
   const refuse = el('button', 'btn tonal sl morph', 'Refuse');
   const give = el('button', 'btn filled sl morph');
@@ -803,11 +914,13 @@ function secretCard(ev) {
   give.disabled = true;
   foot.append(el('span', 'left'), refuse, give);
   card.append(head, body, box, foot);
+  clipWatch.observe(body);
   const buttons = [refuse, give];
   let inFlight = false;
   const busy = (on) => {
     inFlight = on;
     field.disabled = on;
+    if (eye) eye.disabled = on;
     buttons.forEach((b) => { b.disabled = on || (b === give && !field.value.trim()); });
   };
   field.addEventListener('input', () => { err.hidden = true; if (!inFlight) busy(false); });
@@ -820,6 +933,7 @@ function secretCard(ev) {
       // Saved or already settled: the page lets go of it at once, so nothing is left to save when the field goes.
       if (r.ok || r.status === 409) {
         field.value = '';
+        if (!s.multiline) field.type = 'password';
         return;
       }
       const said = await r.json().catch(() => ({}));
@@ -845,6 +959,11 @@ function secretCard(ev) {
   approvals.set(ev.aid, card);
   capMap(approvals, 256, (k) => openApprovals.has(k));
   if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid));
+  else {
+    openApprovals.add(ev.aid);
+    renderExpiry(card);
+    syncExpiryTimer();
+  }
   return card;
 }
 
@@ -872,6 +991,7 @@ function approvalCard(ev) {
     rich(body, ev.detail || '');
   } else body = el('div', `body ${question ? 'task' : 'cmd'}`, ev.detail);
   card.append(head, body);
+  clipWatch.observe(body);
 
   const opts = perm ? ev.options : [{ id: 'deny', label: 'Deny' }, { id: 'once', label: 'Allow' }];
   const once = opts.find((o) => o.id === 'once');
@@ -935,12 +1055,30 @@ function approvalCard(ev) {
       const cancel = el('button', 'btn text sl', 'Cancel');
       const send = el('button', 'btn filled sl', question ? 'Answer' : ev.action === 'plan' ? 'Keep planning' : 'Deny with note');
       cancel.type = send.type = 'button';
+      if (question) send.disabled = true;
       const noteFoot = el('div', 'foot');
       noteFoot.append(el('span', 'left'), cancel, send);
       buttons.push(cancel, send);
-      cancel.addEventListener('click', () => { field.remove(); noteFoot.remove(); foot.hidden = false; });
-      send.addEventListener('click', () => (question ? answer('approve', 'other', field.value.trim(), send)
-        : answer('deny', 'deny', field.value.trim(), send)));
+      const closeNote = () => { field.remove(); noteFoot.remove(); foot.hidden = false; };
+      cancel.addEventListener('click', closeNote);
+      field.addEventListener('input', () => {
+        if (question) send.disabled = !field.value.trim();
+      });
+      field.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeNote();
+        } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.isComposing) {
+          e.preventDefault();
+          if (!send.disabled) send.click();
+        }
+      });
+      send.addEventListener('click', () => {
+        const val = field.value.trim();
+        if (question && !val) return;
+        return question ? answer('approve', 'other', val, send) : answer('deny', 'deny', val, send);
+      });
       foot.hidden = true;
       card.append(field, noteFoot);
       field.focus();
@@ -955,7 +1093,11 @@ function approvalCard(ev) {
   approvals.set(ev.aid, card);
   capMap(approvals, 256, (k) => openApprovals.has(k));
   if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid));
-  else openApprovals.add(ev.aid);
+  else {
+    openApprovals.add(ev.aid);
+    renderExpiry(card);
+    syncExpiryTimer();
+  }
   return card;
 }
 
@@ -970,8 +1112,12 @@ function settle(done) {
   if (!card) return;
   const outcome = done.outcome;
   card.classList.add('settled', outcome);
+  card.classList.remove('open');
   // A secret field is emptied before it goes: a password field that leaves with text in it reads as a login to save.
-  card.querySelectorAll('.secret-value').forEach((f) => { f.value = ''; });
+  card.querySelectorAll('.secret-value').forEach((f) => {
+    f.value = '';
+    if (f.tagName === 'INPUT') f.type = 'password';
+  });
   card.querySelectorAll('.foot, .choices, textarea.note, .secret-box').forEach((n) => n !== card.querySelector('.foot') && n.remove());
   const foot = card.querySelector('.foot');
   foot.hidden = false;
@@ -994,9 +1140,13 @@ function settle(done) {
     text = { approved: `Given, saved as ${card.dataset.name}`, denied: 'Refused', expired: 'No answer in time, not given' }[outcome] || text;
   }
   const left = foot.querySelector('.left');
+  left.classList.remove('expires', 'soon', 'urgent');
   left.textContent = text;
   left.tabIndex = -1;
   if (had) left.focus();
+  const body = card.querySelector(':scope > .body');
+  if (body) requestAnimationFrame(() => syncClip(card, body));
+  syncExpiryTimer();
   if (!batching) render();
 }
 
@@ -2283,8 +2433,9 @@ export function updateComposer() {
   // An empty composer offers a voice call in place of a send that could not send.
   const talk = !!(S.voice && !typing && !stop);
   const send = !stop && !talk;
-  const placeholder = parallelBusy ? 'Send alongside or follow up\u2026' : `Message ${brand()}`;
-  const key = `${typing}:${stop}:${talk}:${send}:${stopping}:${parallelBusy}:${placeholder}`;
+  const placeholder = parallelBusy ? 'Send alongside or follow up\u2026'
+    : S.lane === 't' ? `Message ${brand()} (switches to Chat)` : `Message ${brand()}`;
+  const key = `${typing}:${stop}:${talk}:${send}:${stopping}:${parallelBusy}:${S.lane}:${placeholder}`;
   if (key === lastComposer) return;
   lastComposer = key;
   stopBtn.hidden = !stop;
@@ -2303,11 +2454,12 @@ export function updateComposer() {
 
 function updateTaskBarText() {
   if (!taskLabel) return;
-  const parts = ['Working'];
+  const waiting = waitingApprovals().length > 0;
+  const parts = [waiting ? 'Waiting for your answer' : 'Working'];
   const steps = S.session.turn_steps || 0;
-  if (steps > 0) parts.push(plural(steps, '1 step', 'steps'));
+  if (!waiting && steps > 0) parts.push(plural(steps, '1 step', 'steps'));
   if (S.session.turn_started) parts.push(elapsed(S.session.turn_started));
-  if (S.session.turn_doing) parts.push(`${S.session.turn_doing}\u2026`);
+  if (!waiting && S.session.turn_doing) parts.push(`${S.session.turn_doing}\u2026`);
   const queued = S.session.queued || 0;
   if (queued > 0) parts.push(`${queued} queued`);
   taskLabel.textContent = parts.join(' \u00B7 ');
@@ -2315,8 +2467,8 @@ function updateTaskBarText() {
 
 function syncTaskBar() {
   if (!taskBar) return;
-  const waiting = waitingApprovals().length > 0;
-  const show = !!(S.online && S.session.busy && S.lane !== 'k' && !waiting);
+  // Keep Stop reachable while the dispatcher is busy, including while typing or when a card waits.
+  const show = !!(S.online && S.session.busy && S.lane !== 'k');
   if (taskBar.hidden === show) {
     taskBar.hidden = !show;
     if (!jump.hidden) positionJump();
@@ -2657,7 +2809,7 @@ export function showLane(lane, goto = null) {
       s.node.hidden = s.lane !== (lane === 't' ? 't' : 'c');
     }
     syncWorking();
-    syncTaskBar();
+    updateComposer();
     hello();
     if (scrolls[lane] === null) toBottom();
     else {
@@ -2877,11 +3029,15 @@ async function deliver(text, sending, reply = null) {
   const mode = (S.session.busy && waitingApprovals().length === 0) ? 'parallel' : 'steer';
   const node = pendingBubble(cid, text, sending, reply, S.session.busy ? mode : null);
   pending.set(cid, node);
-  if (S.lane !== 'c') showLane('c');
+  if (S.lane !== 'c') {
+    scrolls.c = null;
+    showLane('c');
+  }
   thread.append(node);
   appendLiveNodes();
   hello();
   toBottom();
+  requestAnimationFrame(toBottom);
   try {
     // Files upload as soon as they are picked; wait for any still on the way.
     await Promise.all(sending.map((a) => a.upload).filter(Boolean));

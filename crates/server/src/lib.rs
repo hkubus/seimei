@@ -1945,23 +1945,28 @@ async fn workers_all(State(app): Shared) -> Response {
 /// Events a worker's page loads at most at once.
 const PAGE: usize = 400;
 
-/// A shikigami's row and its log: the last PAGE events, or those after ?after= (a page's cached copy).
-/// When more than PAGE came since, only the last PAGE come, with "reset": the copy is too old to extend.
+/// A shikigami's row and its log: the last PAGE events, those after ?after= (a page's cached copy), or those before ?before= (older scrollback).
+/// When more than PAGE came since ?after=, only the last PAGE come, with "reset": the copy is too old to extend.
 async fn worker_history(
     State(app): Shared,
     UrlPath(id): UrlPath<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let Some(w) = app.pool.get(&id) else { return text(StatusCode::NOT_FOUND, "404: Not Found") };
-    let after = q.get("after").filter(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok());
+    let parse_id = |k: &str| {
+        q.get(k).filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<i64>().ok())
+    };
+    let before = parse_id("before");
+    let after = parse_id("after");
     let w2 = w.clone();
-    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match after {
-        Some(a) if a <= w2.log.last_id() => (w2.log.after(a), false),
+    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match (before, after) {
+        (Some(b), _) => (w2.log.before(Some(b), PAGE), false),
+        (None, Some(a)) if a <= w2.log.last_id() => (w2.log.after(a), false),
         _ => (w2.log.before(None, PAGE), true),
     })
     .await
     .unwrap_or_else(|_| (vec![], true));
-    if events.len() > PAGE {
+    if before.is_none() && events.len() > PAGE {
         events.drain(..events.len() - PAGE);
         reset = true;
     }

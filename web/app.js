@@ -144,6 +144,10 @@ document.addEventListener('keydown', (e) => {
   if (viewing()) closeView();
   else if (sheetOpen()) closeSheet();
   else if (drawerOpen()) closeDrawer();
+  else if (pageOpen()) {
+    if (history.state?.spage) history.back();
+    else closePage();
+  }
 });
 
 // Unfocused printable typing and paste go straight into whichever composer is on screen.

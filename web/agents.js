@@ -1,6 +1,6 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
-import { $, S, hooks, brand, el, svg, clock, at as atTime, duration, home, humanEffort, humanModel, short, when, getJSON, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
-import { Renderer, doing as doingPhrase, elapsed, unobserveClips } from './chat.js';
+import { $, S, hooks, brand, el, svg, clock, dayLabel, at as atTime, duration, home, humanEffort, humanModel, short, when, getJSON, view, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
+import { Renderer, COPY, doing as doingPhrase, elapsed, unobserveClips } from './chat.js';
 import { unobserveCharts } from './chart.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { current as themeNow } from './theme.js';
@@ -832,9 +832,9 @@ function sendState() {
   const stop = canStop();
   if (!stop && P.stopping) clearStopping(P);
   P.send.disabled = P.input.disabled || !typing;
-  // Asking: the answer goes through Send (disabled until typed); Stop is in the details sheet.
-  P.stop.hidden = !stop || typing;
-  P.send.hidden = !P.stop.hidden;
+  // Keep Stop reachable even while typing; Send hides only when Stop is active and the box is blank.
+  P.stop.hidden = !stop;
+  P.send.hidden = stop && !typing;
   P.stop.disabled = !!P.stopping;
   P.stop.classList.toggle('stopping', !!P.stopping);
   P.stop.setAttribute('aria-label', P.stopping ? 'Stopping' : 'Stop');
@@ -873,6 +873,7 @@ async function submit(e) {
   const files = P.files.splice(0);
   if (!text && !files.length) return;
   P.input.value = '';
+  savePageDraft(true);
   autosize();
   tray();
   const answering = P.kind === 'session' && P.ask?.answerable;
@@ -920,6 +921,7 @@ async function submit(e) {
   note(r.held ? r.note || 'It waits for your OK in the session.' : null, 'held');
   // The draft is a thread now: its log so far, and the stream's events for it from here.
   if (r.thread && !P.id) {
+    try { localStorage.removeItem(pageDraftKey('thread', null)); } catch {}
     P.id = r.thread.id;
     P.row = { ...P.row, ...r.thread };
     hooks.threads?.();
@@ -984,12 +986,133 @@ function autosize() {
   }
 }
 
+// ---------- page draft, jump-to-latest, load earlier, and message interactions ----------
+
+const pageDraftKey = (kind, id) => `seimei.draft.${kind}:${id || 'new'}`;
+
+function savePageDraft(immediate = false) {
+  if (!P) return;
+  const p = P;
+  const flush = () => {
+    clearTimeout(p.draftTimer);
+    p.draftTimer = 0;
+    const key = pageDraftKey(p.kind, p.id);
+    const val = p.input?.value || '';
+    try {
+      if (val) localStorage.setItem(key, val);
+      else localStorage.removeItem(key);
+    } catch {}
+  };
+  if (immediate) flush();
+  else if (!p.draftTimer) p.draftTimer = setTimeout(flush, 250);
+}
+
+function restorePageDraft() {
+  if (!P) return;
+  try {
+    const saved = localStorage.getItem(pageDraftKey(P.kind, P.id));
+    if (saved) P.input.value = saved;
+  } catch {}
+}
+
+function syncPageOlder() {
+  if (!P?.older) return;
+  P.older.hidden = !((P.kind === 'worker' || P.kind === 'thread') && P.id && P.firstId > 1);
+}
+
+function syncPageJump() {
+  if (!P?.jump) return;
+  if (P.pinned) {
+    P.missed = 0;
+    if (!P.jump.hidden) P.jump.hidden = true;
+    return;
+  }
+  const dist = P.main.scrollHeight - P.main.scrollTop - P.main.clientHeight;
+  const show = dist > Math.min(240, P.main.clientHeight * 0.4);
+  if (P.jump.hidden === show) P.jump.hidden = !show;
+  if (!show) return;
+  const b = P.jump.querySelector('b');
+  b.hidden = !P.missed;
+  b.textContent = String(P.missed);
+  P.jump.setAttribute('aria-label', P.missed ? `Jump to latest, ${P.missed} new` : 'Jump to latest');
+  if (P.foot) P.jump.style.bottom = `${P.foot.offsetHeight + 12}px`;
+}
+
+async function loadPageEarlier() {
+  if (!P || P.loadingOlder || !(P.firstId > 1) || (P.kind !== 'worker' && P.kind !== 'thread') || !P.id) return;
+  const p = P;
+  p.loadingOlder = true;
+  p.older.disabled = true;
+  try {
+    const r = await getJSON(`api/${p.kind}s/${encodeURIComponent(p.id)}?before=${p.firstId}`);
+    if (P !== p) return;
+    const earlier = (r?.events || []).filter((ev) => ev.id == null || !p.byId.has(String(ev.id)));
+    if (!earlier.length) {
+      p.firstId = 0;
+      syncPageOlder();
+      return;
+    }
+    const prevH = p.main.scrollHeight;
+    const prevTop = p.main.scrollTop;
+    const anchor = p.older.nextSibling;
+    const frag = document.createDocumentFragment();
+    const olderRenderer = new Renderer(frag);
+    for (const ev of earlier) {
+      if (ev.id != null) p.byId.set(String(ev.id), ev);
+      olderRenderer.add(ev);
+    }
+    p.thread.insertBefore(frag, anchor);
+    if (anchor?.classList?.contains('day') && earlier.at(-1)?.t && anchor.textContent === dayLabel(earlier.at(-1).t)) {
+      anchor.remove();
+    }
+    p.raw = earlier.concat(p.raw);
+    const firstNum = earlier.find((ev) => typeof ev.id === 'number')?.id;
+    p.firstId = firstNum != null ? Math.min(p.firstId, firstNum) : 0;
+    p.loadedEarlier = true;
+    syncPageOlder();
+    p.main.scrollTop = prevTop + (p.main.scrollHeight - prevH);
+  } finally {
+    p.loadingOlder = false;
+    if (p.older) p.older.disabled = false;
+  }
+}
+
+function pageMessageText(msg) {
+  const id = msg.dataset.id;
+  const ev = id && P?.byId?.get(id);
+  if (ev?.text) return ev.text;
+  const clone = msg.cloneNode(true);
+  clone.querySelectorAll('.time, .files, .anchor, .msg-tag, .retry').forEach((n) => n.remove());
+  return clone.textContent.trim();
+}
+
+function openPageMsgMenu(msg) {
+  const text = pageMessageText(msg);
+  if (!text) return;
+  const flat = text.replace(/\s+/g, ' ').trim();
+  const copyBtn = el('button', 'mopt sl');
+  copyBtn.type = 'button';
+  copyBtn.append(svg(COPY, 22), el('span', null, 'Copy'));
+  copyBtn.addEventListener('click', () => {
+    closeSheet();
+    navigator.clipboard?.writeText(text).then(() => snack('Copied'), () => null);
+  });
+  sheet.body.replaceChildren(el('div', 'mwho', flat.length > 90 ? `${flat.slice(0, 90)}\u2026` : flat), copyBtn);
+  showSheet('rowmenu');
+}
+
 // ---------- the timeline ----------
 
 // Like a chat: new events keep the reader at the bottom unless they scrolled up.
 const nearBottom = () => P.main.scrollHeight - P.main.scrollTop - P.main.clientHeight < 120;
 function stick(force = false) {
-  if (P && (force || P.pinned)) P.main.scrollTop = P.main.scrollHeight;
+  if (P && (force || P.pinned)) {
+    P.main.scrollTop = P.main.scrollHeight;
+    if (force) {
+      P.pinned = true;
+      syncPageJump();
+    }
+  }
 }
 
 // Draws what is new (an event with an id already drawn is skipped) and keeps the page's last KEEP_PAGE events.
@@ -1000,14 +1123,21 @@ function resetTimeline() {
   unobserveCharts(P.thread);
   unobserveClips(P.thread);
   P.thread.replaceChildren();
+  P.older.hidden = true;
+  P.older.disabled = false;
   P.empty = el('div', 'note', 'Nothing yet');
-  P.thread.append(P.empty);
+  P.thread.append(P.older, P.empty);
   P.renderer = new Renderer(P.thread);
   P.byId = new Map();
   P.raw = [];
   P.last = 0;
+  P.firstId = 0;
+  P.loadedEarlier = false;
+  P.loadingOlder = false;
+  P.missed = 0;
   P.thread.append(...P.pending);
   syncLiveTick();
+  syncPageJump();
 }
 
 function add(events, reset = false) {
@@ -1030,11 +1160,17 @@ function add(events, reset = false) {
   // A worker or thread catch-up fetch can overlap a newer stream flash: rebuild in id order so tool calls and results stay paired.
   const outOfOrder = !reset && P.kind !== 'session' && fresh.some((ev) => typeof ev.id === 'number' && ev.id < P.last);
   if (outOfOrder) {
-    const merged = P.raw.concat(fresh).sort((a, b) => (a.id ?? 0) - (b.id ?? 0)).slice(-KEEP_PAGE);
+    const sorted = P.raw.concat(fresh).sort((a, b) => (a.id ?? 0) - (b.id ?? 0));
+    const merged = P.loadedEarlier ? sorted : sorted.slice(-KEEP_PAGE);
+    const keepLoaded = P.loadedEarlier;
     resetTimeline();
+    P.loadedEarlier = keepLoaded;
     for (const ev of merged) {
       if (ev.id != null) P.byId.set(String(ev.id), ev);
-      if (typeof ev.id === 'number') P.last = Math.max(P.last, ev.id);
+      if (typeof ev.id === 'number') {
+        P.last = Math.max(P.last, ev.id);
+        P.firstId = P.firstId ? Math.min(P.firstId, ev.id) : ev.id;
+      }
       P.renderer.add(ev);
     }
     if (merged.length) P.empty?.remove();
@@ -1042,26 +1178,32 @@ function add(events, reset = false) {
   } else {
     for (const ev of fresh) {
       if (ev.id != null) P.byId.set(String(ev.id), ev);
-      if (typeof ev.id === 'number') P.last = Math.max(P.last, ev.id);
+      if (typeof ev.id === 'number') {
+        P.last = Math.max(P.last, ev.id);
+        P.firstId = P.firstId ? Math.min(P.firstId, ev.id) : ev.id;
+      }
       P.renderer.add(ev);
     }
     if (fresh.length) {
       P.empty?.remove();
-      P.raw = P.raw.concat(fresh).slice(-KEEP_PAGE);
-      if (P.byId.size > KEEP_PAGE + 60) {
+      P.raw = P.loadedEarlier ? P.raw.concat(fresh) : P.raw.concat(fresh).slice(-KEEP_PAGE);
+      if (!P.loadedEarlier && P.byId.size > KEEP_PAGE + 60) {
         const keepIds = new Set(P.raw.filter((e) => e.id != null).map((e) => String(e.id)));
         for (const k of P.byId.keys()) if (!keepIds.has(k)) P.byId.delete(k);
       }
-      if (P.pinned && P.thread.childElementCount > KEEP_PAGE + 60) {
-        const keep = P.raw;
+      if (!P.loadedEarlier && P.pinned && P.thread.childElementCount > KEEP_PAGE + 60) {
+        const keepEvents = P.raw;
         resetTimeline();
-        for (const ev of keep) {
+        for (const ev of keepEvents) {
           if (ev.id != null) P.byId.set(String(ev.id), ev);
-          if (typeof ev.id === 'number') P.last = Math.max(P.last, ev.id);
+          if (typeof ev.id === 'number') {
+            P.last = Math.max(P.last, ev.id);
+            P.firstId = P.firstId ? Math.min(P.firstId, ev.id) : ev.id;
+          }
           P.renderer.add(ev);
         }
-        if (keep.length) P.empty?.remove();
-        P.raw = keep;
+        if (keepEvents.length) P.empty?.remove();
+        P.raw = keepEvents;
       }
     }
   }
@@ -1072,11 +1214,17 @@ function add(events, reset = false) {
       P.pending.splice(Math.max(i, 0), 1)[0].remove();
     }
   }
+  if (!reset && fresh.length && !P.pinned) {
+    const visible = fresh.filter((ev) => ev.type === 'user' || ev.type === 'assistant' || ev.type === 'image').length;
+    P.missed += visible || fresh.length;
+    syncPageJump();
+  }
+  syncPageOlder();
   if (fresh.length || updated || reset) {
     if (P.kind === 'thread' && fresh.length) seenSoon();
     P.thread.append(...P.pending);
     const p = P;
-    if (p.id != null) keep.later(`${p.kind}-${p.id}`, () => ({ events: p.raw, last: p.last, next: p.next, row: p.row, shape: SHAPE }));
+    if (p.id != null) keep.later(`${p.kind}-${p.id}`, () => ({ events: p.raw.slice(-KEEP_PAGE), last: p.last, next: p.next, row: p.row, shape: SHAPE }));
   }
 }
 
@@ -1488,12 +1636,26 @@ function build(kind, id, row) {
 
   const main = el('main', 'stl');
   const thread = el('div', 'sthread');
+  const older = el('button', 'older sl', 'Load earlier');
+  older.type = 'button';
+  older.hidden = true;
+  older.addEventListener('click', loadPageEarlier);
   const empty = el('div', 'note', 'Nothing yet');
-  thread.append(empty);
+  thread.append(older, empty);
   const qbox = el('section', 'qcard');
   qbox.hidden = true;
   qbox.setAttribute('aria-label', 'Question');
   main.append(thread, qbox);
+  const jumpBtn = el('button', 'sjump sl');
+  jumpBtn.type = 'button';
+  jumpBtn.hidden = true;
+  jumpBtn.append(svg('M12 5v14M6 13l6 6 6-6', 20), el('span', null, 'Latest'), el('b'));
+  jumpBtn.addEventListener('click', () => {
+    if (!P) return;
+    P.main.scrollTo({ top: P.main.scrollHeight, behavior: 'smooth' });
+    P.pinned = true;
+    syncPageJump();
+  });
 
   const noteEl = el('p', 'snote');
   noteEl.hidden = true;
@@ -1534,28 +1696,78 @@ function build(kind, id, row) {
   banner.hidden = true;
   const diffbar = el('details', 'diffbar');
   diffbar.hidden = true;
-  sp.replaceChildren(bar, banner, diffbar, main, foot);
+  sp.replaceChildren(bar, banner, diffbar, main, jumpBtn, foot);
 
   if (P) {
+    savePageDraft(true);
     clearStopping(P);
     P.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   }
   P?.grow?.disconnect();
-  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, diffbar, diffKey: '', badge, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
-    files: [], next: null, ask: null, askKey: undefined, pinned: true, renderer: new Renderer(thread), byId: new Map(), raw: [], last: 0, pending: [],
-    stopping: false, stopTimer: 0 };
+  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, diffbar, diffKey: '', badge, quote, main, thread, older, jump: jumpBtn, foot, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
+    files: [], next: null, ask: null, askKey: undefined, pinned: true, missed: 0, renderer: new Renderer(thread), byId: new Map(), raw: [], last: 0, firstId: 0, loadedEarlier: false, loadingOlder: false, pending: [],
+    stopping: false, stopTimer: 0, draftTimer: 0 };
+
+  restorePageDraft();
+
+  // Click and long-press on #spage timeline: lightbox for images, timestamps on tap, Copy sheet on hold or right-click.
+  let pagePress = null;
+  const endPress = () => {
+    if (!pagePress) return;
+    clearTimeout(pagePress.timer);
+    if (pagePress.fired) setTimeout(() => { pagePress = null; }, 400);
+    else pagePress = null;
+  };
+  thread.addEventListener('pointerdown', (e) => {
+    const msg = e.target.closest('.msg');
+    if (e.pointerType !== 'touch' || !msg || e.target.closest('a, button, input, textarea, pre, .turn-trace')) return;
+    const pr = { x: e.clientX, y: e.clientY, fired: false };
+    pr.timer = setTimeout(() => {
+      pr.fired = true;
+      navigator.vibrate?.(12);
+      openPageMsgMenu(msg);
+    }, 450);
+    pagePress = pr;
+  });
+  thread.addEventListener('pointermove', (e) => {
+    if (pagePress && !pagePress.fired && Math.hypot(e.clientX - pagePress.x, e.clientY - pagePress.y) > 10) endPress();
+  });
+  thread.addEventListener('pointerup', endPress);
+  thread.addEventListener('pointercancel', endPress);
+  thread.addEventListener('contextmenu', (e) => {
+    if (pagePress?.fired) return e.preventDefault();
+    const msg = e.target.closest('.msg');
+    if (!msg || e.target.closest('a, pre, .turn-trace') || getSelection().toString()) return;
+    e.preventDefault();
+    openPageMsgMenu(msg);
+  });
+  thread.addEventListener('click', (e) => {
+    if (pagePress?.fired) return;
+    if (e.target.matches('img.pic')) {
+      const n = e.target.dataset.name;
+      return view(e.target.src, n ? { full: `api/files/${n}`, save: `api/files/${n}?download=1` } : {});
+    }
+    const msg = e.target.closest('.msg');
+    if (!msg || e.target.closest('a, button, .turn-trace') || getSelection().toString()) return;
+    const t = msg.querySelector(':scope > .time');
+    if (t) t.remove();
+    else if (msg.dataset.t) msg.append(el('span', 'time', clock(+msg.dataset.t)));
+  });
 
   // As in the chat: only a move up lets go, since a late scroll event can see a thread that grew below.
   let lastTop = 0;
   main.addEventListener('scroll', () => {
-    if (P) P.pinned = nearBottom() || (P.pinned && main.scrollTop >= lastTop);
+    if (P) {
+      P.pinned = nearBottom() || (P.pinned && main.scrollTop >= lastTop);
+      syncPageJump();
+    }
     lastTop = main.scrollTop;
   }, { passive: true });
   P.grow = new ResizeObserver(() => stick());
   P.grow.observe(thread);
   attach.addEventListener('click', () => file.click());
   file.addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
-  input.addEventListener('input', () => { autosize(); sendState(); });
+  input.addEventListener('input', () => { autosize(); sendState(); savePageDraft(); });
   input.addEventListener('paste', (e) => {
     if (pasteFiles(e.clipboardData?.files)) e.preventDefault();
   });
@@ -1662,7 +1874,13 @@ function shown(reopen) {
   syncAgentsTimer();
   hooks.syncTaskBar?.();
   if (!reopen && !history.state?.spage) history.pushState({ spage: true }, '');
-  requestAnimationFrame(() => stick(true));
+  requestAnimationFrame(() => {
+    if (P) {
+      autosize();
+      sendState();
+    }
+    stick(true);
+  });
 }
 
 // Back online: the open page fetches what came while the stream was down.
@@ -1724,6 +1942,7 @@ export function closePage() {
   clearTimeout(seenTimer);
   closeSheet(true);
   if (P) {
+    savePageDraft(true);
     clearStopping(P);
     P.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   }

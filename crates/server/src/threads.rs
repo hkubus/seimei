@@ -70,22 +70,24 @@ pub async fn start(State(app): Shared, bytes: Bytes) -> Response {
     }
 }
 
-/// A thread's row and its log: the last PAGE events, or those after ?after= (a page's cached copy), as for a shikigami.
+/// A thread's row and its log: the last PAGE events, those after ?after= (a page's cached copy), or those before ?before= (older scrollback).
 pub async fn history(
     State(app): Shared,
     UrlPath(id): UrlPath<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let w = attempt!(thread_of(&app, &id));
-    let after = q.get("after").and_then(|a| a.parse::<i64>().ok());
+    let before = q.get("before").filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit())).and_then(|b| b.parse::<i64>().ok());
+    let after = q.get("after").filter(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok());
     let w2 = w.clone();
-    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match after {
-        Some(a) if a <= w2.log.last_id() => (w2.log.after(a), false),
+    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match (before, after) {
+        (Some(b), _) => (w2.log.before(Some(b), PAGE), false),
+        (None, Some(a)) if a <= w2.log.last_id() => (w2.log.after(a), false),
         _ => (w2.log.before(None, PAGE), true),
     })
     .await
     .unwrap_or_else(|_| (vec![], true));
-    if events.len() > PAGE {
+    if before.is_none() && events.len() > PAGE {
         events.drain(..events.len() - PAGE);
         reset = true;
     }
