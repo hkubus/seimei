@@ -16,7 +16,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "List the user's computers connected through the seimei desktop app: name, OS, app version, whether control and commands are on there, and the screens with the size of a full screenshot of each. Start here.",
+   "description": "List the user's computers connected through the seimei desktop app (name, OS, app version, whether control and commands are on there, and the screens with the size of a full screenshot of each) plus any offline computers configured under [plugins.computer.machines.<name>] with their wol and unlock status. Start here.",
    "inputSchema": {
     "properties": {
      "machine": {
@@ -331,6 +331,48 @@
     "type": "object"
    },
    "name": "run"
+  },
+  {
+   "description": "Send a Wake-on-LAN magic packet to a computer configured under [plugins.computer.machines.<name>]. With wait_seconds > 0 (up to 180), polls until its desktop app reconnects or its SSH port responds.",
+   "inputSchema": {
+    "properties": {
+     "machine": {
+      "type": "string",
+      "description": "The computer's configured name from computer."
+     },
+     "wait_seconds": {
+      "type": "integer",
+      "default": 0,
+      "description": "Seconds to wait for the computer to come online (0 to 180, default 0)."
+     }
+    },
+    "required": [
+     "machine"
+    ],
+    "type": "object"
+   },
+   "name": "wake"
+  },
+  {
+   "description": "Run the configured unlock_cmd over SSH on a computer configured under [plugins.computer.machines.<name>] (default: loginctl unlock-sessions). With wait_seconds > 0 (up to 180), waits for SSH to become reachable first.",
+   "inputSchema": {
+    "properties": {
+     "machine": {
+      "type": "string",
+      "description": "The computer's configured name from computer."
+     },
+     "wait_seconds": {
+      "type": "integer",
+      "default": 0,
+      "description": "Seconds to wait for SSH to become reachable first (0 to 180, default 0)."
+     }
+    },
+    "required": [
+     "machine"
+    ],
+    "type": "object"
+   },
+   "name": "unlock"
   }
  ]
 }

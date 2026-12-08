@@ -2,6 +2,7 @@
 //! The user decides each card as the step says; the test checks the text, the card and what each app got.
 //! The rest: a replaced or dropped connection, the stop key both ways, a screenshot shown in the chat, a command too long for its card and run's cut.
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,8 +11,11 @@ use seimei_core::approvals::{Approvals, DETAIL};
 use seimei_core::events::EventLog;
 use seimei_core::plugins::{Builtin, Fut, Host, Peer, Session};
 use seimei_core::util::b64;
-use seimei_plugin_computer::{BLOCKED, Computer, NONE, run_text};
+use seimei_plugin_computer::{
+    BLOCKED, Computer, NONE, magic_packet, offline_text, parse_mac, parse_machines, run_text, ssh_args,
+};
 use serde_json::{Value, json};
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
 /// The step being run, what the apps got, the cards the user saw.
@@ -295,4 +299,199 @@ fn run_cuts_long_output() {
     let t = run_text(&json!({"code": 0, "stdout": "a".repeat(40000)}), 60);
     assert!(t.starts_with("exit 0\n[stdout]\naaa") && t.ends_with(cut), "{}", &t[..40]);
     assert_eq!(t.chars().count(), 30000 + cut.len());
+}
+
+#[test]
+fn mac_parsing_and_magic_packet() {
+    assert_eq!(parse_mac("AA:BB:CC:DD:EE:FF"), Ok([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]));
+    assert_eq!(parse_mac(" 01-23-45-67-89-ab "), Ok([0x01, 0x23, 0x45, 0x67, 0x89, 0xab]));
+    for bad in ["", "AA:BB:CC:DD:EE", "AA:BB-CC:DD:EE:FF", "AA:BB:CC:DD:EE:GG", "AABBCCDDEEFF", "A:BB:CC:DD:EE:FF"] {
+        assert!(parse_mac(bad).is_err(), "{bad}");
+    }
+    let mac = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02];
+    let pkt = magic_packet(mac);
+    assert_eq!(pkt.len(), 102);
+    assert_eq!(&pkt[..6], &[0xff; 6]);
+    for i in 0..16 {
+        assert_eq!(&pkt[6 + i * 6..6 + (i + 1) * 6], &mac);
+    }
+}
+
+#[test]
+fn machine_config_parsing_and_ssh_args() {
+    let raw = r#"
+[machines.workstation]
+mac = "aa:bb:cc:dd:ee:ff"
+broadcast = "192.168.1.255"
+wol_port = 7
+ssh_host = "192.168.1.50"
+ssh_user = "alex"
+ssh_port = 2222
+ssh_identity = "~/.ssh/id_ed25519"
+unlock_cmd = "loginctl unlock-session 2"
+
+[machines.minimal]
+mac = "11-22-33-44-55-66"
+"#;
+    let tbl: toml::Table = raw.parse().unwrap();
+    let list = parse_machines(&tbl).unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].name, "minimal");
+    assert_eq!(list[0].broadcast, IpAddr::V4(Ipv4Addr::BROADCAST));
+    assert_eq!(list[0].wol_port, 9);
+    assert_eq!(list[0].ssh_port, 22);
+    assert_eq!(list[0].unlock_cmd, "loginctl unlock-sessions");
+    assert!(list[0].has_wol() && !list[0].has_unlock());
+    assert_eq!(offline_text(&list[0]), "minimal: offline, wol on, unlock off");
+
+    let ws = &list[1];
+    assert_eq!(ws.name, "workstation");
+    assert_eq!(ws.mac, Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]));
+    assert_eq!(ws.broadcast, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 255)));
+    assert_eq!(ws.wol_port, 7);
+    assert_eq!(ws.ssh_host.as_deref(), Some("192.168.1.50"));
+    assert_eq!(ws.ssh_user.as_deref(), Some("alex"));
+    assert_eq!(ws.ssh_port, 2222);
+    let id = ws.ssh_identity.as_ref().unwrap().to_string_lossy();
+    assert!(!id.starts_with('~') && id.ends_with("/.ssh/id_ed25519"), "{id}");
+    assert_eq!(offline_text(ws), "workstation: offline, wol on, unlock on");
+
+    let args = ssh_args(ws).unwrap();
+    assert_eq!(
+        args,
+        vec![
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-p",
+            "2222",
+            "-i",
+            &id,
+            "--",
+            "alex@192.168.1.50",
+            "loginctl unlock-session 2",
+        ]
+    );
+    assert!(ssh_args(&list[0]).is_err());
+
+    for bad in [
+        "[machines.a]\nmac = \"bad\"",
+        "[machines.a]\nbroadcast = \"not-an-ip\"",
+        "[machines.a]\nwol_port = 0",
+        "[machines.a]\nssh_port = 70000",
+        "[machines.a]\nssh_host = \"-oProxyCommand=id\"",
+        "[machines.a]\nssh_user = \"bad user\"",
+        "[machines.a]\nunlock_cmd = \"   \"",
+        "[machines.Desk]\nmac = \"aa:bb:cc:dd:ee:ff\"\n[machines.desk]\nmac = \"aa:bb:cc:dd:ee:ff\"",
+    ] {
+        let t: toml::Table = bad.parse().unwrap();
+        assert!(parse_machines(&t).is_err(), "{bad}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_configured_machines_appear_in_list() {
+    let d = dir("offline-list");
+    let cfg: toml::Table = r#"
+[machines.workstation]
+mac = "aa:bb:cc:dd:ee:ff"
+ssh_host = "192.168.1.50"
+
+[machines.laptop]
+mac = "11:22:33:44:55:66"
+
+[machines.media]
+ssh_host = "192.168.1.60"
+"#
+    .parse()
+    .unwrap();
+    let c = Arc::new(Computer::from_config(&cfg, &d).unwrap());
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let user = User(shared.clone());
+
+    // All three are offline.
+    let r = c.call("computer", &json!({}), &user).await;
+    assert_eq!(r["isError"], json!(false));
+    assert_eq!(
+        said(&r),
+        "laptop: offline, wol on, unlock off\nmedia: offline, wol off, unlock on\nworkstation: offline, wol on, unlock on"
+    );
+
+    // Asking for one offline machine by name succeeds with its offline line.
+    let r = c.call("computer", &json!({"machine": "Workstation"}), &user).await;
+    assert_eq!((said(&r), &r["isError"]), ("workstation: offline, wol on, unlock on", &json!(false)));
+
+    // Asking for an unknown machine fails and lists the known ones.
+    let r = c.call("computer", &json!({"machine": "ghost"}), &user).await;
+    assert_eq!(r["isError"], json!(true));
+    assert!(said(&r).contains("laptop, media, workstation"), "{}", said(&r));
+
+    // Once laptop connects, it renders as online without an offline duplicate.
+    shared.lock().unwrap().step = json!({
+        "replies": {
+            "about": {
+                "os": "linux",
+                "version": "0.1.0",
+                "control": true,
+                "commands": false,
+                "screens": [{"id": 1, "name": "eDP-1", "width": 1568, "height": 980, "primary": true}]
+            }
+        }
+    });
+    let _app = app(&c, "laptop", shared.clone(), false);
+    let r = c.call("computer", &json!({}), &user).await;
+    assert_eq!(r["isError"], json!(false));
+    assert_eq!(
+        said(&r),
+        "laptop: linux, seimei app 0.1.0, control on, commands off\n  screen 1 \"eDP-1\" 1568x980 (primary)\nmedia: offline, wol off, unlock on\nworkstation: offline, wol on, unlock on"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wake_sends_magic_packet_and_polls_ssh() {
+    let d = dir("wake");
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_port = tcp.local_addr().unwrap().port();
+
+    let cfg: toml::Table = format!(
+        r#"
+[machines.box]
+mac = "de:ad:be:ef:01:02"
+broadcast = "127.0.0.1"
+wol_port = {udp_port}
+ssh_host = "127.0.0.1"
+ssh_port = {tcp_port}
+
+[machines.no_wol]
+ssh_host = "127.0.0.1"
+"#
+    )
+    .parse()
+    .unwrap();
+    let c = Arc::new(Computer::from_config(&cfg, &d).unwrap());
+    let user = User(Arc::new(Mutex::new(Shared::default())));
+
+    let r = c.call("wake", &json!({"machine": "box", "wait_seconds": 5}), &user).await;
+    assert_eq!(r["isError"], json!(false), "{}", said(&r));
+    assert!(said(&r).contains("SSH is reachable"), "{}", said(&r));
+
+    let mut buf = [0u8; 128];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf[..n], &magic_packet([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]));
+
+    // Missing MAC and unknown machine return clear errors.
+    let r = c.call("wake", &json!({"machine": "no_wol"}), &user).await;
+    assert_eq!(r["isError"], json!(true));
+    assert!(said(&r).contains("No MAC address"), "{}", said(&r));
+    let r = c.call("wake", &json!({"machine": "unknown"}), &user).await;
+    assert_eq!(r["isError"], json!(true));
+    let r = c.call("unlock", &json!({"machine": "unknown"}), &user).await;
+    assert_eq!(r["isError"], json!(true));
+    let _ = std::fs::remove_dir_all(&d);
 }

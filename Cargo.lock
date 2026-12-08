@@ -1992,6 +1992,7 @@ dependencies = [
  "seimei-core",
  "serde_json",
  "tokio",
+ "toml",
 ]
 
 [[package]]

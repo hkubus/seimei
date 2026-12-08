@@ -7,6 +7,8 @@ mod link;
 mod notify;
 mod run;
 mod screen;
+#[cfg(target_os = "linux")]
+mod uinput;
 
 use std::fs;
 use std::path::PathBuf;

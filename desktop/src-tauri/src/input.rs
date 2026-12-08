@@ -1,4 +1,4 @@
-//! Mouse and keyboard through enigo, at input coordinates (see screen::place).
+//! Mouse and keyboard input: enigo on macOS, Windows and X11, and /dev/uinput on Linux Wayland.
 
 use std::fmt::Display;
 use std::thread::sleep;
@@ -7,6 +7,11 @@ use std::time::Duration;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, NewConError, Settings};
 
 use crate::link::STOPPED;
+
+#[cfg(target_os = "linux")]
+fn use_uinput() -> bool {
+    crate::screen::wayland() || crate::screen::niri()
+}
 
 fn hint(e: impl Display) -> String {
     if cfg!(target_os = "macos") {
@@ -163,6 +168,10 @@ pub fn combo(text: &str) -> Result<Vec<Key>, String> {
 }
 
 pub fn click(at: (i32, i32), button: Button, count: u32) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if use_uinput() {
+        return crate::uinput::click(at, button, count);
+    }
     let mut e = enigo()?;
     e.move_mouse(at.0, at.1, Coordinate::Abs).map_err(hint)?;
     for _ in 0..count {
@@ -173,6 +182,10 @@ pub fn click(at: (i32, i32), button: Button, count: u32) -> Result<(), String> {
 
 /// Press, move in steps so apps see a drag and not a jump, release.
 pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if use_uinput() {
+        return crate::uinput::drag(from, to, button);
+    }
     const STEPS: i32 = 12;
     let mut e = enigo()?;
     e.move_mouse(from.0, from.1, Coordinate::Abs).map_err(hint)?;
@@ -188,6 +201,10 @@ pub fn drag(from: (i32, i32), to: (i32, i32), button: Button) -> Result<(), Stri
 
 /// Positive amounts scroll down or right, like enigo's.
 pub fn scroll(at: (i32, i32), amount: i32, horizontal: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if use_uinput() {
+        return crate::uinput::scroll(at, amount, horizontal);
+    }
     let mut e = enigo()?;
     e.move_mouse(at.0, at.1, Coordinate::Abs).map_err(hint)?;
     e.scroll(amount, if horizontal { Axis::Horizontal } else { Axis::Vertical }).map_err(hint)
@@ -195,6 +212,10 @@ pub fn scroll(at: (i32, i32), amount: i32, horizontal: bool) -> Result<(), Strin
 
 /// Types in short pieces and stops between two once `live` turns false.
 pub fn type_text(text: &str, live: &dyn Fn() -> bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if use_uinput() {
+        return crate::uinput::type_text(text, live);
+    }
     let mut e = enigo()?;
     let chars: Vec<char> = text.chars().collect();
     for piece in chars.chunks(20) {
@@ -208,6 +229,10 @@ pub fn type_text(text: &str, live: &dyn Fn() -> bool) -> Result<(), String> {
 
 /// One combination: its keys down in order, then up in reverse.
 pub fn press(keys: &[Key]) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if use_uinput() {
+        return crate::uinput::press(keys);
+    }
     let mut e = enigo()?;
     for k in keys {
         e.key(*k, Direction::Press).map_err(hint)?;

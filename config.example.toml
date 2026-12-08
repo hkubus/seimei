@@ -64,6 +64,16 @@ enabled = []
 # [plugins.browser]
 # extension_id = "seimei@localhost"   # the extension's id; deploy.sh keeps the installed one when left out
 
+# [plugins.computer.machines.workstation]
+# mac = "AA:BB:CC:DD:EE:FF"             # MAC address for Wake-on-LAN (':' or '-' separators)
+# broadcast = "255.255.255.255"         # UDP broadcast IP for Wake-on-LAN
+# wol_port = 9                          # UDP port for Wake-on-LAN
+# ssh_host = "192.168.1.50"             # hostname or IP for SSH unlock
+# ssh_user = "alice"                    # SSH username
+# ssh_port = 22                         # SSH port
+# ssh_identity = "~/.ssh/id_ed25519"    # optional SSH private key (~ expanded)
+# unlock_cmd = "loginctl unlock-sessions"   # command run over SSH by unlock
+
 # [plugins.queue]
 # lib = "~/.local/lib/claude-queue"   # where claude-queue's library lives
 

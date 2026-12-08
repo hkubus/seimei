@@ -127,16 +127,24 @@ impl Drop for Open {
 
 /// This computer. The clipboard stays open: on Linux what was copied lives only as long as it.
 pub struct Local {
+    #[cfg(target_os = "macos")]
     app: AppHandle,
     clipboard: Mutex<Option<arboard::Clipboard>>,
 }
 
 impl Local {
     pub fn new(app: AppHandle) -> Local {
-        Local { app, clipboard: Mutex::new(None) }
+        #[cfg(not(target_os = "macos"))]
+        let _ = app;
+        Local {
+            #[cfg(target_os = "macos")]
+            app,
+            clipboard: Mutex::new(None),
+        }
     }
 
     /// enigo looks up the keyboard layout for a character key, which macOS allows only on the main thread.
+    #[cfg(target_os = "macos")]
     fn on_main<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.app
@@ -217,7 +225,10 @@ impl Machine for Local {
                     if !live() {
                         return Err(STOPPED.into());
                     }
+                    #[cfg(target_os = "macos")]
                     self.on_main(move || input::press(&keys))??;
+                    #[cfg(not(target_os = "macos"))]
+                    input::press(&keys)?;
                 }
                 done("Pressed.")
             }

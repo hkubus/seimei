@@ -1,7 +1,21 @@
-//! Screens and windows: capture with xcap, the size of a full screenshot and the mapping to input coordinates.
+//! Screens and windows: native niri/Wayland capture and IPC on Linux when running under niri, with xcap elsewhere and as fallback.
 
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::io::Cursor;
+#[cfg(target_os = "linux")]
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixStream;
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -83,7 +97,27 @@ pub fn region(img: (u32, u32), native: (u32, u32), r: [f64; 4]) -> Result<(u32, 
 }
 
 pub fn wayland() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some()
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+fn is_niri_env(niri_socket: Option<&str>, xdg_desktop: Option<&str>) -> bool {
+    if niri_socket.is_some_and(|s| !s.trim().is_empty()) {
+        return true;
+    }
+    xdg_desktop.is_some_and(|d| d.to_ascii_lowercase().split(':').any(|p| p.trim() == "niri"))
+}
+
+pub fn niri() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let sock = std::env::var("NIRI_SOCKET").ok();
+        let desk = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        is_niri_env(sock.as_deref(), desk.as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 fn hint(e: impl Display) -> String {
@@ -91,6 +125,8 @@ fn hint(e: impl Display) -> String {
         format!(
             "Screen capture failed: {e}. Allow meimei in System Settings > Privacy & Security > Screen Recording, then open it again."
         )
+    } else if niri() {
+        format!("Screen capture failed: {e}. Under niri, install grim or check that niri msg can reach NIRI_SOCKET.")
     } else if wayland() {
         format!("Screen capture failed: {e}. On Wayland, capture depends on the compositor and its screenshot portal.")
     } else {
@@ -112,12 +148,20 @@ fn may_record() -> Result<(), String> {
     Err(hint("meimei may not record the screen"))
 }
 
+enum ScreenSource {
+    Xcap(Monitor),
+    #[cfg(target_os = "linux")]
+    Niri,
+}
+
 pub struct Screen {
-    /// 1 for the first screen xcap lists.
+    /// 1 for the first screen listed.
     pub id: usize,
+    pub name: String,
+    pub primary: bool,
     pub os: Rect,
     native: (u32, u32),
-    monitor: Monitor,
+    source: ScreenSource,
 }
 
 impl Screen {
@@ -127,7 +171,7 @@ impl Screen {
     }
 }
 
-pub fn screens() -> Result<Vec<Screen>, String> {
+fn xcap_screens() -> Result<Vec<Screen>, String> {
     let mut out = vec![];
     for (i, monitor) in Monitor::all().map_err(hint)?.into_iter().enumerate() {
         let bounds = (
@@ -137,12 +181,24 @@ pub fn screens() -> Result<Vec<Screen>, String> {
             monitor.height().map_err(hint)?,
         );
         let (os, native) = place(std::env::consts::OS, bounds, monitor.scale_factor().unwrap_or(1.0));
-        out.push(Screen { id: i + 1, os, native, monitor });
+        let name = monitor.name().unwrap_or_default();
+        let primary = monitor.is_primary().unwrap_or(false);
+        out.push(Screen { id: i + 1, name, primary, os, native, source: ScreenSource::Xcap(monitor) });
     }
     if out.is_empty() {
         return Err(hint("no screen found"));
     }
     Ok(out)
+}
+
+pub fn screens() -> Result<Vec<Screen>, String> {
+    #[cfg(target_os = "linux")]
+    if niri()
+        && let Ok(list) = niri_screens()
+    {
+        return Ok(list);
+    }
+    xcap_screens()
 }
 
 /// The screen with that id, or the primary one.
@@ -152,7 +208,7 @@ pub fn pick(screens: &[Screen], id: Option<i64>) -> Result<&Screen, String> {
             let ids: Vec<String> = screens.iter().map(|s| s.id.to_string()).collect();
             format!("No screen {id}: the screens are {}.", ids.join(", "))
         }),
-        None => Ok(screens.iter().find(|s| s.monitor.is_primary().unwrap_or(false)).unwrap_or(&screens[0])),
+        None => Ok(screens.iter().find(|s| s.primary).unwrap_or(&screens[0])),
     }
 }
 
@@ -162,9 +218,7 @@ pub fn about() -> Value {
     let mut out = vec![];
     for s in &screens {
         let (width, height) = s.shot_size();
-        let name = s.monitor.name().unwrap_or_default();
-        let primary = s.monitor.is_primary().unwrap_or(false);
-        out.push(json!({"id": s.id, "name": name, "primary": primary, "width": width, "height": height}));
+        out.push(json!({"id": s.id, "name": s.name, "primary": s.primary, "width": width, "height": height}));
     }
     json!(out)
 }
@@ -212,6 +266,12 @@ pub fn shot(args: &Value) -> Result<Value, String> {
     may_record()?;
     let screens = screens()?;
     if let Some(id) = args["window"].as_u64() {
+        #[cfg(target_os = "linux")]
+        if niri()
+            && let Ok(res) = niri_shot_window(id, &screens)
+        {
+            return Ok(res);
+        }
         let window = Window::all().map_err(hint)?.into_iter().find(|w| w.id().is_ok_and(|i| i as u64 == id));
         let window = window.ok_or_else(|| format!("No window {id}: list them with windows."))?;
         let img = window.capture_image().map_err(hint)?;
@@ -220,7 +280,14 @@ pub fn shot(args: &Value) -> Result<Value, String> {
         return Ok(result(&data, mime, img.dimensions(), on));
     }
     let screen = pick(&screens, args["screen"].as_i64())?;
-    let raw = screen.monitor.capture_image().map_err(hint)?;
+    let raw = match &screen.source {
+        ScreenSource::Xcap(monitor) => monitor.capture_image().map_err(hint)?,
+        #[cfg(target_os = "linux")]
+        ScreenSource::Niri => match niri_capture_output(&screen.name, screens.len() > 1) {
+            Ok(img) => img,
+            Err(niri_err) => xcap_capture_fallback(&screen.name, screen.id).map_err(|_| hint(niri_err))?,
+        },
+    };
     let full = screen.shot_size();
     if let Some(r) = args["region"].as_array() {
         let r: Vec<f64> = r.iter().filter_map(Value::as_f64).collect();
@@ -253,6 +320,12 @@ fn screen_of(screens: &[Screen], r: Rect) -> &Screen {
 
 /// The windows op; minimized windows have screen 0 and no bounds.
 pub fn windows() -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    if niri()
+        && let Ok(list) = niri_windows()
+    {
+        return Ok(list);
+    }
     let screens = screens()?;
     let mut out = vec![];
     for w in Window::all().map_err(hint)? {
@@ -273,6 +346,259 @@ pub fn windows() -> Result<Value, String> {
         }));
     }
     Ok(json!(out))
+}
+
+#[cfg(target_os = "linux")]
+static SHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+fn niri_socket() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("NIRI_SOCKET")
+        && !raw.trim().is_empty()
+    {
+        let p = PathBuf::from(raw);
+        if UnixStream::connect(&p).is_ok() {
+            return Some(p);
+        }
+    }
+    let run = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|r| !r.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(run)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("niri.") && n.ends_with(".sock")))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|(_, p)| p).find(|p| UnixStream::connect(p).is_ok())
+}
+
+#[cfg(target_os = "linux")]
+fn niri_wayland_display(sock: &Path) -> Option<String> {
+    let name = sock.file_name()?.to_str()?;
+    let rest = name.strip_prefix("niri.")?.strip_suffix(".sock")?;
+    let (display, _) = rest.rsplit_once('.')?;
+    display.starts_with("wayland-").then(|| display.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn niri_env() -> Result<Vec<(String, String)>, String> {
+    let sock = niri_socket().ok_or("niri socket is not listening")?;
+    let mut env = vec![("NIRI_SOCKET".to_string(), sock.display().to_string())];
+    if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+        && let Some(wl) = niri_wayland_display(&sock)
+    {
+        env.push(("WAYLAND_DISPLAY".into(), wl));
+    }
+    Ok(env)
+}
+
+#[cfg(target_os = "linux")]
+fn niri_ipc(request: &str) -> Result<Value, String> {
+    let sock = niri_socket().ok_or("niri socket is not listening")?;
+    let mut s = UnixStream::connect(sock).map_err(|e| format!("niri IPC: {e}"))?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    s.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    s.write_all(format!("{}\n", json!(request)).as_bytes()).map_err(|e| format!("niri IPC: {e}"))?;
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).map_err(|e| format!("niri IPC: {e}"))?;
+    let reply: Value = serde_json::from_str(&line).map_err(|e| format!("niri IPC: {e}"))?;
+    if let Some(e) = reply.get("Err") {
+        return Err(e.as_str().map(String::from).unwrap_or_else(|| e.to_string()));
+    }
+    let ok = reply["Ok"].clone();
+    Ok(match ok.get(request) {
+        Some(v) if ok.is_object() => v.clone(),
+        _ => ok,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn niri_outputs_to_screens(outputs: &Value, focused_output: Option<&str>) -> Vec<Screen> {
+    let Some(map) = outputs.as_object() else { return vec![] };
+    let mut raw = vec![];
+    for (name, info) in map {
+        let Some(logical) = info.get("logical").and_then(Value::as_object) else { continue };
+        let Some(w) = logical.get("width").and_then(Value::as_f64).filter(|&v| v > 0.0) else { continue };
+        let Some(h) = logical.get("height").and_then(Value::as_f64).filter(|&v| v > 0.0) else { continue };
+        let x = logical.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+        let y = logical.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+        let scale = logical.get("scale").and_then(Value::as_f64).filter(|&s| s > 0.0).unwrap_or(1.0);
+        raw.push((name.clone(), x, y, w, h, scale));
+    }
+    raw.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)).then_with(|| a.0.cmp(&b.0)));
+    let primary_name = focused_output
+        .filter(|f| raw.iter().any(|r| r.0 == *f))
+        .map(String::from)
+        .or_else(|| raw.iter().find(|r| r.1 == 0.0 && r.2 == 0.0).map(|r| r.0.clone()))
+        .or_else(|| raw.first().map(|r| r.0.clone()));
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, (name, x, y, w, h, scale))| {
+            let primary = primary_name.as_deref() == Some(name.as_str());
+            let native = ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32);
+            Screen { id: i + 1, name, primary, os: Rect { x, y, w, h }, native, source: ScreenSource::Niri }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn niri_screens() -> Result<Vec<Screen>, String> {
+    let outputs = niri_ipc("Outputs")?;
+    let focused = niri_ipc("FocusedOutput").ok().and_then(|v| v.get("name").and_then(Value::as_str).map(String::from));
+    let out = niri_outputs_to_screens(&outputs, focused.as_deref());
+    if out.is_empty() {
+        return Err("no niri outputs found".into());
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn niri_windows_to_json(windows: &Value, workspaces: &Value, screens: &[Screen]) -> Value {
+    let ws_output: HashMap<i64, &str> = workspaces
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|ws| Some((ws.get("id")?.as_i64()?, ws.get("output")?.as_str()?)))
+        .collect();
+    let mut out = vec![];
+    for w in windows.as_array().into_iter().flatten() {
+        let Some(id) = w.get("id").and_then(Value::as_i64) else { continue };
+        let app = w.get("app_id").and_then(Value::as_str).unwrap_or_default();
+        let title = w.get("title").and_then(Value::as_str).unwrap_or_default();
+        let focused = w.get("is_focused") == Some(&Value::Bool(true));
+        let output = w.get("workspace_id").and_then(Value::as_i64).and_then(|wid| ws_output.get(&wid).copied());
+        let screen = output.and_then(|name| screens.iter().find(|s| s.name == name)).or_else(|| screens.first());
+        let (screen_id, [x, y, width, height]) = match screen {
+            Some(s) => {
+                let layout = &w["layout"];
+                let pair = |v: &Value| -> Option<(f64, f64)> {
+                    let a = v.as_array()?;
+                    Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+                };
+                let (ww, wh) =
+                    pair(&layout["window_size"]).or_else(|| pair(&layout["tile_size"])).unwrap_or((0.0, 0.0));
+                let (wx, wy) = pair(&layout["tile_pos_in_workspace_view"]).unwrap_or((0.0, 0.0));
+                let rect = Rect { x: s.os.x + wx, y: s.os.y + wy, w: ww, h: wh };
+                (s.id, to_shot(s.os, s.shot_size(), rect))
+            }
+            None => (0, [0; 4]),
+        };
+        out.push(json!({
+            "id": id, "app": app, "title": title, "focused": focused, "minimized": false,
+            "screen": screen_id, "x": x, "y": y, "width": width, "height": height,
+        }));
+    }
+    json!(out)
+}
+
+#[cfg(target_os = "linux")]
+fn niri_windows() -> Result<Value, String> {
+    let screens = niri_screens()?;
+    let windows = niri_ipc("Windows")?;
+    let workspaces = niri_ipc("Workspaces")?;
+    Ok(niri_windows_to_json(&windows, &workspaces, &screens))
+}
+
+#[cfg(target_os = "linux")]
+fn png_complete(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
+    if len < 8 || f.seek(SeekFrom::End(-8)).is_err() {
+        return false;
+    }
+    let mut tail = [0u8; 8];
+    f.read_exact(&mut tail).is_ok() && &tail == b"IEND\xaeB`\x82"
+}
+
+#[cfg(target_os = "linux")]
+fn niri_action(args: &[&str], env: &[(String, String)]) -> Result<(), String> {
+    let mut cmd = Command::new("niri");
+    cmd.arg("msg").arg("action").args(args).envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null());
+    let out = cmd.output().map_err(|e| format!("niri msg: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { format!("niri action {} failed", args[0]) } else { err });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn niri_shot_file(args: &[&str], env: &[(String, String)]) -> Result<RgbaImage, String> {
+    let seq = SHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("seimei-desktop-shot-{}-{seq}.png", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let p = path.display().to_string();
+    let mut argv: Vec<&str> = args.to_vec();
+    argv.extend(["--write-to-disk", "true", "--path", &p]);
+    let res = (|| {
+        niri_action(&argv, env)?;
+        for _ in 0..60 {
+            if path.metadata().is_ok_and(|m| m.len() > 0) && png_complete(&path) {
+                let bytes = std::fs::read(&path).map_err(|e| format!("read screenshot: {e}"))?;
+                return image::load_from_memory(&bytes).map(|img| img.to_rgba8()).map_err(|e| e.to_string());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err("niri did not write the screenshot in time".into())
+    })();
+    let _ = std::fs::remove_file(&path);
+    res
+}
+
+#[cfg(target_os = "linux")]
+fn niri_capture_output(output_name: &str, multi_output: bool) -> Result<RgbaImage, String> {
+    let env = niri_env()?;
+    let grim = Command::new("grim")
+        .args(["-o", output_name, "-t", "png", "-"])
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .output();
+    if let Ok(out) = grim
+        && out.status.success()
+        && !out.stdout.is_empty()
+        && let Ok(img) = image::load_from_memory(&out.stdout)
+    {
+        return Ok(img.to_rgba8());
+    }
+    if multi_output {
+        let _ = niri_action(&["focus-monitor", output_name], &env);
+    }
+    niri_shot_file(&["screenshot-screen"], &env)
+}
+
+#[cfg(target_os = "linux")]
+fn niri_shot_window(wid: u64, screens: &[Screen]) -> Result<Value, String> {
+    let env = niri_env()?;
+    let id_str = wid.to_string();
+    let img = niri_shot_file(&["screenshot-window", "--id", &id_str], &env)?;
+    let (data, mime) = compact(&img, &[80])?;
+    let on = (|| -> Option<usize> {
+        let wins = niri_ipc("Windows").ok()?;
+        let ws = niri_ipc("Workspaces").ok()?;
+        let w = wins.as_array()?.iter().find(|w| w["id"].as_u64() == Some(wid))?;
+        let wsid = w["workspace_id"].as_i64()?;
+        let output = ws.as_array()?.iter().find(|s| s["id"].as_i64() == Some(wsid))?["output"].as_str()?;
+        screens.iter().find(|s| s.name == output).map(|s| s.id)
+    })()
+    .unwrap_or(0);
+    Ok(result(&data, mime, img.dimensions(), on))
+}
+
+#[cfg(target_os = "linux")]
+fn xcap_capture_fallback(name: &str, id: usize) -> Result<RgbaImage, String> {
+    let mons = Monitor::all().map_err(|e| e.to_string())?;
+    let mon = mons
+        .iter()
+        .find(|m| m.name().ok().as_deref() == Some(name))
+        .or_else(|| mons.get(id.saturating_sub(1)))
+        .or_else(|| mons.first())
+        .ok_or("no xcap monitor")?;
+    mon.capture_image().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -340,5 +666,58 @@ mod tests {
         let (data, mime) = compact(&img, &[90, 75]).unwrap();
         assert_eq!((mime, &data[1..4]), ("image/png", &b"PNG"[..]));
         assert_eq!(&jpeg(&img, 80).unwrap()[..2], &[0xff, 0xd8]);
+    }
+
+    #[test]
+    fn detects_niri_env() {
+        assert!(is_niri_env(Some("/run/user/1000/niri.wayland-1.42.sock"), None));
+        assert!(is_niri_env(None, Some("niri")));
+        assert!(is_niri_env(None, Some("GNOME:Niri")));
+        assert!(!is_niri_env(Some("  "), Some("sway")));
+        assert!(!is_niri_env(None, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_niri_outputs_and_windows() {
+        let outputs = json!({
+            "DP-1": {"logical": {"x": 1600, "y": 0, "width": 2560, "height": 1440, "scale": 1.0}},
+            "eDP-1": {"logical": {"x": 0, "y": 0, "width": 1600, "height": 1000, "scale": 1.5}},
+            "HDMI-1": {"logical": null}
+        });
+        let list = niri_outputs_to_screens(&outputs, Some("DP-1"));
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].id, list[0].name.as_str(), list[0].primary), (1, "eDP-1", false));
+        assert_eq!(list[0].os, Rect { x: 0.0, y: 0.0, w: 1600.0, h: 1000.0 });
+        assert_eq!(list[0].shot_size(), (1568, 980));
+        assert_eq!((list[1].id, list[1].name.as_str(), list[1].primary), (2, "DP-1", true));
+        assert_eq!(list[1].shot_size(), (1568, 882));
+
+        let workspaces = json!([
+            {"id": 10, "output": "eDP-1", "is_active": true},
+            {"id": 20, "output": "DP-1", "is_active": true}
+        ]);
+        let wins = json!([
+            {
+                "id": 7,
+                "app_id": "firefox",
+                "title": "Docs",
+                "workspace_id": 10,
+                "is_focused": true,
+                "layout": {"window_size": [800, 1000], "tile_pos_in_workspace_view": [100, 0]}
+            }
+        ]);
+        let mapped = niri_windows_to_json(&wins, &workspaces, &list);
+        assert_eq!(
+            mapped,
+            json!([{
+                "id": 7, "app": "firefox", "title": "Docs", "focused": true, "minimized": false,
+                "screen": 1, "x": 98, "y": 0, "width": 784, "height": 980
+            }])
+        );
+        assert_eq!(
+            niri_wayland_display(Path::new("/run/user/1000/niri.wayland-1.999.sock")).as_deref(),
+            Some("wayland-1")
+        );
     }
 }

@@ -138,19 +138,37 @@ The computer plugin lets the agent see and drive the user's other computers thro
 
 Its tools:
 
-- `computer` lists the connected computers: OS, app version, the app's switches and the screens with their sizes.
+- `computer` lists the connected computers (OS, app version, the app's switches and the screens with their sizes) plus any offline computers configured under `[plugins.computer.machines.<name>]` with their `wol` and `unlock` status.
 - `screenshot` takes a screen, a window or a region. By default it saves the image to `shots/` in seimei's state folder and returns the path. With `show: true` it shows the image in the chat and returns the image itself instead.
 - `click`, `drag`, `scroll`, `type_text` and `press_keys` drive the mouse and the keyboard. Key names are the desktop plugin's, plus `cmd` for super, `option` for alt, `plus` and f13 to f24. On macOS there is no `insert`, `menu`, `print` or f21 to f24.
 - `windows` lists the windows, with their bounds in screenshot pixels.
 - `clipboard_read` and `clipboard_write` read and set the clipboard's text.
 - `open_url` opens an http or https link in the computer's default browser. It refuses any other scheme.
 - `run` runs a shell command, with a timeout of 1 to 600 seconds, 60 by default. Its result is the exit code, stdout and stderr, cut to 30000 characters.
+- `wake` sends a Wake-on-LAN UDP magic packet to a configured machine. With `wait_seconds` (1 to 180), it polls until the desktop app reconnects or SSH responds.
+- `unlock` runs the machine's configured `unlock_cmd` over SSH. With `wait_seconds` (1 to 180), it waits for SSH to become reachable first.
 
 Every tool takes `machine`, the name the computer was paired with. It is needed only when more than one computer is connected. Give each computer its own name: a name that two connected computers share is refused.
 
 Click coordinates are pixels of the newest full screenshot of that screen, which is at most 1568 pixels on its long edge. The app maps them to the screen's own units. A window or region screenshot is at full resolution, so its pixels are not click coordinates.
 
-`run` raises a card every time, with its folder and then the whole command. A command longer than a card shows, 6000 characters, is refused. `clipboard_read` raises one too, because the clipboard may hold a password. The other tools raise none, and the app's switches decide what they may do.
+`run` raises a card every time, with its folder and then the whole command. A command longer than a card shows, 6000 characters, is refused. `clipboard_read` raises one too, because the clipboard may hold a password. The other tools raise none: `wake` and `unlock` act only on user-configured machines and run only the static `unlock_cmd` from config, and the app's switches decide what the rest may do.
+
+To wake sleeping computers or unlock them over SSH, configure each machine under `[plugins.computer.machines.<name>]` using the same name it was paired with:
+
+```toml
+[plugins.computer.machines.workstation]
+mac = "AA:BB:CC:DD:EE:FF"
+# broadcast = "255.255.255.255"
+# wol_port = 9
+ssh_host = "192.168.1.50"
+ssh_user = "alice"
+# ssh_port = 22
+# ssh_identity = "~/.ssh/id_ed25519"
+# unlock_cmd = "loginctl unlock-sessions"
+```
+
+`mac` accepts `:` or `-` separators. `ssh_identity` expands a leading `~`. `unlock` runs `ssh` in batch mode with `ConnectTimeout=5` and `StrictHostKeyChecking=accept-new`, so set up key-based SSH login for that host.
 
 The app's tray menu holds its switches, and the app enforces them whatever seimei sends:
 
@@ -172,7 +190,7 @@ Each OS needs its own permissions:
 
 - **macOS:** the app needs Screen Recording and Accessibility, in System Settings, Privacy & Security. Without them, screenshots or input fail with an error that names the missing one.
 - **Windows:** input does not reach windows that run as administrator.
-- **Linux:** X11 works. On Wayland, capture depends on the compositor and its screenshot portal, input reaches only apps on XWayland, and the stop key works only while an XWayland window has focus.
+- **Linux:** X11 works out of the box. On Wayland, input uses `/dev/uinput` so pointer and keyboard actions reach native Wayland windows too; grant access with the udev rule in [Typing and the pointer](#typing-and-the-pointer) (install `wtype` if you need non-ASCII typing). Under niri, screen and window listing use niri's IPC socket, and screenshots use `grim` or `niri msg action screenshot-screen` / `screenshot-window` without portal popups, falling back to `xcap` elsewhere. The global stop shortcut still depends on the compositor.
 
 ### The watch
 

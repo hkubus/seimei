@@ -4,17 +4,22 @@
 //!
 //! Frames are JSON text: {"id", "op", "args"} to the app and {"id", "ok", "result" | "error"} back, {"event": "halt"} out and {"event": "stop"} in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use seimei_core::approvals::DETAIL;
 use seimei_core::files::{Files, sniff};
+use seimei_core::paths::expand;
 use seimei_core::plugins::{Builtin, Factory, Fut, Host, Peer, Session, int, shot_file, strip};
 use seimei_core::tools::text;
 use seimei_core::util::{as_text, b64, b64_decode, chars, flag, now};
@@ -27,6 +32,16 @@ pub const NONE: &str =
 const INPUT: [&str; 8] = ["click", "drag", "scroll", "type_text", "press_keys", "clipboard_write", "open_url", "run"];
 /// run's text is cut to this many characters.
 const RUN_MAX: usize = 30000;
+/// Maximum seconds wake or unlock may wait for a machine to come online.
+const WAIT_MAX: i64 = 180;
+/// Default broadcast address and port for Wake-on-LAN magic packets.
+const DEFAULT_BROADCAST: IpAddr = IpAddr::V4(Ipv4Addr::BROADCAST);
+const DEFAULT_WOL_PORT: u16 = 9;
+/// Default SSH port and unlock command for [plugins.computer.machines.<name>].
+const DEFAULT_SSH_PORT: u16 = 22;
+const DEFAULT_UNLOCK_CMD: &str = "loginctl unlock-sessions";
+/// Timeout for the SSH unlock command itself.
+const SSH_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const PLUGIN: Factory = Factory {
     name: "computer",
@@ -38,8 +53,194 @@ pub const PLUGIN: Factory = Factory {
     prompt: include_str!("../prompt.md"),
     spec: include_str!("../tools.json"),
     hosted: true,
-    make: |_, state| Ok(Arc::new(Computer::new(state))),
+    make: |cfg, state| Ok(Arc::new(Computer::from_config(cfg, state)?)),
 };
+
+/// Static per-machine settings from [plugins.computer.machines.<name>] for Wake-on-LAN and SSH unlock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineConfig {
+    pub name: String,
+    pub mac: Option<[u8; 6]>,
+    pub broadcast: IpAddr,
+    pub wol_port: u16,
+    pub ssh_host: Option<String>,
+    pub ssh_user: Option<String>,
+    pub ssh_port: u16,
+    pub ssh_identity: Option<PathBuf>,
+    pub unlock_cmd: String,
+}
+
+impl MachineConfig {
+    pub fn has_wol(&self) -> bool {
+        self.mac.is_some()
+    }
+
+    pub fn has_unlock(&self) -> bool {
+        self.ssh_host.is_some()
+    }
+}
+
+/// Parses a MAC address separated by `:` or `-` (six two-digit hex octets).
+pub fn parse_mac(text: &str) -> Result<[u8; 6], String> {
+    let s = text.trim();
+    let sep = if s.contains(':') && !s.contains('-') {
+        ':'
+    } else if s.contains('-') && !s.contains(':') {
+        '-'
+    } else {
+        return Err(format!("invalid MAC address {text:?}: expected six hex octets separated by ':' or '-'"));
+    };
+    let parts: Vec<&str> = s.split(sep).collect();
+    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(format!("invalid MAC address {text:?}: expected six hex octets separated by ':' or '-'"));
+    }
+    let mut out = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        out[i] = u8::from_str_radix(p, 16)
+            .map_err(|_| format!("invalid MAC address {text:?}: expected six hex octets separated by ':' or '-'"))?;
+    }
+    Ok(out)
+}
+
+/// Builds a 102-byte Wake-on-LAN magic packet: six 0xFF bytes followed by 16 copies of the MAC address.
+pub fn magic_packet(mac: [u8; 6]) -> [u8; 102] {
+    let mut pkt = [0u8; 102];
+    pkt[..6].fill(0xff);
+    for i in 0..16 {
+        let start = 6 + i * 6;
+        pkt[start..start + 6].copy_from_slice(&mac);
+    }
+    pkt
+}
+
+/// Parses an optional port field (1..=65535) from a machine config table.
+fn parse_port(tbl: &toml::Table, machine: &str, key: &str, default: u16) -> Result<u16, String> {
+    let Some(val) = tbl.get(key) else { return Ok(default) };
+    let n =
+        val.as_integer().ok_or_else(|| format!("[plugins.computer.machines.{machine}] {key} must be an integer"))?;
+    if !(1..=65535).contains(&n) {
+        return Err(format!("[plugins.computer.machines.{machine}] {key} must be between 1 and 65535"));
+    }
+    Ok(n as u16)
+}
+
+/// Parses an optional non-empty string field from a machine config table.
+fn parse_opt_str(tbl: &toml::Table, machine: &str, key: &str) -> Result<Option<String>, String> {
+    let Some(val) = tbl.get(key) else { return Ok(None) };
+    let s = val.as_str().ok_or_else(|| format!("[plugins.computer.machines.{machine}] {key} must be a string"))?.trim();
+    if s.is_empty() { Ok(None) } else { Ok(Some(s.to_string())) }
+}
+
+/// Rejects tokens that could smuggle SSH options or control characters.
+fn check_ssh_token(machine: &str, key: &str, value: &str) -> Result<(), String> {
+    if value.starts_with('-') || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "[plugins.computer.machines.{machine}] {key} must not start with '-' or contain whitespace"
+        ));
+    }
+    Ok(())
+}
+
+/// Parses `[plugins.computer.machines.<name>]` entries from `[plugins.computer]`.
+pub fn parse_machines(cfg: &toml::Table) -> Result<Vec<MachineConfig>, String> {
+    let Some(raw) = cfg.get("machines") else { return Ok(vec![]) };
+    let tbl = raw.as_table().ok_or("[plugins.computer.machines] must be a table")?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(tbl.len());
+    for (name, val) in tbl {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("[plugins.computer.machines] machine name cannot be empty".into());
+        }
+        let low = trimmed.to_lowercase();
+        if !seen.insert(low) {
+            return Err(format!("[plugins.computer.machines] duplicate machine name {trimmed:?}"));
+        }
+        let m = val.as_table().ok_or_else(|| format!("[plugins.computer.machines.{trimmed}] must be a table"))?;
+        let mac = match parse_opt_str(m, trimmed, "mac")? {
+            Some(s) => Some(parse_mac(&s).map_err(|e| format!("[plugins.computer.machines.{trimmed}] {e}"))?),
+            None => None,
+        };
+        let broadcast = match parse_opt_str(m, trimmed, "broadcast")? {
+            Some(s) => s.parse::<IpAddr>().map_err(|_| {
+                format!("[plugins.computer.machines.{trimmed}] broadcast {s:?} is not a valid IP address")
+            })?,
+            None => DEFAULT_BROADCAST,
+        };
+        let wol_port = parse_port(m, trimmed, "wol_port", DEFAULT_WOL_PORT)?;
+        let ssh_host = parse_opt_str(m, trimmed, "ssh_host")?;
+        if let Some(h) = &ssh_host {
+            check_ssh_token(trimmed, "ssh_host", h)?;
+        }
+        let ssh_user = parse_opt_str(m, trimmed, "ssh_user")?;
+        if let Some(u) = &ssh_user {
+            check_ssh_token(trimmed, "ssh_user", u)?;
+        }
+        let ssh_port = parse_port(m, trimmed, "ssh_port", DEFAULT_SSH_PORT)?;
+        let ssh_identity = parse_opt_str(m, trimmed, "ssh_identity")?.map(|s| PathBuf::from(expand(&s)));
+        let unlock_cmd = match m.get("unlock_cmd") {
+            None => DEFAULT_UNLOCK_CMD.to_string(),
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("[plugins.computer.machines.{trimmed}] unlock_cmd must be a string"))?
+                    .trim();
+                if s.is_empty() {
+                    return Err(format!("[plugins.computer.machines.{trimmed}] unlock_cmd cannot be empty"));
+                }
+                s.to_string()
+            }
+        };
+        out.push(MachineConfig {
+            name: trimmed.to_string(),
+            mac,
+            broadcast,
+            wol_port,
+            ssh_host,
+            ssh_user,
+            ssh_port,
+            ssh_identity,
+            unlock_cmd,
+        });
+    }
+    out.sort_by_key(|a| a.name.to_lowercase());
+    Ok(out)
+}
+
+/// Builds the argument vector passed to `ssh` for unlocking a configured machine.
+pub fn ssh_args(cfg: &MachineConfig) -> Result<Vec<String>, String> {
+    let host = cfg.ssh_host.as_deref().ok_or_else(|| {
+        format!("No ssh_host is configured for {} in [plugins.computer.machines.{}].", cfg.name, cfg.name)
+    })?;
+    let dest = match &cfg.ssh_user {
+        Some(user) => format!("{user}@{host}"),
+        None => host.to_string(),
+    };
+    let mut args = vec![
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=5".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+        "-p".into(),
+        cfg.ssh_port.to_string(),
+    ];
+    if let Some(id) = &cfg.ssh_identity {
+        args.push("-i".into());
+        args.push(id.display().to_string());
+    }
+    args.push("--".into());
+    args.push(dest);
+    args.push(cfg.unlock_cmd.clone());
+    Ok(args)
+}
+
+/// One configured machine that is currently offline, for the computer tool's list.
+pub fn offline_text(cfg: &MachineConfig) -> String {
+    let on = |b: bool| if b { "on" } else { "off" };
+    format!("{}: offline, wol {}, unlock {}", cfg.name, on(cfg.has_wol()), on(cfg.has_unlock()))
+}
 
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
 
@@ -64,6 +265,8 @@ pub struct Computer {
     host: OnceLock<Arc<Host>>,
     /// By device id: a newer connection of a device replaces its older one.
     machines: Mutex<HashMap<String, Machine>>,
+    /// Optional configured machines from [plugins.computer.machines.<name>].
+    configured: Vec<MachineConfig>,
     conns: AtomicU64,
     ids: AtomicU64,
     /// The stop key: the input tools refuse until then.
@@ -231,10 +434,17 @@ impl Computer {
             state: state.into(),
             host: OnceLock::new(),
             machines: Mutex::default(),
+            configured: vec![],
             conns: AtomicU64::new(0),
             ids: AtomicU64::new(0),
             halted_until: Mutex::new(0.0),
         }
+    }
+
+    /// The plugin built from `[plugins.computer]` config and seimei's state folder.
+    pub fn from_config(cfg: &toml::Table, state: &Path) -> Result<Computer, String> {
+        let configured = parse_machines(cfg)?;
+        Ok(Computer { configured, ..Computer::new(state) })
     }
 
     /// A computer's app connected. It replaces an older connection of the same device, whose calls then fail.
@@ -426,24 +636,187 @@ impl Computer {
                 said(self.ask(&self.pick(a)?, "open_url", 15, json!({"url": url})).await?)
             }
             "run" => self.run(a, session).await,
+            "wake" => ok(self.wake(a).await?),
+            "unlock" => ok(self.unlock(a).await?),
             _ => Err(format!("no such tool: {tool}")),
         }
     }
 
-    /// The computer tool's text: each connected computer as its app describes itself.
+    /// Whether a computer with this name (case-insensitive) currently has a desktop app connected.
+    fn is_connected(&self, name: &str) -> bool {
+        let want = name.to_lowercase();
+        self.machines.lock().unwrap().values().any(|m| m.name.to_lowercase() == want)
+    }
+
+    /// Finds a configured machine by name (case-insensitive).
+    fn find_configured(&self, name: &str) -> Result<&MachineConfig, String> {
+        let want = name.to_lowercase();
+        if let Some(cfg) = self.configured.iter().find(|c| c.name.to_lowercase() == want) {
+            return Ok(cfg);
+        }
+        if self.configured.is_empty() {
+            return Err(format!("No computer named {name} is configured under [plugins.computer.machines.<name>]."));
+        }
+        let known = self.configured.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ");
+        Err(format!("No computer named {name} is configured; configured: {known}."))
+    }
+
+    /// The computer tool's text: each connected computer as its app describes itself, plus offline configured ones.
     async fn list(&self, a: &Value) -> Result<String, String> {
-        let targets = if strip(&as_text(&a["machine"])).is_empty() { self.all() } else { vec![self.pick(a)?] };
-        if targets.is_empty() {
+        let want = strip(&as_text(&a["machine"])).to_lowercase();
+        let connected = self.all();
+        if !want.is_empty() {
+            let mut found: Vec<Target> = connected
+                .iter()
+                .filter(|t| t.name.to_lowercase() == want)
+                .map(|t| Target { device: t.device.clone(), name: t.name.clone() })
+                .collect();
+            if found.len() > 1 {
+                return Err(format!(
+                    "Several computers are named {}: unpair one in its seimei tray menu and pair it again under another name.",
+                    found[0].name
+                ));
+            }
+            if let Some(t) = found.pop() {
+                return Ok(match self.ask(&t, "about", 10, json!({})).await {
+                    Ok(r) => about_text(&t.name, &r),
+                    Err(e) => format!("{}: {e}", t.name),
+                });
+            }
+            if let Some(cfg) = self.configured.iter().find(|c| c.name.to_lowercase() == want) {
+                return Ok(offline_text(cfg));
+            }
+            if connected.is_empty() && self.configured.is_empty() {
+                return Err(NONE.into());
+            }
+            let raw = as_text(&a["machine"]);
+            if self.configured.is_empty() {
+                let names = connected.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ");
+                return Err(format!("No computer named {raw} is connected; connected: {names}."));
+            }
+            let mut known: Vec<&str> = connected.iter().map(|t| t.name.as_str()).collect();
+            for cfg in &self.configured {
+                if !known.iter().any(|n| n.eq_ignore_ascii_case(&cfg.name)) {
+                    known.push(&cfg.name);
+                }
+            }
+            known.sort_by_key(|n| n.to_lowercase());
+            return Err(format!("No computer named {raw} is connected or configured; known: {}.", known.join(", ")));
+        }
+        if connected.is_empty() && self.configured.is_empty() {
             return Ok(NONE.into());
         }
-        let mut out = vec![];
-        for t in &targets {
-            match self.ask(t, "about", 10, json!({})).await {
-                Ok(r) => out.push(about_text(&t.name, &r)),
-                Err(e) => out.push(format!("{}: {e}", t.name)),
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut online_names = HashSet::new();
+        for t in &connected {
+            online_names.insert(t.name.to_lowercase());
+            let line = match self.ask(t, "about", 10, json!({})).await {
+                Ok(r) => about_text(&t.name, &r),
+                Err(e) => format!("{}: {e}", t.name),
+            };
+            entries.push((t.name.to_lowercase(), line));
+        }
+        for cfg in &self.configured {
+            let low = cfg.name.to_lowercase();
+            if !online_names.contains(&low) {
+                entries.push((low, offline_text(cfg)));
             }
         }
-        Ok(out.join("\n"))
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(entries.into_iter().map(|(_, s)| s).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// Sends a Wake-on-LAN magic packet to a configured machine, optionally waiting until it comes online.
+    async fn wake(&self, a: &Value) -> Result<String, String> {
+        let name = strip(&string(a, "machine")?).to_string();
+        if name.is_empty() {
+            return Err("machine is missing".into());
+        }
+        let cfg = self.find_configured(&name)?.clone();
+        let mac = cfg.mac.ok_or_else(|| {
+            format!("No MAC address is configured for {} in [plugins.computer.machines.{}].", cfg.name, cfg.name)
+        })?;
+        let wait = if a["wait_seconds"].is_null() { 0 } else { int(&a["wait_seconds"])? }.clamp(0, WAIT_MAX) as u64;
+        send_wol(mac, cfg.broadcast, cfg.wol_port).await?;
+        if wait == 0 {
+            return Ok(format!("Sent Wake-on-LAN packet to {}.", cfg.name));
+        }
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(wait);
+        loop {
+            if self.is_connected(&cfg.name) {
+                return Ok(format!(
+                    "Sent Wake-on-LAN packet to {}; desktop app connected after {}s.",
+                    cfg.name,
+                    start.elapsed().as_secs()
+                ));
+            }
+            if let Some(host) = &cfg.ssh_host {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if !rem.is_zero() && tcp_reachable(host, cfg.ssh_port, rem.min(Duration::from_secs(1))).await {
+                    return Ok(format!(
+                        "Sent Wake-on-LAN packet to {}; SSH is reachable on {}:{} after {}s.",
+                        cfg.name,
+                        host,
+                        cfg.ssh_port,
+                        start.elapsed().as_secs()
+                    ));
+                }
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            tokio::time::sleep(rem.min(Duration::from_millis(500))).await;
+        }
+        if cfg.ssh_host.is_some() {
+            Ok(format!(
+                "Sent Wake-on-LAN packet to {}, but neither the desktop app nor SSH responded within {wait}s.",
+                cfg.name
+            ))
+        } else {
+            Ok(format!("Sent Wake-on-LAN packet to {}, but the desktop app did not connect within {wait}s.", cfg.name))
+        }
+    }
+
+    /// Runs the configured unlock_cmd over SSH on a configured machine, optionally waiting for SSH first.
+    async fn unlock(&self, a: &Value) -> Result<String, String> {
+        let name = strip(&string(a, "machine")?).to_string();
+        if name.is_empty() {
+            return Err("machine is missing".into());
+        }
+        let cfg = self.find_configured(&name)?.clone();
+        let host = cfg.ssh_host.as_deref().ok_or_else(|| {
+            format!("No ssh_host is configured for {} in [plugins.computer.machines.{}].", cfg.name, cfg.name)
+        })?;
+        let wait = if a["wait_seconds"].is_null() { 0 } else { int(&a["wait_seconds"])? }.clamp(0, WAIT_MAX) as u64;
+        if wait > 0 && !wait_for_ssh(host, cfg.ssh_port, Duration::from_secs(wait)).await {
+            return Err(format!("{} SSH ({}:{}) did not respond within {wait}s.", cfg.name, host, cfg.ssh_port));
+        }
+        let args = ssh_args(&cfg)?;
+        let mut cmd = Command::new("ssh");
+        cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let child = cmd.spawn().map_err(|e| format!("ssh: {e}"))?;
+        let out = tokio::time::timeout(SSH_TIMEOUT, child.wait_with_output())
+            .await
+            .map_err(|_| format!("SSH unlock on {} timed out.", cfg.name))?
+            .map_err(|e| format!("ssh: {e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if out.status.success() {
+            return Ok(if stdout.is_empty() {
+                format!("Unlocked {}.", cfg.name)
+            } else {
+                format!("Unlocked {}.\n{stdout}", cfg.name)
+            });
+        }
+        let detail = match (stderr.is_empty(), stdout.is_empty()) {
+            (false, _) => stderr,
+            (true, false) => stdout,
+            (true, true) => "no output".into(),
+        };
+        let code = out.status.code().map_or("signal".into(), |c| format!("exit {c}"));
+        Err(format!("SSH unlock on {} failed ({code}): {detail}", cfg.name))
     }
 
     async fn screenshot(&self, a: &Value) -> Result<Value, String> {
@@ -522,5 +895,45 @@ impl Computer {
         }
         let r = self.ask(&t, "run", timeout as u64 + 15, args).await?;
         Ok(text(&run_text(&r, timeout), false))
+    }
+}
+
+/// Sends a Wake-on-LAN UDP magic packet to `broadcast:port` with SO_BROADCAST enabled.
+async fn send_wol(mac: [u8; 6], broadcast: IpAddr, port: u16) -> Result<(), String> {
+    let bind_addr = match broadcast {
+        IpAddr::V4(_) => "0.0.0.0:0",
+        IpAddr::V6(_) => "[::]:0",
+    };
+    let sock = UdpSocket::bind(bind_addr).await.map_err(|e| format!("Wake-on-LAN socket: {e}"))?;
+    if broadcast.is_ipv4() {
+        sock.set_broadcast(true).map_err(|e| format!("Wake-on-LAN SO_BROADCAST: {e}"))?;
+    }
+    let pkt = magic_packet(mac);
+    let target = SocketAddr::new(broadcast, port);
+    sock.send_to(&pkt, target).await.map_err(|e| format!("Wake-on-LAN send to {target}: {e}"))?;
+    Ok(())
+}
+
+/// Probes whether `host:port` accepts a TCP connection within `timeout`.
+async fn tcp_reachable(host: &str, port: u16, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, TcpStream::connect((host, port))).await.is_ok_and(|r| r.is_ok())
+}
+
+/// Polls `host:port` until a TCP connection succeeds or `wait` elapses.
+async fn wait_for_ssh(host: &str, port: u16, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        if tcp_reachable(host, port, rem.min(Duration::from_secs(2))).await {
+            return true;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        tokio::time::sleep(rem.min(Duration::from_millis(500))).await;
     }
 }

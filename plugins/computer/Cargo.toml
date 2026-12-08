@@ -10,6 +10,7 @@ publish = false
 seimei-core = { path = "../../crates/core" }
 serde_json.workspace = true
 tokio.workspace = true
+toml = "1.1.8"
 
 [dev-dependencies]
 regex = "1.13.1"
