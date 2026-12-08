@@ -10,11 +10,20 @@ final class LiveActivityManager {
         (Bundle.main.bundleIdentifier ?? "com.hisamiowo.seimei") + ".refresh"
     }
 
+    private static let foregroundUpdateInterval: TimeInterval = 1.0
+    private static let backgroundUpdateInterval: TimeInterval = 2.0
+
     private var currentActivity: Activity<SeimeiActivityAttributes>?
     private var coordinator = LiveActivityCoordinator()
     private var userDismissedRun = false
     private var operationTask: Task<Void, Never>?
     private var completionTimerTask: Task<Void, Never>?
+    private var updateDelayTask: Task<Void, Never>?
+    private var pendingUpdate: (
+        activity: Activity<SeimeiActivityAttributes>,
+        content: ActivityContent<SeimeiActivityAttributes.ContentState>
+    )?
+    private var lastExecutedUpdateAt: Date?
     private var pendingOnSettled: (@MainActor () -> Void)?
 
     init() {
@@ -39,7 +48,9 @@ final class LiveActivityManager {
 
     /// Reattaches to an activity that outlived an app relaunch and ends stale extras.
     private func restoreExistingActivities() {
-        let active = Activity<SeimeiActivityAttributes>.activities.filter { $0.activityState == .active }
+        let active = Activity<SeimeiActivityAttributes>.activities.filter {
+            $0.activityState == .active || $0.activityState == .stale
+        }
         guard let first = active.first else { return }
         currentActivity = first
         let effect = coordinator.restore(
@@ -82,13 +93,16 @@ final class LiveActivityManager {
         onSettled: (@MainActor () -> Void)? = nil
     ) {
         let existing = activeActivity()
+        let previousPhase = coordinator.lastSnapshot?.phase
         let hadPendingCompletion = coordinator.hasPendingCompletion
+        let activityIsStale = existing?.activityState == .stale
         let canStart = !userDismissedRun && isForeground && ActivityAuthorizationInfo().areActivitiesEnabled
         let effect = coordinator.sync(
             input: input,
             hasActiveActivity: existing != nil,
             canStartActivity: canStart,
-            allowDeferredDismissal: allowDeferredDismissal
+            allowDeferredDismissal: allowDeferredDismissal,
+            activityIsStale: activityIsStale
         )
 
         if !coordinator.isWorking && !coordinator.hasPendingCompletion {
@@ -109,9 +123,10 @@ final class LiveActivityManager {
 
         case .start(let snapshot):
             cancelCompletionTimer()
+            cancelPendingUpdate()
             pendingOnSettled = nil
             let state = SeimeiActivityAttributes.ContentState(snapshot: snapshot)
-            let staleDate = Date().addingTimeInterval(15 * 60)
+            let staleDate = Date().addingTimeInterval(LiveActivityCoordinator.activeStaleInterval)
             let attributes = SeimeiActivityAttributes(brand: input.brand)
             let content = ActivityContent(state: state, staleDate: staleDate)
             do {
@@ -122,6 +137,7 @@ final class LiveActivityManager {
                     pushType: nil
                 )
                 currentActivity = created
+                lastExecutedUpdateAt = Date()
             } catch {
                 // Live Activities may be disabled or transiently unavailable.
                 coordinator.markStartFailed()
@@ -134,14 +150,14 @@ final class LiveActivityManager {
             }
             guard let existing else { return }
             let state = SeimeiActivityAttributes.ContentState(snapshot: snapshot)
-            let staleDate = Date().addingTimeInterval(15 * 60)
-            enqueue {
-                let content = ActivityContent(state: state, staleDate: staleDate)
-                await existing.update(content)
-            }
+            let staleDate = Date().addingTimeInterval(LiveActivityCoordinator.activeStaleInterval)
+            let content = ActivityContent(state: state, staleDate: staleDate)
+            let urgent = hadPendingCompletion || activityIsStale || previousPhase != snapshot.phase || !allowDeferredDismissal
+            scheduleUpdate(activity: existing, content: content, isForeground: isForeground, urgent: urgent)
 
         case .holdCompletion(let snapshot, let dismissAt, let generation):
             cancelCompletionTimer()
+            cancelPendingUpdate()
             pendingOnSettled = onSettled
             guard let existing else {
                 firePendingOnSettled()
@@ -149,6 +165,7 @@ final class LiveActivityManager {
             }
             let doneState = SeimeiActivityAttributes.ContentState(snapshot: snapshot)
             // Keep the activity active for 10s so the completion state stays visible in Dynamic Island as well as Lock Screen.
+            lastExecutedUpdateAt = Date()
             enqueue {
                 let content = ActivityContent(state: doneState, staleDate: dismissAt)
                 await existing.update(content)
@@ -157,6 +174,7 @@ final class LiveActivityManager {
 
         case .endAfter(let snapshot, let dismissAt):
             cancelCompletionTimer()
+            cancelPendingUpdate()
             pendingOnSettled = nil
             guard let existing else {
                 onSettled?()
@@ -172,6 +190,7 @@ final class LiveActivityManager {
 
         case .endImmediately(let finalSnapshot):
             cancelCompletionTimer()
+            cancelPendingUpdate()
             pendingOnSettled = nil
             guard let existing else {
                 onSettled?()
@@ -191,6 +210,7 @@ final class LiveActivityManager {
     /// Hands off any active 10-second completion hold to ActivityKit's system dismissal policy before app suspension.
     func flushPendingCompletionToSystem() {
         cancelCompletionTimer()
+        cancelPendingUpdate()
         let existing = activeActivity()
         let effect = coordinator.handOffCompletionToSystem()
         let settled = takePendingOnSettled()
@@ -228,6 +248,7 @@ final class LiveActivityManager {
     /// Immediately dismisses any active Live Activity (e.g. on logout or unpair).
     func endImmediately() {
         cancelCompletionTimer()
+        cancelPendingUpdate()
         pendingOnSettled = nil
         coordinator.reset()
         userDismissedRun = false
@@ -254,7 +275,56 @@ final class LiveActivityManager {
     }
 
     func waitForPendingOperations() async {
+        updateDelayTask?.cancel()
+        updateDelayTask = nil
+        flushPendingUpdate()
         _ = await operationTask?.value
+    }
+
+    private func scheduleUpdate(
+        activity: Activity<SeimeiActivityAttributes>,
+        content: ActivityContent<SeimeiActivityAttributes.ContentState>,
+        isForeground: Bool,
+        urgent: Bool
+    ) {
+        pendingUpdate = (activity, content)
+        if urgent {
+            updateDelayTask?.cancel()
+            updateDelayTask = nil
+            flushPendingUpdate()
+            return
+        }
+        let minInterval = isForeground ? Self.foregroundUpdateInterval : Self.backgroundUpdateInterval
+        let elapsed = lastExecutedUpdateAt.map { Date().timeIntervalSince($0) } ?? minInterval
+        let remaining = max(0, minInterval - elapsed)
+        if remaining == 0 {
+            updateDelayTask?.cancel()
+            updateDelayTask = nil
+            flushPendingUpdate()
+            return
+        }
+        guard updateDelayTask == nil else { return }
+        updateDelayTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(remaining))
+            guard let self, !Task.isCancelled else { return }
+            self.updateDelayTask = nil
+            self.flushPendingUpdate()
+        }
+    }
+
+    private func flushPendingUpdate() {
+        guard let next = pendingUpdate else { return }
+        pendingUpdate = nil
+        lastExecutedUpdateAt = Date()
+        enqueue {
+            await next.activity.update(next.content)
+        }
+    }
+
+    private func cancelPendingUpdate() {
+        updateDelayTask?.cancel()
+        updateDelayTask = nil
+        pendingUpdate = nil
     }
 
     private func scheduleCompletionDismissal(
@@ -271,6 +341,7 @@ final class LiveActivityManager {
             let effect = self.coordinator.completionTimerFired(generation: generation)
             guard case .endImmediately(let finalSnapshot) = effect else { return }
             self.completionTimerTask = nil
+            self.cancelPendingUpdate()
             if self.currentActivity?.id == activity.id {
                 self.currentActivity = nil
             }
@@ -303,20 +374,23 @@ final class LiveActivityManager {
     private func activeActivity() -> Activity<SeimeiActivityAttributes>? {
         if let current = currentActivity {
             switch current.activityState {
-            case .active:
+            case .active, .stale:
+                // A stale Live Activity stays alive and returns to .active on the next update.
                 return current
             case .dismissed:
                 if !coordinator.hasPendingCompletion {
                     userDismissedRun = true
                 }
                 currentActivity = nil
-            case .ended, .stale:
+            case .ended:
                 currentActivity = nil
             @unknown default:
                 currentActivity = nil
             }
         }
-        if let found = Activity<SeimeiActivityAttributes>.activities.first(where: { $0.activityState == .active }) {
+        if let found = Activity<SeimeiActivityAttributes>.activities.first(where: {
+            $0.activityState == .active || $0.activityState == .stale
+        }) {
             currentActivity = found
             return found
         }
