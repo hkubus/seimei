@@ -622,79 +622,6 @@ impl EventLog {
         found
     }
 
-    /// Most recent chat-lane non-watch, non-quick assistant reply id since the last user message.
-    pub fn last_active_reply(&self, before_id: Option<i64>) -> Option<i64> {
-        enum Hit {
-            Reply(i64),
-            Stop,
-        }
-        let inspect = |ev: &Value| -> Option<Hit> {
-            let eid = id(ev);
-            if before_id.is_some_and(|b| eid >= b) {
-                return None;
-            }
-            if ev["lane"] == "t"
-                || ev["quick"].as_bool() == Some(true)
-                || ev.get("watch_id").and_then(Value::as_str).is_some_and(|w| !w.is_empty())
-            {
-                return None;
-            }
-            match ev["type"].as_str() {
-                Some("user") => (ev["parallel"].as_bool() != Some(true)).then_some(Hit::Stop),
-                Some("system") if ev["handoff"].as_bool() == Some(true) => Some(Hit::Stop),
-                Some("turn_done") => {
-                    let fid = ev["final_id"].as_i64()?;
-                    (fid > 0 && before_id.is_none_or(|b| fid < b)).then_some(Hit::Reply(fid))
-                }
-                Some("assistant") => (eid > 0).then_some(Hit::Reply(eid)),
-                _ => None,
-            }
-        };
-        let has_older = {
-            let g = self.inner.lock().unwrap();
-            for (ev, _) in g.events.iter().rev() {
-                match inspect(ev) {
-                    Some(Hit::Reply(fid)) => return Some(fid),
-                    Some(Hit::Stop) => return None,
-                    None => {}
-                }
-            }
-            g.has_older
-        };
-        if !has_older {
-            return None;
-        }
-        let mut found = None;
-        let mut seen = 0usize;
-        self.for_each_line_rev(|line| {
-            seen += 1;
-            if seen > 2000 {
-                return false;
-            }
-            if !has_bytes(line, b"\"user\"")
-                && !has_bytes(line, b"\"assistant\"")
-                && !has_bytes(line, b"\"turn_done\"")
-                && !has_bytes(line, b"\"handoff\"")
-            {
-                return true;
-            }
-            if let Ok(ev) = serde_json::from_slice::<Value>(line) {
-                match inspect(&ev) {
-                    Some(Hit::Reply(fid)) => {
-                        found = Some(fid);
-                        return false;
-                    }
-                    Some(Hit::Stop) => {
-                        return false;
-                    }
-                    None => {}
-                }
-            }
-            true
-        });
-        found
-    }
-
     /// Tool calls a restart cut off never get a result; give them one, so they stop looking busy.
     pub fn close_open_tools(&self, why: &str) -> usize {
         #[derive(serde::Deserialize)]
@@ -1374,32 +1301,6 @@ mod tests {
         // Cold cache falls back to scanning disk lines.
         l.set_cache(0);
         assert_eq!(l.last_watch_reply("w1f3a0", None), Some(a1_id));
-        let _ = std::fs::remove_file(&p);
-    }
-
-    #[test]
-    fn last_active_reply_skips_watches_quick_and_stops_at_user() {
-        let (l, p) = log("active-reply");
-        l.add(json!({"type": "user", "text": "do x", "lane": "c"}));
-        assert_eq!(l.last_active_reply(None), None);
-
-        let r1 = l.add(json!({"type": "assistant", "text": "started", "lane": "c", "re": 1}))["id"].as_i64().unwrap();
-        assert_eq!(l.last_active_reply(None), Some(r1));
-
-        // Watch, quick-lane, and trajectory events do not replace or clear the active reply.
-        l.add(json!({"type": "assistant", "text": "watch tick", "lane": "c", "watch_id": "w1"}));
-        l.add(json!({"type": "user", "text": "quick q", "lane": "c", "parallel": true}));
-        l.add(json!({"type": "assistant", "text": "quick a", "lane": "c", "quick": true}));
-        l.add(json!({"type": "assistant", "text": "noise", "lane": "t"}));
-        assert_eq!(l.last_active_reply(None), Some(r1));
-
-        // Cold cache recovers the same reply from disk.
-        l.set_cache(0);
-        assert_eq!(l.last_active_reply(None), Some(r1));
-
-        // A new normal user message resets recovery to None.
-        l.add(json!({"type": "user", "text": "do y", "lane": "c"}));
-        assert_eq!(l.last_active_reply(None), None);
         let _ = std::fs::remove_file(&p);
     }
 }
