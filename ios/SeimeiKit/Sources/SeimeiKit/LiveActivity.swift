@@ -5,6 +5,11 @@ public enum LiveActivityPhase: String, Codable, Equatable, Hashable, Sendable {
     case running
     case waiting
     case done
+    case failed
+
+    public var isTerminal: Bool {
+        self == .done || self == .failed
+    }
 }
 
 /// Deep-link target opened when the user taps the Live Activity.
@@ -35,12 +40,47 @@ public struct LiveActivityTaskItem: Identifiable, Equatable, Hashable, Codable, 
     public let name: String
     public let detail: String
     public let phase: LiveActivityPhase
+    public let completedSteps: Int
+    public let totalSteps: Int
 
-    public init(id: String, name: String, detail: String = "", phase: LiveActivityPhase) {
+    public var progressFraction: Double? {
+        guard totalSteps > 0 else { return nil }
+        return min(1.0, max(0.0, Double(completedSteps) / Double(totalSteps)))
+    }
+
+    public var stepBadge: String? {
+        guard totalSteps > 0 else { return nil }
+        return "\(min(completedSteps, totalSteps))/\(totalSteps)"
+    }
+
+    public init(
+        id: String,
+        name: String,
+        detail: String = "",
+        phase: LiveActivityPhase,
+        completedSteps: Int = 0,
+        totalSteps: Int = 0
+    ) {
         self.id = id
         self.name = name
         self.detail = detail
         self.phase = phase
+        self.completedSteps = max(0, completedSteps)
+        self.totalSteps = max(0, totalSteps)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, detail, phase, completedSteps, totalSteps
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.detail = try c.decode(String.self, forKey: .detail)
+        self.phase = try c.decode(LiveActivityPhase.self, forKey: .phase)
+        self.completedSteps = max(0, try c.decodeIfPresent(Int.self, forKey: .completedSteps) ?? 0)
+        self.totalSteps = max(0, try c.decodeIfPresent(Int.self, forKey: .totalSteps) ?? 0)
     }
 }
 
@@ -97,12 +137,15 @@ public struct LiveActivityInput: Equatable, Sendable {
     public let quickBusy: Int
     public let turnDoing: String
     public let turnStarted: Double
+    public let turnSteps: Int
     public let workers: [WorkerInfo]
     public let sessions: [SessionInfo]
     public let threads: [ThreadInfo]
+    public let tasks: [TaskItem]
     public let pendingApprovals: [PendingApprovalInfo]
     public let pendingApprovalCount: Int
     public let chatToolDetail: String
+    public let chatError: String
 
     public init(
         brand: String = Brand.defaultName,
@@ -110,24 +153,30 @@ public struct LiveActivityInput: Equatable, Sendable {
         quickBusy: Int = 0,
         turnDoing: String = "",
         turnStarted: Double = 0,
+        turnSteps: Int = 0,
         workers: [WorkerInfo] = [],
         sessions: [SessionInfo] = [],
         threads: [ThreadInfo] = [],
+        tasks: [TaskItem] = [],
         pendingApprovals: [PendingApprovalInfo] = [],
         pendingApprovalCount: Int = 0,
-        chatToolDetail: String = ""
+        chatToolDetail: String = "",
+        chatError: String = ""
     ) {
         self.brand = Brand.normalize(brand)
         self.dispatcherBusy = dispatcherBusy
         self.quickBusy = max(0, quickBusy)
         self.turnDoing = turnDoing
         self.turnStarted = turnStarted
+        self.turnSteps = max(0, turnSteps)
         self.workers = workers
         self.sessions = sessions
         self.threads = threads
+        self.tasks = tasks
         self.pendingApprovals = pendingApprovals
         self.pendingApprovalCount = max(0, pendingApprovalCount)
         self.chatToolDetail = chatToolDetail
+        self.chatError = chatError
     }
 
     /// Extracts the most specific live action from the active chat turn's activity steps.
@@ -156,6 +205,44 @@ public struct LiveActivityInput: Equatable, Sendable {
         return ""
     }
 
+    /// Counts tool steps executed in the active chat turn since the last message row.
+    public static func extractChatStepCount(from items: [ChatItem]) -> Int {
+        var count = 0
+        for item in items.reversed() {
+            switch item {
+            case .activity(_, let steps):
+                for step in steps {
+                    if case .tool = step {
+                        count += 1
+                    }
+                }
+            case .msg:
+                return count
+            default:
+                continue
+            }
+        }
+        return count
+    }
+
+    /// Extracts a trailing error note for the current chat turn if it ended in an error.
+    public static func extractChatError(from items: [ChatItem]) -> String {
+        for item in items.reversed() {
+            switch item {
+            case .note(_, let text, let level, _, _):
+                if level == "error" {
+                    let clean = cleanLiveLine(text, limit: 80)
+                    return clean.isEmpty ? "Turn failed" : clean
+                }
+            case .msg:
+                return ""
+            default:
+                continue
+            }
+        }
+        return ""
+    }
+
     /// Parses an `api/history` response so background refresh and live SSE share one reducer.
     public static func fromHistoryJSON(
         _ json: [String: Any],
@@ -167,6 +254,7 @@ public struct LiveActivityInput: Equatable, Sendable {
         let quickBusy = max(0, Int(jsonInt64(st, "quick_busy")))
         let turnDoing = jsonStr(st, "turn_doing")
         let turnStarted = jsonDouble(st, "turn_started")
+        let stateTurnSteps = max(0, Int(jsonInt64(st, "turn_steps")))
 
         let rawWorkers = (json["workers"] as? [[String: Any]]) ?? []
         let workers = rawWorkers.compactMap(WorkerInfo.init)
@@ -180,6 +268,13 @@ public struct LiveActivityInput: Equatable, Sendable {
             ?? []
         let threads = rawThreads.compactMap(ThreadInfo.init)
 
+        let tasks: [TaskItem]
+        if let rawTasks = json["tasks"] as? [String: Any] {
+            tasks = TaskBoard(json: rawTasks).tasks
+        } else {
+            tasks = []
+        }
+
         let rawEvents = (json["events"] as? [[String: Any]]) ?? []
         let log = ChatLog(lane: "c")
         for ev in rawEvents {
@@ -189,6 +284,8 @@ public struct LiveActivityInput: Equatable, Sendable {
         }
         let approvals = PendingApprovalInfo.fromChatItems(log.items, brand: brand)
         let chatToolDetail = extractChatDetail(from: log.items)
+        let chatStepCount = extractChatStepCount(from: log.items)
+        let chatError = extractChatError(from: log.items)
 
         return LiveActivityInput(
             brand: brand,
@@ -196,12 +293,15 @@ public struct LiveActivityInput: Equatable, Sendable {
             quickBusy: quickBusy,
             turnDoing: turnDoing,
             turnStarted: turnStarted,
+            turnSteps: max(stateTurnSteps, chatStepCount),
             workers: workers,
             sessions: sessions,
             threads: threads,
+            tasks: tasks,
             pendingApprovals: approvals,
             pendingApprovalCount: log.waitingApprovals,
-            chatToolDetail: chatToolDetail
+            chatToolDetail: chatToolDetail,
+            chatError: chatError
         )
     }
 }
@@ -209,6 +309,7 @@ public struct LiveActivityInput: Equatable, Sendable {
 /// Pure, Codable state rendered by the Dynamic Island and Lock Screen Live Activity.
 public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
     public static let maxItems = 3
+    public static let completionDisplayDuration: TimeInterval = 10
 
     public let title: String
     public let detail: String
@@ -220,10 +321,97 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
     public let route: LiveActivityRoute
     public let items: [LiveActivityTaskItem]
     public let extraCount: Int
+    public let completedSteps: Int
+    public let totalSteps: Int
+    public let completedTasks: Int
+    public let totalTasks: Int
+    public let finishedAt: Date?
 
     public var routeURL: String { route.rawValue }
-    public var isActive: Bool { phase != .done }
+    public var isActive: Bool { !phase.isTerminal }
     public var totalItemCount: Int { items.count + extraCount }
+
+    /// Determinate completion fraction in 0...1 when plan steps, multi-task batches, or terminal states are known.
+    public var progressFraction: Double? {
+        if phase == .done {
+            return 1.0
+        }
+        if phase == .failed {
+            if totalSteps > 0 {
+                return min(1.0, max(0.0, Double(completedSteps) / Double(totalSteps)))
+            }
+            if totalTasks > 1 {
+                return min(1.0, max(0.0, Double(completedTasks) / Double(totalTasks)))
+            }
+            return 1.0
+        }
+        if totalSteps > 0 {
+            return min(1.0, max(0.0, Double(completedSteps) / Double(totalSteps)))
+        }
+        if totalTasks > 1 {
+            return min(1.0, max(0.0, Double(completedTasks) / Double(totalTasks)))
+        }
+        return nil
+    }
+
+    /// Human-readable progress suffix shown alongside a progress bar or header.
+    public var progressLabel: String? {
+        if phase == .done {
+            if totalTasks > 1 {
+                return "\(totalTasks)/\(totalTasks) tasks"
+            }
+            if totalSteps > 0 {
+                return "\(totalSteps)/\(totalSteps) steps"
+            }
+            if completedSteps > 0 {
+                return completedSteps == 1 ? "1 step" : "\(completedSteps) steps"
+            }
+            return nil
+        }
+        if phase == .failed {
+            if totalSteps > 0 {
+                return "\(min(completedSteps, totalSteps))/\(totalSteps) steps"
+            }
+            if totalTasks > 1 {
+                return "\(min(completedTasks, totalTasks))/\(totalTasks) tasks"
+            }
+            if completedSteps > 0 {
+                return completedSteps == 1 ? "1 step" : "\(completedSteps) steps"
+            }
+            return nil
+        }
+        if totalSteps > 0 {
+            return "\(min(completedSteps, totalSteps))/\(totalSteps) steps"
+        }
+        if totalTasks > 1 {
+            return "\(min(completedTasks, totalTasks))/\(totalTasks) done"
+        }
+        if completedSteps > 0 {
+            return completedSteps == 1 ? "1 step" : "\(completedSteps) steps"
+        }
+        return nil
+    }
+
+    /// Short ratio badge for compact and expanded Dynamic Island trailing pills.
+    public var compactProgressBadge: String? {
+        guard !phase.isTerminal else { return nil }
+        if totalSteps > 0 {
+            return "\(min(completedSteps, totalSteps))/\(totalSteps)"
+        }
+        if totalTasks > 1 && completedTasks > 0 {
+            return "\(min(completedTasks, totalTasks))/\(totalTasks)"
+        }
+        return nil
+    }
+
+    /// Frozen total duration for terminal `.done` and `.failed` snapshots.
+    public var finishedDurationText: String? {
+        guard let finishedAt else { return nil }
+        let elapsed = finishedAt.timeIntervalSince(startedAt)
+        guard elapsed > 0 else { return nil }
+        let text = formatTraceDuration(max(1, elapsed))
+        return text.isEmpty ? nil : text
+    }
 
     public init(
         title: String,
@@ -235,7 +423,12 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         phase: LiveActivityPhase,
         route: LiveActivityRoute,
         items: [LiveActivityTaskItem] = [],
-        extraCount: Int = 0
+        extraCount: Int = 0,
+        completedSteps: Int = 0,
+        totalSteps: Int = 0,
+        completedTasks: Int = 0,
+        totalTasks: Int = 0,
+        finishedAt: Date? = nil
     ) {
         self.title = title
         self.detail = detail
@@ -247,11 +440,17 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         self.route = route
         self.items = items
         self.extraCount = max(0, extraCount)
+        self.completedSteps = max(0, completedSteps)
+        self.totalSteps = max(0, totalSteps)
+        self.completedTasks = max(0, completedTasks)
+        self.totalTasks = max(0, totalTasks)
+        self.finishedAt = finishedAt
     }
 
     private enum CodingKeys: String, CodingKey {
         case title, detail, runningCount, needsApproval, approvalCount
         case startedAt, phase, route, items, extraCount
+        case completedSteps, totalSteps, completedTasks, totalTasks, finishedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -266,15 +465,20 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         self.route = try c.decode(LiveActivityRoute.self, forKey: .route)
         self.items = try c.decodeIfPresent([LiveActivityTaskItem].self, forKey: .items) ?? []
         self.extraCount = max(0, try c.decodeIfPresent(Int.self, forKey: .extraCount) ?? 0)
+        self.completedSteps = max(0, try c.decodeIfPresent(Int.self, forKey: .completedSteps) ?? 0)
+        self.totalSteps = max(0, try c.decodeIfPresent(Int.self, forKey: .totalSteps) ?? 0)
+        self.completedTasks = max(0, try c.decodeIfPresent(Int.self, forKey: .completedTasks) ?? 0)
+        self.totalTasks = max(0, try c.decodeIfPresent(Int.self, forKey: .totalTasks) ?? 0)
+        self.finishedAt = try c.decodeIfPresent(Date.self, forKey: .finishedAt)
     }
 
-    /// Derives the next Live Activity snapshot, returning `nil` when already idle and `.done` on idle transition.
+    /// Derives the next Live Activity snapshot, returning `nil` when already idle and `.done`/`.failed` on idle transition.
     public static func derive(
         from input: LiveActivityInput,
         previous: LiveActivitySnapshot? = nil,
         now: Date = Date()
     ) -> LiveActivitySnapshot? {
-        let activePrevious: LiveActivitySnapshot? = (previous?.phase == .done) ? nil : previous
+        let activePrevious: LiveActivitySnapshot? = (previous?.phase.isTerminal == true) ? nil : previous
 
         let askingWorkers = input.workers
             .filter { !$0.archived && $0.state == "asking" }
@@ -303,11 +507,20 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         let totalApprovals = chatApprovalCount + agentAskingCount
         let needsApproval = totalApprovals > 0
 
+        let activeWorkCount = runningCount + agentAskingCount
+        let (completedTasks, totalTasks) = resolveTaskBatchProgress(
+            activeWorkCount: activeWorkCount,
+            previous: activePrevious
+        )
+
         let startedAt = resolveStartedAt(
             turnStarted: input.turnStarted,
             previous: activePrevious,
             now: now
         )
+
+        let tasksByWorker = indexTasksByWorker(input.tasks)
+        let tasksBySession = indexTasksBySession(input.tasks)
 
         let dispatcherDetail = resolveDispatcherDetail(input)
         let allItems = buildTaskItems(
@@ -318,10 +531,18 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
             askingSessions: askingSessions,
             runningWorkers: runningWorkers,
             runningSessions: runningSessions,
-            runningThreads: runningThreads
+            runningThreads: runningThreads,
+            tasksByWorker: tasksByWorker,
+            tasksBySession: tasksBySession
         )
         let visibleItems = Array(allItems.prefix(maxItems))
         let extraCount = max(0, allItems.count - visibleItems.count)
+
+        let (completedSteps, totalSteps) = resolveStepProgress(
+            allItems: allItems,
+            dispatcherBusy: input.dispatcherBusy,
+            turnSteps: input.turnSteps
+        )
 
         // Priority 1: waiting approvals, questions, secrets, or asking agents.
         if needsApproval {
@@ -360,7 +581,11 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                     phase: .waiting,
                     route: .chat,
                     items: visibleItems,
-                    extraCount: extraCount
+                    extraCount: extraCount,
+                    completedSteps: completedSteps,
+                    totalSteps: totalSteps,
+                    completedTasks: completedTasks,
+                    totalTasks: totalTasks
                 )
             }
 
@@ -393,7 +618,11 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                 phase: .waiting,
                 route: .agents,
                 items: visibleItems,
-                extraCount: extraCount
+                extraCount: extraCount,
+                completedSteps: completedSteps,
+                totalSteps: totalSteps,
+                completedTasks: completedTasks,
+                totalTasks: totalTasks
             )
         }
 
@@ -411,7 +640,11 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                         phase: .running,
                         route: .chat,
                         items: visibleItems,
-                        extraCount: extraCount
+                        extraCount: extraCount,
+                        completedSteps: completedSteps,
+                        totalSteps: totalSteps,
+                        completedTasks: completedTasks,
+                        totalTasks: totalTasks
                     )
                 }
                 let title = "\(runningCount) tasks running"
@@ -434,15 +667,20 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                     phase: .running,
                     route: .chat,
                     items: visibleItems,
-                    extraCount: extraCount
+                    extraCount: extraCount,
+                    completedSteps: completedSteps,
+                    totalSteps: totalSteps,
+                    completedTasks: completedTasks,
+                    totalTasks: totalTasks
                 )
             }
 
             if agentRunningCount == 1 && runningThreads.isEmpty {
                 if let worker = runningWorkers.first {
+                    let linked = tasksByWorker[worker.id]
                     return LiveActivitySnapshot(
                         title: cleanLiveLine(worker.name, limit: 64),
-                        detail: cleanLiveLine(runningWorkerDetail(worker), limit: 80),
+                        detail: cleanLiveLine(runningWorkerDetail(worker, linkedTask: linked), limit: 80),
                         runningCount: 1,
                         needsApproval: false,
                         approvalCount: 0,
@@ -450,13 +688,18 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                         phase: .running,
                         route: .agents,
                         items: visibleItems,
-                        extraCount: extraCount
+                        extraCount: extraCount,
+                        completedSteps: completedSteps,
+                        totalSteps: totalSteps,
+                        completedTasks: completedTasks,
+                        totalTasks: totalTasks
                     )
                 }
                 if let session = runningSessions.first {
+                    let linked = tasksBySession[session.pid]
                     return LiveActivitySnapshot(
                         title: cleanLiveLine(session.name, limit: 64),
-                        detail: cleanLiveLine(runningSessionDetail(session), limit: 80),
+                        detail: cleanLiveLine(runningSessionDetail(session, linkedTask: linked), limit: 80),
                         runningCount: 1,
                         needsApproval: false,
                         approvalCount: 0,
@@ -464,7 +707,11 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                         phase: .running,
                         route: .agents,
                         items: visibleItems,
-                        extraCount: extraCount
+                        extraCount: extraCount,
+                        completedSteps: completedSteps,
+                        totalSteps: totalSteps,
+                        completedTasks: completedTasks,
+                        totalTasks: totalTasks
                     )
                 }
             }
@@ -480,7 +727,11 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                     phase: .running,
                     route: .chat,
                     items: visibleItems,
-                    extraCount: extraCount
+                    extraCount: extraCount,
+                    completedSteps: completedSteps,
+                    totalSteps: totalSteps,
+                    completedTasks: completedTasks,
+                    totalTasks: totalTasks
                 )
             }
 
@@ -497,25 +748,179 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                 phase: .running,
                 route: route,
                 items: visibleItems,
-                extraCount: extraCount
+                extraCount: extraCount,
+                completedSteps: completedSteps,
+                totalSteps: totalSteps,
+                completedTasks: completedTasks,
+                totalTasks: totalTasks
             )
         }
 
-        // Priority 3: idle transition emits one `.done` snapshot; already idle returns nil.
+        // Priority 3: idle transition emits one terminal `.done` or `.failed` snapshot; already idle returns nil.
         guard let activePrevious else { return nil }
-        let doneTitle = activePrevious.runningCount > 1 ? "All done" : activePrevious.title
+        return buildTerminalSnapshot(from: input, previous: activePrevious, now: now)
+    }
+
+    private static func buildTerminalSnapshot(
+        from input: LiveActivityInput,
+        previous: LiveActivitySnapshot,
+        now: Date
+    ) -> LiveActivitySnapshot {
+        let trackedWorkerIds = Set(
+            previous.items
+                .map(\.id)
+                .filter { $0.hasPrefix("worker:") }
+                .map { String($0.dropFirst("worker:".count)) }
+        )
+        let startedEpoch = previous.startedAt.timeIntervalSince1970
+        let failedWorkers = input.workers
+            .filter { worker in
+                guard !worker.archived && worker.state == "failed" else { return false }
+                let shortId = cleanLiveLine(worker.id, limit: 16)
+                if trackedWorkerIds.contains(shortId) { return true }
+                return worker.updated > 0 && worker.updated >= startedEpoch
+            }
+            .sorted { $0.updated > $1.updated }
+
+        let hadMainChat = previous.items.contains { $0.id == "chat:main" }
+        let cleanChatError = hadMainChat ? cleanLiveLine(input.chatError, limit: 80) : ""
+
+        if !failedWorkers.isEmpty || !cleanChatError.isEmpty {
+            let title: String
+            let detail: String
+            if failedWorkers.count > 1 {
+                title = "\(failedWorkers.count) tasks failed"
+                detail = summarizeNames(failedWorkers.map(\.name))
+            } else if let failed = failedWorkers.first {
+                title = cleanLiveLine(failed.name, limit: 64)
+                detail = cleanLiveLine(firstNonEmpty([failed.summary, failed.doing, "Failed"]), limit: 80)
+            } else {
+                title = previous.title
+                detail = cleanChatError
+            }
+            let totalTasks = max(previous.totalTasks, previous.completedTasks)
+            return LiveActivitySnapshot(
+                title: title,
+                detail: detail,
+                runningCount: 0,
+                needsApproval: false,
+                approvalCount: 0,
+                startedAt: previous.startedAt,
+                phase: .failed,
+                route: !failedWorkers.isEmpty ? .agents : previous.route,
+                items: [],
+                extraCount: 0,
+                completedSteps: previous.completedSteps,
+                totalSteps: previous.totalSteps,
+                completedTasks: previous.completedTasks,
+                totalTasks: totalTasks,
+                finishedAt: now
+            )
+        }
+
+        let finalTotalTasks = max(previous.totalTasks, previous.runningCount)
+        let finalCompletedTasks = finalTotalTasks
+        let finalTotalSteps = previous.totalSteps
+        let finalCompletedSteps: Int
+        if finalTotalSteps > 0 {
+            finalCompletedSteps = finalTotalSteps
+        } else {
+            finalCompletedSteps = max(previous.completedSteps, input.turnSteps)
+        }
+
+        let doneTitle = finalTotalTasks > 1 ? "All done" : previous.title
+        let doneDetail: String
+        if finalTotalTasks > 1 {
+            doneDetail = "\(finalTotalTasks) tasks done"
+        } else if finalTotalSteps > 0 {
+            doneDetail = "\(finalTotalSteps) steps done"
+        } else if finalCompletedSteps > 0 {
+            doneDetail = finalCompletedSteps == 1 ? "1 step done" : "\(finalCompletedSteps) steps done"
+        } else {
+            doneDetail = "Done"
+        }
+
         return LiveActivitySnapshot(
             title: doneTitle,
-            detail: "Done",
+            detail: doneDetail,
             runningCount: 0,
             needsApproval: false,
             approvalCount: 0,
-            startedAt: activePrevious.startedAt,
+            startedAt: previous.startedAt,
             phase: .done,
-            route: activePrevious.route,
+            route: previous.route,
             items: [],
-            extraCount: 0
+            extraCount: 0,
+            completedSteps: finalCompletedSteps,
+            totalSteps: finalTotalSteps,
+            completedTasks: finalCompletedTasks,
+            totalTasks: finalTotalTasks,
+            finishedAt: now
         )
+    }
+
+    private static func resolveTaskBatchProgress(
+        activeWorkCount: Int,
+        previous: LiveActivitySnapshot?
+    ) -> (completed: Int, total: Int) {
+        let prevDone = previous?.completedTasks ?? 0
+        let prevTotal = previous?.totalTasks ?? 0
+        let prevActive = max(0, prevTotal - prevDone)
+        if activeWorkCount == 0 {
+            return (prevDone, prevTotal)
+        }
+        if activeWorkCount < prevActive {
+            let finishedNow = prevActive - activeWorkCount
+            return (prevDone + finishedNow, prevTotal)
+        }
+        return (prevDone, prevDone + activeWorkCount)
+    }
+
+    private static func resolveStepProgress(
+        allItems: [LiveActivityTaskItem],
+        dispatcherBusy: Bool,
+        turnSteps: Int
+    ) -> (completed: Int, total: Int) {
+        let planned = allItems.filter { $0.totalSteps > 0 }
+        if !planned.isEmpty {
+            let total = planned.reduce(0) { $0 + $1.totalSteps }
+            let completed = planned.reduce(0) { $0 + min($1.completedSteps, $1.totalSteps) }
+            return (completed, total)
+        }
+        if dispatcherBusy && turnSteps > 0 {
+            return (turnSteps, 0)
+        }
+        return (0, 0)
+    }
+
+    private static func indexTasksByWorker(_ tasks: [TaskItem]) -> [String: TaskItem] {
+        var map: [String: TaskItem] = [:]
+        for task in tasks where !task.isDone {
+            guard let wid = task.worker, !wid.isEmpty else { continue }
+            if let existing = map[wid] {
+                if existing.steps.isEmpty && !task.steps.isEmpty {
+                    map[wid] = task
+                }
+            } else {
+                map[wid] = task
+            }
+        }
+        return map
+    }
+
+    private static func indexTasksBySession(_ tasks: [TaskItem]) -> [Int64: TaskItem] {
+        var map: [Int64: TaskItem] = [:]
+        for task in tasks where !task.isDone {
+            guard let pid = task.sessionPid, pid > 0 else { continue }
+            if let existing = map[pid] {
+                if existing.steps.isEmpty && !task.steps.isEmpty {
+                    map[pid] = task
+                }
+            } else {
+                map[pid] = task
+            }
+        }
+        return map
     }
 
     private static func resolveDispatcherDetail(_ input: LiveActivityInput) -> String {
@@ -537,7 +942,9 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         askingSessions: [SessionInfo],
         runningWorkers: [WorkerInfo],
         runningSessions: [SessionInfo],
-        runningThreads: [ThreadInfo]
+        runningThreads: [ThreadInfo],
+        tasksByWorker: [String: TaskItem],
+        tasksBySession: [Int64: TaskItem]
     ) -> [LiveActivityTaskItem] {
         var out: [LiveActivityTaskItem] = []
 
@@ -560,22 +967,28 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         }
 
         for worker in askingWorkers {
-            let detail = firstNonEmpty([worker.question, worker.doing, "Waiting for reply"])
+            let linked = tasksByWorker[worker.id]
+            let detail = firstNonEmpty([worker.question, worker.doing, linked?.currentStep ?? "", "Waiting for reply"])
             out.append(LiveActivityTaskItem(
                 id: "worker:\(cleanLiveLine(worker.id, limit: 16))",
                 name: cleanLiveLine(worker.name, limit: 36),
                 detail: cleanLiveLine(detail, limit: 48),
-                phase: .waiting
+                phase: .waiting,
+                completedSteps: linked?.stepsDone ?? 0,
+                totalSteps: linked?.steps.count ?? 0
             ))
         }
 
         for session in askingSessions {
+            let linked = tasksBySession[session.pid]
             let detail = askingSessionDetail(session, fallback: "Waiting for OK")
             out.append(LiveActivityTaskItem(
                 id: "session:\(session.pid)",
                 name: cleanLiveLine(session.name, limit: 36),
                 detail: cleanLiveLine(detail, limit: 48),
-                phase: .waiting
+                phase: .waiting,
+                completedSteps: linked?.stepsDone ?? 0,
+                totalSteps: linked?.steps.count ?? 0
             ))
         }
 
@@ -584,7 +997,9 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                 id: "chat:main",
                 name: cleanLiveLine(input.brand, limit: 36),
                 detail: cleanLiveLine(dispatcherDetail, limit: 48),
-                phase: .running
+                phase: .running,
+                completedSteps: input.turnSteps,
+                totalSteps: 0
             ))
         }
 
@@ -600,20 +1015,26 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         }
 
         for worker in runningWorkers {
+            let linked = tasksByWorker[worker.id]
             out.append(LiveActivityTaskItem(
                 id: "worker:\(cleanLiveLine(worker.id, limit: 16))",
                 name: cleanLiveLine(worker.name, limit: 36),
-                detail: cleanLiveLine(runningWorkerDetail(worker), limit: 48),
-                phase: .running
+                detail: cleanLiveLine(runningWorkerDetail(worker, linkedTask: linked), limit: 48),
+                phase: .running,
+                completedSteps: linked?.stepsDone ?? 0,
+                totalSteps: linked?.steps.count ?? 0
             ))
         }
 
         for session in runningSessions {
+            let linked = tasksBySession[session.pid]
             out.append(LiveActivityTaskItem(
                 id: "session:\(session.pid)",
                 name: cleanLiveLine(session.name, limit: 36),
-                detail: cleanLiveLine(runningSessionDetail(session), limit: 48),
-                phase: .running
+                detail: cleanLiveLine(runningSessionDetail(session, linkedTask: linked), limit: 48),
+                phase: .running,
+                completedSteps: linked?.stepsDone ?? 0,
+                totalSteps: linked?.steps.count ?? 0
             ))
         }
 
@@ -636,12 +1057,22 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         return fallback
     }
 
-    private static func runningWorkerDetail(_ worker: WorkerInfo) -> String {
-        firstNonEmpty([worker.doing, worker.task, worker.project, shortModelName(worker.model), "Running\u{2026}"])
+    private static func runningWorkerDetail(_ worker: WorkerInfo, linkedTask: TaskItem? = nil) -> String {
+        firstNonEmpty([
+            worker.doing,
+            linkedTask?.currentStep ?? "",
+            worker.task,
+            worker.project,
+            shortModelName(worker.model),
+            "Running\u{2026}",
+        ])
     }
 
-    private static func runningSessionDetail(_ session: SessionInfo) -> String {
+    private static func runningSessionDetail(_ session: SessionInfo, linkedTask: TaskItem? = nil) -> String {
         if !session.doing.isEmpty { return session.doing }
+        if let step = linkedTask?.currentStep, !step.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return step
+        }
         let project = (!session.project.isEmpty && session.project != session.name) ? session.project : ""
         let model = shortModelName(session.model)
         if !project.isEmpty && !model.isEmpty {
@@ -697,6 +1128,184 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         }
         let head = cleaned.prefix(2).joined(separator: ", ")
         return "\(head) +\(cleaned.count - 2)"
+    }
+}
+
+/// Active completion-hold record tracked while a `.done` or `.failed` indicator is visible.
+public struct LiveActivityPendingCompletion: Equatable, Sendable {
+    public let snapshot: LiveActivitySnapshot
+    public let dismissAt: Date
+    public let generation: UInt64
+
+    public init(snapshot: LiveActivitySnapshot, dismissAt: Date, generation: UInt64) {
+        self.snapshot = snapshot
+        self.dismissAt = dismissAt
+        self.generation = generation
+    }
+}
+
+/// Pure side-effect returned by `LiveActivityCoordinator` for ActivityKit to execute.
+public enum LiveActivityEffect: Equatable, Sendable {
+    case none
+    case start(LiveActivitySnapshot)
+    case update(LiveActivitySnapshot)
+    case holdCompletion(snapshot: LiveActivitySnapshot, dismissAt: Date, generation: UInt64)
+    case endImmediately(LiveActivitySnapshot?)
+    case endAfter(LiveActivitySnapshot, dismissAt: Date)
+}
+
+/// Pure lifecycle coordinator for ActivityKit start, update, 10s completion hold, and re-activation.
+public struct LiveActivityCoordinator: Equatable, Sendable {
+    public private(set) var lastSnapshot: LiveActivitySnapshot?
+    public private(set) var lastSyncedSnapshot: LiveActivitySnapshot?
+    public private(set) var pendingCompletion: LiveActivityPendingCompletion?
+    public private(set) var generation: UInt64 = 0
+
+    public init() {}
+
+    public var isWorking: Bool {
+        lastSnapshot?.isActive == true
+    }
+
+    public var hasPendingCompletion: Bool {
+        pendingCompletion != nil
+    }
+
+    /// Reattaches coordinator state to an existing activity restored after app relaunch.
+    public mutating func restore(
+        snapshot: LiveActivitySnapshot,
+        staleDate: Date?,
+        now: Date = Date()
+    ) -> LiveActivityEffect {
+        if snapshot.phase.isTerminal {
+            let fallback = snapshot.finishedAt?.addingTimeInterval(LiveActivitySnapshot.completionDisplayDuration) ?? now
+            let target = staleDate ?? fallback
+            if target <= now {
+                pendingCompletion = nil
+                lastSnapshot = nil
+                lastSyncedSnapshot = nil
+                return .endImmediately(snapshot)
+            }
+            let clamped = min(target, now.addingTimeInterval(LiveActivitySnapshot.completionDisplayDuration))
+            generation &+= 1
+            lastSnapshot = snapshot
+            lastSyncedSnapshot = snapshot
+            pendingCompletion = LiveActivityPendingCompletion(
+                snapshot: snapshot,
+                dismissAt: clamped,
+                generation: generation
+            )
+            return .holdCompletion(snapshot: snapshot, dismissAt: clamped, generation: generation)
+        }
+        pendingCompletion = nil
+        lastSnapshot = snapshot
+        lastSyncedSnapshot = snapshot
+        return .none
+    }
+
+    /// Advances the lifecycle from the latest app input and current ActivityKit availability.
+    public mutating func sync(
+        input: LiveActivityInput,
+        hasActiveActivity: Bool,
+        canStartActivity: Bool,
+        allowDeferredDismissal: Bool = true,
+        now: Date = Date()
+    ) -> LiveActivityEffect {
+        let next = LiveActivitySnapshot.derive(from: input, previous: lastSnapshot, now: now)
+
+        guard let snapshot = next else {
+            if pendingCompletion != nil {
+                if hasActiveActivity {
+                    return .none
+                }
+                pendingCompletion = nil
+                lastSnapshot = nil
+                lastSyncedSnapshot = nil
+                return .none
+            }
+            lastSnapshot = nil
+            lastSyncedSnapshot = nil
+            return hasActiveActivity ? .endImmediately(nil) : .none
+        }
+
+        if snapshot.phase.isTerminal {
+            let dismissAt = now.addingTimeInterval(LiveActivitySnapshot.completionDisplayDuration)
+            guard hasActiveActivity else {
+                pendingCompletion = nil
+                lastSnapshot = nil
+                lastSyncedSnapshot = nil
+                return .none
+            }
+            generation &+= 1
+            if allowDeferredDismissal {
+                lastSnapshot = snapshot
+                lastSyncedSnapshot = snapshot
+                pendingCompletion = LiveActivityPendingCompletion(
+                    snapshot: snapshot,
+                    dismissAt: dismissAt,
+                    generation: generation
+                )
+                return .holdCompletion(snapshot: snapshot, dismissAt: dismissAt, generation: generation)
+            }
+            pendingCompletion = nil
+            lastSnapshot = nil
+            lastSyncedSnapshot = nil
+            return .endAfter(snapshot, dismissAt: dismissAt)
+        }
+
+        // New or continuing active work cancels any pending completion timer immediately.
+        if pendingCompletion != nil {
+            generation &+= 1
+            pendingCompletion = nil
+        }
+
+        lastSnapshot = snapshot
+        if hasActiveActivity {
+            guard lastSyncedSnapshot != snapshot else { return .none }
+            lastSyncedSnapshot = snapshot
+            return .update(snapshot)
+        }
+
+        guard canStartActivity else { return .none }
+        lastSyncedSnapshot = snapshot
+        return .start(snapshot)
+    }
+
+    /// Finalizes the Live Activity when the 10-second completion timer expires without re-activation.
+    public mutating func completionTimerFired(generation firedGeneration: UInt64) -> LiveActivityEffect {
+        guard let pending = pendingCompletion, pending.generation == firedGeneration else {
+            return .none
+        }
+        pendingCompletion = nil
+        lastSnapshot = nil
+        lastSyncedSnapshot = nil
+        return .endImmediately(pending.snapshot)
+    }
+
+    /// Transfers a pending completion hold to ActivityKit's system dismissal policy before suspension.
+    public mutating func handOffCompletionToSystem(now: Date = Date()) -> LiveActivityEffect {
+        guard let pending = pendingCompletion else { return .none }
+        pendingCompletion = nil
+        lastSnapshot = nil
+        lastSyncedSnapshot = nil
+        generation &+= 1
+        if pending.dismissAt <= now {
+            return .endImmediately(pending.snapshot)
+        }
+        return .endAfter(pending.snapshot, dismissAt: pending.dismissAt)
+    }
+
+    /// Clears cached sync state if requesting a new ActivityKit session failed so later syncs can retry.
+    public mutating func markStartFailed() {
+        lastSyncedSnapshot = nil
+    }
+
+    /// Resets all tracked state for immediate dismissal (logout, unpair, or lock).
+    public mutating func reset() {
+        generation &+= 1
+        pendingCompletion = nil
+        lastSnapshot = nil
+        lastSyncedSnapshot = nil
     }
 }
 

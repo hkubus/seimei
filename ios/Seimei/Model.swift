@@ -466,6 +466,10 @@ final class Model {
                         self?.handleKeepAliveTimeout()
                     }
                 }
+            } else if phase == .open && isAuthenticated && liveActivity.hasPendingCompletion {
+                backgroundKeepAlive.stop()
+                stopStream()
+                beginLiveActivityBackgroundGrace()
             } else {
                 backgroundKeepAlive.stop()
                 endLiveActivityBgTask()
@@ -1285,7 +1289,10 @@ final class Model {
             applyThreads(ev)
         case "tasks":
             let next = TaskBoard(json: ev)
-            if taskBoard != next { taskBoard = next }
+            if taskBoard != next {
+                taskBoard = next
+                syncLiveActivity()
+            }
         case "usage":
             usageJSON = ev
         default:
@@ -2138,7 +2145,11 @@ final class Model {
 
     func refreshTasks() async {
         if let r = try? await api.get("api/tasks") {
-            taskBoard = TaskBoard(json: r)
+            let next = TaskBoard(json: r)
+            if taskBoard != next {
+                taskBoard = next
+                syncLiveActivity()
+            }
         }
     }
 
@@ -2302,12 +2313,15 @@ final class Model {
             quickBusy: quickBusy,
             turnDoing: turnDoing,
             turnStarted: turnStarted,
+            turnSteps: max(turnSteps, LiveActivityInput.extractChatStepCount(from: chatItems)),
             workers: workers,
             sessions: sessions,
             threads: threads,
+            tasks: tasks,
             pendingApprovals: PendingApprovalInfo.fromChatItems(chatItems, brand: brand),
             pendingApprovalCount: waitingApprovals,
-            chatToolDetail: LiveActivityInput.extractChatDetail(from: chatItems)
+            chatToolDetail: LiveActivityInput.extractChatDetail(from: chatItems),
+            chatError: LiveActivityInput.extractChatError(from: chatItems)
         )
     }
 
@@ -2325,6 +2339,10 @@ final class Model {
         liveActivityBgTask = UIApplication.shared.beginBackgroundTask(withName: "seimei.live-activity") { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if self.liveActivity.hasPendingCompletion {
+                    self.liveActivity.flushPendingCompletionToSystem()
+                    await self.liveActivity.waitForPendingOperations()
+                }
                 if !self.backgroundKeepAlive.isActive {
                     self.stopStream()
                     if self.hasActiveWork {
@@ -2353,7 +2371,7 @@ final class Model {
     }
 
     private func finishBackgroundWorkIfIdle() {
-        guard currentScenePhase == .background, !hasActiveWork else { return }
+        guard currentScenePhase == .background, !hasActiveWork, !liveActivity.hasPendingCompletion else { return }
         backgroundKeepAlive.stop()
         stopStream()
         endLiveActivityBgTask()
@@ -2410,7 +2428,7 @@ final class Model {
                     return
                 }
                 let input = LiveActivityInput.fromHistoryJSON(response, fallbackBrand: fallbackBrand)
-                self.liveActivity.sync(input: input, isForeground: false)
+                self.liveActivity.sync(input: input, isForeground: false, allowDeferredDismissal: false)
                 await self.liveActivity.waitForPendingOperations()
                 if self.liveActivity.isWorking {
                     self.liveActivity.scheduleBackgroundRefresh()

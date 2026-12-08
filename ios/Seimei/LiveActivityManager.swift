@@ -11,17 +11,26 @@ final class LiveActivityManager {
     }
 
     private var currentActivity: Activity<SeimeiActivityAttributes>?
-    private(set) var lastSnapshot: LiveActivitySnapshot?
-    private var lastSyncedState: SeimeiActivityAttributes.ContentState?
+    private var coordinator = LiveActivityCoordinator()
     private var userDismissedRun = false
     private var operationTask: Task<Void, Never>?
+    private var completionTimerTask: Task<Void, Never>?
+    private var pendingOnSettled: (@MainActor () -> Void)?
 
     init() {
         restoreExistingActivities()
     }
 
+    var lastSnapshot: LiveActivitySnapshot? {
+        coordinator.lastSnapshot
+    }
+
     var isWorking: Bool {
-        lastSnapshot?.isActive == true
+        coordinator.isWorking
+    }
+
+    var hasPendingCompletion: Bool {
+        coordinator.hasPendingCompletion
     }
 
     var hasActiveActivity: Bool {
@@ -33,9 +42,11 @@ final class LiveActivityManager {
         let active = Activity<SeimeiActivityAttributes>.activities.filter { $0.activityState == .active }
         guard let first = active.first else { return }
         currentActivity = first
-        let state = first.content.state
-        lastSyncedState = state
-        lastSnapshot = state.snapshot
+        let effect = coordinator.restore(
+            snapshot: first.content.state.snapshot,
+            staleDate: first.content.staleDate
+        )
+        applyRestoredEffect(effect, activity: first)
         for extra in active.dropFirst() {
             enqueue {
                 await extra.end(nil, dismissalPolicy: .immediate)
@@ -43,90 +54,182 @@ final class LiveActivityManager {
         }
     }
 
-    /// Derives the next snapshot and starts, updates, or ends the Live Activity in order.
+    private func applyRestoredEffect(
+        _ effect: LiveActivityEffect,
+        activity: Activity<SeimeiActivityAttributes>
+    ) {
+        switch effect {
+        case .holdCompletion(_, let dismissAt, let generation):
+            scheduleCompletionDismissal(for: activity, dismissAt: dismissAt, generation: generation)
+        case .endImmediately(let finalSnapshot):
+            currentActivity = nil
+            let finalContent = finalSnapshot.map {
+                ActivityContent(state: SeimeiActivityAttributes.ContentState(snapshot: $0), staleDate: nil)
+            }
+            enqueue {
+                await activity.end(finalContent, dismissalPolicy: .immediate)
+            }
+        default:
+            break
+        }
+    }
+
+    /// Derives the next snapshot and starts, updates, holds completion, or ends the Live Activity in order.
     func sync(
         input: LiveActivityInput,
         isForeground: Bool,
+        allowDeferredDismissal: Bool = true,
         onSettled: (@MainActor () -> Void)? = nil
     ) {
-        let next = LiveActivitySnapshot.derive(from: input, previous: lastSnapshot)
+        let existing = activeActivity()
+        let hadPendingCompletion = coordinator.hasPendingCompletion
+        let canStart = !userDismissedRun && isForeground && ActivityAuthorizationInfo().areActivitiesEnabled
+        let effect = coordinator.sync(
+            input: input,
+            hasActiveActivity: existing != nil,
+            canStartActivity: canStart,
+            allowDeferredDismissal: allowDeferredDismissal
+        )
 
-        guard let snapshot = next else {
-            lastSnapshot = nil
-            lastSyncedState = nil
+        if !coordinator.isWorking && !coordinator.hasPendingCompletion {
             userDismissedRun = false
             cancelBackgroundRefresh()
-            if let existing = activeActivity() {
-                currentActivity = nil
-                enqueue {
-                    await existing.end(nil, dismissalPolicy: .immediate)
-                    onSettled?()
-                }
-            } else {
-                onSettled?()
-            }
-            return
-        }
-
-        if snapshot.phase == .done {
-            let doneState = SeimeiActivityAttributes.ContentState(snapshot: snapshot)
-            lastSnapshot = nil
-            lastSyncedState = nil
+        } else if coordinator.hasPendingCompletion {
             userDismissedRun = false
             cancelBackgroundRefresh()
-            if let existing = activeActivity() {
-                currentActivity = nil
-                let dismissAt = Date().addingTimeInterval(5)
-                enqueue {
-                    let content = ActivityContent(state: doneState, staleDate: nil)
-                    await existing.end(content, dismissalPolicy: .after(dismissAt))
-                    onSettled?()
-                }
-            } else {
-                onSettled?()
-            }
-            return
         }
 
-        lastSnapshot = snapshot
-        let state = SeimeiActivityAttributes.ContentState(snapshot: snapshot)
-        let staleDate = Date().addingTimeInterval(15 * 60)
+        switch effect {
+        case .none:
+            if !coordinator.isWorking && !coordinator.hasPendingCompletion {
+                onSettled?()
+            } else if coordinator.hasPendingCompletion, let onSettled {
+                pendingOnSettled = onSettled
+            }
 
-        if let existing = activeActivity() {
-            guard lastSyncedState != state else { return }
-            lastSyncedState = state
+        case .start(let snapshot):
+            cancelCompletionTimer()
+            pendingOnSettled = nil
+            let state = SeimeiActivityAttributes.ContentState(snapshot: snapshot)
+            let staleDate = Date().addingTimeInterval(15 * 60)
+            let attributes = SeimeiActivityAttributes(brand: input.brand)
+            let content = ActivityContent(state: state, staleDate: staleDate)
+            do {
+                // pushType: nil keeps the Live Activity local and requires no Push Notifications entitlement.
+                let created = try Activity<SeimeiActivityAttributes>.request(
+                    attributes: attributes,
+                    content: content,
+                    pushType: nil
+                )
+                currentActivity = created
+            } catch {
+                // Live Activities may be disabled or transiently unavailable.
+                coordinator.markStartFailed()
+            }
+
+        case .update(let snapshot):
+            if hadPendingCompletion {
+                cancelCompletionTimer()
+                pendingOnSettled = nil
+            }
+            guard let existing else { return }
+            let state = SeimeiActivityAttributes.ContentState(snapshot: snapshot)
+            let staleDate = Date().addingTimeInterval(15 * 60)
             enqueue {
                 let content = ActivityContent(state: state, staleDate: staleDate)
                 await existing.update(content)
             }
-            return
+
+        case .holdCompletion(let snapshot, let dismissAt, let generation):
+            cancelCompletionTimer()
+            pendingOnSettled = onSettled
+            guard let existing else {
+                firePendingOnSettled()
+                return
+            }
+            let doneState = SeimeiActivityAttributes.ContentState(snapshot: snapshot)
+            // Keep the activity active for 10s so the completion state stays visible in Dynamic Island as well as Lock Screen.
+            enqueue {
+                let content = ActivityContent(state: doneState, staleDate: dismissAt)
+                await existing.update(content)
+            }
+            scheduleCompletionDismissal(for: existing, dismissAt: dismissAt, generation: generation)
+
+        case .endAfter(let snapshot, let dismissAt):
+            cancelCompletionTimer()
+            pendingOnSettled = nil
+            guard let existing else {
+                onSettled?()
+                return
+            }
+            currentActivity = nil
+            let doneState = SeimeiActivityAttributes.ContentState(snapshot: snapshot)
+            enqueue {
+                let content = ActivityContent(state: doneState, staleDate: nil)
+                await existing.end(content, dismissalPolicy: .after(dismissAt))
+                onSettled?()
+            }
+
+        case .endImmediately(let finalSnapshot):
+            cancelCompletionTimer()
+            pendingOnSettled = nil
+            guard let existing else {
+                onSettled?()
+                return
+            }
+            currentActivity = nil
+            let finalContent = finalSnapshot.map {
+                ActivityContent(state: SeimeiActivityAttributes.ContentState(snapshot: $0), staleDate: nil)
+            }
+            enqueue {
+                await existing.end(finalContent, dismissalPolicy: .immediate)
+                onSettled?()
+            }
         }
+    }
 
-        // Respect manual Lock Screen dismissal until the current run finishes.
-        guard !userDismissedRun else { return }
-        // ActivityKit only allows starting a new Live Activity while the app is foregrounded.
-        guard isForeground, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-
-        let attributes = SeimeiActivityAttributes(brand: input.brand)
-        let content = ActivityContent(state: state, staleDate: staleDate)
-        do {
-            // pushType: nil keeps the Live Activity local and requires no Push Notifications entitlement.
-            let created = try Activity<SeimeiActivityAttributes>.request(
-                attributes: attributes,
-                content: content,
-                pushType: nil
-            )
-            currentActivity = created
-            lastSyncedState = state
-        } catch {
-            // Live Activities may be disabled or transiently unavailable.
+    /// Hands off any active 10-second completion hold to ActivityKit's system dismissal policy before app suspension.
+    func flushPendingCompletionToSystem() {
+        cancelCompletionTimer()
+        let existing = activeActivity()
+        let effect = coordinator.handOffCompletionToSystem()
+        let settled = takePendingOnSettled()
+        switch effect {
+        case .endAfter(let snapshot, let dismissAt):
+            guard let existing else {
+                settled?()
+                return
+            }
+            currentActivity = nil
+            let doneState = SeimeiActivityAttributes.ContentState(snapshot: snapshot)
+            enqueue {
+                let content = ActivityContent(state: doneState, staleDate: nil)
+                await existing.end(content, dismissalPolicy: .after(dismissAt))
+                settled?()
+            }
+        case .endImmediately(let finalSnapshot):
+            guard let existing else {
+                settled?()
+                return
+            }
+            currentActivity = nil
+            let finalContent = finalSnapshot.map {
+                ActivityContent(state: SeimeiActivityAttributes.ContentState(snapshot: $0), staleDate: nil)
+            }
+            enqueue {
+                await existing.end(finalContent, dismissalPolicy: .immediate)
+                settled?()
+            }
+        default:
+            settled?()
         }
     }
 
     /// Immediately dismisses any active Live Activity (e.g. on logout or unpair).
     func endImmediately() {
-        lastSnapshot = nil
-        lastSyncedState = nil
+        cancelCompletionTimer()
+        pendingOnSettled = nil
+        coordinator.reset()
         userDismissedRun = false
         cancelBackgroundRefresh()
         let toEnd = Activity<SeimeiActivityAttributes>.activities
@@ -154,13 +257,58 @@ final class LiveActivityManager {
         _ = await operationTask?.value
     }
 
+    private func scheduleCompletionDismissal(
+        for activity: Activity<SeimeiActivityAttributes>,
+        dismissAt: Date,
+        generation: UInt64
+    ) {
+        let delay = max(0, dismissAt.timeIntervalSinceNow)
+        completionTimerTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard let self, !Task.isCancelled else { return }
+            let effect = self.coordinator.completionTimerFired(generation: generation)
+            guard case .endImmediately(let finalSnapshot) = effect else { return }
+            self.completionTimerTask = nil
+            if self.currentActivity?.id == activity.id {
+                self.currentActivity = nil
+            }
+            let settled = self.takePendingOnSettled()
+            let finalContent = finalSnapshot.map {
+                ActivityContent(state: SeimeiActivityAttributes.ContentState(snapshot: $0), staleDate: nil)
+            }
+            self.enqueue {
+                await activity.end(finalContent, dismissalPolicy: .immediate)
+                settled?()
+            }
+        }
+    }
+
+    private func cancelCompletionTimer() {
+        completionTimerTask?.cancel()
+        completionTimerTask = nil
+    }
+
+    private func takePendingOnSettled() -> (@MainActor () -> Void)? {
+        let cb = pendingOnSettled
+        pendingOnSettled = nil
+        return cb
+    }
+
+    private func firePendingOnSettled() {
+        takePendingOnSettled()?()
+    }
+
     private func activeActivity() -> Activity<SeimeiActivityAttributes>? {
         if let current = currentActivity {
             switch current.activityState {
             case .active:
                 return current
             case .dismissed:
-                userDismissedRun = true
+                if !coordinator.hasPendingCompletion {
+                    userDismissedRun = true
+                }
                 currentActivity = nil
             case .ended, .stale:
                 currentActivity = nil

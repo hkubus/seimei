@@ -15,6 +15,11 @@ struct SeimeiActivityAttributes: ActivityAttributes {
         var route: LiveActivityRoute
         var items: [LiveActivityTaskItem]
         var extraCount: Int
+        var completedSteps: Int
+        var totalSteps: Int
+        var completedTasks: Int
+        var totalTasks: Int
+        var finishedAt: Date?
 
         init(snapshot: LiveActivitySnapshot) {
             self.title = snapshot.title
@@ -27,11 +32,17 @@ struct SeimeiActivityAttributes: ActivityAttributes {
             self.route = snapshot.route
             self.items = snapshot.items
             self.extraCount = snapshot.extraCount
+            self.completedSteps = snapshot.completedSteps
+            self.totalSteps = snapshot.totalSteps
+            self.completedTasks = snapshot.completedTasks
+            self.totalTasks = snapshot.totalTasks
+            self.finishedAt = snapshot.finishedAt
         }
 
         private enum CodingKeys: String, CodingKey {
             case title, detail, runningCount, needsApproval, approvalCount
             case startedAt, phase, route, items, extraCount
+            case completedSteps, totalSteps, completedTasks, totalTasks, finishedAt
         }
 
         init(from decoder: Decoder) throws {
@@ -46,6 +57,11 @@ struct SeimeiActivityAttributes: ActivityAttributes {
             self.route = try c.decode(LiveActivityRoute.self, forKey: .route)
             self.items = try c.decodeIfPresent([LiveActivityTaskItem].self, forKey: .items) ?? []
             self.extraCount = max(0, try c.decodeIfPresent(Int.self, forKey: .extraCount) ?? 0)
+            self.completedSteps = max(0, try c.decodeIfPresent(Int.self, forKey: .completedSteps) ?? 0)
+            self.totalSteps = max(0, try c.decodeIfPresent(Int.self, forKey: .totalSteps) ?? 0)
+            self.completedTasks = max(0, try c.decodeIfPresent(Int.self, forKey: .completedTasks) ?? 0)
+            self.totalTasks = max(0, try c.decodeIfPresent(Int.self, forKey: .totalTasks) ?? 0)
+            self.finishedAt = try c.decodeIfPresent(Date.self, forKey: .finishedAt)
         }
 
         var totalItemCount: Int {
@@ -63,9 +79,19 @@ struct SeimeiActivityAttributes: ActivityAttributes {
                 phase: phase,
                 route: route,
                 items: items,
-                extraCount: extraCount
+                extraCount: extraCount,
+                completedSteps: completedSteps,
+                totalSteps: totalSteps,
+                completedTasks: completedTasks,
+                totalTasks: totalTasks,
+                finishedAt: finishedAt
             )
         }
+
+        var progressFraction: Double? { snapshot.progressFraction }
+        var progressLabel: String? { snapshot.progressLabel }
+        var compactProgressBadge: String? { snapshot.compactProgressBadge }
+        var finishedDurationText: String? { snapshot.finishedDurationText }
     }
 
     var brand: String

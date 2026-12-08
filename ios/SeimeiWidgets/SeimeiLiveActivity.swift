@@ -39,6 +39,7 @@ private enum ActivityPalette {
     static let running = Color(red: 0.796, green: 0.651, blue: 0.969)
     static let waiting = Color(red: 0.980, green: 0.702, blue: 0.340)
     static let done = Color(red: 0.651, green: 0.890, blue: 0.631)
+    static let failed = Color(red: 0.953, green: 0.545, blue: 0.659)
     static let lockScreenSurface = Color(red: 0.118, green: 0.118, blue: 0.180).opacity(0.90)
 
     static func accent(for phase: LiveActivityPhase) -> Color {
@@ -46,6 +47,7 @@ private enum ActivityPalette {
         case .running: return running
         case .waiting: return waiting
         case .done: return done
+        case .failed: return failed
         }
     }
 
@@ -54,6 +56,68 @@ private enum ActivityPalette {
         case .running: return "sparkles"
         case .waiting: return "exclamationmark.circle.fill"
         case .done: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    static func terminalLabel(for phase: LiveActivityPhase) -> String {
+        phase == .failed ? "Failed" : "Done"
+    }
+}
+
+/// Fixed-size circular progress ring used in Dynamic Island compact leading and minimal slots.
+private struct CompactProgressRing: View {
+    let fraction: Double
+    let color: Color
+    var size: CGFloat = 16
+    var lineWidth: CGFloat = 2.2
+    var label: String? = nil
+
+    var body: some View {
+        let clamped = min(1.0, max(0.08, fraction))
+        ZStack {
+            Circle()
+                .stroke(color.opacity(0.24), lineWidth: lineWidth)
+            Circle()
+                .trim(from: 0, to: clamped)
+                .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            if let label, !label.isEmpty {
+                Text(label)
+                    .font(.system(size: 8, weight: .bold).monospacedDigit())
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            } else {
+                Circle()
+                    .fill(color)
+                    .frame(width: 4, height: 4)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// Native linear progress bar paired with an optional compact ratio or step label.
+private struct ActivityProgressBar: View {
+    let fraction: Double
+    let color: Color
+    let label: String?
+    let labelColor: Color
+
+    var body: some View {
+        let clamped = min(1.0, max(0.0, fraction))
+        HStack(spacing: 8) {
+            ProgressView(value: clamped, total: 1.0)
+                .progressViewStyle(.linear)
+                .tint(color)
+            if let label, !label.isEmpty {
+                Text(label)
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(labelColor)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
         }
     }
 }
@@ -62,10 +126,17 @@ private struct CompactLeadingView: View {
     let state: SeimeiActivityAttributes.ContentState
 
     var body: some View {
-        Image(systemName: ActivityPalette.iconName(for: state.phase))
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(ActivityPalette.accent(for: state.phase))
-            .padding(.leading, 2)
+        let color = ActivityPalette.accent(for: state.phase)
+        Group {
+            if state.phase == .running, let fraction = state.progressFraction {
+                CompactProgressRing(fraction: fraction, color: color)
+            } else {
+                Image(systemName: ActivityPalette.iconName(for: state.phase))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(color)
+            }
+        }
+        .padding(.leading, 2)
     }
 }
 
@@ -76,8 +147,8 @@ private struct CompactTrailingView: View {
         let color = ActivityPalette.accent(for: state.phase)
         let badgeCount = state.totalItemCount
         HStack(spacing: 4) {
-            if state.phase == .done {
-                Text("Done")
+            if state.phase.isTerminal {
+                Text(ActivityPalette.terminalLabel(for: state.phase))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(color)
                     .lineLimit(1)
@@ -91,7 +162,16 @@ private struct CompactTrailingView: View {
                     .multilineTextAlignment(.trailing)
                     .frame(minWidth: 28, maxWidth: 44, alignment: .trailing)
 
-                if badgeCount > 1 {
+                if let progressBadge = state.compactProgressBadge {
+                    Text(progressBadge)
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.black)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(color, in: Capsule())
+                } else if badgeCount > 1 {
                     Text("\(badgeCount)")
                         .font(.system(size: 10, weight: .bold).monospacedDigit())
                         .foregroundStyle(.black)
@@ -113,7 +193,15 @@ private struct MinimalActivityView: View {
     var body: some View {
         let color = ActivityPalette.accent(for: state.phase)
         let badgeCount = state.totalItemCount
-        if state.phase == .running && badgeCount > 1 {
+        if state.phase == .running, let fraction = state.progressFraction {
+            CompactProgressRing(
+                fraction: fraction,
+                color: color,
+                size: 17,
+                lineWidth: 2.0,
+                label: badgeCount > 1 ? "\(badgeCount)" : nil
+            )
+        } else if state.phase == .running && badgeCount > 1 {
             Text("\(badgeCount)")
                 .font(.caption2.weight(.bold).monospacedDigit())
                 .foregroundStyle(color)
@@ -172,20 +260,39 @@ private struct ExpandedLeadingView: View {
 private struct ExpandedTrailingView: View {
     let state: SeimeiActivityAttributes.ContentState
 
+    private var activePillText: String? {
+        if let ratio = state.compactProgressBadge {
+            return ratio
+        }
+        let totalCount = state.totalItemCount
+        if totalCount > 2 || (state.runningCount > 1 && state.items.count <= 1) {
+            return "\(totalCount)"
+        }
+        if state.completedSteps > 0 {
+            return state.completedSteps == 1 ? "1 step" : "\(state.completedSteps) steps"
+        }
+        return nil
+    }
+
     var body: some View {
         let color = ActivityPalette.accent(for: state.phase)
-        let totalCount = state.totalItemCount
-        let showCountBadge = totalCount > 2 || (state.runningCount > 1 && state.items.count <= 1)
         HStack(spacing: 5) {
-            if state.phase == .done {
-                Text("Done")
+            if state.phase.isTerminal {
+                if let dur = state.finishedDurationText {
+                    Text(dur)
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                Text(ActivityPalette.terminalLabel(for: state.phase))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(color)
                     .lineLimit(1)
                     .fixedSize()
             } else {
-                if showCountBadge {
-                    Text("\(totalCount)")
+                if let pill = activePillText {
+                    Text(pill)
                         .font(.system(size: 11, weight: .bold).monospacedDigit())
                         .foregroundStyle(color)
                         .lineLimit(1)
@@ -211,9 +318,10 @@ private struct ExpandedBottomView: View {
     let state: SeimeiActivityAttributes.ContentState
 
     var body: some View {
+        let color = ActivityPalette.accent(for: state.phase)
         Group {
-            if state.phase == .done || state.items.count <= 1 {
-                VStack(alignment: .leading, spacing: 3) {
+            if state.phase.isTerminal || state.items.count <= 1 {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(state.title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
@@ -227,6 +335,15 @@ private struct ExpandedBottomView: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if let fraction = state.progressFraction {
+                        ActivityProgressBar(
+                            fraction: state.phase == .running ? max(0.06, fraction) : fraction,
+                            color: color,
+                            label: state.progressLabel,
+                            labelColor: state.phase.isTerminal ? color : .secondary
+                        )
+                        .padding(.top, 2)
                     }
                 }
             } else {
@@ -244,6 +361,15 @@ private struct ExpandedBottomView: View {
                             .truncationMode(.tail)
                             .padding(.leading, 12)
                     }
+                    if let fraction = state.progressFraction {
+                        ActivityProgressBar(
+                            fraction: state.phase == .running ? max(0.06, fraction) : fraction,
+                            color: color,
+                            label: state.progressLabel,
+                            labelColor: .secondary
+                        )
+                        .padding(.top, 2)
+                    }
                 }
             }
         }
@@ -260,9 +386,10 @@ private struct TaskRowView: View {
     let secondaryColor: Color
 
     var body: some View {
+        let itemColor = ActivityPalette.accent(for: item.phase)
         HStack(spacing: 6) {
             Circle()
-                .fill(ActivityPalette.accent(for: item.phase))
+                .fill(itemColor)
                 .frame(width: 6, height: 6)
             Text(item.name)
                 .font(.caption.weight(.semibold))
@@ -277,6 +404,16 @@ private struct TaskRowView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
+            if let badge = item.stepBadge {
+                if item.detail.isEmpty {
+                    Spacer(minLength: 6)
+                }
+                Text(badge)
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(itemColor)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -288,69 +425,98 @@ private struct LockScreenActivityView: View {
 
     var body: some View {
         let color = ActivityPalette.accent(for: state.phase)
-        if state.phase == .done || state.items.count <= 1 {
-            HStack(alignment: .center, spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(color.opacity(0.20))
-                        .frame(width: 38, height: 38)
-                    Image(systemName: ActivityPalette.iconName(for: state.phase))
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(color)
-                }
+        if state.phase.isTerminal || state.items.count <= 1 {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(color.opacity(0.20))
+                            .frame(width: 38, height: 38)
+                        Image(systemName: ActivityPalette.iconName(for: state.phase))
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(color)
+                    }
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(state.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-
-                        if state.needsApproval {
-                            Text(state.approvalCount > 1 ? "\(state.approvalCount) waiting" : "Needs OK")
-                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(.black)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(state.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
                                 .lineLimit(1)
-                                .fixedSize()
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(color, in: Capsule())
+                                .truncationMode(.tail)
+
+                            if state.needsApproval {
+                                Text(state.approvalCount > 1 ? "\(state.approvalCount) waiting" : "Needs OK")
+                                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(.black)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(color, in: Capsule())
+                            } else if !state.phase.isTerminal && state.progressFraction == nil && state.completedSteps > 0 {
+                                Text(state.completedSteps == 1 ? "1 step" : "\(state.completedSteps) steps")
+                                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(color)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(color.opacity(0.20), in: Capsule())
+                            }
+                        }
+
+                        if !state.detail.isEmpty {
+                            Text(state.detail)
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.75))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                     }
 
-                    if !state.detail.isEmpty {
-                        Text(state.detail)
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.75))
+                    Spacer(minLength: 6)
+
+                    VStack(alignment: .trailing, spacing: 2) {
+                        if state.phase.isTerminal {
+                            HStack(spacing: 4) {
+                                if let dur = state.finishedDurationText {
+                                    Text(dur)
+                                        .font(.caption.weight(.medium).monospacedDigit())
+                                        .foregroundStyle(.white.opacity(0.75))
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                }
+                                Text(ActivityPalette.terminalLabel(for: state.phase))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(color)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                        } else {
+                            Text(state.startedAt, style: .timer)
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(state.needsApproval ? color : .white)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .multilineTextAlignment(.trailing)
+                                .frame(minWidth: 34, maxWidth: 54, alignment: .trailing)
+                        }
+                        Text(brand)
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.55))
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
                 }
 
-                Spacer(minLength: 6)
-
-                VStack(alignment: .trailing, spacing: 2) {
-                    if state.phase == .done {
-                        Text("Done")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(color)
-                            .lineLimit(1)
-                            .fixedSize()
-                    } else {
-                        Text(state.startedAt, style: .timer)
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(state.needsApproval ? color : .white)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .multilineTextAlignment(.trailing)
-                            .frame(minWidth: 34, maxWidth: 54, alignment: .trailing)
-                    }
-                    Text(brand)
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.55))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                if let fraction = state.progressFraction {
+                    ActivityProgressBar(
+                        fraction: state.phase == .running ? max(0.06, fraction) : fraction,
+                        color: color,
+                        label: state.progressLabel,
+                        labelColor: state.phase.isTerminal ? color : .white.opacity(0.75)
+                    )
                 }
             }
             .padding(.horizontal, 16)
@@ -403,6 +569,15 @@ private struct LockScreenActivityView: View {
                         .minimumScaleFactor(0.85)
                         .multilineTextAlignment(.trailing)
                         .frame(minWidth: 34, maxWidth: 54, alignment: .trailing)
+                }
+
+                if let fraction = state.progressFraction {
+                    ActivityProgressBar(
+                        fraction: state.phase == .running ? max(0.06, fraction) : fraction,
+                        color: color,
+                        label: state.progressLabel,
+                        labelColor: .white.opacity(0.75)
+                    )
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
