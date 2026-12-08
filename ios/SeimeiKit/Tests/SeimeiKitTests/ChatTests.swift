@@ -674,6 +674,62 @@ final class ChatTests: XCTestCase {
         ios17.unpin()
         ios17.setUserInteracting(false)
         XCTAssertFalse(ios17.pinned)
+
+        // Small upward scroll past reattachThreshold unpins on release so layout updates do not yank back.
+        var gentle = BottomPinState(pinned: true)
+        gentle.setUserInteracting(true)
+        XCTAssertFalse(
+            gentle.updateGeometry(
+                oldContentHeight: 3000, newContentHeight: 3000,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 32, loadingOlder: false, now: 200.0
+            )
+        )
+        gentle.setUserInteracting(false)
+        XCTAssertFalse(gentle.pinned)
+        XCTAssertFalse(
+            gentle.updateGeometry(
+                oldContentHeight: 3000, newContentHeight: 3080,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 112, loadingOlder: false, now: 200.5
+            )
+        )
+    }
+
+    func testBottomPinStateDistanceAccountsForContentInsets() {
+        // Overflowing scroll view with top header (113pt) and bottom composer + safe area (95pt).
+        let atBottom = BottomPinState.distanceFromBottom(
+            contentHeight: 3000, contentInsetTop: 113, contentInsetBottom: 95,
+            containerHeight: 852, contentOffsetY: 2243
+        )
+        XCTAssertEqual(atBottom, 0)
+
+        // Scrolling up 70pt reports the exact 70pt offset instead of being hidden by contentInsetBottom.
+        let scrolledUp = BottomPinState.distanceFromBottom(
+            contentHeight: 3000, contentInsetTop: 113, contentInsetBottom: 95,
+            containerHeight: 852, contentOffsetY: 2173
+        )
+        XCTAssertEqual(scrolledUp, 70)
+
+        // Keyboard open (390pt bottom inset): scrolling up 50pt still reports 50pt.
+        let keyboardUp = BottomPinState.distanceFromBottom(
+            contentHeight: 3000, contentInsetTop: 113, contentInsetBottom: 390,
+            containerHeight: 852, contentOffsetY: 2488
+        )
+        XCTAssertEqual(keyboardUp, 50)
+
+        // Short content resting at -contentInsetTop has zero distance from bottom.
+        let shortList = BottomPinState.distanceFromBottom(
+            contentHeight: 200, contentInsetTop: 113, contentInsetBottom: 95,
+            containerHeight: 852, contentOffsetY: -113
+        )
+        XCTAssertEqual(shortList, 0)
+
+        // Visible viewport height excludes top and bottom insets.
+        XCTAssertEqual(
+            BottomPinState.visibleViewportHeight(containerHeight: 852, contentInsetTop: 113, contentInsetBottom: 95),
+            644
+        )
     }
 
     func testOffscreenPingStateTracksAboveViewportEditsFinishesAndClears() {

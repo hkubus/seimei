@@ -1715,9 +1715,13 @@ final class Model {
     func refreshWorkers() async {
         if let r = try? await api.get("api/workers") {
             let list = (r["workers"] as? [[String: Any]]) ?? (r["list"] as? [[String: Any]]) ?? []
-            allWorkers = list.compactMap(WorkerInfo.init)
-            workers = (allWorkers ?? []).filter { !$0.archived }
-            syncLiveActivity()
+            let nextAll = list.compactMap(WorkerInfo.init)
+            let nextActive = nextAll.filter { !$0.archived }
+            if allWorkers != nextAll { allWorkers = nextAll }
+            if workers != nextActive {
+                workers = nextActive
+                syncLiveActivity()
+            }
         }
     }
 

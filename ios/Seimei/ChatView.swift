@@ -19,7 +19,8 @@ struct ChatView: View {
     @State private var pickingPhotos = false
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var pickingFile = false
-    @State private var pinState = BottomPinState(pinned: true)
+    @State private var pinTracker = BottomPinTracker(pinned: true)
+    @State private var isPinned = true
     @State private var pingState = OffscreenPingState()
     @State private var visibility = VisibleRowsTracker()
     @State private var settleTask: Task<Void, Never>?
@@ -64,7 +65,7 @@ struct ChatView: View {
                         }
                     }
 
-                if !pinState.pinned && !items.isEmpty {
+                if !isPinned && !items.isEmpty {
                     latestButton(proxy: proxy)
                         .padding(.trailing, 16)
                         .padding(.bottom, max(64, composerHeight + 12))
@@ -78,7 +79,7 @@ struct ChatView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
-            .animation(Motion.snappy, value: pinState.pinned)
+            .animation(Motion.snappy, value: isPinned)
             .animation(Motion.snappy, value: pingState)
         }
         .photosPicker(isPresented: $pickingPhotos, selection: $selectedPhotos, maxSelectionCount: 4, matching: .images)
@@ -117,7 +118,8 @@ struct ChatView: View {
 
     private func pinToBottom(proxy: ScrollViewProxy, animated: Bool, settle: Bool) {
         guard model.gotoItemKey == nil else { return }
-        pinState.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: settle ? 0.9 : 0.25)
+        pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: settle ? 0.9 : 0.25)
+        if !isPinned { isPinned = true }
         settleTask?.cancel()
         if animated {
             withAnimation(Motion.spring) {
@@ -129,10 +131,10 @@ struct ChatView: View {
         guard settle else { return }
         settleTask = runBottomSettle(
             proxy: proxy,
-            isPinned: { pinState.pinned },
-            isInteracting: { pinState.userInteracting },
+            isPinned: { pinTracker.state.pinned },
+            isInteracting: { pinTracker.state.userInteracting },
             isLoadingOlder: { model.loadingOlder },
-            needsTick: { !pinState.hasGeometry || pinState.lastDistance > BottomPinState.repinThreshold }
+            needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
         )
     }
 
@@ -208,7 +210,8 @@ struct ChatView: View {
         withAnimation(Motion.snappy) {
             pingState = next
         }
-        pinState.unpin()
+        pinTracker.unpin()
+        if isPinned { isPinned = false }
         settleTask?.cancel()
         model.jumpToItem(target.key)
     }
@@ -260,7 +263,7 @@ struct ChatView: View {
                 }
 
                 LiveStreamsSection(model: model, lane: lane, lastItemId: items.last?.id, onFallbackScroll: {
-                    guard pinState.pinned, !pinState.userInteracting, !pinState.hasGeometry else { return }
+                    guard pinTracker.state.pinned, !pinTracker.state.userInteracting, !pinTracker.state.hasGeometry else { return }
                     proxy.scrollTo("bottom", anchor: .bottom)
                 })
 
@@ -272,13 +275,15 @@ struct ChatView: View {
                     .frame(height: 1)
                     .id("bottom")
                     .onAppear {
-                        if !pinState.hasGeometry && !pinState.userInteracting {
-                            pinState.pinned = true
+                        if !pinTracker.state.hasGeometry && !pinTracker.state.userInteracting {
+                            pinTracker.setPinned(true)
+                            if !isPinned { isPinned = true }
                         }
                     }
                     .onDisappear {
-                        if !pinState.hasGeometry && pinState.userInteracting {
-                            pinState.pinned = false
+                        if !pinTracker.state.hasGeometry && pinTracker.state.userInteracting {
+                            pinTracker.setPinned(false)
+                            if isPinned { isPinned = false }
                         }
                     }
             }
@@ -289,13 +294,16 @@ struct ChatView: View {
         .scrollDismissesKeyboard(.interactively)
         .background(t.surfaceLow)
         .trackBottomScroll(
-            state: $pinState,
+            tracker: pinTracker,
             loadingOlder: model.loadingOlder,
+            onPinnedChange: { pinned in
+                if isPinned != pinned { isPinned = pinned }
+            },
             onUserScrollStart: {
                 settleTask?.cancel()
             },
             onRepin: {
-                guard pinState.pinned, !pinState.userInteracting, !model.loadingOlder, model.gotoItemKey == nil else {
+                guard pinTracker.state.pinned, !pinTracker.state.userInteracting, !model.loadingOlder, model.gotoItemKey == nil else {
                     return
                 }
                 proxy.scrollTo("bottom", anchor: .bottom)
@@ -304,7 +312,8 @@ struct ChatView: View {
         .onAppear {
             if model.chatLane == lane, let target = model.gotoItemKey {
                 model.gotoItemKey = nil
-                pinState.unpin()
+                pinTracker.unpin()
+                if isPinned { isPinned = false }
                 settleTask?.cancel()
                 proxy.scrollTo(target, anchor: .center)
                 DispatchQueue.main.async {
@@ -321,7 +330,8 @@ struct ChatView: View {
             }
             if let target = model.gotoItemKey {
                 model.gotoItemKey = nil
-                pinState.unpin()
+                pinTracker.unpin()
+                if isPinned { isPinned = false }
                 settleTask?.cancel()
                 withAnimation(Motion.spring) {
                     proxy.scrollTo(target, anchor: .center)
@@ -329,14 +339,14 @@ struct ChatView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active && pinState.pinned && model.gotoItemKey == nil && !items.isEmpty {
+            if phase == .active && pinTracker.state.pinned && !pinTracker.state.userInteracting && model.gotoItemKey == nil && !items.isEmpty {
                 pinToBottom(proxy: proxy, animated: false, settle: true)
             }
         }
         .onChange(of: model.historyGeneration) { _, _ in
             if !pingState.isEmpty { pingState.clear() }
             guard model.gotoItemKey == nil else { return }
-            if pinState.pinned {
+            if pinTracker.state.pinned && !pinTracker.state.userInteracting {
                 pinToBottom(proxy: proxy, animated: false, settle: true)
             }
         }
@@ -367,7 +377,8 @@ struct ChatView: View {
         .onChange(of: model.gotoItemKey) { _, target in
             guard model.chatLane == lane, let target else { return }
             model.gotoItemKey = nil
-            pinState.unpin()
+            pinTracker.unpin()
+            if isPinned { isPinned = false }
             settleTask?.cancel()
             withAnimation(Motion.spring) {
                 proxy.scrollTo(target, anchor: .center)
@@ -386,7 +397,7 @@ struct ChatView: View {
             let newLastId = newSig.split(separator: ":", omittingEmptySubsequences: false).dropFirst().first
             if wasEmpty {
                 pinToBottom(proxy: proxy, animated: false, settle: true)
-            } else if pinState.pinned || isOpenApproval {
+            } else if !pinTracker.state.userInteracting && (pinTracker.state.pinned || isOpenApproval) {
                 // Non-animated settle when compaction shrinks the list in place; animated when a new row lands.
                 pinToBottom(proxy: proxy, animated: oldLastId != newLastId, settle: true)
             }
@@ -396,11 +407,11 @@ struct ChatView: View {
             pinToBottom(proxy: proxy, animated: true, settle: true)
         }
         .onChange(of: model.dispatcherBusy) { _, busy in
-            guard busy, lane == "c", pinState.pinned, !pinState.userInteracting else { return }
+            guard busy, lane == "c", pinTracker.state.pinned, !pinTracker.state.userInteracting else { return }
             pinToBottom(proxy: proxy, animated: true, settle: false)
         }
         .onChange(of: model.quickBusy) { _, busy in
-            guard busy > 0, lane == "c", pinState.pinned, !pinState.userInteracting else { return }
+            guard busy > 0, lane == "c", pinTracker.state.pinned, !pinTracker.state.userInteracting else { return }
             pinToBottom(proxy: proxy, animated: true, settle: false)
         }
     }
@@ -448,7 +459,8 @@ struct ChatView: View {
 
     private var loadOlderButton: some View {
         Button {
-            pinState.unpin()
+            pinTracker.unpin()
+            if isPinned { isPinned = false }
             settleTask?.cancel()
             model.loadOlder()
         } label: {
@@ -652,6 +664,7 @@ struct SwipeToReply<Content: View>: View {
     // Non-observed gesture tracker so rejected vertical scrolls never invalidate SwipeToReply.body.
     private final class SwipeTracker {
         var lock: DragLock = .none
+        var startLocation: CGPoint?
         var crossed = false
         var excludedRects: [CGRect] = []
         var horizontalScrollActive = false
@@ -690,6 +703,11 @@ struct SwipeToReply<Content: View>: View {
             DragGesture(minimumDistance: 24, coordinateSpace: SwipeToReplySpace.space)
                 .updating($phase) { value, state, _ in
                     guard enabled else { return }
+                    if stateTracker.startLocation != value.startLocation {
+                        stateTracker.startLocation = value.startLocation
+                        stateTracker.lock = .none
+                        stateTracker.crossed = false
+                    }
                     if stateTracker.lock == .rejected { return }
                     switch state {
                     case .inactive:
@@ -716,6 +734,11 @@ struct SwipeToReply<Content: View>: View {
                 }
                 .onChanged { value in
                     guard enabled else { return }
+                    if stateTracker.startLocation != value.startLocation {
+                        stateTracker.startLocation = value.startLocation
+                        stateTracker.lock = .none
+                        stateTracker.crossed = false
+                    }
                     if stateTracker.lock == .none {
                         if isExcluded(value.startLocation) {
                             stateTracker.lock = .rejected
@@ -741,6 +764,7 @@ struct SwipeToReply<Content: View>: View {
                     let shouldReply = stateTracker.lock == .pulling && stateTracker.crossed && !stateTracker.horizontalScrollActive
                         && -value.translation.width >= threshold * 0.8
                     stateTracker.lock = .none
+                    stateTracker.startLocation = nil
                     stateTracker.crossed = false
                     if shouldReply { onReply() }
                 },
@@ -762,6 +786,7 @@ struct SwipeToReply<Content: View>: View {
         .onChange(of: phase) { _, next in
             if next == .inactive {
                 stateTracker.lock = .none
+                stateTracker.startLocation = nil
                 stateTracker.crossed = false
             }
         }
@@ -1149,6 +1174,7 @@ struct ChatRowView: View {
     let lane: String
     var flashing: Bool = false
     var allowRunningSpinner: Bool = true
+    var allowReply: Bool = true
     var onOpenImage: ((String) -> Void)? = nil
     var onDownloadFile: ((FileRef) -> Void)? = nil
 
@@ -1331,7 +1357,7 @@ struct ChatRowView: View {
         text: String, ts: Double, anchor: SeimeiKit.Anchor?, replyId: Int64,
         offer: Bool, voiced: Bool, trace: TurnTrace?, tag: MessageTag?
     ) -> some View {
-        let quote = item.quote(lane: lane)
+        let quote = allowReply ? item.quote(lane: lane) : nil
         let isQuick = tag == .alongside
         return SwipeToReply(enabled: quote != nil) {
             if let q = quote {
@@ -2538,6 +2564,60 @@ struct ImageLightboxView: View {
 
 // MARK: - Bottom-Pinned Scroll Tracking
 
+/// Non-observed holder for BottomPinState so 60-120 Hz scroll updates never invalidate ScrollView bodies.
+@MainActor
+final class BottomPinTracker {
+    var state: BottomPinState
+
+    init(pinned: Bool = true) {
+        self.state = BottomPinState(pinned: pinned)
+    }
+
+    func beginPin(now: Double, settleFor: Double = 0.9) {
+        state.beginPin(now: now, settleFor: settleFor)
+    }
+
+    func unpin(onPinnedChange: ((Bool) -> Void)? = nil) {
+        let wasPinned = state.pinned
+        state.unpin()
+        if state.pinned != wasPinned { onPinnedChange?(state.pinned) }
+    }
+
+    func setPinned(_ pinned: Bool) {
+        state.pinned = pinned
+    }
+
+    func setUserInteracting(_ active: Bool, onPinnedChange: ((Bool) -> Void)? = nil) {
+        let wasPinned = state.pinned
+        state.setUserInteracting(active)
+        if state.pinned != wasPinned { onPinnedChange?(state.pinned) }
+    }
+
+    func updateGeometry(
+        oldContentHeight: Double,
+        newContentHeight: Double,
+        oldViewportHeight: Double,
+        newViewportHeight: Double,
+        distanceFromBottom: Double,
+        loadingOlder: Bool,
+        now: Double,
+        onPinnedChange: ((Bool) -> Void)? = nil
+    ) -> Bool {
+        let wasPinned = state.pinned
+        let needsRepin = state.updateGeometry(
+            oldContentHeight: oldContentHeight,
+            newContentHeight: newContentHeight,
+            oldViewportHeight: oldViewportHeight,
+            newViewportHeight: newViewportHeight,
+            distanceFromBottom: distanceFromBottom,
+            loadingOlder: loadingOlder,
+            now: now
+        )
+        if state.pinned != wasPinned { onPinnedChange?(state.pinned) }
+        return needsRepin
+    }
+}
+
 private struct ScrollBottomMetrics: Equatable {
     let contentHeight: Double
     let viewportHeight: Double
@@ -2568,8 +2648,9 @@ extension View {
     /// Tracks bottom-pinning cleanly on iOS 18+ via ScrollGeometry/ScrollPhase and falls back to drag-aware tracking on iOS 17.
     @ViewBuilder
     func trackBottomScroll(
-        state: Binding<BottomPinState>,
+        tracker: BottomPinTracker,
         loadingOlder: Bool = false,
+        onPinnedChange: ((Bool) -> Void)? = nil,
         onUserScrollStart: @escaping () -> Void,
         onRepin: @escaping () -> Void
     ) -> some View {
@@ -2578,26 +2659,37 @@ extension View {
                 .onScrollPhaseChange { _, newPhase in
                     let active = newPhase == .tracking || newPhase == .interacting || newPhase == .decelerating
                     if active { onUserScrollStart() }
-                    state.wrappedValue.setUserInteracting(active)
+                    tracker.setUserInteracting(active, onPinnedChange: onPinnedChange)
                 }
                 .onScrollGeometryChange(for: ScrollBottomMetrics.self) { geo in
                     let contentHeight = Double(geo.contentSize.height).rounded()
-                    let viewportHeight = Double(geo.visibleRect.height).rounded()
-                    let distance = max(0, Double(geo.contentSize.height - geo.visibleRect.maxY)).rounded()
+                    let viewportHeight = BottomPinState.visibleViewportHeight(
+                        containerHeight: Double(geo.containerSize.height),
+                        contentInsetTop: Double(geo.contentInsets.top),
+                        contentInsetBottom: Double(geo.contentInsets.bottom)
+                    )
+                    let distance = BottomPinState.distanceFromBottom(
+                        contentHeight: Double(geo.contentSize.height),
+                        contentInsetTop: Double(geo.contentInsets.top),
+                        contentInsetBottom: Double(geo.contentInsets.bottom),
+                        containerHeight: Double(geo.containerSize.height),
+                        contentOffsetY: Double(geo.contentOffset.y)
+                    )
                     return ScrollBottomMetrics(
                         contentHeight: contentHeight,
                         viewportHeight: viewportHeight,
                         distanceFromBottom: distance
                     )
                 } action: { old, new in
-                    let needsRepin = state.wrappedValue.updateGeometry(
+                    let needsRepin = tracker.updateGeometry(
                         oldContentHeight: old.contentHeight,
                         newContentHeight: new.contentHeight,
                         oldViewportHeight: old.viewportHeight,
                         newViewportHeight: new.viewportHeight,
                         distanceFromBottom: new.distanceFromBottom,
                         loadingOlder: loadingOlder,
-                        now: Date().timeIntervalSinceReferenceDate
+                        now: Date().timeIntervalSinceReferenceDate,
+                        onPinnedChange: onPinnedChange
                     )
                     if needsRepin {
                         DispatchQueue.main.async {
@@ -2609,17 +2701,17 @@ extension View {
             self.simultaneousGesture(
                 DragGesture(minimumDistance: 8)
                     .onChanged { value in
-                        if !state.wrappedValue.userInteracting {
+                        if !tracker.state.userInteracting {
                             onUserScrollStart()
-                            state.wrappedValue.setUserInteracting(true)
+                            tracker.setUserInteracting(true, onPinnedChange: onPinnedChange)
                         }
                         // Finger dragging down scrolls content up toward older messages.
                         if value.translation.height > 12 {
-                            state.wrappedValue.unpin()
+                            tracker.unpin(onPinnedChange: onPinnedChange)
                         }
                     }
                     .onEnded { _ in
-                        state.wrappedValue.setUserInteracting(false)
+                        tracker.setUserInteracting(false, onPinnedChange: onPinnedChange)
                     }
             )
         }

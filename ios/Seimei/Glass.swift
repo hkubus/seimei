@@ -112,8 +112,21 @@ struct InteractivePopEnabler: UIViewControllerRepresentable {
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard allowPop, let nav = navigationController else { return false }
-            return nav.viewControllers.count > 1 && nav.transitionCoordinator == nil
+            guard allowPop, let nav = navigationController,
+                  nav.viewControllers.count > 1, nav.transitionCoordinator == nil else {
+                return false
+            }
+            if let pan = gestureRecognizer as? UIPanGestureRecognizer {
+                let v = pan.velocity(in: nav.view)
+                if v != .zero {
+                    return v.x > 0 && v.x >= abs(v.y)
+                }
+                let t = pan.translation(in: nav.view)
+                if t != .zero {
+                    return t.x > 0 && t.x >= abs(t.y)
+                }
+            }
+            return true
         }
 
         func gestureRecognizer(
@@ -127,10 +140,12 @@ struct InteractivePopEnabler: UIViewControllerRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            guard allowPop, let nav = navigationController, nav.viewControllers.count > 1 else {
+            guard allowPop, let nav = navigationController, nav.viewControllers.count > 1,
+                  otherGestureRecognizer is UIPanGestureRecognizer else {
                 return false
             }
-            return otherGestureRecognizer is UIPanGestureRecognizer
+            // Only delay pan gestures when the touch starts at the leading edge so vertical scroll stays immediate.
+            return gestureRecognizer.location(in: nav.view).x <= 44
         }
     }
 }

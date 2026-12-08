@@ -21,7 +21,9 @@ struct MainView: View {
     // Non-observed gesture tracker so rejected vertical scrolls never invalidate MainView.body.
     private final class DrawerGestureTracker {
         var openLock: DragLock = .none
+        var openStart: CGPoint?
         var closeLock: DragLock = .none
+        var closeStart: CGPoint?
     }
 
     @State private var drawerOpen = false
@@ -66,7 +68,9 @@ struct MainView: View {
         .onChange(of: dragState) { _, next in
             if next == .inactive {
                 gestureTracker.openLock = .none
+                gestureTracker.openStart = nil
                 gestureTracker.closeLock = .none
+                gestureTracker.closeStart = nil
             }
         }
     }
@@ -327,6 +331,10 @@ struct MainView: View {
         return DragGesture(minimumDistance: 20, coordinateSpace: .global)
             .updating($dragState) { value, state, _ in
                 guard !drawerOpen && model.navPath.isEmpty else { return }
+                if tracker.openStart != value.startLocation {
+                    tracker.openStart = value.startLocation
+                    tracker.openLock = .none
+                }
                 if tracker.openLock == .rejected { return }
                 switch state {
                 case .inactive:
@@ -347,6 +355,10 @@ struct MainView: View {
             }
             .onChanged { value in
                 guard !drawerOpen && model.navPath.isEmpty else { return }
+                if tracker.openStart != value.startLocation {
+                    tracker.openStart = value.startLocation
+                    tracker.openLock = .none
+                }
                 if tracker.openLock == .none {
                     let nearEdge = value.startLocation.x <= 48
                     let dx = value.translation.width
@@ -364,6 +376,7 @@ struct MainView: View {
             .onEnded { value in
                 let wasTracking = tracker.openLock == .tracking
                 tracker.openLock = .none
+                tracker.openStart = nil
                 guard wasTracking else { return }
                 let shouldOpen = value.translation.width > width * 0.30
                     || value.predictedEndTranslation.width > width * 0.48
@@ -380,6 +393,10 @@ struct MainView: View {
         return DragGesture(minimumDistance: 20, coordinateSpace: .global)
             .updating($dragState) { value, state, _ in
                 guard drawerOpen else { return }
+                if tracker.closeStart != value.startLocation {
+                    tracker.closeStart = value.startLocation
+                    tracker.closeLock = .none
+                }
                 if tracker.closeLock == .rejected { return }
                 switch state {
                 case .inactive:
@@ -399,6 +416,10 @@ struct MainView: View {
             }
             .onChanged { value in
                 guard drawerOpen else { return }
+                if tracker.closeStart != value.startLocation {
+                    tracker.closeStart = value.startLocation
+                    tracker.closeLock = .none
+                }
                 if tracker.closeLock == .none {
                     let dx = value.translation.width
                     let dy = value.translation.height
@@ -408,6 +429,7 @@ struct MainView: View {
             .onEnded { value in
                 let wasTracking = tracker.closeLock == .tracking
                 tracker.closeLock = .none
+                tracker.closeStart = nil
                 guard wasTracking else { return }
                 let shouldClose = value.translation.width < -width * 0.28
                     || value.predictedEndTranslation.width < -width * 0.45
