@@ -61,10 +61,11 @@ async fn start_app(
     (app, port, handle)
 }
 
-async fn send_api(port: u16, body: Value) {
+async fn send_api(port: u16, body: Value) -> Value {
     let raw = body.to_string();
     let r = tokio::task::spawn_blocking(move || post_json(port, "/api/send", &[], &raw)).await.unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
+    serde_json::from_str(&r.body).expect("send json")
 }
 
 fn heard(log: &Path) -> Vec<String> {
@@ -154,7 +155,14 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
     assert!(busy_state["turn_steps"].as_u64().unwrap_or(0) >= 1, "{busy_state}");
     assert!(busy_state["turn_started"].as_f64().unwrap_or(0.0) > 0.0, "{busy_state}");
 
-    send_api(port, json!({"text": "what is 2+2?", "mode": "parallel"})).await;
+    let par_res = send_api(port, json!({"text": "what is 2+2?", "mode": "parallel", "cid": "cid-par"})).await;
+    assert_eq!(par_res["ok"], json!(true));
+    assert_eq!(par_res["mode"], json!("parallel"));
+    assert_eq!(par_res["event"]["type"], json!("user"));
+    assert_eq!(par_res["event"]["id"], par_res["id"]);
+    assert!(par_res["id"].as_i64().unwrap_or(0) > 0, "{par_res}");
+    assert_eq!(par_res["event"]["cid"], json!("cid-par"));
+    assert_eq!(par_res["event"]["parallel"], json!(true));
 
     // The quick reply arrives while the slow task is still running.
     assert!(
@@ -238,7 +246,13 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
 
     // Parallel mode while idle falls back to the main dispatcher.
     let from = srv.events.last_id();
-    send_api(port, json!({"text": "idle fallback", "mode": "parallel"})).await;
+    let disp_res = send_api(port, json!({"text": "idle fallback", "mode": "parallel", "cid": "cid-disp"})).await;
+    assert_eq!(disp_res["ok"], json!(true));
+    assert_eq!(disp_res["mode"], json!("dispatcher"));
+    assert_eq!(disp_res["event"]["type"], json!("user"));
+    assert_eq!(disp_res["event"]["id"], disp_res["id"]);
+    assert!(disp_res["id"].as_i64().unwrap_or(0) > 0, "{disp_res}");
+    assert_eq!(disp_res["event"]["cid"], json!("cid-disp"));
     assert!(
         until(10, || {
             let evs = after(&srv, from);
@@ -280,7 +294,14 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
         })
         .await
     );
-    send_api(port, json!({"text": "queued follow-up", "mode": "queue"})).await;
+    let queue_res = send_api(port, json!({"text": "queued follow-up", "mode": "queue", "cid": "cid-queue"})).await;
+    assert_eq!(queue_res["ok"], json!(true));
+    assert_eq!(queue_res["mode"], json!("queue"));
+    assert_eq!(queue_res["event"]["type"], json!("user"));
+    assert_eq!(queue_res["event"]["id"], queue_res["id"]);
+    assert!(queue_res["id"].as_i64().unwrap_or(0) > 0, "{queue_res}");
+    assert_eq!(queue_res["event"]["cid"], json!("cid-queue"));
+    assert_eq!(queue_res["event"]["queued"], json!(true));
     assert!(
         until(15, || {
             let evs = after(&srv, from);

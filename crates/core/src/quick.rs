@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 
 use crate::audit::{Audit, Call};
 use crate::dispatcher::{Dispatcher, FORMAT, human, quoted, result_text, summarize};
-use crate::events::EventLog;
+use crate::events::{Event, EventLog};
 use crate::paths::home;
 use crate::util::{chars, local_time, now, uuid4};
 use crate::workers::{Mode, Pool, THREAD_TOOLS, acp_thread_mode, harness, shaped};
@@ -151,7 +151,7 @@ impl QuickLane {
     }
 
     /// Logs the user's message in chat immediately and spawns an independent quick-answer turn.
-    pub fn send(self: &Arc<Self>, req: QuickRequest) -> i64 {
+    pub fn send(self: &Arc<Self>, req: QuickRequest) -> Event {
         let (shown, said) = req.reply.as_ref().map(quoted).unwrap_or_default();
         let mut ev = json!({"type": "user", "text": req.text, "lane": "c", "parallel": true});
         if let Some(c) = &req.cid {
@@ -181,7 +181,7 @@ impl QuickLane {
         tokio::spawn(async move {
             me.run_one(user_id, req, said, re_text).await;
         });
-        user_id
+        logged
     }
 
     async fn run_one(self: Arc<Self>, user_id: i64, req: QuickRequest, reply_quote: String, re_text: String) {

@@ -16,7 +16,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::approvals::Approvals;
 use crate::audit::{Audit, Call};
-use crate::events::EventLog;
+use crate::events::{Event, EventLog};
 use crate::harness::{self, Ev, Harness, Spec};
 use crate::paths::expand;
 use crate::tools::Tools;
@@ -2038,8 +2038,8 @@ impl Dispatcher {
         files: &[Value],
         cid: Option<&str>,
         reply: Option<&Value>,
-    ) {
-        self.post(text, names, images, files, cid, reply, None, None, false);
+    ) -> Event {
+        self.post(text, names, images, files, cid, reply, None, None, false)
     }
 
     /// Logs the user's message with a queued mark and runs it as its own turn after the active turn finishes.
@@ -2051,7 +2051,7 @@ impl Dispatcher {
         files: &[Value],
         cid: Option<&str>,
         reply: Option<&Value>,
-    ) -> i64 {
+    ) -> Event {
         self.post(text, names, images, files, cid, reply, None, None, true)
     }
 
@@ -2072,12 +2072,12 @@ impl Dispatcher {
 
     /// The voice partner's ask_seimei: the request in the thread as the user's, marked voice, and to the dispatcher with a [voice] tag. Returns its event id: the reply answers it.
     pub fn send_voice(&self, text: &str) -> i64 {
-        self.post(text, &[], vec![], &[], None, None, None, Some(("", false)), false)
+        self.post(text, &[], vec![], &[], None, None, None, Some(("", false)), false)["id"].as_i64().unwrap_or(0)
     }
 
     /// What the user said in a direct voice call: in the thread marked spoken, and to the dispatcher with a [voice call] tag and `extra` after it. Returns its event id: the reply answers it.
     pub fn send_spoken(&self, text: &str, extra: &str) -> i64 {
-        self.post(text, &[], vec![], &[], None, None, None, Some((extra, true)), false)
+        self.post(text, &[], vec![], &[], None, None, None, Some((extra, true)), false)["id"].as_i64().unwrap_or(0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2093,7 +2093,7 @@ impl Dispatcher {
         // A voice message: what goes to the dispatcher after the text, and whether the user said it in a direct call.
         voice: Option<(&str, bool)>,
         queued: bool,
-    ) -> i64 {
+    ) -> Event {
         let (shown, said) = reply.map(quoted).unwrap_or_default();
         let mut ev = json!({"type": "user", "text": text});
         if queued {
@@ -2167,7 +2167,7 @@ impl Dispatcher {
             Cmd::Deliver { text, images, src: Some(Source::User(id)) }
         };
         let _ = self.tx.send(cmd);
-        id
+        ev
     }
 
     /// Something the dispatcher should know, delivered with its next message.

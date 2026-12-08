@@ -287,6 +287,7 @@ final class Model {
     @ObservationIgnored private var searchSeq = 0
     @ObservationIgnored private var detailGen = 0
     @ObservationIgnored private var rawEvents: [[String: Any]] = []
+    @ObservationIgnored private var seenEventIds: Set<Int64> = []
     @ObservationIgnored private var lastEventId: Int64 = 0
     @ObservationIgnored private var firstEventId: Int64 = 0
     @ObservationIgnored private var chatLog = ChatLog(lane: "c", compactTurns: true)
@@ -796,6 +797,7 @@ final class Model {
         pendingAnswers = []
         pendingMessages = []
         rawEvents = []
+        seenEventIds = []
         lastEventId = 0
         firstEventId = 0
         hasOlder = false
@@ -991,6 +993,10 @@ final class Model {
         applyServerBuild(r)
         let evs = (r["events"] as? [[String: Any]]) ?? []
         rawEvents = evs
+        seenEventIds = Set(evs.compactMap {
+            let id = jsonInt64($0, "id")
+            return id > 0 ? id : nil
+        })
         lastEventId = jsonInt64(r, "last")
         firstEventId = evs.first.map { jsonInt64($0, "id") } ?? 0
         hasOlder = firstEventId > 1
@@ -1018,6 +1024,10 @@ final class Model {
                     hasOlder = false
                 } else {
                     rawEvents.insert(contentsOf: evs, at: 0)
+                    for ev in evs {
+                        let id = jsonInt64(ev, "id")
+                        if id > 0 { seenEventIds.insert(id) }
+                    }
                     firstEventId = jsonInt64(rawEvents[0], "id")
                     hasOlder = firstEventId > 1
                     rebuildLogs()
@@ -1145,12 +1155,52 @@ final class Model {
         syncLiveActivity()
     }
 
+    private func insertRawEvent(_ ev: [String: Any], id: Int64) {
+        if id <= 0 || (rawEvents.last.map { jsonInt64($0, "id") } ?? 0) < id {
+            rawEvents.append(ev)
+            return
+        }
+        var idx = rawEvents.count
+        while idx > 0 && jsonInt64(rawEvents[idx - 1], "id") > id {
+            idx -= 1
+        }
+        rawEvents.insert(ev, at: idx)
+    }
+
+    // Applies the user event returned by POST /api/send right away without advancing the SSE cursor.
+    private func applyImmediateSendEvent(_ ev: [String: Any]) {
+        let cid = jsonStr(ev, "cid")
+        if !cid.isEmpty && pendingMessages.contains(where: { $0.id == cid }) {
+            pendingMessages.removeAll { $0.id == cid }
+        }
+        let id = jsonInt64(ev, "id")
+        guard id > 0, !seenEventIds.contains(id) else { return }
+        seenEventIds.insert(id)
+        insertRawEvent(ev, id: id)
+        routeEvent(ev)
+        publishLogs()
+        let updates = chatLog.drainUpdates()
+        if !updates.isEmpty {
+            liveRowUpdateBatch = LiveRowUpdateBatch(seq: liveRowUpdateBatch.seq + 1, updates: updates)
+        }
+    }
+
     private func handleEvent(_ ev: [String: Any]) {
         let type = jsonStr(ev, "type")
         if ev["id"] != nil {
             let id = jsonInt64(ev, "id")
             if id <= lastEventId { return }
             lastEventId = id
+            if id > 0 && seenEventIds.contains(id) {
+                if type == "user" {
+                    let cid = jsonStr(ev, "cid")
+                    if !cid.isEmpty && pendingMessages.contains(where: { $0.id == cid }) {
+                        pendingMessages.removeAll { $0.id == cid }
+                    }
+                }
+                return
+            }
+            if id > 0 { seenEventIds.insert(id) }
             if type == "assistant" {
                 let isQuick = (ev["quick"] as? Bool) ?? false
                 let turnId = jsonInt64(ev, "turn_id")
@@ -1178,7 +1228,7 @@ final class Model {
                 let chatVisible = destination == .chat && chatLane == "c" && navPath.isEmpty
                 if !chatVisible { unreadChat += 1 }
             }
-            rawEvents.append(ev)
+            insertRawEvent(ev, id: id)
             routeEvent(ev)
             publishLogs()
             let updates = chatLog.drainUpdates()
@@ -2034,7 +2084,10 @@ final class Model {
                 ]
                 if let reply = pending.reply { body["reply"] = reply.id }
                 if let mode = pending.mode { body["mode"] = mode }
-                _ = try await api.post("api/send", body)
+                let res = try await api.post("api/send", body)
+                if let ev = res["event"] as? [String: Any] {
+                    applyImmediateSendEvent(ev)
+                }
             } catch {
                 if let idx = pendingMessages.firstIndex(where: { $0.id == pending.id }) {
                     pendingMessages[idx].failed = true

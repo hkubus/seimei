@@ -2084,7 +2084,7 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
     let mode = b["mode"].as_str().unwrap_or("");
     if app.dispatcher.busy() && !app.approvals.dispatcher_open() {
         if mode.is_empty() || mode == "parallel" {
-            let id = app.quick.send(QuickRequest {
+            let ev = app.quick.send(QuickRequest {
                 text: said,
                 names,
                 images: saved,
@@ -2092,16 +2092,19 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
                 cid,
                 reply: reply.map(|e| (*e).clone()),
             });
-            return ok(json!({"ok": true, "mode": "parallel", "id": id}));
+            let id = ev["id"].as_i64().unwrap_or(0);
+            return ok(json!({"ok": true, "mode": "parallel", "id": id, "event": app.sized(&ev)}));
         }
         if mode == "queue" {
-            let id = app.dispatcher.queue(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
-            return ok(json!({"ok": true, "mode": "queue", "id": id}));
+            let ev = app.dispatcher.queue(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
+            let id = ev["id"].as_i64().unwrap_or(0);
+            return ok(json!({"ok": true, "mode": "queue", "id": id, "event": app.sized(&ev)}));
         }
     }
     app.approvals.chat();
-    app.dispatcher.send(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
-    ok(json!({"ok": true, "mode": "dispatcher"}))
+    let ev = app.dispatcher.send(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
+    let id = ev["id"].as_i64().unwrap_or(0);
+    ok(json!({"ok": true, "mode": "dispatcher", "id": id, "event": app.sized(&ev)}))
 }
 
 async fn interrupt(State(app): Shared) -> Response {

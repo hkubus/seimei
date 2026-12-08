@@ -1380,6 +1380,8 @@ export class Renderer {
     this.notes = new Map();
     // Drawn events by id, so streaming reasoning and assistant messages update in place.
     this.byId = new Map();
+    // Event ids already applied, so an immediate send echo and its later SSE delivery never duplicate.
+    this.seenIds = new Set();
     // Shikigami whose "asks" card is still open: any later event about them settles it.
     this.asks = asks;
     // Chat: the open fold line, the last message of the user's, and whether something sits after it.
@@ -2016,7 +2018,17 @@ export class Renderer {
     at.after(b);
   }
 
+  hasSeen(id) {
+    return id != null && this.seenIds.has(String(id));
+  }
+
   add(ev) {
+    if (ev.id != null) {
+      const idKey = String(ev.id);
+      if (this.seenIds.has(idKey)) return false;
+      this.seenIds.add(idKey);
+      capSet(this.seenIds, 2048);
+    }
     if (ev.type === 'approval_done') {
       if (this.card?.aid === ev.aid) this.card.done = ev.t || Date.now() / 1000;
       return settle(ev);
@@ -2405,9 +2417,12 @@ const trail = new Renderer(traj, null, { lane: 't', asks, global: true });
 // One event, drawn where it belongs: the trajectory gets it whole, the chat a fold line.
 function route(ev, chat = main, t = trail) {
   if (inTraj(ev)) {
-    t.add(ev);
+    if (t.add(ev) === false) return false;
     chat.fold(ev);
-  } else chat.add(ev);
+  } else {
+    if (chat.add(ev) === false) return false;
+  }
+  return true;
 }
 
 // ---------- live state ----------
@@ -2672,14 +2687,15 @@ function trimLiveDom() {
 
 // A logged event: draw it, keep the streaming replies last, and follow the bottom.
 export function addEvent(ev) {
-  // The user's own message always comes into view, even sent while scrolled up.
-  const stick = nearBottom() || ev.type === 'user';
   if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) {
     const p = pending.get(ev.cid);
     for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
     p.remove();
     pending.delete(ev.cid);
   }
+  if (ev.id != null && (main.hasSeen(ev.id) || trail.hasSeen(ev.id))) return false;
+  // The user's own message always comes into view, even sent while scrolled up.
+  const stick = nearBottom() || ev.type === 'user';
   if (ev.type === 'assistant') {
     clearLive(ev.quick ? `q:${ev.turn_id ?? ev.re}` : 'main');
   }
@@ -2705,6 +2721,7 @@ export function addEvent(ev) {
     liveRowEvents = null;
   }
   say(spoken(ev));
+  return true;
 }
 
 // The line the live region reads for an event: a card that arrives, a reply, a card that settles
@@ -3038,11 +3055,12 @@ async function deliver(text, sending, reply = null) {
   hello();
   toBottom();
   requestAnimationFrame(toBottom);
+  let res;
   try {
     // Files upload as soon as they are picked; wait for any still on the way.
     await Promise.all(sending.map((a) => a.upload).filter(Boolean));
     if (sending.some((a) => a.kind === 'file' && !a.id)) throw new Error('upload');
-    await post('api/send', {
+    res = await post('api/send', {
       text, cid, reply: reply?.id,
       ...(S.session.busy ? { mode } : {}),
       images: sending.filter((a) => a.kind === 'image').map((a) => ({ data: a.data })),
@@ -3060,7 +3078,9 @@ async function deliver(text, sending, reply = null) {
       deliver(text, sending.filter((a) => a.kind !== 'file' || a.id), reply);
     });
     node.append(again);
+    return;
   }
+  if (res?.event) addEvent(res.event);
 }
 
 input.addEventListener('input', () => { autosize(); updateComposer(); saveDraft(); });

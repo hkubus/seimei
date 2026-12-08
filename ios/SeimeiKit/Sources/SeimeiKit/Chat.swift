@@ -990,6 +990,7 @@ public final class ChatLog {
     private var msgAt: [Int64: Int] = [:]
     private var itemTurnId: [String: Int64] = [:]
     private var spoken: Set<Int64> = []
+    private var seenIds: Set<Int64> = []
     private var seq = 0
     private var lastSaid: String?
     private var pendingUpdates: [ChatRowUpdate] = []
@@ -1181,6 +1182,18 @@ public final class ChatLog {
 
     public func add(_ ev: [String: Any]) {
         let type = jsonStr(ev, "type")
+        if type == "voice" {
+            var copy = ev
+            copy["type"] = jsonStr(ev, "who") == "user" ? "user" : "assistant"
+            copy["voice"] = true
+            add(copy)
+            return
+        }
+        let eventId = jsonInt64(ev, "id")
+        if eventId > 0 {
+            if seenIds.contains(eventId) { return }
+            seenIds.insert(eventId)
+        }
         let t = jsonDouble(ev, "t")
         let key = keyOf(ev)
 
@@ -1403,15 +1416,8 @@ public final class ChatLog {
         let isQueued = (ev["queued"] as? Bool) ?? false
         let isQuick = (ev["quick"] as? Bool) ?? false
         if !isParallel && !isQuick { activityIndex = nil }
-        let id = jsonInt64(ev, "id")
+        let id = eventId
         if type == "voice_end" || type == "voice_summary" { return }
-        if type == "voice" {
-            var copy = ev
-            copy["type"] = jsonStr(ev, "who") == "user" ? "user" : "assistant"
-            copy["voice"] = true
-            add(copy)
-            return
-        }
 
         if type == "user" || type == "assistant" {
             let text = jsonStr(ev, "text")

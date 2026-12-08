@@ -1016,4 +1016,15 @@ final class ChatTests: XCTestCase {
             #"Costs $5 and $10 with `echo $USER`"#
         )
     }
+
+    func testDeduplicatesRepeatedEventIdWithoutDroppingLowerId() {
+        let log = ChatLog(lane: "c", compactTurns: true)
+        let userEv: [String: Any] = ["id": 102, "type": "user", "text": "hello instant", "cid": "c1", "t": 1_700_000_102.0]
+        log.add(userEv)
+        log.add(["id": 101, "type": "assistant", "text": "earlier reply", "t": 1_700_000_101.0])
+        log.add(userEv)
+
+        let msgs = log.items.filter { if case .msg = $0 { return true }; return false }
+        XCTAssertEqual(msgs.map(\.id), ["e102", "e101"])
+    }
 }

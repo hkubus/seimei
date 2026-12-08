@@ -86,6 +86,7 @@ function makeNode(tag = 'div', cls = null, text = null) {
     scrollHeight: 0,
     clientHeight: 600,
     _attrs: new Map(),
+    _listeners: new Map(),
     _className: '',
     _text: '',
     get children() { return this.childNodes.filter((n) => n.nodeType === 1); },
@@ -129,8 +130,20 @@ function makeNode(tag = 'div', cls = null, text = null) {
     setAttribute(k, v) { this._attrs.set(k, String(v)); },
     getAttribute(k) { return this._attrs.get(k) ?? null; },
     removeAttribute(k) { this._attrs.delete(k); },
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = this._listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(ev) {
+      for (const fn of [...(this._listeners.get(ev.type) || [])]) fn(ev);
+      return !ev.defaultPrevented;
+    },
     getBoundingClientRect() { return { top: 0, bottom: 40, height: 40, width: 320 }; },
     matches(sel) { return sel.split(',').some((s) => matchSingle(this, s.trim())); },
     closest(sel) {
@@ -279,7 +292,7 @@ export const home = (p) => p || '';
 export const humanEffort = (e) => e || '';
 export const humanModel = (m) => m || '';
 export const plural = (n, one, many) => n === 1 ? one : n + ' ' + many;
-export const post = async () => ({});
+export const post = async (path, body) => (globalThis.__postMock ? globalThis.__postMock(path, body) : {});
 export const view = () => {};
 export const snack = () => {};
 export const finePointer = true;
@@ -317,7 +330,7 @@ registerHooks({
 });
 
 const root = new URL('../../../', import.meta.url);
-const { Renderer } = await import(new URL('web/chat.js', root));
+const { Renderer, addEvent } = await import(new URL('web/chat.js', root));
 
 const fails = [];
 const check = (what, want, got) => {
@@ -479,6 +492,56 @@ function makePair(opts = {}) {
   p.route({ id: 704, type: 'assistant', text: 'Main done.', lane: 'c', re: 700, turn_id: 700, t: 1700000704 });
   check('interleaved parallel: temporary fold pill cleared even after fold closed', [], p.folds());
   check('interleaved parallel: main reply keeps quote anchor because parallel msg intervened', true, p.msgs().at(-1).hasAnchor);
+}
+
+// 8. Instant send echo clears pending immediately, preserves interleaved lower-id SSE events, and deduplicates the SSE echo.
+{
+  const thread = getById('thread');
+  const input = getById('input');
+  const composer = getById('composer');
+  let sentBody = null;
+  let resolvePost = null;
+  globalThis.__postMock = (path, body) => {
+    sentBody = { path, body };
+    return new Promise((resolve) => { resolvePost = resolve; });
+  };
+
+  input.value = 'hello instant';
+  composer.dispatchEvent({ type: 'submit', preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 0));
+
+  check('instant echo: post path', 'api/send', sentBody?.path);
+  check('instant echo: pending bubble shown while POST in flight', 1, thread.querySelectorAll('.msg.user.pending').length);
+  check('instant echo: real bubble not yet rendered before POST resolves', 0, thread.querySelectorAll('.msg.user[data-id="902"]').length);
+
+  const userEv = { id: 902, type: 'user', lane: 'c', text: 'hello instant', cid: sentBody.body.cid, t: 1700000902 };
+  resolvePost({ ok: true, mode: 'dispatcher', id: 902, event: userEv });
+  await new Promise((r) => setTimeout(r, 0));
+
+  check('instant echo: pending bubble removed immediately on POST response', 0, thread.querySelectorAll('.msg.user.pending').length);
+  check('instant echo: real user bubble rendered immediately', 1, thread.querySelectorAll('.msg.user[data-id="902"]').length);
+
+  // Interleaved lower-id event arrives on SSE before the SSE echo of 902.
+  const interleaved = addEvent({ id: 901, type: 'assistant', lane: 'c', text: 'earlier reply', t: 1700000901 });
+  check('instant echo: interleaved lower-id SSE event is applied', true, interleaved);
+  check('instant echo: interleaved event rendered in thread', 1, thread.querySelectorAll('.msg.assistant[data-id="901"]').length);
+
+  // SSE echoes the same user event id 902: ignored without duplicating the bubble.
+  const echoed = addEvent({ ...userEv });
+  check('instant echo: duplicate SSE echo is ignored', false, echoed);
+  check('instant echo: still exactly one user bubble for id 902', 1, thread.querySelectorAll('.msg.user[data-id="902"]').length);
+
+  // Reverse race: SSE echoes id 903 before POST /api/send resolves.
+  input.value = 'sse first';
+  composer.dispatchEvent({ type: 'submit', preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  const userEv2 = { id: 903, type: 'user', lane: 'c', text: 'sse first', cid: sentBody.body.cid, t: 1700000903 };
+  check('reverse race: SSE echo applies first', true, addEvent(userEv2));
+  check('reverse race: pending bubble cleared by SSE', 0, thread.querySelectorAll('.msg.user.pending').length);
+  resolvePost({ ok: true, mode: 'dispatcher', id: 903, event: { ...userEv2 } });
+  await new Promise((r) => setTimeout(r, 0));
+  check('reverse race: late POST response does not duplicate bubble', 1, thread.querySelectorAll('.msg.user[data-id="903"]').length);
+  globalThis.__postMock = null;
 }
 
 if (fails.length) {
