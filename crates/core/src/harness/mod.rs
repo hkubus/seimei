@@ -108,6 +108,14 @@ pub trait Harness: Send {
     fn interrupt(&mut self) -> Fut<'_, Result<(), String>>;
     /// Compact now, while idle.
     fn compact(&mut self) -> Fut<'_, Result<(), String>>;
+    /// Switch the session's model at runtime.
+    fn set_model(&mut self, _model: &str) -> Fut<'_, Result<(), String>> {
+        Box::pin(async { Err("this harness does not support switching models".into()) })
+    }
+    /// Switch the session's effort level at runtime while idle.
+    fn set_effort(&mut self, _effort: &str) -> Fut<'_, Result<(), String>> {
+        Box::pin(async { Err("this harness does not support switching effort".into()) })
+    }
     /// The tokens of context in use.
     fn context_used(&mut self) -> Fut<'_, Result<i64, String>>;
     /// Context tokens after the last turn on a harness where seimei enforces `compact_window`.

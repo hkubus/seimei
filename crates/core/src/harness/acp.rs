@@ -348,6 +348,15 @@ impl Harness for Session {
         Box::pin(async move { res })
     }
 
+    fn set_model(&mut self, model: &str) -> Fut<'_, Result<(), String>> {
+        let model = model.to_string();
+        Box::pin(async move {
+            self.client.set_model(&model).await.map_err(|e| e.to_string())?;
+            self.model = model;
+            Ok(())
+        })
+    }
+
     fn context_used(&mut self) -> Fut<'_, Result<i64, String>> {
         if !self.is_agy {
             return Box::pin(async { Ok(0) });

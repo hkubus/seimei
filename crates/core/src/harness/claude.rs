@@ -156,6 +156,16 @@ impl Harness for Session {
         Box::pin(async move { self.client.query("/compact").map_err(|e| e.to_string()) })
     }
 
+    fn set_model(&mut self, model: &str) -> Fut<'_, Result<(), String>> {
+        let id = crate::plan::get().model_id(model);
+        Box::pin(async move { self.client.set_model(Some(&id)).await.map_err(|e| e.to_string()) })
+    }
+
+    fn set_effort(&mut self, effort: &str) -> Fut<'_, Result<(), String>> {
+        let cmd = harness::effort_command(effort);
+        Box::pin(async move { self.client.query(&cmd).map_err(|e| e.to_string()) })
+    }
+
     fn context_used(&mut self) -> Fut<'_, Result<i64, String>> {
         Box::pin(async move {
             let v = self.client.context_usage().await.map_err(|e| e.to_string())?;
