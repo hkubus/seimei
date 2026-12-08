@@ -1,6 +1,6 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
 import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, snack, say } from './util.js';
-import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, mainComposer } from './chat.js';
+import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, mainComposer, setCommands } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft, activePageComposer } from './agents.js';
 import { initAutofocus } from './autofocus.js';
 import { setThreads, showThreads, renderThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
@@ -18,6 +18,23 @@ import { initLoader } from './loader.js';
 
 let lastId = 0;
 let lastPresence = '';
+let commandsLoaded = false;
+let commandsInFlight = false;
+function loadCommands() {
+  if (commandsLoaded || commandsInFlight) return;
+  commandsInFlight = true;
+  fetch('api/commands')
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      const list = Array.isArray(data) ? data : data?.commands;
+      if (Array.isArray(list)) {
+        setCommands(list);
+        commandsLoaded = true;
+      }
+    })
+    .catch(() => {})
+    .finally(() => { commandsInFlight = false; });
+}
 // The chat's events as they came (the last KEEP_CHAT), kept in this browser for the next visit.
 let raw = [];
 const KEEP_CHAT = 300;
@@ -380,6 +397,7 @@ function connect() {
     lastSeen = Date.now();
     resetWatchdog();
     sendPresence(true);
+    loadCommands();
     render();
   };
   es.onmessage = (e) => {
@@ -546,6 +564,10 @@ async function start() {
   }
   if (r) {
     if (r.name) applyBrand(r.name);
+    if (Array.isArray(r.commands)) {
+      setCommands(r.commands);
+      commandsLoaded = true;
+    }
     if (!kept?.length) {
       loadHistory(r);
       lastId = r.last;

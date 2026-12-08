@@ -501,6 +501,30 @@ body.offline .thread { opacity: .45; transition: opacity .4s; }
 
 /* Composer */
 .composer { padding: 10px 12px 2px; }
+.slash-menu {
+  max-width: 720px; margin: 0 auto 8px; padding: 6px;
+  max-height: 240px; overflow-y: auto; overscroll-behavior: contain;
+  background: var(--container); border: 1px solid color-mix(in srgb, var(--outline) 24%, transparent);
+  border-radius: 18px; display: flex; flex-direction: column; gap: 2px;
+}
+.slash-item {
+  width: 100%; border: 0; border-radius: 12px; padding: 8px 12px;
+  background: transparent; color: var(--text); text-align: left; cursor: pointer;
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  font: 14px/20px var(--sans);
+}
+.slash-item:hover, .slash-item.on { background: var(--container-high); }
+.slash-head { display: inline-flex; align-items: baseline; gap: 6px; flex: none; }
+.slash-name { font: 600 13px/18px var(--mono); color: var(--primary); }
+.slash-args { font: 500 12px/18px var(--mono); color: var(--text-3); }
+.slash-summary {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 13px; color: var(--text-2); text-align: right;
+}
+@media (max-width: 520px) {
+  .slash-item { flex-direction: column; gap: 2px; padding: 8px 10px; }
+  .slash-summary { text-align: left; width: 100%; }
+}
 .composer-inner { max-width: 720px; margin: 0 auto; display: flex; align-items: flex-end; gap: 8px; }
 /* min-width 0: at large text the textarea's own width would push Send and Stop off the screen. */
 .field { flex: 1; min-width: 0; display: flex; background: var(--container-high); border-radius: 28px; min-height: 52px; }
