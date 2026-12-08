@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -26,8 +27,8 @@ const NAMES: [(&str, &str); 2] = [("five_hour", "5-hour"), ("seven_day", "Weekly
 const WARN_AT: [f64; 2] = [0.8, 0.95];
 const FIVE: f64 = 5.0 * 3600.0;
 const TOP: usize = 10;
-const AGY_POLL: Duration = Duration::from_secs(180);
-const AGY_MIN_GAP: f64 = 180.0;
+const AGY_POLL: Duration = Duration::from_secs(300);
+pub const AGY_MIN_GAP: f64 = 120.0;
 
 fn name(key: &str) -> &str {
     NAMES.iter().find(|n| n.0 == key).map_or(key, |n| n.1)
@@ -162,6 +163,7 @@ pub struct SessionMeta {
 struct AgyState {
     poll: OnceLock<QuotaPoll>,
     last: tokio::sync::Mutex<f64>,
+    dirty: AtomicBool,
     wake: Arc<Notify>,
     tally: Mutex<AgyUsageCache>,
 }
@@ -171,6 +173,7 @@ impl AgyState {
         AgyState {
             poll: OnceLock::new(),
             last: tokio::sync::Mutex::new(0.0),
+            dirty: AtomicBool::new(true),
             wake: Arc::new(Notify::new()),
             tally: Mutex::new(AgyUsageCache::open(state.join("agy-usage-cache.json"))),
         }
@@ -184,8 +187,13 @@ impl AgyState {
         self.poll.get().is_some()
     }
 
+    fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
     fn nudge(&self) {
         if self.enabled() {
+            self.dirty.store(true, Ordering::Release);
             self.wake.notify_one();
         }
     }
@@ -196,9 +204,19 @@ impl AgyState {
         if min_age > 0.0 && *last > 0.0 && now() - *last < min_age {
             return Ok(None);
         }
-        let res = agy::fetch_quota(cfg).await;
-        *last = now();
-        Ok(Some(res?))
+        let was_dirty = self.dirty.swap(false, Ordering::AcqRel);
+        match agy::fetch_quota(cfg).await {
+            Ok(res) => {
+                *last = now();
+                Ok(Some(res))
+            }
+            Err(e) => {
+                if was_dirty {
+                    self.dirty.store(true, Ordering::Release);
+                }
+                Err(e)
+            }
+        }
     }
 
     fn today(&self, root: &Path, day: f64) -> Vec<(String, Spend)> {
@@ -309,7 +327,11 @@ impl Usage {
         }
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(AGY_POLL) => {}
+                _ = tokio::time::sleep(AGY_POLL) => {
+                    if !self.agy.is_dirty() {
+                        continue;
+                    }
+                }
                 _ = self.agy.wake.notified() => {}
             }
             if let Err(e) = self.refresh_agy(AGY_MIN_GAP).await {
@@ -581,46 +603,6 @@ impl Usage {
         (true, true)
     }
 
-    /// Apply new `PLANNER_RESPONSE` steps to `agy_cache` in memory; returns `(dirty, notices)`.
-    fn apply_agy_steps(d: &mut Value, session: &str, steps: &[agy::StepUsage]) -> (bool, Vec<String>) {
-        if session.is_empty() || steps.is_empty() {
-            return (false, vec![]);
-        }
-        let mut prev: Option<agy::StepUsage> =
-            d["agy_cache"].get(session).and_then(|v| serde_json::from_value(v.clone()).ok());
-        let after = prev.as_ref().map(|p| p.step_index);
-        let mut notices = vec![];
-        let mut progressed = false;
-        for cur in steps {
-            if after.is_some_and(|last| cur.step_index <= last) {
-                continue;
-            }
-            if let Some(p) = &prev
-                && let Some(msg) = agy::cache_invalidation_notice(p, cur)
-            {
-                notices.push(msg);
-            }
-            prev = Some(cur.clone());
-            progressed = true;
-        }
-        if !progressed {
-            return (false, notices);
-        }
-        if let Some(last) = prev
-            && let Ok(val) = serde_json::to_value(last)
-        {
-            let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
-            cache.shift_remove(session);
-            cache.insert(session.into(), val);
-            while cache.len() > 300 {
-                let Some(first) = cache.keys().next().cloned() else { break };
-                cache.shift_remove(&first);
-            }
-            return (true, notices);
-        }
-        (false, notices)
-    }
-
     /// Add one finished turn's tokens to today's tally. key: the session's harness (see `harness_key`).
     /// A session seen for the first time only counts when it is fresh; otherwise its totals hold history from before seimei watched it.
     pub fn turn(&self, label: &str, key: &str, session: &str, model_usage: Option<&Value>, fresh: bool) {
@@ -631,30 +613,6 @@ impl Usage {
         } else if dirty {
             save_json(&self.path, &*d);
         }
-    }
-
-    /// Record a finished turn's tokens and check prompt-cache invalidation in a single lock and save.
-    pub fn record_turn(
-        &self,
-        label: &str,
-        key: &str,
-        session: &str,
-        model_usage: Option<&Value>,
-        fresh: bool,
-        steps: Option<&[agy::StepUsage]>,
-    ) -> Vec<String> {
-        let mut d = self.data.lock().unwrap();
-        let (turn_dirty, flash) = Usage::apply_turn(&mut d, label, key, session, model_usage, fresh);
-        let (cache_dirty, notices) = match steps {
-            Some(steps) if key == agy::KIND => Usage::apply_agy_steps(&mut d, session, steps),
-            _ => (false, vec![]),
-        };
-        if flash {
-            self.changed(&mut d);
-        } else if turn_dirty || cache_dirty {
-            save_json(&self.path, &*d);
-        }
-        notices
     }
 
     /// Seed any harness-specific prompt-cache tracker when resuming a session.
@@ -669,12 +627,15 @@ impl Usage {
         if harness == agy::KIND { self.check_agy_cache(None, session) } else { vec![] }
     }
 
-    /// Seed the cache tracker for a resumed Antigravity session from an already-read last step.
-    pub fn seed_agy_cache_step(&self, session: &str, last: Option<&agy::StepUsage>) {
-        let Some(last) = last else { return };
+    /// Seed the cache tracker for a resumed Antigravity session if not yet tracked, so historical steps do not spam.
+    pub fn seed_agy_cache(&self, root: Option<&Path>, session: &str) {
         if session.is_empty() {
             return;
         }
+        if self.data.lock().unwrap()["agy_cache"].get(session).is_some() {
+            return;
+        }
+        let Some(last) = agy::last_step_usage(root, session) else { return };
         let Ok(val) = serde_json::to_value(last) else { return };
         let mut d = self.data.lock().unwrap();
         let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
@@ -689,34 +650,40 @@ impl Usage {
         save_json(&self.path, &*d);
     }
 
-    /// Seed the cache tracker for a resumed Antigravity session if not yet tracked, so historical steps do not spam.
-    pub fn seed_agy_cache(&self, root: Option<&Path>, session: &str) {
-        if session.is_empty() {
-            return;
-        }
-        if self.data.lock().unwrap()["agy_cache"].get(session).is_some() {
-            return;
-        }
-        let steps = agy::read_step_usage(root, session, None);
-        self.seed_agy_cache_step(session, steps.last());
-    }
-
     /// Check new `PLANNER_RESPONSE` steps for an Antigravity session and return any prompt cache invalidation notices.
     pub fn check_agy_cache(&self, root: Option<&Path>, session: &str) -> Vec<String> {
         if session.is_empty() {
             return vec![];
         }
-        let after = {
+        let prev: Option<agy::StepUsage> = {
             let d = self.data.lock().unwrap();
-            d["agy_cache"].get(session).and_then(|v| v["step_index"].as_u64())
+            d["agy_cache"].get(session).and_then(|v| serde_json::from_value(v.clone()).ok())
         };
+        let after = prev.as_ref().map(|p| p.step_index);
         let steps = agy::read_step_usage(root, session, after);
         if steps.is_empty() {
             return vec![];
         }
-        let mut d = self.data.lock().unwrap();
-        let (dirty, notices) = Usage::apply_agy_steps(&mut d, session, &steps);
-        if dirty {
+        let mut notices = vec![];
+        for (i, cur) in steps.iter().enumerate() {
+            let p = if i == 0 { prev.as_ref() } else { Some(&steps[i - 1]) };
+            if let Some(p) = p
+                && let Some(msg) = agy::cache_invalidation_notice(p, cur, steps.get(i + 1))
+            {
+                notices.push(msg);
+            }
+        }
+        if let Some(last) = steps.last()
+            && let Ok(val) = serde_json::to_value(last)
+        {
+            let mut d = self.data.lock().unwrap();
+            let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
+            cache.shift_remove(session);
+            cache.insert(session.into(), val);
+            while cache.len() > 300 {
+                let Some(first) = cache.keys().next().cloned() else { break };
+                cache.shift_remove(&first);
+            }
             save_json(&self.path, &*d);
         }
         notices
@@ -1856,7 +1823,7 @@ mod tests {
         std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
 
         let notices = u.check_agy_cache(Some(&root), sid);
-        assert_eq!(notices, vec!["cache invalidated: 82k -> 0 cached (85k uncached, 7 min gap)"]);
+        assert_eq!(notices, vec!["cache invalidated: 84k -> 0 cached (85k uncached, 7 min gap)"]);
         // Re-scanning without new steps never double-emits.
         assert!(u.check_agy_cache(Some(&root), sid).is_empty());
 
@@ -1873,19 +1840,19 @@ mod tests {
                  gemini-4-hydrogen-medium)"
             ]
         );
-        // record_turn updates today's tally and checks pre-scanned steps in a single save.
-        let tok = json!({"gemini-4-hydrogen-medium": {
-            "inputTokens": 86_000, "outputTokens": 500, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0
-        }});
-        let s6 = agy::StepUsage {
-            step_index: 6,
-            input_tokens: 90_000,
-            cache_read_tokens: 0,
-            model: "gemini-4-hydrogen-medium".into(),
-            created_at: "2026-11-28T12:14:00Z".into(),
-        };
-        let combined = u2.record_turn("seimei", agy::KIND, sid, Some(&tok), true, Some(&[s6]));
-        assert_eq!(combined, vec!["cache invalidated: 86k -> 0 cached (90k uncached, 1 min gap)"]);
+
+        // Multi-step turn with a 1-step transient upstream miss followed by an immediate rebound.
+        lines.push(step(6, 2_000, 86_000, "gemini-4-hydrogen-medium", "2026-11-28T12:13:10Z"));
+        lines.push(step(7, 90_000, 0, "gemini-4-hydrogen-medium", "2026-11-28T12:13:20Z"));
+        lines.push(step(8, 2_000, 88_000, "gemini-4-hydrogen-medium", "2026-11-28T12:13:30Z"));
+        std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+        let transient = u2.check_agy_cache(Some(&root), sid);
+        assert_eq!(
+            transient,
+            vec![
+                "cache invalidated: 88k -> 0 cached (90k uncached, 10 s gap) (transient upstream miss, cache intact)"
+            ]
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2025,5 +1992,38 @@ mod tests {
         assert!(wrow["weekly_quota_share_pct"].as_f64().unwrap() > 0.0);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn agy_dirty_flag_gates_idle_polling_and_nudges() {
+        let dir = std::env::temp_dir().join(format!("seimei-usage-dirty-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-agy.sh");
+        let payload = json!({"command": {"data": {"groups": [{
+            "name": "Gemini Models",
+            "buckets": [{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.9, "reset_time": "2030-01-01T00:00:00Z"}]
+        }]}}});
+        std::fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", payload)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let u = Usage::new(&dir, None);
+        u.enable_agy(QuotaPoll { command: script, env: vec![], primary_model: "gemini-4-neon-high".into() });
+        assert!(u.agy.is_dirty());
+        assert!(u.refresh_agy(0.0).await.unwrap());
+        assert!(!u.agy.is_dirty());
+
+        // Nudge marks dirty; calling refresh_agy within AGY_MIN_GAP skips the fetch and keeps dirty set.
+        u.nudge();
+        assert!(u.agy.is_dirty());
+        assert!(!u.refresh_agy(AGY_MIN_GAP).await.unwrap());
+        assert!(u.agy.is_dirty());
+
+        // Explicit refresh with 0s min_age succeeds and clears dirty again.
+        assert!(u.refresh_agy(0.0).await.unwrap());
+        assert!(!u.agy.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

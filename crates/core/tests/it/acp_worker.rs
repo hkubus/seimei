@@ -99,6 +99,7 @@ async fn acp_shikigami() {
         mode: None,
         harness: Some(harness.into()),
         worktree: None,
+        quiet: false,
     };
     let e = pool.summon(summon("acp:nope")).await.err().unwrap();
     assert!(e.contains("acp:fake"), "{e}");
@@ -278,7 +279,7 @@ async fn acp_shikigami() {
     );
 
     // 10. What only the default harness can do.
-    for e in [w.tune(Some("high"), None, "the user").await.err(), w.hand_over().await.err(), w.release().await.err()] {
+    for e in [w.tune(Some("high"), None, None, "the user").await.err(), w.hand_over().await.err(), w.release().await.err()] {
         assert!(e.as_deref().is_some_and(|e| e.contains("runs on the ACP agent fake")), "{e:?}");
     }
 
@@ -343,6 +344,18 @@ async fn acp_shikigami() {
     assert_eq!(said(&w, from), ["You said: once more"]);
     let loads = std::fs::read_to_string(fake.join("log.jsonl")).unwrap().matches("\"session/load\"").count();
     assert_eq!(loads, 2, "closed after its turn, loaded for the next message");
+    let mcp_sets: Vec<Value> = std::fs::read_to_string(fake.join("log.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|l| l["dir"] == "in" && matches!(l["msg"]["method"].as_str(), Some("session/new" | "session/load")))
+        .map(|l| l["msg"]["params"]["mcpServers"].clone())
+        .collect();
+    assert_eq!(mcp_sets.len(), 3);
+    assert!(
+        mcp_sets.iter().all(|s| s == &mcp_sets[0]),
+        "MCP credentials stay stable across idle disconnect and resume"
+    );
 
     // A shorter plan in a later session drops the steps the longer one left.
     let (_, ok) = turn(&w, "!short", "done").await;
@@ -393,13 +406,11 @@ async fn acp_shikigami() {
 async fn acp_multiplexed_shikigami() {
     let base = std::env::temp_dir().join(format!("seimei-acpmux-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
-    let (state, work_a, work_b, fake) =
-        (base.join("state"), base.join("work-a"), base.join("work-b"), base.join("fake"));
-    for d in [&state, &work_a, &work_b, &fake] {
+    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
+    for d in [&state, &work, &fake] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let work_a = work_a.canonicalize().unwrap();
-    let work_b = work_b.canonicalize().unwrap();
+    let work = work.canonicalize().unwrap();
     let config = base.join("config");
     std::fs::create_dir_all(config.join("seimei")).unwrap();
     let mut env = crate::env::Env::lock();
@@ -458,18 +469,16 @@ async fn acp_multiplexed_shikigami() {
         mode: None,
         harness: Some("acp:mux".into()),
         worktree: None,
+        quiet: false,
     };
 
-    // 1. Two concurrent shikigami share one OS process and keep distinct cwds.
-    let (wa, wb) = tokio::join!(
-        pool.summon(make("mux-a", "!cwd", &work_a)),
-        pool.summon(make("mux-b", "!cwd", &work_b)),
-    );
+    // 1. Two concurrent shikigami in one folder share one OS process.
+    let (wa, wb) = tokio::join!(pool.summon(make("mux-a", "!cwd", &work)), pool.summon(make("mux-b", "!cwd", &work)));
     let (wa, wb) = (wa.unwrap(), wb.unwrap());
     let (wa2, wb2) = (wa.clone(), wb.clone());
     assert!(until(20, || wa2.state() == "done" && wb2.state() == "done").await);
-    assert_eq!(wa.rec().result, work_a.display().to_string());
-    assert_eq!(wb.rec().result, work_b.display().to_string());
+    assert_eq!(wa.rec().result, work.display().to_string());
+    assert_eq!(wb.rec().result, work.display().to_string());
 
     let log_lines = || -> Vec<Value> {
         std::fs::read_to_string(fake.join("log.jsonl"))
@@ -524,7 +533,7 @@ async fn acp_multiplexed_shikigami() {
     assert_eq!(wa.rec().summary, "Failed: the agent exited");
     assert_eq!(wb.rec().summary, "Failed: the agent exited");
 
-    let wc = pool.summon(make("mux-c", "fresh process", &work_a)).await.unwrap();
+    let wc = pool.summon(make("mux-c", "fresh process", &work)).await.unwrap();
     let wc2 = wc.clone();
     assert!(until(20, || wc2.state() == "done").await);
     // The report keeps only the first 4000 characters, and the echoed shikigami prompt is longer: the said text has it whole.

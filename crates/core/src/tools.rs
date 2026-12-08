@@ -541,8 +541,9 @@ impl Tools {
             "tune" => {
                 let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
                 let (effort, model) = (arg(a, "effort"), arg(a, "model"));
+                let quiet = a.get("quiet").and_then(Value::as_bool);
                 let pick = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
-                match w.tune(pick(&effort).as_deref(), pick(&model).as_deref(), "seimei").await {
+                match w.tune(pick(&effort).as_deref(), pick(&model).as_deref(), quiet, "seimei").await {
                     Err(e) => text(&e, true),
                     Ok(changed) if changed.is_empty() => text(&format!("{} already runs like that.", w.name()), false),
                     Ok(changed) => {
@@ -552,7 +553,7 @@ impl Tools {
                 }
             }
             "usage" => {
-                let _ = self.usage.refresh_agy(15.0).await;
+                let _ = self.usage.refresh_agy(60.0).await;
                 let me = self.clone();
                 tokio::task::spawn_blocking(move || {
                     text(&me.usage.report(Some(&me.cost), &me.pool.own_sessions()), false)
@@ -617,6 +618,7 @@ impl Tools {
             mode: opt("mode"),
             harness: opt("harness"),
             worktree: opt("worktree"),
+            quiet: flag(&a["quiet"]),
         };
         let w = match self.pool.summon(s).await {
             Ok(w) => w,
@@ -634,6 +636,9 @@ impl Tools {
             r.context_cap,
             r.subagents
         );
+        if r.quiet {
+            said += " Wakeups muted.";
+        }
         if let Some(t) = &r.worktree {
             said += &format!(" It works in its own worktree on branch {}, made from {}.", t.branch, t.repo);
         }
@@ -1344,6 +1349,9 @@ impl Tools {
                 );
                 if let Some(t) = w["worktree"].as_object().filter(|t| t["removed"] != true) {
                     line += &format!(" (worktree on {} of {})", as_text(&t["branch"]), as_text(&t["repo"]));
+                }
+                if w["quiet"] == true {
+                    line += ", quiet";
                 }
                 if !s("summary").is_empty() {
                     line += &format!(": {}", s("summary"));

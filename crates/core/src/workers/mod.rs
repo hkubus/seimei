@@ -236,6 +236,7 @@ enum Cmd {
     Tune {
         effort: Option<String>,
         model: Option<String>,
+        quiet: Option<bool>,
         by: String,
         done: oneshot::Sender<Result<Vec<String>, String>>,
     },
@@ -293,6 +294,8 @@ pub struct Record {
     pub card: Option<String>,
     /// Its permission mode, when summon or the user set one.
     pub mode: Option<String>,
+    /// When true, its events do not wake the dispatcher (still recorded as notes).
+    pub quiet: bool,
     /// "acp:<agent>"; None for the default harness.
     pub harness: Option<String>,
     /// The plugin groups summon granted.
@@ -659,6 +662,9 @@ impl Worker {
             return true;
         }
         let sid = self.rec().session_id;
+        if self.agent().is_some() {
+            return sessions::open_outside(&sid);
+        }
         sessions::live(&Own::new()).iter().any(|s| s.is(&sid))
     }
 
@@ -696,7 +702,9 @@ impl Worker {
             None
         } else {
             let name = self.name();
-            self.to_server(&name, &["--name", &name], Some(&name)).await?
+            // The default harness takes the session's name on the command line; an ACP agent keeps its own title.
+            let extra: Vec<&str> = if self.agent().is_none() { vec!["--name", &name] } else { vec![] };
+            self.to_server(&name, &extra, Some(&name)).await?
         };
         let r = self.rec();
         let path = transcript(&r.session_id, &r.cwd);
@@ -727,7 +735,7 @@ impl Worker {
         extra: &[&str],
         rename: Option<&str>,
     ) -> Result<Option<Value>, String> {
-        self.default_harness_only("open in a terminal")?;
+        self.pool().resume_argv(self)?;
         if !self.rec().started {
             return Err("it has no session yet".into());
         }
@@ -743,7 +751,7 @@ impl Worker {
             }
         }
         self.close().await;
-        if let Some(name) = rename {
+        if let Some(name) = rename.filter(|_| self.agent().is_none()) {
             let r = self.rec();
             if let Some(path) = transcript(&r.session_id, &r.cwd) {
                 retitle(&path, &r.session_id, name).map_err(|e| format!("could not rename its session: {e}"))?;
@@ -752,40 +760,48 @@ impl Worker {
         self.pool().open_terminal(self, title, extra).await
     }
 
-    /// Change its effort and model without restarting the task.
+    /// Change its effort, model and/or wakeup muting without restarting the task.
     /// The model switches at its next request; the effort through the harness's effort command at the next turn boundary (sent mid-turn it would reach the model as text).
     /// Its log and its record keep what changed.
     pub async fn tune(
         self: &Arc<Self>,
         effort: Option<&str>,
         model: Option<&str>,
+        quiet: Option<bool>,
         by: &str,
     ) -> Result<Vec<String>, String> {
         if self.state() == "released" {
             return Err(format!("{} is the user's own session now", self.name()));
         }
-        if let Some(agent_name) = self.agent() {
-            let models =
-                self.pool().agents.get().and_then(|m| m.get(&agent_name)).map(|a| a.models.clone()).unwrap_or_default();
-            if models.is_empty() || effort.is_some() {
-                self.default_harness_only("change its effort or model")?;
-            }
-            if let Some(m) = model
-                && !models.iter().any(|x| x == m)
-            {
-                return Err(format!("model is one of {}", models.join(", ")));
-            }
-        } else {
-            if effort.is_some_and(|e| !EFFORTS.contains(&e)) {
-                return Err(format!("effort is one of {}", EFFORTS.join(", ")));
-            }
-            if model.is_some_and(|m| !MODELS.contains(&m)) {
-                return Err(format!("model is one of {}", MODELS.join(", ")));
+        if effort.is_some() || model.is_some() {
+            if let Some(agent_name) = self.agent() {
+                let models = self
+                    .pool()
+                    .agents
+                    .get()
+                    .and_then(|m| m.get(&agent_name))
+                    .map(|a| a.models.clone())
+                    .unwrap_or_default();
+                if models.is_empty() || effort.is_some() {
+                    self.default_harness_only("change its effort or model")?;
+                }
+                if let Some(m) = model
+                    && !models.iter().any(|x| x == m)
+                {
+                    return Err(format!("model is one of {}", models.join(", ")));
+                }
+            } else {
+                if effort.is_some_and(|e| !EFFORTS.contains(&e)) {
+                    return Err(format!("effort is one of {}", EFFORTS.join(", ")));
+                }
+                if model.is_some_and(|m| !MODELS.contains(&m)) {
+                    return Err(format!("model is one of {}", MODELS.join(", ")));
+                }
             }
         }
         let (done, rx) = oneshot::channel();
         let (effort, model) = (effort.map(String::from), model.map(String::from));
-        self.cmd(Cmd::Tune { effort, model, by: by.into(), done });
+        self.cmd(Cmd::Tune { effort, model, quiet, by: by.into(), done });
         rx.await.unwrap_or_else(|_| Err("its session ended".into()))
     }
 
@@ -907,8 +923,6 @@ struct Session {
     acp: Option<acp::Client>,
     /// True when the ACP agent is Antigravity CLI (`agy`).
     acp_agy: bool,
-    /// Incremental transcript cursor for an Antigravity worker session.
-    acp_agy_cursor: Option<Arc<Mutex<crate::agy::TranscriptCursor>>>,
     /// Latest token usage update from an ACP agent (e.g. Codex) before turn end.
     acp_usage: Option<Value>,
     /// An ACP turn runs; messages sent meanwhile wait in queued for the next one.
@@ -961,7 +975,6 @@ impl Session {
             client: None,
             acp: None,
             acp_agy: false,
-            acp_agy_cursor: None,
             acp_usage: None,
             turn: false,
             queued: vec![],
@@ -1023,8 +1036,8 @@ impl Session {
         if let Some(mut c) = self.acp.take() {
             c.close().await;
         }
-        self.acp_agy_cursor = None;
-        self.pool.plugins.forget(&self.w.name(), Some(&self.w.id));
+        // Keep the session's token across idle disconnects so resumes send the same MCP credentials.
+        self.pool.plugins.disconnect(&self.w.name(), Some(&self.w.id));
         self.turn = false;
         self.stopping = false;
         self.stop_due = None;
@@ -1089,8 +1102,8 @@ impl Session {
                 self.stop().await;
                 let _ = done.send(());
             }
-            Cmd::Tune { effort, model, by, done } => {
-                let _ = done.send(self.tune(effort, model, &by).await);
+            Cmd::Tune { effort, model, quiet, by, done } => {
+                let _ = done.send(self.tune(effort, model, quiet, &by).await);
             }
             Cmd::SetMode { mode, done } => {
                 let _ = done.send(self.set_mode(&mode).await);
@@ -1252,7 +1265,13 @@ impl Session {
         self.stop_due = Some(Instant::now() + STOP_TIMEOUT);
     }
 
-    async fn tune(&mut self, effort: Option<String>, model: Option<String>, by: &str) -> Result<Vec<String>, String> {
+    async fn tune(
+        &mut self,
+        effort: Option<String>,
+        model: Option<String>,
+        quiet: Option<bool>,
+        by: &str,
+    ) -> Result<Vec<String>, String> {
         let r = self.w.rec();
         let mut changed = vec![];
         if let Some(m) = model.filter(|m| r.model != *m) {
@@ -1270,6 +1289,10 @@ impl Session {
             // Not running: the next start picks it up from the record.
             let running = self.client.is_some();
             self.w.edit(|r| if running { r.effort_next = Some(e) } else { r.effort = Some(e) });
+        }
+        if let Some(q) = quiet.filter(|q| r.quiet != *q) {
+            changed.push(if q { "wakeups muted".into() } else { "wakeups unmuted".into() });
+            self.w.edit(|r| r.quiet = q);
         }
         if !changed.is_empty() {
             let what = changed.join(", ");
@@ -1659,6 +1682,8 @@ pub struct Summon {
     pub harness: Option<String>,
     /// A branch: it works in a git worktree of its own on it, made from cwd's checkout.
     pub worktree: Option<String>,
+    /// When true, its events do not wake the dispatcher.
+    pub quiet: bool,
 }
 
 /// Lines for the dispatcher not sent yet: (key, line, urgent, repeats), oldest first.
@@ -1727,6 +1752,8 @@ pub struct Adoption {
     pub name: String,
     pub session_id: String,
     pub cwd: String,
+    /// "acp:<agent>" for an external app's session, None for the default harness.
+    pub harness: Option<String>,
     pub model: String,
     pub effort: Option<String>,
     pub context: String,
@@ -1806,7 +1833,7 @@ pub struct Pool {
     terminal: String,
     /// The enabled plugins: their env, the groups summon grants, and how a session opens in a terminal.
     pub plugins: Arc<Plugins>,
-    /// Shared ACP process pool, reused across the dispatcher and every shikigami on a multiplexing agent.
+    /// Shared ACP process pool for the dispatcher, the shikigami and the side threads: one process per folder on a multiplexing agent.
     pub acp: Arc<acp::Pool>,
     /// The ACP agents a shikigami can run on (config [agents]), set once at startup.
     pub agents: OnceLock<BTreeMap<String, Agent>>,
@@ -1859,7 +1886,7 @@ impl Pool {
                 push: OnceLock::new(),
                 terminal: parts.terminal,
                 plugins: parts.plugins,
-                acp: Arc::new(acp::Pool::new().with_cwd(home())),
+                acp: Arc::new(acp::Pool::new()),
                 agents: OnceLock::new(),
                 default_harness: OnceLock::new(),
                 thread_harness: OnceLock::new(),
@@ -1905,6 +1932,25 @@ impl Pool {
     /// A harness setting's key in usage.json (see `usage::harness_key`).
     pub fn harness_key(&self, setting: Option<&str>) -> String {
         crate::usage::harness_key(setting, self.agents.get())
+    }
+
+    /// The harness a session of the user's goes on under when adopted, with its agent: None for the default harness's own sessions.
+    /// An external app's session needs the [agents] entry that runs that app; Err says why there is none.
+    pub fn adopt_harness(&self, kind: &str) -> Result<Option<(String, Agent)>, String> {
+        let Some(src) = sessions::source_for_kind(kind) else { return Ok(None) };
+        let agents = self.agents.get().cloned().unwrap_or_default();
+        let name = src.agent(&agents)?;
+        let agent = agents.get(&name).cloned().ok_or_else(|| format!("no ACP agent {name} in config [agents]"))?;
+        Ok(Some((format!("acp:{name}"), agent)))
+    }
+
+    /// Whether a row of the session list can be handed off: the harness's interactive and background sessions, and an external app's when an agent runs it.
+    pub fn adoptable(&self, row: &Value) -> bool {
+        match self.adopt_harness(row["kind"].as_str().unwrap_or("")) {
+            Ok(Some(_)) => true,
+            Ok(None) => row["kind"] == "interactive" || harness::background(row),
+            Err(_) => false,
+        }
     }
 
     /// The configured ACP agent for a harness name ("acp:<name>"), if any.
@@ -1968,7 +2014,7 @@ impl Pool {
         let mut out = json!({"id": r.id, "name": r.name, "state": r.state, "cwd": r.cwd, "model": r.model,
             "effort": r.effort, "context_cap": r.context_cap, "subagents": r.subagents, "created": r.created,
             "updated": r.updated, "summary": r.summary, "question": r.question, "doing": r.doing, "card": r.card,
-            "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "started": r.started,
+            "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "quiet": r.quiet, "started": r.started,
             "archived": self.archive.worker(r), "worktree": r.worktree});
         // What it works on now, from the board: the summon text is only its first task.
         if let Some((id, title)) = self.current(&r.id) {
@@ -2032,6 +2078,9 @@ impl Pool {
     pub fn set_archived(&self, w: &Worker, on: bool) -> std::io::Result<()> {
         self.archive.set(&format!("w:{}", w.id), on)?;
         w.log.set_cache(if on { 0 } else { crate::events::CACHE });
+        if on {
+            self.plugins.forget(&w.name(), Some(&w.id));
+        }
         self.events.flash(self.listing());
         Ok(())
     }
@@ -2226,7 +2275,11 @@ impl Pool {
 
     /// The user's running sessions, as the page lists them.
     pub fn user_sessions(&self) -> Vec<Value> {
-        sessions::listing(&self.own_sessions())
+        let mut rows = sessions::listing(&self.own_sessions());
+        for r in &mut rows {
+            r["adoptable"] = json!(self.adoptable(r));
+        }
+        rows
     }
 
     /// show_image and send_file for one of the user's own sessions (`seimei mcp`): the session is the one whose process runs the caller.
@@ -2260,12 +2313,13 @@ impl Pool {
     }
 
     /// An event line about one shikigami for the dispatcher. Lines with the same key replace each other; an empty line takes one back.
+    /// A quiet shikigami's events still become notes, never urgent wakeups.
     pub fn tell(&self, worker: &str, line: &str, urgent: bool, key: Option<&str>) {
-        let line = match self.get(worker) {
-            Some(w) => format!("shikigami {} ({}) {line}", w.name(), w.id),
-            None => line.into(),
+        let (line, quiet) = match self.get(worker) {
+            Some(w) => (format!("shikigami {} ({}) {line}", w.name(), w.id), w.rec().quiet),
+            None => (line.into(), false),
         };
-        self.notify(&line, urgent, key);
+        self.notify(&line, urgent && !quiet, key);
     }
 
     /// An event line for the dispatcher: lines close together go as one message, repeats collapse.
@@ -2428,6 +2482,7 @@ impl Pool {
             created: at,
             updated: at,
             mode: s.mode.clone(),
+            quiet: s.quiet,
             harness: harness.map(String::from),
             tools,
             worktree: tree.clone(),
@@ -2477,16 +2532,30 @@ impl Pool {
         Ok(w)
     }
 
-    /// The command that resumes a shikigami's session in a terminal, as the plugins run it (the queue's wrapper).
-    pub fn resume_argv(&self, w: &Worker) -> Vec<String> {
+    /// The command that resumes a session in a terminal, as the plugins run it (the queue's wrapper).
+    /// `on` is an ACP harness, or None for the default; Err: that agent has no terminal command for its sessions.
+    pub fn terminal_argv(&self, on: Option<&str>, name: &str, session_id: &str) -> Result<Vec<String>, String> {
+        let argv = match on {
+            None => harness::resume_argv(session_id.into()),
+            Some(h) => (self.agent(h).and_then(|a| crate::agy::resume_argv(&a, session_id))).ok_or_else(|| {
+                let agent = h.strip_prefix("acp:").unwrap_or(h);
+                format!("{name} runs on the ACP agent {agent}, which cannot open in a terminal")
+            })?,
+        };
+        Ok(self.plugins.wrap(name, argv))
+    }
+
+    /// The command that resumes a shikigami's session in a terminal.
+    pub fn resume_argv(&self, w: &Worker) -> Result<Vec<String>, String> {
         let r = w.rec();
-        self.plugins.wrap(&r.name, harness::resume_argv(r.session_id))
+        let h = w.agent().map(|a| format!("acp:{a}"));
+        self.terminal_argv(h.as_deref(), &r.name, &r.session_id)
     }
 
     /// Open its session in a terminal on the server: the window it opened in (its id, when known).
     async fn open_terminal(&self, w: &Worker, title: &str, extra: &[&str]) -> Result<Option<Value>, String> {
-        let r = w.rec();
-        self.open_session(&r.name, &r.session_id, &r.cwd, title, extra).await
+        let argv = self.resume_argv(w)?;
+        self.open_argv(argv, &w.rec().cwd, title, extra).await
     }
 
     /// Resume a session in a terminal on the server, in its folder, with `extra` after the command (a first message).
@@ -2498,7 +2567,18 @@ impl Pool {
         title: &str,
         extra: &[&str],
     ) -> Result<Option<Value>, String> {
-        let mut argv = self.plugins.wrap(name, harness::resume_argv(session_id.into()));
+        let argv = self.terminal_argv(None, name, session_id)?;
+        self.open_argv(argv, cwd, title, extra).await
+    }
+
+    /// Run a command in a terminal on the server, in cwd, with `extra` after it.
+    pub async fn open_argv(
+        &self,
+        mut argv: Vec<String>,
+        cwd: &str,
+        title: &str,
+        extra: &[&str],
+    ) -> Result<Option<Value>, String> {
         argv.extend(extra.iter().map(|a| a.to_string()));
         let words: Vec<String> = argv.iter().map(|a| sh_quote(a)).collect();
         let term = self.terminal.replace("{cwd}", &sh_quote(cwd)).replace("{title}", &sh_quote(title));
@@ -2549,6 +2629,7 @@ impl Pool {
                     created: at,
                     updated: at,
                     adopted: Some(a.origin.clone()),
+                    harness: a.harness.clone(),
                     ..Record::default()
                 };
                 (self.add_worker(rec)?, None)
@@ -2570,11 +2651,9 @@ impl Pool {
     /// Take a start back: no worker (or the released one as it was), and the user's session goes on.
     pub async fn adopt_undo(&self, w: &Arc<Worker>, before: Option<Record>) {
         w.let_go().await;
+        self.plugins.forget(&w.name(), Some(&w.id));
         match before {
-            None => {
-                self.workers.lock().unwrap().retain(|x| x.id != w.id);
-                self.plugins.forget(&w.name(), Some(&w.id));
-            }
+            None => self.workers.lock().unwrap().retain(|x| x.id != w.id),
             Some(r) => *w.rec.lock().unwrap() = r,
         }
         self.changed();
@@ -2589,6 +2668,9 @@ impl Pool {
         first: &str,
     ) -> Result<(), String> {
         let r = w.rec();
+        // A loaded ACP session never had the shikigami prompt: its first message carries it, as a new session's does.
+        let first =
+            if before.is_none() && w.agent().is_some() { format!("{}\n{first}", w.prompt()) } else { first.into() };
         match before {
             None => {
                 if self.file(w, &a.origin, a.project.as_deref(), a.link.as_deref()).is_err() {
@@ -2626,7 +2708,7 @@ impl Pool {
                 self.summoned(w, "You handed it off");
             }
         }
-        w.send(first, None, vec![]).await
+        w.send(&first, None, vec![]).await
     }
 
     /// The released shikigami this session is (the harness may have moved it on to a new transcript).
@@ -2855,6 +2937,170 @@ mod tests {
         let pool = Pool::new(&dir, "default", "test", parts).unwrap();
         let resumed = pool.startup();
         assert_eq!(resumed, vec!["booter".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quiet_worker_persists_and_suppresses_wakeups() {
+        let dir = std::env::temp_dir().join(format!("seimei-quiet-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let recs = json!([
+            {
+                "id": "w1",
+                "name": "hushed",
+                "state": "running",
+                "task": "work quietly",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "session_id": "s1",
+                "started": true,
+                "quiet": true,
+                "created": now(),
+                "updated": now()
+            },
+            {
+                "id": "w2",
+                "name": "legacy",
+                "state": "done",
+                "task": "old record without quiet field",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "session_id": "s2",
+                "started": true,
+                "created": now(),
+                "updated": now()
+            }
+        ]);
+        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
+        let make_pool = || {
+            let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+            let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+            let usage = Arc::new(Usage::new(&dir, None));
+            let approvals = Arc::new(Approvals::new(events.clone()));
+            let audit = Arc::new(Audit::new(&dir));
+            let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+            let parts = Parts { events: events.clone(), board, usage, approvals, audit, terminal: "xterm".into(), plugins };
+            (Pool::new(&dir, "default", "test", parts).unwrap(), events)
+        };
+        let (pool, events) = make_pool();
+        let w = pool.get("w1").unwrap();
+        let legacy = pool.get("w2").unwrap();
+        assert!(w.rec().quiet);
+        assert!(!legacy.rec().quiet);
+        assert_eq!(pool.info(&w.rec())["quiet"], true);
+        assert_eq!(pool.info(&legacy.rec())["quiet"], false);
+
+        // Quiet worker events record UI cards and passive notes, never urgent wakeups.
+        for (ev, msg) in [("done", "finished work"), ("failed", "hit error"), ("asking", "which option?")] {
+            pool.batch.lock().unwrap().clear();
+            pool.report(&w, ev, msg);
+            let outs = flushed(&pool.batch.lock().unwrap());
+            assert!(!outs.is_empty(), "expected passive note for {ev}");
+            assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "unexpected wake for {ev}: {outs:?}");
+        }
+        let logged: Vec<String> = events
+            .after(0)
+            .into_iter()
+            .filter(|e| e["type"] == "worker" && e["worker"] == "w1")
+            .map(|e| e["event"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(logged, vec!["done", "failed", "asking"]);
+
+        // Toggling quiet off on a running worker restores wakeups even when effort and model are omitted.
+        let changed = w.tune(None, None, Some(false), "seimei").await.unwrap();
+        assert_eq!(changed, vec!["wakeups unmuted".to_string()]);
+        assert!(!w.rec().quiet);
+        assert_eq!(pool.info(&w.rec())["quiet"], false);
+        pool.batch.lock().unwrap().clear();
+        pool.report(&w, "done", "now loud");
+        let outs = flushed(&pool.batch.lock().unwrap());
+        assert!(outs.iter().any(|o| matches!(o, Out::Wake(_))), "expected wake after unmute: {outs:?}");
+
+        // Toggling quiet on a finished worker works and survives a pool reload.
+        w.set("done", |_| {});
+        let changed = w.tune(None, None, Some(true), "the user").await.unwrap();
+        assert_eq!(changed, vec!["wakeups muted".to_string()]);
+        assert!(w.rec().quiet);
+        let (reloaded, _) = make_pool();
+        assert!(reloaded.get("w1").unwrap().rec().quiet);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn worker_token_survives_close_and_forgets_on_archive_or_release() {
+        let dir = std::env::temp_dir().join(format!("seimei-worker-token-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = json!([{
+            "id": "w1",
+            "name": "stable",
+            "state": "done",
+            "task": "hello",
+            "cwd": dir.display().to_string(),
+            "session_id": "s1",
+            "started": true,
+            "created": now(),
+            "updated": now()
+        }]);
+        std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        plugins.set_http_base("http://127.0.0.1:8417".into());
+        let parts = Parts {
+            events,
+            board,
+            usage,
+            approvals: approvals.clone(),
+            audit,
+            terminal: "/bin/true".into(),
+            plugins: plugins.clone(),
+        };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let w = pool.get("w1").unwrap();
+
+        let token_of = || {
+            plugins.own_server(&w.name(), Some(&w.id))["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("Bearer ")
+                .unwrap()
+                .to_string()
+        };
+        let tok1 = token_of();
+        let pid = std::process::id();
+        plugins.root(&w.name(), Some(&w.id), Some(pid));
+        assert!(plugins.root_holds(&w.name(), Some(&w.id), pid));
+
+        // Idle disconnect clears the process root but keeps the token stable for resume.
+        let mut sess = Session::new(w.clone());
+        sess.close().await;
+        assert!(!plugins.root_holds(&w.name(), Some(&w.id), pid));
+        assert_eq!(token_of(), tok1);
+        let ping = plugins
+            .handle_http_mcp("shikigami", &tok1, json!({"jsonrpc":"2.0","id":1,"method":"ping"}), &approvals)
+            .await;
+        assert!(ping.is_ok(), "{ping:?}");
+
+        // Archiving revokes the token.
+        pool.set_archived(&w, true).unwrap();
+        let err = plugins
+            .handle_http_mcp("shikigami", &tok1, json!({"jsonrpc":"2.0","id":2,"method":"ping"}), &approvals)
+            .await;
+        assert_eq!(err, Err(crate::plugins::McpError::Unauthorized));
+
+        // Releasing revokes a freshly issued token too.
+        let tok2 = token_of();
+        assert_ne!(tok2, tok1);
+        w.release().await.unwrap();
+        let err = plugins
+            .handle_http_mcp("shikigami", &tok2, json!({"jsonrpc":"2.0","id":3,"method":"ping"}), &approvals)
+            .await;
+        assert_eq!(err, Err(crate::plugins::McpError::Unauthorized));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

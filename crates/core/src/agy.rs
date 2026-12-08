@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -44,6 +45,10 @@ const BRIEF_CACHE_CAP: usize = 32;
 const STEPS_CACHE_CAP: usize = 2;
 /// Maximum entries kept in the live SQLite tail cache.
 const DB_TAIL_CACHE_CAP: usize = 16;
+/// Maximum entries kept in the incremental transcript cursor cache.
+const CURSOR_CACHE_CAP: usize = 64;
+/// Maximum recent `PLANNER_RESPONSE` steps retained per cursor for incremental cache checks.
+const CURSOR_STEPS_CAP: usize = 32;
 /// Maximum unflushed steps read from SQLite in one tail query.
 const DB_TAIL_LIMIT: i64 = 128;
 /// SQLite busy timeout in milliseconds for read-only WAL queries.
@@ -103,9 +108,41 @@ struct CachedDbTail {
     steps: Arc<Vec<Value>>,
 }
 
+#[derive(Clone)]
+struct TranscriptCursor {
+    dev: u64,
+    ino: u64,
+    byte_offset: u64,
+    checkpoints: usize,
+    context_used: i64,
+    totals: BTreeMap<String, [i64; 3]>,
+    last_step_index: Option<u64>,
+    recent_steps: VecDeque<StepUsage>,
+    recent_truncated: bool,
+    used: Instant,
+}
+
+impl TranscriptCursor {
+    fn new(dev: u64, ino: u64) -> TranscriptCursor {
+        TranscriptCursor {
+            dev,
+            ino,
+            byte_offset: 0,
+            checkpoints: 0,
+            context_used: 0,
+            totals: BTreeMap::new(),
+            last_step_index: None,
+            recent_steps: VecDeque::new(),
+            recent_truncated: false,
+            used: Instant::now(),
+        }
+    }
+}
+
 static BRIEF_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedBrief>>> = LazyLock::new(Default::default);
 static STEPS_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedSteps>>> = LazyLock::new(Default::default);
 static DB_TAIL_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedDbTail>>> = LazyLock::new(Default::default);
+static CURSOR_CACHE: LazyLock<Mutex<HashMap<PathBuf, TranscriptCursor>>> = LazyLock::new(Default::default);
 
 #[cfg(test)]
 static BRIEF_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
@@ -113,6 +150,8 @@ static BRIEF_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Def
 static STEPS_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
 #[cfg(test)]
 static DB_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+#[cfg(test)]
+static CURSOR_BYTES_READ: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Default::default);
 
 /// Drop stale parsed transcript, brief, and SQLite tails so inactive session views return heap memory.
 pub fn evict_idle() {
@@ -127,6 +166,18 @@ pub fn evict_idle() {
     let mut briefs = BRIEF_CACHE.lock().unwrap();
     briefs.retain(|_, v| v.used.elapsed() < STEPS_CACHE_IDLE);
     briefs.shrink_to_fit();
+    drop(briefs);
+    for c in CURSOR_CACHE.lock().unwrap().values_mut() {
+        if c.used.elapsed() >= STEPS_CACHE_IDLE && c.recent_steps.len() > 1 {
+            let keep = c.recent_steps.pop_back();
+            c.recent_steps.clear();
+            c.recent_steps.shrink_to_fit();
+            if let Some(last) = keep {
+                c.recent_steps.push_back(last);
+            }
+            c.recent_truncated = true;
+        }
+    }
 }
 
 /// SessionSource implementation for Antigravity CLI.
@@ -556,6 +607,7 @@ fn decode_db_step(idx: u64, step_type: i64, status: i64, payload: &[u8]) -> Opti
     let mut content = String::new();
     let mut thinking = String::new();
     let mut tool_calls: Vec<Value> = vec![];
+    let mut media: Vec<Value> = vec![];
 
     for (f, v) in PbIter::new(payload) {
         let WireVal::Bytes(b) = v else { continue };
@@ -583,6 +635,17 @@ fn decode_db_step(idx: u64, step_type: i64, status: i64, payload: &[u8]) -> Opti
                             if !content.is_empty() {
                                 break;
                             }
+                        }
+                    }
+                }
+                // Field 9 is one attached file: its mime type (1) and path (5); its bytes (2) stay out.
+                for (uf, uv) in PbIter::new(b) {
+                    if uf == 9
+                        && let WireVal::Bytes(mb) = uv
+                    {
+                        let uri = pb_first_str(mb, &[5]);
+                        if !uri.is_empty() {
+                            media.push(json!({"mime_type": pb_first_str(mb, &[1]), "uri": uri}));
                         }
                     }
                 }
@@ -664,6 +727,9 @@ fn decode_db_step(idx: u64, step_type: i64, status: i64, payload: &[u8]) -> Opti
     }
     if !tool_calls.is_empty() {
         obj.insert("tool_calls".into(), Value::Array(tool_calls));
+    }
+    if !media.is_empty() {
+        obj.insert("media".into(), Value::Array(media));
     }
     Some(Value::Object(obj))
 }
@@ -1024,6 +1090,60 @@ fn user_text(raw: &str) -> String {
     body.trim().to_string()
 }
 
+/// A media URI as a local path: a plain path as is, a `file://` URI with its %XX escapes decoded.
+fn media_path(uri: &str) -> String {
+    let Some(rest) = uri.strip_prefix("file://") else { return uri.to_string() };
+    let b = rest.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        let hex = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(c) if b[i] == b'%' => {
+                out.push(c);
+                i += 3;
+            }
+            _ => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The files a `USER_INPUT` step attaches: path, name, mime, size when the file is there, and a kind.
+/// Kind "image" is kept for the formats a page draws inline; other files get the icon kind of their name.
+fn media_attachments(step: &Value) -> Vec<Value> {
+    let mut out = vec![];
+    for m in step["media"].as_array().into_iter().flatten() {
+        let path = media_path(&as_text(&m["uri"]));
+        if !path.starts_with('/') {
+            continue;
+        }
+        let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mime = as_text(&m["mime_type"]);
+        let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+        let drawn = match mime.as_str() {
+            "" => matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"),
+            m => matches!(m, "image/png" | "image/jpeg" | "image/webp" | "image/gif"),
+        };
+        let kind = match crate::uploads::kind(&name) {
+            _ if drawn => "image",
+            "image" => "file",
+            "file" if mime.starts_with("audio/") => "audio",
+            "file" if mime.starts_with("video/") => "video",
+            "file" if mime == "application/pdf" => "pdf",
+            k => k,
+        };
+        let mut a = json!({"path": path, "name": name, "kind": kind, "mime": mime});
+        if let Ok(meta) = std::fs::metadata(&path) {
+            a["size"] = json!(meta.len());
+        }
+        out.push(a);
+    }
+    out
+}
+
 /// Unwrap the inner `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` payload.
 fn unwrap_system(raw: &str) -> &str {
     let body = match raw.find("</SYSTEM_MESSAGE>") {
@@ -1348,8 +1468,14 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
             "USER_INPUT" => {
                 open.clear();
                 let txt = user_text(&as_text(&step["content"]));
-                if emit && !txt.is_empty() && !txt.starts_with("Reminder: work efficiently.") {
-                    out.push(json!({"id": format!("u{idx}"), "type": "user", "text": chars(&txt, USER_CHARS), "t": t}));
+                let files = if emit { media_attachments(step) } else { vec![] };
+                if emit && (!txt.is_empty() || !files.is_empty()) && !txt.starts_with("Reminder: work efficiently.") {
+                    let mut ev =
+                        json!({"id": format!("u{idx}"), "type": "user", "text": chars(&txt, USER_CHARS), "t": t});
+                    if !files.is_empty() {
+                        ev["attachments"] = json!(files);
+                    }
+                    out.push(ev);
                 }
             }
             "PLANNER_RESPONSE" => {
@@ -1529,6 +1655,21 @@ impl SessionSource for Source {
         let (db_s, wal_s) = db_of(row).as_deref().map(db_stamps).unwrap_or((0, 0));
         Some(sessions::mix_stamps(&[sessions::file_stamp(&compact), sessions::file_stamp(&full), db_s, wal_s]))
     }
+
+    fn agent(&self, agents: &BTreeMap<String, Agent>) -> Result<String, String> {
+        agent_name(agents)
+            .ok_or_else(|| "no ACP agent in config [agents] runs agy, so it cannot go on as a shikigami".into())
+    }
+}
+
+/// The first [agents] entry that runs `agy` over ACP: an adopted `agy` session goes on under it.
+fn agent_name(agents: &BTreeMap<String, Agent>) -> Option<String> {
+    agents.iter().find(|(_, a)| a.protocol == "acp" && is_binary(Path::new(&a.command))).map(|(n, _)| n.clone())
+}
+
+/// The command that resumes a conversation in a terminal, for an agent that runs `agy`: `agy --conversation <id>`.
+pub fn resume_argv(agent: &Agent, sid: &str) -> Option<Vec<String>> {
+    is_binary(Path::new(&agent.command)).then(|| vec![agent.command.clone(), "--conversation".into(), sid.into()])
 }
 
 /// Timeout for one `agy -p /usage --output-format json` quota query.
@@ -1715,40 +1856,193 @@ pub async fn fetch_quota(cfg: &QuotaPoll) -> Result<(Map<String, Value>, String)
     parse_quota(&parsed, &cfg.primary_model).ok_or_else(|| "agy /usage returned no quota groups".into())
 }
 
-/// Cumulative token totals per model from an Antigravity transcript, in the shape `Usage::turn` takes.
-pub fn session_usage(root: Option<&Path>, sid: &str) -> Option<Value> {
+#[derive(serde::Deserialize)]
+struct CursorLine<'a> {
+    #[serde(rename = "type", default)]
+    kind: Option<&'a str>,
+    #[serde(default)]
+    step_index: Option<u64>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    input_tokens: Option<i64>,
+    #[serde(default)]
+    output_tokens: Option<i64>,
+    #[serde(default)]
+    cache_read_tokens: Option<i64>,
+}
+
+fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+impl TranscriptCursor {
+    fn ingest_line(&mut self, line: &[u8]) {
+        let is_planner = has_bytes(line, b"\"PLANNER_RESPONSE\"");
+        let is_ckpt = !is_planner && has_bytes(line, b"\"CHECKPOINT\"");
+        if !is_planner && !is_ckpt {
+            return;
+        }
+        let Ok(v) = serde_json::from_slice::<CursorLine>(line.trim_ascii()) else { return };
+        match v.kind {
+            Some("CHECKPOINT") => {
+                self.checkpoints += 1;
+                self.context_used = 0;
+            }
+            Some("PLANNER_RESPONSE") => {
+                let inp = v.input_tokens.unwrap_or(0);
+                let out = v.output_tokens.unwrap_or(0);
+                let cache = v.cache_read_tokens.unwrap_or(0);
+                if inp == 0 && out == 0 && cache == 0 {
+                    return;
+                }
+                let model_key = v.model.as_deref().filter(|m| !m.is_empty()).unwrap_or("agy");
+                let e = self.totals.entry(model_key.to_string()).or_insert([0; 3]);
+                e[0] += inp;
+                e[1] += out;
+                e[2] += cache;
+                if inp + cache > 0 {
+                    self.context_used = inp + cache;
+                }
+                if let Some(step_index) = v.step_index {
+                    self.last_step_index = Some(self.last_step_index.map_or(step_index, |prev| prev.max(step_index)));
+                    let step = StepUsage {
+                        step_index,
+                        input_tokens: inp.max(0) as u64,
+                        cache_read_tokens: cache.max(0) as u64,
+                        model: v.model.unwrap_or_default(),
+                        created_at: v.created_at.unwrap_or_default(),
+                    };
+                    if self.recent_steps.back().is_some_and(|prev| prev.step_index == step_index) {
+                        *self.recent_steps.back_mut().unwrap() = step;
+                    } else {
+                        if self.recent_steps.len() >= CURSOR_STEPS_CAP {
+                            self.recent_steps.pop_front();
+                            self.recent_truncated = true;
+                        }
+                        self.recent_steps.push_back(step);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Advance the cached incremental cursor for `path`, seeking past already-parsed bytes.
+fn cursor_update(path: &Path) -> Option<TranscriptCursor> {
+    let meta = std::fs::metadata(path).ok()?;
+    let (dev, ino, len) = (meta.dev(), meta.ino(), meta.len());
+    let (mut cursor, mut reset) = {
+        let mut cache = CURSOR_CACHE.lock().unwrap();
+        if let Some(hit) = cache.get_mut(path)
+            && hit.dev == dev
+            && hit.ino == ino
+        {
+            if len == hit.byte_offset {
+                hit.used = Instant::now();
+                return Some(hit.clone());
+            }
+            if len > hit.byte_offset {
+                (hit.clone(), false)
+            } else {
+                (TranscriptCursor::new(dev, ino), true)
+            }
+        } else {
+            (TranscriptCursor::new(dev, ino), true)
+        }
+    };
+
+    let mut file = std::fs::File::open(path).ok()?;
+    if let Ok(fmeta) = file.metadata()
+        && (fmeta.dev(), fmeta.ino()) != (cursor.dev, cursor.ino)
+    {
+        cursor = TranscriptCursor::new(fmeta.dev(), fmeta.ino());
+        reset = true;
+    }
+    if cursor.byte_offset > 0 && file.seek(SeekFrom::Start(cursor.byte_offset)).is_err() {
+        cursor = TranscriptCursor::new(cursor.dev, cursor.ino);
+        reset = true;
+        file.seek(SeekFrom::Start(0)).ok()?;
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut bytes_read = 0u64;
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
+        if n == 0 {
+            break;
+        }
+        bytes_read += n as u64;
+        if !buf.ends_with(b"\n") {
+            // Incomplete trailing line: keep byte_offset before it so the next pass parses it once complete.
+            break;
+        }
+        cursor.byte_offset += n as u64;
+        cursor.ingest_line(&buf);
+    }
+    #[cfg(test)]
+    {
+        *CURSOR_BYTES_READ.lock().unwrap().entry(path.to_path_buf()).or_default() += bytes_read;
+    }
+    #[cfg(not(test))]
+    let _ = bytes_read;
+
+    cursor.used = Instant::now();
+    let mut cache = CURSOR_CACHE.lock().unwrap();
+    if !reset
+        && let Some(existing) = cache.get(path)
+        && existing.dev == cursor.dev
+        && existing.ino == cursor.ino
+        && existing.byte_offset > cursor.byte_offset
+    {
+        return Some(existing.clone());
+    }
+    if cache.len() >= CURSOR_CACHE_CAP
+        && !cache.contains_key(path)
+        && let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert(path.to_path_buf(), cursor.clone());
+    Some(cursor)
+}
+
+fn cursor_for(root: Option<&Path>, sid: &str) -> Option<TranscriptCursor> {
     if sid.is_empty() {
         return None;
     }
     let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
-    let path = transcript_path(&base, sid);
-    let file = std::fs::File::open(&path).ok()?;
-    let mut totals: BTreeMap<String, [i64; 3]> = BTreeMap::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if !line.contains("\"PLANNER_RESPONSE\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if v["type"] != "PLANNER_RESPONSE" {
-            continue;
-        }
-        let inp = v["input_tokens"].as_i64().unwrap_or(0);
-        let out = v["output_tokens"].as_i64().unwrap_or(0);
-        let cache = v["cache_read_tokens"].as_i64().unwrap_or(0);
-        if inp == 0 && out == 0 && cache == 0 {
-            continue;
-        }
-        let model = v["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("agy").to_string();
-        let e = totals.entry(model).or_insert([0; 3]);
-        e[0] += inp;
-        e[1] += out;
-        e[2] += cache;
-    }
-    if totals.is_empty() {
+    cursor_update(&transcript_path(&base, sid))
+}
+
+/// Number of `CHECKPOINT` compaction steps recorded in an Antigravity transcript.
+pub fn checkpoint_count(root: Option<&Path>, sid: &str) -> usize {
+    cursor_for(root, sid).map_or(0, |c| c.checkpoints)
+}
+
+/// Active context token count (`input_tokens + cache_read_tokens`) of the latest `PLANNER_RESPONSE` since the last `CHECKPOINT`.
+pub fn context_used(root: Option<&Path>, sid: &str) -> i64 {
+    cursor_for(root, sid).map_or(0, |c| c.context_used)
+}
+
+/// Latest `PLANNER_RESPONSE` token snapshot from an Antigravity transcript.
+pub fn last_step_usage(root: Option<&Path>, sid: &str) -> Option<StepUsage> {
+    cursor_for(root, sid).and_then(|c| c.recent_steps.back().cloned())
+}
+
+/// Cumulative token totals per model from an Antigravity transcript, in the shape `Usage::turn` takes.
+pub fn session_usage(root: Option<&Path>, sid: &str) -> Option<Value> {
+    let c = cursor_for(root, sid)?;
+    if c.totals.is_empty() {
         return None;
     }
     let mut out = Map::new();
-    for (model, [inp, output, cache]) in totals {
+    for (model, [inp, output, cache]) in c.totals {
         out.insert(
             model,
             json!({
@@ -1760,92 +2054,6 @@ pub fn session_usage(root: Option<&Path>, sid: &str) -> Option<Value> {
         );
     }
     Some(Value::Object(out))
-}
-
-/// Latest context size (input + cache read tokens) from an Antigravity transcript; resets to 0 after a `CHECKPOINT`.
-pub fn context_used(root: Option<&Path>, sid: &str) -> i64 {
-    if sid.is_empty() {
-        return 0;
-    }
-    let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
-    let path = transcript_path(&base, sid);
-    let Ok(mut file) = std::fs::File::open(&path) else {
-        return 0;
-    };
-    let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return 0;
-    };
-    if len == 0 {
-        return 0;
-    }
-    // Scan backwards from EOF in growing windows so large transcripts resolve in O(1) tail reads.
-    use std::io::Read;
-    let mut window = (64 * 1024u64).min(len);
-    let mut buf = Vec::new();
-    loop {
-        let start = len.saturating_sub(window);
-        if file.seek(SeekFrom::Start(start)).is_err() {
-            return 0;
-        }
-        buf.clear();
-        if file.read_to_end(&mut buf).is_err() {
-            return 0;
-        }
-        let trusted = if start == 0 {
-            &buf[..]
-        } else {
-            match memchr::memchr(b'\n', &buf) {
-                Some(pos) => &buf[pos + 1..],
-                None => &[],
-            }
-        };
-        for line in trusted.rsplit(|&b| b == b'\n') {
-            if line.is_empty() {
-                continue;
-            }
-            if memchr::memmem::find(line, b"\"CHECKPOINT\"").is_some()
-                && let Ok(v) = serde_json::from_slice::<Value>(line)
-                && v["type"] == "CHECKPOINT"
-            {
-                return 0;
-            }
-            if memchr::memmem::find(line, b"\"PLANNER_RESPONSE\"").is_some()
-                && let Ok(v) = serde_json::from_slice::<Value>(line)
-                && v["type"] == "PLANNER_RESPONSE"
-            {
-                let total = v["input_tokens"].as_i64().unwrap_or(0) + v["cache_read_tokens"].as_i64().unwrap_or(0);
-                if total > 0 {
-                    return total;
-                }
-            }
-        }
-        if start == 0 {
-            return 0;
-        }
-        window = window.saturating_mul(2).min(len);
-    }
-}
-
-/// Number of `CHECKPOINT` (compaction) entries in an Antigravity transcript.
-pub fn checkpoint_count(root: Option<&Path>, sid: &str) -> usize {
-    if sid.is_empty() {
-        return 0;
-    }
-    let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
-    let path = transcript_path(&base, sid);
-    let Ok(file) = std::fs::File::open(&path) else {
-        return 0;
-    };
-    let mut count = 0usize;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if line.contains("\"CHECKPOINT\"")
-            && let Ok(v) = serde_json::from_str::<Value>(&line)
-            && v["type"] == "CHECKPOINT"
-        {
-            count += 1;
-        }
-    }
-    count
 }
 
 /// One `PLANNER_RESPONSE` step's token and model snapshot for prompt cache tracking.
@@ -1860,185 +2068,48 @@ pub struct StepUsage {
     pub created_at: String,
 }
 
-/// Summary produced by one incremental scan of an Antigravity `transcript.jsonl`.
-#[derive(Default)]
-pub struct TurnScan {
-    pub checkpoints: usize,
-    pub usage: Option<Value>,
-    pub steps: Vec<StepUsage>,
-    pub context_used: i64,
-}
-
-/// Incremental reader for one Antigravity `transcript.jsonl`, scanning only newly appended bytes each turn.
-#[derive(Default)]
-pub struct TranscriptCursor {
-    offset: u64,
-    checkpoints: usize,
-    totals: BTreeMap<String, [i64; 3]>,
-    last_context: i64,
-}
-
-impl TranscriptCursor {
-    /// Scan bytes appended since the last call and return cumulative checkpoints, cumulative usage, and new step snapshots.
-    pub fn scan(&mut self, root: Option<&Path>, sid: &str) -> TurnScan {
-        if sid.is_empty() {
-            return TurnScan::default();
-        }
-        let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
-        let path = transcript_path(&base, sid);
-        let Ok(mut file) = std::fs::File::open(&path) else {
-            return TurnScan {
-                checkpoints: self.checkpoints,
-                usage: totals_value(&self.totals),
-                steps: vec![],
-                context_used: self.last_context,
-            };
-        };
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if len < self.offset {
-            self.offset = 0;
-            self.checkpoints = 0;
-            self.totals.clear();
-            self.last_context = 0;
-        }
-        if self.offset > 0 && file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return TurnScan {
-                checkpoints: self.checkpoints,
-                usage: totals_value(&self.totals),
-                steps: vec![],
-                context_used: self.last_context,
-            };
-        }
-        let mut reader = BufReader::new(file);
-        let mut buf = Vec::new();
-        let mut steps: Vec<StepUsage> = vec![];
-        loop {
-            buf.clear();
-            let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
-            if n == 0 {
-                break;
-            }
-            // Leave an incomplete trailing line unread until it finishes with a newline.
-            if !buf.ends_with(b"\n") {
-                break;
-            }
-            self.offset += n as u64;
-            let line = String::from_utf8_lossy(&buf);
-            let is_cp = line.contains("\"CHECKPOINT\"");
-            let is_pr = line.contains("\"PLANNER_RESPONSE\"");
-            if !is_cp && !is_pr {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-            match v["type"].as_str() {
-                Some("CHECKPOINT") => {
-                    self.checkpoints += 1;
-                    self.last_context = 0;
-                }
-                Some("PLANNER_RESPONSE") => {
-                    let inp = v["input_tokens"].as_i64().unwrap_or(0);
-                    let out = v["output_tokens"].as_i64().unwrap_or(0);
-                    let cache = v["cache_read_tokens"].as_i64().unwrap_or(0);
-                    if inp + cache > 0 {
-                        self.last_context = inp + cache;
-                    }
-                    if inp != 0 || out != 0 || cache != 0 {
-                        let model = v["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("agy").to_string();
-                        let e = self.totals.entry(model).or_insert([0; 3]);
-                        e[0] += inp;
-                        e[1] += out;
-                        e[2] += cache;
-                    }
-                    if let Some(step_index) = v["step_index"].as_u64() {
-                        let input_tokens = v["input_tokens"].as_u64().unwrap_or(0);
-                        let cache_read_tokens = v["cache_read_tokens"].as_u64().unwrap_or(0);
-                        let output_tokens = v["output_tokens"].as_u64().unwrap_or(0);
-                        if input_tokens != 0 || cache_read_tokens != 0 || output_tokens != 0 {
-                            let step = StepUsage {
-                                step_index,
-                                input_tokens,
-                                cache_read_tokens,
-                                model: as_text(&v["model"]),
-                                created_at: as_text(&v["created_at"]),
-                            };
-                            if steps.last().is_some_and(|prev| prev.step_index == step_index) {
-                                *steps.last_mut().unwrap() = step;
-                            } else {
-                                steps.push(step);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        TurnScan {
-            checkpoints: self.checkpoints,
-            usage: totals_value(&self.totals),
-            steps,
-            context_used: self.last_context,
-        }
-    }
-
-    /// Return cached context size if the file has not grown since the last scan, else compute it without advancing the cursor.
-    pub fn context_used(&self, root: Option<&Path>, sid: &str) -> i64 {
-        if sid.is_empty() {
-            return 0;
-        }
-        let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
-        let path = transcript_path(&base, sid);
-        if let Ok(meta) = std::fs::metadata(&path)
-            && meta.len() == self.offset
-        {
-            return self.last_context;
-        }
-        context_used(root, sid)
-    }
-}
-
-fn totals_value(totals: &BTreeMap<String, [i64; 3]>) -> Option<Value> {
-    if totals.is_empty() {
-        return None;
-    }
-    let mut out = Map::new();
-    for (model, &[inp, output, cache]) in totals {
-        out.insert(
-            model.clone(),
-            json!({
-                "inputTokens": inp,
-                "outputTokens": output,
-                "cacheReadInputTokens": cache,
-                "cacheCreationInputTokens": 0,
-            }),
-        );
-    }
-    Some(Value::Object(out))
-}
-
 /// Read `PLANNER_RESPONSE` token snapshots from an Antigravity transcript, optionally after `after_step`.
 pub fn read_step_usage(root: Option<&Path>, sid: &str, after_step: Option<u64>) -> Vec<StepUsage> {
-    if sid.is_empty() {
+    let Some(c) = cursor_for(root, sid) else { return vec![] };
+    if c.recent_steps.is_empty() {
         return vec![];
+    }
+    if let Some(after) = after_step {
+        if c.last_step_index.is_none_or(|last| last <= after) {
+            return vec![];
+        }
+        if !c.recent_truncated || c.recent_steps.front().is_some_and(|first| first.step_index <= after) {
+            return c.recent_steps.into_iter().filter(|s| s.step_index > after).collect();
+        }
+    } else if !c.recent_truncated {
+        return c.recent_steps.into_iter().collect();
     }
     let base = root.map(Path::to_path_buf).unwrap_or_else(default_root);
     let path = transcript_path(&base, sid);
     let Ok(file) = std::fs::File::open(&path) else { return vec![] };
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
     let mut out: Vec<StepUsage> = vec![];
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if !line.contains("\"PLANNER_RESPONSE\"") {
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
+        if n == 0 || !buf.ends_with(b"\n") {
+            break;
+        }
+        if !has_bytes(&buf, b"\"PLANNER_RESPONSE\"") {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if v["type"] != "PLANNER_RESPONSE" {
+        let Ok(v) = serde_json::from_slice::<CursorLine>(buf.trim_ascii()) else { continue };
+        if v.kind != Some("PLANNER_RESPONSE") {
             continue;
         }
-        let Some(step_index) = v["step_index"].as_u64() else { continue };
+        let Some(step_index) = v.step_index else { continue };
         if after_step.is_some_and(|last| step_index <= last) {
             continue;
         }
-        let input_tokens = v["input_tokens"].as_u64().unwrap_or(0);
-        let cache_read_tokens = v["cache_read_tokens"].as_u64().unwrap_or(0);
-        let output_tokens = v["output_tokens"].as_u64().unwrap_or(0);
+        let input_tokens = v.input_tokens.unwrap_or(0).max(0) as u64;
+        let cache_read_tokens = v.cache_read_tokens.unwrap_or(0).max(0) as u64;
+        let output_tokens = v.output_tokens.unwrap_or(0).max(0) as u64;
         if input_tokens == 0 && cache_read_tokens == 0 && output_tokens == 0 {
             continue;
         }
@@ -2046,8 +2117,8 @@ pub fn read_step_usage(root: Option<&Path>, sid: &str, after_step: Option<u64>) 
             step_index,
             input_tokens,
             cache_read_tokens,
-            model: as_text(&v["model"]),
-            created_at: as_text(&v["created_at"]),
+            model: v.model.unwrap_or_default(),
+            created_at: v.created_at.unwrap_or_default(),
         };
         if out.last().is_some_and(|prev| prev.step_index == step_index) {
             *out.last_mut().unwrap() = step;
@@ -2139,7 +2210,9 @@ fn format_gap(sec: f64) -> String {
 }
 
 /// Detect a prompt cache invalidation between consecutive `PLANNER_RESPONSE` steps, ignoring compactions and block rounding.
-pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage) -> Option<String> {
+/// The notice reads `<prev prompt> -> <cached now>`: the whole prompt of the last step is the prefix the cache should hold, whatever of it was cached then.
+/// When `next` immediately rebounds to `prev`'s cached prefix on the same model, mark it as a transient upstream miss.
+pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage, next: Option<&StepUsage>) -> Option<String> {
     let prev_total = prev.input_tokens + prev.cache_read_tokens;
     let cur_total = cur.input_tokens + cur.cache_read_tokens;
     // Compactions drop total context by >50%; do not report them as cache invalidations.
@@ -2153,19 +2226,24 @@ pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage) -> Option<St
     {
         return None;
     }
-    let was = if prev.cache_read_tokens > 0 { prev.cache_read_tokens } else { prev_total };
     let mut details = vec![format!("{} uncached", crate::usage::k(cur.input_tokens as f64))];
     let t_prev = secs(&Value::String(prev.created_at.clone()));
     let t_cur = secs(&Value::String(cur.created_at.clone()));
     if t_prev > 0.0 && t_cur >= t_prev {
         details.push(format!("{} gap", format_gap(t_cur - t_prev)));
     }
-    if !prev.model.is_empty() && !cur.model.is_empty() && prev.model != cur.model {
+    let model_changed = !prev.model.is_empty() && !cur.model.is_empty() && prev.model != cur.model;
+    if model_changed {
         details.push(format!("model {} -> {}", prev.model, cur.model));
     }
+    let transient = next.is_some_and(|n| {
+        let same_model = !model_changed && (cur.model.is_empty() || n.model.is_empty() || cur.model == n.model);
+        same_model && n.cache_read_tokens >= prev_total.saturating_sub(2049)
+    });
+    let suffix = if transient { " (transient upstream miss, cache intact)" } else { "" };
     Some(format!(
-        "cache invalidated: {} -> {} cached ({})",
-        crate::usage::k(was as f64),
+        "cache invalidated: {} -> {} cached ({}){suffix}",
+        crate::usage::k(prev_total as f64),
         crate::usage::k(cur.cache_read_tokens as f64),
         details.join(", ")
     ))
@@ -2184,6 +2262,22 @@ mod tests {
         assert!(!is_agy(&args(&["/home/u/.local/bin/agy", "acp"])));
         assert!(!is_agy(&args(&["agy", "models"])));
         assert!(!is_agy(&args(&["vim", "agy"])));
+    }
+
+    #[test]
+    fn an_adopted_session_goes_on_under_the_acp_agent_that_runs_agy() {
+        let agent = |command: &str, protocol: &str| Agent {
+            command: command.into(),
+            protocol: protocol.into(),
+            ..Agent::default()
+        };
+        let mut agents = BTreeMap::from([("codex".to_string(), agent("codex", "codex"))]);
+        assert!(SOURCE.agent(&agents).is_err_and(|e| e.contains("no ACP agent in config [agents] runs agy")));
+        agents.insert("gem".into(), agent("/home/u/.local/bin/agy", "acp"));
+        assert_eq!(SOURCE.agent(&agents), Ok("gem".into()));
+        let argv = resume_argv(&agents["gem"], "c0ffee").unwrap();
+        assert_eq!(argv, ["/home/u/.local/bin/agy", "--conversation", "c0ffee"]);
+        assert!(resume_argv(&agents["codex"], "c0ffee").is_none());
     }
 
     #[test]
@@ -2362,43 +2456,79 @@ mod tests {
         // Normal growth: no notice.
         let p = step(1, 10_000, 90_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
         let c = step(2, 1_000, 100_000, "gemini-4-neon-high", "2026-11-28T12:00:10Z");
-        assert_eq!(cache_invalidation_notice(&p, &c), None);
+        assert_eq!(cache_invalidation_notice(&p, &c, None), None);
 
         // 2049-token block rounding: no notice.
         let p = step(2, 2_000, 98_000, "gemini-4-neon-high", "2026-11-28T12:00:10Z");
         let c = step(3, 4_500, 95_951, "gemini-4-neon-high", "2026-11-28T12:00:20Z");
-        assert_eq!(cache_invalidation_notice(&p, &c), None);
+        assert_eq!(cache_invalidation_notice(&p, &c, None), None);
 
         // Compaction (>50% drop in total context): no notice.
         let p = step(3, 1_000, 109_000, "gemini-4-neon-high", "2026-11-28T12:00:20Z");
         let c = step(4, 20_000, 0, "gemini-4-neon-high", "2026-11-28T12:00:30Z");
-        assert_eq!(cache_invalidation_notice(&p, &c), None);
+        assert_eq!(cache_invalidation_notice(&p, &c, None), None);
 
-        // Full bust (109k -> 0, 7 min gap).
+        // Full bust (a 110k prompt -> 0 cached, 7 min gap).
         let p = step(4, 1_000, 109_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
         let c = step(5, 110_000, 0, "gemini-4-neon-high", "2026-11-28T12:07:00Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c).as_deref(),
-            Some("cache invalidated: 109k -> 0 cached (110k uncached, 7 min gap)")
+            cache_invalidation_notice(&p, &c, None).as_deref(),
+            Some("cache invalidated: 110k -> 0 cached (110k uncached, 7 min gap)")
         );
 
-        // Partial bust (76k -> 54k, 45 s gap).
+        // Partial bust (a 78k prompt -> 54k cached, 45 s gap).
         let p = step(5, 2_000, 76_000, "gemini-4-neon-high", "2026-11-28T12:07:00Z");
         let c = step(6, 25_000, 54_000, "gemini-4-neon-high", "2026-11-28T12:07:45Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c).as_deref(),
-            Some("cache invalidated: 76k -> 54k cached (25k uncached, 45 s gap)")
+            cache_invalidation_notice(&p, &c, None).as_deref(),
+            Some("cache invalidated: 78k -> 54k cached (25k uncached, 45 s gap)")
         );
 
-        // Model switch (80k -> 0, 12 s gap).
+        // Model switch (an 81k prompt -> 0 cached, 12 s gap), not marked transient even if next step caches.
         let p = step(6, 1_000, 80_000, "gemini-4-neon-high", "2026-11-28T12:07:45Z");
         let c = step(7, 82_000, 0, "gemini-4-hydrogen-medium", "2026-11-28T12:07:57Z");
+        let n = step(8, 2_000, 82_000, "gemini-4-hydrogen-medium", "2026-11-28T12:08:05Z");
         assert_eq!(
-            cache_invalidation_notice(&p, &c).as_deref(),
+            cache_invalidation_notice(&p, &c, Some(&n)).as_deref(),
             Some(
-                "cache invalidated: 80k -> 0 cached (82k uncached, 12 s gap, model gemini-4-neon-high -> \
+                "cache invalidated: 81k -> 0 cached (82k uncached, 12 s gap, model gemini-4-neon-high -> \
                  gemini-4-hydrogen-medium)"
             )
+        );
+
+        // A second miss in a row: the last step's whole prompt, not the part of it that was cached.
+        let p = step(8, 267_000, 120_000, "gemini-4-neon-high", "2026-11-28T12:10:00Z");
+        let c = step(9, 294_000, 120_000, "gemini-4-neon-high", "2026-11-28T12:13:00Z");
+        assert_eq!(
+            cache_invalidation_notice(&p, &c, None).as_deref(),
+            Some("cache invalidated: 387k -> 120k cached (294k uncached, 3 min gap)")
+        );
+
+        // A step with nothing cached before: its whole prompt still.
+        let p = step(9, 40_000, 0, "gemini-4-neon-high", "2026-11-28T12:13:00Z");
+        let c = step(10, 41_000, 0, "gemini-4-neon-high", "2026-11-28T12:13:30Z");
+        assert_eq!(
+            cache_invalidation_notice(&p, &c, None).as_deref(),
+            Some("cache invalidated: 40k -> 0 cached (41k uncached, 30 s gap)")
+        );
+
+        // Transient 1-step upstream miss: next step immediately rebounds to the cached prefix.
+        let p = step(10, 2_000, 108_000, "gemini-4-neon-high", "2026-11-28T12:14:00Z");
+        let c = step(11, 111_000, 0, "gemini-4-neon-high", "2026-11-28T12:14:10Z");
+        let n = step(12, 2_000, 108_500, "gemini-4-neon-high", "2026-11-28T12:14:20Z");
+        assert_eq!(
+            cache_invalidation_notice(&p, &c, Some(&n)).as_deref(),
+            Some(
+                "cache invalidated: 110k -> 0 cached (111k uncached, 10 s gap) \
+                 (transient upstream miss, cache intact)"
+            )
+        );
+
+        // Next step stays uncached: genuine invalidation, not transient.
+        let n_miss = step(12, 113_000, 0, "gemini-4-neon-high", "2026-11-28T12:14:20Z");
+        assert_eq!(
+            cache_invalidation_notice(&p, &c, Some(&n_miss)).as_deref(),
+            Some("cache invalidated: 110k -> 0 cached (111k uncached, 10 s gap)")
         );
     }
 
@@ -3092,6 +3222,100 @@ mod tests {
     }
 
     #[test]
+    fn page_events_show_prompt_media_as_attachments() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pic = dir.join("uploaded_media_1.jpg");
+        let doc = dir.join("my notes.pdf");
+        std::fs::write(&pic, b"jpeg").unwrap();
+        std::fs::write(&doc, b"pdf!!").unwrap();
+        let doc_uri = format!("file://{}", doc.display()).replace(' ', "%20");
+        let steps = [
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-06T18:57:58Z",
+                "content": "<USER_REQUEST>\nlook\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe user has uploaded 1 image(s)\n</ADDITIONAL_METADATA>",
+                "media": [{"mime_type": "image/jpeg", "uri": pic}]}),
+            // An image-only prompt has no words but still shows.
+            json!({"step_index": 1, "type": "USER_INPUT", "status": "DONE",
+                "content": "<USER_REQUEST>\n</USER_REQUEST>",
+                "media": [{"mime_type": "application/pdf", "uri": doc_uri}, {"mime_type": "image/png", "uri": "/gone/x.png"},
+                    {"mime_type": "image/png", "uri": "relative.png"}]}),
+            json!({"step_index": 2, "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>\n</USER_REQUEST>"}),
+        ];
+        let evs = page_events(&steps, None);
+        assert_eq!(evs.len(), 2, "a prompt with neither words nor media stays hidden");
+        assert_eq!((evs[0]["id"].as_str(), evs[0]["text"].as_str()), (Some("u0"), Some("look")));
+        assert_eq!(
+            evs[0]["attachments"],
+            json!([{"path": pic, "name": "uploaded_media_1.jpg", "kind": "image", "mime": "image/jpeg", "size": 4}])
+        );
+        assert_eq!((evs[1]["id"].as_str(), evs[1]["text"].as_str()), (Some("u1"), Some("")));
+        assert_eq!(
+            evs[1]["attachments"],
+            json!([
+                {"path": doc, "name": "my notes.pdf", "kind": "pdf", "mime": "application/pdf", "size": 5},
+                {"path": "/gone/x.png", "name": "x.png", "kind": "image", "mime": "image/png"},
+            ])
+        );
+        assert!(page_events(&steps, Some(1))[0]["id"] == "u1", "the cursor skips earlier prompts");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_sqlite_prompt_keeps_media_paths_without_bytes() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-dbmedia-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sid = "db-media-1";
+        let tr = full_transcript_path(&dir, sid);
+        let db = db_path(&dir, sid);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let Some(writer) = TestDb::open(&db) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        // Field 19.9 as agy writes it: mime (1), the raw bytes (2), a source (4) and the path (5).
+        let mut media = vec![];
+        pb_field_bytes(&mut media, 1, b"image/jpeg");
+        pb_field_bytes(&mut media, 2, &[0xff, 0xd8, 0xff, 0xdb]);
+        pb_field_bytes(&mut media, 4, b"clipboard");
+        pb_field_bytes(&mut media, 5, b"/brain/s/.user_uploaded/uploaded_media_2.jpg");
+        let mut ui = vec![];
+        pb_field_bytes(&mut ui, 9, &media);
+        let mut s_ui = vec![];
+        pb_field_bytes(&mut s_ui, 5, &pb_meta(1_795_986_100));
+        pb_field_bytes(&mut s_ui, 19, &ui);
+        let step = decode_db_step(0, 14, 3, &s_ui).unwrap();
+        assert_eq!(
+            step["media"],
+            json!([{"mime_type": "image/jpeg", "uri": "/brain/s/.user_uploaded/uploaded_media_2.jpg"}])
+        );
+        writer.upsert(0, 14, 3, &s_ui);
+
+        let row = Live {
+            pid: key(sid),
+            session_id: sid.into(),
+            cwd: "/tmp".into(),
+            name: "agy".into(),
+            status: "busy".into(),
+            since: 0.0,
+            active: 0.0,
+            kind: "agy".into(),
+            origin: String::new(),
+            origin_pid: 0,
+            view_pid: 0,
+            rec: json!({"agy": {"transcript": tr}}),
+        };
+        let (tl, _) = SOURCE.page(&row, None).unwrap();
+        let evs = tl["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!((evs[0]["type"].as_str(), evs[0]["text"].as_str()), (Some("user"), Some("")));
+        assert_eq!(evs[0]["attachments"][0]["name"], "uploaded_media_2.jpg");
+        assert_eq!(evs[0]["attachments"][0]["kind"], "image");
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn context_used_and_checkpoint_count_track_compaction() {
         let dir = std::env::temp_dir().join(format!("seimei-agy-ctx-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3111,46 +3335,174 @@ mod tests {
         assert_eq!(checkpoint_count(Some(&dir), sid), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
     #[test]
-    fn transcript_cursor_scans_incrementally_and_matches_full_readers() {
+    fn incremental_cursor_matches_full_parse_and_seeks_appends() {
         use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("seimei-agy-cursor-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let sid = "s-cursor";
+        let dir = std::env::temp_dir().join(format!("seimei-agy-cursor-inc-{}", crate::util::uuid4()));
+        let sid = "cursor-inc";
         let path = transcript_path(&dir, sid);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 
-        let l1 = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "m1", "input_tokens": 1000, "output_tokens": 200, "cache_read_tokens": 5000, "created_at": "2026-11-30T12:00:00Z"}).to_string();
-        let l2 = json!({"step_index": 2, "type": "CHECKPOINT"}).to_string();
-        let l3 = json!({"step_index": 3, "type": "PLANNER_RESPONSE", "model": "m1", "input_tokens": 400, "output_tokens": 100, "cache_read_tokens": 1000, "created_at": "2026-11-30T12:01:00Z"}).to_string();
+        let l1 = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "created_at": "2026-11-30T10:00:00Z", "input_tokens": 1000, "cache_read_tokens": 500, "output_tokens": 100})
+            .to_string()
+            + "\n";
+        let l2 = json!({"step_index": 2, "type": "GENERIC", "content": "tool output"}).to_string() + "\n";
+        let l3 = json!({"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "created_at": "2026-11-30T10:00:10Z", "input_tokens": 200, "cache_read_tokens": 1500, "output_tokens": 50})
+            .to_string()
+            + "\n";
+        let l4 = json!({"step_index": 4, "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium",
+            "created_at": "2026-11-30T10:00:20Z", "input_tokens": 300, "cache_read_tokens": 1700, "output_tokens": 75})
+            .to_string()
+            + "\n";
 
-        // Write line 1 plus half of line 2 (no trailing newline yet).
-        std::fs::write(&path, format!("{l1}\n{}", &l2[..10])).unwrap();
-        let mut cursor = TranscriptCursor::default();
-        let s1 = cursor.scan(Some(&dir), sid);
-        assert_eq!(s1.checkpoints, 0);
-        assert_eq!(s1.context_used, 6000);
-        assert_eq!(s1.steps.len(), 1);
-        assert_eq!(s1.steps[0].step_index, 1);
-        assert_eq!(s1.usage, session_usage(Some(&dir), sid));
+        std::fs::write(&path, format!("{l1}{l2}")).unwrap();
+        let u1 = session_usage(Some(&dir), sid).unwrap();
+        assert_eq!(u1["gemini-4-neon-high"]["inputTokens"], 1000);
+        assert_eq!(context_used(Some(&dir), sid), 1500);
+        assert_eq!(read_step_usage(Some(&dir), sid, None).len(), 1);
+        let bytes_after_first = *CURSOR_BYTES_READ.lock().unwrap().get(&path).unwrap_or(&0);
+        assert_eq!(bytes_after_first, (l1.len() + l2.len()) as u64);
 
-        // Finish line 2 and append line 3.
-        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-        write!(f, "{}\n{l3}\n", &l2[10..]).unwrap();
-        drop(f);
-        let s2 = cursor.scan(Some(&dir), sid);
-        assert_eq!(s2.checkpoints, 1);
-        assert_eq!(s2.context_used, 1400);
-        assert_eq!(s2.steps.len(), 1);
-        assert_eq!(s2.steps[0].step_index, 3);
-        assert_eq!(s2.usage, session_usage(Some(&dir), sid));
-        assert_eq!(cursor.context_used(Some(&dir), sid), context_used(Some(&dir), sid));
+        // Second call with no file growth reads zero additional bytes.
+        assert_eq!(session_usage(Some(&dir), sid).unwrap(), u1);
+        assert_eq!(*CURSOR_BYTES_READ.lock().unwrap().get(&path).unwrap_or(&0), bytes_after_first);
 
-        // Truncating the transcript resets the cursor cleanly.
-        std::fs::write(&path, format!("{l3}\n")).unwrap();
-        let s3 = cursor.scan(Some(&dir), sid);
-        assert_eq!(s3.checkpoints, 0);
-        assert_eq!(s3.usage, session_usage(Some(&dir), sid));
+        // Append l3 plus a partial (no-newline) prefix of l4: only l3 is consumed.
+        let split = l4.len() / 2;
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(l3.as_bytes()).unwrap();
+            f.write_all(&l4.as_bytes()[..split]).unwrap();
+        }
+        let u2 = session_usage(Some(&dir), sid).unwrap();
+        assert_eq!(u2["gemini-4-neon-high"]["inputTokens"], 1200);
+        assert_eq!(u2["gemini-4-neon-high"]["cacheReadInputTokens"], 2000);
+        assert_eq!(u2["gemini-4-neon-high"]["outputTokens"], 150);
+        assert!(u2.get("gemini-4-hydrogen-medium").is_none());
+        assert_eq!(context_used(Some(&dir), sid), 1700);
+        assert_eq!(read_step_usage(Some(&dir), sid, Some(1)).len(), 1);
+
+        // Finish writing l4: incremental result matches a fresh full-file parse bit-for-bit.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&l4.as_bytes()[split..]).unwrap();
+        }
+        let u_inc = session_usage(Some(&dir), sid).unwrap();
+        let steps_inc = read_step_usage(Some(&dir), sid, None);
+        let ctx_inc = context_used(Some(&dir), sid);
+        let ckpt_inc = checkpoint_count(Some(&dir), sid);
+
+        CURSOR_CACHE.lock().unwrap().remove(&path);
+        let u_full = session_usage(Some(&dir), sid).unwrap();
+        let steps_full = read_step_usage(Some(&dir), sid, None);
+        let ctx_full = context_used(Some(&dir), sid);
+        let ckpt_full = checkpoint_count(Some(&dir), sid);
+
+        assert_eq!(u_inc, u_full);
+        assert_eq!(steps_inc, steps_full);
+        assert_eq!(ctx_inc, ctx_full);
+        assert_eq!(ckpt_inc, ckpt_full);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_cursor_tracks_checkpoints_and_resets_context() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("seimei-agy-cursor-ckpt-{}", crate::util::uuid4()));
+        let sid = "cursor-ckpt";
+        let path = transcript_path(&dir, sid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let p1 = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "input_tokens": 5000, "cache_read_tokens": 95000, "output_tokens": 200})
+            .to_string()
+            + "\n";
+        let ckpt = json!({"step_index": 2, "type": "CHECKPOINT"}).to_string() + "\n";
+        let p2 = json!({"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "input_tokens": 12000, "cache_read_tokens": 0, "output_tokens": 100})
+            .to_string()
+            + "\n";
+
+        std::fs::write(&path, &p1).unwrap();
+        assert_eq!(checkpoint_count(Some(&dir), sid), 0);
+        assert_eq!(context_used(Some(&dir), sid), 100_000);
+
+        // Appending CHECKPOINT increments checkpoint_count and resets context_used to 0.
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(ckpt.as_bytes()).unwrap();
+        assert_eq!(checkpoint_count(Some(&dir), sid), 1);
+        assert_eq!(context_used(Some(&dir), sid), 0);
+
+        // Next PLANNER_RESPONSE updates context_used while preserving checkpoint_count.
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(p2.as_bytes()).unwrap();
+        assert_eq!(checkpoint_count(Some(&dir), sid), 1);
+        assert_eq!(context_used(Some(&dir), sid), 12_000);
+
+        // Fresh full-file parse yields identical values.
+        CURSOR_CACHE.lock().unwrap().remove(&path);
+        assert_eq!(checkpoint_count(Some(&dir), sid), 1);
+        assert_eq!(context_used(Some(&dir), sid), 12_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_cursor_resets_on_truncation_and_replacement() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-cursor-reset-{}", crate::util::uuid4()));
+        let sid = "cursor-reset";
+        let path = transcript_path(&dir, sid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let big = (1..=5)
+            .map(|i| {
+                json!({"step_index": i, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+                    "input_tokens": 1000, "cache_read_tokens": 2000, "output_tokens": 100})
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, &big).unwrap();
+        assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["inputTokens"], 5000);
+
+        // Truncate in place to a shorter file: cursor resets to 0 and rescans cleanly.
+        let small = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "input_tokens": 700, "cache_read_tokens": 300, "output_tokens": 40})
+            .to_string()
+            + "\n";
+        std::fs::write(&path, &small).unwrap();
+        assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["inputTokens"], 700);
+        assert_eq!(context_used(Some(&dir), sid), 1000);
+
+        // Atomic replacement via rename (new inode, longer file): cursor resets to 0 and rescans cleanly.
+        let tmp = path.with_extension("tmp");
+        let replaced = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "input_tokens": 9000, "cache_read_tokens": 1000, "output_tokens": 500, "content": "padding to exceed prior len"})
+            .to_string()
+            + "\n";
+        std::fs::write(&tmp, &replaced).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["inputTokens"], 9000);
+        assert_eq!(context_used(Some(&dir), sid), 10_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_cursor_cache_stays_bounded() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-cursor-cap-{}", crate::util::uuid4()));
+        let line = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
+            "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 10})
+            .to_string()
+            + "\n";
+        for i in 0..(CURSOR_CACHE_CAP + 16) {
+            let sid = format!("cap-{i}");
+            let path = transcript_path(&dir, &sid);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &line).unwrap();
+            assert!(session_usage(Some(&dir), &sid).is_some());
+        }
+        assert!(CURSOR_CACHE.lock().unwrap().len() <= CURSOR_CACHE_CAP);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

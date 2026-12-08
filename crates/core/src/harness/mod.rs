@@ -43,8 +43,8 @@ pub enum Ev {
     Own(String),
     /// The agent compacted: the After compaction block goes with the next message.
     Compacted,
-    /// A turn's token use: the session, its usage per model, and any step snapshots read from its transcript.
-    Usage(String, Option<Value>, Option<Vec<crate::agy::StepUsage>>),
+    /// A turn's token use: the session and its usage per model.
+    Usage(String, Option<Value>),
     RateLimit(Value),
     /// The turn ended; Some(why) when it failed.
     End(Option<String>),

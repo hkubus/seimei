@@ -1879,8 +1879,10 @@ async fn uploaded(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response 
 }
 
 async fn usage_view(State(app): Shared) -> Response {
-    let _ = app.usage.refresh_agy(15.0).await;
-    ok(app.usage.snapshot())
+    app.usage.nudge();
+    let resp = ok(app.usage.snapshot());
+    seimei_core::util::trim_heap();
+    resp
 }
 
 /// Today and weekly sessions per harness, seimei's and the user's own: kept off /api/usage, since it reads transcripts.
@@ -2238,16 +2240,17 @@ async fn worker_stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> Respon
     }
 }
 
-/// The user changes a shikigami's effort, model or permission mode (the page's Change sheet).
+/// The user changes a shikigami's effort, model, permission mode or wakeup muting (the page's Details and Change sheets).
 async fn worker_tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
     let w = attempt!(worker_of(&app, &id));
     let b = attempt!(body(&bytes));
     let pick = |k: &str| Some(as_text(&b[k])).filter(|v| !v.is_empty());
+    let quiet = b.get("quiet").and_then(Value::as_bool);
     let tuned = async {
         if let Some(mode) = pick("mode").filter(|m| *m != w.mode()) {
             w.set_mode(&mode).await?;
         }
-        w.tune(pick("effort").as_deref(), pick("model").as_deref(), "the user").await
+        w.tune(pick("effort").as_deref(), pick("model").as_deref(), quiet, "the user").await
     };
     match tuned.await {
         Ok(_) => ok(app.pool.info(&w.rec())),
@@ -2282,6 +2285,24 @@ fn unattach(app: &App, events: &mut Value) {
         ev["text"] = json!(head.trim());
         if !infos.is_empty() {
             ev["files"] = json!(infos);
+        }
+    }
+}
+
+/// The files in an external session's prompts: the user's uploads as chips, and the host paths it attached, denied ones hidden.
+fn session_files(app: &App, events: &mut Value) {
+    unattach(app, events);
+    hide_denied(events, &app.pool.denied());
+}
+
+/// Files a session's prompts attach from the host: a denied path keeps only its name, so the page shows a chip that opens nothing.
+fn hide_denied(events: &mut Value, denied: &[String]) {
+    for ev in events.as_array_mut().into_iter().flatten() {
+        for a in ev["attachments"].as_array_mut().into_iter().flatten() {
+            let Some(path) = a["path"].as_str() else { continue };
+            if seimei_core::permissions::path_denied(Path::new(path), denied) {
+                *a = json!({"name": a["name"], "kind": "file", "denied": true});
+            }
         }
     }
 }
@@ -2325,6 +2346,7 @@ fn fresh_session_info(cached: Option<Value>, sess: &Live) -> Value {
         let mut row = sessions::outside_row(sess, project);
         if let Some(c) = cached {
             row["archived"] = c["archived"].clone();
+            row["adoptable"] = c["adoptable"].clone();
         }
         row
     } else {
@@ -2357,7 +2379,7 @@ async fn session(
         q.get("from").filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit())).and_then(|f| f.parse().ok());
     let info = fresh_session_info(app.watcher.row(sess.pid), &sess);
     if let Some(src) = sessions::source_for(&sess) {
-        return outside_session(src, sess, info, start).await;
+        return outside_session(app.clone(), src, sess, info, start).await;
     }
     let (rec, spid) = (sess.rec.clone(), sess.screen_pid());
     let read = tokio::task::spawn_blocking(move || {
@@ -2392,9 +2414,20 @@ async fn session(
 }
 
 /// An external session's page: its events from cursor `start` on, its open question and running call.
-async fn outside_session(src: &'static dyn SessionSource, sess: Live, info: Value, start: Option<u64>) -> Response {
+async fn outside_session(
+    app: Arc<App>,
+    src: &'static dyn SessionSource,
+    sess: Live,
+    info: Value,
+    start: Option<u64>,
+) -> Response {
     let (via, reach) = src.page_transport(&sess);
-    let read = tokio::task::spawn_blocking(move || src.page(&sess, start)).await;
+    let read = tokio::task::spawn_blocking(move || {
+        let (mut tl, open) = src.page(&sess, start)?;
+        session_files(&app, &mut tl["events"]);
+        Ok::<_, String>((tl, open))
+    })
+    .await;
     let (tl, open) = match read {
         Ok(Ok(got)) => got,
         Ok(Err(e)) => return conflict(e),
@@ -2625,8 +2658,8 @@ async fn worker_release(State(app): Shared, UrlPath(id): UrlPath<String>) -> Res
 /// Hand off: adopt this session as a shikigami, through the same card as seimei's adopt.
 async fn session_adopt(State(app): Shared, UrlPath(pid): UrlPath<String>) -> Response {
     let (sess, _) = attempt!(user_session(&app, &pid).await);
-    if let Some(app) = sess.app() {
-        return conflict(format!("A {app} session cannot become a shikigami"));
+    if let Err(e) = app.pool.adopt_harness(&sess.kind) {
+        return conflict(format!("{}: {e}", sess.name));
     }
     let app = app.clone();
     tokio::spawn(async move {
@@ -3021,5 +3054,65 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_def);
         let _ = std::fs::remove_dir_all(&dir_custom);
+    }
+
+    #[tokio::test]
+    async fn external_session_prompts_show_uploads_as_chips() {
+        let dir = std::env::temp_dir().join(format!("seimei-server-sfiles-{}", seimei_core::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let push = Push::new(
+            events.clone(),
+            None,
+            seimei_core::push::Fcm::new(dir.join("fcm.json")),
+            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            seimei_core::push::Apns::new(dir.join("apns")),
+        );
+        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth: None,
+                origins: ["https://example.test".into()].into(),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                shikigami: "default".into(),
+                terminal: "sh".into(),
+                plugins,
+                asr: None,
+                voice: seimei_core::voice::Config::from_toml(None),
+                memory: seimei_core::memory::Config::default(),
+            })
+            .unwrap(),
+        );
+        let src = dir.join("notes.txt");
+        std::fs::write(&src, b"hello").unwrap();
+        let up = app.uploads.add(&src, None).unwrap();
+        let path = up["path"].as_str().unwrap();
+        let mut evs = json!([
+            {"id": "u1", "type": "user", "text": format!("see this{ATTACHED}{path}")},
+            {"id": "u2", "type": "user", "text": format!("{ATTACHED}{path}"), "attachments": [{"path": src, "name": "notes.txt", "kind": "text"}]},
+            {"id": "a1", "type": "assistant", "text": format!("quoted{ATTACHED}{path}")},
+        ]);
+        session_files(&app, &mut evs);
+        let chip = json!([{"id": up["id"], "name": "notes.txt", "size": 5, "kind": "text"}]);
+        assert_eq!((&evs[0]["text"], &evs[0]["files"]), (&json!("see this"), &chip));
+        assert_eq!((&evs[1]["text"], &evs[1]["files"]), (&json!(""), &chip));
+        assert_eq!(evs[1]["attachments"][0]["path"], json!(src), "a host path outside the deny list stays");
+        assert!(evs[2]["files"].is_null(), "only the user's prompts lose the paths");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn denied_host_attachments_keep_only_their_name() {
+        let mut evs = json!([{"type": "user", "attachments": [
+            {"path": "/srv/keys/id.pem", "name": "id.pem", "kind": "file", "size": 3, "mime": "application/x-pem-file"},
+            {"path": "/srv/pics/a.png", "name": "a.png", "kind": "image", "size": 9},
+        ]}]);
+        hide_denied(&mut evs, &["/srv/keys/".into()]);
+        assert_eq!(evs[0]["attachments"][0], json!({"name": "id.pem", "kind": "file", "denied": true}));
+        assert_eq!(evs[0]["attachments"][1]["path"], "/srv/pics/a.png");
     }
 }

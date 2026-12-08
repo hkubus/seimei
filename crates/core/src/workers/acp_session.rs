@@ -64,24 +64,11 @@ impl Session {
             self.pool.changed();
             self.fresh = true;
         }
-        let acp_agy_cursor = if is_agy {
-            let cursor = Arc::new(Mutex::new(crate::agy::TranscriptCursor::default()));
-            let c_cur = cursor.clone();
-            let sid = c.session_id.clone();
-            let usage = self.pool.usage.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let scan = c_cur.lock().unwrap().scan(None, &sid);
-                if started {
-                    usage.seed_agy_cache_step(&sid, scan.steps.last());
-                }
-            })
-            .await;
-            Some(cursor)
-        } else {
-            None
-        };
+        if is_agy && started {
+            let (usage, sid) = (self.pool.usage.clone(), c.session_id.clone());
+            let _ = tokio::task::spawn_blocking(move || usage.seed_agy_cache(None, &sid)).await;
+        }
         self.acp_agy = is_agy;
-        self.acp_agy_cursor = acp_agy_cursor;
         self.acp = Some(c);
         Ok(())
     }
@@ -207,6 +194,12 @@ impl Session {
                 self.turn = false;
                 self.turn_ended(end).await;
             }
+            // A steer took over: what the superseded prompt said is whole, and the steer's reply starts anew.
+            Event::Superseded(_) => {
+                self.said();
+                self.flush_thought();
+                self.message.clear();
+            }
             Event::Unreadable(line) => eprintln!("seimei: {} wrote: {}", self.w.name(), chars(&line, 200)),
         }
     }
@@ -240,41 +233,40 @@ impl Session {
         let r = self.w.rec();
         let label = format!("{} {}", if self.w.is_thread() { "side thread" } else { "shikigami" }, r.name);
         let key = self.pool.harness_key(r.harness.as_deref());
-        let tracker = self.pool.usage.clone();
-        let sid = r.session_id.clone();
-        if self.acp_agy {
+        let acp_agy = self.acp_agy;
+        let pre_usage = if acp_agy {
             self.acp_usage = None;
-            let cursor = self.acp_agy_cursor.clone();
-            let notices = tokio::task::spawn_blocking(move || {
-                let scan = match cursor {
-                    Some(c) => c.lock().unwrap().scan(None, &sid),
-                    None => crate::agy::TurnScan::default(),
-                };
-                tracker.record_turn(&label, &key, &sid, scan.usage.as_ref(), fresh, Some(&scan.steps))
-            })
-            .await
-            .unwrap_or_default();
-            for text in notices {
-                self.w.add(json!({"type": "system", "level": "warn", "text": text}));
-            }
-            self.pool.usage.nudge();
+            None
         } else if let Some(u) = self.acp_usage.take() {
             let t = if u["total"].is_object() { &u["total"] } else { &u };
             let n = |k: &str| t[k].as_i64().unwrap_or(0);
             let cached = t["cachedInputTokens"].as_i64().or_else(|| t["cachedReadTokens"].as_i64()).unwrap_or(0);
             let write = t["cacheWriteInputTokens"].as_i64().or_else(|| t["cachedWriteTokens"].as_i64()).unwrap_or(0);
             let model = if r.model.is_empty() { "acp" } else { r.model.as_str() };
-            let usage = json!({model: {
+            Some(json!({model: {
                 "inputTokens": (n("inputTokens") - cached).max(0),
                 "outputTokens": n("outputTokens"),
                 "cacheReadInputTokens": cached,
                 "cacheCreationInputTokens": write,
-            }});
-            let _ = tokio::task::spawn_blocking(move || {
-                tracker.turn(&label, &key, &sid, Some(&usage), fresh);
+            }}))
+        } else {
+            None
+        };
+        let is_aside = self.aside.is_some();
+        let cache_notices = if acp_agy || pre_usage.is_some() {
+            let (usage_store, sid) = (self.pool.usage.clone(), r.session_id.clone());
+            tokio::task::spawn_blocking(move || {
+                let u = if acp_agy { crate::agy::session_usage(None, &sid) } else { pre_usage };
+                if u.is_some() {
+                    usage_store.turn(&label, &key, &sid, u.as_ref(), fresh);
+                }
+                if acp_agy && !is_aside { usage_store.check_agy_cache(None, &sid) } else { vec![] }
             })
-            .await;
-        }
+            .await
+            .unwrap_or_default()
+        } else {
+            vec![]
+        };
         if let Some(done) = self.aside.take() {
             let said = split_title(&self.last_text).1.trim().to_string();
             let res = match end {
@@ -284,6 +276,12 @@ impl Session {
             let _ = done.send(res);
             self.go_idle();
             return;
+        }
+        if acp_agy {
+            for text in cache_notices {
+                self.w.add(json!({"type": "system", "level": "warn", "text": text}));
+            }
+            self.pool.usage.nudge();
         }
         let stopped = std::mem::take(&mut self.stopping) || end.as_deref() == Ok("cancelled");
         if !stopped && end.is_ok() && !self.queued.is_empty() {

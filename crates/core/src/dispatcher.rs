@@ -2326,9 +2326,7 @@ impl Dispatcher {
                     save_json(&self.state.join("session.json"), &json!({"harness": self.cfg.harness, "session": id}));
                     t.rolled(before.as_deref().is_some_and(|b| b != id));
                     if before.as_deref() == Some(id.as_str()) {
-                        let usage = self.usage.clone();
-                        let key = self.harness_key();
-                        let sid = id.clone();
+                        let (usage, key, sid) = (self.usage.clone(), self.harness_key(), id.clone());
                         let _ = tokio::task::spawn_blocking(move || usage.on_session_resume(&key, &sid)).await;
                     }
                     t.session = id;
@@ -3356,11 +3354,11 @@ impl Turns {
                 let _ = std::fs::write(self.d.state.join("compacted"), "");
                 self.events.add(json!({"type": "system", "text": "Older context was compacted"}));
             }
-            Ev::Usage(session, usage, steps) => {
-                let tracker = self.d.usage.clone();
-                let key = self.d.harness_key();
+            Ev::Usage(session, usage) => {
+                let (u, key) = (self.d.usage.clone(), self.d.harness_key());
                 let notices = tokio::task::spawn_blocking(move || {
-                    tracker.record_turn("seimei", &key, &session, usage.as_ref(), false, steps.as_deref())
+                    u.turn("seimei", &key, &session, usage.as_ref(), false);
+                    u.check_prompt_cache(&key, &session)
                 })
                 .await
                 .unwrap_or_default();

@@ -77,8 +77,21 @@ async fn turn(c: &mut Client) -> (Vec<Update>, Result<String, String>) {
         match tokio::time::timeout(Duration::from_secs(20), c.recv()).await.expect("an event in time") {
             Some(Event::Update(u)) => ups.push(u),
             Some(Event::TurnEnd(end)) => return (ups, end),
+            Some(Event::Superseded(end)) => panic!("a prompt superseded without a steer: {end:?}"),
             Some(Event::Unreadable(l)) => panic!("unreadable: {l}"),
             None => panic!("the agent exited mid-turn"),
+        }
+    }
+}
+
+/// Events until a steer supersedes the running prompt; the updates before it and how the superseded prompt ended.
+async fn superseded(c: &mut Client) -> (Vec<Update>, Result<String, String>) {
+    let mut ups = vec![];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(20), c.recv()).await.expect("an event in time") {
+            Some(Event::Update(u)) => ups.push(u),
+            Some(Event::Superseded(end)) => return (ups, end),
+            other => panic!("unexpected before the boundary: {other:?}"),
         }
     }
 }
@@ -347,11 +360,13 @@ async fn superseded_prompt_steers_without_premature_turn_end() {
     let first = tokio::time::timeout(Duration::from_secs(10), c.recv()).await.unwrap();
     assert!(matches!(first, Some(Event::Update(Update::ToolCall(ref t))) if t.id == "call_s1"), "{first:?}");
 
-    // Steering mid-turn resolves the old prompt early; only the steered prompt emits TurnEnd.
+    // Steering mid-turn answers the old prompt early: a boundary with its usage, and only the steered prompt emits TurnEnd.
     c.prompt_text("switch to tests").unwrap();
+    let (before, end) = superseded(&mut c).await;
+    assert_eq!(end, Ok("end_turn".into()));
+    assert!(before.iter().any(|u| matches!(u, Update::Usage(v) if v["inputTokens"] == 120)), "{before:?}");
     let (ups, end) = turn(&mut c).await;
     assert_eq!(end, Ok("end_turn".into()));
-    assert!(ups.iter().any(|u| matches!(u, Update::Usage(v) if v["inputTokens"] == 120)), "{ups:?}");
     assert!(
         ups.iter().any(|u| matches!(u, Update::ToolCallUpdate(t) if t.id == "call_s1" && t.status == "completed")),
         "{ups:?}"
@@ -363,6 +378,7 @@ async fn superseded_prompt_steers_without_premature_turn_end() {
     let first = tokio::time::timeout(Duration::from_secs(10), c.recv()).await.unwrap();
     assert!(matches!(first, Some(Event::Update(Update::ToolCall(_)))), "{first:?}");
     c.prompt_text("!wait").unwrap();
+    assert_eq!(superseded(&mut c).await.1, Ok("end_turn".into()));
     loop {
         match tokio::time::timeout(Duration::from_secs(10), c.recv()).await.unwrap() {
             Some(Event::Update(u)) if u == text("Working.") => break,
@@ -394,13 +410,12 @@ async fn pool_multiplexes_concurrent_sessions_and_isolates_close() {
     let mut base = options("mux");
     base.env.push(("FAKE_ACP_MUX".into(), "1".into()));
     base.env.push(("FAKE_ACP_STEER".into(), "1".into()));
-    let dir_a = base.cwd.join("work-a");
-    let dir_b = base.cwd.join("work-b");
-    std::fs::create_dir_all(&dir_a).unwrap();
-    std::fs::create_dir_all(&dir_b).unwrap();
+    let work = base.cwd.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.canonicalize().unwrap();
 
     let mut opt_a = base.clone();
-    opt_a.cwd = dir_a.clone();
+    opt_a.cwd = work.clone();
     opt_a.mcp_servers = vec![McpServer::Stdio {
         name: "alpha".into(),
         command: "/bin/true".into(),
@@ -408,7 +423,7 @@ async fn pool_multiplexes_concurrent_sessions_and_isolates_close() {
         env: vec![],
     }];
     let mut opt_b = base.clone();
-    opt_b.cwd = dir_b.clone();
+    opt_b.cwd = work.clone();
     opt_b.mcp_servers = vec![McpServer::Stdio {
         name: "beta".into(),
         command: "/bin/true".into(),
@@ -416,7 +431,7 @@ async fn pool_multiplexes_concurrent_sessions_and_isolates_close() {
         env: vec![],
     }];
 
-    // Simultaneous cold start spawns only one shared process.
+    // Simultaneous cold start in one folder spawns only one shared process.
     let pool = Pool::new().with_idle(None);
     let pick_a = Pick::new(Some("allow_once"));
     let pick_b = Pick::new(Some("reject_once"));
@@ -426,12 +441,12 @@ async fn pool_multiplexes_concurrent_sessions_and_isolates_close() {
     assert_eq!(a.pid(), b.pid(), "both sessions share one OS process");
     assert_ne!(a.session_id, b.session_id);
 
-    // Each session keeps its own cwd and MCP servers.
-    a.prompt_text("!cwd").unwrap();
-    b.prompt_text("!cwd").unwrap();
+    // The shared process runs in the sessions' folder, and each session keeps its own MCP servers.
+    a.prompt_text("!pwd").unwrap();
+    b.prompt_text("!pwd").unwrap();
     let ((ups_a, end_a), (ups_b, end_b)) = tokio::join!(turn(&mut a), turn(&mut b));
-    assert_eq!((ups_a, end_a), (vec![text(&dir_a.display().to_string())], Ok("end_turn".into())));
-    assert_eq!((ups_b, end_b), (vec![text(&dir_b.display().to_string())], Ok("end_turn".into())));
+    assert_eq!((ups_a, end_a), (vec![text(&work.display().to_string())], Ok("end_turn".into())));
+    assert_eq!((ups_b, end_b), (vec![text(&work.display().to_string())], Ok("end_turn".into())));
 
     a.prompt_text("!mcp").unwrap();
     b.prompt_text("!mcp").unwrap();
@@ -456,7 +471,11 @@ async fn pool_multiplexes_concurrent_sessions_and_isolates_close() {
     let first_a = tokio::time::timeout(Duration::from_secs(10), a.recv()).await.unwrap();
     assert!(matches!(first_a, Some(Event::Update(Update::ToolCall(ref t))) if t.id == "call_s1"), "{first_a:?}");
     a.prompt_text("focus a").unwrap();
-    let ((ups_a, end_a), (ups_b, end_b)) = tokio::join!(turn(&mut a), turn(&mut b));
+    let steered_a = async {
+        assert_eq!(superseded(&mut a).await.1, Ok("end_turn".into()));
+        turn(&mut a).await
+    };
+    let ((ups_a, end_a), (ups_b, end_b)) = tokio::join!(steered_a, turn(&mut b));
     assert_eq!(end_a, Ok("end_turn".into()));
     assert!(ups_a.contains(&text("Steered: focus a")), "{ups_a:?}");
     assert_eq!(end_b, Ok("end_turn".into()));
@@ -481,6 +500,48 @@ async fn pool_multiplexes_concurrent_sessions_and_isolates_close() {
     let closes = lines.iter().filter(|l| l["dir"] == "in" && l["msg"]["method"] == "session/close").count();
     assert_eq!(closes, 2);
     conform(&base.cwd);
+    let _ = std::fs::remove_dir_all(&base.cwd);
+}
+
+#[tokio::test]
+async fn pool_keeps_one_process_per_folder() {
+    let mut base = options("mux-dirs");
+    base.env.push(("FAKE_ACP_MUX".into(), "1".into()));
+    let (dir_a, dir_b) = (base.cwd.join("work-a"), base.cwd.join("work-b"));
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let (dir_a, dir_b) = (dir_a.canonicalize().unwrap(), dir_b.canonicalize().unwrap());
+    let in_dir = |d: &PathBuf| Options { cwd: d.clone(), ..base.clone() };
+
+    // Sessions in one folder share a process; a session in another folder gets its own, started there.
+    let pool = Pool::new().with_idle(Some(Duration::from_millis(150)));
+    let (a1, a2, b) = tokio::join!(
+        pool.connect(in_dir(&dir_a), Pick::new(None)),
+        pool.connect(in_dir(&dir_a), Pick::new(None)),
+        pool.connect(in_dir(&dir_b), Pick::new(None)),
+    );
+    let (mut a1, mut a2, mut b) = (a1.unwrap(), a2.unwrap(), b.unwrap());
+    assert_eq!(a1.pid(), a2.pid());
+    assert_ne!(a1.pid(), b.pid(), "another folder never joins this process");
+    a1.prompt_text("!pwd").unwrap();
+    b.prompt_text("!pwd").unwrap();
+    let ((ups_a, _), (ups_b, _)) = tokio::join!(turn(&mut a1), turn(&mut b));
+    assert_eq!(ups_a, [text(&dir_a.display().to_string())]);
+    assert_eq!(ups_b, [text(&dir_b.display().to_string())]);
+
+    // Each folder's process idles out on its own: closing folder A's sessions leaves folder B's process running.
+    let (pid_a, pid_b) = (a1.pid(), b.pid());
+    a1.close().await;
+    a2.close().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    b.prompt_text("still here").unwrap();
+    assert_eq!(turn(&mut b).await, (vec![text("You said: still here")], Ok("end_turn".into())));
+    assert_eq!(b.pid(), pid_b);
+    let mut a3 = pool.connect(in_dir(&dir_a), Pick::new(None)).await.unwrap();
+    assert_ne!(a3.pid(), pid_a, "folder A's idle process exited");
+    a3.close().await;
+    b.close().await;
+    pool.close_all().await;
     let _ = std::fs::remove_dir_all(&base.cwd);
 }
 

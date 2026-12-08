@@ -35,7 +35,7 @@ impl Session {
             let cut = std::mem::take(&mut self.cut) && r.aborted();
             self.turn = cut;
             if cut {
-                self.queue.push_back(Ev::Usage(r.session_id.clone(), r.model_usage.clone(), None));
+                self.queue.push_back(Ev::Usage(r.session_id.clone(), r.model_usage.clone()));
                 return;
             }
         }
@@ -91,7 +91,7 @@ impl Session {
             }
             Message::System(s) if s.subtype == "compact_boundary" => q.push_back(Ev::Compacted),
             Message::Result(r) => {
-                q.push_back(Ev::Usage(r.session_id.clone(), r.model_usage.clone(), None));
+                q.push_back(Ev::Usage(r.session_id.clone(), r.model_usage.clone()));
                 let failed = r.is_error.then(|| r.result.filter(|t| !t.is_empty()).unwrap_or(r.subtype));
                 q.push_back(Ev::End(failed));
             }

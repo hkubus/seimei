@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use seimei_proto::acp::{self, Event, Update};
 use seimei_proto::{BoxFuture, Permission, PermissionRequest, codex};
@@ -19,6 +19,8 @@ pub struct Session {
     prompt: Option<String>,
     /// A prompt runs: what is sent meanwhile waits for its end.
     turn: bool,
+    /// Steers sent mid-turn whose superseded prompt has not answered yet: each answer is the steer's model step.
+    steers: usize,
     /// Interrupt was requested for the active turn; waiting messages are dropped on turn end.
     stopping: bool,
     waiting: Vec<(String, Vec<(String, String)>)>,
@@ -32,8 +34,6 @@ pub struct Session {
     model: String,
     /// Antigravity CLI session: read turn token totals and compaction state from its transcript on disk.
     is_agy: bool,
-    /// Incremental transcript cursor for an Antigravity session, avoiding full rescans each turn.
-    agy_cursor: Option<Arc<Mutex<crate::agy::TranscriptCursor>>>,
     /// Last seen `CHECKPOINT` count in an Antigravity transcript, to emit `Ev::Compacted` when one lands.
     agy_checkpoints: usize,
     /// Latest context size read from the Antigravity transcript scan at connect or turn end.
@@ -93,21 +93,22 @@ impl Session {
             .or_else(|| client.session["models"]["currentModelId"].as_str().map(String::from))
             .or_else(|| client.session["model"].as_str().map(String::from))
             .unwrap_or_else(|| "codex".into());
-        let (agy_cursor, agy_checkpoints, agy_context) = if is_agy {
-            let cursor = Arc::new(Mutex::new(crate::agy::TranscriptCursor::default()));
-            let c = cursor.clone();
+        let (agy_checkpoints, agy_context) = if is_agy {
             let sid = client.session_id.clone();
-            let scan =
-                tokio::task::spawn_blocking(move || c.lock().unwrap().scan(None, &sid)).await.unwrap_or_default();
-            (Some(cursor), scan.checkpoints, scan.context_used)
+            tokio::task::spawn_blocking(move || {
+                (crate::agy::checkpoint_count(None, &sid), crate::agy::context_used(None, &sid))
+            })
+            .await
+            .unwrap_or((0, 0))
         } else {
-            (None, 0, 0)
+            (0, 0)
         };
         Ok(Session {
             client,
             queue: VecDeque::new(),
             prompt,
             turn: false,
+            steers: 0,
             stopping: false,
             waiting: vec![],
             reply: String::new(),
@@ -116,7 +117,6 @@ impl Session {
             usage: None,
             model,
             is_agy,
-            agy_cursor,
             agy_checkpoints,
             agy_context,
             compacting: false,
@@ -146,12 +146,32 @@ impl Session {
             self.client.prompt_text(&text)
         };
         sent.map_err(|e| e.to_string())?;
+        self.stopping = false;
+        if self.turn {
+            // The running prompt still answers and may still be saying something: the step waits for that answer.
+            self.steers += 1;
+            return Ok(());
+        }
         self.said();
         self.flush_thought();
-        self.stopping = false;
         self.turn = true;
         self.queue.push_back(Ev::Step);
         Ok(())
+    }
+
+    /// The token use since the last report: the Antigravity transcript's totals, else the agent's last usage update.
+    async fn push_usage(&mut self) {
+        let session = self.client.session_id.clone();
+        if self.is_agy {
+            self.usage = None;
+            let sid = session.clone();
+            let usage = tokio::task::spawn_blocking(move || crate::agy::session_usage(None, &sid)).await;
+            if let Ok(Some(u)) = usage {
+                self.queue.push_back(Ev::Usage(session, Some(u)));
+            }
+        } else if let Some(u) = self.usage.take() {
+            self.queue.push_back(Ev::Usage(session, Some(model_usage(&u, &self.model))));
+        }
     }
 
     /// The reply that streamed, as a whole, once something else comes.
@@ -210,36 +230,46 @@ impl Session {
             Event::Update(Update::Usage(u)) => self.usage = Some(u),
             Event::Update(Update::RateLimits(snap)) => self.queue.extend(windows(&snap).into_iter().map(Ev::RateLimit)),
             Event::Update(_) => {}
+            Event::Superseded(end) => {
+                if let Err(e) = &end {
+                    eprintln!("seimei: dispatcher: a superseded prompt failed: {e}");
+                }
+                // A boundary no steer waits for is stale: it must not step the turn.
+                if self.steers == 0 {
+                    return;
+                }
+                // The old prompt is done: what it said goes out under its own message, then the steer's step starts.
+                self.steers -= 1;
+                self.said();
+                self.flush_thought();
+                self.push_usage().await;
+                self.queue.push_back(Ev::Step);
+            }
             Event::TurnEnd(end) => {
+                // A turn that ends before its superseded prompts answered still took the steer: its last reply answers it.
+                if std::mem::take(&mut self.steers) > 0 {
+                    self.queue.push_back(Ev::Step);
+                }
                 self.said();
                 self.flush_thought();
                 self.turn = false;
                 let cancelled = std::mem::take(&mut self.stopping) || end.as_deref() == Ok("cancelled");
                 let succeeded = !cancelled && end.as_deref() == Ok("end_turn");
                 if self.is_agy {
-                    self.usage = None;
-                    let session = self.client.session_id.clone();
-                    let scan = if let Some(cursor) = self.agy_cursor.clone() {
-                        let sid = session.clone();
-                        tokio::task::spawn_blocking(move || cursor.lock().unwrap().scan(None, &sid))
-                            .await
-                            .unwrap_or_default()
-                    } else {
-                        crate::agy::TurnScan::default()
-                    };
-                    self.agy_context = scan.context_used;
+                    let sid = self.client.session_id.clone();
+                    let (cp, ctx) = tokio::task::spawn_blocking(move || {
+                        (crate::agy::checkpoint_count(None, &sid), crate::agy::context_used(None, &sid))
+                    })
+                    .await
+                    .unwrap_or((self.agy_checkpoints, self.agy_context));
+                    self.agy_context = ctx;
                     let was_compacting = std::mem::take(&mut self.compacting);
-                    if scan.checkpoints > self.agy_checkpoints || (was_compacting && succeeded) {
-                        self.agy_checkpoints = scan.checkpoints;
+                    if cp > self.agy_checkpoints || (was_compacting && succeeded) {
+                        self.agy_checkpoints = cp;
                         self.queue.push_back(Ev::Compacted);
                     }
-                    if scan.usage.is_some() || !scan.steps.is_empty() {
-                        self.queue.push_back(Ev::Usage(session, scan.usage, Some(scan.steps)));
-                    }
-                } else if let Some(u) = self.usage.take() {
-                    let session = self.client.session_id.clone();
-                    self.queue.push_back(Ev::Usage(session, Some(model_usage(&u, &self.model)), None));
                 }
+                self.push_usage().await;
                 let failed = match end {
                     Ok(r) if r == "end_turn" => None,
                     Ok(r) | Err(r) => Some(r),
@@ -323,15 +353,8 @@ impl Harness for Session {
             return Box::pin(async { Ok(0) });
         }
         let sid = self.client.session_id.clone();
-        let cursor = self.agy_cursor.clone();
         Box::pin(async move {
-            let used = tokio::task::spawn_blocking(move || match cursor {
-                Some(c) => c.lock().unwrap().context_used(None, &sid),
-                None => crate::agy::context_used(None, &sid),
-            })
-            .await
-            .unwrap_or(0);
-            Ok(used)
+            Ok(tokio::task::spawn_blocking(move || crate::agy::context_used(None, &sid)).await.unwrap_or(0))
         })
     }
 
@@ -460,23 +483,24 @@ mod tests {
     struct DummyHandler;
     impl acp::Handler for DummyHandler {}
 
-    #[tokio::test]
-    async fn cancel_clears_waiting_messages_and_skips_next_turn() {
+    /// A session on the fake ACP agent, with its scratch folder; `steer` makes it take prompts mid-turn.
+    async fn fake(tag: &str, steer: bool, is_agy: bool) -> (Session, PathBuf) {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
-        let dir = std::env::temp_dir().join(format!("seimei-acp-cancel-{}", crate::util::uuid4()));
+        let dir = std::env::temp_dir().join(format!("seimei-acp-{tag}-{}", crate::util::uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let opts = acp::Options {
-            program: root.join("tests/fakes/acp.py"),
-            cwd: dir.clone(),
-            env: vec![("FAKE_ACP_DIR".into(), dir.display().to_string())],
-            ..acp::Options::default()
-        };
+        let mut env = vec![("FAKE_ACP_DIR".to_string(), dir.display().to_string())];
+        if steer {
+            env.push(("FAKE_ACP_STEER".into(), "1".into()));
+        }
+        let opts =
+            acp::Options { program: root.join("tests/fakes/acp.py"), cwd: dir.clone(), env, ..acp::Options::default() };
         let client = acp::Client::connect(opts, Arc::new(DummyHandler)).await.unwrap();
-        let mut sess = Session {
+        let sess = Session {
             client,
             queue: VecDeque::new(),
             prompt: None,
             turn: false,
+            steers: 0,
             stopping: false,
             waiting: vec![],
             reply: String::new(),
@@ -484,12 +508,36 @@ mod tests {
             thinking: false,
             usage: None,
             model: "fake".into(),
-            is_agy: false,
-            agy_cursor: None,
+            is_agy,
             agy_checkpoints: 0,
             agy_context: 0,
             compacting: false,
         };
+        (sess, dir)
+    }
+
+    /// The queued events, taken, in a form tests can compare.
+    fn taken(sess: &mut Session) -> Vec<String> {
+        (sess.queue.drain(..))
+            .map(|ev| match ev {
+                Ev::Step => "step".into(),
+                Ev::Text(t) => format!("text:{t}"),
+                Ev::Reply(t) => format!("reply:{t}"),
+                Ev::Usage(_, u) => format!("usage:{}", u.unwrap_or_default()["fake"]["inputTokens"]),
+                Ev::End(why) => format!("end:{}", why.unwrap_or_default()),
+                Ev::Compacted => "compacted".into(),
+                _ => "other".into(),
+            })
+            .collect()
+    }
+
+    fn text(t: &str) -> Event {
+        Event::Update(Update::Text(t.into()))
+    }
+
+    #[tokio::test]
+    async fn cancel_clears_waiting_messages_and_skips_next_turn() {
+        let (mut sess, dir) = fake("cancel", false, false).await;
         sess.send("!wait", &[]).unwrap();
         // Wait for the agent's initial chunk so the turn is actively running.
         loop {
@@ -523,35 +571,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_steer_steps_when_its_superseded_prompt_answers() {
+        let (mut sess, dir) = fake("steer", true, false).await;
+        sess.send("hello", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"], "a new turn steps at once");
+
+        // Two steers while the first prompt still talks: no step yet, and its reply stays whole.
+        sess.read(text("old ")).await;
+        sess.send("steer one", &[]).unwrap();
+        sess.read(text("answer")).await;
+        sess.send("steer two", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["text:old ", "text:answer"]);
+        assert_eq!(sess.steers, 2);
+
+        // The first prompt answers: its reply and usage go out, then the first steer's step.
+        sess.read(Event::Update(Update::Usage(json!({"inputTokens": 120, "outputTokens": 15})))).await;
+        sess.read(Event::Superseded(Ok("end_turn".into()))).await;
+        assert_eq!(taken(&mut sess), ["reply:old answer", "usage:120", "step"]);
+
+        // The second superseded prompt: its reply, no usage update to report, the next step.
+        sess.read(text("on it")).await;
+        sess.read(Event::Superseded(Err("superseded".into()))).await;
+        assert_eq!(taken(&mut sess), ["text:on it", "reply:on it", "step"]);
+        assert_eq!(sess.steers, 0);
+
+        // The latest prompt ends the turn with no extra step.
+        sess.read(text("done")).await;
+        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        assert_eq!(taken(&mut sess), ["text:done", "reply:done", "end:"]);
+        assert!(!sess.turn);
+
+        // A stale boundary after the turn steps nothing.
+        sess.read(Event::Superseded(Ok("end_turn".into()))).await;
+        assert!(taken(&mut sess).is_empty());
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_ends_before_its_superseded_prompt_steps_once() {
+        let (mut sess, dir) = fake("steer-end", true, false).await;
+        sess.send("hello", &[]).unwrap();
+        sess.send("steer one", &[]).unwrap();
+        sess.send("steer two", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+        assert_eq!(sess.steers, 2);
+
+        // Cancelled before either superseded prompt answered: one step for the steers, then the end.
+        sess.interrupt().await.unwrap();
+        sess.read(text("partial")).await;
+        sess.read(Event::TurnEnd(Ok("cancelled".into()))).await;
+        assert_eq!(taken(&mut sess), ["text:partial", "step", "reply:partial", "end:cancelled"]);
+        assert_eq!(sess.steers, 0);
+        assert!(!sess.turn && !sess.stopping);
+
+        // A late boundary is stale, and the next message is a new turn that steps at once.
+        sess.read(Event::Superseded(Ok("cancelled".into()))).await;
+        assert!(taken(&mut sess).is_empty());
+        sess.send("again", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+        assert_eq!(sess.steers, 0);
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn failed_or_cancelled_compact_turn_does_not_emit_compacted() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
-        let dir = std::env::temp_dir().join(format!("seimei-acp-compact-{}", crate::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let opts = acp::Options {
-            program: root.join("tests/fakes/acp.py"),
-            cwd: dir.clone(),
-            env: vec![("FAKE_ACP_DIR".into(), dir.display().to_string())],
-            ..acp::Options::default()
-        };
-        let client = acp::Client::connect(opts, Arc::new(DummyHandler)).await.unwrap();
-        let mut sess = Session {
-            client,
-            queue: VecDeque::new(),
-            prompt: None,
-            turn: true,
-            stopping: false,
-            waiting: vec![],
-            reply: String::new(),
-            thought: String::new(),
-            thinking: false,
-            usage: None,
-            model: "fake".into(),
-            is_agy: true,
-            agy_cursor: None,
-            agy_checkpoints: 0,
-            agy_context: 0,
-            compacting: true,
-        };
+        let (mut sess, dir) = fake("compact", false, true).await;
+        sess.turn = true;
+        sess.compacting = true;
 
         // Non-steerable while compacting so mid-compaction deliveries cannot steer `/compact`.
         assert!(!sess.can_steer());
