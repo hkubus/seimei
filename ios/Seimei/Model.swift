@@ -1,3 +1,4 @@
+import BackgroundTasks
 import Foundation
 import LocalAuthentication
 import Network
@@ -75,6 +76,29 @@ struct ToastItem: Identifiable, Equatable {
     }
 }
 
+/// Ensures each BGAppRefreshTask completes exactly once across expiration and async fetch.
+@MainActor
+private final class BackgroundRefreshRunner {
+    private var task: BGAppRefreshTask?
+    private var fetchTask: Task<Void, Never>?
+
+    init(task: BGAppRefreshTask) {
+        self.task = task
+    }
+
+    func attach(_ fetch: Task<Void, Never>) {
+        fetchTask = fetch
+    }
+
+    func finish(success: Bool) {
+        guard let activeTask = task else { return }
+        task = nil
+        fetchTask?.cancel()
+        fetchTask = nil
+        activeTask.setTaskCompleted(success: success)
+    }
+}
+
 /// The app's state: pairing in UserDefaults, session token in memory, live SSE stream and native screen models.
 @MainActor
 @Observable
@@ -128,6 +152,14 @@ final class Model {
     }
     var catppuccinAccent: String {
         didSet { UserDefaults.standard.set(catppuccinAccent, forKey: "catppuccinAccent") }
+    }
+    var backgroundLiveUpdates: Bool {
+        didSet {
+            UserDefaults.standard.set(backgroundLiveUpdates, forKey: "backgroundLiveUpdates")
+            if !backgroundLiveUpdates {
+                backgroundKeepAlive.stop()
+            }
+        }
     }
     var theme: SeimeiTheme { SeimeiTheme.named(themeId) }
 
@@ -243,6 +275,12 @@ final class Model {
     @ObservationIgnored private var draftSaveTask: Task<Void, Never>?
     @ObservationIgnored private var presenceTask: Task<Void, Never>?
     @ObservationIgnored private var presenceBgTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var liveActivityBgTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private let liveActivity = LiveActivityManager()
+    @ObservationIgnored private let backgroundKeepAlive = BackgroundKeepAlive()
+    @ObservationIgnored private var currentScenePhase: ScenePhase = .inactive
+    @ObservationIgnored private var pendingDeepLink: LiveActivityRoute?
+    @ObservationIgnored private var loadingHistory = false
     @ObservationIgnored private var lastPresenceKey: String?
     @ObservationIgnored private var watchesFetchedAt: Date = .distantPast
     @ObservationIgnored private var pendingDeltas: [String: (text: String, lane: String, re: Int64)] = [:]
@@ -273,6 +311,7 @@ final class Model {
         themeId = defaults.string(forKey: "themeId") ?? "catppuccin"
         themeMode = ThemeMode(rawValue: defaults.string(forKey: "themeMode") ?? "") ?? .system
         catppuccinAccent = defaults.string(forKey: "catppuccinAccent") ?? CatppuccinAccent.defaultId
+        backgroundLiveUpdates = defaults.bool(forKey: "backgroundLiveUpdates")
         chatDraft = defaults.string(forKey: "chatDraft") ?? ""
         dismissedServerProtocol = defaults.integer(forKey: "dismissedServerProtocol")
         imageCache.countLimit = 64
@@ -407,6 +446,7 @@ final class Model {
     // MARK: - Scene lifecycle
 
     func scene(_ scene: ScenePhase) {
+        currentScenePhase = scene
         switch scene {
         case .inactive:
             flushDraftSave()
@@ -415,9 +455,25 @@ final class Model {
         case .background:
             away = Date()
             flushDraftSave()
-            stopStream()
             sendPresence(focused: false, immediate: true)
+            if phase == .open && isAuthenticated && hasActiveWork {
+                syncLiveActivity()
+                liveActivity.scheduleBackgroundRefresh()
+                beginLiveActivityBackgroundGrace()
+                if backgroundLiveUpdates {
+                    backgroundKeepAlive.start { [weak self] in
+                        self?.handleKeepAliveTimeout()
+                    }
+                }
+            } else {
+                backgroundKeepAlive.stop()
+                endLiveActivityBgTask()
+                stopStream()
+            }
         case .active:
+            backgroundKeepAlive.stop()
+            endLiveActivityBgTask()
+            liveActivity.cancelBackgroundRefresh()
             UNUserNotificationCenter.current().removeAllDeliveredNotifications()
             if away != nil {
                 lockIfStale()
@@ -425,13 +481,20 @@ final class Model {
                 if phase == .locked {
                     unlock()
                 } else if phase == .open {
-                    startStream()
+                    if streamTask == nil || !online {
+                        startStream()
+                    } else {
+                        sendPresence(focused: true, immediate: true)
+                    }
                     if detailKind == "session", let pid = detailId {
                         startSessionPolling(pid: pid, gen: detailGen)
                     }
                 }
             } else if phase == .open, detailKind == "session", let pid = detailId, sessionPollTask == nil {
                 startSessionPolling(pid: pid, gen: detailGen)
+            }
+            if phase == .open {
+                syncLiveActivity()
             }
         @unknown default:
             break
@@ -440,7 +503,7 @@ final class Model {
 
     private func lockIfStale() {
         if phase == .open, let since = away, Date().timeIntervalSince(since) > lockAfter {
-            lock()
+            lock(clearLiveActivity: false)
         }
     }
 
@@ -604,6 +667,7 @@ final class Model {
                 }
                 busy = false
                 phase = .open
+                applyPendingDeepLink()
                 registerPush()
                 flushPendingPushToken()
                 sendPendingAnswers()
@@ -663,6 +727,7 @@ final class Model {
                 cookie = nil
                 busy = false
                 phase = .open
+                applyPendingDeepLink()
                 registerPush()
                 flushPendingPushToken()
                 sendPendingAnswers()
@@ -684,7 +749,12 @@ final class Model {
         }
     }
 
-    func lock() {
+    func lock(clearLiveActivity: Bool = true) {
+        backgroundKeepAlive.stop()
+        endLiveActivityBgTask()
+        if clearLiveActivity {
+            liveActivity.endImmediately()
+        }
         stopStream()
         if isAuthenticated {
             let old = api
@@ -713,6 +783,10 @@ final class Model {
     }
 
     private func forget(why: String?) {
+        backgroundKeepAlive.stop()
+        endLiveActivityBgTask()
+        liveActivity.endImmediately()
+        pendingDeepLink = nil
         PhoneKey.delete()
         setBrand(nil)
         remember(server: server, device: nil, name: name, faceID: faceID)
@@ -908,6 +982,11 @@ final class Model {
 
     private func loadHistory() async throws {
         let r = try await api.get("api/history?limit=200")
+        loadingHistory = true
+        defer {
+            loadingHistory = false
+            syncLiveActivity()
+        }
         if let serverBrand = r["name"] as? String { setBrand(serverBrand) }
         applyServerBuild(r)
         let evs = (r["events"] as? [[String: Any]]) ?? []
@@ -979,6 +1058,7 @@ final class Model {
         if trajectoryItems != nextTraj { trajectoryItems = nextTraj }
         let nextWaiting = chatLog.waitingApprovals
         if waitingApprovals != nextWaiting { waitingApprovals = nextWaiting }
+        syncLiveActivity()
     }
 
     private func flushPendingDeltas() {
@@ -1051,6 +1131,7 @@ final class Model {
                 liveStreams.removeAll { $0.id.hasPrefix("q:") }
             }
         }
+        syncLiveActivity()
     }
 
     private func applyThreads(_ obj: [String: Any]) {
@@ -1061,6 +1142,7 @@ final class Model {
             let clamped = max(0, n)
             if threadsArchived != clamped { threadsArchived = clamped }
         }
+        syncLiveActivity()
     }
 
     private func handleEvent(_ ev: [String: Any]) {
@@ -1130,12 +1212,18 @@ final class Model {
         case "workers":
             if let list = ev["list"] as? [[String: Any]] {
                 let next = list.compactMap(WorkerInfo.init)
-                if workers != next { workers = next }
+                if workers != next {
+                    workers = next
+                    syncLiveActivity()
+                }
             }
         case "sessions":
             if let list = (ev["list"] as? [[String: Any]]) ?? (ev["sessions"] as? [[String: Any]]) {
                 let next = list.compactMap(SessionInfo.init)
-                if sessions != next { sessions = next }
+                if sessions != next {
+                    sessions = next
+                    syncLiveActivity()
+                }
             }
         case "w":
             handleWorkerEvent(ev)
@@ -1572,6 +1660,7 @@ final class Model {
             let list = (r["workers"] as? [[String: Any]]) ?? (r["list"] as? [[String: Any]]) ?? []
             allWorkers = list.compactMap(WorkerInfo.init)
             workers = (allWorkers ?? []).filter { !$0.archived }
+            syncLiveActivity()
         }
     }
 
@@ -1683,6 +1772,7 @@ final class Model {
         } else if !row.archived {
             threads.insert(row, at: 0)
         }
+        syncLiveActivity()
     }
 
     private func upsertWorker(_ row: WorkerInfo) {
@@ -1691,6 +1781,7 @@ final class Model {
         } else if !row.archived {
             workers.insert(row, at: 0)
         }
+        syncLiveActivity()
     }
 
     private func upsertSession(_ row: SessionInfo) {
@@ -1699,6 +1790,7 @@ final class Model {
         } else {
             sessions.insert(row, at: 0)
         }
+        syncLiveActivity()
     }
 
     private func handleWorkerEvent(_ ev: [String: Any]) {
@@ -2138,6 +2230,143 @@ final class Model {
         let url = URL.temporaryDirectory.appendingPathComponent(suggested)
         try data.write(to: url, options: .atomic)
         return url
+    }
+
+    // MARK: - Live Activity, Deep Links & Background Refresh
+
+    private var hasActiveWork: Bool {
+        if dispatcherBusy || quickBusy > 0 || waitingApprovals > 0 { return true }
+        if workers.contains(where: { !$0.archived && $0.isActive }) { return true }
+        if sessions.contains(where: { !$0.archived && ($0.uiState == "work" || $0.uiState == "ask") }) { return true }
+        if threads.contains(where: { !$0.archived && $0.busy }) { return true }
+        return false
+    }
+
+    private func makeLiveActivityInput() -> LiveActivityInput {
+        LiveActivityInput(
+            brand: brand,
+            dispatcherBusy: dispatcherBusy,
+            quickBusy: quickBusy,
+            turnDoing: turnDoing,
+            turnStarted: turnStarted,
+            workers: workers,
+            sessions: sessions,
+            threads: threads,
+            pendingApprovals: PendingApprovalInfo.fromChatItems(chatItems, brand: brand),
+            pendingApprovalCount: waitingApprovals
+        )
+    }
+
+    private func syncLiveActivity() {
+        guard !loadingHistory, phase == .open else { return }
+        let input = makeLiveActivityInput()
+        let isForeground = currentScenePhase == .active
+        liveActivity.sync(input: input, isForeground: isForeground) { [weak self] in
+            self?.finishBackgroundWorkIfIdle()
+        }
+    }
+
+    private func beginLiveActivityBackgroundGrace() {
+        endLiveActivityBgTask()
+        liveActivityBgTask = UIApplication.shared.beginBackgroundTask(withName: "seimei.live-activity") { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.backgroundKeepAlive.isActive {
+                    self.stopStream()
+                    if self.hasActiveWork {
+                        self.liveActivity.scheduleBackgroundRefresh()
+                    }
+                }
+                self.endLiveActivityBgTask()
+            }
+        }
+    }
+
+    private func endLiveActivityBgTask() {
+        if liveActivityBgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(liveActivityBgTask)
+            liveActivityBgTask = .invalid
+        }
+    }
+
+    private func handleKeepAliveTimeout() {
+        guard currentScenePhase == .background else { return }
+        if hasActiveWork {
+            liveActivity.scheduleBackgroundRefresh()
+        }
+        stopStream()
+        endLiveActivityBgTask()
+    }
+
+    private func finishBackgroundWorkIfIdle() {
+        guard currentScenePhase == .background, !hasActiveWork else { return }
+        backgroundKeepAlive.stop()
+        stopStream()
+        endLiveActivityBgTask()
+    }
+
+    func handleDeepLink(_ url: URL) {
+        guard let route = LiveActivityRoute.parse(url) else { return }
+        if phase == .open {
+            applyDeepLink(route)
+        } else {
+            pendingDeepLink = route
+            if phase == .locked {
+                unlock()
+            }
+        }
+    }
+
+    private func applyPendingDeepLink() {
+        guard let route = pendingDeepLink else { return }
+        applyDeepLink(route)
+    }
+
+    private func applyDeepLink(_ route: LiveActivityRoute) {
+        pendingDeepLink = nil
+        switch route {
+        case .chat:
+            showLane("c")
+        case .agents:
+            navigate(to: .agents)
+        }
+    }
+
+    /// Runs when iOS wakes the app for BGAppRefreshTask to sync or end the Live Activity.
+    func handleBackgroundRefresh(_ task: BGAppRefreshTask) {
+        let runner = BackgroundRefreshRunner(task: task)
+        task.expirationHandler = {
+            Task { @MainActor in
+                runner.finish(success: false)
+            }
+        }
+
+        guard isAuthenticated, !server.isEmpty else {
+            runner.finish(success: false)
+            return
+        }
+
+        let currentApi = api
+        let fallbackBrand = brand
+        let fetch = Task { @MainActor [weak self] in
+            do {
+                let response = try await currentApi.get("api/history?limit=100")
+                guard let self, !Task.isCancelled else {
+                    runner.finish(success: false)
+                    return
+                }
+                let input = LiveActivityInput.fromHistoryJSON(response, fallbackBrand: fallbackBrand)
+                self.liveActivity.sync(input: input, isForeground: false)
+                await self.liveActivity.waitForPendingOperations()
+                if self.liveActivity.isWorking {
+                    self.liveActivity.scheduleBackgroundRefresh()
+                }
+                runner.finish(success: true)
+            } catch {
+                runner.finish(success: false)
+            }
+        }
+        runner.attach(fetch)
     }
 
     // MARK: - Push & Notification Actions

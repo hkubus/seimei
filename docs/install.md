@@ -59,10 +59,10 @@ FCM delivers through Google Play services, with no distributor app and no backgr
 
 ## The iPhone app
 
-There is no App Store build: you build the iPhone app on a Mac with Xcode 16 or later and install it from Xcode. It needs a paid Apple Developer Program membership even to install, because its entitlements always include push and a free Apple ID can't sign them.
+There is no App Store build: you build the iPhone app on a Mac with Xcode 16 or later and install it from Xcode. Push notifications need a paid Apple Developer Program membership, while the app and its Dynamic Island Live Activity also sign with a free personal Apple ID when you clear `SEIMEI_ENTITLEMENTS` in `ios/Local.xcconfig`.
 
 1. Install XcodeGen with `brew install xcodegen`.
-2. Make `ios/Local.xcconfig` with your team id and a bundle id of your own. The team id is under Membership in your Apple Developer account, and git ignores this file.
+2. Make `ios/Local.xcconfig` with your team id and a bundle id of your own. The team id is under Membership in your Apple Developer account, and git ignores this file. Add `SEIMEI_ENTITLEMENTS =` if you sign with a free personal Apple ID without push notifications.
 
    ```
    DEVELOPMENT_TEAM = ABCDE12345

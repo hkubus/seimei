@@ -1492,6 +1492,27 @@ struct SettingsView: View {
                         .disabled(exporting && row.icon == "arrow.down.circle")
                     }
                 }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 16) {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 18))
+                            .foregroundStyle(t.text3)
+                            .frame(width: 24)
+                        Toggle("Background live updates", isOn: $model.backgroundLiveUpdates)
+                            .font(.system(size: 16))
+                            .foregroundStyle(t.text)
+                            .tint(t.primary)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                    .background(t.container, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+                    Text("Keeps the Dynamic Island updating in real time while tasks run in the background. Uses silent mixed audio, stops automatically when tasks finish, and uses slightly more battery.")
+                        .font(.caption)
+                        .foregroundStyle(t.text3)
+                        .padding(.horizontal, 14)
+                }
             }
             .padding(.horizontal, 12)
             .padding(.top, 12)

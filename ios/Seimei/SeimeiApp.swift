@@ -42,6 +42,9 @@ struct RootView: View {
         .onChange(of: scenePhase, initial: true) { _, phase in
             model.scene(phase)
         }
+        .onOpenURL { url in
+            model.handleDeepLink(url)
+        }
     }
 
     @ViewBuilder

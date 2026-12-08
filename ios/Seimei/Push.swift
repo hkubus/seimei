@@ -1,3 +1,4 @@
+import BackgroundTasks
 import SeimeiKit
 import UIKit
 import UserNotifications
@@ -12,6 +13,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         center.setNotificationCategories(AppDelegate.categories)
+        BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: LiveActivityManager.backgroundRefreshIdentifier,
+            using: .main
+        ) { task in
+            MainActor.assumeIsolated {
+                guard let refreshTask = task as? BGAppRefreshTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                Model.shared.handleBackgroundRefresh(refreshTask)
+            }
+        }
         return true
     }
 
