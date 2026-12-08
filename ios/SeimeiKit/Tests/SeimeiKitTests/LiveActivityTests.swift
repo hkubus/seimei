@@ -1052,4 +1052,89 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(expiredEffect, .endImmediately(doneSnap))
         XCTAssertFalse(staleCoordinator.hasPendingCompletion)
     }
+
+    func testCoordinatorRefreshesUnchangedActivityBeforeStaleExpiryAndRecoversStaleActivity() throws {
+        var coordinator = LiveActivityCoordinator()
+        let input = LiveActivityInput(
+            brand: "meimei",
+            workers: [makeWorker(id: "w1", name: "builder", state: "running", doing: "Compiling")]
+        )
+
+        let start = coordinator.sync(
+            input: input,
+            hasActiveActivity: false,
+            canStartActivity: true,
+            now: baseNow
+        )
+        guard case .start(let initialSnap) = start else {
+            return XCTFail("Expected .start, got \(start)")
+        }
+        XCTAssertEqual(coordinator.lastPushAt, baseNow)
+
+        // Unchanged snapshot within the refresh interval produces no redundant update.
+        let beforeRefresh = coordinator.sync(
+            input: input,
+            hasActiveActivity: true,
+            canStartActivity: false,
+            now: baseNow.addingTimeInterval(LiveActivityCoordinator.staleRefreshInterval - 1)
+        )
+        XCTAssertEqual(beforeRefresh, .none)
+
+        // Unchanged snapshot at or past staleRefreshInterval pushes an update to extend staleDate.
+        let refreshTime = baseNow.addingTimeInterval(LiveActivityCoordinator.staleRefreshInterval)
+        let refresh = coordinator.sync(
+            input: input,
+            hasActiveActivity: true,
+            canStartActivity: false,
+            now: refreshTime
+        )
+        XCTAssertEqual(refresh, .update(initialSnap))
+        XCTAssertEqual(coordinator.lastPushAt, refreshTime)
+
+        // Immediately afterward, unchanged state is quiet again.
+        let quietAfterRefresh = coordinator.sync(
+            input: input,
+            hasActiveActivity: true,
+            canStartActivity: false,
+            now: refreshTime.addingTimeInterval(30)
+        )
+        XCTAssertEqual(quietAfterRefresh, .none)
+
+        // If iOS already marked the Live Activity .stale, sync forces an immediate recovery update.
+        let staleRecoveryTime = refreshTime.addingTimeInterval(60)
+        let staleRecovery = coordinator.sync(
+            input: input,
+            hasActiveActivity: true,
+            canStartActivity: false,
+            activityIsStale: true,
+            now: staleRecoveryTime
+        )
+        XCTAssertEqual(staleRecovery, .update(initialSnap))
+        XCTAssertEqual(coordinator.lastPushAt, staleRecoveryTime)
+    }
+
+    func testCoordinatorRestoreActiveWithNearOrPastStaleDateRefreshesOnNextSync() throws {
+        let input = LiveActivityInput(
+            brand: "meimei",
+            workers: [makeWorker(id: "w1", name: "builder", state: "running", doing: "Compiling")]
+        )
+        let activeSnap = try XCTUnwrap(LiveActivitySnapshot.derive(from: input, previous: nil, now: baseNow))
+
+        var coordinator = LiveActivityCoordinator()
+        // Activity whose staleDate already passed 1 minute ago.
+        let restoreEffect = coordinator.restore(
+            snapshot: activeSnap,
+            staleDate: baseNow.addingTimeInterval(-60),
+            now: baseNow
+        )
+        XCTAssertEqual(restoreEffect, .none)
+
+        let syncEffect = coordinator.sync(
+            input: input,
+            hasActiveActivity: true,
+            canStartActivity: false,
+            now: baseNow.addingTimeInterval(5)
+        )
+        XCTAssertEqual(syncEffect, .update(activeSnap))
+    }
 }

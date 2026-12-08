@@ -118,9 +118,11 @@ public struct Api {
     public func stream(
         after: Int64,
         onOpen: @Sendable () async -> Void,
+        onPing: (@Sendable () -> Void)? = nil,
         onEvent: @Sendable ([String: Any]) async -> Void
     ) async throws {
-        var request = try buildRequest("api/stream?after=\(after)", method: "GET", timeout: 120)
+        // Server sends a ping every 15s; 45s detects a silent half-open TCP drop quickly.
+        var request = try buildRequest("api/stream?after=\(after)", method: "GET", timeout: 45)
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         #if !canImport(FoundationNetworking)
         let (bytes, response) = try await session.bytes(for: request)
@@ -136,10 +138,16 @@ public struct Api {
             if line.hasPrefix("data:") {
                 let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                 // Drop keepalive pings on the stream task so they never wake the main actor.
-                if payload == #"{"type":"ping"}"# { continue }
+                if payload == #"{"type":"ping"}"# {
+                    onPing?()
+                    continue
+                }
                 if let data = payload.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    if (obj["type"] as? String) == "ping" { continue }
+                    if (obj["type"] as? String) == "ping" {
+                        onPing?()
+                        continue
+                    }
                     await onEvent(obj)
                 }
             }

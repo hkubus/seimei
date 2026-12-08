@@ -1156,8 +1156,12 @@ public enum LiveActivityEffect: Equatable, Sendable {
 
 /// Pure lifecycle coordinator for ActivityKit start, update, 10s completion hold, and re-activation.
 public struct LiveActivityCoordinator: Equatable, Sendable {
+    public static let activeStaleInterval: TimeInterval = 30 * 60
+    public static let staleRefreshInterval: TimeInterval = 10 * 60
+
     public private(set) var lastSnapshot: LiveActivitySnapshot?
     public private(set) var lastSyncedSnapshot: LiveActivitySnapshot?
+    public private(set) var lastPushAt: Date?
     public private(set) var pendingCompletion: LiveActivityPendingCompletion?
     public private(set) var generation: UInt64 = 0
 
@@ -1184,12 +1188,14 @@ public struct LiveActivityCoordinator: Equatable, Sendable {
                 pendingCompletion = nil
                 lastSnapshot = nil
                 lastSyncedSnapshot = nil
+                lastPushAt = nil
                 return .endImmediately(snapshot)
             }
             let clamped = min(target, now.addingTimeInterval(LiveActivitySnapshot.completionDisplayDuration))
             generation &+= 1
             lastSnapshot = snapshot
             lastSyncedSnapshot = snapshot
+            lastPushAt = now
             pendingCompletion = LiveActivityPendingCompletion(
                 snapshot: snapshot,
                 dismissAt: clamped,
@@ -1200,6 +1206,7 @@ public struct LiveActivityCoordinator: Equatable, Sendable {
         pendingCompletion = nil
         lastSnapshot = snapshot
         lastSyncedSnapshot = snapshot
+        lastPushAt = staleDate?.addingTimeInterval(-Self.activeStaleInterval)
         return .none
     }
 
@@ -1209,6 +1216,7 @@ public struct LiveActivityCoordinator: Equatable, Sendable {
         hasActiveActivity: Bool,
         canStartActivity: Bool,
         allowDeferredDismissal: Bool = true,
+        activityIsStale: Bool = false,
         now: Date = Date()
     ) -> LiveActivityEffect {
         let next = LiveActivitySnapshot.derive(from: input, previous: lastSnapshot, now: now)
@@ -1221,10 +1229,12 @@ public struct LiveActivityCoordinator: Equatable, Sendable {
                 pendingCompletion = nil
                 lastSnapshot = nil
                 lastSyncedSnapshot = nil
+                lastPushAt = nil
                 return .none
             }
             lastSnapshot = nil
             lastSyncedSnapshot = nil
+            lastPushAt = nil
             return hasActiveActivity ? .endImmediately(nil) : .none
         }
 
@@ -1234,12 +1244,14 @@ public struct LiveActivityCoordinator: Equatable, Sendable {
                 pendingCompletion = nil
                 lastSnapshot = nil
                 lastSyncedSnapshot = nil
+                lastPushAt = nil
                 return .none
             }
             generation &+= 1
             if allowDeferredDismissal {
                 lastSnapshot = snapshot
                 lastSyncedSnapshot = snapshot
+                lastPushAt = now
                 pendingCompletion = LiveActivityPendingCompletion(
                     snapshot: snapshot,
                     dismissAt: dismissAt,
@@ -1250,6 +1262,7 @@ public struct LiveActivityCoordinator: Equatable, Sendable {
             pendingCompletion = nil
             lastSnapshot = nil
             lastSyncedSnapshot = nil
+            lastPushAt = nil
             return .endAfter(snapshot, dismissAt: dismissAt)
         }
 
@@ -1261,13 +1274,17 @@ public struct LiveActivityCoordinator: Equatable, Sendable {
 
         lastSnapshot = snapshot
         if hasActiveActivity {
-            guard lastSyncedSnapshot != snapshot else { return .none }
+            let needsStaleRefresh = activityIsStale
+                || lastPushAt.map { now.timeIntervalSince($0) >= Self.staleRefreshInterval } ?? true
+            guard lastSyncedSnapshot != snapshot || needsStaleRefresh else { return .none }
             lastSyncedSnapshot = snapshot
+            lastPushAt = now
             return .update(snapshot)
         }
 
         guard canStartActivity else { return .none }
         lastSyncedSnapshot = snapshot
+        lastPushAt = now
         return .start(snapshot)
     }
 
@@ -1279,6 +1296,7 @@ public struct LiveActivityCoordinator: Equatable, Sendable {
         pendingCompletion = nil
         lastSnapshot = nil
         lastSyncedSnapshot = nil
+        lastPushAt = nil
         return .endImmediately(pending.snapshot)
     }
 
@@ -1288,6 +1306,7 @@ public struct LiveActivityCoordinator: Equatable, Sendable {
         pendingCompletion = nil
         lastSnapshot = nil
         lastSyncedSnapshot = nil
+        lastPushAt = nil
         generation &+= 1
         if pending.dismissAt <= now {
             return .endImmediately(pending.snapshot)
@@ -1298,6 +1317,7 @@ public struct LiveActivityCoordinator: Equatable, Sendable {
     /// Clears cached sync state if requesting a new ActivityKit session failed so later syncs can retry.
     public mutating func markStartFailed() {
         lastSyncedSnapshot = nil
+        lastPushAt = nil
     }
 
     /// Resets all tracked state for immediate dismissal (logout, unpair, or lock).
@@ -1306,6 +1326,7 @@ public struct LiveActivityCoordinator: Equatable, Sendable {
         pendingCompletion = nil
         lastSnapshot = nil
         lastSyncedSnapshot = nil
+        lastPushAt = nil
     }
 }
 
