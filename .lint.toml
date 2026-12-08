@@ -15,7 +15,7 @@ claude = [
     "docs/**", "*.md", "CLAUDE.md", ".lint.toml",
 ]
 niri = [
-    "plugins/desktop/**", "crates/seimei/tests/desktop.rs", "plugins/queue/plugin.toml", "tests/live.sh",
+    "plugins/desktop/**", "desktop/src-tauri/**", "crates/seimei/tests/desktop.rs", "plugins/queue/plugin.toml", "tests/live.sh",
     "config.example.toml", "contrib/**", "docs/**", "*.md", ".lint.toml",
 ]
 kitty = [
