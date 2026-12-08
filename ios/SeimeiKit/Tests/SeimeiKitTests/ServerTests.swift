@@ -100,4 +100,29 @@ final class ServerTests: XCTestCase {
         XCTAssertNil(legacy.clientProtocol)
         XCTAssertFalse(legacy.isServerAhead(of: 2))
     }
+
+    func testSlashCommandsParsingAndMatching() {
+        let raw: [[String: Any]] = [
+            ["name": "compact", "args": "", "summary": "Compact dispatcher context now"],
+            ["name": "task", "args": "<title>", "summary": "Add an open task"],
+            ["name": "workers", "args": "", "summary": "List active and recent shikigami"],
+            ["name": "watches", "args": "", "summary": "List active watch rules"],
+            ["name": "   ", "args": "", "summary": "Ignored blank name"],
+        ]
+        let list = SlashCommand.list(from: raw)
+        XCTAssertEqual(list.count, 4)
+        XCTAssertEqual(list[0].name, "compact")
+        XCTAssertFalse(list[0].hasArgs)
+        XCTAssertTrue(list[1].hasArgs)
+        XCTAssertTrue(list[1].requiresArgs)
+
+        XCTAssertEqual(SlashCommand.list(from: ["commands": raw]).count, 4)
+        XCTAssertEqual(SlashCommand.matching(draft: "/", in: list).map(\.name), ["compact", "task", "workers", "watches"])
+        XCTAssertEqual(SlashCommand.matching(draft: "/w", in: list).map(\.name), ["workers", "watches"])
+        XCTAssertEqual(SlashCommand.matching(draft: "/TA", in: list).map(\.name), ["task"])
+        XCTAssertTrue(SlashCommand.matching(draft: "/task fix", in: list).isEmpty)
+        XCTAssertTrue(SlashCommand.matching(draft: "/root/seimei", in: list).isEmpty)
+        XCTAssertTrue(SlashCommand.matching(draft: "hello", in: list).isEmpty)
+        XCTAssertTrue(SlashCommand.matching(draft: "/help\nmore", in: list).isEmpty)
+    }
 }

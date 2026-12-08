@@ -206,6 +206,8 @@ mod tests {
         sent: Vec<String>,
         interrupted: usize,
         compacted: usize,
+        models_set: Vec<String>,
+        efforts_set: Vec<String>,
         context: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
         post_compact_context: Option<i64>,
         auto_finish_compact: bool,
@@ -225,6 +227,8 @@ mod tests {
                     sent: vec![],
                     interrupted: 0,
                     compacted: 0,
+                    models_set: vec![],
+                    efforts_set: vec![],
                     context,
                     post_compact_context,
                     auto_finish_compact,
@@ -268,6 +272,14 @@ mod tests {
                 let _ = self.tx.send(super::Ev::Compacted);
                 let _ = self.tx.send(super::Ev::End(None));
             }
+            Box::pin(async { Ok(()) })
+        }
+        fn set_model(&mut self, model: &str) -> crate::harness::Fut<'_, Result<(), String>> {
+            self.models_set.push(model.into());
+            Box::pin(async { Ok(()) })
+        }
+        fn set_effort(&mut self, effort: &str) -> crate::harness::Fut<'_, Result<(), String>> {
+            self.efforts_set.push(effort.into());
             Box::pin(async { Ok(()) })
         }
         fn context_used(&mut self) -> crate::harness::Fut<'_, Result<i64, String>> {
@@ -588,6 +600,45 @@ mod tests {
         assert!(!t_none.window_compact(&mut h_none).await);
         assert_eq!(h_none.compacted, 0);
         let _ = std::fs::remove_dir_all(&dir_none);
+    }
+
+    #[tokio::test]
+    async fn manual_compact_and_tune_on_connected_session() {
+        let (dir, _events, mut t) = test_turns("");
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(Some(10_000)));
+        let (mut h, _ev_tx) = MockHarness::new(ctx, Some(0), true);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let d = t.d.clone();
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+            (h.compacted, h.models_set, h.efforts_set)
+        });
+
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Compact(tx1)).unwrap();
+        let res1 = rx1.await.unwrap();
+        assert!(res1.is_ok(), "{res1:?}");
+
+        // Wait for auto-finished compact turn to return to idle.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(super::Cmd::Tune { model: Some("sonnet".into()), effort: Some("high".into()), done: tx2 })
+            .unwrap();
+        let res2 = rx2.await.unwrap();
+        assert!(res2.is_ok(), "{res2:?}");
+        assert_eq!(d.current_model(), ("sonnet".into(), Some("high".into())));
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        let (compacted, models, efforts) = handle.await.unwrap();
+        assert_eq!(compacted, 1);
+        assert_eq!(models, vec!["sonnet"]);
+        assert_eq!(efforts, vec!["high"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1772,6 +1823,14 @@ enum Cmd {
         key: Option<String>,
     },
     Interrupt,
+    /// Trigger an immediate context compaction while idle.
+    Compact(oneshot::Sender<Result<String, String>>),
+    /// Switch the dispatcher's model and/or effort level at runtime.
+    Tune {
+        model: Option<String>,
+        effort: Option<String>,
+        done: oneshot::Sender<Result<String, String>>,
+    },
     /// A planned restart: a session the harness cannot resume writes its handoff, then the sender hears back.
     Handoff(oneshot::Sender<()>),
     /// A shikigami's rate limit event (info, harness key, from, session): each harness keeps its own windows.
@@ -1887,6 +1946,10 @@ pub struct Dispatcher {
     state: PathBuf,
     connected: AtomicBool,
     busy: AtomicBool,
+    /// Runtime model override set by /model; None uses config/harness default.
+    runtime_model: std::sync::Mutex<Option<String>>,
+    /// Runtime effort level, initialized from config and updated by /model.
+    runtime_effort: std::sync::Mutex<Option<String>>,
     /// Active concurrent quick-answer turns running alongside the dispatcher.
     pub quick_busy: Arc<AtomicUsize>,
     /// Follow-up user messages queued to run cleanly once the active turn finishes.
@@ -1926,6 +1989,7 @@ impl Dispatcher {
         tools: Arc<Tools>,
     ) -> Arc<Dispatcher> {
         let (tx, rx) = mpsc::unbounded_channel();
+        let effort = cfg.effort.clone();
         Arc::new(Dispatcher {
             cfg,
             events,
@@ -1936,6 +2000,8 @@ impl Dispatcher {
             state: state.into(),
             connected: AtomicBool::new(false),
             busy: AtomicBool::new(false),
+            runtime_model: std::sync::Mutex::new(None),
+            runtime_effort: std::sync::Mutex::new(effort),
             quick_busy: Arc::new(AtomicUsize::new(0)),
             queued_count: Arc::new(AtomicUsize::new(0)),
             progress: std::sync::Mutex::new(None),
@@ -1963,14 +2029,19 @@ impl Dispatcher {
     }
 
     pub fn state(&self) -> Value {
+        let (model, effort) = self.current_model();
         let mut s = json!({
             "type": "state",
             "connected": self.connected.load(Ordering::Relaxed),
             "busy": self.busy.load(Ordering::Relaxed),
             "harness": self.cfg.harness,
+            "model": model,
             "quick_busy": self.quick_busy.load(Ordering::Relaxed),
             "queued": self.queued_count.load(Ordering::Relaxed),
         });
+        if let Some(e) = effort {
+            s["effort"] = json!(e);
+        }
         if let Some(p) = self.progress.lock().unwrap().as_ref() {
             s["turn_id"] = json!(p.id);
             s["turn_started"] = json!(p.started);
@@ -2224,6 +2295,89 @@ impl Dispatcher {
         let _ = self.tx.send(Cmd::Interrupt);
     }
 
+    /// Current dispatcher model name and effort level.
+    pub fn current_model(&self) -> (String, Option<String>) {
+        let override_model = self.runtime_model.lock().unwrap().clone();
+        let model = if let Some(m) = override_model {
+            m
+        } else if let Some(name) = self.cfg.harness.strip_prefix("acp:") {
+            self.cfg
+                .explicit_model
+                .clone()
+                .or_else(|| self.tools.pool.agents.get().and_then(|m| m.get(name)).and_then(|a| a.model.clone()))
+                .unwrap_or_else(|| self.cfg.model.clone())
+        } else {
+            self.cfg.model.clone()
+        };
+        let effort = self.runtime_effort.lock().unwrap().clone();
+        (model, effort)
+    }
+
+    /// Valid model choices for the dispatcher's active harness.
+    pub fn available_models(&self) -> Vec<String> {
+        if let Some(name) = self.cfg.harness.strip_prefix("acp:") {
+            self.tools
+                .pool
+                .agents
+                .get()
+                .and_then(|m| m.get(name))
+                .map(|a| a.models.clone())
+                .unwrap_or_default()
+        } else {
+            crate::workers::MODELS.iter().map(|s| (*s).to_string()).collect()
+        }
+    }
+
+    /// Valid effort choices for the dispatcher's active harness.
+    pub fn available_efforts(&self) -> &'static [&'static str] {
+        if self.cfg.on_acp() { &[] } else { &crate::workers::EFFORTS }
+    }
+
+    /// Trigger an immediate context compaction on the running dispatcher session.
+    pub async fn compact(&self) -> Result<String, String> {
+        if !self.connected.load(Ordering::Relaxed) {
+            return Err("dispatcher is not connected".into());
+        }
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Cmd::Compact(tx)).is_err() {
+            return Err("dispatcher is not running".into());
+        }
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("dispatcher closed before compacting".into()),
+            Err(_) => Err("compaction request timed out".into()),
+        }
+    }
+
+    /// Switch the dispatcher's model and/or effort level; applies immediately when connected or on next connect.
+    pub async fn tune(&self, model: Option<String>, effort: Option<String>) -> Result<String, String> {
+        if model.is_none() && effort.is_none() {
+            return Err("nothing to change".into());
+        }
+        if !self.connected.load(Ordering::Relaxed) {
+            let mut parts = vec![];
+            if let Some(m) = model {
+                *self.runtime_model.lock().unwrap() = Some(m.clone());
+                parts.push(format!("model to `{m}`"));
+            }
+            if let Some(e) = effort {
+                *self.runtime_effort.lock().unwrap() = Some(e.clone());
+                parts.push(format!("effort to `{e}`"));
+            }
+            self.events.flash(self.state());
+            return Ok(format!("Updated dispatcher {} (will apply when connected).", parts.join(" and ")));
+        }
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Cmd::Tune { model, effort, done: tx }).is_err() {
+            return Err("dispatcher is not running".into());
+        }
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("dispatcher closed before switching".into()),
+            Err(_) => Err("model switch timed out".into()),
+        }
+    }
+
     /// Its session id, once it has one.
     pub fn session_id(&self) -> Option<String> {
         self.saved_session().map(|(_, id)| id)
@@ -2299,12 +2453,20 @@ impl Dispatcher {
         let fresh = saved.is_none();
         let session = saved.unwrap_or_else(crate::util::uuid4);
         let plugins = &self.tools.pool.plugins;
+        let override_model = self.runtime_model.lock().unwrap().clone();
+        let spec_model = match override_model.as_deref() {
+            Some(m) if !self.cfg.on_acp() => crate::plan::get().model_id(m),
+            Some(m) => m.to_string(),
+            None => self.cfg.model.clone(),
+        };
+        let explicit_model = override_model.or_else(|| self.cfg.explicit_model.clone());
+        let effort = self.runtime_effort.lock().unwrap().clone();
         Ok(Spec {
             name: self.cfg.name.clone(),
             cwd: self.cfg.cwd.clone(),
-            model: self.cfg.model.clone(),
-            explicit_model: self.cfg.explicit_model.clone(),
-            effort: self.cfg.effort.clone(),
+            model: spec_model,
+            explicit_model,
+            effort,
             mode: self.cfg.mode.clone(),
             prompt: self.prompt(),
             env: plugins.env("seimei"),
@@ -2955,6 +3117,26 @@ impl Turns {
                             self.set(None, Some(false));
                         }
                     }
+                    Some(Cmd::Compact(done)) => {
+                        let res = if !self.connected {
+                            Err("dispatcher is not connected".into())
+                        } else if self.compacting {
+                            Err("compaction is already running".into())
+                        } else if self.busy {
+                            Err("dispatcher is busy; wait for the current turn or run /stop first".into())
+                        } else if self.handoff.is_some() {
+                            Err("handoff is in progress".into())
+                        } else {
+                            self.start_compact_checked(h, "Compacting context on request.".into(), "manual")
+                                .await
+                                .map(|()| "Compacting dispatcher context now.".into())
+                        };
+                        let _ = done.send(res);
+                    }
+                    Some(Cmd::Tune { model, effort, done }) => {
+                        let res = self.apply_tune(h, model, effort).await;
+                        let _ = done.send(res);
+                    }
                     Some(Cmd::Handoff(tx)) => {
                         if let Err(e) = self.ask_handoff(tx, h) {
                             return e;
@@ -3089,6 +3271,22 @@ impl Turns {
                     self.clear_turn();
                 }
             }
+            Cmd::Compact(done) => {
+                let _ = done.send(Err("dispatcher is not connected".into()));
+            }
+            Cmd::Tune { model, effort, done } => {
+                let mut parts = vec![];
+                if let Some(m) = model {
+                    *self.d.runtime_model.lock().unwrap() = Some(m.clone());
+                    parts.push(format!("model to `{m}`"));
+                }
+                if let Some(e) = effort {
+                    *self.d.runtime_effort.lock().unwrap() = Some(e.clone());
+                    parts.push(format!("effort to `{e}`"));
+                }
+                self.events.flash(self.d.state());
+                let _ = done.send(Ok(format!("Updated dispatcher {} (will apply when connected).", parts.join(" and "))));
+            }
             Cmd::Deliver { text, images, src: Some(src @ Source::Event(..)) } => {
                 self.queued_events.push(Deferred { text, images, src: Some(src) });
             }
@@ -3128,7 +3326,7 @@ impl Turns {
                 None
             }
             // No session to hand off.
-            Cmd::Interrupt | Cmd::Handoff(_) | Cmd::Close(_) => None,
+            Cmd::Interrupt | Cmd::Compact(_) | Cmd::Tune { .. } | Cmd::Handoff(_) | Cmd::Close(_) => None,
             Cmd::RateLimit(info, harness, from, session) => {
                 self.rate_limit(&info, &harness, &from, &session);
                 None
@@ -3207,6 +3405,10 @@ impl Turns {
 
     /// Starts a compaction turn and keeps its output in the trajectory.
     async fn start_compact(&mut self, h: &mut dyn Harness, text: String, label: &str) -> bool {
+        self.start_compact_checked(h, text, label).await.is_ok()
+    }
+
+    async fn start_compact_checked(&mut self, h: &mut dyn Harness, text: String, label: &str) -> Result<(), String> {
         self.idle_due = None;
         self.events.add(json!({"type": "system", "lane": "t", "quiet": true, "text": text}));
         self.compacting = true;
@@ -3215,10 +3417,36 @@ impl Turns {
             eprintln!("seimei: {label} compaction failed: {e}");
             self.compacting = false;
             self.set(None, Some(false));
-            return false;
+            return Err(e);
         }
         self.inputs.push(Source::Event("compacting context".into(), Class::Noise, None));
-        true
+        Ok(())
+    }
+
+    /// Switches the connected dispatcher's model and/or effort level.
+    async fn apply_tune(
+        &mut self,
+        h: &mut dyn Harness,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<String, String> {
+        if effort.is_some() && (self.busy || self.compacting) {
+            return Err("cannot switch effort while a turn is running; wait or run /stop first".into());
+        }
+        let mut parts = vec![];
+        if let Some(m) = model {
+            h.set_model(&m).await?;
+            *self.d.runtime_model.lock().unwrap() = Some(m.clone());
+            parts.push(format!("model to `{m}`"));
+        }
+        if let Some(e) = effort {
+            h.set_effort(&e).await?;
+            *self.d.runtime_effort.lock().unwrap() = Some(e.clone());
+            self.inputs.push(Source::Event("setting effort".into(), Class::Noise, None));
+            parts.push(format!("effort to `{e}`"));
+        }
+        self.events.flash(self.d.state());
+        Ok(format!("Switched dispatcher {}.", parts.join(" and ")))
     }
 
     /// Delivers messages held while compaction ran, so the first carries the After compaction block.

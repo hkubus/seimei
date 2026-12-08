@@ -68,6 +68,17 @@ public struct Api {
         try await call(path, method: "POST", body: body)
     }
 
+    /// Fetches the server's registered slash commands (`GET /api/commands`).
+    public func commands() async throws -> [SlashCommand] {
+        let request = try buildRequest("api/commands", method: "GET", timeout: 30)
+        let (status, data) = try await send(request)
+        guard (200..<300).contains(status) else { throw ApiError.of(status: status, body: data) }
+        guard let raw = try? JSONSerialization.jsonObject(with: data) else {
+            throw ApiError.badAnswer
+        }
+        return SlashCommand.list(from: raw)
+    }
+
     /// Calls the server as the web page does (for password login and password pairing), returning JSON and any Set-Cookie pair.
     public func postAsPage(_ path: String, _ body: [String: Any] = [:]) async throws -> ([String: Any], String?) {
         var request = try buildRequest(path, method: "POST", timeout: 30)
