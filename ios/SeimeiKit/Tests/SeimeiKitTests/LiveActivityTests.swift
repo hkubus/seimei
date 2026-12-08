@@ -36,19 +36,55 @@ final class LiveActivityTests: XCTestCase {
         status: String,
         project: String = "",
         via: String = "",
+        kind: String = "",
+        model: String = "",
+        doing: Any? = nil,
+        line: String = "",
         waitingFor: String = "",
+        waitingText: String = "",
+        ask: String = "",
         question: Bool = false,
         updated: Double = 100,
         archived: Bool = false
     ) -> SessionInfo {
-        SessionInfo(json: [
+        var json: [String: Any] = [
             "pid": pid,
             "name": name,
             "status": status,
             "project": project,
             "via": via,
+            "kind": kind,
+            "model": model,
+            "line": line,
             "waiting_for": waitingFor,
+            "waiting_text": waitingText,
+            "ask": ask,
             "question": question,
+            "updated": updated,
+            "archived": archived,
+        ]
+        if let doing {
+            json["doing"] = doing
+        }
+        return SessionInfo(json: json)!
+    }
+
+    private func makeThread(
+        id: String,
+        name: String,
+        busy: Bool = true,
+        doing: String = "",
+        model: String = "",
+        updated: Double = 100,
+        archived: Bool = false
+    ) -> ThreadInfo {
+        ThreadInfo(json: [
+            "id": id,
+            "name": name,
+            "state": busy ? "running" : "idle",
+            "busy": busy,
+            "doing": doing,
+            "model": model,
             "updated": updated,
             "archived": archived,
         ])!
@@ -77,6 +113,10 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(snap.startedAt, Date(timeIntervalSince1970: started))
         XCTAssertEqual(snap.route, .chat)
         XCTAssertEqual(snap.routeURL, "seimei://chat")
+        XCTAssertEqual(snap.items, [
+            LiveActivityTaskItem(id: "chat:main", name: "meimei", detail: "Running cargo test", phase: .running),
+        ])
+        XCTAssertEqual(snap.extraCount, 0)
     }
 
     func testSingleDispatcherTurnDefaultsDetailWhenEmpty() throws {
@@ -135,6 +175,8 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(snap.title, "3 agents running")
         XCTAssertEqual(snap.detail, "alpha, beta +1")
         XCTAssertEqual(snap.route, .agents)
+        XCTAssertEqual(snap.items.map(\.name), ["alpha", "beta", "ios-island"])
+        XCTAssertEqual(snap.extraCount, 0)
     }
 
     func testDispatcherPlusRunningAgentsCombinesCountsAndRoutesToChat() throws {
@@ -358,10 +400,241 @@ final class LiveActivityTests: XCTestCase {
             approvalCount: 0,
             startedAt: baseNow,
             phase: .running,
-            route: .chat
+            route: .chat,
+            items: [
+                LiveActivityTaskItem(id: "chat:main", name: "meimei", detail: "Running: swift test", phase: .running),
+                LiveActivityTaskItem(id: "worker:w1", name: "builder", detail: "Compiling", phase: .running),
+            ],
+            extraCount: 1
         )
         let encoded = try JSONEncoder().encode(snap)
         let decoded = try JSONDecoder().decode(LiveActivitySnapshot.self, from: encoded)
         XCTAssertEqual(decoded, snap)
+    }
+
+    func testBackwardsCompatibleDecodingDefaultsItemsAndExtraCount() throws {
+        let legacyJSON = """
+        {
+            "title": "meimei",
+            "detail": "Working",
+            "runningCount": 1,
+            "needsApproval": false,
+            "startedAt": 1700000500,
+            "phase": "running",
+            "route": "seimei://chat"
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(LiveActivitySnapshot.self, from: legacyJSON)
+        XCTAssertEqual(decoded.title, "meimei")
+        XCTAssertEqual(decoded.approvalCount, 0)
+        XCTAssertTrue(decoded.items.isEmpty)
+        XCTAssertEqual(decoded.extraCount, 0)
+    }
+
+    func testTwoTasksProduceTwoStructuredItemsWithZeroExtraCount() throws {
+        let worker = makeWorker(id: "w1", name: "builder", state: "running", doing: "Running swift test", updated: 200)
+        let input = LiveActivityInput(
+            brand: "meimei",
+            dispatcherBusy: true,
+            turnDoing: "Running a command",
+            workers: [worker],
+            chatToolDetail: "Reading LiveActivity.swift"
+        )
+        let snap = try XCTUnwrap(LiveActivitySnapshot.derive(from: input, previous: nil, now: baseNow))
+        XCTAssertEqual(snap.phase, .running)
+        XCTAssertEqual(snap.runningCount, 2)
+        XCTAssertEqual(snap.extraCount, 0)
+        XCTAssertEqual(snap.items, [
+            LiveActivityTaskItem(id: "chat:main", name: "meimei", detail: "Reading LiveActivity.swift", phase: .running),
+            LiveActivityTaskItem(id: "worker:w1", name: "builder", detail: "Running swift test", phase: .running),
+        ])
+    }
+
+    func testFiveActiveTasksCapItemsAtThreeAndReportExtraCount() throws {
+        let w1 = makeWorker(id: "w1", name: "alpha", state: "running", doing: "Building", updated: 400)
+        let w2 = makeWorker(id: "w2", name: "beta", state: "running", doing: "Testing", updated: 300)
+        let s1 = makeSession(pid: 101, name: "Fix island", status: "busy", project: "seimei", kind: "t3code", model: "claude-sonnet-4", updated: 250)
+        let t1 = makeThread(id: "t1", name: "Docs cleanup", doing: "Editing README.md", updated: 200)
+        let input = LiveActivityInput(
+            brand: "meimei",
+            dispatcherBusy: true,
+            turnDoing: "Planning",
+            workers: [w1, w2],
+            sessions: [s1],
+            threads: [t1]
+        )
+        let snap = try XCTUnwrap(LiveActivitySnapshot.derive(from: input, previous: nil, now: baseNow))
+        XCTAssertEqual(snap.runningCount, 5)
+        XCTAssertEqual(snap.items.count, LiveActivitySnapshot.maxItems)
+        XCTAssertEqual(snap.extraCount, 2)
+        XCTAssertEqual(snap.totalItemCount, 5)
+        XCTAssertEqual(snap.items.map(\.name), ["meimei", "alpha", "beta"])
+    }
+
+    func testApprovalWaitingItemsSortAheadOfRunningTasks() throws {
+        let runningWorker = makeWorker(id: "w1", name: "builder", state: "running", doing: "Compiling", updated: 500)
+        let askingWorker = makeWorker(id: "w2", name: "reviewer", state: "asking", question: "Approve PR?", updated: 400)
+        let askingSession = makeSession(pid: 88, name: "Deploy thread", status: "waiting", ask: "Run migration?", updated: 300)
+        let card = PendingApprovalInfo(aid: "a1", title: "meimei wants to push", detail: "git push")
+        let input = LiveActivityInput(
+            brand: "meimei",
+            dispatcherBusy: true,
+            turnDoing: "Waiting",
+            workers: [runningWorker, askingWorker],
+            sessions: [askingSession],
+            pendingApprovals: [card],
+            pendingApprovalCount: 1
+        )
+        let snap = try XCTUnwrap(LiveActivitySnapshot.derive(from: input, previous: nil, now: baseNow))
+        XCTAssertEqual(snap.phase, .waiting)
+        XCTAssertTrue(snap.needsApproval)
+        XCTAssertEqual(snap.approvalCount, 3)
+        XCTAssertEqual(snap.items.count, 3)
+        XCTAssertEqual(snap.extraCount, 2)
+        XCTAssertEqual(snap.items[0].phase, .waiting)
+        XCTAssertEqual(snap.items[0].name, "meimei wants to push")
+        XCTAssertEqual(snap.items[1].phase, .waiting)
+        XCTAssertEqual(snap.items[1].name, "reviewer")
+        XCTAssertEqual(snap.items[1].detail, "Approve PR?")
+        XCTAssertEqual(snap.items[2].phase, .waiting)
+        XCTAssertEqual(snap.items[2].name, "Deploy thread")
+        XCTAssertEqual(snap.items[2].detail, "Run migration?")
+    }
+
+    func testSpecificToolDetailExtractionOverridesGenericTurnDoing() throws {
+        let log = ChatLog(lane: "c")
+        log.add(["id": 1, "type": "user", "text": "Fix the island"])
+        log.add([
+            "id": 2, "type": "tool", "tool_id": "t1", "name": "Read",
+            "summary": "/repo/ios/SeimeiKit/Sources/SeimeiKit/LiveActivity.swift",
+        ])
+        log.add(["id": 3, "type": "tool_result", "tool_id": "t1", "text": "ok"])
+        log.add([
+            "id": 4, "type": "tool", "tool_id": "t2", "name": "Bash",
+            "summary": "swift test --package-path ios/SeimeiKit",
+        ])
+
+        let extracted = LiveActivityInput.extractChatDetail(from: log.items)
+        XCTAssertEqual(extracted, "Running: swift test --package-path ios/SeimeiKit")
+
+        let input = LiveActivityInput(
+            brand: "meimei",
+            dispatcherBusy: true,
+            turnDoing: "Running a command",
+            chatToolDetail: extracted
+        )
+        let snap = try XCTUnwrap(LiveActivitySnapshot.derive(from: input, previous: nil, now: baseNow))
+        XCTAssertEqual(snap.title, "meimei")
+        XCTAssertEqual(snap.detail, "Running: swift test --package-path ios/SeimeiKit")
+        XCTAssertEqual(snap.items.first?.detail, "Running: swift test --package-path ios/SeimeiKit")
+    }
+
+    func testToolDetailFormattingHandlesFilesSearchWebAndIgnoresRawJSON() {
+        XCTAssertEqual(
+            liveToolDetail(name: "Read", summary: "/opt/work/ios/SeimeiWidgets/SeimeiLiveActivity.swift"),
+            "Reading SeimeiLiveActivity.swift"
+        )
+        XCTAssertEqual(
+            liveToolDetail(name: "Edit", summary: "/opt/work/ios/Seimei/Model.swift"),
+            "Editing Model.swift"
+        )
+        XCTAssertEqual(
+            liveToolDetail(name: "Grep", summary: "ExpandedTrailingView"),
+            "Searching ExpandedTrailingView"
+        )
+        XCTAssertEqual(
+            liveToolDetail(name: "WebFetch", summary: "https://www.apple.com/ios"),
+            "Opening apple.com/ios"
+        )
+        XCTAssertEqual(
+            liveToolDetail(name: "Bash", summary: "{\"raw\":true}"),
+            "Running a command"
+        )
+        XCTAssertEqual(
+            liveToolDetail(name: "Bash", summary: "", command: "git status"),
+            "Running: git status"
+        )
+    }
+
+    func testExtractChatDetailIgnoresPreviousTurnAndDetectsThinking() {
+        let finishedLog = ChatLog(lane: "c")
+        finishedLog.add(["id": 1, "type": "tool", "tool_id": "t1", "name": "Read", "summary": "/a/Old.swift"])
+        finishedLog.add(["id": 2, "type": "assistant", "text": "Done"])
+        XCTAssertEqual(LiveActivityInput.extractChatDetail(from: finishedLog.items), "")
+
+        let thinkingLog = ChatLog(lane: "c")
+        thinkingLog.add(["id": 1, "type": "user", "text": "Plan it"])
+        thinkingLog.add(["id": 2, "type": "reasoning", "text": "Checking layout constraints"])
+        XCTAssertEqual(LiveActivityInput.extractChatDetail(from: thinkingLog.items), "Thinking")
+    }
+
+    func testSessionDetailUsesLiveDoingAndProjectWithModel() throws {
+        let withDoing = makeSession(
+            pid: 501,
+            name: "Refactor",
+            status: "busy",
+            project: "seimei",
+            doing: ["tool": "Bash", "what": "cargo test"]
+        )
+        let snap1 = try XCTUnwrap(LiveActivitySnapshot.derive(
+            from: LiveActivityInput(sessions: [withDoing]),
+            previous: nil,
+            now: baseNow
+        ))
+        XCTAssertEqual(snap1.detail, "Running: cargo test")
+        XCTAssertEqual(snap1.items.first?.detail, "Running: cargo test")
+
+        let withModel = makeSession(
+            pid: 502,
+            name: "Fix island",
+            status: "busy",
+            project: "seimei",
+            kind: "t3code",
+            model: "claude-sonnet-4-6"
+        )
+        let snap2 = try XCTUnwrap(LiveActivitySnapshot.derive(
+            from: LiveActivityInput(sessions: [withModel]),
+            previous: nil,
+            now: baseNow
+        ))
+        XCTAssertEqual(snap2.detail, "seimei \u{00B7} sonnet-4-6")
+    }
+
+    func testFromHistoryJSONExtractsActiveChatToolDetail() throws {
+        let json: [String: Any] = [
+            "name": "meimei",
+            "state": [
+                "busy": true,
+                "turn_doing": "Reading a file",
+                "turn_started": 1_700_000_450.0,
+            ],
+            "events": [
+                ["id": 1, "type": "user", "text": "Check LiveActivity"],
+                ["id": 2, "type": "tool", "tool_id": "t1", "name": "Read", "summary": "/repo/ios/LiveActivity.swift"],
+            ],
+        ]
+        let input = LiveActivityInput.fromHistoryJSON(json)
+        let snap = try XCTUnwrap(LiveActivitySnapshot.derive(from: input, previous: nil, now: baseNow))
+        XCTAssertEqual(snap.detail, "Reading LiveActivity.swift")
+        XCTAssertEqual(snap.items.first?.detail, "Reading LiveActivity.swift")
+    }
+
+    func testEncodedPayloadStaysWellUnderActivityKit4KBLimit() throws {
+        let longText = String(repeating: "very-long-description-", count: 20)
+        let workers = (1...6).map { i in
+            makeWorker(id: "worker-long-id-\(i)-\(longText)", name: "worker-\(i)-\(longText)", state: "running", doing: longText, updated: Double(i))
+        }
+        let input = LiveActivityInput(
+            brand: "meimei",
+            dispatcherBusy: true,
+            turnDoing: longText,
+            workers: workers,
+            chatToolDetail: longText
+        )
+        let snap = try XCTUnwrap(LiveActivitySnapshot.derive(from: input, previous: nil, now: baseNow))
+        let data = try JSONEncoder().encode(snap)
+        XCTAssertEqual(snap.items.count, LiveActivitySnapshot.maxItems)
+        XCTAssertEqual(snap.extraCount, 4)
+        XCTAssertLessThan(data.count, 2048)
     }
 }

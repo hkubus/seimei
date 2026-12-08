@@ -29,6 +29,21 @@ public enum LiveActivityRoute: String, Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Compact per-task row shown in the expanded Dynamic Island and Lock Screen banner.
+public struct LiveActivityTaskItem: Identifiable, Equatable, Hashable, Codable, Sendable {
+    public let id: String
+    public let name: String
+    public let detail: String
+    public let phase: LiveActivityPhase
+
+    public init(id: String, name: String, detail: String = "", phase: LiveActivityPhase) {
+        self.id = id
+        self.name = name
+        self.detail = detail
+        self.phase = phase
+    }
+}
+
 /// Compact summary of one unsettled approval, question, or secret card.
 public struct PendingApprovalInfo: Equatable, Hashable, Sendable {
     public let aid: String
@@ -87,6 +102,7 @@ public struct LiveActivityInput: Equatable, Sendable {
     public let threads: [ThreadInfo]
     public let pendingApprovals: [PendingApprovalInfo]
     public let pendingApprovalCount: Int
+    public let chatToolDetail: String
 
     public init(
         brand: String = Brand.defaultName,
@@ -98,7 +114,8 @@ public struct LiveActivityInput: Equatable, Sendable {
         sessions: [SessionInfo] = [],
         threads: [ThreadInfo] = [],
         pendingApprovals: [PendingApprovalInfo] = [],
-        pendingApprovalCount: Int = 0
+        pendingApprovalCount: Int = 0,
+        chatToolDetail: String = ""
     ) {
         self.brand = Brand.normalize(brand)
         self.dispatcherBusy = dispatcherBusy
@@ -110,6 +127,33 @@ public struct LiveActivityInput: Equatable, Sendable {
         self.threads = threads
         self.pendingApprovals = pendingApprovals
         self.pendingApprovalCount = max(0, pendingApprovalCount)
+        self.chatToolDetail = chatToolDetail
+    }
+
+    /// Extracts the most specific live action from the active chat turn's activity steps.
+    public static func extractChatDetail(from items: [ChatItem]) -> String {
+        outer: for item in items.reversed() {
+            switch item {
+            case .activity(_, let steps):
+                for step in steps.reversed() {
+                    if case .tool(let call) = step, call.running {
+                        let formatted = liveToolDetail(name: call.name, summary: call.summary, command: call.command)
+                        if !formatted.isEmpty { return formatted }
+                    }
+                }
+            case .msg:
+                break outer
+            default:
+                continue
+            }
+        }
+
+        if let last = items.last, case .activity(_, let steps) = last {
+            if let lastStep = steps.last, case .thought = lastStep {
+                return "Thinking"
+            }
+        }
+        return ""
     }
 
     /// Parses an `api/history` response so background refresh and live SSE share one reducer.
@@ -144,6 +188,7 @@ public struct LiveActivityInput: Equatable, Sendable {
             }
         }
         let approvals = PendingApprovalInfo.fromChatItems(log.items, brand: brand)
+        let chatToolDetail = extractChatDetail(from: log.items)
 
         return LiveActivityInput(
             brand: brand,
@@ -155,13 +200,16 @@ public struct LiveActivityInput: Equatable, Sendable {
             sessions: sessions,
             threads: threads,
             pendingApprovals: approvals,
-            pendingApprovalCount: log.waitingApprovals
+            pendingApprovalCount: log.waitingApprovals,
+            chatToolDetail: chatToolDetail
         )
     }
 }
 
 /// Pure, Codable state rendered by the Dynamic Island and Lock Screen Live Activity.
 public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
+    public static let maxItems = 3
+
     public let title: String
     public let detail: String
     public let runningCount: Int
@@ -170,9 +218,12 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
     public let startedAt: Date
     public let phase: LiveActivityPhase
     public let route: LiveActivityRoute
+    public let items: [LiveActivityTaskItem]
+    public let extraCount: Int
 
     public var routeURL: String { route.rawValue }
     public var isActive: Bool { phase != .done }
+    public var totalItemCount: Int { items.count + extraCount }
 
     public init(
         title: String,
@@ -182,7 +233,9 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         approvalCount: Int = 0,
         startedAt: Date,
         phase: LiveActivityPhase,
-        route: LiveActivityRoute
+        route: LiveActivityRoute,
+        items: [LiveActivityTaskItem] = [],
+        extraCount: Int = 0
     ) {
         self.title = title
         self.detail = detail
@@ -192,6 +245,27 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         self.startedAt = startedAt
         self.phase = phase
         self.route = route
+        self.items = items
+        self.extraCount = max(0, extraCount)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case title, detail, runningCount, needsApproval, approvalCount
+        case startedAt, phase, route, items, extraCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.detail = try c.decode(String.self, forKey: .detail)
+        self.runningCount = try c.decode(Int.self, forKey: .runningCount)
+        self.needsApproval = try c.decode(Bool.self, forKey: .needsApproval)
+        self.approvalCount = try c.decodeIfPresent(Int.self, forKey: .approvalCount) ?? 0
+        self.startedAt = try c.decode(Date.self, forKey: .startedAt)
+        self.phase = try c.decode(LiveActivityPhase.self, forKey: .phase)
+        self.route = try c.decode(LiveActivityRoute.self, forKey: .route)
+        self.items = try c.decodeIfPresent([LiveActivityTaskItem].self, forKey: .items) ?? []
+        self.extraCount = max(0, try c.decodeIfPresent(Int.self, forKey: .extraCount) ?? 0)
     }
 
     /// Derives the next Live Activity snapshot, returning `nil` when already idle and `.done` on idle transition.
@@ -235,6 +309,20 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
             now: now
         )
 
+        let dispatcherDetail = resolveDispatcherDetail(input)
+        let allItems = buildTaskItems(
+            input: input,
+            dispatcherDetail: dispatcherDetail,
+            chatApprovalCount: chatApprovalCount,
+            askingWorkers: askingWorkers,
+            askingSessions: askingSessions,
+            runningWorkers: runningWorkers,
+            runningSessions: runningSessions,
+            runningThreads: runningThreads
+        )
+        let visibleItems = Array(allItems.prefix(maxItems))
+        let extraCount = max(0, allItems.count - visibleItems.count)
+
         // Priority 1: waiting approvals, questions, secrets, or asking agents.
         if needsApproval {
             if chatApprovalCount > 0 {
@@ -270,7 +358,9 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                     approvalCount: totalApprovals,
                     startedAt: startedAt,
                     phase: .waiting,
-                    route: .chat
+                    route: .chat,
+                    items: visibleItems,
+                    extraCount: extraCount
                 )
             }
 
@@ -287,7 +377,7 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                 detail = cleanLiveLine(body, limit: 80)
             } else if let session = askingSessions.first {
                 title = cleanLiveLine("\(session.name) needs input", limit: 64)
-                let body = !session.waitingFor.isEmpty ? "Waiting for \(session.waitingFor)" : "Tap to respond"
+                let body = askingSessionDetail(session, fallback: "Tap to respond")
                 detail = cleanLiveLine(body, limit: 80)
             } else {
                 title = "Input needed"
@@ -301,32 +391,35 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                 approvalCount: totalApprovals,
                 startedAt: startedAt,
                 phase: .waiting,
-                route: .agents
+                route: .agents,
+                items: visibleItems,
+                extraCount: extraCount
             )
         }
 
         // Priority 2: active main turn, workers, sessions, or side threads.
         if runningCount > 0 {
-            let cleanDoing = cleanLiveLine(input.turnDoing, limit: 80)
             if dispatcherActive {
                 if agentRunningCount == 0 && runningThreads.isEmpty {
-                    let title = input.brand
-                    let detail = !cleanDoing.isEmpty ? cleanDoing : (input.quickBusy > 0 && !input.dispatcherBusy ? "Quick reply\u{2026}" : "Working\u{2026}")
                     return LiveActivitySnapshot(
-                        title: title,
-                        detail: detail,
+                        title: input.brand,
+                        detail: dispatcherDetail,
                         runningCount: runningCount,
                         needsApproval: false,
                         approvalCount: 0,
                         startedAt: startedAt,
                         phase: .running,
-                        route: .chat
+                        route: .chat,
+                        items: visibleItems,
+                        extraCount: extraCount
                     )
                 }
                 let title = "\(runningCount) tasks running"
                 let detail: String
-                if !cleanDoing.isEmpty {
-                    detail = cleanDoing
+                if !cleanLiveLine(input.chatToolDetail, limit: 80).isEmpty {
+                    detail = cleanLiveLine(input.chatToolDetail, limit: 80)
+                } else if !cleanLiveLine(input.turnDoing, limit: 80).isEmpty {
+                    detail = cleanLiveLine(input.turnDoing, limit: 80)
                 } else {
                     let names = runningWorkers.map(\.name) + runningSessions.map(\.name) + runningThreads.map(\.name)
                     detail = summarizeNames(names)
@@ -339,57 +432,55 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                     approvalCount: 0,
                     startedAt: startedAt,
                     phase: .running,
-                    route: .chat
+                    route: .chat,
+                    items: visibleItems,
+                    extraCount: extraCount
                 )
             }
 
             if agentRunningCount == 1 && runningThreads.isEmpty {
                 if let worker = runningWorkers.first {
-                    let body = firstNonEmpty([worker.doing, worker.task, worker.project, "Running\u{2026}"])
                     return LiveActivitySnapshot(
                         title: cleanLiveLine(worker.name, limit: 64),
-                        detail: cleanLiveLine(body, limit: 80),
+                        detail: cleanLiveLine(runningWorkerDetail(worker), limit: 80),
                         runningCount: 1,
                         needsApproval: false,
                         approvalCount: 0,
                         startedAt: startedAt,
                         phase: .running,
-                        route: .agents
+                        route: .agents,
+                        items: visibleItems,
+                        extraCount: extraCount
                     )
                 }
                 if let session = runningSessions.first {
-                    let sub: String
-                    if !session.project.isEmpty && session.project != session.name {
-                        sub = session.project
-                    } else if session.via == "t3code" {
-                        sub = "T3 Code"
-                    } else {
-                        sub = "Running\u{2026}"
-                    }
                     return LiveActivitySnapshot(
                         title: cleanLiveLine(session.name, limit: 64),
-                        detail: cleanLiveLine(sub, limit: 80),
+                        detail: cleanLiveLine(runningSessionDetail(session), limit: 80),
                         runningCount: 1,
                         needsApproval: false,
                         approvalCount: 0,
                         startedAt: startedAt,
                         phase: .running,
-                        route: .agents
+                        route: .agents,
+                        items: visibleItems,
+                        extraCount: extraCount
                     )
                 }
             }
 
             if agentRunningCount == 0 && runningThreads.count == 1, let thread = runningThreads.first {
-                let body = !thread.doing.isEmpty ? thread.doing : "Working\u{2026}"
                 return LiveActivitySnapshot(
                     title: cleanLiveLine(thread.name, limit: 64),
-                    detail: cleanLiveLine(body, limit: 80),
+                    detail: cleanLiveLine(runningThreadDetail(thread), limit: 80),
                     runningCount: 1,
                     needsApproval: false,
                     approvalCount: 0,
                     startedAt: startedAt,
                     phase: .running,
-                    route: .chat
+                    route: .chat,
+                    items: visibleItems,
+                    extraCount: extraCount
                 )
             }
 
@@ -404,7 +495,9 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                 approvalCount: 0,
                 startedAt: startedAt,
                 phase: .running,
-                route: route
+                route: route,
+                items: visibleItems,
+                extraCount: extraCount
             )
         }
 
@@ -419,8 +512,158 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
             approvalCount: 0,
             startedAt: activePrevious.startedAt,
             phase: .done,
-            route: activePrevious.route
+            route: activePrevious.route,
+            items: [],
+            extraCount: 0
         )
+    }
+
+    private static func resolveDispatcherDetail(_ input: LiveActivityInput) -> String {
+        let specific = cleanLiveLine(input.chatToolDetail, limit: 80)
+        if !specific.isEmpty { return specific }
+        let doing = cleanLiveLine(input.turnDoing, limit: 80)
+        if !doing.isEmpty { return doing }
+        if input.quickBusy > 0 && !input.dispatcherBusy {
+            return input.quickBusy > 1 ? "\(input.quickBusy) quick replies" : "Quick reply\u{2026}"
+        }
+        return "Working\u{2026}"
+    }
+
+    private static func buildTaskItems(
+        input: LiveActivityInput,
+        dispatcherDetail: String,
+        chatApprovalCount: Int,
+        askingWorkers: [WorkerInfo],
+        askingSessions: [SessionInfo],
+        runningWorkers: [WorkerInfo],
+        runningSessions: [SessionInfo],
+        runningThreads: [ThreadInfo]
+    ) -> [LiveActivityTaskItem] {
+        var out: [LiveActivityTaskItem] = []
+
+        for (idx, card) in input.pendingApprovals.enumerated() {
+            let itemId = card.aid.isEmpty ? "approval:\(idx)" : "approval:\(cleanLiveLine(card.aid, limit: 16))"
+            let name = cleanLiveLine(card.title.isEmpty ? "Approval needed" : card.title, limit: 36)
+            let detail = cleanLiveLine(card.detail.isEmpty ? "Waiting for OK" : card.detail, limit: 48)
+            out.append(LiveActivityTaskItem(id: itemId, name: name, detail: detail, phase: .waiting))
+        }
+        if chatApprovalCount > input.pendingApprovals.count {
+            let missing = chatApprovalCount - input.pendingApprovals.count
+            for idx in 0..<missing {
+                out.append(LiveActivityTaskItem(
+                    id: "approval:extra:\(idx)",
+                    name: "Approval needed",
+                    detail: "Waiting for OK",
+                    phase: .waiting
+                ))
+            }
+        }
+
+        for worker in askingWorkers {
+            let detail = firstNonEmpty([worker.question, worker.doing, "Waiting for reply"])
+            out.append(LiveActivityTaskItem(
+                id: "worker:\(cleanLiveLine(worker.id, limit: 16))",
+                name: cleanLiveLine(worker.name, limit: 36),
+                detail: cleanLiveLine(detail, limit: 48),
+                phase: .waiting
+            ))
+        }
+
+        for session in askingSessions {
+            let detail = askingSessionDetail(session, fallback: "Waiting for OK")
+            out.append(LiveActivityTaskItem(
+                id: "session:\(session.pid)",
+                name: cleanLiveLine(session.name, limit: 36),
+                detail: cleanLiveLine(detail, limit: 48),
+                phase: .waiting
+            ))
+        }
+
+        if input.dispatcherBusy {
+            out.append(LiveActivityTaskItem(
+                id: "chat:main",
+                name: cleanLiveLine(input.brand, limit: 36),
+                detail: cleanLiveLine(dispatcherDetail, limit: 48),
+                phase: .running
+            ))
+        }
+
+        if input.quickBusy > 0 {
+            let quickName = input.dispatcherBusy ? "Quick reply" : cleanLiveLine(input.brand, limit: 36)
+            let quickDetail = input.quickBusy > 1 ? "\(input.quickBusy) quick replies" : "Quick reply\u{2026}"
+            out.append(LiveActivityTaskItem(
+                id: "chat:quick",
+                name: quickName,
+                detail: quickDetail,
+                phase: .running
+            ))
+        }
+
+        for worker in runningWorkers {
+            out.append(LiveActivityTaskItem(
+                id: "worker:\(cleanLiveLine(worker.id, limit: 16))",
+                name: cleanLiveLine(worker.name, limit: 36),
+                detail: cleanLiveLine(runningWorkerDetail(worker), limit: 48),
+                phase: .running
+            ))
+        }
+
+        for session in runningSessions {
+            out.append(LiveActivityTaskItem(
+                id: "session:\(session.pid)",
+                name: cleanLiveLine(session.name, limit: 36),
+                detail: cleanLiveLine(runningSessionDetail(session), limit: 48),
+                phase: .running
+            ))
+        }
+
+        for thread in runningThreads {
+            out.append(LiveActivityTaskItem(
+                id: "thread:\(cleanLiveLine(thread.id, limit: 16))",
+                name: cleanLiveLine(thread.name, limit: 36),
+                detail: cleanLiveLine(runningThreadDetail(thread), limit: 48),
+                phase: .running
+            ))
+        }
+
+        return out
+    }
+
+    private static func askingSessionDetail(_ session: SessionInfo, fallback: String) -> String {
+        if !session.ask.isEmpty { return session.ask }
+        if !session.waitingFor.isEmpty { return "Waiting for \(session.waitingFor)" }
+        if !session.waitingText.isEmpty { return session.waitingText }
+        return fallback
+    }
+
+    private static func runningWorkerDetail(_ worker: WorkerInfo) -> String {
+        firstNonEmpty([worker.doing, worker.task, worker.project, shortModelName(worker.model), "Running\u{2026}"])
+    }
+
+    private static func runningSessionDetail(_ session: SessionInfo) -> String {
+        if !session.doing.isEmpty { return session.doing }
+        let project = (!session.project.isEmpty && session.project != session.name) ? session.project : ""
+        let model = shortModelName(session.model)
+        if !project.isEmpty && !model.isEmpty {
+            return "\(project) \u{00B7} \(model)"
+        }
+        if !project.isEmpty { return project }
+        if !model.isEmpty { return model }
+        if !session.line.isEmpty { return session.line }
+        if session.via == "t3code" || session.kind == "t3code" { return "T3 Code" }
+        return "Running\u{2026}"
+    }
+
+    private static func runningThreadDetail(_ thread: ThreadInfo) -> String {
+        firstNonEmpty([thread.doing, shortModelName(thread.model), "Working\u{2026}"])
+    }
+
+    private static func shortModelName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("claude-") {
+            return String(trimmed.dropFirst("claude-".count))
+        }
+        return trimmed
     }
 
     private static func resolveStartedAt(
@@ -455,6 +698,66 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         let head = cleaned.prefix(2).joined(separator: ", ")
         return "\(head) +\(cleaned.count - 2)"
     }
+}
+
+/// Formats a live tool call into a specific, compact action string for the Live Activity.
+public func liveToolDetail(name: String, summary: String = "", command: String = "") -> String {
+    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedName.isEmpty else { return "" }
+
+    let rawArg = !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? summary : command
+    let cleanArg = cleanLiveLine(rawArg, limit: 56)
+    let arg = (cleanArg.hasPrefix("{") || cleanArg.hasPrefix("[")) ? "" : cleanArg
+
+    switch trimmedName {
+    case "Bash", "run_command":
+        return arg.isEmpty ? "Running a command" : "Running: \(arg)"
+    case "Read", "read_file", "view_file":
+        let file = shortPathLabel(arg)
+        return file.isEmpty ? "Reading a file" : "Reading \(file)"
+    case "Edit", "Write", "MultiEdit", "NotebookEdit", "edit_file", "write_file":
+        let file = shortPathLabel(arg)
+        return file.isEmpty ? "Editing a file" : "Editing \(file)"
+    case "Grep", "Glob", "grep_search", "find_by_name":
+        return arg.isEmpty ? "Searching files" : "Searching \(arg)"
+    case "WebSearch", "search_web":
+        return arg.isEmpty ? "Searching the web" : "Searching \(arg)"
+    case "WebFetch":
+        let target = shortURLLabel(arg)
+        return target.isEmpty ? "Opening a page" : "Opening \(target)"
+    case "Agent", "Task":
+        return arg.isEmpty ? "Running a subagent" : "Subagent: \(arg)"
+    case "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet":
+        return "Updating steps"
+    default:
+        let base = doingPhrase(trimmedName)
+        return arg.isEmpty ? base : "\(base): \(arg)"
+    }
+}
+
+private func shortPathLabel(_ raw: String) -> String {
+    guard !raw.isEmpty else { return "" }
+    if raw.contains("/") {
+        let base = URL(fileURLWithPath: raw).lastPathComponent
+        if !base.isEmpty && base != "/" {
+            return cleanLiveLine(base, limit: 40)
+        }
+    }
+    return cleanLiveLine(raw, limit: 40)
+}
+
+private func shortURLLabel(_ raw: String) -> String {
+    guard !raw.isEmpty else { return "" }
+    var s = raw
+    if s.hasPrefix("https://") {
+        s = String(s.dropFirst("https://".count))
+    } else if s.hasPrefix("http://") {
+        s = String(s.dropFirst("http://".count))
+    }
+    if s.hasPrefix("www.") {
+        s = String(s.dropFirst("www.".count))
+    }
+    return cleanLiveLine(s, limit: 44)
 }
 
 /// Collapses whitespace to one trimmed line and caps length to keep ActivityKit payloads small.

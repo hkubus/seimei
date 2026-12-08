@@ -266,7 +266,14 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
         self.cwd = cwd
         let proj = jsonStr(json, "project")
         self.project = !proj.isEmpty ? proj : (cwd.isEmpty ? "" : URL(fileURLWithPath: cwd).lastPathComponent)
-        self.task = jsonStr(json, "task")
+        let rawTask = jsonStr(json, "task")
+        if !rawTask.isEmpty {
+            self.task = rawTask
+        } else if let nowObj = json["now"] as? [String: Any] {
+            self.task = jsonStr(nowObj, "title")
+        } else {
+            self.task = ""
+        }
         self.summary = jsonStr(json, "summary")
         self.question = jsonStr(json, "question")
         self.doing = doingText(json["doing"])
@@ -314,7 +321,13 @@ public struct SessionInfo: Identifiable, Equatable, Hashable, Sendable {
     public let contextCap: String
     public let context: Int?
     public let waitingFor: String
+    public let waitingText: String
     public let question: Bool
+    public let ask: String
+    public let doing: String
+    public let model: String
+    public let line: String
+    public let kind: String
     public let reach: String?
     public let via: String?
     public let archived: Bool
@@ -345,14 +358,21 @@ public struct SessionInfo: Identifiable, Equatable, Hashable, Sendable {
         self.cwd = cwd
         let proj = jsonStr(json, "project")
         self.project = !proj.isEmpty ? proj : (cwd.isEmpty ? "" : URL(fileURLWithPath: cwd).lastPathComponent)
-        let upd = jsonDouble(json, "updated")
+        let rawUpd = jsonDouble(json, "updated")
+        let upd = rawUpd > 0 ? rawUpd : (jsonDouble(json, "active") > 0 ? jsonDouble(json, "active") : jsonDouble(json, "since"))
         self.updated = upd > 1e12 ? upd / 1000.0 : upd
         self.tokens = jsonInt64(json, "tokens")
         self.contextCap = jsonStr(json, "context_cap")
         self.context = jsonContextPercent(json)
         let wait = jsonStr(json, "waitingFor")
         self.waitingFor = wait.isEmpty ? jsonStr(json, "waiting_for") : wait
+        self.waitingText = jsonStr(json, "waiting_text")
         self.question = (json["question"] as? Bool) ?? !self.waitingFor.isEmpty
+        self.ask = jsonStr(json, "ask")
+        self.doing = doingText(json["doing"])
+        self.model = jsonStr(json, "model")
+        self.line = jsonStr(json, "line")
+        self.kind = jsonStr(json, "kind")
         let r = jsonStr(json, "reach")
         self.reach = r.isEmpty ? nil : r
         let v = jsonStr(json, "via")
@@ -2147,7 +2167,7 @@ public func jsonFileRef(_ obj: [String: Any], idOverride: String? = nil) -> File
     )
 }
 
-/// Readable activity text from a worker or side thread's `doing` payload.
+/// Readable activity text from a worker, session, or side thread's `doing` payload.
 public func doingText(_ value: Any?) -> String {
     if let s = value as? String {
         return s
@@ -2157,6 +2177,13 @@ public func doingText(_ value: Any?) -> String {
         if !summary.isEmpty { return summary }
         let text = jsonStr(obj, "text")
         if !text.isEmpty { return text }
+        let what = jsonStr(obj, "what")
+        let tool = jsonStr(obj, "tool")
+        if !tool.isEmpty {
+            let formatted = liveToolDetail(name: tool, summary: what)
+            if !formatted.isEmpty { return formatted }
+        }
+        if !what.isEmpty { return what }
         let name = jsonStr(obj, "name")
         if !name.isEmpty { return toolPhrase(name, count: 1) }
     }

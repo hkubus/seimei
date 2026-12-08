@@ -2253,7 +2253,8 @@ final class Model {
             sessions: sessions,
             threads: threads,
             pendingApprovals: PendingApprovalInfo.fromChatItems(chatItems, brand: brand),
-            pendingApprovalCount: waitingApprovals
+            pendingApprovalCount: waitingApprovals,
+            chatToolDetail: LiveActivityInput.extractChatDetail(from: chatItems)
         )
     }
 
