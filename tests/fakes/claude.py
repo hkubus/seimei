@@ -408,6 +408,9 @@ async def dispatcher(self: Fake, text: str, images: int):
         line = next(ln for ln in text.splitlines() if ln.startswith("!"))
         rest = line.split(" ", 1)[1].strip() if " " in line else "Watch ping ok."
         await self.say(rest)
+    elif t == "watchok":
+        await self.tool("Bash", {"command": "echo check-ok"}, "healthy")
+        await self.say("ok", 0.01)
     elif t == "multistep":
         self.think("Checking the first source.")
         await self.tool("Bash", {"command": "echo source1"}, "ok 1")

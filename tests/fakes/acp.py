@@ -159,6 +159,13 @@ def turn(sid: str, text: str, req_id: int) -> str:
     elif cmd == "!quicksteer":
         for part in ["st", "eer:", " redirect the active task"]:
             say(sid, part)
+    elif cmd == "!watchok":
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_wok", "title": "Run check", "kind": "execute",
+                     "status": "in_progress", "rawInput": {"command": "echo check-ok"}})
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_wok", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "healthy"}}]})
+        for part in ["o", "k"]:
+            say(sid, part)
     elif cmd == "!quickread":
         call = {"toolCallId": "call_qr", "title": "Read README", "kind": "read", "status": "pending",
                 "rawInput": {"file_path": "/tmp/README.md"}}

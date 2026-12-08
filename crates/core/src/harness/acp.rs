@@ -339,6 +339,10 @@ impl Harness for Session {
         self.is_agy.then_some(self.agy_context)
     }
 
+    fn has_pending_turn(&self) -> bool {
+        self.turn
+    }
+
     fn close(&mut self) -> Fut<'_, ()> {
         Box::pin(async move {
             self.client.close().await;

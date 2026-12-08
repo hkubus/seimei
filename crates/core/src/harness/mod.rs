@@ -115,6 +115,10 @@ pub trait Harness: Send {
     fn turn_context_used(&self) -> Option<i64> {
         None
     }
+    /// True when the harness already started a buffered follow-up turn right after `Ev::End`.
+    fn has_pending_turn(&self) -> bool {
+        false
+    }
     fn close(&mut self) -> Fut<'_, ()>;
 }
 

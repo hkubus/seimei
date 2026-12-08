@@ -93,7 +93,7 @@ fn asks(text: &str) -> bool {
 
 /// Whether a watch or autonomous turn's reply is a pure no-op acknowledgement that should stay out of chat.
 pub fn is_noop_watch_reply(text: &str) -> bool {
-    let t = text.trim().trim_end_matches(['.', '!']).trim();
+    let t = text.trim().trim_matches(['`', '"', '\'']).trim().trim_end_matches(['.', '!']).trim();
     t.is_empty()
         || t.eq_ignore_ascii_case("ok")
         || t.eq_ignore_ascii_case("okay")
@@ -104,6 +104,10 @@ pub fn is_noop_watch_reply(text: &str) -> bool {
 /// Whether a streaming prefix on an autonomous or watch turn could still finish as a no-op acknowledgement.
 fn could_be_noop_watch_reply(text: &str) -> bool {
     let t = text.trim();
+    if t.is_empty() || is_noop_watch_reply(t) {
+        return true;
+    }
+    let t = t.trim_start_matches(['`', '"', '\'']).trim_start();
     if t.is_empty() || is_noop_watch_reply(t) {
         return true;
     }
@@ -834,7 +838,7 @@ mod tests {
 
     #[test]
     fn noop_watch_reply_classification() {
-        for noop in ["", "   \n ", "ok", "OK", "Ok.", " ok! ", "okay", "Okay.", "noop", "NO-OP."] {
+        for noop in ["", "   \n ", "ok", "OK", "Ok.", " ok! ", "`ok`", "\"OK.\"", "okay", "Okay.", "noop", "NO-OP."] {
             assert!(super::is_noop_watch_reply(noop), "expected noop: {noop:?}");
         }
         for real in ["ok?", "all ok", "ok, build failed", "Build succeeded.", "2 alerts pending"] {
@@ -1198,6 +1202,375 @@ mod tests {
         let done = evs.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == json!(u1)).expect("turn_done");
         assert_eq!(done["final_id"], chat_replies[2]["id"]);
         assert_eq!(done["interim"], json!(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn watch_during_user_turn_waits_and_never_overwrites_user_reply() {
+        let (dir, events, mut t) = test_turns("");
+        let rule =
+            t.d.tools
+                .watches
+                .add(crate::watches::NewRule {
+                    trigger: "time".into(),
+                    target: "5m".into(),
+                    every: "5m".into(),
+                    note: "check gpu".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        let wid = rule["id"].as_str().unwrap().to_string();
+        let watches = t.d.tools.watches.clone();
+        let d = t.d.clone();
+
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+            h.sent
+        });
+
+        // 1. User turn runs, invokes a tool, and emits its real reply (before Ev::End).
+        let u1 = events.add(json!({"type": "user", "text": "take down GPU", "lane": "c"}))["id"].as_i64().unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver {
+                text: "take down GPU".into(),
+                images: vec![],
+                src: Some(super::Source::User(u1)),
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx
+            .send(super::Ev::Tool {
+                id: "u1_t1".into(),
+                name: "Bash".into(),
+                input: json!({"command": "stop-gpu"}),
+                agent: None,
+            })
+            .unwrap();
+        ev_tx.send(super::Ev::Result { id: "u1_t1".into(), text: "stopped".into(), error: false }).unwrap();
+        ev_tx.send(super::Ev::Reply("done, took down the GPU.".into())).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // 2. Recurring watch fires while user turn u1 is still open (before Ev::End).
+        let wtext = format!("watch {wid} fired: check gpu");
+        cmd_tx
+            .send(super::Cmd::Deliver {
+                text: format!("[seimei] {wtext}"),
+                images: vec![],
+                src: Some(super::Source::Event(
+                    super::why(&wtext),
+                    super::class(&wtext),
+                    crate::watches::watch_id(&wtext),
+                )),
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // Background watch stays out of the user queued counter while waiting.
+        assert_eq!(d.state()["queued"], json!(0));
+
+        // 3. User turn u1 finishes cleanly; only then does the watch turn start.
+        let mut live_sub = events.subscribe();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Drain u1's turn_done/state events before observing the watch turn's live stream.
+        while live_sub.try_recv().is_ok() {}
+
+        // 4. Watch turn runs its own tool call and streams "ok" chunk by chunk.
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx
+            .send(super::Ev::Tool {
+                id: "w_t1".into(),
+                name: "Bash".into(),
+                input: json!({"command": "check-gpu"}),
+                agent: None,
+            })
+            .unwrap();
+        ev_tx.send(super::Ev::Result { id: "w_t1".into(), text: "ok".into(), error: false }).unwrap();
+        ev_tx.send(super::Ev::Text("o".into())).unwrap();
+        ev_tx.send(super::Ev::Text("k".into())).unwrap();
+        ev_tx.send(super::Ev::Reply("ok".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        while let Ok(ev) = live_sub.try_recv() {
+            assert_ne!(ev["type"], json!("delta"), "quiet watch must not flash deltas: {ev:?}");
+            assert_ne!(ev["lane"], json!("c"), "quiet watch must not emit chat events: {ev:?}");
+        }
+
+        // 5. Second user turn where a watch fires mid-turn and emits a real alert: separate turns, no overwrite.
+        let u2 = events.add(json!({"type": "user", "text": "status?", "lane": "c"}))["id"].as_i64().unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "status?".into(), images: vec![], src: Some(super::Source::User(u2)) })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("All systems nominal.".into())).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        cmd_tx
+            .send(super::Cmd::Deliver {
+                text: format!("[seimei] {wtext}"),
+                images: vec![],
+                src: Some(super::Source::Event(
+                    super::why(&wtext),
+                    super::class(&wtext),
+                    crate::watches::watch_id(&wtext),
+                )),
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("GPU temp 95C!".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        let sent = handle.await.unwrap();
+
+        assert_eq!(sent.len(), 4, "user1, watch1, user2, watch2 should send as four separate turns: {sent:?}");
+        assert!(sent[0].contains("take down GPU") && sent[1].contains(&wid));
+        assert!(sent[2].contains("status?") && sent[3].contains(&wid));
+
+        let evs = events.after(0);
+        let u1_reply = evs
+            .iter()
+            .find(|e| e["type"] == "assistant" && e["text"] == "done, took down the GPU.")
+            .expect("u1 real reply preserved");
+        assert_eq!(u1_reply["turn_id"], json!(u1));
+        assert_eq!(u1_reply["re"], json!(u1));
+        assert!(
+            !evs.iter().any(|e| e.get("replaces") == Some(&u1_reply["id"])),
+            "watch must never replace u1's reply: {evs:?}"
+        );
+        let u1_done = evs.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == json!(u1)).expect("u1 turn_done");
+        assert_eq!(u1_done["final_id"], u1_reply["id"]);
+        assert_eq!(u1_done["tools"], json!(1));
+
+        let w_tool = evs.iter().find(|e| e["type"] == "tool" && e["tool_id"] == "w_t1").expect("watch tool logged");
+        assert_eq!(w_tool["lane"], json!("t"));
+        assert_eq!(w_tool["watch_id"], json!(wid));
+        assert!(w_tool["id"].as_i64().unwrap() > u1_done["id"].as_i64().unwrap());
+        assert!(w_tool.get("turn_id").is_none(), "watch tool must not inherit user turn_id: {w_tool}");
+
+        assert!(
+            !evs.iter().any(|e| e["type"] == "assistant" && e["text"] == "ok"),
+            "watch ok must never appear in events: {evs:?}"
+        );
+        assert!(watches.rules()[0]["last_checked"].as_f64().is_some(), "watch check time recorded");
+
+        let u2_reply =
+            evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "All systems nominal.").expect("u2 reply");
+        let w2_reply = evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "GPU temp 95C!").expect("w2 alert");
+        assert_eq!(w2_reply["watch_id"], json!(wid));
+        assert_ne!(w2_reply["turn_id"], json!(u2));
+        assert!(w2_reply.get("replaces").is_none(), "first visible watch alert must not replace u2: {w2_reply}");
+        assert!(
+            !evs.iter().any(|e| e.get("replaces") == Some(&u2_reply["id"])),
+            "watch alert must not replace u2's reply: {evs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standalone_watch_with_tools_and_streamed_or_single_shot_ok_is_silent() {
+        let (dir, events, mut t) = test_turns("");
+        let rule =
+            t.d.tools
+                .watches
+                .add(crate::watches::NewRule {
+                    trigger: "time".into(),
+                    target: "5m".into(),
+                    every: "5m".into(),
+                    note: "check queue".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        let wid = rule["id"].as_str().unwrap().to_string();
+        let watches = t.d.tools.watches.clone();
+
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+        });
+
+        let mut live_sub = events.subscribe();
+        let wtext = format!("watch {wid} fired: check queue");
+        let deliver_watch = |tx: &tokio::sync::mpsc::UnboundedSender<super::Cmd>| {
+            tx.send(super::Cmd::Deliver {
+                text: format!("[seimei] {wtext}"),
+                images: vec![],
+                src: Some(super::Source::Event(
+                    super::why(&wtext),
+                    super::class(&wtext),
+                    crate::watches::watch_id(&wtext),
+                )),
+            })
+            .unwrap();
+        };
+
+        // Case 1: N tool calls + thought + streamed chunk-by-chunk "o", "k", "." -> silent.
+        deliver_watch(&cmd_tx);
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Update("Checking service health.".into())).unwrap();
+        for i in 1..=2 {
+            ev_tx
+                .send(super::Ev::Tool {
+                    id: format!("s1_t{i}"),
+                    name: "Bash".into(),
+                    input: json!({"command": format!("check-{i}")}),
+                    agent: None,
+                })
+                .unwrap();
+            ev_tx.send(super::Ev::Result { id: format!("s1_t{i}"), text: "healthy".into(), error: false }).unwrap();
+        }
+        for chunk in ["o", "k", "."] {
+            ev_tx.send(super::Ev::Text(chunk.into())).unwrap();
+        }
+        ev_tx.send(super::Ev::Reply("ok.".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Case 2: Tool call + streamed quoted/backticked " `OK`\n" -> silent.
+        deliver_watch(&cmd_tx);
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx
+            .send(super::Ev::Tool {
+                id: "s2_t1".into(),
+                name: "Read".into(),
+                input: json!({"file_path": "/tmp/status"}),
+                agent: None,
+            })
+            .unwrap();
+        ev_tx.send(super::Ev::Result { id: "s2_t1".into(), text: "0".into(), error: false }).unwrap();
+        for chunk in [" ", "`", "O", "K", "`", "\n"] {
+            ev_tx.send(super::Ev::Text(chunk.into())).unwrap();
+        }
+        ev_tx.send(super::Ev::Reply(" `OK`\n".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Case 3: Single-shot interim reply followed directly by single-shot "ok" -> interim stays in trajectory, zero chat.
+        deliver_watch(&cmd_tx);
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("Inspecting state...".into())).unwrap();
+        ev_tx.send(super::Ev::Reply("ok".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Case 4: Tool call + streamed "c", "hat: ", "O", "K" -> silent, never promoted to chat.
+        deliver_watch(&cmd_tx);
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx
+            .send(super::Ev::Tool {
+                id: "s4_t1".into(),
+                name: "Bash".into(),
+                input: json!({"command": "true"}),
+                agent: None,
+            })
+            .unwrap();
+        ev_tx.send(super::Ev::Result { id: "s4_t1".into(), text: "ok".into(), error: false }).unwrap();
+        for chunk in ["c", "hat: ", "O", "K"] {
+            ev_tx.send(super::Ev::Text(chunk.into())).unwrap();
+        }
+        ev_tx.send(super::Ev::Reply("chat: OK".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        while let Ok(ev) = live_sub.try_recv() {
+            assert_ne!(ev["type"], json!("delta"), "quiet watch must never flash deltas: {ev:?}");
+            assert_ne!(ev["lane"], json!("c"), "quiet watch must never emit chat events: {ev:?}");
+        }
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        handle.await.unwrap();
+
+        let evs = events.after(0);
+        assert!(
+            !evs.iter().any(|e| e["lane"] == "c"),
+            "standalone quiet watch turns must emit zero chat-lane events: {evs:?}"
+        );
+        assert!(
+            !evs.iter().any(|e| e["type"] == "turn_done"),
+            "standalone quiet watch turns must emit zero turn_done events: {evs:?}"
+        );
+        assert!(
+            !evs.iter()
+                .any(|e| e["type"] == "assistant" && super::is_noop_watch_reply(e["text"].as_str().unwrap_or(""))),
+            "standalone quiet watch turns must emit zero ok assistant events: {evs:?}"
+        );
+        assert!(watches.rules()[0]["last_checked"].as_f64().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn offline_user_and_watch_deliver_in_isolated_turns_on_reconnect() {
+        let (dir, events, mut t) = test_turns("");
+        let u1 = events.add(json!({"type": "user", "text": "hello offline", "lane": "c"}))["id"].as_i64().unwrap();
+        let wtext = "watch w55555 fired: ping";
+
+        t.offline(super::Cmd::Deliver {
+            text: "hello offline".into(),
+            images: vec![],
+            src: Some(super::Source::User(u1)),
+        });
+        t.offline(super::Cmd::Deliver {
+            text: format!("[seimei] {wtext}"),
+            images: vec![],
+            src: Some(super::Source::Event(super::why(wtext), super::class(wtext), crate::watches::watch_id(wtext))),
+        });
+
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), None);
+        let handle = tokio::spawn(async move {
+            let _ = t.session(&mut h, &mut cmd_rx).await;
+            h.sent
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("Back online.".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("ok".into())).unwrap();
+        ev_tx.send(super::Ev::End(None)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        let _ = close_rx.await;
+        let sent = handle.await.unwrap();
+
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].contains("hello offline"));
+        assert!(sent[1].contains("watch w55555 fired"));
+        let evs = events.after(0);
+        let replies: Vec<_> = evs.iter().filter(|e| e["type"] == "assistant").collect();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["text"], json!("Back online."));
+        assert_eq!(replies[0]["re"], json!(u1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1984,7 +2357,7 @@ impl Dispatcher {
                 self.events.add(json!({"type": "system", "level": "error", "text": text}));
             }
             failures += 1;
-            self.events.set_turn(Map::new());
+            t.clear_turn();
             t.set(Some(false), Some(false));
             // Messages that come in meanwhile wait for the next session.
             let until = Instant::now() + delay;
@@ -2131,6 +2504,8 @@ struct Turns {
     after_compact: Vec<Deferred>,
     /// Queued user messages held until the running turn settles, then executed one turn at a time.
     queued: Vec<Deferred>,
+    /// Background watches and system events held until the active turn finishes so they never fold into it.
+    queued_events: Vec<Deferred>,
     /// Notes for the next message, each "\0key\0text" or plain.
     notes: Vec<String>,
     notes_due: Option<Instant>,
@@ -2221,6 +2596,7 @@ impl Turns {
             pending: vec![],
             after_compact: vec![],
             queued: vec![],
+            queued_events: vec![],
             notes: vec![],
             notes_due: None,
             idle_due: None,
@@ -2442,6 +2818,38 @@ impl Turns {
         Ok(false)
     }
 
+    /// Pops and sends the next queued background watch or system event as its own isolated turn.
+    fn pop_queued_event(&mut self, h: &mut dyn Harness) -> Result<bool, String> {
+        if self.queued_events.is_empty() {
+            return Ok(false);
+        }
+        let next = self.queued_events.remove(0);
+        if let Some(c) = self.deliver(next.text, next.images, next.src) {
+            send_or_requeue(&mut self.pending, c, h)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Resets per-turn state after a turn ends, is cancelled offline, or drops with its session.
+    fn clear_turn(&mut self) {
+        self.stopping = false;
+        self.class = Class::Noise;
+        self.turn_kind = TurnKind::None;
+        self.event_turn_started = None;
+        self.head = None;
+        self.in_text = false;
+        self.block_lane = None;
+        self.held = None;
+        self.own = None;
+        self.events.set_turn(Map::new());
+    }
+
+    /// Whether the active turn is a watch or autonomous event turn whose quiet ack ("ok" or empty) stays silent.
+    fn is_quiet_turn(&self) -> bool {
+        self.turn_kind != TurnKind::User && !self.events.turn().contains_key("re")
+    }
+
     /// Ensures `turn_meta` is initialized when an event turn was promoted to the chat lane.
     fn ensure_chat_meta(&mut self, ev: &Value) -> Option<&mut TurnMeta> {
         if ev["lane"] != "c" {
@@ -2487,12 +2895,17 @@ impl Turns {
         if let Err(e) = flush_pending(&mut self.pending, h) {
             return e;
         }
-        if !self.busy
-            && !self.compacting
-            && !self.queued.is_empty()
-            && let Err(e) = self.pop_queued(h)
-        {
-            return e;
+        if !self.busy && !self.compacting && self.handoff.is_none() {
+            let started = if !self.queued.is_empty() {
+                self.pop_queued(h)
+            } else if !self.queued_events.is_empty() {
+                self.pop_queued_event(h)
+            } else {
+                Ok(false)
+            };
+            if let Err(e) = started {
+                return e;
+            }
         }
         loop {
             let notes_due = self.notes_due;
@@ -2503,6 +2916,7 @@ impl Turns {
                         self.pending.clear();
                         self.after_compact.clear();
                         self.queued.clear();
+                        self.queued_events.clear();
                         self.sync_queued(true);
                         if self.connected && self.busy {
                             self.stopping = true;
@@ -2512,8 +2926,7 @@ impl Turns {
                             }
                         } else if self.busy {
                             self.inputs.clear();
-                            self.stopping = false;
-                            self.events.set_turn(Map::new());
+                            self.clear_turn();
                             self.set(None, Some(false));
                         }
                     }
@@ -2525,6 +2938,12 @@ impl Turns {
                     Some(Cmd::Close(done)) => {
                         self.closing = Some(done);
                         return "seimei is shutting down".into();
+                    }
+                    // Never inject a background watch or system event into an in-flight turn, compaction, or handoff.
+                    Some(Cmd::Deliver { text, images, src: Some(src @ Source::Event(..)) })
+                        if self.busy || self.compacting || self.handoff.is_some() =>
+                    {
+                        self.queued_events.push(Deferred { text, images, src: Some(src) });
                     }
                     Some(Cmd::Deliver { text, images, src }) if self.compacting => {
                         self.after_compact.push(Deferred { text, images, src });
@@ -2563,6 +2982,10 @@ impl Turns {
                                     (self.d.cfg.compact_window > 0 && used >= self.d.cfg.compact_window)
                                         .then_some(used);
                             }
+                            // A non-steerable harness may have already started a waiting mid-turn user message right after Ev::End.
+                            if h.has_pending_turn() {
+                                continue;
+                            }
                             if let Some(tx) = self.handoff_later.take()
                                 && let Err(e) = self.ask_handoff(tx, h)
                             {
@@ -2584,13 +3007,25 @@ impl Turns {
                                     Err(e) => return e,
                                 }
                             }
+                            if !started_next
+                                && !self.queued_events.is_empty()
+                                && self.handoff.is_none()
+                                && !self.compacting
+                            {
+                                match self.pop_queued_event(h) {
+                                    Ok(sent) => started_next = sent,
+                                    Err(e) => return e,
+                                }
+                            }
                             if !started_next && !was_compacting {
                                 self.idle_due = Some(Instant::now() + IDLE_COMPACT);
                             }
                         }
                     },
                 },
-                _ = sleep_until(notes_due.unwrap_or_else(crate::util::far)), if notes_due.is_some() && !self.compacting => {
+                _ = sleep_until(notes_due.unwrap_or_else(crate::util::far)),
+                    if notes_due.is_some() && !self.busy && !self.compacting && self.handoff.is_none() =>
+                {
                     // Notes waited HOLD with no turn to ride on: they go now, as a turn of their own.
                     self.notes_due = None;
                     if !self.notes.is_empty() {
@@ -2618,14 +3053,19 @@ impl Turns {
                 self.pending.clear();
                 self.after_compact.clear();
                 self.queued.clear();
+                self.queued_events.clear();
                 self.sync_queued(true);
                 self.inputs.clear();
-                self.stopping = false;
                 if self.busy {
                     self.events.add(json!({"type": "system", "text": "Stopped", "lane": "c"}));
-                    self.events.set_turn(Map::new());
+                    self.clear_turn();
                     self.set(None, Some(false));
+                } else {
+                    self.clear_turn();
                 }
+            }
+            Cmd::Deliver { text, images, src: Some(src @ Source::Event(..)) } => {
+                self.queued_events.push(Deferred { text, images, src: Some(src) });
             }
             Cmd::Queue { text, images, src } => {
                 self.queued.push(Deferred { text, images, src });
@@ -2819,6 +3259,7 @@ impl Turns {
             || !self.pending.is_empty()
             || !self.after_compact.is_empty()
             || !self.queued.is_empty()
+            || !self.queued_events.is_empty()
             || !self.notes.is_empty()
         {
             return;
@@ -2954,8 +3395,7 @@ impl Turns {
             h.push_str(&text);
             let Some(got) = head(h, false) else { return };
             // Hold a short potential no-op on a watch or autonomous turn until it proves substantive.
-            let autonomous = self.turn_kind != TurnKind::User && !self.events.turn().contains_key("re");
-            if autonomous && could_be_noop_watch_reply(&got.2) {
+            if self.is_quiet_turn() && could_be_noop_watch_reply(&got.2) {
                 return;
             }
             text = self.release(got);
@@ -2968,8 +3408,7 @@ impl Turns {
         self.in_text = false;
         let Some(h) = self.head.take().filter(|h| !h.is_empty()) else { return };
         let got = head(&h, true).expect("a final head");
-        let autonomous = self.turn_kind != TurnKind::User && !self.events.turn().contains_key("re");
-        if autonomous && is_noop_watch_reply(&got.2) {
+        if self.is_quiet_turn() && is_noop_watch_reply(&got.2) {
             self.block_lane = None;
             return;
         }
@@ -2983,8 +3422,10 @@ impl Turns {
         let turn = self.events.turn();
         let text = text.trim().to_string();
         // A pure no-op reply on a watch or autonomous turn ("ok" or empty) stays silent instead of bumping chat or unread.
-        let autonomous = self.turn_kind != TurnKind::User && !turn.contains_key("re");
-        if autonomous && is_noop_watch_reply(&text) {
+        if self.is_quiet_turn() && is_noop_watch_reply(&text) {
+            if !text.is_empty() {
+                self.route_held(false);
+            }
             self.block_lane = None;
             return;
         }
@@ -3068,7 +3509,11 @@ impl Turns {
             self.pending.clear();
             self.after_compact.clear();
             self.queued.clear();
+            self.queued_events.clear();
             self.sync_queued(false);
+            self.inputs.clear();
+        } else if is_failed && self.events.turn().is_empty() {
+            // A turn that failed before its first step leaves its own source unused; drop it so it cannot poison the next turn.
             self.inputs.clear();
         }
         let meta = self.turn_meta.take();
@@ -3087,11 +3532,7 @@ impl Turns {
                 self.events.add(json!({"type": "system", "level": "error", "text": text, "lane": lane}));
             }
         }
-        self.stopping = false;
-        self.class = Class::Noise;
-        self.turn_kind = TurnKind::None;
-        self.event_turn_started = None;
-        self.events.set_turn(Map::new());
+        self.clear_turn();
         self.set(None, Some(false));
         After::Idle { failed: is_failed }
     }
@@ -3113,6 +3554,7 @@ impl Turns {
             }
         }
         if let Some(id) = user {
+            self.route_held(false);
             let mut carried_tools = 0usize;
             let mut carried_thoughts = 0usize;
             let mut carried_started = None;
@@ -3124,7 +3566,9 @@ impl Turns {
                 if !old.replies.is_empty() {
                     // Pre-steer work already produced a reply: compact it cleanly onto that reply.
                     self.emit_turn_done(old);
-                } else if old.tools > 0 || old.thoughts > 0 || !old.merged_turn_ids.is_empty() {
+                } else if old.watch_id.is_none()
+                    && (old.tools > 0 || old.thoughts > 0 || !old.merged_turn_ids.is_empty())
+                {
                     // Pre-steer work had only tools/thoughts: fold its turn_id into the steered turn's trace.
                     carried_tools = old.tools;
                     carried_thoughts = old.thoughts;

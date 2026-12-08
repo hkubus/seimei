@@ -481,6 +481,64 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
     assert_eq!(p2_done["watch_id"], json!("w9a8b7"));
     assert_eq!(p2_done["replaces"], p1["id"]);
 
+    // Watch firing while a user turn is running waits until turn_done, never overwrites the user's reply, and suppresses "ok".
+    let from5 = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            after(&srv, from5).iter().any(|e| e["type"] == "assistant" && e["text"] == "Halfway through the long task.")
+        })
+        .await
+    );
+    srv.dispatcher.wake("watch w675eb fired: check gpu\n!watchok");
+    assert!(
+        until(15, || {
+            let evs = after(&srv, from5);
+            !srv.dispatcher.busy()
+                && evs.iter().any(|e| e["type"] == "tool_result" && e["text"] == "healthy")
+                && evs.iter().any(|e| e["type"] == "turn_done")
+        })
+        .await,
+        "{:?}",
+        after(&srv, from5)
+    );
+    let evs5 = after(&srv, from5);
+    let slow_u = evs5.iter().find(|e| e["type"] == "user" && e["text"] == "!slowtask").unwrap();
+    let slow_final = evs5.iter().find(|e| e["type"] == "assistant" && e["text"] == "Long task finished.").unwrap();
+    let slow_done = evs5.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == slow_u["id"]).unwrap();
+    assert_eq!(slow_done["final_id"], slow_final["id"]);
+    assert!(
+        !evs5.iter().any(|e| e.get("replaces") == Some(&slow_final["id"])),
+        "watch must not replace user reply: {evs5:?}"
+    );
+    assert!(!evs5.iter().any(|e| e["type"] == "assistant" && e["text"] == "ok"), "watch ok leaked: {evs5:?}");
+    let w_tool = evs5.iter().find(|e| e["type"] == "tool" && e["summary"] == "echo check-ok").unwrap();
+    assert_eq!(w_tool["lane"], json!("t"));
+    assert_eq!(w_tool["watch_id"], json!("w675eb"));
+    assert!(w_tool["id"].as_i64().unwrap() > slow_done["id"].as_i64().unwrap());
+
+    // Standalone watch turn running a tool and replying "ok" stays completely silent in chat.
+    let from6 = srv.events.last_id();
+    let mut sub6 = srv.events.subscribe();
+    srv.dispatcher.wake("watch w675eb fired: check gpu\n!watchok");
+    assert!(
+        until(10, || {
+            let evs = after(&srv, from6);
+            !srv.dispatcher.busy() && evs.iter().any(|e| e["type"] == "tool_result" && e["text"] == "healthy")
+        })
+        .await,
+        "{:?}",
+        after(&srv, from6)
+    );
+    while let Ok(ev) = sub6.try_recv() {
+        assert_ne!(ev["type"], json!("delta"), "quiet watch must not flash deltas: {ev:?}");
+        assert_ne!(ev["lane"], json!("c"), "quiet watch must not emit chat events: {ev:?}");
+    }
+    let evs6 = after(&srv, from6);
+    assert!(!evs6.iter().any(|e| e["type"] == "assistant"), "standalone watch ok leaked: {evs6:?}");
+    assert!(!evs6.iter().any(|e| e["type"] == "turn_done"), "standalone watch ok emitted turn_done: {evs6:?}");
+    assert!(!evs6.iter().any(|e| e["lane"] == "c"), "standalone watch ok touched chat lane: {evs6:?}");
+
     disp.abort();
     http.abort();
 }
@@ -655,6 +713,110 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     );
 
     // Give spawned session/close a moment before tearing down the runtime.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    disp.abort();
+    http.abort();
+}
+
+#[test]
+fn watch_isolation_and_quiet_ok_on_steerable_acp() {
+    let base = std::env::temp_dir().join(format!("seimei-watch-steerable-acp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
+    for d in [&state, &work, &fake, &base.join("agent"), &base.join("cfg/seimei"), &base.join("run")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mut env = crate::env::Env::lock();
+    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
+    env.set("XDG_CONFIG_HOME", base.join("cfg"));
+    env.set("XDG_RUNTIME_DIR", base.join("run"));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(run_steerable_acp_watch(state, work.canonicalize().unwrap(), fake));
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+async fn run_steerable_acp_watch(state: PathBuf, work: PathBuf, fake: PathBuf) {
+    let (srv, _port, http) = start_app(&state, &work, "harness = \"acp:steer\"").await;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let agent = Agent {
+        command: root.join("tests/fakes/acp.py").display().to_string(),
+        args: vec![],
+        env: vec![
+            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
+            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
+            ("FAKE_ACP_STEER".into(), "1".into()),
+        ],
+        protocol: "acp".into(),
+        ..Agent::default()
+    };
+    srv.pool.agents.set(BTreeMap::from([("steer".to_string(), agent)])).unwrap();
+    let disp = tokio::spawn(srv.dispatcher.clone().run());
+
+    // 1. Recurring watch firing mid-turn on a steerable ACP agent waits for the user turn to finish.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            srv.dispatcher.busy()
+                && after(&srv, from).iter().any(|e| e["type"] == "tool_result" && e["tool_id"] == "call_st1")
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    srv.dispatcher.wake("watch w675eb fired: check gpu\n!watchok");
+    assert!(
+        until(15, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy()
+                && evs.iter().any(|e| e["type"] == "tool_result" && e["tool_id"] == "call_wok")
+                && evs.iter().any(|e| e["type"] == "turn_done")
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    let evs = after(&srv, from);
+    let slow_u = evs.iter().find(|e| e["type"] == "user" && e["text"] == "!slowtask").unwrap();
+    let slow_final = evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "Slow task complete.").unwrap();
+    let slow_done = evs.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == slow_u["id"]).unwrap();
+    assert_eq!(slow_done["final_id"], slow_final["id"]);
+    assert!(
+        !evs.iter().any(|e| e.get("replaces") == Some(&slow_final["id"])),
+        "watch must never overwrite user reply on steerable ACP: {evs:?}"
+    );
+    assert!(
+        !evs.iter().any(|e| e["type"] == "assistant" && e["text"] == "ok"),
+        "watch ok must never appear in chat on steerable ACP: {evs:?}"
+    );
+    let w_tool = evs.iter().find(|e| e["type"] == "tool" && e["tool_id"] == "call_wok").unwrap();
+    assert_eq!(w_tool["lane"], json!("t"));
+    assert_eq!(w_tool["watch_id"], json!("w675eb"));
+    assert!(w_tool["id"].as_i64().unwrap() > slow_done["id"].as_i64().unwrap());
+
+    // 2. Standalone watch turn on steerable ACP streaming "o", "k" after a tool call emits zero chat events or deltas.
+    let from2 = srv.events.last_id();
+    let mut sub2 = srv.events.subscribe();
+    srv.dispatcher.wake("watch w675eb fired: check gpu\n!watchok");
+    assert!(
+        until(10, || {
+            let evs = after(&srv, from2);
+            !srv.dispatcher.busy() && evs.iter().any(|e| e["type"] == "tool_result" && e["tool_id"] == "call_wok")
+        })
+        .await,
+        "{:?}",
+        after(&srv, from2)
+    );
+    while let Ok(ev) = sub2.try_recv() {
+        assert_ne!(ev["type"], json!("delta"), "quiet ACP watch must not flash deltas: {ev:?}");
+        assert_ne!(ev["lane"], json!("c"), "quiet ACP watch must not emit chat events: {ev:?}");
+    }
+    let evs2 = after(&srv, from2);
+    assert!(!evs2.iter().any(|e| e["type"] == "assistant"), "standalone ACP watch ok leaked: {evs2:?}");
+    assert!(!evs2.iter().any(|e| e["type"] == "turn_done"), "standalone ACP watch emitted turn_done: {evs2:?}");
+    assert!(!evs2.iter().any(|e| e["lane"] == "c"), "standalone ACP watch touched chat lane: {evs2:?}");
+
     tokio::time::sleep(Duration::from_millis(50)).await;
     disp.abort();
     http.abort();
