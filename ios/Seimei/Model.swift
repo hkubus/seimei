@@ -233,6 +233,7 @@ final class Model {
 
     // Secondary screens
     private(set) var workers: [WorkerInfo] = []
+    private(set) var slashCommands: [SlashCommand] = []
     private(set) var allWorkers: [WorkerInfo]?
     private(set) var sessions: [SessionInfo] = []
     private(set) var threads: [ThreadInfo] = []
@@ -994,6 +995,11 @@ final class Model {
             syncLiveActivity()
         }
         if let serverBrand = r["name"] as? String { setBrand(serverBrand) }
+        if let rawCmds = r["commands"] {
+            let parsed = SlashCommand.list(from: rawCmds)
+            if !parsed.isEmpty { slashCommands = parsed }
+        }
+        if slashCommands.isEmpty { refreshCommands() }
         applyServerBuild(r)
         let evs = (r["events"] as? [[String: Any]]) ?? []
         rawEvents = evs
@@ -1206,13 +1212,16 @@ final class Model {
             }
             if id > 0 { seenEventIds.insert(id) }
             if type == "assistant" {
-                let isQuick = (ev["quick"] as? Bool) ?? false
-                let turnId = jsonInt64(ev, "turn_id")
-                let reId = jsonInt64(ev, "re")
-                let streamKey = isQuick ? "q:\(turnId > 0 ? turnId : reId)" : "main"
-                pendingDeltas.removeValue(forKey: streamKey)
-                if liveStreams.contains(where: { $0.id == streamKey }) {
-                    liveStreams.removeAll { $0.id == streamKey }
+                let isCommand = (ev["command"] as? String).map { !$0.isEmpty } ?? false
+                if !isCommand {
+                    let isQuick = (ev["quick"] as? Bool) ?? false
+                    let turnId = jsonInt64(ev, "turn_id")
+                    let reId = jsonInt64(ev, "re")
+                    let streamKey = isQuick ? "q:\(turnId > 0 ? turnId : reId)" : "main"
+                    pendingDeltas.removeValue(forKey: streamKey)
+                    if liveStreams.contains(where: { $0.id == streamKey }) {
+                        liveStreams.removeAll { $0.id == streamKey }
+                    }
                 }
             }
             if type == "user" {
@@ -2046,13 +2055,31 @@ final class Model {
         sendMessage(text: trimmed, images: images, files: files)
     }
 
+    func refreshCommands() {
+        let currentApi = api
+        Task {
+            if let list = try? await currentApi.commands(), !list.isEmpty {
+                slashCommands = list
+            }
+        }
+    }
+
+    private func isKnownSlashCommand(_ text: String) -> Bool {
+        guard text.hasPrefix("/") else { return false }
+        let rest = text.dropFirst()
+        let name = rest.prefix(while: { !$0.isWhitespace && !$0.isNewline }).lowercased()
+        guard !name.isEmpty else { return false }
+        return slashCommands.contains { $0.name.lowercased() == name }
+    }
+
     func sendMessage(text: String, images: [Data] = [], files: [(name: String, data: Data)] = []) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !images.isEmpty || !files.isEmpty else { return }
         let cid = UUID().uuidString
         let reply = replyTo
         replyTo = nil
-        let mode: String? = dispatcherBusy
+        let isCmd = images.isEmpty && files.isEmpty && isKnownSlashCommand(trimmed)
+        let mode: String? = (!isCmd && dispatcherBusy)
             ? (waitingApprovals == 0 ? "parallel" : "steer")
             : nil
         let pending = PendingMessage(
@@ -2098,6 +2125,9 @@ final class Model {
                 let res = try await api.post("api/send", body)
                 if let ev = res["event"] as? [String: Any] {
                     applyImmediateSendEvent(ev)
+                }
+                if let replyEv = res["reply"] as? [String: Any] {
+                    applyImmediateSendEvent(replyEv)
                 }
             } catch {
                 if let idx = pendingMessages.firstIndex(where: { $0.id == pending.id }) {

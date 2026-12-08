@@ -892,6 +892,11 @@ private struct ChatComposerView: View {
         model.online && model.dispatcherBusy && lane == "c" && model.waitingApprovals == 0
     }
 
+    private var matchingSlashCommands: [SlashCommand] {
+        guard lane == "c" else { return [] }
+        return SlashCommand.matching(draft: model.chatDraft, in: model.slashCommands)
+    }
+
     private var composerPlaceholder: String {
         if model.dispatcherBusy && model.waitingApprovals == 0 {
             return "Send alongside or follow up\u{2026}"
@@ -900,7 +905,13 @@ private struct ChatComposerView: View {
     }
 
     var body: some View {
+        let matches = matchingSlashCommands
         VStack(spacing: 8) {
+            if !matches.isEmpty {
+                slashCommandPicker(matches)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             if showTaskBar {
                 taskProgressBar
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -918,9 +929,62 @@ private struct ChatComposerView: View {
 
             composerRow
         }
+        .animation(Motion.spring, value: matches.map(\.id))
         .animation(Motion.spring, value: showTaskBar)
         .animation(Motion.spring, value: model.replyTo != nil)
         .animation(Motion.spring, value: model.chatAttachedImages.count + model.chatAttachedFiles.count)
+    }
+
+    private func slashCommandPicker(_ commands: [SlashCommand]) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                ForEach(commands) { cmd in
+                    Button {
+                        pickSlashCommand(cmd)
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                Text("/\(cmd.name)")
+                                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(t.primary)
+                                if cmd.hasArgs {
+                                    Text(cmd.args)
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(t.text3)
+                                }
+                            }
+                            Spacer(minLength: 6)
+                            if !cmd.summary.isEmpty {
+                                Text(cmd.summary)
+                                    .font(.caption)
+                                    .foregroundStyle(t.text2)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(6)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxHeight: min(CGFloat(commands.count) * 40 + 14, 220))
+        .glassSurface(in: RoundedRectangle(cornerRadius: 18, style: .continuous), tint: t.container)
+        .padding(.horizontal, 14)
+    }
+
+    private func pickSlashCommand(_ cmd: SlashCommand) {
+        if cmd.hasArgs {
+            model.chatDraft = "/\(cmd.name) "
+        } else {
+            model.chatDraft = "/\(cmd.name)"
+            model.sendChatComposer()
+        }
     }
 
     private var taskProgressBar: some View {

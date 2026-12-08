@@ -120,3 +120,49 @@ public struct ServerBuildInfo: Equatable, Sendable {
         return remote > localProtocol && remote > dismissedProtocol
     }
 }
+
+/// A server-registered slash command shown in the composer autocomplete picker.
+public struct SlashCommand: Identifiable, Equatable, Hashable, Sendable {
+    public let name: String
+    public let args: String
+    public let summary: String
+
+    public var id: String { name }
+    public var hasArgs: Bool { !args.isEmpty }
+    public var requiresArgs: Bool { args.hasPrefix("<") }
+
+    public init(name: String, args: String = "", summary: String = "") {
+        self.name = name
+        self.args = args
+        self.summary = summary
+    }
+
+    public init?(json: [String: Any]) {
+        guard let raw = json["name"] as? String else { return nil }
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        let args = (json["args"] as? String) ?? ""
+        let summary = (json["summary"] as? String) ?? ""
+        self.init(name: name, args: args, summary: summary)
+    }
+
+    /// Parses a JSON array (or object wrapping `commands`) from `/api/commands` or bootstrap payloads.
+    public static func list(from raw: Any?) -> [SlashCommand] {
+        if let arr = raw as? [[String: Any]] {
+            return arr.compactMap(SlashCommand.init(json:))
+        }
+        if let obj = raw as? [String: Any], let arr = obj["commands"] as? [[String: Any]] {
+            return arr.compactMap(SlashCommand.init(json:))
+        }
+        return []
+    }
+
+    /// Returns commands matching a single-line `/prefix` draft with no spaces yet.
+    public static func matching(draft: String, in commands: [SlashCommand]) -> [SlashCommand] {
+        guard draft.hasPrefix("/") else { return [] }
+        guard !draft.contains(where: { $0.isWhitespace || $0.isNewline }) else { return [] }
+        let prefix = String(draft.dropFirst()).lowercased()
+        if prefix.isEmpty { return commands }
+        return commands.filter { $0.name.lowercased().hasPrefix(prefix) }
+    }
+}
