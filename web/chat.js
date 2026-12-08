@@ -1326,9 +1326,19 @@ function noteText(ev) {
   return text;
 }
 
+// Diagnostic system notices (cache invalidation, compaction) stay in the trajectory and out of chat.
+function isQuietSystem(ev) {
+  if (ev.type !== 'system') return false;
+  if (ev.quiet) return true;
+  const text = ev.text || '';
+  return text.startsWith('cache invalidated:')
+    || text === 'Older context was compacted'
+    || text.startsWith('Compacting older context');
+}
+
 function foldLabel(ev) {
   if (ev.type === 'worker') return `${ev.name} ${ENDED[ev.event] || ev.event}`;
-  if (ev.type === 'system') return noteText(ev).replace(/\.$/, '');
+  if (ev.type === 'system') return isQuietSystem(ev) ? '' : noteText(ev).replace(/\.$/, '');
   if (ev.type === 'rate_limit') return limitText(ev);
   // A reply of the user's turn that seimei marked trajectory:.
   if (ev.type === 'assistant' && ev.re) return 'a reply to you';
@@ -1946,7 +1956,7 @@ export class Renderer {
   // An event of the trajectory, seen from the chat: one line per run, naming what happened.
   // A run with nothing to name (seimei handling the user's sessions on its own, say) leaves no line: the trajectory has it.
   fold(ev) {
-    if (ev.type === 'tool_result' || ev.type === 'approval_done') return;
+    if (ev.type === 'tool_result' || ev.type === 'approval_done' || isQuietSystem(ev)) return;
     if (this.card?.done && (ev.t || 0) - this.card.done <= AFTER_CARD) return;
     const replyRe = ev.type === 'assistant' && ev.re != null && ev.re !== 0 ? String(ev.re) : null;
     if (replyRe) {
@@ -2063,6 +2073,7 @@ export class Renderer {
       this.seenIds.add(idKey);
       capSet(this.seenIds, 2048);
     }
+    if (this.lane !== 't' && isQuietSystem(ev)) return;
     if (ev.type === 'approval_done') {
       if (this.card?.aid === ev.aid) this.card.done = ev.t || Date.now() / 1000;
       return settle(ev);

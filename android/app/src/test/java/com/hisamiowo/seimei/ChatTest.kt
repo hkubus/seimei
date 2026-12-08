@@ -337,6 +337,34 @@ class ChatTest {
         assertNull(harnessLabel(""))
     }
 
+    @Test fun quietCacheAndCompactionNoticesStayOutOfChat() {
+        val (chat, trail) = lanes(
+            ev("user", kv = arrayOf("text" to "check")),
+            ev("system", kv = arrayOf("level" to "warn", "lane" to "t", "quiet" to true,
+                "text" to "cache invalidated: 110k -> 0 cached (110k uncached, 7 min gap)")),
+            ev("system", kv = arrayOf("level" to "warn", "lane" to "t",
+                "text" to "cache invalidated: 88k -> 0 cached (90k uncached, 10 s gap) (transient upstream miss, cache intact)")),
+            ev("system", kv = arrayOf("lane" to "t", "quiet" to true, "text" to "Compacting older context (210k tokens).")),
+            ev("system", kv = arrayOf("lane" to "t", "text" to "Older context was compacted")),
+            ev("assistant", kv = arrayOf("text" to "All green.", "lane" to "c", "re" to 1)),
+        )
+        assertTrue(chat.items.none { it is Item.Fold })
+        assertNull(chat.items.filterIsInstance<Item.Msg>().last().anchor)
+        assertEquals(4, trail.items.filterIsInstance<Item.Note>().size)
+
+        val (withWarn, _) = lanes(
+            ev("system", kv = arrayOf("level" to "warn", "lane" to "t", "text" to "5-hour 80.00% used, resets 14:00")),
+            ev("system", kv = arrayOf("level" to "error", "lane" to "c", "text" to "Turn failed: timeout")),
+        )
+        assertEquals(listOf("5-hour 80.00% used, resets 14:00"), withWarn.items.filterIsInstance<Item.Fold>().map { it.text })
+        assertEquals(listOf("Turn failed: timeout"), withWarn.items.filterIsInstance<Item.Note>().map { it.text })
+
+        val detail = Chat(utc)
+        detail.add(ev("system", kv = arrayOf("level" to "warn", "text" to "cache invalidated: 40k -> 0 cached (41k uncached, 30 s gap)")))
+        detail.add(ev("system", kv = arrayOf("level" to "error", "text" to "Turn failed: boom")))
+        assertEquals(listOf("Turn failed: boom"), detail.items.filterIsInstance<Item.Note>().map { it.text })
+    }
+
 }
 
 class MarkdownTest {

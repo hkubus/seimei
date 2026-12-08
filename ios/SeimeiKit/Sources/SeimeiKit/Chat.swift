@@ -1124,10 +1124,20 @@ public final class ChatLog {
         }
     }
 
+    /// Diagnostic system notices (cache invalidation, compaction) stay in the trajectory and out of chat.
+    private func isQuietSystem(_ ev: [String: Any]) -> Bool {
+        guard jsonStr(ev, "type") == "system" else { return false }
+        if (ev["quiet"] as? Bool) ?? false { return true }
+        let text = jsonStr(ev, "text")
+        return text.hasPrefix("cache invalidated:")
+            || text == "Older context was compacted"
+            || text.hasPrefix("Compacting older context")
+    }
+
     /// Trajectory events folded into a single summary line in the chat lane.
     public func fold(_ ev: [String: Any]) {
         let type = jsonStr(ev, "type")
-        if type == "tool_result" || type == "approval_done" { return }
+        if type == "tool_result" || type == "approval_done" || isQuietSystem(ev) { return }
         if let (_, done) = card, done > 0, jsonDouble(ev, "t") - done <= ChatLog.afterCardSeconds { return }
         let replyRe: Int64 = (type == "assistant") ? jsonInt64(ev, "re") : 0
         if replyRe > 0 {
@@ -1194,6 +1204,7 @@ public final class ChatLog {
             if seenIds.contains(eventId) { return }
             seenIds.insert(eventId)
         }
+        if lane != "t" && isQuietSystem(ev) { return }
         let t = jsonDouble(ev, "t")
         let key = keyOf(ev)
 

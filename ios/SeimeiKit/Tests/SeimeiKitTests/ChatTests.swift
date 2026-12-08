@@ -1083,4 +1083,68 @@ final class ChatTests: XCTestCase {
         let msgs = log.items.filter { if case .msg = $0 { return true }; return false }
         XCTAssertEqual(msgs.map(\.id), ["e102", "e101"])
     }
+
+    func testQuietCacheAndCompactionNoticesStayOutOfChatButInTrajectory() {
+        let chat = ChatLog(lane: "c", compactTurns: true)
+        let traj = ChatLog(lane: "t")
+        let route: ([String: Any]) -> Void = { ev in
+            if (ev["lane"] as? String) == "t" {
+                traj.add(ev)
+                chat.fold(ev)
+            } else {
+                chat.add(ev)
+            }
+        }
+
+        route(["id": 1, "type": "user", "text": "check status", "lane": "c", "t": 1_700_000_001.0])
+        route(["id": 2, "type": "system", "level": "warn", "lane": "t", "quiet": true,
+               "text": "cache invalidated: 110k -> 0 cached (110k uncached, 7 min gap)", "t": 1_700_000_002.0])
+        route(["id": 3, "type": "system", "level": "warn", "lane": "t",
+               "text": "cache invalidated: 88k -> 0 cached (90k uncached, 10 s gap) (transient upstream miss, cache intact)", "t": 1_700_000_003.0])
+        route(["id": 4, "type": "system", "lane": "t", "quiet": true,
+               "text": "Compacting older context (210k tokens).", "t": 1_700_000_004.0])
+        route(["id": 5, "type": "system", "lane": "t",
+               "text": "Older context was compacted", "t": 1_700_000_005.0])
+        route(["id": 6, "type": "assistant", "text": "All green.", "lane": "c", "re": 1, "turn_id": 1, "t": 1_700_000_006.0])
+
+        let chatFolds = chat.items.filter { if case .fold = $0 { return true }; return false }
+        XCTAssertTrue(chatFolds.isEmpty)
+        if let last = chat.items.last, case .msg(_, "assistant", "All green.", _, _, _, let anc, _, _, _, _, _, _, _, _) = last {
+            XCTAssertNil(anc)
+        } else {
+            XCTFail("Expected assistant reply without spurious anchor")
+        }
+        let trajNotes = traj.items.filter { if case .note = $0 { return true }; return false }
+        XCTAssertEqual(trajNotes.count, 4)
+
+        // Actionable warnings and errors remain visible in chat.
+        route(["id": 7, "type": "system", "level": "warn", "lane": "t",
+               "text": "5-hour 80.00% used, resets 14:00", "t": 1_700_000_007.0])
+        route(["id": 8, "type": "system", "level": "error", "lane": "c",
+               "text": "Turn failed: timeout", "t": 1_700_000_008.0])
+        let warnFolds = chat.items.compactMap { item -> String? in
+            if case .fold(_, let text, _) = item { return text }
+            return nil
+        }
+        XCTAssertEqual(warnFolds, ["5-hour 80.00% used, resets 14:00"])
+        let chatErrorNotes = chat.items.compactMap { item -> String? in
+            if case .note(_, let text, "error", _, _) = item { return text }
+            return nil
+        }
+        XCTAssertEqual(chatErrorNotes, ["Turn failed: timeout"])
+
+        // Single-lane worker/side-thread log hides legacy or quiet cache notices while keeping real errors.
+        let detail = ChatLog(lane: "c")
+        detail.add(["id": 10, "type": "system", "level": "warn",
+                    "text": "cache invalidated: 40k -> 0 cached (41k uncached, 30 s gap)", "t": 1_700_000_010.0])
+        detail.add(["id": 11, "type": "system", "level": "warn", "quiet": true,
+                    "text": "quiet diagnostic", "t": 1_700_000_011.0])
+        detail.add(["id": 12, "type": "system", "level": "error",
+                    "text": "Turn failed: boom", "t": 1_700_000_012.0])
+        let detailNotes = detail.items.compactMap { item -> String? in
+            if case .note(_, let text, _, _, _) = item { return text }
+            return nil
+        }
+        XCTAssertEqual(detailNotes, ["Turn failed: boom"])
+    }
 }

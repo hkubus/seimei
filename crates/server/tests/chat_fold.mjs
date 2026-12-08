@@ -544,6 +544,35 @@ function makePair(opts = {}) {
   globalThis.__postMock = null;
 }
 
+// 9. Cache invalidation and compaction system notices stay in Trajectory and never pop up in Chat; real warnings and errors stay visible.
+{
+  const p = makePair();
+  p.route({ id: 950, type: 'user', text: 'check status', lane: 'c', t: 1700000950 });
+  p.route({ id: 951, type: 'system', level: 'warn', lane: 't', quiet: true, text: 'cache invalidated: 110k -> 0 cached (110k uncached, 7 min gap)', t: 1700000951 });
+  p.route({ id: 952, type: 'system', level: 'warn', lane: 't', text: 'cache invalidated: 88k -> 0 cached (90k uncached, 10 s gap) (transient upstream miss, cache intact)', t: 1700000952 });
+  p.route({ id: 953, type: 'system', lane: 't', quiet: true, text: 'Compacting older context (210k tokens).', t: 1700000953 });
+  p.route({ id: 954, type: 'system', lane: 't', text: 'Older context was compacted', t: 1700000954 });
+  p.route({ id: 955, type: 'assistant', text: 'All green.', lane: 'c', re: 950, turn_id: 950, t: 1700000955 });
+  check('quiet notices: zero fold pills in chat', [], p.folds());
+  check('quiet notices: reply keeps no spurious quote anchor', false, p.msgs()[1].hasAnchor);
+  check('quiet notices: all 4 notices kept in trajectory tab', 4, p.trajBox.children.filter((n) => n.classList.contains('note') && !n.classList.contains('day')).length);
+
+  // Actionable warnings and errors still appear in chat.
+  p.route({ id: 956, type: 'system', level: 'warn', lane: 't', text: '5-hour 80.00% used, resets 14:00', t: 1700000956 });
+  p.route({ id: 957, type: 'system', level: 'error', lane: 'c', text: 'Turn failed: timeout', t: 1700000957 });
+  check('actionable warn still folds into chat', [{ text: '5-hour 80.00% used, resets 14:00', goto: '956' }], p.folds());
+  check('real error note still renders in chat', 1, p.chatBox.children.filter((n) => n.classList.contains('note') && n.classList.contains('error')).length);
+
+  // Single-lane worker/side-thread renderer hides legacy or quiet cache invalidation notices too.
+  const workerBox = makeNode('div');
+  workerBox._isRoot = true;
+  const worker = new Renderer(workerBox);
+  worker.add({ id: 1, type: 'system', level: 'warn', text: 'cache invalidated: 40k -> 0 cached (41k uncached, 30 s gap)', t: 1700000960 });
+  worker.add({ id: 2, type: 'system', level: 'warn', quiet: true, text: 'some quiet diagnostic', t: 1700000961 });
+  worker.add({ id: 3, type: 'system', level: 'error', text: 'Turn failed: boom', t: 1700000962 });
+  check('single-lane renderer hides quiet/cache notes and keeps real error', 1, workerBox.children.filter((n) => n.classList.contains('note') && !n.classList.contains('day')).length);
+}
+
 if (fails.length) {
   console.log(fails.join('\n'));
   console.log(`chat_fold: ${fails.length} failed`);

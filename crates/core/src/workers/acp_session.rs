@@ -279,7 +279,7 @@ impl Session {
         }
         if acp_agy {
             for text in cache_notices {
-                self.w.add(json!({"type": "system", "level": "warn", "text": text}));
+                eprintln!("seimei: {}: {text}", self.w.name());
             }
             self.pool.usage.nudge();
         }

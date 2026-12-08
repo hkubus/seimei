@@ -217,11 +217,21 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         (items[i] as? Item.Worker)?.let { items[i] = it.copy(settled = word) }
     }
 
+    /** Diagnostic system notices (cache invalidation, compaction) stay in the trajectory and out of chat. */
+    private fun isQuietSystem(ev: JSONObject): Boolean {
+        if (ev.str("type") != "system") return false
+        if (ev.optBoolean("quiet")) return true
+        val text = ev.str("text")
+        return text.startsWith("cache invalidated:")
+            || text == "Older context was compacted"
+            || text.startsWith("Compacting older context")
+    }
+
     /** An event of the trajectory, seen from the chat: one line per run, naming the shikigami reports first.
      * A run with nothing to name (seimei handling the user's sessions on its own, say) leaves no line: the trajectory has it. */
     fun fold(ev: JSONObject) {
         val type = ev.str("type")
-        if (type == "tool_result" || type == "approval_done") return
+        if (type == "tool_result" || type == "approval_done" || isQuietSystem(ev)) return
         // What a settled card set off right after it stays in the trajectory: the card's state line says enough.
         card?.let { (_, done) -> if (done > 0 && ev.optDouble("t", 0.0) - done <= AFTER_CARD) return }
         val label = when (type) {
@@ -251,6 +261,7 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
     }
 
     fun add(ev: JSONObject) {
+        if (lane != "t" && isQuietSystem(ev)) return
         val type = ev.str("type")
         val t = ev.optDouble("t", 0.0).let { if (it.isNaN()) 0.0 else it }
         val key = keyOf(ev)

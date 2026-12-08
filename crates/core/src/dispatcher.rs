@@ -425,10 +425,37 @@ mod tests {
         assert_eq!(compacted, 2);
         assert!(!busy && !compacting);
         let evs = events.after(0);
-        assert_eq!(
-            evs.iter().filter(|e| e["type"] == "system" && e["text"] == "Older context was compacted").count(),
-            2
-        );
+        let compacted: Vec<_> =
+            evs.iter().filter(|e| e["type"] == "system" && e["text"] == "Older context was compacted").collect();
+        assert_eq!(compacted.len(), 2);
+        assert!(compacted.iter().all(|e| e["lane"] == "t" && e["quiet"] == true), "{compacted:?}");
+        let starting: Vec<_> = evs
+            .iter()
+            .filter(|e| {
+                e["type"] == "system" && e["text"].as_str().is_some_and(|s| s.starts_with("Compacting older context"))
+            })
+            .collect();
+        assert_eq!(starting.len(), 2);
+        assert!(starting.iter().all(|e| e["lane"] == "t" && e["quiet"] == true), "{starting:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_invalidation_notices_emit_as_quiet_trajectory_events() {
+        let (dir, events, t) = test_turns("");
+        t.emit_cache_notices(vec![
+            "cache invalidated: 110k -> 0 cached (110k uncached, 7 min gap)".into(),
+            "cache invalidated: 110k -> 0 cached (111k uncached, 10 s gap) (transient upstream miss, cache intact)"
+                .into(),
+        ]);
+        let evs = events.after(0);
+        assert_eq!(evs.len(), 2);
+        for ev in &evs {
+            assert_eq!(ev["type"], "system");
+            assert_eq!(ev["level"], "warn");
+            assert_eq!(ev["lane"], "t");
+            assert_eq!(ev["quiet"], true);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3181,7 +3208,7 @@ impl Turns {
     /// Starts a compaction turn and keeps its output in the trajectory.
     async fn start_compact(&mut self, h: &mut dyn Harness, text: String, label: &str) -> bool {
         self.idle_due = None;
-        self.events.add(json!({"type": "system", "lane": "t", "text": text}));
+        self.events.add(json!({"type": "system", "lane": "t", "quiet": true, "text": text}));
         self.compacting = true;
         self.set(None, Some(true));
         if let Err(e) = h.compact().await {
@@ -3276,6 +3303,13 @@ impl Turns {
         let _ = self.start_compact(h, text, "idle").await;
     }
 
+    /// Emit prompt-cache invalidation notices to the trajectory only so they never pop up in chat.
+    fn emit_cache_notices(&self, notices: Vec<String>) {
+        for text in notices {
+            self.events.add(json!({"type": "system", "level": "warn", "lane": "t", "quiet": true, "text": text}));
+        }
+    }
+
     async fn handle(&mut self, ev: Ev) -> After {
         // Anything but more text (or the account's usage) ends the reply that streams.
         if !matches!(ev, Ev::Text(_) | Ev::Usage(..) | Ev::RateLimit(_)) {
@@ -3352,7 +3386,8 @@ impl Turns {
             Ev::Compacted => {
                 self.turn_compacted = true;
                 let _ = std::fs::write(self.d.state.join("compacted"), "");
-                self.events.add(json!({"type": "system", "text": "Older context was compacted"}));
+                self.events
+                    .add(json!({"type": "system", "lane": "t", "quiet": true, "text": "Older context was compacted"}));
             }
             Ev::Usage(session, usage) => {
                 let (u, key) = (self.d.usage.clone(), self.d.harness_key());
@@ -3362,9 +3397,7 @@ impl Turns {
                 })
                 .await
                 .unwrap_or_default();
-                for text in notices {
-                    self.events.add(json!({"type": "system", "level": "warn", "text": text}));
-                }
+                self.emit_cache_notices(notices);
             }
             Ev::RateLimit(info) => {
                 let session = self.session.clone();
