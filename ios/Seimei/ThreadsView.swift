@@ -421,7 +421,7 @@ struct ThreadDetailView: View {
     @State private var attachedImages: [Data] = []
     @State private var attachedFiles: [(name: String, data: Data)] = []
     @State private var pickingFile = false
-    @State private var pinState = BottomPinState(pinned: true)
+    @State private var pinTracker = BottomPinTracker(pinned: true)
     @State private var settleTask: Task<Void, Never>?
     @State private var showSendSheet = false
     @State private var showDetails = false
@@ -468,6 +468,7 @@ struct ThreadDetailView: View {
                                 item: item,
                                 model: model,
                                 lane: "c",
+                                allowReply: false,
                                 onOpenImage: { lightboxFile = $0 },
                                 onDownloadFile: { file in
                                     Task {
@@ -501,10 +502,14 @@ struct ThreadDetailView: View {
 
                     Color.clear.frame(height: 1).id("bottom")
                         .onAppear {
-                            if !pinState.hasGeometry && !pinState.userInteracting { pinState.pinned = true }
+                            if !pinTracker.state.hasGeometry && !pinTracker.state.userInteracting {
+                                pinTracker.setPinned(true)
+                            }
                         }
                         .onDisappear {
-                            if !pinState.hasGeometry && pinState.userInteracting { pinState.pinned = false }
+                            if !pinTracker.state.hasGeometry && pinTracker.state.userInteracting {
+                                pinTracker.setPinned(false)
+                            }
                         }
                 }
                 .padding(.horizontal, 16)
@@ -514,10 +519,10 @@ struct ThreadDetailView: View {
             .scrollDismissesKeyboard(.interactively)
             .background(t.surfaceLow)
             .trackBottomScroll(
-                state: $pinState,
+                tracker: pinTracker,
                 onUserScrollStart: { settleTask?.cancel() },
                 onRepin: {
-                    guard pinState.pinned, !pinState.userInteracting else { return }
+                    guard pinTracker.state.pinned, !pinTracker.state.userInteracting else { return }
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             )
@@ -540,37 +545,37 @@ struct ThreadDetailView: View {
                 }
             }
             .onChange(of: model.detailLoadGeneration) { _, _ in
-                guard !model.detailItems.isEmpty else { return }
-                pinState.beginPin(now: Date().timeIntervalSinceReferenceDate)
+                guard !model.detailItems.isEmpty, !pinTracker.state.userInteracting else { return }
+                pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate)
                 settleTask?.cancel()
                 proxy.scrollTo("bottom", anchor: .bottom)
                 settleTask = runBottomSettle(
                     proxy: proxy,
-                    isPinned: { pinState.pinned },
-                    isInteracting: { pinState.userInteracting },
-                    needsTick: { !pinState.hasGeometry || pinState.lastDistance > BottomPinState.repinThreshold }
+                    isPinned: { pinTracker.state.pinned },
+                    isInteracting: { pinTracker.state.userInteracting },
+                    needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
                 )
             }
             .onChange(of: model.detailItems.last?.id) { oldId, newId in
-                guard newId != nil else { return }
+                guard newId != nil, !pinTracker.state.userInteracting else { return }
                 if oldId == nil {
-                    pinState.beginPin(now: Date().timeIntervalSinceReferenceDate)
+                    pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate)
                     settleTask?.cancel()
                     proxy.scrollTo("bottom", anchor: .bottom)
                     settleTask = runBottomSettle(
                         proxy: proxy,
-                        isPinned: { pinState.pinned },
-                        isInteracting: { pinState.userInteracting },
-                        needsTick: { !pinState.hasGeometry || pinState.lastDistance > BottomPinState.repinThreshold }
+                        isPinned: { pinTracker.state.pinned },
+                        isInteracting: { pinTracker.state.userInteracting },
+                        needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
                     )
-                } else if pinState.pinned {
-                    pinState.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: 0.4)
+                } else if pinTracker.state.pinned {
+                    pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: 0.4)
                     withAnimation(Motion.spring) { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
             }
             .onChange(of: model.detailPending.count) { oldCount, newCount in
                 guard newCount > oldCount else { return }
-                pinState.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: 0.4)
+                pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: 0.4)
                 withAnimation(Motion.spring) { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onDisappear {

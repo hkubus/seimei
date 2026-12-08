@@ -2501,9 +2501,30 @@ public struct BottomPinState: Equatable, Sendable {
     public var settleUntil: Double
 
     public static let repinThreshold: Double = 16
-    public static let unpinThreshold: Double = 56
+    public static let unpinThreshold: Double = 40
     public static let externalUnpinThreshold: Double = 64
-    public static let reattachThreshold: Double = 36
+    public static let reattachThreshold: Double = 24
+
+    /// True distance from the bottom scroll limit, accounting for top and bottom content insets.
+    public static func distanceFromBottom(
+        contentHeight: Double,
+        contentInsetTop: Double,
+        contentInsetBottom: Double,
+        containerHeight: Double,
+        contentOffsetY: Double
+    ) -> Double {
+        let maxOffsetY = max(-contentInsetTop, contentHeight + contentInsetBottom - containerHeight)
+        return max(0, (maxOffsetY - contentOffsetY).rounded())
+    }
+
+    /// Visible content viewport height excluding top and bottom content insets.
+    public static func visibleViewportHeight(
+        containerHeight: Double,
+        contentInsetTop: Double,
+        contentInsetBottom: Double
+    ) -> Double {
+        max(0, (containerHeight - contentInsetTop - contentInsetBottom).rounded())
+    }
 
     public init(pinned: Bool = true) {
         self.pinned = pinned
@@ -2530,11 +2551,7 @@ public struct BottomPinState: Equatable, Sendable {
         if active {
             settleUntil = 0
         } else if hasGeometry {
-            if lastDistance <= Self.reattachThreshold {
-                pinned = true
-            } else if lastDistance > Self.unpinThreshold {
-                pinned = false
-            }
+            pinned = lastDistance <= Self.reattachThreshold
         }
     }
 

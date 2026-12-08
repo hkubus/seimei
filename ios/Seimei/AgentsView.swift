@@ -79,25 +79,21 @@ struct AgentsView: View {
     @State private var archiveQuery = ""
 
     private var allWorkersList: [WorkerInfo] {
-        model.allWorkers ?? model.workers
+        guard let all = model.allWorkers else { return model.workers }
+        var byId: [String: WorkerInfo] = [:]
+        for w in all {
+            byId[w.id] = w
+        }
+        for w in model.workers {
+            byId[w.id] = w
+        }
+        return Array(byId.values)
     }
 
     private var activeItems: [AgentListItem] {
         let ws = model.workers.filter { $0.isActive && !$0.archived }.map(AgentListItem.worker)
         let ss = model.sessions.filter { !$0.archived }.map(AgentListItem.session)
         return ws + ss
-    }
-
-    private var asking: [AgentListItem] {
-        activeItems.filter { $0.uiState == "ask" }.sorted { $0.updated > $1.updated }
-    }
-
-    private var working: [AgentListItem] {
-        activeItems.filter { $0.uiState == "work" }.sorted { $0.updated > $1.updated }
-    }
-
-    private var idle: [AgentListItem] {
-        activeItems.filter { $0.uiState == "idle" }.sorted { $0.updated > $1.updated }
     }
 
     private var finished: [AgentListItem] {
@@ -393,7 +389,7 @@ struct WorkerDetailView: View {
     @State private var attachedImages: [Data] = []
     @State private var attachedFiles: [(name: String, data: Data)] = []
     @State private var pickingFile = false
-    @State private var pinState = BottomPinState(pinned: true)
+    @State private var pinTracker = BottomPinTracker(pinned: true)
     @State private var settleTask: Task<Void, Never>?
     @State private var showDetails = false
     @State private var lightboxFile: String?
@@ -428,6 +424,7 @@ struct WorkerDetailView: View {
                                 item: item,
                                 model: model,
                                 lane: "c",
+                                allowReply: false,
                                 onOpenImage: { lightboxFile = $0 },
                                 onDownloadFile: { file in
                                     Task {
@@ -461,10 +458,14 @@ struct WorkerDetailView: View {
 
                     Color.clear.frame(height: 1).id("bottom")
                         .onAppear {
-                            if !pinState.hasGeometry && !pinState.userInteracting { pinState.pinned = true }
+                            if !pinTracker.state.hasGeometry && !pinTracker.state.userInteracting {
+                                pinTracker.setPinned(true)
+                            }
                         }
                         .onDisappear {
-                            if !pinState.hasGeometry && pinState.userInteracting { pinState.pinned = false }
+                            if !pinTracker.state.hasGeometry && pinTracker.state.userInteracting {
+                                pinTracker.setPinned(false)
+                            }
                         }
                 }
                 .padding(.horizontal, 16)
@@ -474,10 +475,10 @@ struct WorkerDetailView: View {
             .scrollDismissesKeyboard(.interactively)
             .background(t.surfaceLow)
             .trackBottomScroll(
-                state: $pinState,
+                tracker: pinTracker,
                 onUserScrollStart: { settleTask?.cancel() },
                 onRepin: {
-                    guard pinState.pinned, !pinState.userInteracting else { return }
+                    guard pinTracker.state.pinned, !pinTracker.state.userInteracting else { return }
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             )
@@ -498,31 +499,31 @@ struct WorkerDetailView: View {
                 )
             }
             .onChange(of: model.detailLoadGeneration) { _, _ in
-                guard !model.detailItems.isEmpty else { return }
-                pinState.beginPin(now: Date().timeIntervalSinceReferenceDate)
+                guard !model.detailItems.isEmpty, !pinTracker.state.userInteracting else { return }
+                pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate)
                 settleTask?.cancel()
                 proxy.scrollTo("bottom", anchor: .bottom)
                 settleTask = runBottomSettle(
                     proxy: proxy,
-                    isPinned: { pinState.pinned },
-                    isInteracting: { pinState.userInteracting },
-                    needsTick: { !pinState.hasGeometry || pinState.lastDistance > BottomPinState.repinThreshold }
+                    isPinned: { pinTracker.state.pinned },
+                    isInteracting: { pinTracker.state.userInteracting },
+                    needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
                 )
             }
             .onChange(of: model.detailItems.last?.id) { oldId, newId in
-                guard newId != nil else { return }
+                guard newId != nil, !pinTracker.state.userInteracting else { return }
                 if oldId == nil {
-                    pinState.beginPin(now: Date().timeIntervalSinceReferenceDate)
+                    pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate)
                     settleTask?.cancel()
                     proxy.scrollTo("bottom", anchor: .bottom)
                     settleTask = runBottomSettle(
                         proxy: proxy,
-                        isPinned: { pinState.pinned },
-                        isInteracting: { pinState.userInteracting },
-                        needsTick: { !pinState.hasGeometry || pinState.lastDistance > BottomPinState.repinThreshold }
+                        isPinned: { pinTracker.state.pinned },
+                        isInteracting: { pinTracker.state.userInteracting },
+                        needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
                     )
-                } else if pinState.pinned {
-                    pinState.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: 0.4)
+                } else if pinTracker.state.pinned {
+                    pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: 0.4)
                     withAnimation(Motion.spring) { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
             }
@@ -816,7 +817,7 @@ struct SessionDetailView: View {
     @State private var pickingPhotos = false
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var pickingFile = false
-    @State private var pinState = BottomPinState(pinned: true)
+    @State private var pinTracker = BottomPinTracker(pinned: true)
     @State private var settleTask: Task<Void, Never>?
     @State private var diffExpanded = false
     @State private var lightboxFile: String?
@@ -850,6 +851,7 @@ struct SessionDetailView: View {
                                 item: item,
                                 model: model,
                                 lane: "c",
+                                allowReply: false,
                                 onOpenImage: { lightboxFile = $0 },
                                 onDownloadFile: { file in
                                     Task {
@@ -893,10 +895,14 @@ struct SessionDetailView: View {
 
                     Color.clear.frame(height: 1).id("bottom")
                         .onAppear {
-                            if !pinState.hasGeometry && !pinState.userInteracting { pinState.pinned = true }
+                            if !pinTracker.state.hasGeometry && !pinTracker.state.userInteracting {
+                                pinTracker.setPinned(true)
+                            }
                         }
                         .onDisappear {
-                            if !pinState.hasGeometry && pinState.userInteracting { pinState.pinned = false }
+                            if !pinTracker.state.hasGeometry && pinTracker.state.userInteracting {
+                                pinTracker.setPinned(false)
+                            }
                         }
                 }
                 .padding(.horizontal, 16)
@@ -906,10 +912,10 @@ struct SessionDetailView: View {
             .scrollDismissesKeyboard(.interactively)
             .background(t.surfaceLow)
             .trackBottomScroll(
-                state: $pinState,
+                tracker: pinTracker,
                 onUserScrollStart: { settleTask?.cancel() },
                 onRepin: {
-                    guard pinState.pinned, !pinState.userInteracting else { return }
+                    guard pinTracker.state.pinned, !pinTracker.state.userInteracting else { return }
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             )
@@ -967,29 +973,29 @@ struct SessionDetailView: View {
                 }
             }
             .onChange(of: model.detailLoadGeneration) { _, _ in
-                guard !model.detailItems.isEmpty else { return }
-                pinState.beginPin(now: Date().timeIntervalSinceReferenceDate)
+                guard !model.detailItems.isEmpty, !pinTracker.state.userInteracting else { return }
+                pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate)
                 settleTask?.cancel()
                 proxy.scrollTo("bottom", anchor: .bottom)
                 settleTask = runBottomSettle(
                     proxy: proxy,
-                    isPinned: { pinState.pinned },
-                    isInteracting: { pinState.userInteracting },
-                    needsTick: { !pinState.hasGeometry || pinState.lastDistance > BottomPinState.repinThreshold }
+                    isPinned: { pinTracker.state.pinned },
+                    isInteracting: { pinTracker.state.userInteracting },
+                    needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
                 )
             }
             .onChange(of: model.detailItems.last?.id) { oldId, newId in
-                guard newId != nil else { return }
-                if oldId == nil || pinState.pinned {
-                    pinState.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: oldId == nil ? 0.9 : 0.4)
+                guard newId != nil, !pinTracker.state.userInteracting else { return }
+                if oldId == nil || pinTracker.state.pinned {
+                    pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: oldId == nil ? 0.9 : 0.4)
                     proxy.scrollTo("bottom", anchor: .bottom)
                     if oldId == nil {
                         settleTask?.cancel()
                         settleTask = runBottomSettle(
                             proxy: proxy,
-                            isPinned: { pinState.pinned },
-                            isInteracting: { pinState.userInteracting },
-                            needsTick: { !pinState.hasGeometry || pinState.lastDistance > BottomPinState.repinThreshold }
+                            isPinned: { pinTracker.state.pinned },
+                            isInteracting: { pinTracker.state.userInteracting },
+                            needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
                         )
                     }
                 }
