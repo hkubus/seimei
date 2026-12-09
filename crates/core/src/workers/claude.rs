@@ -1,5 +1,5 @@
 //! The Claude Code adapter: its config dir and file layout, its CLI's flags, environment and hooks, and its tool names.
-//! Generic code reaches it as `workers::harness`; ACP and Codex agents go through acp_session.rs instead.
+//! Generic code reaches it as `workers::harness`; ACP and Codex agents go through `harness/acp.rs` instead.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,9 +14,12 @@ use serde_json::{Value, json};
 use crate::paths::home;
 use crate::util::{chars, read_tail, uuid4};
 
-/// The harness's key in usage.json and the name the Usage tab shows for it.
+/// The harness's key in usage.json, short title, full app name, background daemon and stop command.
 pub const KIND: &str = "claude";
 pub const TITLE: &str = "Claude";
+pub const NAME: &str = "Claude Code";
+pub const STOP_CMD: &str = "claude stop";
+pub const DAEMON_NAME: &str = "Claude Code's daemon";
 /// The Claude Code version seimei's protocol client was built against; older ones may lack parts of it.
 pub const TESTED: (u32, u32) = (2, 1);
 /// Built-in tools no session of seimei's has a use for: scheduling, notebooks, worktree switching, remote triggers, design sync, and pushes (seimei pings through notify).
@@ -57,6 +60,20 @@ pub const CLEAN_ENV: [&str; 9] = [
     "CLAUDE_CODE_SESSION_ATTENDED",
     "LD_PRELOAD",
 ];
+
+/// Full model name from a short alias (e.g. "opus" -> "claude-opus").
+pub fn model_name(short: &str) -> String {
+    format!("claude-{short}")
+}
+
+/// Removes Claude Code session environment variables before spawning a detached terminal.
+pub fn strip_env(c: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("CLAUDE") {
+            c.env_remove(k);
+        }
+    }
+}
 
 /// USD per million tokens: input, 5-minute cache write, 1-hour cache write, cache read, output.
 /// From https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-11-09). Longest prefix wins.
@@ -152,23 +169,21 @@ pub fn relayed(text: &str) -> Option<String> {
 /// The session a background job's process continues: Claude Code starts a session it moves to the background as
 /// `--fork-session --resume <that session's transcript>`. A job it respawns resumes its own session instead, and says nothing.
 pub fn forked_from(pid: i64) -> Option<String> {
-    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let args: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
-    fork_origin(&args)
+    let args = crate::procfs::cmdline(pid);
+    (!args.is_empty()).then(|| fork_origin(&args)).flatten()
 }
 
 /// Terminals running `claude attach <job>`: each shows a background job, and the user can switch it to another.
 /// They keep no record in the session registry.
 pub fn attach_clients() -> Vec<i64> {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
-    let pids = dir.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok());
-    pids.filter(|pid| {
-        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
-        let mut args = raw.split(|b| *b == 0);
-        let exe = args.next().unwrap_or_default();
-        (exe.ends_with(b"/claude") || exe == b"claude") && args.next() == Some(b"attach")
-    })
-    .collect()
+    crate::procfs::pids()
+        .into_iter()
+        .filter(|&pid| {
+            let args = crate::procfs::cmdline(pid);
+            let exe = args.first().map(String::as_str).unwrap_or("");
+            (exe.ends_with("/claude") || exe == "claude") && args.get(1).map(String::as_str) == Some("attach")
+        })
+        .collect()
 }
 
 /// The resumed session of a forking command line: an id or a transcript's path.

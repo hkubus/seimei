@@ -248,7 +248,7 @@ impl QuickLane {
                     "lane": "c",
                     "turn_id": user_id,
                     "quick": true,
-                    "text": format!("Quick reply failed: {}", crate::util::turn_error(&why)),
+                    "text": format!("Quick reply failed: {}", crate::util::turn_error(&why, None)),
                 }));
             }
         }

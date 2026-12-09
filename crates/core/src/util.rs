@@ -50,10 +50,16 @@ pub fn on_path(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
-/// A failed turn's reason for the chat. The harness's missing-login error says to run /login, which a phone cannot.
-pub fn turn_error(why: &str) -> String {
+/// A failed turn's reason for the chat. A missing-login error tells the user which CLI to log into on the server.
+pub fn turn_error(why: &str, command: Option<&str>) -> String {
     if why.contains("/login") || why.contains("Not logged in") {
-        format!("{why}. Log in on the server: run `claude` there and type /login.")
+        match command.filter(|c| !c.is_empty()) {
+            Some(c) if c == crate::workers::harness::KIND => {
+                format!("{why}. Log in on the server: run `{c}` there and type /login.")
+            }
+            Some(c) => format!("{why}. Log in on the server using `{c}`."),
+            None => format!("{why}. Log in on the server."),
+        }
     } else {
         why.to_string()
     }
@@ -84,8 +90,33 @@ pub fn write_json(path: &Path, data: &impl Serialize) -> std::io::Result<()> {
     write_file(path, &serde_json::to_vec_pretty(data)?)
 }
 
-/// Atomic write of any file, 600; a link at `path` is replaced, never followed.
-/// Each write has its own tmp file: two writers of one file must not write into the same one.
+/// Atomic compact JSON write, 600, streamed through a 64 KiB buffer for large cache files.
+pub(crate) fn write_json_compact(path: &Path, data: &impl Serialize) -> std::io::Result<()> {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{n}", std::process::id()));
+    let wrote = (|| -> std::io::Result<()> {
+        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+        serde_json::to_writer(&mut w, data).map_err(std::io::Error::other)?;
+        w.flush()?;
+        let f = w.into_inner().map_err(|e| e.into_error())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if wrote.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    wrote
+}
+
+/// Atomic write, 600: each write has its own tmp file so two writers of one file do not collide.
 pub fn write_file(path: &Path, buf: &[u8]) -> std::io::Result<()> {
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -147,22 +178,6 @@ pub fn read_from(path: &Path, off: u64) -> std::io::Result<Vec<u8>> {
 /// A file's last `n` bytes (all of it when shorter).
 pub fn read_tail(path: &Path, n: u64) -> std::io::Result<Vec<u8>> {
     read_from(path, std::fs::metadata(path)?.len().saturating_sub(n))
-}
-
-/// Field `n` of /proc/<pid>/stat after the command name (0 is the state, 1 the parent's pid).
-pub fn stat_field(pid: i64, n: usize) -> Option<String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name may hold spaces and parentheses itself.
-    stat.rsplit_once(')')?.1.split_whitespace().nth(n).map(String::from)
-}
-
-/// The pids of a process's children, from each of its threads.
-pub fn children(pid: i64) -> Vec<i64> {
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return vec![] };
-    (tasks.flatten())
-        .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
-        .flat_map(|c| c.split_whitespace().filter_map(|k| k.parse().ok()).collect::<Vec<i64>>())
-        .collect()
 }
 
 pub fn random_bytes(n: usize) -> Vec<u8> {
@@ -304,6 +319,11 @@ pub fn stamp(ms: &serde_json::Value) -> String {
     at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Parses an RFC 3339 timestamp into Unix seconds.
+pub(crate) fn parse_rfc3339(s: &str) -> Option<f64> {
+    chrono::DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.timestamp_millis() as f64 / 1000.0)
+}
+
 /// A yes or no from a tool call or a page: true, a non-zero number, or "true", "yes" or "1" (models send strings at times, and "false" must stay false).
 pub fn flag(v: &serde_json::Value) -> bool {
     match v {
@@ -314,7 +334,7 @@ pub fn flag(v: &serde_json::Value) -> bool {
     }
 }
 
-/// Python's truth: false, null, 0, "", [] and {} are false.
+/// JSON truthiness: false, null, 0, "", [] and {} are false.
 pub fn truthy(v: &serde_json::Value) -> bool {
     use serde_json::Value;
     match v {
@@ -356,6 +376,11 @@ pub fn trim_heap() {
     }
 }
 
+/// Fast substring check over raw bytes (an empty needle always matches).
+pub fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || memchr::memmem::find(hay, needle).is_some()
+}
+
 /// Shared lazy HTTP client: one TLS trust store across push, ASR and voice, built on first outbound request.
 pub fn http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
@@ -373,8 +398,11 @@ mod tests {
 
     #[test]
     fn login_error_says_where() {
-        assert!(turn_error("Not logged in · Please run /login").ends_with("run `claude` there and type /login."));
-        assert_eq!(turn_error("error_max_turns"), "error_max_turns");
+        let def = crate::workers::harness::KIND;
+        assert!(turn_error("Not logged in · Please run /login", Some(def)).ends_with(&format!("run `{def}` there and type /login.")));
+        assert!(turn_error("Not logged in", Some("codex")).ends_with("using `codex`."));
+        assert!(turn_error("Not logged in", None).ends_with("Log in on the server."));
+        assert_eq!(turn_error("error_max_turns", Some(def)), "error_max_turns");
     }
 
     #[test]

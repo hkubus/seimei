@@ -12,18 +12,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,7 +27,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -47,13 +40,12 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.layout.height
 
 // ---------- the theme picker: Menu, then Theme; each tile is a small chat in its theme's own tokens ----------
 
 private val MODES = listOf("system" to "System", "light" to "Light", "dark" to "Dark")
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ThemeSheet(vm: Seimei, done: () -> Unit) {
     val ctx = LocalContext.current
@@ -61,21 +53,33 @@ fun ThemeSheet(vm: Seimei, done: () -> Unit) {
     val dark = isDark(vm.themeMode)
     Sheet(done, "Theme") {
         ConnectedButtonGroup(MODES, vm.themeMode, { vm.setTheme(mode = it) })
-        for (pair in THEMES.chunked(2)) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        for (pair in appAvailableThemes(vm.customTheme).chunked(2)) Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             for (name in pair) {
                 val usable = name != "material-you" || dynamicColors
-                val t = remember(name, dark, vm.accent) { themeTokens(ctx, name, dark, vm.accent) }
-                val f = themeFile(ctx, name)
-                val sub = when {
-                    !usable -> "Needs Android 12"
-                    name == "material-you" -> "From your wallpaper"
-                    else -> f.getJSONObject(if (dark) "dark" else "light").getString("label")
+                val t = remember(name, dark, vm.accent, vm.customTheme) { themeTokens(ctx, name, dark, vm.accent, vm.customTheme) }
+                val (title, sub) = when (name) {
+                    CUSTOM_THEME -> {
+                        val c = vm.customTheme
+                        val label = c?.optJSONObject(if (dark) "dark" else "light")?.optString("label")?.ifEmpty { null }
+                            ?: if (dark) "Dark" else "Light"
+                        (c?.optString("name")?.ifEmpty { null } ?: "Custom") to label
+                    }
+                    "oled" -> "OLED" to (if (dark) "True black" else "Pure white")
+                    else -> {
+                        val f = themeFile(ctx, name)
+                        val s = when {
+                            !usable -> "Needs Android 12"
+                            name == "material-you" -> "From your wallpaper"
+                            else -> f.getJSONObject(if (dark) "dark" else "light").getString("label")
+                        }
+                        f.getString("name") to s
+                    }
                 }
-                Tile(f.getString("name"), sub, t, name == vm.theme, usable, Modifier.weight(1f)) { vm.setTheme(name = name) }
+                Tile(title, sub, t, name == vm.theme, usable, Modifier.weight(1f)) { vm.setTheme(name = name) }
             }
             if (pair.size == 1) Spacer(Modifier.weight(1f))
         }
-        if (vm.theme == "catppuccin") {
+        if (vm.theme == "catppuccin" || vm.theme == "oled") {
             val f = themeFile(ctx, "catppuccin")
             val accents = f.getJSONObject("accents").getJSONObject(if (dark) "dark" else "light")
             val on = vm.accent ?: f.getString("accent")

@@ -1,8 +1,8 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
-import { $, S, hooks, brand, el, svg, clock, dayLabel, at as atTime, duration, home, humanEffort, humanModel, short, when, getJSON, view, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
+import { $, S, hooks, brand, el, svg, clock, dayLabel, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, view, snack, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
 import { Renderer, COPY, doing as doingPhrase, elapsed, unobserveClips } from './chat.js';
 import { unobserveCharts } from './chart.js';
-import { sheet, showSheet, closeSheet } from './sheet.js';
+import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
 import { current as themeNow } from './theme.js';
 import { THR, threadDetails, sendSheet, threadSeen } from './threads.js';
 
@@ -109,7 +109,7 @@ async function refreshAll() {
 
 // The theme's project colors (Catppuccin's by default); a project keeps its place in the list everywhere.
 const TINTS = ['#89b4fa', '#a6e3a1', '#94e2d5', '#cba6f7', '#f5c2e7', '#b4befe', '#f9e2af', '#74c7ec', '#eba0ac', '#fab387'];
-export function tint(project) {
+function tint(project) {
   if (!project) return themeNow?.['text-3'] || '#a6adc8';
   const tints = themeNow?.tints || TINTS;
   let h = 0;
@@ -176,10 +176,10 @@ export function refreshRelativeTimes(root) {
   }
 }
 function syncAgentsTimer() {
-  const on = !document.hidden && S.tab === 'agents' && !archView && !pageOpen();
+  const on = !document.hidden && S.tab === 'agents' && !arch.isOpen() && !pageOpen();
   if (on && !agentsTimeTimer) {
     agentsTimeTimer = setInterval(() => {
-      if (document.hidden || S.tab !== 'agents' || archView || pageOpen()) return syncAgentsTimer();
+      if (document.hidden || S.tab !== 'agents' || arch.isOpen() || pageOpen()) return syncAgentsTimer();
       refreshRelativeTimes(page);
     }, 30000);
   } else if (!on && agentsTimeTimer) {
@@ -286,7 +286,7 @@ export function row(x, q = '') {
   return b;
 }
 
-function group(title, cls, items, q) {
+export function group(title, cls, items, q) {
   const sec = el('section', `agroup ${cls}`);
   const h = el('h2', null, title);
   h.hidden = !title;
@@ -296,25 +296,19 @@ function group(title, cls, items, q) {
 
 // ---------- the archive: rows hidden from the list; nothing is stopped or deleted ----------
 
-export const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
-let archView = false;
-let archQuery = '';
-let archUI = null;
-
-export const archOpen = () => archView;
-export function closeArch() {
-  archView = false;
-  archQuery = '';
-  if (archUI) archUI.input.value = '';
-  renderAgents();
-}
-
-function openArch() {
-  archView = true;
-  history.pushState({ arch: true }, '');
-  renderAgents();
-  page.scrollTop = 0;
-}
+export const ARCH = ICON.arch;
+const arch = createArchiveView({
+  stateKey: 'arch',
+  backLabel: 'Back to agents',
+  container: page,
+  items: archived,
+  match: (x, q) => x.find.some((f) => f && f.toLowerCase().includes(q)),
+  renderBody: (hits, q) => [hits.length ? group(q ? 'Matches' : '', 'done', hits, q)
+    : el('div', 'empty', q ? 'No matches' : 'Nothing archived. Idle ones move here after 12 hours.')],
+  onChange: renderAgents,
+});
+export const archOpen = arch.isOpen;
+export const closeArch = arch.close;
 
 export async function setArchived(x, on, undo = true) {
   const path = x.kind === 'worker' ? `api/workers/${encodeURIComponent(x.id)}/archive`
@@ -323,10 +317,16 @@ export async function setArchived(x, on, undo = true) {
   if (!r.ok) return snack(r.error);
   // An archived conversation is not kept in this browser.
   if (on && !(P && P.kind === x.kind && String(P.id) === String(x.id))) keep.drop(`${x.kind}-${x.id}`);
-  // The server's update follows; show it now.
-  if (x.kind === 'worker') for (const w of [...S.workers, ...(all || [])]) { if (w.id === x.id) w.archived = on; }
-  else if (x.kind === 'thread') for (const t of [...S.threads, ...(S.threadsAll || [])]) { if (t.id === x.id) t.archived = on; }
-  else for (const s of S.sessions) { if (s.pid === x.id) s.archived = on; }
+  // The server's update follows; show it now, replacing array refs so memoized counts/drawer lists refresh.
+  if (x.kind === 'worker') {
+    S.workers = S.workers.map((w) => (w.id === x.id ? { ...w, archived: on } : w));
+    if (all) all = all.map((w) => (w.id === x.id ? { ...w, archived: on } : w));
+  } else if (x.kind === 'thread') {
+    S.threads = S.threads.map((t) => (t.id === x.id ? { ...t, archived: on } : t));
+    if (S.threadsAll) S.threadsAll = S.threadsAll.map((t) => (t.id === x.id ? { ...t, archived: on } : t));
+  } else {
+    S.sessions = S.sessions.map((s) => (s.pid === x.id ? { ...s, archived: on } : s));
+  }
   if (P && P.kind === x.kind && P.id === x.id) {
     P.row.archived = on;
     head();
@@ -336,7 +336,7 @@ export async function setArchived(x, on, undo = true) {
   if (undo) snack(`${on ? 'Archived' : 'Unarchived'} ${x.name}`, { label: 'Undo', run: () => setArchived(x, !on, false) });
 }
 
-export function rowMenu(x) {
+function rowMenu(x) {
   const opt = (icon, label, hint, run) => {
     const b = el('button', 'mopt sl');
     b.type = 'button';
@@ -359,59 +359,10 @@ function archived() {
     ...S.sessions.filter((s) => s.archived).map(fromSession)].sort((a, b) => b.since - a.since);
 }
 
-function archRow(n) {
-  const b = el('button', 'archrow sl');
-  b.type = 'button';
-  const t = el('span', 'txt');
-  t.append(el('b', null, 'Archived'), el('span', null, `${n} shikigami and session${n === 1 ? '' : 's'}`));
-  const tl = el('span', 'tile done');
-  tl.append(svg(ARCH, 20));
-  b.append(tl, t, svg('m9 6 6 6-6 6', 20));
-  b.addEventListener('click', openArch);
-  return b;
-}
-
-function ensureArchUI() {
-  if (archUI) return archUI;
-  const head = el('div', 'ahead');
-  const back = el('button', 'back sl');
-  back.type = 'button';
-  back.setAttribute('aria-label', 'Back to agents');
-  back.append(svg('M15 5l-7 7 7 7', 22));
-  back.addEventListener('click', () => history.back());
-  const count = el('span', 'count');
-  head.append(back, el('h2', null, 'Archived'), count);
-  const search = el('label', 'asearch');
-  const input = el('input');
-  input.type = 'search';
-  input.placeholder = 'Search';
-  input.setAttribute('aria-label', 'Search the archive');
-  input.addEventListener('input', () => {
-    archQuery = input.value;
-    renderArch();
-  });
-  search.append(svg('M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5', 20), input);
-  archUI = { head, count, search, input };
-  return archUI;
-}
-
-function renderArch() {
-  const ui = ensureArchUI();
-  const list = archived();
-  const q = archQuery.trim().toLowerCase();
-  const hits = q ? list.filter((x) => x.find.some((f) => f && f.toLowerCase().includes(q))) : list;
-  ui.count.textContent = q ? `${hits.length} of ${list.length}` : `${list.length}`;
-  if (ui.input.value !== archQuery) ui.input.value = archQuery;
-  if (page.firstElementChild !== ui.head) page.replaceChildren(ui.head, ui.search);
-  while (ui.search.nextSibling) ui.search.nextSibling.remove();
-  if (hits.length) page.append(group(q ? 'Matches' : '', 'done', hits, q));
-  else page.append(el('div', 'empty', q ? 'No matches' : 'Nothing archived. Idle ones move here after 12 hours.'));
-}
-
 function renderAgents() {
-  if (archView) {
+  if (arch.isOpen()) {
     const top = page.scrollTop;
-    renderArch();
+    arch.render();
     page.scrollTop = top;
     return;
   }
@@ -435,8 +386,8 @@ function renderAgents() {
       parts.push(more);
     }
   }
-  const arch = archived().length;
-  if (arch) parts.push(archRow(arch));
+  const archCount = archived().length;
+  if (archCount) parts.push(arch.row(`${archCount} shikigami and session${archCount === 1 ? '' : 's'}`));
   if (!parts.length) {
     const empty = el('div', 'empty');
     empty.append(el('b', null, 'No shikigami or sessions yet'));
@@ -448,10 +399,7 @@ function renderAgents() {
 }
 
 export function showAgents() {
-  if (archView && !history.state?.arch) {
-    archView = false;
-    archQuery = '';
-  }
+  arch.sync();
   renderAgents();
   syncAgentsTimer();
   allFetch = 0;
@@ -473,11 +421,11 @@ function ring(pct) {
     b.append(svg('M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 7.5v.01', 22));
     return b;
   }
-  const n = Math.max(0, Math.min(100, pct ?? 0));
-  b.setAttribute('aria-label', pct == null ? 'Details' : `Context ${n}% used`);
+  const n = Math.max(0, Math.min(100, pct));
+  b.setAttribute('aria-label', `Context ${n}% used`);
   b.innerHTML = `<svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true"><circle class="t" cx="18" cy="18" r="15"/>`
     + `<circle class="f" cx="18" cy="18" r="15" pathLength="100" stroke-dasharray="${n} 100" transform="rotate(-90 18 18)"/></svg>`;
-  b.append(el('span', null, pct == null ? '' : String(n)));
+  b.append(el('span', null, String(n)));
   b.classList.toggle('hot', n >= 80);
   return b;
 }
@@ -1319,7 +1267,7 @@ document.addEventListener('visibilitychange', () => {
     pollTimer = 0;
     return;
   }
-  if (S.tab === 'agents' && !archView && !pageOpen()) refreshRelativeTimes(page);
+  if (S.tab === 'agents' && !arch.isOpen() && !pageOpen()) refreshRelativeTimes(page);
   // If offline, app.js es.onopen will call refreshPage() once the stream reconnects.
   if (S.online) refreshPage();
 });
@@ -1387,6 +1335,8 @@ function details() {
   }
   // Tunable controls as full-width 48px clickable segmented action rows.
   const tunable = P.kind === 'worker' && !['released', 'laptop'].includes(r.state);
+  const models = harnessModels(r);
+  const efforts = harnessEfforts(r);
   const effort = r.effort || r.effort_now;
   const effortText = r.effort_next ? `${humanEffort(effort)} -> ${humanEffort(r.effort_next)} next turn`
     : effort ? `${humanEffort(effort)}${r.effort || P.kind !== 'worker' ? '' : ' (default)'}` : 'Default';
@@ -1395,12 +1345,12 @@ function details() {
     const tuneRow = (k, v) => {
       const b = el('button', 'tune-row sl');
       b.type = 'button';
-      b.append(el('span', 'tk', k), el('span', 'tv', v || 'Default'), svg(CHEV, 18));
+      b.append(el('span', 'tk', k), el('span', 'tv', v || 'Default'), svg(ICON.chev, 18));
       b.addEventListener('click', () => changeSheet(r));
       tunes.append(b);
     };
-    tuneRow('Model', humanModel(r.model));
-    tuneRow('Effort', effortText);
+    if (models.length) tuneRow('Model', humanModel(r.model));
+    if (efforts.length) tuneRow('Effort', effortText);
     tuneRow('Permissions', MODE_LABEL[r.mode] || r.mode || 'Default');
     const quietBtn = el('button', 'tune-row sl');
     quietBtn.type = 'button';
@@ -1438,8 +1388,8 @@ function details() {
       fact('Changes', `${plural(r.diff.total_files, 'file')} (+${r.diff.total_additions || 0}/-${r.diff.total_deletions || 0}${uiPart})`);
     }
   }
+  if (!tunable || !models.length) fact('Model', r.model && humanModel(r.model));
   if (!tunable) {
-    fact('Model', r.model && humanModel(r.model));
     fact('Effort', effort && effortText);
     if (P.kind === 'worker') {
       fact('Permissions', MODE_LABEL[r.mode] || r.mode);
@@ -1478,35 +1428,14 @@ function details() {
 }
 
 const LOCK = 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1z';
-const CHEV = 'M9 6l6 6-6 6';
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const MODELS = ['opus', 'sonnet', 'haiku'];
 const MODE_LABEL = { plan: 'Plan', default: 'Default', acceptEdits: 'Allow edits', auto: 'Auto', dontAsk: "Only what's allowed", bypassPermissions: 'Bypass' };
 const MODE_NOTE = { plan: 'Propose a plan first', default: 'Ask before edits and commands', acceptEdits: 'Commands still ask', auto: 'Agent decides', dontAsk: 'Never asks', bypassPermissions: 'Deny rules still apply' };
 
 // One sheet for effort, model and permissions: only the user changes these here (seimei's tune tool does effort and model).
 function changeSheet(w) {
+  const models = harnessModels(w);
+  const efforts = harnessEfforts(w);
   const pick = { effort: w.effort_next || w.effort || w.effort_now || 'high', model: w.model, mode: w.mode };
-  const seg = (key, values, labelOf) => {
-    const row = el('div', 'seg');
-    row.setAttribute('role', 'radiogroup');
-    for (const v of values) {
-      const b = el('button', `sl${pick[key] === v ? ' on' : ''}`, labelOf(v));
-      b.type = 'button';
-      b.setAttribute('role', 'radio');
-      b.setAttribute('aria-checked', String(pick[key] === v));
-      b.addEventListener('click', () => {
-        pick[key] = v;
-        row.querySelectorAll('button').forEach((x) => {
-          const on = x === b;
-          x.classList.toggle('on', on);
-          x.setAttribute('aria-checked', String(on));
-        });
-      });
-      row.append(b);
-    }
-    return row;
-  };
   const modes = el('div', 'radios');
   const shown = ['plan', 'default', 'acceptEdits', 'bypassPermissions'];
   if (!shown.includes(w.mode)) shown.splice(3, 0, w.mode);
@@ -1519,39 +1448,30 @@ function changeSheet(w) {
     b.addEventListener('click', () => { pick.mode = m; modes.querySelectorAll('.radio').forEach((x) => x.classList.toggle('on', x === b)); });
     modes.append(b);
   }
-  const err = el('p', 'snote error');
-  err.hidden = true;
-  const cancel = el('button', 'btn text sl', 'Cancel');
-  const apply = el('button', 'btn filled sl', 'Apply');
-  cancel.type = apply.type = 'button';
-  cancel.addEventListener('click', () => details());
-  apply.addEventListener('click', async () => {
-    const p = P;
-    if (!p) return;
-    const body = {};
-    if (pick.effort !== (w.effort_next || w.effort || w.effort_now)) body.effort = pick.effort;
-    if (pick.model !== w.model) body.model = pick.model;
-    if (pick.mode !== w.mode) body.mode = pick.mode;
-    if (!Object.keys(body).length) return details();
-    apply.disabled = true;
-    const r = await postJSON(`api/workers/${encodeURIComponent(w.id)}/tune`, body);
-    apply.disabled = false;
-    if (P !== p) return;
-    if (!r.ok) {
-      err.textContent = r.error || "Couldn't change it";
-      err.hidden = false;
-      return;
-    }
-    P.row = { ...P.row, ...r };
-    details();
+  const parts = [];
+  if (efforts.length) parts.push(el('p', 'lab', 'Effort'), sheetSeg(efforts, pick.effort, (v) => { pick.effort = v; }, humanEffort));
+  if (models.length) parts.push(el('p', 'lab', 'Model'), sheetSeg(models, pick.model, (v) => { pick.model = v; }, humanModel));
+  parts.push(el('p', 'hint', 'From its next turn. A new model rebuilds the cache once.'), el('p', 'lab', 'Permissions'), modes);
+  sheetForm({
+    view: 'change',
+    title: `Change ${w.name}`,
+    parts,
+    onCancel: details,
+    onOk: async ({ fail }) => {
+      const p = P;
+      if (!p) return;
+      const body = {};
+      if (efforts.length && pick.effort !== (w.effort_next || w.effort || w.effort_now)) body.effort = pick.effort;
+      if (models.length && pick.model !== w.model) body.model = pick.model;
+      if (pick.mode !== w.mode) body.mode = pick.mode;
+      if (!Object.keys(body).length) return details();
+      const r = await postJSON(`api/workers/${encodeURIComponent(w.id)}/tune`, body);
+      if (P !== p) return;
+      if (!r.ok) return fail(r.error || "Couldn't change it");
+      P.row = { ...P.row, ...r };
+      details();
+    },
   });
-  const btns = el('div', 'dbtns');
-  btns.append(cancel, apply);
-  sheet.body.replaceChildren(el('h2', 'change-h', `Change ${w.name}`),
-    el('p', 'lab', 'Effort'), seg('effort', EFFORTS, humanEffort), el('p', 'lab', 'Model'), seg('model', MODELS, humanModel),
-    el('p', 'hint', 'From its next turn. A new model rebuilds the cache once.'),
-    el('p', 'lab', 'Permissions'), modes, err, btns);
-  showSheet('change');
 }
 
 function stopButton(w, kind, id) {
@@ -1934,7 +1854,6 @@ export async function openAt(kind, id, event) {
   });
 }
 export const openThread = (id) => openPage('thread', id);
-export const pageKind = () => (P ? P.kind : null);
 
 // A new side thread, from the top bar or about a message of seimei's (quote: its event id and text): a page with no thread yet.
 export function openDraft(quote = null) {

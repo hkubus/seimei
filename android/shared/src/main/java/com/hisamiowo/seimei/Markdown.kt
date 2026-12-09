@@ -235,6 +235,7 @@ class Markdown(private val c: MdColors) {
             }
             starts?.add(i)
             val fence = FENCE.find(line)
+            val img = localImageLine(line)
             val heading = HEADING.matchEntire(line)
             val maths = if (fence == null) display(ls, i, live) else null
             when {
@@ -257,8 +258,8 @@ class Markdown(private val c: MdColors) {
                     out.add(Block.Math(maths.first, parseMath(maths.first, display = true)))
                     i = maths.second + 1
                 }
-                localImageLine(line) != null -> {
-                    out.add(localImageLine(line)!!)
+                img != null -> {
+                    out.add(img)
                     i++
                 }
                 heading != null -> {

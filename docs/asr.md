@@ -30,7 +30,7 @@ seimei ranks the words for each request and caps the list at `vocab_max`, 100 by
 3. Live names: shikigami, sessions, projects and repos.
 4. Rare words from open board items.
 5. The focused window or the draft. For a window that is its title, and the identifiers of the repo a terminal is in.
-6. The auto list: rare words from your own recent turns and shell history, rebuilt at night.
+6. The auto list: rare words from your recent agent turns, shell history (fish, bash and zsh) and local repository names, rebuilt at night.
 
 A word is rare when it is not English, has 3 to 30 characters, and is not a hash or a file extension. English means hunspell en_US and the 20k most common words, downloaded once into `asr/`. Words merge case-insensitively, and the denylist goes last and always wins.
 
@@ -71,7 +71,7 @@ Only terms go out, never chat text. Terms can still name people and clients, so 
 
 Tap the mic to record, the square to stop, and x to drop the recording. The text lands at the cursor and is marked for 2 s.
 
-The clients send the speech phrase by phrase, as the laptop's dictate tool does. A pause ends a phrase, and that phrase goes to `/api/asr` while you go on talking. At the square only the last phrase is left to wait for.
+The clients send the speech phrase by phrase, as a local dictate tool does. A pause ends a phrase, and that phrase goes to `/api/asr` while you go on talking. At the square only the last phrase is left to wait for.
 
 - A phrase ends at a 400 ms pause or after 15 seconds. It goes out 250 ms into the pause, and is dropped if you go on talking.
 - Voice is the level over 100 ms, 8 dB above the room's noise floor (the 5th percentile of the last 10 s). A phrase keeps 500 ms from before it starts, and one with under 300 ms of voice is dropped.

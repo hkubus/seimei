@@ -1,5 +1,5 @@
 //! The user's sessions in Antigravity CLI (`agy`): found by the presence locks its processes hold, read from its transcript on disk.
-//! seimei never writes there: a message goes into the session's terminal window instead.
+//! seimei never writes to the transcript: messages go into the session's terminal window (directly or via its UDS inbox socket).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -13,10 +13,9 @@ use std::time::{Duration, Instant};
 use seimei_proto::BoxFuture;
 use serde_json::{Map, Value, json};
 
-use crate::cost::Spend;
 use crate::sessions::{self, Live, OpenCall, Own, Pending, SendOutcome, SessionSource};
 use crate::transcripts::summary;
-use crate::util::{as_text, chars, mtime, now};
+use crate::util::{as_text, chars, mtime, now, parse_rfc3339};
 use crate::workers::Agent;
 
 /// The kind its rows carry in the session list.
@@ -57,13 +56,12 @@ const DB_BUSY_TIMEOUT_MS: c_int = 200;
 const STEPS_CACHE_IDLE: Duration = Duration::from_secs(120);
 
 /// Cached list-row summary derived from a transcript and its live SQLite WAL tail.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct CachedBrief {
     tr_stamp: u64,
     db_stamp: u64,
     wal_stamp: u64,
     len: u64,
-    used: Instant,
     base_tail: Vec<Value>,
     base_line: String,
     base_model: Option<String>,
@@ -76,27 +74,12 @@ struct CachedBrief {
 
 impl CachedBrief {
     fn empty() -> CachedBrief {
-        CachedBrief {
-            tr_stamp: 0,
-            db_stamp: 0,
-            wal_stamp: 0,
-            len: 0,
-            used: Instant::now(),
-            base_tail: vec![],
-            base_line: String::new(),
-            base_model: None,
-            base_last_t: None,
-            last_t: None,
-            status: "idle".into(),
-            brief: brief(&[]),
-            model: None,
-        }
+        CachedBrief { status: "idle".into(), brief: brief(&[]), ..CachedBrief::default() }
     }
 }
 
 struct CachedSteps {
     stamp: u64,
-    used: Instant,
     steps: Arc<Vec<Value>>,
 }
 
@@ -104,45 +87,105 @@ struct CachedDbTail {
     db_stamp: u64,
     wal_stamp: u64,
     after_idx: i64,
-    used: Instant,
     steps: Arc<Vec<Value>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct TranscriptCursor {
     dev: u64,
     ino: u64,
     byte_offset: u64,
     checkpoints: usize,
     context_used: i64,
-    totals: BTreeMap<String, [i64; 3]>,
+    totals: BTreeMap<String, [u64; 3]>,
     last_step_index: Option<u64>,
     recent_steps: VecDeque<StepUsage>,
     recent_truncated: bool,
-    used: Instant,
 }
 
 impl TranscriptCursor {
     fn new(dev: u64, ino: u64) -> TranscriptCursor {
-        TranscriptCursor {
-            dev,
-            ino,
-            byte_offset: 0,
-            checkpoints: 0,
-            context_used: 0,
-            totals: BTreeMap::new(),
-            last_step_index: None,
-            recent_steps: VecDeque::new(),
-            recent_truncated: false,
-            used: Instant::now(),
+        TranscriptCursor { dev, ino, ..TranscriptCursor::default() }
+    }
+}
+
+struct Slot<T> {
+    used: Instant,
+    val: T,
+}
+
+impl<T> Slot<T> {
+    fn new(val: T) -> Slot<T> {
+        Slot { used: Instant::now(), val }
+    }
+
+    fn touch(&mut self) -> &mut T {
+        self.used = Instant::now();
+        &mut self.val
+    }
+}
+
+/// Unified per-path cache holding transcript briefs, parsed tails, live SQLite rows, and incremental cursors.
+#[derive(Default)]
+struct AgySessionCache {
+    brief: Option<Slot<CachedBrief>>,
+    steps: Option<Slot<CachedSteps>>,
+    db_tail: Option<Slot<CachedDbTail>>,
+    cursor: Option<Slot<TranscriptCursor>>,
+}
+
+impl AgySessionCache {
+    fn is_empty(&self) -> bool {
+        self.brief.is_none() && self.steps.is_none() && self.db_tail.is_none() && self.cursor.is_none()
+    }
+}
+
+static SESSION_CACHE: LazyLock<Mutex<HashMap<PathBuf, AgySessionCache>>> = LazyLock::new(Default::default);
+
+fn clear_slot(path: &Path, clear: impl FnOnce(&mut AgySessionCache)) {
+    let mut cache = SESSION_CACHE.lock().unwrap();
+    if let Some(e) = cache.get_mut(path) {
+        clear(e);
+        if e.is_empty() {
+            cache.remove(path);
         }
     }
 }
 
-static BRIEF_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedBrief>>> = LazyLock::new(Default::default);
-static STEPS_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedSteps>>> = LazyLock::new(Default::default);
-static DB_TAIL_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedDbTail>>> = LazyLock::new(Default::default);
-static CURSOR_CACHE: LazyLock<Mutex<HashMap<PathBuf, TranscriptCursor>>> = LazyLock::new(Default::default);
+/// Insert `val` into one slot of `SESSION_CACHE`, evicting the oldest occupied entry for that slot past `cap`.
+fn cache_put<T>(
+    cache: &mut HashMap<PathBuf, AgySessionCache>,
+    path: &Path,
+    cap: usize,
+    slot: fn(&mut AgySessionCache) -> &mut Option<Slot<T>>,
+    val: T,
+) {
+    let mut count = 0usize;
+    let mut oldest: Option<(PathBuf, Instant)> = None;
+    let mut present = false;
+    for (k, v) in cache.iter_mut() {
+        if let Some(s) = slot(v).as_ref() {
+            count += 1;
+            if k == path {
+                present = true;
+            }
+            if oldest.as_ref().is_none_or(|(_, t)| s.used < *t) {
+                oldest = Some((k.clone(), s.used));
+            }
+        }
+    }
+    if !present
+        && count >= cap
+        && let Some((old_key, _)) = oldest
+        && let Some(entry) = cache.get_mut(&old_key)
+    {
+        *slot(entry) = None;
+        if entry.is_empty() {
+            cache.remove(&old_key);
+        }
+    }
+    *slot(cache.entry(path.to_path_buf()).or_default()) = Some(Slot::new(val));
+}
 
 #[cfg(test)]
 static BRIEF_READS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
@@ -155,29 +198,31 @@ static CURSOR_BYTES_READ: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new
 
 /// Drop stale parsed transcript, brief, and SQLite tails so inactive session views return heap memory.
 pub fn evict_idle() {
-    let mut steps = STEPS_CACHE.lock().unwrap();
-    steps.retain(|_, v| v.used.elapsed() < STEPS_CACHE_IDLE);
-    steps.shrink_to_fit();
-    drop(steps);
-    let mut db = DB_TAIL_CACHE.lock().unwrap();
-    db.retain(|_, v| v.used.elapsed() < STEPS_CACHE_IDLE);
-    db.shrink_to_fit();
-    drop(db);
-    let mut briefs = BRIEF_CACHE.lock().unwrap();
-    briefs.retain(|_, v| v.used.elapsed() < STEPS_CACHE_IDLE);
-    briefs.shrink_to_fit();
-    drop(briefs);
-    for c in CURSOR_CACHE.lock().unwrap().values_mut() {
-        if c.used.elapsed() >= STEPS_CACHE_IDLE && c.recent_steps.len() > 1 {
-            let keep = c.recent_steps.pop_back();
-            c.recent_steps.clear();
-            c.recent_steps.shrink_to_fit();
-            if let Some(last) = keep {
-                c.recent_steps.push_back(last);
-            }
-            c.recent_truncated = true;
+    fn drop_stale<T>(slot: &mut Option<Slot<T>>) {
+        if slot.as_ref().is_some_and(|s| s.used.elapsed() >= STEPS_CACHE_IDLE) {
+            *slot = None;
         }
     }
+    let mut cache = SESSION_CACHE.lock().unwrap();
+    cache.retain(|_, e| {
+        drop_stale(&mut e.steps);
+        drop_stale(&mut e.db_tail);
+        drop_stale(&mut e.brief);
+        if let Some(s) = e.cursor.as_mut()
+            && s.used.elapsed() >= STEPS_CACHE_IDLE
+            && s.val.recent_steps.len() > 1
+        {
+            let keep = s.val.recent_steps.pop_back();
+            s.val.recent_steps.clear();
+            s.val.recent_steps.shrink_to_fit();
+            if let Some(last) = keep {
+                s.val.recent_steps.push_back(last);
+            }
+            s.val.recent_truncated = true;
+        }
+        !e.is_empty()
+    });
+    cache.shrink_to_fit();
 }
 
 /// SessionSource implementation for Antigravity CLI.
@@ -291,21 +336,10 @@ fn db_of(row: &Live) -> Option<PathBuf> {
         return Some(PathBuf::from(p));
     }
     let tr = row.rec["agy"]["transcript"].as_str().map(Path::new)?;
-    let logs = tr.parent()?;
-    if logs.file_name()? != "logs" {
-        return None;
-    }
-    let sys = logs.parent()?;
-    if sys.file_name()? != ".system_generated" {
-        return None;
-    }
-    let sid_dir = sys.parent()?;
-    let sid = sid_dir.file_name()?.to_str()?;
-    let brain = sid_dir.parent()?;
-    if brain.file_name()? != "brain" {
-        return None;
-    }
-    Some(db_path(brain.parent()?, sid))
+    let logs = tr.parent().filter(|p| p.file_name().is_some_and(|n| n == "logs"))?;
+    let sid_dir = logs.parent().filter(|p| p.file_name().is_some_and(|n| n == ".system_generated"))?.parent()?;
+    let brain = sid_dir.parent().filter(|p| p.file_name().is_some_and(|n| n == "brain"))?;
+    Some(db_path(brain.parent()?, sid_dir.file_name()?.to_str()?))
 }
 
 /// Read-only `libsqlite3.so.0` C API loaded dynamically so the binary carries no extra link dependency.
@@ -363,30 +397,30 @@ impl SqliteApi {
         let rc = unsafe {
             (self.open_v2)(uri.as_ptr(), &mut raw_db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, std::ptr::null())
         };
-        let conn = SqliteConn { api: self, db: raw_db };
-        if rc != SQLITE_OK || conn.db.is_null() {
+        let conn = SqliteGuard { ptr: raw_db, free: self.close_v2 };
+        if rc != SQLITE_OK || conn.ptr.is_null() {
             return None;
         }
-        unsafe { (self.busy_timeout)(conn.db, DB_BUSY_TIMEOUT_MS) };
+        unsafe { (self.busy_timeout)(conn.ptr, DB_BUSY_TIMEOUT_MS) };
         let sql = c"SELECT idx, step_type, status, step_payload FROM steps WHERE idx > ?1 ORDER BY idx DESC LIMIT ?2";
         let mut raw_stmt: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe { (self.prepare_v2)(conn.db, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
-        let stmt = SqliteStmt { api: self, stmt: raw_stmt };
-        if rc != SQLITE_OK || stmt.stmt.is_null() {
+        let rc = unsafe { (self.prepare_v2)(conn.ptr, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
+        let stmt = SqliteGuard { ptr: raw_stmt, free: self.finalize };
+        if rc != SQLITE_OK || stmt.ptr.is_null() {
             return None;
         }
-        if unsafe { (self.bind_int64)(stmt.stmt, 1, after_idx) } != SQLITE_OK
-            || unsafe { (self.bind_int64)(stmt.stmt, 2, DB_TAIL_LIMIT) } != SQLITE_OK
+        if unsafe { (self.bind_int64)(stmt.ptr, 1, after_idx) } != SQLITE_OK
+            || unsafe { (self.bind_int64)(stmt.ptr, 2, DB_TAIL_LIMIT) } != SQLITE_OK
         {
             return None;
         }
         let mut out = vec![];
-        while unsafe { (self.step)(stmt.stmt) } == SQLITE_ROW {
-            let idx = unsafe { (self.column_int64)(stmt.stmt, 0) };
-            let step_type = unsafe { (self.column_int64)(stmt.stmt, 1) };
-            let status = unsafe { (self.column_int64)(stmt.stmt, 2) };
-            let ptr = unsafe { (self.column_blob)(stmt.stmt, 3) };
-            let len = unsafe { (self.column_bytes)(stmt.stmt, 3) };
+        while unsafe { (self.step)(stmt.ptr) } == SQLITE_ROW {
+            let idx = unsafe { (self.column_int64)(stmt.ptr, 0) };
+            let step_type = unsafe { (self.column_int64)(stmt.ptr, 1) };
+            let status = unsafe { (self.column_int64)(stmt.ptr, 2) };
+            let ptr = unsafe { (self.column_blob)(stmt.ptr, 3) };
+            let len = unsafe { (self.column_bytes)(stmt.ptr, 3) };
             let payload = if !ptr.is_null() && len > 0 {
                 unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize) }
             } else {
@@ -403,28 +437,15 @@ impl SqliteApi {
     }
 }
 
-struct SqliteConn<'a> {
-    api: &'a SqliteApi,
-    db: *mut c_void,
+struct SqliteGuard {
+    ptr: *mut c_void,
+    free: unsafe extern "C" fn(*mut c_void) -> c_int,
 }
 
-impl Drop for SqliteConn<'_> {
+impl Drop for SqliteGuard {
     fn drop(&mut self) {
-        if !self.db.is_null() {
-            unsafe { (self.api.close_v2)(self.db) };
-        }
-    }
-}
-
-struct SqliteStmt<'a> {
-    api: &'a SqliteApi,
-    stmt: *mut c_void,
-}
-
-impl Drop for SqliteStmt<'_> {
-    fn drop(&mut self) {
-        if !self.stmt.is_null() {
-            unsafe { (self.api.finalize)(self.stmt) };
+        if !self.ptr.is_null() {
+            unsafe { (self.free)(self.ptr) };
         }
     }
 }
@@ -487,50 +508,36 @@ impl<'a> Iterator for PbIter<'a> {
     type Item = (u32, WireVal<'a>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.pos >= self.buf.len() {
-            return None;
-        }
         let tag = decode_varint(self.buf, &mut self.pos)?;
         let field = (tag >> 3) as u32;
-        if field == 0 {
-            self.pos = self.buf.len();
-            return None;
-        }
-        let val = match tag & 7 {
-            0 => WireVal::Varint(decode_varint(self.buf, &mut self.pos)?),
-            1 => {
-                if self.pos + 8 > self.buf.len() {
-                    self.pos = self.buf.len();
-                    return None;
+        let val = if field == 0 {
+            None
+        } else {
+            match tag & 7 {
+                0 => decode_varint(self.buf, &mut self.pos).map(WireVal::Varint),
+                1 | 5 => {
+                    let skip = if tag & 7 == 1 { 8 } else { 4 };
+                    self.pos.checked_add(skip).filter(|&end| end <= self.buf.len()).map(|end| {
+                        self.pos = end;
+                        WireVal::Fixed
+                    })
                 }
-                self.pos += 8;
-                WireVal::Fixed
-            }
-            2 => {
-                let len = usize::try_from(decode_varint(self.buf, &mut self.pos)?).ok()?;
-                let end = self.pos.checked_add(len)?;
-                if end > self.buf.len() {
-                    self.pos = self.buf.len();
-                    return None;
-                }
-                let slice = &self.buf[self.pos..end];
-                self.pos = end;
-                WireVal::Bytes(slice)
-            }
-            5 => {
-                if self.pos + 4 > self.buf.len() {
-                    self.pos = self.buf.len();
-                    return None;
-                }
-                self.pos += 4;
-                WireVal::Fixed
-            }
-            _ => {
-                self.pos = self.buf.len();
-                return None;
+                2 => decode_varint(self.buf, &mut self.pos)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .and_then(|len| self.pos.checked_add(len))
+                    .filter(|&end| end <= self.buf.len())
+                    .map(|end| {
+                        let slice = &self.buf[self.pos..end];
+                        self.pos = end;
+                        WireVal::Bytes(slice)
+                    }),
+                _ => None,
             }
         };
-        Some((field, val))
+        if val.is_none() {
+            self.pos = self.buf.len();
+        }
+        val.map(|v| (field, v))
     }
 }
 
@@ -559,31 +566,39 @@ fn pb_timestamp(bytes: &[u8]) -> Option<String> {
     chrono::DateTime::from_timestamp(secs, nanos).map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
+fn pb_field(bytes: &[u8], field: u32) -> Option<&[u8]> {
+    PbIter::new(bytes).find_map(|(f, v)| match v {
+        WireVal::Bytes(b) if f == field => Some(b),
+        _ => None,
+    })
+}
+
 fn pb_first_str(bytes: &[u8], fields: &[u32]) -> String {
-    for want in fields {
-        for (f, v) in PbIter::new(bytes) {
-            if f == *want
-                && let WireVal::Bytes(b) = v
-                && !b.is_empty()
-            {
-                return pb_string(b);
-            }
+    for &want in fields {
+        if let Some(b) = pb_field(bytes, want)
+            && !b.is_empty()
+        {
+            return pb_string(b);
         }
     }
     String::new()
 }
 
-fn db_step_type(code: i64) -> Option<&'static str> {
-    match code {
-        14 => Some("USER_INPUT"),
-        15 => Some("PLANNER_RESPONSE"),
-        17 => Some("ERROR_MESSAGE"),
-        23 => Some("CHECKPOINT"),
-        101 => Some("SYSTEM_MESSAGE"),
-        132 => Some("GENERIC"),
-        _ => None,
+fn pb_nested_str(mut bytes: &[u8], path: &[u32], leaf_fields: &[u32]) -> String {
+    for &f in path {
+        let Some(next) = pb_field(bytes, f) else { return String::new() };
+        bytes = next;
     }
+    pb_first_str(bytes, leaf_fields)
 }
+
+/// Simple text-only step types: `(step_type_code, json_type, nested_path, leaf_fields)`.
+const SIMPLE_DB_STEPS: [(i64, &str, &[u32], &[u32]); 4] = [
+    (17, "ERROR_MESSAGE", &[24, 3], &[2, 3, 1]),
+    (23, "CHECKPOINT", &[], &[]),
+    (101, "SYSTEM_MESSAGE", &[114], &[1]),
+    (132, "GENERIC", &[140, 2], &[1]),
+];
 
 fn db_status(code: i64) -> &'static str {
     match code {
@@ -601,56 +616,32 @@ fn db_status(code: i64) -> &'static str {
 
 /// Decode one SQLite `steps` row into the same JSON step shape `transcript_full.jsonl` uses.
 fn decode_db_step(idx: u64, step_type: i64, status: i64, payload: &[u8]) -> Option<Value> {
-    let kind = db_step_type(step_type)?;
-    let mut created_at: Option<String> = None;
-    let mut error_text = String::new();
     let mut content = String::new();
     let mut thinking = String::new();
     let mut tool_calls: Vec<Value> = vec![];
     let mut media: Vec<Value> = vec![];
 
-    for (f, v) in PbIter::new(payload) {
-        let WireVal::Bytes(b) = v else { continue };
-        match f {
-            5 => {
-                for (mf, mv) in PbIter::new(b) {
-                    if mf == 1
-                        && let WireVal::Bytes(tb) = mv
-                    {
-                        created_at = pb_timestamp(tb);
-                    }
-                }
-            }
-            31 => {
-                error_text = pb_first_str(b, &[2, 3]);
-            }
-            19 if step_type == 14 => {
+    let kind = match step_type {
+        14 => {
+            if let Some(b) = pb_field(payload, 19) {
                 content = pb_first_str(b, &[2]);
-                if content.is_empty() {
-                    for (uf, uv) in PbIter::new(b) {
-                        if uf == 3
-                            && let WireVal::Bytes(ub) = uv
-                        {
-                            content = pb_first_str(ub, &[1]);
-                            if !content.is_empty() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                // Field 9 is one attached file: its mime type (1) and path (5); its bytes (2) stay out.
                 for (uf, uv) in PbIter::new(b) {
-                    if uf == 9
-                        && let WireVal::Bytes(mb) = uv
-                    {
-                        let uri = pb_first_str(mb, &[5]);
+                    let WireVal::Bytes(ub) = uv else { continue };
+                    if uf == 3 && content.is_empty() {
+                        content = pb_first_str(ub, &[1]);
+                    } else if uf == 9 {
+                        // Field 9 is one attached file: its mime type (1) and path (5); its bytes (2) stay out.
+                        let uri = pb_first_str(ub, &[5]);
                         if !uri.is_empty() {
-                            media.push(json!({"mime_type": pb_first_str(mb, &[1]), "uri": uri}));
+                            media.push(json!({"mime_type": pb_first_str(ub, &[1]), "uri": uri}));
                         }
                     }
                 }
             }
-            20 if step_type == 15 => {
+            "USER_INPUT"
+        }
+        15 => {
+            if let Some(b) = pb_field(payload, 20) {
                 let mut modified = String::new();
                 for (pf, pv) in PbIter::new(b) {
                     let WireVal::Bytes(pb) = pv else { continue };
@@ -659,55 +650,35 @@ fn decode_db_step(idx: u64, step_type: i64, status: i64, payload: &[u8]) -> Opti
                         3 => thinking = pb_string(pb),
                         8 => modified = pb_string(pb),
                         7 => {
-                            let (mut name, mut args_raw) = (String::new(), String::new());
-                            for (tf, tv) in PbIter::new(pb) {
-                                let WireVal::Bytes(tb) = tv else { continue };
-                                match tf {
-                                    2 => name = pb_string(tb),
-                                    3 => args_raw = pb_string(tb),
-                                    _ => {}
-                                }
-                            }
+                            let name = pb_first_str(pb, &[2]);
                             if !name.is_empty() {
-                                let args = serde_json::from_str::<Value>(&args_raw).unwrap_or_else(|_| json!({}));
+                                let args = serde_json::from_str::<Value>(&pb_first_str(pb, &[3]))
+                                    .unwrap_or_else(|_| json!({}));
                                 tool_calls.push(json!({"name": name, "args": args}));
                             }
                         }
                         _ => {}
                     }
                 }
-                if content.is_empty() && !modified.is_empty() {
+                if content.is_empty() {
                     content = modified;
                 }
             }
-            24 if step_type == 17 => {
-                for (ef, ev) in PbIter::new(b) {
-                    if ef == 3
-                        && let WireVal::Bytes(eb) = ev
-                    {
-                        content = pb_first_str(eb, &[2, 3, 1]);
-                    }
-                }
-            }
-            114 if step_type == 101 => {
-                content = pb_first_str(b, &[1]);
-            }
-            140 if step_type == 132 => {
-                for (gf, gv) in PbIter::new(b) {
-                    if gf == 2
-                        && let WireVal::Bytes(gb) = gv
-                    {
-                        content = pb_first_str(gb, &[1]);
-                    }
-                }
-            }
-            _ => {}
+            "PLANNER_RESPONSE"
         }
-    }
+        code => {
+            let &(_, kind, path, leaves) = SIMPLE_DB_STEPS.iter().find(|r| r.0 == code)?;
+            if !leaves.is_empty() {
+                content = pb_nested_str(payload, path, leaves);
+            }
+            kind
+        }
+    };
 
-    if content.is_empty() && !error_text.is_empty() {
-        content = error_text;
+    if content.is_empty() {
+        content = pb_nested_str(payload, &[31], &[2, 3]);
     }
+    let created_at = pb_field(payload, 5).and_then(|b| pb_field(b, 1)).and_then(pb_timestamp);
 
     let mut obj = Map::new();
     obj.insert("step_index".into(), json!(idx));
@@ -719,11 +690,10 @@ fn decode_db_step(idx: u64, step_type: i64, status: i64, payload: &[u8]) -> Opti
     if let Some(ts) = created_at {
         obj.insert("created_at".into(), json!(ts));
     }
-    if !content.is_empty() {
-        obj.insert("content".into(), json!(content));
-    }
-    if !thinking.is_empty() {
-        obj.insert("thinking".into(), json!(thinking));
+    for (k, v) in [("content", content), ("thinking", thinking)] {
+        if !v.is_empty() {
+            obj.insert(k.into(), json!(v));
+        }
     }
     if !tool_calls.is_empty() {
         obj.insert("tool_calls".into(), Value::Array(tool_calls));
@@ -734,24 +704,28 @@ fn decode_db_step(idx: u64, step_type: i64, status: i64, payload: &[u8]) -> Opti
     Some(Value::Object(obj))
 }
 
-/// Highest flushed step index to skip when querying SQLite, stepping back before any open step in the latest turn.
-fn overlay_watermark(base: &[Value]) -> i64 {
-    if base.is_empty() {
-        return -1;
-    }
-    let last_turn = base
+/// Earliest non-terminal step index within the latest turn, if any.
+fn first_open_step(steps: &[Value]) -> Option<u64> {
+    let last_turn = steps
         .iter()
         .rev()
         .find(|s| matches!(s["type"].as_str(), Some("PLANNER_RESPONSE" | "USER_INPUT")))
         .and_then(|s| s["step_index"].as_u64())
         .unwrap_or(0);
-    let first_open = base
+    steps
         .iter()
         .filter(|s| !is_terminal(s))
         .filter_map(|s| s["step_index"].as_u64())
         .filter(|&idx| idx >= last_turn)
-        .min();
-    if let Some(open) = first_open {
+        .min()
+}
+
+/// Highest flushed step index to skip when querying SQLite, stepping back before any open step in the latest turn.
+fn overlay_watermark(base: &[Value]) -> i64 {
+    if base.is_empty() {
+        return -1;
+    }
+    if let Some(open) = first_open_step(base) {
         return (open as i64) - 1;
     }
     base.iter().filter_map(|s| s["step_index"].as_u64()).max().map_or(-1, |n| n as i64)
@@ -789,18 +763,17 @@ fn merge_steps(base: &[Value], overlay: &[Value]) -> Vec<Value> {
 fn read_db_tail_cached(db: &Path, after_idx: i64) -> Arc<Vec<Value>> {
     let (db_stamp, wal_stamp) = db_stamps(db);
     if db_stamp == 0 && wal_stamp == 0 {
-        DB_TAIL_CACHE.lock().unwrap().remove(db);
+        clear_slot(db, |e| e.db_tail = None);
         return Arc::new(vec![]);
     }
     {
-        let mut cache = DB_TAIL_CACHE.lock().unwrap();
-        if let Some(hit) = cache.get_mut(db)
-            && hit.db_stamp == db_stamp
-            && hit.wal_stamp == wal_stamp
-            && hit.after_idx == after_idx
+        let mut cache = SESSION_CACHE.lock().unwrap();
+        if let Some(hit) = cache.get_mut(db).and_then(|e| e.db_tail.as_mut())
+            && hit.val.db_stamp == db_stamp
+            && hit.val.wal_stamp == wal_stamp
+            && hit.val.after_idx == after_idx
         {
-            hit.used = Instant::now();
-            return hit.steps.clone();
+            return hit.touch().steps.clone();
         }
     }
     let Some(api) = SQLITE.as_ref() else {
@@ -811,17 +784,8 @@ fn read_db_tail_cached(db: &Path, after_idx: i64) -> Arc<Vec<Value>> {
         *DB_READS.lock().unwrap().entry(db.to_path_buf()).or_default() += 1;
     }
     let steps = Arc::new(api.query_steps_after(db, after_idx).unwrap_or_default());
-    let mut cache = DB_TAIL_CACHE.lock().unwrap();
-    if cache.len() >= DB_TAIL_CACHE_CAP
-        && !cache.contains_key(db)
-        && let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone())
-    {
-        cache.remove(&oldest);
-    }
-    cache.insert(
-        db.to_path_buf(),
-        CachedDbTail { db_stamp, wal_stamp, after_idx, used: Instant::now(), steps: steps.clone() },
-    );
+    let mut cache = SESSION_CACHE.lock().unwrap();
+    cache_put(&mut cache, db, DB_TAIL_CACHE_CAP, |e| &mut e.db_tail, CachedDbTail { db_stamp, wal_stamp, after_idx, steps: steps.clone() });
     steps
 }
 
@@ -922,19 +886,16 @@ fn read_steps_tail(path: &Path, tail: u64) -> Result<Vec<Value>, String> {
 fn read_steps_cached(path: &Path, db: Option<&Path>) -> Result<Arc<Vec<Value>>, String> {
     let stamp = sessions::file_stamp(path);
     let base = if stamp == 0 {
-        STEPS_CACHE.lock().unwrap().remove(path);
+        clear_slot(path, |e| e.steps = None);
         Arc::new(vec![])
     } else {
         let cached = {
-            let mut cache = STEPS_CACHE.lock().unwrap();
-            if let Some(hit) = cache.get_mut(path)
-                && hit.stamp == stamp
-            {
-                hit.used = Instant::now();
-                Some(hit.steps.clone())
-            } else {
-                None
-            }
+            let mut cache = SESSION_CACHE.lock().unwrap();
+            cache
+                .get_mut(path)
+                .and_then(|e| e.steps.as_mut())
+                .filter(|hit| hit.val.stamp == stamp)
+                .map(|hit| hit.touch().steps.clone())
         };
         if let Some(hit) = cached {
             hit
@@ -946,19 +907,13 @@ fn read_steps_cached(path: &Path, db: Option<&Path>) -> Result<Arc<Vec<Value>>, 
             let steps = match read_steps_tail(path, TAIL) {
                 Ok(s) => Arc::new(s),
                 Err(_) if !path.exists() => {
-                    STEPS_CACHE.lock().unwrap().remove(path);
+                    clear_slot(path, |e| e.steps = None);
                     Arc::new(vec![])
                 }
                 Err(e) => return Err(e),
             };
-            let mut cache = STEPS_CACHE.lock().unwrap();
-            if cache.len() >= STEPS_CACHE_CAP
-                && !cache.contains_key(path)
-                && let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone())
-            {
-                cache.remove(&oldest);
-            }
-            cache.insert(path.to_path_buf(), CachedSteps { stamp, used: Instant::now(), steps: steps.clone() });
+            let mut cache = SESSION_CACHE.lock().unwrap();
+            cache_put(&mut cache, path, STEPS_CACHE_CAP, |e| &mut e.steps, CachedSteps { stamp, steps: steps.clone() });
             steps
         }
     };
@@ -977,17 +932,17 @@ fn read_brief(path: &Path, db: Option<&Path>) -> Result<CachedBrief, String> {
     let tr_stamp = sessions::file_stamp(path);
     let (db_stamp, wal_stamp) = db.map(db_stamps).unwrap_or((0, 0));
     if tr_stamp == 0 && db_stamp == 0 && wal_stamp == 0 {
-        BRIEF_CACHE.lock().unwrap().remove(path);
+        clear_slot(path, |e| e.brief = None);
         return Ok(CachedBrief::empty());
     }
     let prev = {
-        let mut cache = BRIEF_CACHE.lock().unwrap();
-        if let Some(hit) = cache.get_mut(path) {
-            hit.used = Instant::now();
-            if hit.tr_stamp == tr_stamp && hit.db_stamp == db_stamp && hit.wal_stamp == wal_stamp {
-                return Ok(hit.clone());
+        let mut cache = SESSION_CACHE.lock().unwrap();
+        if let Some(hit) = cache.get_mut(path).and_then(|e| e.brief.as_mut()) {
+            let b = hit.touch();
+            if b.tr_stamp == tr_stamp && b.db_stamp == db_stamp && b.wal_stamp == wal_stamp {
+                return Ok(b.clone());
             }
-            Some(hit.clone())
+            Some(b.clone())
         } else {
             None
         }
@@ -1047,7 +1002,6 @@ fn read_brief(path: &Path, db: Option<&Path>) -> Result<CachedBrief, String> {
         db_stamp,
         wal_stamp,
         len,
-        used: Instant::now(),
         base_tail,
         base_line,
         base_model,
@@ -1057,11 +1011,8 @@ fn read_brief(path: &Path, db: Option<&Path>) -> Result<CachedBrief, String> {
         brief: b,
         model,
     };
-    let mut cache = BRIEF_CACHE.lock().unwrap();
-    if cache.len() >= BRIEF_CACHE_CAP && !cache.contains_key(path) {
-        cache.clear();
-    }
-    cache.insert(path.to_path_buf(), entry.clone());
+    let mut cache = SESSION_CACHE.lock().unwrap();
+    cache_put(&mut cache, path, BRIEF_CACHE_CAP, |e| &mut e.brief, entry.clone());
     Ok(entry)
 }
 
@@ -1241,9 +1192,7 @@ fn call_summary(args: &Value) -> String {
 
 /// Parse an RFC 3339 timestamp (`2026-11-28T12:16:43Z`) to Unix seconds.
 fn secs(v: &Value) -> f64 {
-    v.as_str()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map_or(0.0, |dt| dt.timestamp_millis() as f64 / 1000.0)
+    v.as_str().and_then(parse_rfc3339).unwrap_or(0.0)
 }
 
 /// Tool calls still awaiting a matching completed result step at the end of `steps`.
@@ -1326,6 +1275,23 @@ fn brief(steps: &[Value]) -> Value {
     sessions::outside_brief(&last, &open_calls(steps))
 }
 
+fn live_row(sid: &str, name: String, status: String, since: f64, active: f64, cwd: String, rec: Value) -> Live {
+    Live {
+        name,
+        pid: key(sid),
+        session_id: sid.to_string(),
+        status,
+        since,
+        active,
+        cwd,
+        kind: KIND.into(),
+        rec,
+        origin: String::new(),
+        origin_pid: 0,
+        view_pid: 0,
+    }
+}
+
 fn row(h: &Held) -> Option<Live> {
     let path = view_transcript_path(&h.root, &h.sid);
     let db = db_path(&h.root, &h.sid);
@@ -1338,34 +1304,18 @@ fn row(h: &Held) -> Option<Live> {
     let made = if made > 0.0 { made } else { now() };
     let active = cached.last_t.map_or(made, |t| t.max(made));
     let st = fault.as_ref().map_or(cached.status, |e| format!("unreadable: {e}"));
-    let title = annotation_title(&h.root, &h.sid);
+    let name = annotation_title(&h.root, &h.sid).unwrap_or_else(|| format!("agy {}", chars(&h.sid, 8)));
     let mut rec = cached.brief;
     let scr = crate::terminal::screen_of(h.pid);
     rec["agy"] = json!({
-        "transcript": path,
-        "db": db,
-        "holder": h.pid,
-        "screen": scr,
-        "inbox": sessions::inbox_path(KIND, &h.sid),
+        "transcript": path, "db": db, "holder": h.pid, "screen": scr, "inbox": sessions::inbox_path(KIND, &h.sid),
     });
     rec["reach"] = json!(crate::terminal::reachable(scr));
     if let Some(m) = cached.model {
         rec["model"] = json!(m);
     }
-    Some(Live {
-        name: title.unwrap_or_else(|| format!("agy {}", chars(&h.sid, 8))),
-        pid: key(&h.sid),
-        session_id: h.sid.clone(),
-        status: st,
-        since: cached.last_t.unwrap_or(active),
-        active,
-        cwd: std::fs::read_link(format!("/proc/{}/cwd", h.pid)).map(|p| p.display().to_string()).unwrap_or_default(),
-        kind: KIND.into(),
-        rec,
-        origin: String::new(),
-        origin_pid: 0,
-        view_pid: 0,
-    })
+    let cwd = std::fs::read_link(format!("/proc/{}/cwd", h.pid)).map(|p| p.display().to_string()).unwrap_or_default();
+    Some(live_row(&h.sid, name, st, cached.last_t.unwrap_or(active), active, cwd, rec))
 }
 
 /// The user's sessions open in Antigravity CLI, newest activity first; seimei's own are left out.
@@ -1382,27 +1332,8 @@ fn inbox_rows(own: &Own) -> Vec<Live> {
         .filter(|h| !own.contains_key(&h.sid))
         .map(|h| {
             let scr = crate::terminal::screen_of(h.pid);
-            let rec = json!({
-                "agy": {
-                    "holder": h.pid,
-                    "screen": scr,
-                    "inbox": sessions::inbox_path(KIND, &h.sid),
-                }
-            });
-            Live {
-                name: format!("agy {}", chars(&h.sid, 8)),
-                pid: key(&h.sid),
-                session_id: h.sid,
-                status: String::new(),
-                since: 0.0,
-                active: 0.0,
-                cwd: String::new(),
-                kind: KIND.into(),
-                rec,
-                origin: String::new(),
-                origin_pid: 0,
-                view_pid: 0,
-            }
+            let rec = json!({"agy": {"holder": h.pid, "screen": scr, "inbox": sessions::inbox_path(KIND, &h.sid)}});
+            live_row(&h.sid, h.sid.clone(), String::new(), 0.0, 0.0, String::new(), rec)
         })
         .collect()
 }
@@ -1560,21 +1491,9 @@ pub fn timeline(row: &Live, from: Option<u64>) -> Result<Value, String> {
 }
 
 fn timeline_from_steps(steps: &[Value], from: Option<u64>) -> Value {
-    let last_turn = steps
-        .iter()
-        .rev()
-        .find(|s| matches!(s["type"].as_str(), Some("PLANNER_RESPONSE" | "USER_INPUT")))
-        .and_then(|s| s["step_index"].as_u64())
-        .unwrap_or(0);
-    let first_open = steps
-        .iter()
-        .filter(|s| !is_terminal(s))
-        .filter_map(|s| s["step_index"].as_u64())
-        .filter(|&idx| idx >= last_turn)
-        .min();
     let end = steps.iter().filter_map(|s| s["step_index"].as_u64()).max().map_or(0, |n| n + 1);
     // Hold `next` at the earliest non-terminal step in the active turn so live steps re-emit as they grow, without letting stale RUNNING steps from earlier turns pin `next` in the past.
-    let next = first_open.unwrap_or(end).max(from.unwrap_or(0));
+    let next = first_open_step(steps).unwrap_or(end).max(from.unwrap_or(0));
     let mut reset =
         from.is_some_and(|f| steps.first().and_then(|s| s["step_index"].as_u64()).is_some_and(|first| first > f));
     let mut events = page_events(steps, if reset { None } else { from });
@@ -1762,16 +1681,9 @@ pub fn parse_quota(raw: &Value, primary_model: &str) -> Option<(Map<String, Valu
         return None;
     }
     let primary_idx = groups.iter().position(|g| is_primary_group(g, primary_model)).unwrap_or(0);
-    let mut order: Vec<usize> = Vec::with_capacity(groups.len());
-    order.push(primary_idx);
-    for i in 0..groups.len() {
-        if i != primary_idx {
-            order.push(i);
-        }
-    }
     let mut windows = Map::new();
     let mut rejected = false;
-    for idx in order {
+    for idx in std::iter::once(primary_idx).chain((0..groups.len()).filter(|&i| i != primary_idx)) {
         let g = &groups[idx];
         let gname = g["name"].as_str().unwrap_or("").trim();
         let short = short_group(gname);
@@ -1781,48 +1693,28 @@ pub fn parse_quota(raw: &Value, primary_model: &str) -> Option<(Map<String, Valu
         for b in buckets {
             let Some(rem) = b["remaining_fraction"].as_f64() else { continue };
             let remaining = rem.clamp(0.0, 1.0);
-            let utilization = (1.0 - remaining).clamp(0.0, 1.0);
             let win = b["window"].as_str().unwrap_or("");
             let id = b["id"].as_str().unwrap_or("");
-            let key = if is_primary {
-                match win {
-                    "5h" => "five_hour".to_string(),
-                    "weekly" => "seven_day".to_string(),
-                    _ if !id.is_empty() => id.to_string(),
-                    _ => format!("{short}-{win}"),
-                }
-            } else if !id.is_empty() {
-                id.to_string()
-            } else {
-                format!("{short}-{win}")
+            let key = match (is_primary, win) {
+                (true, "5h") => "five_hour".to_string(),
+                (true, "weekly") => "seven_day".to_string(),
+                _ if !id.is_empty() => id.to_string(),
+                _ => format!("{short}-{win}"),
             };
             let wtitle = window_title(win, b["name"].as_str().unwrap_or(""));
             let label = if short.is_empty() { wtitle } else { format!("{short} {wtitle}") };
-            let resets_at = b["reset_time"]
-                .as_str()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.timestamp_millis() as f64 / 1000.0)
-                .filter(|&t| t > 0.0);
-            if is_primary && remaining <= 0.0 {
-                rejected = true;
-            }
+            let resets_at = b["reset_time"].as_str().and_then(parse_rfc3339).filter(|&t| t > 0.0);
+            rejected |= is_primary && remaining <= 0.0;
             windows.insert(
                 key,
                 json!({
-                    "label": label,
-                    "group": gname,
-                    "window": win,
-                    "utilization": utilization,
-                    "remaining": remaining,
-                    "resets_at": resets_at,
+                    "label": label, "group": gname, "window": win,
+                    "utilization": (1.0 - remaining).clamp(0.0, 1.0), "remaining": remaining, "resets_at": resets_at,
                 }),
             );
         }
     }
-    if windows.is_empty() {
-        return None;
-    }
-    Some((windows, if rejected { "rejected".into() } else { "allowed".into() }))
+    (!windows.is_empty()).then(|| (windows, if rejected { "rejected".into() } else { "allowed".into() }))
 }
 
 /// Query Antigravity's live quota via `agy -p /usage --output-format json`.
@@ -1856,8 +1748,10 @@ pub async fn fetch_quota(cfg: &QuotaPoll) -> Result<(Map<String, Value>, String)
     parse_quota(&parsed, &cfg.primary_model).ok_or_else(|| "agy /usage returned no quota groups".into())
 }
 
+use crate::util::has_bytes;
+
 #[derive(serde::Deserialize)]
-struct CursorLine<'a> {
+struct PlannerLine<'a> {
     #[serde(rename = "type", default)]
     kind: Option<&'a str>,
     #[serde(default)]
@@ -1874,46 +1768,74 @@ struct CursorLine<'a> {
     cache_read_tokens: Option<i64>,
 }
 
-fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
+/// Parsed `PLANNER_RESPONSE` or `CHECKPOINT` line from an Antigravity transcript JSONL.
+pub(crate) enum PlannerEvent {
+    Checkpoint {
+        step_index: Option<u64>,
+    },
+    Response {
+        step_index: Option<u64>,
+        model: String,
+        created_at: String,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+    },
+}
+
+/// Parse one `PLANNER_RESPONSE` or `CHECKPOINT` line, skipping non-matching or zero-token lines cheaply.
+pub(crate) fn parse_planner_line(line: &[u8]) -> Option<PlannerEvent> {
+    let is_planner = has_bytes(line, b"\"PLANNER_RESPONSE\"");
+    if !is_planner && !has_bytes(line, b"\"CHECKPOINT\"") {
+        return None;
+    }
+    let v = serde_json::from_slice::<PlannerLine>(line.trim_ascii()).ok()?;
+    match v.kind {
+        Some("CHECKPOINT") => Some(PlannerEvent::Checkpoint { step_index: v.step_index }),
+        Some("PLANNER_RESPONSE") => {
+            let input = v.input_tokens.unwrap_or(0).max(0) as u64;
+            let output = v.output_tokens.unwrap_or(0).max(0) as u64;
+            let cache_read = v.cache_read_tokens.unwrap_or(0).max(0) as u64;
+            if input == 0 && output == 0 && cache_read == 0 {
+                return None;
+            }
+            Some(PlannerEvent::Response {
+                step_index: v.step_index,
+                model: v.model.unwrap_or_default(),
+                created_at: v.created_at.unwrap_or_default(),
+                input,
+                output,
+                cache_read,
+            })
+        }
+        _ => None,
+    }
 }
 
 impl TranscriptCursor {
     fn ingest_line(&mut self, line: &[u8]) {
-        let is_planner = has_bytes(line, b"\"PLANNER_RESPONSE\"");
-        let is_ckpt = !is_planner && has_bytes(line, b"\"CHECKPOINT\"");
-        if !is_planner && !is_ckpt {
-            return;
-        }
-        let Ok(v) = serde_json::from_slice::<CursorLine>(line.trim_ascii()) else { return };
-        match v.kind {
-            Some("CHECKPOINT") => {
+        match parse_planner_line(line) {
+            Some(PlannerEvent::Checkpoint { .. }) => {
                 self.checkpoints += 1;
                 self.context_used = 0;
             }
-            Some("PLANNER_RESPONSE") => {
-                let inp = v.input_tokens.unwrap_or(0);
-                let out = v.output_tokens.unwrap_or(0);
-                let cache = v.cache_read_tokens.unwrap_or(0);
-                if inp == 0 && out == 0 && cache == 0 {
-                    return;
-                }
-                let model_key = v.model.as_deref().filter(|m| !m.is_empty()).unwrap_or("agy");
+            Some(PlannerEvent::Response { step_index, model, created_at, input, output, cache_read }) => {
+                let model_key = if model.is_empty() { "agy" } else { model.as_str() };
                 let e = self.totals.entry(model_key.to_string()).or_insert([0; 3]);
-                e[0] += inp;
-                e[1] += out;
-                e[2] += cache;
-                if inp + cache > 0 {
-                    self.context_used = inp + cache;
+                e[0] += input;
+                e[1] += output;
+                e[2] += cache_read;
+                if input + cache_read > 0 {
+                    self.context_used = (input + cache_read) as i64;
                 }
-                if let Some(step_index) = v.step_index {
+                if let Some(step_index) = step_index {
                     self.last_step_index = Some(self.last_step_index.map_or(step_index, |prev| prev.max(step_index)));
                     let step = StepUsage {
                         step_index,
-                        input_tokens: inp.max(0) as u64,
-                        cache_read_tokens: cache.max(0) as u64,
-                        model: v.model.unwrap_or_default(),
-                        created_at: v.created_at.unwrap_or_default(),
+                        input_tokens: input,
+                        cache_read_tokens: cache_read,
+                        model,
+                        created_at,
                     };
                     if self.recent_steps.back().is_some_and(|prev| prev.step_index == step_index) {
                         *self.recent_steps.back_mut().unwrap() = step;
@@ -1926,7 +1848,7 @@ impl TranscriptCursor {
                     }
                 }
             }
-            _ => {}
+            None => {}
         }
     }
 }
@@ -1936,17 +1858,16 @@ fn cursor_update(path: &Path) -> Option<TranscriptCursor> {
     let meta = std::fs::metadata(path).ok()?;
     let (dev, ino, len) = (meta.dev(), meta.ino(), meta.len());
     let (mut cursor, mut reset) = {
-        let mut cache = CURSOR_CACHE.lock().unwrap();
-        if let Some(hit) = cache.get_mut(path)
-            && hit.dev == dev
-            && hit.ino == ino
+        let mut cache = SESSION_CACHE.lock().unwrap();
+        if let Some(hit) = cache.get_mut(path).and_then(|e| e.cursor.as_mut())
+            && hit.val.dev == dev
+            && hit.val.ino == ino
         {
-            if len == hit.byte_offset {
-                hit.used = Instant::now();
-                return Some(hit.clone());
+            if len == hit.val.byte_offset {
+                return Some(hit.touch().clone());
             }
-            if len > hit.byte_offset {
-                (hit.clone(), false)
+            if len > hit.val.byte_offset {
+                (hit.val.clone(), false)
             } else {
                 (TranscriptCursor::new(dev, ino), true)
             }
@@ -1968,9 +1889,7 @@ fn cursor_update(path: &Path) -> Option<TranscriptCursor> {
         file.seek(SeekFrom::Start(0)).ok()?;
     }
 
-    let mut reader = BufReader::new(file);
-    let mut buf = Vec::new();
-    let mut bytes_read = 0u64;
+    let (mut reader, mut buf, mut bytes_read) = (BufReader::new(file), Vec::new(), 0u64);
     loop {
         buf.clear();
         let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
@@ -1989,26 +1908,18 @@ fn cursor_update(path: &Path) -> Option<TranscriptCursor> {
     {
         *CURSOR_BYTES_READ.lock().unwrap().entry(path.to_path_buf()).or_default() += bytes_read;
     }
-    #[cfg(not(test))]
     let _ = bytes_read;
 
-    cursor.used = Instant::now();
-    let mut cache = CURSOR_CACHE.lock().unwrap();
+    let mut cache = SESSION_CACHE.lock().unwrap();
     if !reset
-        && let Some(existing) = cache.get(path)
-        && existing.dev == cursor.dev
-        && existing.ino == cursor.ino
-        && existing.byte_offset > cursor.byte_offset
+        && let Some(existing) = cache.get(path).and_then(|e| e.cursor.as_ref())
+        && existing.val.dev == cursor.dev
+        && existing.val.ino == cursor.ino
+        && existing.val.byte_offset > cursor.byte_offset
     {
-        return Some(existing.clone());
+        return Some(existing.val.clone());
     }
-    if cache.len() >= CURSOR_CACHE_CAP
-        && !cache.contains_key(path)
-        && let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone())
-    {
-        cache.remove(&oldest);
-    }
-    cache.insert(path.to_path_buf(), cursor.clone());
+    cache_put(&mut cache, path, CURSOR_CACHE_CAP, |e| &mut e.cursor, cursor.clone());
     Some(cursor)
 }
 
@@ -2096,30 +2007,21 @@ pub fn read_step_usage(root: Option<&Path>, sid: &str, after_step: Option<u64>) 
         if n == 0 || !buf.ends_with(b"\n") {
             break;
         }
-        if !has_bytes(&buf, b"\"PLANNER_RESPONSE\"") {
+        let Some(PlannerEvent::Response {
+            step_index: Some(step_index),
+            model,
+            created_at,
+            input: input_tokens,
+            cache_read: cache_read_tokens,
+            ..
+        }) = parse_planner_line(&buf)
+        else {
             continue;
-        }
-        let Ok(v) = serde_json::from_slice::<CursorLine>(buf.trim_ascii()) else { continue };
-        if v.kind != Some("PLANNER_RESPONSE") {
-            continue;
-        }
-        let Some(step_index) = v.step_index else { continue };
+        };
         if after_step.is_some_and(|last| step_index <= last) {
             continue;
         }
-        let input_tokens = v.input_tokens.unwrap_or(0).max(0) as u64;
-        let cache_read_tokens = v.cache_read_tokens.unwrap_or(0).max(0) as u64;
-        let output_tokens = v.output_tokens.unwrap_or(0).max(0) as u64;
-        if input_tokens == 0 && cache_read_tokens == 0 && output_tokens == 0 {
-            continue;
-        }
-        let step = StepUsage {
-            step_index,
-            input_tokens,
-            cache_read_tokens,
-            model: v.model.unwrap_or_default(),
-            created_at: v.created_at.unwrap_or_default(),
-        };
+        let step = StepUsage { step_index, input_tokens, cache_read_tokens, model, created_at };
         if out.last().is_some_and(|prev| prev.step_index == step_index) {
             *out.last_mut().unwrap() = step;
         } else {
@@ -2127,75 +2029,6 @@ pub fn read_step_usage(root: Option<&Path>, sid: &str, after_step: Option<u64>) 
         }
     }
     out
-}
-
-/// Per session, the tokens its transcript's steps used since a start time, for the Usage tab's sessions today.
-/// A transcript whose size and time did not change since the last read is not read again.
-#[derive(Default)]
-pub struct Tally {
-    files: HashMap<PathBuf, (u64, f64, f64, Spend)>,
-}
-
-impl Tally {
-    /// Every session under `root` with steps since `start`, by session id. Blocking: it reads files.
-    pub fn since(&mut self, root: &Path, start: f64) -> Vec<(String, Spend)> {
-        let mut out = vec![];
-        let mut seen = HashMap::new();
-        for e in std::fs::read_dir(root.join("brain")).into_iter().flatten().flatten() {
-            let sid = e.file_name().to_string_lossy().into_owned();
-            let path = transcript_path(root, &sid);
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
-            let changed = mtime(&path);
-            if changed < start {
-                continue;
-            }
-            let spend = match self.files.remove(&path) {
-                Some(c) if (c.0, c.1, c.2) == (meta.len(), changed, start) => c.3,
-                _ => steps_since(&path, start),
-            };
-            if spend.calls > 0 {
-                out.push((sid, spend.clone()));
-            }
-            seen.insert(path, (meta.len(), changed, start, spend));
-        }
-        self.files = seen;
-        out
-    }
-}
-
-/// The tokens of a transcript's `PLANNER_RESPONSE` steps made at or after `start`, each step counted once.
-fn steps_since(path: &Path, start: f64) -> Spend {
-    let Ok(file) = std::fs::File::open(path) else { return Spend::default() };
-    let mut steps: BTreeMap<u64, [u64; 3]> = BTreeMap::new();
-    for (i, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
-        if !line.contains("\"PLANNER_RESPONSE\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if v["type"] != "PLANNER_RESPONSE" {
-            continue;
-        }
-        let t = v["created_at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-        if t.is_none_or(|t| (t.timestamp_millis() as f64 / 1000.0) < start) {
-            continue;
-        }
-        let n = |k: &str| v[k].as_u64().unwrap_or(0);
-        let tokens = [n("input_tokens"), n("output_tokens"), n("cache_read_tokens")];
-        if tokens == [0; 3] {
-            continue;
-        }
-        // A step written twice keeps its last line; a step without an index counts on its own.
-        steps.insert(v["step_index"].as_u64().unwrap_or(u64::MAX - i as u64), tokens);
-    }
-    let mut s = Spend::default();
-    for [input, output, cache_read] in steps.into_values() {
-        s.calls += 1;
-        s.input += input;
-        s.output += output;
-        s.cache_read += cache_read;
-        s.context += input + cache_read;
-    }
-    s
 }
 
 fn format_gap(sec: f64) -> String {
@@ -2210,8 +2043,7 @@ fn format_gap(sec: f64) -> String {
 }
 
 /// Detect a prompt cache invalidation between consecutive `PLANNER_RESPONSE` steps, ignoring compactions and block rounding.
-/// The notice reads `<prev prompt> -> <cached now>`: the whole prompt of the last step is the prefix the cache should hold, whatever of it was cached then.
-/// When `next` immediately rebounds to `prev`'s cached prefix on the same model, mark it as a transient upstream miss.
+/// Reports `<prev prompt> -> <cached now>` and labels idle expiries (`>= 300s`), prefix shrinks, and 1-step upstream misses.
 pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage, next: Option<&StepUsage>) -> Option<String> {
     let prev_total = prev.input_tokens + prev.cache_read_tokens;
     let cur_total = cur.input_tokens + cur.cache_read_tokens;
@@ -2227,20 +2059,30 @@ pub fn cache_invalidation_notice(prev: &StepUsage, cur: &StepUsage, next: Option
         return None;
     }
     let mut details = vec![format!("{} uncached", crate::usage::k(cur.input_tokens as f64))];
-    let t_prev = secs(&Value::String(prev.created_at.clone()));
-    let t_cur = secs(&Value::String(cur.created_at.clone()));
-    if t_prev > 0.0 && t_cur >= t_prev {
-        details.push(format!("{} gap", format_gap(t_cur - t_prev)));
+    let t_prev = parse_rfc3339(&prev.created_at).unwrap_or(0.0);
+    let t_cur = parse_rfc3339(&cur.created_at).unwrap_or(0.0);
+    let gap = (t_prev > 0.0 && t_cur >= t_prev).then_some(t_cur - t_prev);
+    if let Some(g) = gap {
+        details.push(format!("{} gap", format_gap(g)));
     }
     let model_changed = !prev.model.is_empty() && !cur.model.is_empty() && prev.model != cur.model;
     if model_changed {
         details.push(format!("model {} -> {}", prev.model, cur.model));
     }
-    let transient = next.is_some_and(|n| {
-        let same_model = !model_changed && (cur.model.is_empty() || n.model.is_empty() || cur.model == n.model);
-        same_model && n.cache_read_tokens >= prev_total.saturating_sub(2049)
-    });
-    let suffix = if transient { " (transient upstream miss, cache intact)" } else { "" };
+    let prefix_shrank = !model_changed && cur_total.saturating_add(2049) < prev_total;
+    if prefix_shrank {
+        details.push("prefix shrank".into());
+    } else if !model_changed && gap.is_some_and(|g| g >= 300.0) {
+        details.push("idle expiry".into());
+    }
+    let upstream_miss = !model_changed
+        && !prefix_shrank
+        && gap.is_some_and(|g| g < 300.0)
+        && next.is_some_and(|n| {
+            let same_model = cur.model.is_empty() || n.model.is_empty() || cur.model == n.model;
+            same_model && n.cache_read_tokens >= prev_total.saturating_sub(2049)
+        });
+    let suffix = if upstream_miss { " (1-step upstream miss, rebuilt)" } else { "" };
     Some(format!(
         "cache invalidated: {} -> {} cached ({}){suffix}",
         crate::usage::k(prev_total as f64),
@@ -2468,12 +2310,12 @@ mod tests {
         let c = step(4, 20_000, 0, "gemini-4-neon-high", "2026-11-28T12:00:30Z");
         assert_eq!(cache_invalidation_notice(&p, &c, None), None);
 
-        // Full bust (a 110k prompt -> 0 cached, 7 min gap).
+        // Full bust (a 110k prompt -> 0 cached, 7 min gap -> idle expiry).
         let p = step(4, 1_000, 109_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
         let c = step(5, 110_000, 0, "gemini-4-neon-high", "2026-11-28T12:07:00Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c, None).as_deref(),
-            Some("cache invalidated: 110k -> 0 cached (110k uncached, 7 min gap)")
+            Some("cache invalidated: 110k -> 0 cached (110k uncached, 7 min gap, idle expiry)")
         );
 
         // Partial bust (a 78k prompt -> 54k cached, 45 s gap).
@@ -2512,7 +2354,7 @@ mod tests {
             Some("cache invalidated: 40k -> 0 cached (41k uncached, 30 s gap)")
         );
 
-        // Transient 1-step upstream miss: next step immediately rebounds to the cached prefix.
+        // Short-gap 1-step upstream miss: next step immediately rebounds after cur rebuilds the cache.
         let p = step(10, 2_000, 108_000, "gemini-4-neon-high", "2026-11-28T12:14:00Z");
         let c = step(11, 111_000, 0, "gemini-4-neon-high", "2026-11-28T12:14:10Z");
         let n = step(12, 2_000, 108_500, "gemini-4-neon-high", "2026-11-28T12:14:20Z");
@@ -2520,15 +2362,75 @@ mod tests {
             cache_invalidation_notice(&p, &c, Some(&n)).as_deref(),
             Some(
                 "cache invalidated: 110k -> 0 cached (111k uncached, 10 s gap) \
-                 (transient upstream miss, cache intact)"
+                 (1-step upstream miss, rebuilt)"
             )
         );
 
-        // Next step stays uncached: genuine invalidation, not transient.
+        // Next step stays uncached: genuine invalidation, not a 1-step miss.
         let n_miss = step(12, 113_000, 0, "gemini-4-neon-high", "2026-11-28T12:14:20Z");
         assert_eq!(
             cache_invalidation_notice(&p, &c, Some(&n_miss)).as_deref(),
             Some("cache invalidated: 110k -> 0 cached (111k uncached, 10 s gap)")
+        );
+    }
+
+    #[test]
+    fn cache_invalidation_separates_idle_expiry_prefix_shrink_and_short_gap_rebuilds() {
+        let step = |idx, inp, cache, model: &str, ts: &str| StepUsage {
+            step_index: idx,
+            input_tokens: inp,
+            cache_read_tokens: cache,
+            model: model.into(),
+            created_at: ts.into(),
+        };
+
+        // >= 300s idle LRU expiry stays labeled `idle expiry` even when the next step hits the rebuilt cache.
+        let p = step(1, 2_000, 451_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
+        let c_boundary = step(2, 458_000, 0, "gemini-4-neon-high", "2026-11-28T12:05:00Z");
+        let n = step(3, 1_500, 458_000, "gemini-4-neon-high", "2026-11-28T12:05:10Z");
+        let msg = cache_invalidation_notice(&p, &c_boundary, Some(&n)).unwrap();
+        assert_eq!(msg, "cache invalidated: 453k -> 0 cached (458k uncached, 5 min gap, idle expiry)");
+        assert!(!msg.contains("1-step upstream miss"));
+
+        // Overnight gap with static system prompt still cached is also `idle expiry`.
+        let c_long = step(2, 444_000, 9_400, "gemini-4-neon-high", "2026-11-28T21:25:00Z");
+        let n_long = step(3, 1_500, 453_400, "gemini-4-neon-high", "2026-11-28T21:25:15Z");
+        assert_eq!(
+            cache_invalidation_notice(&p, &c_long, Some(&n_long)).as_deref(),
+            Some("cache invalidated: 453k -> 9k cached (444k uncached, 9 h 25 min gap, idle expiry)")
+        );
+
+        // < 300s (299 s) partial stale-replica miss that rebuilds on the next step is labeled `(1-step upstream miss, rebuilt)`.
+        let p_short = step(10, 2_000, 108_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
+        let c_short = step(11, 101_000, 49_000, "gemini-4-neon-high", "2026-11-28T12:04:59Z");
+        let n_short = step(12, 1_000, 150_000, "gemini-4-neon-high", "2026-11-28T12:05:10Z");
+        assert_eq!(
+            cache_invalidation_notice(&p_short, &c_short, Some(&n_short)).as_deref(),
+            Some("cache invalidated: 110k -> 49k cached (101k uncached, 4 min gap) (1-step upstream miss, rebuilt)")
+        );
+
+        // Non-compaction prompt shrink (`cur_total + 2049 < prev_total`) is labeled `prefix shrank` and never `1-step upstream miss`.
+        let p_shrink = step(20, 1_273, 48_000, "gemini-4-neon-high", "2026-11-28T07:52:20Z");
+        let c_shrink = step(21, 33_136, 0, "gemini-4-neon-high", "2026-11-28T07:57:14Z");
+        let n_shrink = step(22, 2_000, 31_087, "gemini-4-neon-high", "2026-11-28T07:57:30Z");
+        assert_eq!(
+            cache_invalidation_notice(&p_shrink, &c_shrink, Some(&n_shrink)).as_deref(),
+            Some("cache invalidated: 49k -> 0 cached (33k uncached, 4 min gap, prefix shrank)")
+        );
+
+        // Shrink after a >= 300s gap still reports `prefix shrank` rather than hiding under `idle expiry`.
+        let c_shrink_idle = step(21, 33_136, 0, "gemini-4-neon-high", "2026-11-28T08:02:20Z");
+        assert_eq!(
+            cache_invalidation_notice(&p_shrink, &c_shrink_idle, Some(&n_shrink)).as_deref(),
+            Some("cache invalidated: 49k -> 0 cached (33k uncached, 10 min gap, prefix shrank)")
+        );
+
+        // Boundary: `cur_total + 2049 == prev_total` is within block rounding and not flagged as `prefix shrank`.
+        let p_edge = step(30, 0, 50_000, "gemini-4-neon-high", "2026-11-28T12:00:00Z");
+        let c_edge = step(31, 47_951, 0, "gemini-4-neon-high", "2026-11-28T12:00:30Z");
+        assert_eq!(
+            cache_invalidation_notice(&p_edge, &c_edge, None).as_deref(),
+            Some("cache invalidated: 50k -> 0 cached (48k uncached, 30 s gap)")
         );
     }
 
@@ -2711,7 +2613,9 @@ mod tests {
         lines3.push(json!({"step_index": 3, "type": "GENERIC", "status": "DONE",
             "created_at": "2026-11-28T12:00:03Z", "content": "x".repeat(600_000)}));
         std::fs::write(&path, lines3.iter().map(|v| v.to_string() + "\n").collect::<String>()).unwrap();
-        BRIEF_CACHE.lock().unwrap().remove(&path);
+        if let Some(e) = SESSION_CACHE.lock().unwrap().get_mut(&path) {
+            e.brief = None;
+        }
         let b4 = read_brief(&path, None).unwrap();
         assert_eq!(reads(&path), 3);
         assert_eq!(b4.status, "busy");
@@ -3395,7 +3299,9 @@ mod tests {
         let ctx_inc = context_used(Some(&dir), sid);
         let ckpt_inc = checkpoint_count(Some(&dir), sid);
 
-        CURSOR_CACHE.lock().unwrap().remove(&path);
+        if let Some(e) = SESSION_CACHE.lock().unwrap().get_mut(&path) {
+            e.cursor = None;
+        }
         let u_full = session_usage(Some(&dir), sid).unwrap();
         let steps_full = read_step_usage(Some(&dir), sid, None);
         let ctx_full = context_used(Some(&dir), sid);
@@ -3441,7 +3347,9 @@ mod tests {
         assert_eq!(context_used(Some(&dir), sid), 12_000);
 
         // Fresh full-file parse yields identical values.
-        CURSOR_CACHE.lock().unwrap().remove(&path);
+        if let Some(e) = SESSION_CACHE.lock().unwrap().get_mut(&path) {
+            e.cursor = None;
+        }
         assert_eq!(checkpoint_count(Some(&dir), sid), 1);
         assert_eq!(context_used(Some(&dir), sid), 12_000);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3502,7 +3410,7 @@ mod tests {
             std::fs::write(&path, &line).unwrap();
             assert!(session_usage(Some(&dir), &sid).is_some());
         }
-        assert!(CURSOR_CACHE.lock().unwrap().len() <= CURSOR_CACHE_CAP);
+        assert!(SESSION_CACHE.lock().unwrap().values().filter(|e| e.cursor.is_some()).count() <= CURSOR_CACHE_CAP);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

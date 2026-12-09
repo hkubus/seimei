@@ -50,6 +50,7 @@ async fn start_server(state: &Path, work: &Path) -> (Arc<seimei_server::App>, u1
             asr: None,
             voice: seimei_core::voice::Config::from_toml(None),
             memory: seimei_core::memory::Config::default(),
+            theme: Default::default(),
         })
         .unwrap(),
     );

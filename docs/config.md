@@ -1,6 +1,8 @@
 # Configuration
 
-seimei reads `~/.config/seimei/config.toml`, and every key is optional. `config.example.toml` lists every key with its default.
+seimei reads `~/.config/seimei/config.toml`, and every key is optional. `config.example.toml` is a commented template of the common keys.
+
+You can also edit non-secret settings from Settings -> Server config in the web UI or the Android phone app. The server validates edits before saving atomically (mode 600, with a `.bak` copy) and leaves secret fields and files untouched on disk. Theme changes apply live, and other sections take effect after a server restart.
 
 ## Keys
 
@@ -13,6 +15,13 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `name` | `meimei` | user-facing name shown in the web UI, apps and notifications |
 | | `web` | `true` | `false` runs only the plugins, without the phone server |
 | | `adb` | 5590 | the watch's adb relay ([watch-adb.md](watch-adb.md)); 0 is off |
+| `[theme]` | `preset` | `catppuccin` | `catppuccin`, `rose-pine`, `gruvbox`, `nord`, `material-you`, or `oled` |
+| | `mode` | `system` | default color mode: `system`, `light` or `dark` |
+| | `accent` | `mauve` | Catppuccin accent name, or `#RGB`/`#RRGGBB` hex accent |
+| | `primary` | none | `#RGB`/`#RRGGBB` hex accent for both sides |
+| | `seed` | `#6750a4` | default Material You seed (`#RGB`/`#RRGGBB`) |
+| | `name` | `Custom` | picker label when custom colors are set |
+| `[theme.dark]`, `[theme.light]` | palette tokens | base preset | per-side hex overrides, `label`, and `tints` |
 | `[dispatcher]` | `model` | `[models] work` | the dispatcher's model |
 | | `effort` | the CLI's settings | its reasoning effort: low, medium, high, xhigh or max |
 | | `name` | `seimei` | its session's name in Claude Code's registry |
@@ -29,7 +38,7 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | `[memory]` | `dir` | `~/memory` | markdown memory folder searched by `memory_search` alongside `notes.md` |
 | `[approvals]` | `dispatcher` | `default` | the dispatcher's permission mode |
 | | `shikigami` | `default` | the permission mode and ceiling for shikigami |
-| | `deny_paths` | `[]` | paths no agent may read or edit, besides seimei's own secrets |
+| | `deny_paths` | `[]` | extra paths no agent may read or edit |
 | `[plugins]` | `enabled` | `[]` | the plugins to load |
 | `[plugins.homeassistant]` | `url` | none | Home Assistant's address |
 | | `token_file` | `~/.config/seimei/homeassistant-token` | its long-lived access token |
@@ -58,7 +67,7 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `ca_file` | none | a PEM file of certificates to trust for it |
 | | `settled` | `false` | include settled threads in the Sessions list |
 | `[workers]` | `harness` | `claude` | default shikigami harness when summon names none |
-| `[agents.<name>]` | `command`, `args`, `env` | none | an ACP agent a shikigami can run on |
+| `[agents.<name>]` | `command`, `args`, `env` | none | an ACP or Codex agent for sessions |
 | | `protocol` | `acp` | `codex` for `codex app-server` |
 | | `model` | none | default ACP model id set on session open |
 | | `models` | `[]` | ACP model ids summon and tune may pick |
@@ -115,13 +124,15 @@ Notes on the keys:
 - `origin` is behind HTTPS, see [reach.md](reach.md). It is also the passkey domain, and the only Host served besides localhost.
 - A webhook watch rule's sender calls `<origin>/hooks/<id>`, so the origin must reach the internet, as a Cloudflare tunnel does. Tailscale serve reaches only the tailnet.
 - `web = false` still runs the plugins, the GPU queue among them.
+- `[server] name` and `[theme]` are returned unauthenticated on `/api/hello` so the login page can render them; avoid sensitive hostnames in `[server] name`.
+- `[theme]` sets defaults for clients that have not picked their own theme or light/dark mode. A hex `accent`/`primary` or any override under `[theme.dark]` or `[theme.light]` builds a custom theme on top of `preset` and derives readable container and foreground tokens. Overrides accept any palette token from `web/themes/` (`surface`, `surface-low`, `container`, `primary`, `text`, `text-2`, `text-3`, `outline`, `ok`, `warn`, `error`, and their `on-*` and `*-container` pairs). Underscores work in place of hyphens, alongside shorthand aliases (`bg`, `fg`, `muted`, `border`, `accent`). Invalid colors or presets log a warning and are ignored.
 - `[dispatcher] name` is `seimei-dev` with `--dev`.
 - `compact_window` is 80% of `[models] context` when that is less than 400000.
-- An ACP agent is one `[agents.<name>]` entry, such as `command = "vibe-acp"` for Mistral Vibe or `command = "agy"` with `args = ["acp"]` for Antigravity CLI. It keeps its own login, and its permission requests become cards. The first entry that runs `agy` is also where the user's own `agy` sessions go on when adopted.
+- An ACP agent is one `[agents.<name>]` entry, picked as `harness = "acp:<name>"`. Examples are `command = "vibe-acp"` for Mistral Vibe or `command = "agy"` with `args = ["acp"]` for Antigravity CLI. It keeps its own login, and its permission requests become cards. The first entry that runs `agy` is also where the user's own `agy` sessions go on when adopted.
 - Setting `model` on `[agents.<name>]` (or `[dispatcher] model`) calls ACP `session/set_model` on open. Setting `models` lets summon and tune pick among those model ids for shikigami on that agent.
 - `[workers] harness` sets the default shikigami harness when summon leaves `harness` unset.
 - `harness` takes the same values as summon's harness option. A Codex dispatcher is an `[agents.<name>]` entry with `protocol = "codex"`.
-- On an ACP agent or Codex, `[approvals] dispatcher` works as for an ACP shikigami: seimei applies the mode, and what is left becomes a card. `compact_window` applies to Claude Code and Antigravity CLI; other ACP agents and Codex use their own compaction window. Idle and manual compaction work on Claude Code and Antigravity CLI.
+- On an ACP agent or Codex, `[approvals] dispatcher` works as for an ACP shikigami: seimei applies the mode, and what is left becomes a card. `compact_window` applies to Claude Code and Antigravity CLI; other ACP agents and Codex use their own compaction window. `model` sets `--model` on Claude Code, the thread model on Codex, or `session/set_model` on ACP. Idle and manual compaction work on Claude Code and Antigravity CLI.
 - A changed `harness` starts a fresh session on the next start, seeded with the last handoff and the After compaction block.
 - `model` takes opus, sonnet, haiku, fable or a full model id. seimei runs `fable` as `[models] fable`, since Claude Code's own alias may still name an older Fable.
 - Without `effort`, the dispatcher gets the effort from Claude Code's settings (`effortLevel` and `modelSettings`). `effort` applies to Claude Code only.
@@ -133,7 +144,6 @@ Notes on the keys:
 - `[plugins.<name>]` tables configure each plugin, see [plugins.md](plugins.md).
 - `[plugins.homeassistant] access` takes entity ids. A service on one of them, or on a group that holds one, waits for the user's card.
 - `fingerprint` in `[plugins.proxmox]` and `[plugins.pbs]` takes the fingerprint as Proxmox shows it, `AB:CD:...:EF`, in either case and with or without the colons. Without it, only a certificate a trusted CA signed for the url's host passes.
-- An `[agents.<name>]` agent is picked with summon's `harness = "acp:<name>"`. It keeps its own login and model.
 - Without the OpenRouter key in `key_file` the mic is not shown, see [asr.md](asr.md). `vocab_max` stays at 100 because MAI got worse with 150.
 - `zdr` sets OpenRouter's `provider.zdr`. Both default models have such a provider.
 - With every `[asr.sources]` switch off, only the pins in `asr/words.txt` are sent.
@@ -146,7 +156,7 @@ Notes on the keys:
 
 ## Permission modes
 
-The modes take Claude Code's names, and whatever Claude Code would ask in a terminal becomes a card. The shikigami mode is a ceiling: summon may pick only a stricter one, and only the user raises it, on a shikigami's page.
+The modes take Claude Code's names, and whatever an agent would ask in a terminal becomes a card. The shikigami mode is a ceiling: summon may pick only a stricter one, and only the user raises it, on a shikigami's page.
 
 | mode | shown as |
 |---|---|
@@ -177,24 +187,24 @@ seimei devices [--revoke ID] list or unpair phones and computers
 seimei logout-all            end every session
 seimei lockdown              end every session, remove every passkey, unpair every phone and computer
 seimei screen-password [--clear]  the screen lock password the desktop plugin types
-seimei mcp                   an MCP server for your own sessions: show_image and send_file to the chat
+seimei mcp                   an MCP server for your own sessions: show_image, send_file and show_artifact to the chat
 ```
 
 ## Pictures from your own sessions
 
-Your own Claude Code sessions can show you an image or hand you a file in seimei's chat, marked with the session's name. It is opt-in: add `seimei mcp` as a user-scope MCP server once.
+Your own terminal sessions (Claude Code or Antigravity CLI) can show you an image, file or artifact in seimei's chat, marked with the session's name. It is opt-in: add `seimei mcp` as a user-scope MCP server once.
 
 ```
 claude mcp add --scope user seimei-share -- seimei mcp
 ```
 
-Use the full path of the binary if `seimei` is not on the PATH Claude Code sees. New sessions then have `show_image` and `send_file`; the dispatcher hears about each picture or file.
+Use the full path of the binary if `seimei` is not on the PATH Claude Code sees. New sessions then have `show_image`, `send_file` and `show_artifact`; the dispatcher hears about each picture, file or artifact.
 
 The server reaches seimei through `plugins.sock` in seimei's data folder, or `SEIMEI_SOCKET`. seimei names the session by the server's process tree, so it needs no token. A caller that is not under one of your sessions is refused. seimei's own sessions load your user-scope servers too, but there it lists no tools, since they have their own. `claude mcp remove --scope user seimei-share` undoes it.
 
 ## The kitty bridge
 
-The kitty bridge lets the page type into the user's own Claude Code sessions, and answer their questions, when they run in kitty. `seimei setup` offers it when kitty is installed.
+The kitty bridge lets the page type into your own terminal sessions (Claude Code, Mistral Vibe and Antigravity CLI) in kitty. It also answers Claude Code questions there, and `seimei setup` offers it when kitty is installed.
 
 Setup writes `kitty-rc.conf` in seimei's data folder. It holds a password that allows only `ls`, `send-text`, `send-key` and `get-text`. Then kitty.conf gets three lines:
 
@@ -225,7 +235,7 @@ seimei pushes to the iPhone app, and to an Android build with Firebase, only wit
 
 ## Environment
 
-The sessions get seimei's environment as is, so seimei uses your Claude Code login however you set it up. That can be `claude login`, an API key or `apiKeyHelper`.
+The sessions get seimei's environment as is, so seimei uses each harness's login however you set it up. For Claude Code that can be `claude login`, an API key or `apiKeyHelper`.
 
 - `CLAUDE_CONFIG_DIR` sets Claude Code's config dir, with the sessions registry and transcripts.
 - `SEIMEI_CLAUDE` is the Claude Code executable to run. The default is `claude` on PATH, and the tests point it at a fake.

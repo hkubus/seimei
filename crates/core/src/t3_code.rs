@@ -1409,7 +1409,7 @@ async fn checkpoint_files_with_continuations(
         let mut hops = 0;
         while truncated
             && hops < 3
-            && let (Some(iid), Some(offset)) = (item_id.as_deref(), next_offset)
+            && let (Some(iid), Some(offset)) = (item_id, next_offset)
         {
             hops += 1;
             let res = client

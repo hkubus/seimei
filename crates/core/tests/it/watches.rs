@@ -176,7 +176,7 @@ fn a_command_outlives_a_restart_and_remove_stops_it() {
     // Remove ends the shell and the sleep it started, and the rule goes without a word.
     let mut sleeper = vec![];
     for _ in 0..100 {
-        sleeper = seimei_core::util::children(pid);
+        sleeper = seimei_core::procfs::children(pid);
         if !sleeper.is_empty() {
             break;
         }
@@ -184,10 +184,7 @@ fn a_command_outlives_a_restart_and_remove_stops_it() {
     }
     assert!(!sleeper.is_empty());
     assert!(w.remove(r["id"].as_str().unwrap()));
-    let gone = |p: i64| {
-        let state = seimei_core::util::stat_field(p, 0);
-        state.is_none() || state.as_deref() == Some("Z")
-    };
+    let gone = |p: i64| !seimei_core::procfs::alive(p);
     for _ in 0..100 {
         if gone(pid) && sleeper.iter().all(|p| gone(*p)) {
             break;
@@ -845,13 +842,8 @@ async fn watches_use_configured_brand_in_rows_cards_and_restart_notes() {
     );
     let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| told_c.lock().unwrap().push(line.into())));
 
-    w.add(NewRule {
-        trigger: "time".into(),
-        target: "in 10m".into(),
-        note: "check build".into(),
-        ..Default::default()
-    })
-    .unwrap();
+    w.add(NewRule { trigger: "time".into(), target: "in 10m".into(), note: "check build".into(), ..Default::default() })
+        .unwrap();
     let r = w
         .add(NewRule { trigger: "after_restart".into(), note: "verify".into(), hours: 1.0, ..Default::default() })
         .unwrap();
@@ -863,7 +855,6 @@ async fn watches_use_configured_brand_in_rows_cards_and_restart_notes() {
         .unwrap();
     let card = seimei_core::watches::card_for(&checked, "kuro").unwrap().unwrap();
     assert!(card["detail"].as_str().unwrap().contains("wakes kuro with its exit code"));
-
     let started_at = r["created"].as_f64().unwrap() + 1.0;
     assert_eq!(w.fire_after_restart(started_at, ""), 1);
     let got = std::mem::take(&mut *told.lock().unwrap());

@@ -263,7 +263,7 @@ pub fn stretch(pcm: &[u8], speed: f64) -> Vec<u8> {
 #[derive(Default)]
 pub struct Splitter {
     buf: String,
-    first: bool,
+    continued: bool,
     /// In a block that is not said: the line that ends it.
     skip: Option<&'static str>,
     /// The text so far ends inside a line.
@@ -272,7 +272,7 @@ pub struct Splitter {
 
 impl Splitter {
     pub fn new() -> Splitter {
-        Splitter { first: true, ..Splitter::default() }
+        Splitter::default()
     }
 
     /// More text; the pieces it completes.
@@ -283,7 +283,7 @@ impl Splitter {
             let piece: String = self.buf.drain(..at).collect();
             if let Some(p) = self.said(&piece) {
                 out.push(p);
-                self.first = false;
+                self.continued = true;
             }
         }
         out
@@ -347,7 +347,7 @@ impl Splitter {
             if b[i] == b'\n' {
                 return Some(i + 1);
             }
-            if self.first && matches!(b[i], b',' | b';' | b':') && next.is_some_and(|n| n.is_ascii_whitespace()) {
+            if !self.continued && matches!(b[i], b',' | b';' | b':') && next.is_some_and(|n| n.is_ascii_whitespace()) {
                 let words = self.buf[..i].split_whitespace().count();
                 if words >= FIRST_WORDS {
                     return Some(i + 2);

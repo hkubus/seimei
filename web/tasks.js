@@ -2,7 +2,7 @@
 // Now: what needs the user, what runs and how far, and each shikigami's next.
 // All tasks: one row per project; done items fold into "N done", and work done over a day ago goes to the Archived row.
 // The user ticks their own tasks (with Undo); a task with a shikigami opens its page.
-import { $, el, svg, post, keep, snack, clock, plural, wearShape, getJSON, dayLabel, ICON } from './util.js';
+import { $, el, svg, post, keep, snack, clock, plural, wearShape, getJSON, dayLabel, ICON, createArchiveView } from './util.js';
 import { openWorker, openSession, marked } from './agents.js';
 
 let board = keep.read('tasks') || { tasks: [], projects: [], archived: 0 };
@@ -23,10 +23,6 @@ const root = () => $('tasks');
 const ASK = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1';
 const REVIEW = 'M9 4.5H6.5A1.5 1.5 0 0 0 5 6v13.5A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5V6a1.5 1.5 0 0 0-1.5-1.5H15'
   + 'M9.8 3h4.4a.8.8 0 0 1 .8.8v1.4a.8.8 0 0 1-.8.8H9.8a.8.8 0 0 1-.8-.8V3.8a.8.8 0 0 1 .8-.8zM8.5 13.5l2.5 2.5 4.5-4.5';
-const CHECK = 'M5 12.5l4.5 4.5L19 7.5';
-const RIGHT = 'M9 6l6 6-6 6';
-const DOWN = 'M6 9l6 6 6-6';
-const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
 const OPEN_DOT = 'M12 7.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z';
 // A paused item nobody touched this long gets flagged; seimei asks the user whether it is dead (the server's PAUSED_STALE)
 const STALE = 3 * 86400;
@@ -42,7 +38,7 @@ export function setTasks(b) {
   if (key === lastBoardKey && root().childElementCount > 0) return;
   board = next;
   keep.later('tasks', () => board);
-  if (archView && moved) loadArch();
+  if (arch.isOpen() && moved) loadArch();
   lastBoardKey = key;
   if (!root().hidden) {
     if (swiping) deferredRender = true;
@@ -171,14 +167,14 @@ function row(t, kind, parts, { tile = true, run = false, cls = '', q = '' } = {}
     tt.setAttribute('role', 'checkbox');
     tt.setAttribute('aria-checked', String(done));
     tt.setAttribute('aria-label', done ? `Reopen ${t.title}` : `Tick off ${t.title}`);
-    if (done) tt.append(svg(CHECK, 20));
+    if (done) tt.append(svg(ICON.check, 20));
     tt.addEventListener('click', (e) => { e.stopPropagation(); tick(t); });
     r.append(tt);
     if (!done) swipeToTick(r, t);
   } else if (cls.includes('in')) {
     // Consistent 40px leading slot in All tasks so every row title aligns on one vertical axis.
     const slot = el('span', `tt slot ${kind}`);
-    const ic = kind === 'ask' ? ASK : kind === 'review' ? REVIEW : kind === 'run' ? ICON.spark : kind === 'done' ? CHECK : OPEN_DOT;
+    const ic = kind === 'ask' ? ASK : kind === 'review' ? REVIEW : kind === 'run' ? ICON.spark : kind === 'done' ? ICON.check : OPEN_DOT;
     slot.append(svg(ic, 18));
     r.append(slot);
   }
@@ -228,7 +224,7 @@ function now(ts) {
     clearSince ??= Math.max(0, ...board.tasks.map((t) => t.done_at || 0)) || Date.now() / 1000;
     const c = el('div', 'allclear');
     const shape = el('span', 'shape');
-    const ic = svg(CHECK, 24);
+    const ic = svg(ICON.check, 24);
     ic.setAttribute('stroke-width', '2.4');
     shape.append(ic);
     const txt = el('span', 'txt');
@@ -287,7 +283,7 @@ function project(p, live, done, next) {
     tx.append(sum);
   }
   const tc = el('span', 'tc');
-  tc.append(svg(DOWN, 20));
+  tc.append(svg(ICON.down, 20));
   b.append(tx);
   if (open && live.length) b.append(el('span', 'pcnt', String(live.length)));
   b.append(tc);
@@ -306,7 +302,7 @@ function project(p, live, done, next) {
     const f = el('button', 'tfold in sl');
     f.type = 'button';
     f.setAttribute('aria-expanded', String(shown));
-    f.append(svg(CHECK, 18), shown ? 'Hide done' : `${done.length} done`);
+    f.append(svg(ICON.check, 18), shown ? 'Hide done' : `${done.length} done`);
     f.addEventListener('click', () => {
       if (shown) doneShown.delete(p.name);
       else doneShown.add(p.name);
@@ -352,115 +348,63 @@ function all() {
     b.setAttribute('aria-expanded', String(pausedShown));
     const s = el('span');
     s.append(el('b', null, plural(held.length, '1 paused project', 'paused projects')), el('small', null, held.map((p) => p.name).join(', ')));
-    b.append(s, svg(DOWN, 20));
+    b.append(s, svg(ICON.down, 20));
     b.addEventListener('click', () => { pausedShown = !pausedShown; renderTasks(); });
     out.push(b);
     if (pausedShown) out.push(group('board held', rows(held)));
   }
   const n = doneCount();
-  if (n) out.push(archRow(n));
+  if (n) {
+    // The projects folded away say where their done items went
+    const gone = board.projects.filter((p) => !board.tasks.some((x) => x.project === p.name && x.state !== 'done'));
+    out.push(arch.row(gone.length ? `${gone.map((p) => p.name).join(', ')}: all done` : `${n} done`));
+  }
   return out;
 }
 
 // ---------- the archive: every done item, today's from the board and older ones from the server ----------
 
-let archView = false;
-let archQuery = '';
 let archList = [];
-let archUI = null;
-
-export const tasksArchOpen = () => archView;
 const doneCount = () => board.archived + board.tasks.filter((t) => t.state === 'done').length;
 
 async function loadArch() {
   const r = await getJSON('api/tasks/archive');
   if (r) archList = r.tasks || [];
-  if (archView) renderTasks();
+  if (arch.isOpen()) renderTasks();
 }
 
-function closeTasksArchQuiet() {
-  archView = false;
-  archQuery = '';
-  if (archUI) archUI.input.value = '';
-}
-
-export function closeTasksArch() {
-  closeTasksArchQuiet();
-  renderTasks();
-}
-
-function archRow(n) {
-  const b = el('button', 'archrow sl');
-  b.type = 'button';
-  const t = el('span', 'txt');
-  t.append(el('b', null, 'Archived'));
-  // The projects folded away say where their done items went
-  const gone = board.projects.filter((p) => !board.tasks.some((x) => x.project === p.name && x.state !== 'done'));
-  t.append(el('span', null, gone.length ? `${gone.map((p) => p.name).join(', ')}: all done` : `${n} done`));
-  const tl = el('span', 'tile done');
-  tl.append(svg(ARCH, 20));
-  b.append(tl, t, svg(RIGHT, 20));
-  b.addEventListener('click', () => {
-    archView = true;
-    history.pushState({ tarch: true }, '');
-    renderTasks();
-    root().parentElement.scrollTop = 0;
-    loadArch();
-  });
-  return b;
-}
-
-function ensureArchUI() {
-  if (archUI) return archUI;
-  const head_ = el('div', 'ahead');
-  const back = el('button', 'back sl');
-  back.type = 'button';
-  back.setAttribute('aria-label', 'Back to tasks');
-  back.append(svg('M15 5l-7 7 7 7', 22));
-  back.addEventListener('click', () => history.back());
-  const count = el('span', 'count');
-  head_.append(back, el('h2', null, 'Archived'), count);
-  const search = el('label', 'asearch');
-  const input = el('input');
-  input.type = 'search';
-  input.placeholder = 'Search';
-  input.setAttribute('aria-label', 'Search the archive');
-  input.addEventListener('input', () => {
-    archQuery = input.value;
-    renderArch(root());
-  });
-  search.append(svg('M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5', 20), input);
-  archUI = { head: head_, count, search, input };
-  return archUI;
-}
-
-function renderArch(box) {
-  const ui = ensureArchUI();
-  const seen = new Set(archList.map((t) => t.id));
-  const list = [...board.tasks.filter((t) => t.state === 'done' && !seen.has(t.id)), ...archList]
-    .sort((a, b) => (b.done_at || b.updated || 0) - (a.done_at || a.updated || 0));
-  const q = archQuery.trim().toLowerCase();
-  const hits = q ? list.filter((t) => [t.id, t.title, t.project, t.owner, t.branch, t.source].some((f) => f && f.toLowerCase().includes(q))) : list;
-  ui.count.textContent = q ? `${hits.length} of ${list.length}` : `${list.length}`;
-  if (ui.input.value !== archQuery) ui.input.value = archQuery;
-  if (box.firstElementChild !== ui.head) box.replaceChildren(ui.head, ui.search);
-  while (ui.search.nextSibling) ui.search.nextSibling.remove();
-  const parts = [];
-  if (!hits.length) parts.push(el('p', 'tasks-empty', q ? 'No matches' : 'Nothing done yet. Done items move here a day after.'));
-  // By the day they were done, as the activity log
-  let day = null;
-  let rows = [];
-  const flush = () => { if (rows.length) parts.push(head(day), group(null, rows)); rows = []; };
-  for (const t of hits) {
-    const d = dayLabel(t.done_at || t.updated);
-    if (d !== day) { flush(); day = d; }
-    const o = ownerLabel(t);
-    const by = o && o !== 'you' && o !== t.project ? [o] : [];
-    rows.push(row(t, 'done', [t.project, ...(t.branch ? [t.branch] : []), ...by], { tile: false, cls: ' in', q }));
-  }
-  flush();
-  box.append(...parts);
-}
+const arch = createArchiveView({
+  stateKey: 'tarch',
+  backLabel: 'Back to tasks',
+  container: root,
+  scrollEl: () => root().parentElement,
+  items: () => {
+    const seen = new Set(archList.map((t) => t.id));
+    return [...board.tasks.filter((t) => t.state === 'done' && !seen.has(t.id)), ...archList]
+      .sort((a, b) => (b.done_at || b.updated || 0) - (a.done_at || a.updated || 0));
+  },
+  match: (t, q) => [t.id, t.title, t.project, t.owner].some((f) => f && f.toLowerCase().includes(q)),
+  renderBody: (hits, q) => {
+    const parts = [];
+    if (!hits.length) parts.push(el('p', 'tasks-empty', q ? 'No matches' : 'Nothing done yet. Done items move here a day after.'));
+    // By the day they were done, as the activity log
+    let day = null;
+    let rows = [];
+    const flush = () => { if (rows.length) parts.push(head(day), group(null, rows)); rows = []; };
+    for (const t of hits) {
+      const d = dayLabel(t.done_at || t.updated);
+      if (d !== day) { flush(); day = d; }
+      const by = t.owner === 'you' || t.owner === t.project ? [] : [t.owner];
+      rows.push(row(t, 'done', [t.project, ...by], { tile: false, cls: ' in', q }));
+    }
+    flush();
+    return parts;
+  },
+  onOpen: loadArch,
+  onChange: renderTasks,
+});
+export const tasksArchOpen = arch.isOpen;
+export const closeTasksArch = arch.close;
 
 // An open task of the user's: a swipe to the right past MARK ticks it off (the circle stays the accessible way).
 // Only the row's content moves; the row itself turns into the "Done" container, so the group keeps its corners.
@@ -529,7 +473,7 @@ async function tick(t, undo = true) {
   try {
     await post(`api/tasks/${encodeURIComponent(t.id.replace(/^#/, ''))}/tick`, { done });
     if (undo) snack(done ? 'Task done' : 'Task reopened', { label: 'Undo', run: () => tick(t, false) });
-    if (archView) loadArch();
+    if (arch.isOpen()) loadArch();
   } catch {
     snack("Couldn't reach the server");
     loadTasks();
@@ -565,9 +509,9 @@ function ensureSwitcher() {
 export function renderTasks() {
   const box = root();
   // Back from the archive while another lane was in front
-  if (archView && !history.state?.tarch) closeTasksArchQuiet();
-  if (archView) {
-    renderArch(box);
+  arch.sync();
+  if (arch.isOpen()) {
+    arch.render(box);
     return;
   }
   if (!board.tasks.length && !board.archived) {

@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -24,6 +24,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use seimei_core::adopt::{Adopter, Wish};
 use seimei_core::approvals::Approvals;
+use seimei_core::artifacts::{Artifacts, SANDBOX_CSP};
 use seimei_core::audit::Audit;
 use seimei_core::auth::Auth;
 use seimei_core::cost::Cost;
@@ -53,15 +54,7 @@ const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; style-src 'se
                    connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const HEARTBEAT: Duration = Duration::from_secs(15);
 
-/// The handler's early return: Ok gives the value, Err is the response.
-macro_rules! attempt {
-    ($e:expr) => {
-        match $e {
-            Ok(x) => x,
-            Err(r) => return r,
-        }
-    };
-}
+pub(crate) type ApiResult = Result<Response, Response>;
 
 mod threads;
 
@@ -106,16 +99,42 @@ struct Asset {
     gzip: bool,
 }
 
+/// Live-reloadable web assets and resolved `[theme]` config.
+struct WebBundle {
+    theme_config: seimei_core::theme::Config,
+    assets: HashMap<String, Asset>,
+    pages: HashMap<&'static str, Asset>,
+    web_etag: HeaderValue,
+}
+
+fn build_web_bundle(web: Option<&Path>, brand: &str, theme_config: seimei_core::theme::Config) -> WebBundle {
+    let (version, mut assets) = load_web(web, brand, &theme_config);
+    let mut pages = HashMap::new();
+    for name in ["index.html", "login.html"] {
+        let page = assets
+            .remove(name)
+            .map(|a| String::from_utf8_lossy(&raw_asset(&a)).into_owned())
+            .unwrap_or_default();
+        let page = theme_page(&brand_page(&page, brand), &theme_config)
+            .replace("\"static/", &format!("\"static/{version}/"));
+        let raw = Bytes::from(page);
+        pages.insert(name, pack_compressed(raw));
+    }
+    let web_etag = HeaderValue::from_str(&format!("\"{version}\"")).expect("valid etag");
+    WebBundle { theme_config, assets, pages, web_etag }
+}
+
 /// The server's shared state: the parts from core plus the web page's files, built once at startup.
 pub struct App {
     pub brand: String,
+    web_dir: Option<PathBuf>,
+    web: RwLock<WebBundle>,
+    pub config_path: PathBuf,
+    config_lock: Mutex<()>,
     pub events: Arc<EventLog>,
     pub auth: Option<Arc<Auth>>,
     pub origins: HashSet<String>,
     hosts: HashSet<String>,
-    assets: HashMap<String, Asset>,
-    pages: HashMap<&'static str, Asset>,
-    web_etag: HeaderValue,
     pub app_dir: PathBuf,
     pub theme: PathBuf,
     pub board: Arc<Mutex<Board>>,
@@ -124,6 +143,7 @@ pub struct App {
     pub approvals: Arc<Approvals>,
     pub files: Arc<Files>,
     pub uploads: Arc<Uploads>,
+    pub artifacts: Arc<Artifacts>,
     pub push: Arc<Push>,
     pub pool: Arc<Pool>,
     /// The user's own sessions, for the page and the dispatcher.
@@ -166,6 +186,7 @@ pub struct Setup {
     pub asr: Option<Arc<seimei_core::asr::Asr>>,
     pub voice: seimei_core::voice::Config,
     pub memory: seimei_core::memory::Config,
+    pub theme: seimei_core::theme::Config,
 }
 
 impl App {
@@ -184,31 +205,14 @@ impl App {
             asr,
             voice,
             memory,
+            theme: theme_config,
         } = setup;
         let state = state.as_path();
         let brand = push.brand().to_string();
         // Only these Host headers are served: a page using DNS rebinding cannot read the API from the browser.
         let mut hosts: HashSet<String> = ["localhost", "127.0.0.1", "::1"].map(String::from).into();
         hosts.extend(origins.iter().filter_map(|o| url::Url::parse(o).ok()?.host_str().map(String::from)));
-        let (version, mut assets) = load_web(web.as_deref(), &brand);
-        let mut pages = HashMap::new();
-        for name in ["index.html", "login.html"] {
-            let page = assets
-                .remove(name)
-                .map(|a| {
-                    let raw = if a.gzip { gunzip_bytes(&a.bytes).unwrap_or(a.bytes) } else { a.bytes };
-                    String::from_utf8_lossy(&raw).into_owned()
-                })
-                .unwrap_or_default();
-            let page = brand_page(&page, &brand).replace("\"static/", &format!("\"static/{version}/"));
-            let raw = Bytes::from(page);
-            let asset = match gzip_bytes(&raw) {
-                Some(gz) if gz.len() < raw.len() => Asset { bytes: gz, gzip: true },
-                _ => Asset { bytes: raw, gzip: false },
-            };
-            pages.insert(name, asset);
-        }
-        let web_etag = HeaderValue::from_str(&format!("\"{version}\"")).expect("valid etag");
+        let web_bundle = build_web_bundle(web.as_deref(), &brand, theme_config);
         let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
         let usage = Arc::new(Usage::new(state, Some(events.clone())));
         let cost = Arc::new(Cost::with_cache(
@@ -233,7 +237,7 @@ impl App {
         if let Some(m) = &disp.explicit_model {
             let _ = pool.thread_model.set(m.clone());
         }
-        let (files, uploads) = (pool.files.clone(), pool.uploads.clone());
+        let (files, uploads, artifacts) = (pool.files.clone(), pool.uploads.clone(), pool.artifacts.clone());
         let p = pool.clone();
         let _ = audit.tell.set(Box::new(move |w, line, urgent, key| p.tell(w, line, urgent, key)));
         let worker_events = Arc::new(WorkerEvents::new(events.clone()));
@@ -258,6 +262,7 @@ impl App {
             events: events.clone(),
             files: files.clone(),
             uploads: uploads.clone(),
+            artifacts: artifacts.clone(),
             board: board.clone(),
             usage: usage.clone(),
             cost: cost.clone(),
@@ -301,13 +306,14 @@ impl App {
         let _ = watches.session_state.set(Box::new(move |id| w_sessions.session_state(id)));
         Ok(App {
             brand,
+            web_dir: web,
+            web: RwLock::new(web_bundle),
+            config_path: seimei_core::util::config_file(),
+            config_lock: Mutex::new(()),
             events,
             auth,
             origins,
             hosts,
-            assets,
-            pages,
-            web_etag,
             app_dir: state.join("app"),
             theme: state.join("theme.json"),
             board,
@@ -316,6 +322,7 @@ impl App {
             approvals,
             files,
             uploads,
+            artifacts,
             push,
             pool,
             watcher,
@@ -331,6 +338,18 @@ impl App {
             shutdown: tokio::sync::watch::channel(false).0,
             secrets,
         })
+    }
+
+    /// Overrides the `config.toml` path (primarily for isolated tests).
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = path;
+        self
+    }
+
+    /// Rebuilds the in-memory web bundle so `[theme]` changes apply live without a server restart.
+    pub fn reload_theme(&self, theme_config: seimei_core::theme::Config) {
+        let next = build_web_bundle(self.web_dir.as_deref(), &self.brand, theme_config);
+        *self.web.write().unwrap() = next;
     }
 
     /// Closes open SSE and WebSocket streams so graceful shutdown completes without hanging.
@@ -381,17 +400,9 @@ impl App {
         st
     }
 
-    fn workers(&self) -> Value {
-        self.pool.listing()
-    }
-
     /// Metrics for every shikigami (or one), newest first. Blocking: it prices transcripts.
     fn metrics(&self, only: Option<&str>) -> Vec<Value> {
         self.pool.metrics(&self.cost, &self.worker_events, only)
-    }
-
-    fn sessions(&self) -> Value {
-        self.watcher.snapshot()
     }
 }
 
@@ -399,53 +410,119 @@ mod embedded {
     include!(concat!(env!("OUT_DIR"), "/web.rs"));
 }
 
-/// Applies the configured brand name to the web manifest and service worker fallback.
-fn brand_assets(brand: &str, files: &mut [(String, Asset)]) {
-    for (name, asset) in files.iter_mut() {
-        if name == "manifest.webmanifest"
-            && let Ok(mut v) = serde_json::from_slice::<Value>(&asset.bytes)
-            && let Some(obj) = v.as_object_mut()
-        {
+fn raw_asset(asset: &Asset) -> Bytes {
+    if asset.gzip { gunzip_bytes(&asset.bytes).unwrap_or_else(|| asset.bytes.clone()) } else { asset.bytes.clone() }
+}
+
+fn pack_compressed(raw: Bytes) -> Asset {
+    match gzip_bytes(&raw, flate2::Compression::default()) {
+        Some(gz) if gz.len() < raw.len() => Asset { bytes: gz, gzip: true },
+        _ => Asset { bytes: raw, gzip: false },
+    }
+}
+
+fn pack_asset(name: &str, data: Vec<u8>) -> Asset {
+    let keep_raw = matches!(name, "index.html" | "login.html");
+    let raw = Bytes::from(data);
+    if !keep_raw && is_compressible(name) && raw.len() >= 256 {
+        pack_compressed(raw)
+    } else {
+        Asset { bytes: raw, gzip: false }
+    }
+}
+
+/// Applies brand and theme mutations to raw asset bytes in one pass before packing.
+fn customize_raw(
+    name: &str,
+    raw: &[u8],
+    brand: &str,
+    surface: Option<&str>,
+    extra_css: Option<&str>,
+) -> Option<Vec<u8>> {
+    match name {
+        "manifest.webmanifest" => {
+            let mut v: Value = serde_json::from_slice(raw).ok()?;
+            let obj = v.as_object_mut()?;
             obj.insert("name".into(), json!(brand));
             obj.insert("short_name".into(), json!(brand));
-            if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
-                let raw = Bytes::from(bytes);
-                *asset = match gzip_bytes(&raw) {
-                    Some(gz) if gz.len() < raw.len() => Asset { bytes: gz, gzip: true },
-                    _ => Asset { bytes: raw, gzip: false },
-                };
+            if let Some(surface) = surface {
+                obj.insert("background_color".into(), json!(surface));
+                obj.insert("theme_color".into(), json!(surface));
             }
-        } else if name == "sw.js" {
-            let js = String::from_utf8_lossy(&asset.bytes);
-            let fallback = serde_json::to_string(brand).unwrap_or_else(|_| "\"meimei\"".into());
-            let raw = Bytes::from(js.replace("d.title || 'meimei'", &format!("d.title || {fallback}")));
-            *asset = match gzip_bytes(&raw) {
-                Some(gz) if gz.len() < raw.len() => Asset { bytes: gz, gzip: true },
-                _ => Asset { bytes: raw, gzip: false },
-            };
+            serde_json::to_vec_pretty(&v).ok()
         }
+        "sw.js" => {
+            let js = String::from_utf8_lossy(raw);
+            let fallback = serde_json::to_string(brand).unwrap_or_else(|_| "\"seimei\"".into());
+            Some(js.replace("d.title || 'meimei'", &format!("d.title || {fallback}")).replace("d.title || 'seimei'", &format!("d.title || {fallback}")).into_bytes())
+        }
+        "style.css" => {
+            let extra = extra_css?;
+            let mut out = String::from_utf8_lossy(raw).into_owned();
+            out.push_str(extra);
+            Some(out.into_bytes())
+        }
+        _ => None,
     }
 }
 
 /// Applies the configured brand name to the embedded HTML shell and login page.
 fn brand_page(html: &str, brand: &str) -> String {
     let escaped = seimei_core::brand::html_escape(brand);
+    let html = html
+        .replace("<meta name=\"application-name\" content=\"meimei\">", &format!("<meta name=\"application-name\" content=\"{escaped}\">"))
+        .replace("<title>meimei</title>", &format!("<title>{escaped}</title>"))
+        .replace("<h1 id=\"title\">meimei</h1>", &format!("<h1 id=\"title\">{escaped}</h1>"))
+        .replace("<h1>meimei</h1>", &format!("<h1>{escaped}</h1>"))
+        .replace("<b id=\"hello-name\">meimei</b>", &format!("<b id=\"hello-name\">{escaped}</b>"))
+        .replace("<b>meimei</b>", &format!("<b id=\"hello-name\">{escaped}</b>"))
+        .replace("placeholder=\"Message meimei\"", &format!("placeholder=\"Message {escaped}\""))
+        .replace("aria-label=\"Message meimei\"", &format!("aria-label=\"Message {escaped}\""));
     html.replace(
-        "<meta name=\"application-name\" content=\"meimei\">",
+        "<meta name=\"application-name\" content=\"seimei\">",
         &format!("<meta name=\"application-name\" content=\"{escaped}\">"),
     )
-    .replace("<title>meimei</title>", &format!("<title>{escaped}</title>"))
-    .replace("<h1 id=\"title\">meimei</h1>", &format!("<h1 id=\"title\">{escaped}</h1>"))
-    .replace("<h1>meimei</h1>", &format!("<h1>{escaped}</h1>"))
-    .replace("<b id=\"hello-name\">meimei</b>", &format!("<b id=\"hello-name\">{escaped}</b>"))
-    .replace("<b>meimei</b>", &format!("<b id=\"hello-name\">{escaped}</b>"))
-    .replace("placeholder=\"Message meimei\"", &format!("placeholder=\"Message {escaped}\""))
-    .replace("aria-label=\"Message meimei\"", &format!("aria-label=\"Message {escaped}\""))
+    .replace("<title>seimei</title>", &format!("<title>{escaped}</title>"))
+    .replace("<h1 id=\"title\">seimei</h1>", &format!("<h1 id=\"title\">{escaped}</h1>"))
+    .replace("<h1>seimei</h1>", &format!("<h1>{escaped}</h1>"))
+    .replace("<b id=\"hello-name\">seimei</b>", &format!("<b id=\"hello-name\">{escaped}</b>"))
+    .replace("<b>seimei</b>", &format!("<b id=\"hello-name\">{escaped}</b>"))
+    .replace("placeholder=\"Message seimei\"", &format!("placeholder=\"Message {escaped}\""))
+    .replace("aria-label=\"Message seimei\"", &format!("aria-label=\"Message {escaped}\""))
+}
+
+/// Injects `<meta name="seimei-theme">` and updates `theme-color` in HTML shells when `[theme]` is configured.
+fn theme_page(html: &str, theme: &seimei_core::theme::Config) -> String {
+    if theme.is_empty() {
+        return html.to_string();
+    }
+    let mut out = html.to_string();
+    let surface = theme.default_surface();
+    if let Some(surface) = &surface {
+        out = out.replace(
+            "<meta name=\"theme-color\" content=\"#1e1e2e\">",
+            &format!("<meta name=\"theme-color\" content=\"{surface}\">"),
+        );
+    }
+    if let Some(meta) = theme.web_meta_json() {
+        let escaped = seimei_core::brand::html_escape(&meta);
+        let tag = format!("<meta name=\"seimei-theme\" content=\"{escaped}\">");
+        let color_tag = match &surface {
+            Some(s) => format!("<meta name=\"theme-color\" content=\"{s}\">"),
+            None => "<meta name=\"theme-color\" content=\"#1e1e2e\">".into(),
+        };
+        if out.contains(&color_tag) {
+            out = out.replace(&color_tag, &format!("{color_tag}\n{tag}"));
+        }
+    }
+    out
 }
 
 /// The page files: the ones built in, or a snapshot of a folder at startup, so edits on disk never mix with a running server.
 /// Assets live under /static/<hash>/, so a restart gets fresh URLs past any cache.
-fn load_web(web: Option<&Path>, brand: &str) -> (String, HashMap<String, Asset>) {
+fn load_web(web: Option<&Path>, brand: &str, theme: &seimei_core::theme::Config) -> (String, HashMap<String, Asset>) {
+    let surface = (!theme.is_empty()).then(|| theme.default_surface()).flatten();
+    let extra_css = (!theme.is_empty()).then(|| theme.default_css()).flatten();
     let mut files: Vec<(String, Asset)> = vec![];
     if let Some(web) = web {
         let mut stack = vec![web.to_path_buf()];
@@ -456,17 +533,9 @@ fn load_web(web: Option<&Path>, brand: &str) -> (String, HashMap<String, Asset>)
                     stack.push(p);
                 } else if let Ok(data) = std::fs::read(&p) {
                     let name = p.strip_prefix(web).unwrap().to_string_lossy().into_owned();
-                    let keep_raw =
-                        matches!(name.as_str(), "index.html" | "login.html" | "manifest.webmanifest" | "sw.js");
-                    let asset = if !keep_raw && is_compressible(&name) && data.len() >= 256 {
-                        match gzip_bytes(&data) {
-                            Some(gz) if gz.len() < data.len() => Asset { bytes: gz, gzip: true },
-                            _ => Asset { bytes: Bytes::from(data), gzip: false },
-                        }
-                    } else {
-                        Asset { bytes: Bytes::from(data), gzip: false }
-                    };
-                    files.push((name, asset));
+                    let data = customize_raw(&name, &data, brand, surface.as_deref(), extra_css.as_deref())
+                        .unwrap_or(data);
+                    files.push((name.clone(), pack_asset(&name, data)));
                 }
             }
         }
@@ -474,17 +543,42 @@ fn load_web(web: Option<&Path>, brand: &str) -> (String, HashMap<String, Asset>)
     } else {
         files = embedded::WEB
             .iter()
-            .map(|&(n, d, gz)| (n.to_string(), Asset { bytes: Bytes::from_static(d), gzip: gz }))
+            .map(|&(n, d, gz)| {
+                let asset = Asset { bytes: Bytes::from_static(d), gzip: gz };
+                let needs_edit = matches!(n, "manifest.webmanifest" | "sw.js")
+                    || (n == "style.css" && extra_css.is_some());
+                let asset = if needs_edit {
+                    let raw = raw_asset(&asset);
+                    match customize_raw(n, &raw, brand, surface.as_deref(), extra_css.as_deref()) {
+                        Some(updated) => pack_asset(n, updated),
+                        None => asset,
+                    }
+                } else {
+                    asset
+                };
+                (n.to_string(), asset)
+            })
             .collect();
     }
-    brand_assets(brand, &mut files);
-    (web_version(&files, brand), files.into_iter().collect())
+    if let Some(custom_json) = (!theme.is_empty()).then(|| theme.custom_theme_json()).flatten() {
+        let packed = pack_asset("themes/custom.json", custom_json);
+        if let Some((_, existing)) = files.iter_mut().find(|(n, _)| n == "themes/custom.json") {
+            *existing = packed;
+        } else {
+            files.push(("themes/custom.json".into(), packed));
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+    (web_version(&files, brand, theme), files.into_iter().collect())
 }
 
 /// The files' hash, in name order: their /static/<hash>/ URLs.
-fn web_version(files: &[(String, Asset)], brand: &str) -> String {
+fn web_version(files: &[(String, Asset)], brand: &str, theme: &seimei_core::theme::Config) -> String {
     let mut h = openssl::sha::Sha256::new();
     h.update(brand.as_bytes());
+    if let Some(meta) = theme.web_meta_json() {
+        h.update(meta.as_bytes());
+    }
     for (name, asset) in files {
         h.update(name.as_bytes());
         h.update(&asset.bytes);
@@ -506,9 +600,9 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         .is_some_and(|s| s.split(',').any(|p| p.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("gzip")))
 }
 
-fn gzip_bytes(data: &[u8]) -> Option<Bytes> {
+fn gzip_bytes(data: &[u8], level: flate2::Compression) -> Option<Bytes> {
     use std::io::Write;
-    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 3), flate2::Compression::default());
+    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 3), level);
     enc.write_all(data).ok()?;
     enc.finish().ok().map(Bytes::from)
 }
@@ -533,19 +627,19 @@ fn asset_body(asset: &Asset, headers: &HeaderMap) -> (Bytes, bool) {
     }
 }
 
+fn with_gzip(mut r: Response, is_gz: bool) -> Response {
+    if is_gz {
+        r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    r
+}
+
 /// Streams a regular file from disk in 32 KiB chunks instead of loading multi-megabyte downloads into RAM.
 async fn stream_file(path: &Path) -> Option<(Body, u64)> {
     let file = tokio::fs::File::open(path).await.ok()?;
     let size = file.metadata().await.ok()?.len();
     let stream = tokio_util::io::ReaderStream::with_capacity(file, 32 * 1024);
     Some((Body::from_stream(stream), size))
-}
-
-fn gzip_fast(data: &[u8]) -> Option<Bytes> {
-    use std::io::Write;
-    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 3), flate2::Compression::fast());
-    enc.write_all(data).ok()?;
-    enc.finish().ok().map(Bytes::from)
 }
 
 fn mime(name: &str) -> &'static str {
@@ -583,12 +677,14 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/auth/me", get(me))
         .route("/api/app", get(app_info))
         .route("/api/app/seimei.apk", get(apk))
+        .route("/api/config", get(config_get).put(config_put))
         .route("/api/theme", get(theme_get).post(theme_set))
         .route("/api/tasks", get(tasks_view))
         .route("/api/tasks/archive", get(tasks_archive))
         .route("/api/tasks/{tid}/tick", post(task_tick))
         .route("/api/presence", post(presence))
         .route("/api/files/{name}", get(file))
+        .route("/api/artifacts/{id}", get(artifact))
         .route("/api/local", get(local_file))
         .route("/api/upload", post(upload))
         .route("/api/uploads/{id}", get(uploaded))
@@ -681,6 +777,14 @@ fn ok(v: Value) -> Response {
     json_status(StatusCode::OK, v)
 }
 
+/// Runs a blocking closure off the async runtime and wraps its JSON result as a 200 response.
+async fn blocking_json<F>(f: F) -> Response
+where
+    F: FnOnce() -> Value + Send + 'static,
+{
+    ok(tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| json!({})))
+}
+
 async fn not_found() -> Response {
     text(StatusCode::NOT_FOUND, "404: Not Found")
 }
@@ -748,9 +852,10 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         return text(StatusCode::UNAUTHORIZED, "log in first");
     }
     let wants_gzip = accepts_gzip(req.headers());
-    let path_owned = if method == Method::POST { Some(path_str.to_string()) } else { None };
+    let mutating = matches!(method, Method::POST | Method::PUT);
+    let path_owned = if mutating { Some(path_str.to_string()) } else { None };
     let mut req = req;
-    if method == Method::POST {
+    if mutating {
         let path = path_owned.as_deref().unwrap_or("");
         let key = (method.as_str(), path);
         let declared: usize =
@@ -768,8 +873,7 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
             _ => "application/json",
         };
         let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
-        let checked = (app_call || app.origins.contains(origin)) && content_type_is(req.headers(), body_type);
-        if !hook && !checked {
+        if !hook && ((!app_call && !app.origins.contains(origin)) || !content_type_is(req.headers(), body_type)) {
             return text(StatusCode::FORBIDDEN, "forbidden");
         }
         // Body caps that also hold for chunked bodies. Uploads cap their own stream.
@@ -809,7 +913,7 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     {
         let (mut parts, body) = resp.into_parts();
         if let Ok(raw) = axum::body::to_bytes(body, usize::MAX).await {
-            if let Some(gz) = gzip_fast(&raw).filter(|g| g.len() < raw.len()) {
+            if let Some(gz) = gzip_bytes(&raw, flate2::Compression::fast()).filter(|g| g.len() < raw.len()) {
                 parts.headers.remove(header::CONTENT_LENGTH);
                 parts.headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
                 parts.headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
@@ -822,7 +926,8 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         }
     }
     let h = resp.headers_mut();
-    h.insert("content-security-policy", HeaderValue::from_static(CSP));
+    // Preserve a route's stricter CSP (such as the artifact sandbox) instead of overwriting it with the app shell CSP.
+    h.entry(header::CONTENT_SECURITY_POLICY).or_insert(HeaderValue::from_static(CSP));
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     if app.auth.as_ref().is_some_and(|a| a.secure) {
@@ -867,20 +972,22 @@ async fn index(State(app): Shared, headers: HeaderMap) -> Response {
         Some(a) if !a.session(&headers) => "login.html",
         _ => "index.html",
     };
-    let (data, is_gz) = asset_body(&app.pages[page], &headers);
-    let mut r = (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::VARY, "Accept-Encoding"),
-        ],
-        data,
+    let (data, is_gz) = {
+        let web = app.web.read().unwrap();
+        asset_body(&web.pages[page], &headers)
+    };
+    with_gzip(
+        (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::VARY, "Accept-Encoding"),
+            ],
+            data,
+        )
+            .into_response(),
+        is_gz,
     )
-        .into_response();
-    if is_gz {
-        r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    }
-    r
 }
 
 async fn static_file(
@@ -889,57 +996,65 @@ async fn static_file(
     UrlPath((_version, path)): UrlPath<(String, String)>,
 ) -> Response {
     // Old versions get the current files, so a page loaded before a restart still works.
-    let Some(asset) = app.assets.get(&path) else {
+    let loaded = {
+        let web = app.web.read().unwrap();
+        web.assets.get(&path).map(|asset| asset_body(asset, &headers))
+    };
+    let Some((data, is_gz)) = loaded else {
         return not_found().await;
     };
-    let (data, is_gz) = asset_body(asset, &headers);
-    let mut r = (
-        [
-            (header::CONTENT_TYPE, mime(&path)),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            (header::VARY, "Accept-Encoding"),
-        ],
-        data,
+    with_gzip(
+        (
+            [
+                (header::CONTENT_TYPE, mime(&path)),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                (header::VARY, "Accept-Encoding"),
+            ],
+            data,
+        )
+            .into_response(),
+        is_gz,
     )
-        .into_response();
-    if is_gz {
-        r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    }
-    r
 }
 
 /// The service worker, from the site's root so it can show notifications for the whole page.
 async fn service_worker(State(app): Shared, headers: HeaderMap) -> Response {
-    if headers.get(header::IF_NONE_MATCH).is_some_and(|v| v == app.web_etag) {
-        return (
-            StatusCode::NOT_MODIFIED,
-            [(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")), (header::ETAG, app.web_etag.clone())],
-        )
-            .into_response();
-    }
-    let Some(asset) = app.assets.get("sw.js") else {
+    let (etag, loaded) = {
+        let web = app.web.read().unwrap();
+        if headers.get(header::IF_NONE_MATCH).is_some_and(|v| v == web.web_etag) {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")), (header::ETAG, web.web_etag.clone())],
+            )
+                .into_response();
+        }
+        (web.web_etag.clone(), web.assets.get("sw.js").map(|asset| asset_body(asset, &headers)))
+    };
+    let Some((data, is_gz)) = loaded else {
         return not_found().await;
     };
-    let (data, is_gz) = asset_body(asset, &headers);
-    let mut r = (
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static(mime("sw.js"))),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-            (header::ETAG, app.web_etag.clone()),
-            (header::VARY, HeaderValue::from_static("Accept-Encoding")),
-        ],
-        data,
+    with_gzip(
+        (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static(mime("sw.js"))),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                (header::ETAG, etag),
+                (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+            ],
+            data,
+        )
+            .into_response(),
+        is_gz,
     )
-        .into_response();
-    if is_gz {
-        r.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    }
-    r
 }
 
-/// Public: tells the app's first-run check that this address is seimei, and its user-facing name. Nothing about the machine.
+/// Public: tells the app's first-run check that this address is seimei, its user-facing name, harnesses, and optional theme config. Nothing about the machine.
 async fn hello(State(app): Shared) -> Response {
-    ok(json!({"seimei": 1, "name": app.brand}))
+    let mut body = json!({"seimei": 1, "name": app.brand, "harnesses": app.pool.harnesses()});
+    if let Some(theme) = app.web.read().unwrap().theme_config.api_json() {
+        body["theme"] = theme;
+    }
+    ok(body)
 }
 
 fn logged_in(app: &App, how: &str, headers: &HeaderMap) -> Response {
@@ -949,13 +1064,13 @@ fn logged_in(app: &App, how: &str, headers: &HeaderMap) -> Response {
     r
 }
 
-async fn login_password(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
+async fn login_password(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
     let (good, wait) = auth(&app).check_password(&as_text(&b["password"])).await;
     if good {
-        return logged_in(&app, "password", &headers);
+        return Ok(logged_in(&app, "password", &headers));
     }
-    json_status(StatusCode::UNAUTHORIZED, json!({"ok": false, "wait": wait}))
+    Ok(json_status(StatusCode::UNAUTHORIZED, json!({"ok": false, "wait": wait})))
 }
 
 async fn passkey_options(State(app): Shared) -> Response {
@@ -983,27 +1098,23 @@ fn fresh_login(app: &App, headers: &HeaderMap) -> Result<(), Response> {
     Err(json_status(StatusCode::FORBIDDEN, json!({"error": "Log out and in again first"})))
 }
 
-async fn register_options(State(app): Shared, headers: HeaderMap) -> Response {
-    if let Err(r) = fresh_login(&app, &headers) {
-        return r;
-    }
-    match auth(&app).register_options() {
+async fn register_options(State(app): Shared, headers: HeaderMap) -> ApiResult {
+    fresh_login(&app, &headers)?;
+    Ok(match auth(&app).register_options() {
         Ok(o) => ok(o),
         Err(e) => json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.0})),
-    }
+    })
 }
 
-async fn register(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
-    if let Err(r) = fresh_login(&app, &headers) {
-        return r;
-    }
-    let b = attempt!(body(&bytes));
+async fn register(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    fresh_login(&app, &headers)?;
+    let b = body(&bytes)?;
     let name = as_text(&b["name"]);
     if let Err(e) = auth(&app).register_verify(&b["credential"], &name) {
-        return json_status(
+        return Err(json_status(
             StatusCode::BAD_REQUEST,
             json!({"ok": false, "error": seimei_core::util::chars(&e.0, 200)}),
-        );
+        ));
     }
     App::alarm(
         &app.events,
@@ -1014,34 +1125,36 @@ async fn register(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Respo
             if name.is_empty() { "Unnamed" } else { &name }
         ),
     );
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 async fn me(State(app): Shared) -> Response {
-    ok(json!({
+    let mut body = json!({
         "auth": app.auth.is_some(),
         "passkeys": app.auth.as_ref().map(|a| a.passkey_count()).unwrap_or(0),
         "name": app.brand,
         "build_commit": seimei_core::build::BUILD_COMMIT,
         "client_protocol": seimei_core::build::CLIENT_PROTOCOL,
-    }))
+    });
+    if let Some(theme) = app.web.read().unwrap().theme_config.api_json() {
+        body["theme"] = theme;
+    }
+    ok(body)
 }
 
-async fn pair(State(app): Shared, headers: HeaderMap) -> Response {
+async fn pair(State(app): Shared, headers: HeaderMap) -> ApiResult {
     // Only a fresh browser login hands out codes: a phone cannot pair further phones.
     if Auth::bearer(&headers).is_some() {
-        return json_status(StatusCode::FORBIDDEN, json!({"error": "pair from the web page"}));
+        return Err(json_status(StatusCode::FORBIDDEN, json!({"error": "pair from the web page"})));
     }
-    if let Err(r) = fresh_login(&app, &headers) {
-        return r;
-    }
+    fresh_login(&app, &headers)?;
     let (code, exp) = auth(&app).pair_code();
-    ok(json!({"code": code, "expires": exp}))
+    Ok(ok(json!({"code": code, "expires": exp})))
 }
 
-async fn claim(State(app): Shared, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
-    match auth(&app).claim(&as_text(&b["code"]), &as_text(&b["name"]), &as_text(&b["public_key"])) {
+async fn claim(State(app): Shared, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
+    Ok(match auth(&app).claim(&as_text(&b["code"]), &as_text(&b["name"]), &as_text(&b["public_key"])) {
         Ok(device) => {
             let name = auth(&app).device(&device).map(|d| d.name).unwrap_or_default();
             App::alarm(
@@ -1056,20 +1169,20 @@ async fn claim(State(app): Shared, bytes: Bytes) -> Response {
             tokio::time::sleep(Duration::from_secs(1)).await;
             json_status(StatusCode::UNAUTHORIZED, json!({"error": seimei_core::util::chars(&e.0, 200)}))
         }
-    }
+    })
 }
 
-async fn device_challenge(State(app): Shared, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
-    match auth(&app).device_challenge(&as_text(&b["device"])) {
+async fn device_challenge(State(app): Shared, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
+    Ok(match auth(&app).device_challenge(&as_text(&b["device"])) {
         Ok(nonce) => ok(json!({"nonce": nonce})),
         Err(_) => json_status(StatusCode::UNAUTHORIZED, json!({"error": "unknown device"})),
-    }
+    })
 }
 
-async fn device_login(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
-    match auth(&app).device_login(
+async fn device_login(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
+    Ok(match auth(&app).device_login(
         &as_text(&b["device"]),
         &as_text(&b["nonce"]),
         &as_text(&b["signature"]),
@@ -1077,7 +1190,7 @@ async fn device_login(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> R
     ) {
         Ok(token) => ok(json!({"token": token})),
         Err(_) => json_status(StatusCode::UNAUTHORIZED, json!({"error": "login failed"})),
-    }
+    })
 }
 
 async fn devices(State(app): Shared, headers: HeaderMap) -> Response {
@@ -1195,16 +1308,52 @@ async fn logout(State(app): Shared, headers: HeaderMap) -> Response {
     r
 }
 
+/// Reads non-secret server configuration and read-only metadata. Never returns secret values or secret file contents.
+async fn config_get(State(app): Shared) -> Response {
+    let _guard = app.config_lock.lock().unwrap();
+    match seimei_core::config::load_view(&app.config_path) {
+        Ok(view) => ok(view),
+        Err(e) => json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e})),
+    }
+}
+
+/// Validates and atomically writes non-secret server configuration to `config.toml` (mode 0600, `.bak` backup).
+async fn config_put(State(app): Shared, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
+    let res = {
+        let _guard = app.config_lock.lock().unwrap();
+        seimei_core::config::apply_update(&app.config_path, &b)
+    };
+    match res {
+        Ok(saved) => {
+            if saved.changed.iter().any(|k| k == "theme" || k.starts_with("theme.")) {
+                app.reload_theme(saved.theme);
+            }
+            let mut resp = saved.view;
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+                obj.insert("restart_required".into(), json!(saved.restart_required));
+                obj.insert("changed".into(), json!(saved.changed));
+            }
+            Ok(ok(resp))
+        }
+        Err(errors) => {
+            let msg = errors.join("; ");
+            Err(json_status(StatusCode::BAD_REQUEST, json!({"ok": false, "error": msg, "errors": errors})))
+        }
+    }
+}
+
 /// The Material You seed the phone app last sent from its wallpaper; {} before any did.
 async fn theme_get(State(app): Shared) -> Response {
     ok(read_json(&app.theme).filter(Value::is_object).unwrap_or(json!({})))
 }
 
-async fn theme_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
+async fn theme_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
     let seed = as_text(&b["seed"]).to_lowercase();
     if seed.len() != 7 || !seed.starts_with('#') || !seed[1..].bytes().all(|c| c.is_ascii_hexdigit()) {
-        return json_status(StatusCode::BAD_REQUEST, json!({"error": "seed is #rrggbb"}));
+        return Err(json_status(StatusCode::BAD_REQUEST, json!({"error": "seed is #rrggbb"})));
     }
     let from = match app.auth.as_ref().and_then(|a| a.device_of(&headers)) {
         Some(d) => auth(&app).device(&d).map(|d| json!(d.name)).unwrap_or(Value::Null),
@@ -1214,13 +1363,13 @@ async fn theme_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Resp
     if read_json(&app.theme).and_then(|t| t["seed"].as_str().map(String::from)).as_deref() != Some(seed.as_str()) {
         if let Err(e) = write_json(&app.theme, &rec) {
             let error = format!("Couldn't save the theme: {e}");
-            return json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": error}));
+            return Err(json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": error})));
         }
         let mut ev = rec.clone();
         ev["type"] = json!("theme");
         app.events.flash(ev);
     }
-    ok(rec)
+    Ok(ok(rec))
 }
 
 async fn tasks_view(State(app): Shared) -> Response {
@@ -1235,10 +1384,10 @@ async fn tasks_archive(State(app): Shared, Query(q): Query<HashMap<String, Strin
 }
 
 /// The user ticks one of their own items off (or back on).
-async fn task_tick(State(app): Shared, UrlPath(tid): UrlPath<String>, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
+async fn task_tick(State(app): Shared, UrlPath(tid): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
     let done = b["done"].as_bool().unwrap_or(false);
-    match app.board.lock().unwrap().tick(&tid, done) {
+    Ok(match app.board.lock().unwrap().tick(&tid, done) {
         Ok(t) => {
             let did = if done { "ticked off" } else { "reopened" };
             let line = format!("the user {did} their task {} {} ({}) on the board", t.id, t.title, t.project);
@@ -1247,7 +1396,7 @@ async fn task_tick(State(app): Shared, UrlPath(tid): UrlPath<String>, bytes: Byt
         }
         Err(tasks::Error::NotFound(_)) => text(StatusCode::NOT_FOUND, "no such task"),
         Err(e) => json_status(StatusCode::FORBIDDEN, json!({"error": e.to_string()})),
-    }
+    })
 }
 
 async fn app_info(State(app): Shared) -> Response {
@@ -1306,7 +1455,7 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     buf.extend_from_slice(b",\"state\":");
     let _ = serde_json::to_writer(&mut buf, &app.state());
     buf.extend_from_slice(b",\"workers\":");
-    let _ = serde_json::to_writer(&mut buf, &app.workers()["list"]);
+    let _ = serde_json::to_writer(&mut buf, &app.pool.listing()["list"]);
     buf.extend_from_slice(b",\"threads\":");
     let _ = serde_json::to_writer(&mut buf, &app.pool.thread_listing());
     buf.extend_from_slice(b",\"name\":");
@@ -1317,6 +1466,12 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let _ = serde_json::to_writer(&mut buf, seimei_core::build::BUILD_COMMIT);
     buf.extend_from_slice(b",\"client_protocol\":");
     let _ = serde_json::to_writer(&mut buf, &seimei_core::build::CLIENT_PROTOCOL);
+    buf.extend_from_slice(b",\"harnesses\":");
+    let _ = serde_json::to_writer(&mut buf, &app.pool.harnesses());
+    if let Some(theme) = app.web.read().unwrap().theme_config.api_json() {
+        buf.extend_from_slice(b",\"theme\":");
+        let _ = serde_json::to_writer(&mut buf, &theme);
+    }
     buf.push(b'}');
     ok_json_bytes(buf)
 }
@@ -1325,14 +1480,14 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
 const HITS: usize = 50;
 
 /// History search (docs/architecture.md): the chat, the side threads and the shikigami, newest first, paged by `before` (a time).
-async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> ApiResult {
     let before = match q.get("before").filter(|b| !b.is_empty()).map(|b| b.parse::<f64>()) {
         None => None,
         Some(Ok(b)) if b.is_finite() => Some(b),
-        Some(_) => return bad_request(),
+        Some(_) => return Err(bad_request()),
     };
     let query = q.get("q").cloned().unwrap_or_default();
-    let (hits, more) = tokio::task::spawn_blocking(move || {
+    Ok(blocking_json(move || {
         use seimei_core::search::{LogSource, search_logs};
         let threads = app.pool.threads();
         let workers = app.pool.all();
@@ -1344,11 +1499,10 @@ async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) ->
         for w in &workers {
             sources.push(LogSource { kind: "worker", id: w.id.clone(), name: w.name(), log: &w.log });
         }
-        search_logs(&sources, &query, before, HITS)
+        let (hits, more) = search_logs(&sources, &query, before, HITS);
+        json!({"hits": hits, "more": more})
     })
-    .await
-    .unwrap_or_default();
-    ok(json!({"hits": hits, "more": more}))
+    .await)
 }
 
 /// A request another site started, by its Sec-Fetch-Site. The app sends none.
@@ -1506,52 +1660,57 @@ async fn stream_events(
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
     mut last: i64,
 ) {
-    {
-        let send = |b: Bytes| {
-            let tx = tx.clone();
-            async move { tx.send(Ok(b)).await.is_ok() }
-        };
-        let ev = app.events.clone();
-        let missed = tokio::task::spawn_blocking(move || ev.after(last)).await.unwrap_or_default();
-        for ev in missed {
-            if !send(sse(&app.sized(&ev))).await {
-                return;
-            }
-            last = ev["id"].as_i64().unwrap_or(last);
+    let send = |b: Bytes| {
+        let tx = tx.clone();
+        async move { tx.send(Ok(b)).await.is_ok() }
+    };
+    let ev = app.events.clone();
+    let missed = tokio::task::spawn_blocking(move || ev.after(last)).await.unwrap_or_default();
+    for ev in missed {
+        if !send(sse(&app.sized(&ev))).await {
+            return;
         }
-        for snap in [app.state(), app.workers(), app.pool.thread_listing(), app.usage.snapshot(), app.sessions()] {
-            if !send(sse(&snap)).await {
-                return;
-            }
+        last = ev["id"].as_i64().unwrap_or(last);
+    }
+    let snaps = [
+        app.dispatcher.state(),
+        app.pool.listing(),
+        app.pool.thread_listing(),
+        app.usage.snapshot(),
+        app.watcher.snapshot(),
+    ];
+    for snap in snaps {
+        if !send(sse(&snap)).await {
+            return;
         }
-        let mut checked = Instant::now();
-        loop {
-            // Re-check the login on a clock, not only when quiet: a busy turn must not outlive an unpaired phone.
-            if let Some(a) = &app.auth
-                && checked.elapsed() > HEARTBEAT
-            {
-                if !a.session(headers) {
-                    break;
-                }
-                checked = Instant::now();
-            }
-            let chunk = match tokio::time::timeout(HEARTBEAT, sub.recv()).await {
-                // A data event, not a comment, so the page can tell a silent dead link from a quiet one.
-                Err(_) => Bytes::from_static(b"data: {\"type\":\"ping\"}\n\n"),
-                Ok(None) => break,
-                Ok(Some(ev)) => {
-                    if let Some(id) = ev.get("id").and_then(Value::as_i64) {
-                        if id <= last {
-                            continue;
-                        }
-                        last = id;
-                    }
-                    sse(&app.sized(&ev))
-                }
-            };
-            if !send(chunk).await {
+    }
+    let mut checked = Instant::now();
+    loop {
+        // Re-check the login on a clock, not only when quiet: a busy turn must not outlive an unpaired phone.
+        if let Some(a) = &app.auth
+            && checked.elapsed() > HEARTBEAT
+        {
+            if !a.session(headers) {
                 break;
             }
+            checked = Instant::now();
+        }
+        let chunk = match tokio::time::timeout(HEARTBEAT, sub.recv()).await {
+            // A data event, not a comment, so the page can tell a silent dead link from a quiet one.
+            Err(_) => Bytes::from_static(b"data: {\"type\":\"ping\"}\n\n"),
+            Ok(None) => break,
+            Ok(Some(ev)) => {
+                if let Some(id) = ev.get("id").and_then(Value::as_i64) {
+                    if id <= last {
+                        continue;
+                    }
+                    last = id;
+                }
+                sse(&app.sized(&ev))
+            }
+        };
+        if !send(chunk).await {
+            break;
         }
     }
 }
@@ -1565,30 +1724,30 @@ fn this_phone(app: &App, headers: &HeaderMap) -> Result<String, Response> {
 }
 
 /// What the app needs to register (the VAPID key) and how this phone is reached now.
-async fn push_info(State(app): Shared, headers: HeaderMap) -> Response {
-    let dev = attempt!(this_phone(&app, &headers));
+async fn push_info(State(app): Shared, headers: HeaderMap) -> ApiResult {
+    let dev = this_phone(&app, &headers)?;
     let rec = auth(&app).device(&dev).and_then(|d| d.push);
-    ok(json!({"vapid": app.push.webpush.public(), "way": rec.as_ref().map(Push::way),
-              "sending": rec.as_ref().is_some_and(|r| app.push.can_send(r))}))
+    Ok(ok(json!({"vapid": app.push.webpush.public(), "way": rec.as_ref().map(Push::way),
+                 "sending": rec.as_ref().is_some_and(|r| app.push.can_send(r))})))
 }
 
 /// The app registers after each login: {"token"} from Firebase, {"apns": hex, "sandbox"} from the iPhone, {"up": {endpoint, p256dh, auth}} from a UnifiedPush app, or {"ws": true} for the background connection (the answer carries its secret).
 /// Nothing turns them off.
-async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
-    let dev = attempt!(this_phone(&app, &headers));
-    let b = attempt!(body(&bytes));
+async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    let dev = this_phone(&app, &headers)?;
+    let b = body(&bytes)?;
     let mut out = json!({"ok": true});
     let rec = if let Some(up) = b.get("up").filter(|u| u.is_object()) {
         let field = |k: &str, n: usize| json!(seimei_core::util::cut(up[k].as_str().unwrap_or(""), n));
         let rec = json!({"up": field("endpoint", 2048), "p256dh": field("p256dh", 200), "auth": field("auth", 100)});
         if !push_mod::valid_endpoint(rec["up"].as_str().unwrap()) || rec["p256dh"] == "" || rec["auth"] == "" {
-            return text(StatusCode::BAD_REQUEST, "not a push endpoint");
+            return Err(text(StatusCode::BAD_REQUEST, "not a push endpoint"));
         }
         Some(rec)
     } else if let Some(token) = b.get("apns") {
         let token = token.as_str().unwrap_or("").to_lowercase();
         if !(16..=200).contains(&token.len()) || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return text(StatusCode::BAD_REQUEST, "not an APNs device token");
+            return Err(text(StatusCode::BAD_REQUEST, "not an APNs device token"));
         }
         Some(json!({"apns": token, "sandbox": flag(&b["sandbox"])}))
     } else if b.get("ws").is_some_and(|w| w.as_bool() == Some(true) || w.as_i64().is_some_and(|n| n != 0)) {
@@ -1603,16 +1762,16 @@ async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Res
     }
     auth(&app).set_push(&dev, rec.clone());
     out["sending"] = json!(rec.as_ref().is_some_and(|r| app.push.can_send(r)));
-    ok(out)
+    Ok(ok(out))
 }
 
-async fn push_test(State(app): Shared, headers: HeaderMap) -> Response {
-    let dev = attempt!(this_phone(&app, &headers));
+async fn push_test(State(app): Shared, headers: HeaderMap) -> ApiResult {
+    let dev = this_phone(&app, &headers)?;
     if auth(&app).device(&dev).and_then(|d| d.push).is_none() && !app.push.ntfy.ready() {
-        return text(StatusCode::CONFLICT, "this phone has no notifications registered");
+        return Err(text(StatusCode::CONFLICT, "this phone has no notifications registered"));
     }
     app.push.test(&dev);
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// What the page needs to subscribe this browser (the VAPID key), and whether it is subscribed.
@@ -1626,24 +1785,24 @@ async fn web_push_info(State(app): Shared, headers: HeaderMap) -> Response {
 
 /// The page subscribes this browser with its Push API subscription ({endpoint, keys: {p256dh, auth}}), and a test notification follows; {"off": true} stops it.
 /// It ends with the browser's session.
-async fn web_push_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
+async fn web_push_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
     let Some(id) = auth(&app).browser_of(&headers) else {
-        return text(StatusCode::FORBIDDEN, "the phone app has its own notifications");
+        return Err(text(StatusCode::FORBIDDEN, "the phone app has its own notifications"));
     };
-    let b = attempt!(body(&bytes));
+    let b = body(&bytes)?;
     if flag(&b["off"]) {
         auth(&app).set_browser_push(&id, None);
-        return ok(json!({"on": false}));
+        return Ok(ok(json!({"on": false})));
     }
     let field = |v: &Value, n: usize| json!(seimei_core::util::cut(v.as_str().unwrap_or(""), n));
     let rec = json!({"up": field(&b["endpoint"], 2048), "p256dh": field(&b["keys"]["p256dh"], 200),
                      "auth": field(&b["keys"]["auth"], 100)});
     if !push_mod::valid_endpoint(rec["up"].as_str().unwrap()) || rec["p256dh"] == "" || rec["auth"] == "" {
-        return text(StatusCode::BAD_REQUEST, "not a push subscription");
+        return Err(text(StatusCode::BAD_REQUEST, "not a push subscription"));
     }
     auth(&app).set_browser_push(&id, Some(rec));
     app.push.test(&id);
-    ok(json!({"on": true}))
+    Ok(ok(json!({"on": true})))
 }
 
 /// GET /api/push/ws with "Authorization: Push <device> <secret>": the secret only opens this stream.
@@ -1691,9 +1850,9 @@ async fn push_ws(
     })
 }
 
-/// The app tells which view it shows (chat, another tab, an agent's page) and whether its window is focused.
-async fn presence(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
+/// The app tells which view it shows (chat, another tab, an agent's page): replies skip only the chat.
+async fn presence(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
     let view = seimei_core::util::chars(&as_text(&b["view"]), 20);
     let focused = b.get("focused").and_then(Value::as_bool);
     let dev = app.auth.as_ref().and_then(|a| a.device_of(&headers).or_else(|| a.browser_of(&headers)));
@@ -1703,7 +1862,7 @@ async fn presence(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Respo
     if let Some(focused) = focused {
         app.push.set_focused(dev.as_deref(), focused);
     }
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// An image: ?w=thumb for the chat-sized one, ?download=1 for the original as a download.
@@ -1737,6 +1896,39 @@ async fn file(
         let slug = seimei_core::brand::slug(&app.brand);
         let v = format!("attachment; filename=\"{slug}-{}{ext}\"", seimei_core::util::cut(&name, 8));
         r.headers_mut().insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&v).unwrap());
+    }
+    r
+}
+
+/// Interactive HTML/SVG artifact served under a strict sandbox CSP so it cannot touch the app origin or network.
+async fn artifact(
+    State(app): Shared,
+    UrlPath(id): UrlPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Some((path, kind)) = app.artifacts.load(&id) else { return not_found().await };
+    let Some((body, size)) = stream_file(&path).await else { return not_found().await };
+    let mut r = (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(Artifacts::media_type(kind))),
+            (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX_CSP)),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+            (header::CONTENT_LENGTH, HeaderValue::from(size)),
+        ],
+        body,
+    )
+        .into_response();
+    if q.get("download").is_some_and(|d| !d.is_empty()) {
+        let base = q.get("name").map(|n| safe_disposition_name(n)).filter(|n| !n.is_empty()).unwrap_or_else(|| {
+            format!("artifact-{}", seimei_core::util::cut(&id, 8))
+        });
+        let ext = format!(".{kind}");
+        let fname = if base.to_ascii_lowercase().ends_with(&ext) { base } else { format!("{base}{ext}") };
+        let disp = format!("attachment; filename=\"{}\"", safe_disposition_name(&fname));
+        if let Ok(hv) = HeaderValue::from_str(&disp) {
+            r.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+        }
     }
     r
 }
@@ -1891,7 +2083,7 @@ async fn usage_view(State(app): Shared) -> Response {
 
 /// Today and weekly sessions per harness, seimei's and the user's own: kept off /api/usage, since it reads transcripts.
 async fn usage_today(State(app): Shared) -> Response {
-    let today = tokio::task::spawn_blocking(move || {
+    blocking_json(move || {
         let own = app.pool.own_sessions();
         let mut meta = app.pool.session_meta(&app.worker_events);
         if let Some(sid) = app.dispatcher.session_id() {
@@ -1912,43 +2104,37 @@ async fn usage_today(State(app): Shared) -> Response {
             &own,
             &meta,
         )
-    });
-    ok(today.await.unwrap_or_else(|_| json!({})))
+    })
+    .await
 }
 
 async fn cost_view(State(app): Shared) -> Response {
-    let me = app.clone();
-    let summary = tokio::task::spawn_blocking(move || {
-        let own = me.pool.own_sessions();
-        me.usage.cost_all(
-            &me.cost,
+    blocking_json(move || {
+        let own = app.pool.own_sessions();
+        app.usage.cost_all(
+            &app.cost,
             &seimei_core::agy::default_root(),
             &seimei_core::usage_cache::default_codex_root(),
             &own,
         )
-    });
-    ok(summary.await.unwrap_or_else(|_| json!({})))
+    })
+    .await
 }
 
 async fn metrics_view(State(app): Shared) -> Response {
-    let rows = tokio::task::spawn_blocking(move || app.metrics(None)).await.unwrap_or_default();
-    ok(json!({"workers": rows}))
+    blocking_json(move || json!({"workers": app.metrics(None)})).await
 }
 
 /// One shikigami's run so far, for the details sheet: kept off the page's own load, since pricing takes a while.
-async fn worker_metrics(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
-    if app.pool.get(&id).is_none() {
-        return text(StatusCode::NOT_FOUND, "404: Not Found");
-    }
-    let rows = tokio::task::spawn_blocking(move || app.metrics(Some(&id))).await.unwrap_or_default();
-    ok(json!({"metrics": rows.into_iter().next()}))
+async fn worker_metrics(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let _ = worker_of(&app, &id)?;
+    Ok(blocking_json(move || json!({"metrics": app.metrics(Some(&id)).into_iter().next()})).await)
 }
 
 async fn audit(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
     let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(200).clamp(1, 1000);
     let path = app.audit.clone();
-    let calls = tokio::task::spawn_blocking(move || seimei_core::audit::tail(&path, limit)).await.unwrap_or_default();
-    ok(json!({"calls": calls}))
+    blocking_json(move || json!({"calls": seimei_core::audit::tail(&path, limit)})).await
 }
 
 async fn workers_all(State(app): Shared) -> Response {
@@ -1971,6 +2157,22 @@ async fn workers_all(State(app): Shared) -> Response {
 /// Events a worker's page loads at most at once.
 const PAGE: usize = 400;
 
+/// Loads up to `PAGE` events from a worker or thread log, before `before` or incrementally after `after` when still in range.
+pub(crate) async fn log_page(w: Arc<workers::Worker>, before: Option<i64>, after: Option<i64>) -> (Vec<Event>, bool) {
+    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match (before, after) {
+        (Some(b), _) => (w.log.before(Some(b), PAGE), false),
+        (None, Some(a)) if a <= w.log.last_id() => (w.log.after(a), false),
+        _ => (w.log.before(None, PAGE), true),
+    })
+    .await
+    .unwrap_or_else(|_| (vec![], true));
+    if before.is_none() && events.len() > PAGE {
+        events.drain(..events.len() - PAGE);
+        reset = true;
+    }
+    (events, reset)
+}
+
 /// A shikigami's row and its log: the last PAGE events, those after ?after= (a page's cached copy), or those before ?before= (older scrollback).
 /// When more than PAGE came since ?after=, only the last PAGE come, with "reset": the copy is too old to extend.
 async fn worker_history(
@@ -1982,20 +2184,7 @@ async fn worker_history(
     let parse_id = |k: &str| {
         q.get(k).filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<i64>().ok())
     };
-    let before = parse_id("before");
-    let after = parse_id("after");
-    let w2 = w.clone();
-    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match (before, after) {
-        (Some(b), _) => (w2.log.before(Some(b), PAGE), false),
-        (None, Some(a)) if a <= w2.log.last_id() => (w2.log.after(a), false),
-        _ => (w2.log.before(None, PAGE), true),
-    })
-    .await
-    .unwrap_or_else(|_| (vec![], true));
-    if before.is_none() && events.len() > PAGE {
-        events.drain(..events.len() - PAGE);
-        reset = true;
-    }
+    let (events, reset) = log_page(w.clone(), parse_id("before"), parse_id("after")).await;
     let rec = w.rec();
     let mut row = app.pool.info(&rec);
     row["task"] = json!(rec.task);
@@ -2017,8 +2206,8 @@ async fn worker_history(
 const MAX_IMAGES: usize = 6;
 const MAX_FILES: usize = 10;
 
-async fn send(State(app): Shared, bytes: Bytes) -> Response {
-    let mut b = attempt!(body(&bytes));
+async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
+    let mut b = body(&bytes)?;
     drop(bytes);
     let said = as_text(&b["text"]).trim().to_string();
     let take_list = |b: &mut Value, k: &str| match b[k].take() {
@@ -2027,31 +2216,31 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
         _ => None,
     };
     let (Some(mut images), Some(attached)) = (take_list(&mut b, "images"), take_list(&mut b, "files")) else {
-        return text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files"));
+        return Err(text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files")));
     };
     if (said.is_empty() && images.is_empty() && attached.is_empty())
         || images.len() > MAX_IMAGES
         || attached.len() > MAX_FILES
     {
-        return text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files"));
+        return Err(text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files")));
     }
     let id = |v: &Value| v.as_str().map_or_else(|| v.to_string(), String::from);
     let infos: Option<Vec<Value>> = attached.iter().map(|f| app.uploads.info(&id(f))).collect();
-    let Some(infos) = infos else { return text(StatusCode::BAD_REQUEST, "unknown file") };
+    let Some(infos) = infos else { return Err(text(StatusCode::BAD_REQUEST, "unknown file")) };
     // Every image is checked before any is stored, so a refused one leaves none behind.
     let mut raw_b64s: Vec<String> = Vec::with_capacity(images.len());
     for img in &mut images {
         let Value::String(raw_b64) = img["data"].take() else {
-            return text(StatusCode::BAD_REQUEST, "an image is not base64");
+            return Err(text(StatusCode::BAD_REQUEST, "an image is not base64"));
         };
         let Some(data) = seimei_core::util::b64_decode(&raw_b64) else {
-            return text(StatusCode::BAD_REQUEST, "an image is not base64");
+            return Err(text(StatusCode::BAD_REQUEST, "an image is not base64"));
         };
         if data.len() > MAX_MODEL_BYTES {
-            return text(StatusCode::BAD_REQUEST, "an image is larger than 5 MB");
+            return Err(text(StatusCode::BAD_REQUEST, "an image is larger than 5 MB"));
         }
         if let Err(e) = Files::check(&data) {
-            return text(StatusCode::BAD_REQUEST, &seimei_core::util::chars(&e, 200));
+            return Err(text(StatusCode::BAD_REQUEST, &seimei_core::util::chars(&e, 200)));
         }
         raw_b64s.push(raw_b64);
     }
@@ -2059,14 +2248,14 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
     let (mut names, mut saved) = (vec![], vec![]);
     for raw_b64 in raw_b64s {
         let Some(data) = seimei_core::util::b64_decode(&raw_b64) else {
-            return text(StatusCode::BAD_REQUEST, "an image is not base64");
+            return Err(text(StatusCode::BAD_REQUEST, "an image is not base64"));
         };
         match app.files.save(&data) {
             Ok((name, kind)) => {
                 names.push(name);
                 saved.push((kind.to_string(), raw_b64));
             }
-            Err(e) => return text(StatusCode::INTERNAL_SERVER_ERROR, &seimei_core::util::chars(&e, 200)),
+            Err(e) => return Err(text(StatusCode::INTERNAL_SERVER_ERROR, &seimei_core::util::chars(&e, 200))),
         }
     }
     let cid = Some(seimei_core::util::chars(&as_text(&b["cid"]), 40)).filter(|c| !c.is_empty());
@@ -2088,14 +2277,14 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
             "re": user_id,
             "command": cmd_name,
         }));
-        return ok(json!({
+        return Ok(ok(json!({
             "ok": true,
             "mode": "command",
             "command": cmd_name,
             "id": user_id,
             "event": app.sized(&user_ev),
             "reply": app.sized(&reply_ev),
-        }));
+        })));
     }
     // A reply: the message of seimei's or the card (a report, a question, an approval) this one answers.
     let reply_id = match &b["reply"] {
@@ -2126,18 +2315,18 @@ async fn send(State(app): Shared, bytes: Bytes) -> Response {
                 reply: reply.map(|e| (*e).clone()),
             });
             let id = ev["id"].as_i64().unwrap_or(0);
-            return ok(json!({"ok": true, "mode": "parallel", "id": id, "event": app.sized(&ev)}));
+            return Ok(ok(json!({"ok": true, "mode": "parallel", "id": id, "event": app.sized(&ev)})));
         }
         if mode == "queue" {
             let ev = app.dispatcher.queue(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
             let id = ev["id"].as_i64().unwrap_or(0);
-            return ok(json!({"ok": true, "mode": "queue", "id": id, "event": app.sized(&ev)}));
+            return Ok(ok(json!({"ok": true, "mode": "queue", "id": id, "event": app.sized(&ev)})));
         }
     }
     app.approvals.chat();
     let ev = app.dispatcher.send(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
     let id = ev["id"].as_i64().unwrap_or(0);
-    ok(json!({"ok": true, "mode": "dispatcher", "id": id, "event": app.sized(&ev)}))
+    Ok(ok(json!({"ok": true, "mode": "dispatcher", "id": id, "event": app.sized(&ev)})))
 }
 
 async fn interrupt(State(app): Shared) -> Response {
@@ -2146,40 +2335,40 @@ async fn interrupt(State(app): Shared) -> Response {
 }
 
 /// The user's tap on a card: approve or deny, with a permission card's option and a note for the agent.
-async fn decide(State(app): Shared, UrlPath(aid): UrlPath<String>, bytes: Bytes) -> Response {
-    let b = attempt!(body(&bytes));
+async fn decide(State(app): Shared, UrlPath(aid): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let b = body(&bytes)?;
     let approve = match b["decision"].as_str() {
         Some("approve") => true,
         Some("deny") => false,
-        _ => return bad_request(),
+        _ => return Err(bad_request()),
     };
     let option =
         Some(seimei_core::util::chars(&as_text(&b["option"]), 40)).filter(|o| !o.is_empty() && b["option"] != false);
     let note = Some(seimei_core::util::chars(as_text(&b["note"]).trim(), 2000)).filter(|n| !n.is_empty());
     // A secret card is given its value on its own POST: here it can only be refused.
     if approve && app.secrets.is_open(&aid) {
-        return text(StatusCode::BAD_REQUEST, "a secret card takes its value");
+        return Err(text(StatusCode::BAD_REQUEST, "a secret card takes its value"));
     }
     if !app.approvals.decide(&aid, approve, option, note) {
-        return text(StatusCode::CONFLICT, "already answered or expired");
+        return Err(text(StatusCode::CONFLICT, "already answered or expired"));
     }
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// A secret card's value, in a POST of its own: it never goes through the event stream, a card's event or the log.
-async fn secret_give(State(app): Shared, UrlPath(aid): UrlPath<String>, headers: HeaderMap, bytes: Bytes) -> Response {
+async fn secret_give(State(app): Shared, UrlPath(aid): UrlPath<String>, headers: HeaderMap, bytes: Bytes) -> ApiResult {
     if other_site(&headers) {
-        return text(StatusCode::FORBIDDEN, "forbidden");
+        return Err(text(StatusCode::FORBIDDEN, "forbidden"));
     }
-    let b = attempt!(body(&bytes));
-    let Some(value) = b["value"].as_str() else { return bad_request() };
+    let b = body(&bytes)?;
+    let Some(value) = b["value"].as_str() else { return Err(bad_request()) };
     let by = requester(&app, &headers).unwrap_or_default();
-    match app.secrets.give(&aid, value, &by) {
+    Ok(match app.secrets.give(&aid, value, &by) {
         Ok(()) => ok(json!({"ok": true})),
         Err(Refused::Gone) => text(StatusCode::CONFLICT, "already answered or expired"),
         Err(Refused::Bad(why)) => json_status(StatusCode::BAD_REQUEST, json!({"error": why})),
         Err(Refused::Failed(why)) => json_status(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": why})),
-    }
+    })
 }
 
 /// Settings' list of secrets: names, labels, when and from where; never a value.
@@ -2219,26 +2408,31 @@ fn worker_of(app: &App, id: &str) -> Result<Arc<seimei_core::workers::Worker>, R
     app.pool.get(id).ok_or_else(|| text(StatusCode::NOT_FOUND, "404: Not Found"))
 }
 
-/// The user writes to a shikigami on its page.
-async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(worker_of(&app, &id));
-    let b = attempt!(body(&bytes));
+/// What the user wrote, with the paths of their files for the session, and the files as chips for the log.
+pub(crate) fn said(app: &App, b: &Value) -> Result<(String, String, Vec<Value>), Response> {
     let shown = as_text(&b["text"]).trim().to_string();
-    let infos = attempt!(attached(&app, &b["files"]));
+    let infos = attached(app, &b["files"])?;
     let mut said = shown.clone();
     if !infos.is_empty() {
         said += ATTACHED;
         said += &infos.iter().map(|i| i["path"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n");
     }
-    let said = said.trim().to_string();
-    if said.is_empty() {
-        return bad_request();
-    }
-    let chips: Vec<Value> =
+    let chips =
         infos.iter().map(|i| json!({"id": i["id"], "name": i["name"], "size": i["size"], "kind": i["kind"]})).collect();
+    Ok((said.trim().to_string(), shown, chips))
+}
+
+/// The user writes to a shikigami on its page.
+async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = worker_of(&app, &id)?;
+    let b = body(&bytes)?;
+    let (said, shown, chips) = said(&app, &b)?;
+    if said.is_empty() {
+        return Err(bad_request());
+    }
     let asked = w.state() == "asking";
     if let Err(e) = w.send(&said, Some(&shown), chips).await {
-        return conflict(e);
+        return Err(conflict(e));
     }
     // The main chat says the user answered or messaged it; an open "asks" card settles on it.
     let quote = if shown.is_empty() { "(files)".to_string() } else { seimei_core::util::chars(&shown, 200) };
@@ -2251,30 +2445,26 @@ async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
         seimei_core::util::chars(&said, 500)
     );
     app.dispatcher.note(&line, None);
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// The user marks a shikigami's question done without an answer: its open card in the chat settles, and nothing reaches the shikigami.
-async fn worker_settle(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
-    let w = attempt!(worker_of(&app, &id));
+async fn worker_settle(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let w = worker_of(&app, &id)?;
     app.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "user"}));
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
-async fn worker_stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
-    match worker_of(&app, &id) {
-        Ok(w) => {
-            w.stop().await;
-            ok(json!({"ok": true}))
-        }
-        Err(r) => r,
-    }
+async fn worker_stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let w = worker_of(&app, &id)?;
+    w.stop().await;
+    Ok(ok(json!({"ok": true})))
 }
 
 /// The user changes a shikigami's effort, model, permission mode or wakeup muting (the page's Details and Change sheets).
-async fn worker_tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(worker_of(&app, &id));
-    let b = attempt!(body(&bytes));
+async fn worker_tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = worker_of(&app, &id)?;
+    let b = body(&bytes)?;
     let pick = |k: &str| Some(as_text(&b[k])).filter(|v| !v.is_empty());
     let quiet = b.get("quiet").and_then(Value::as_bool);
     let tuned = async {
@@ -2284,19 +2474,17 @@ async fn worker_tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
         w.tune(pick("effort").as_deref(), pick("model").as_deref(), quiet, "the user").await
     };
     match tuned.await {
-        Ok(_) => ok(app.pool.info(&w.rec())),
-        Err(e) => text(StatusCode::BAD_REQUEST, &e),
+        Ok(_) => Ok(ok(app.pool.info(&w.rec()))),
+        Err(e) => Err(text(StatusCode::BAD_REQUEST, &e)),
     }
 }
 
 /// Hide a shikigami from the Agents list, or bring it back; nothing is stopped or deleted.
-async fn worker_archive(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> Response {
-    let w = attempt!(worker_of(&app, &id));
-    let b = attempt!(body(&bytes));
-    if let Err(e) = app.pool.set_archived(&w, flag(&b["archived"])) {
-        return text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    ok(json!({"archived": app.pool.archive.worker(&w.rec())}))
+async fn worker_archive(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = worker_of(&app, &id)?;
+    let b = body(&bytes)?;
+    app.pool.set_archived(&w, flag(&b["archived"])).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(ok(json!({"archived": app.pool.archive.worker(&w.rec())})))
 }
 
 /// Session transcripts hold the typed paths: show them as file chips, like the main chat.
@@ -2403,14 +2591,14 @@ async fn session(
     State(app): Shared,
     UrlPath(pid): UrlPath<String>,
     Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    let (sess, path) = attempt!(user_session(&app, &pid).await);
+) -> ApiResult {
+    let (sess, path) = user_session(&app, &pid).await?;
     app.watcher.touch_view(sess.pid);
     let start =
         q.get("from").filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit())).and_then(|f| f.parse().ok());
     let info = fresh_session_info(app.watcher.row(sess.pid), &sess);
     if let Some(src) = sessions::source_for(&sess) {
-        return outside_session(app.clone(), src, sess, info, start).await;
+        return Ok(outside_session(app.clone(), src, sess, info, start).await);
     }
     let (rec, spid) = (sess.rec.clone(), sess.screen_pid());
     let read = tokio::task::spawn_blocking(move || {
@@ -2426,8 +2614,8 @@ async fn session(
     .await;
     let (mut tl, b, ask, live, reach) = match read {
         Ok(Ok(got)) => got,
-        Ok(Err(e)) => return text(StatusCode::INTERNAL_SERVER_ERROR, &e),
-        Err(e) => return text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Ok(Err(e)) => return Err(text(StatusCode::INTERNAL_SERVER_ERROR, &e)),
+        Err(e) => return Err(text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())),
     };
     let mut info = info;
     info["stoppable"] = json!(reach.is_none() && (sess.rec["kind"] != "bg" || sess.elsewhere()));
@@ -2441,7 +2629,7 @@ async fn session(
     out["live"] = json!(live);
     out["via"] = json!(via(&sess, reach.is_none()));
     out["reach"] = json!(reach);
-    ok(out)
+    Ok(ok(out))
 }
 
 /// An external session's page: its events from cursor `start` on, its open question and running call.
@@ -2485,67 +2673,53 @@ fn via(sess: &Live, typed: bool) -> Option<&'static str> {
 }
 
 /// Hide one of the user's sessions from the list, or bring it back. The session keeps running.
-async fn session_archive(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> Response {
-    let (sess, _) = attempt!(user_session(&app, &pid).await);
-    let b = attempt!(body(&bytes));
+async fn session_archive(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let (sess, _) = user_session(&app, &pid).await?;
+    let b = body(&bytes)?;
     let on = flag(&b["archived"]);
-    if let Err(e) = app.watcher.set_archived(&sess.session_id, on) {
-        return text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-    }
-    ok(json!({"archived": on}))
+    app.watcher.set_archived(&sess.session_id, on).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(ok(json!({"archived": on})))
 }
 
 /// Interrupt the active turn of one of the user's own sessions without closing it.
-async fn session_stop(State(app): Shared, UrlPath(pid): UrlPath<String>) -> Response {
-    let (sess, _) = attempt!(user_session(&app, &pid).await);
+async fn session_stop(State(app): Shared, UrlPath(pid): UrlPath<String>) -> ApiResult {
+    let (sess, _) = user_session(&app, &pid).await?;
     if let Some(src) = sessions::source_for(&sess) {
         app.watcher.touch_view(sess.pid);
-        return match src.stop(&sess).await {
-            Ok(()) => {
-                app.watcher.nudge();
-                ok(json!({"ok": true}))
-            }
-            Err(e) => conflict(e),
-        };
+        src.stop(&sess).await.map_err(conflict)?;
+        app.watcher.nudge();
+        return Ok(ok(json!({"ok": true})));
     }
     let (spid, elsewhere, name) = (sess.screen_pid(), sess.elsewhere(), sess.name.clone());
     if sess.rec["kind"] == "bg" && !elsewhere {
-        return conflict("Cannot interrupt a background session without an open terminal.");
+        return Err(conflict("Cannot interrupt a background session without an open terminal."));
     }
-    match terminal::interrupt(spid, elsewhere.then_some(name.as_str())).await {
-        Ok(()) => {
-            app.watcher.nudge();
-            ok(json!({"ok": true}))
-        }
-        Err(e) => conflict(e),
-    }
+    terminal::interrupt(spid, elsewhere.then_some(name.as_str())).await.map_err(conflict)?;
+    app.watcher.nudge();
+    Ok(ok(json!({"ok": true})))
 }
 
 /// Type the user's message into the session's own terminal window; without one, write it to the session's inbox.
-async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> Response {
-    let (sess, _) = attempt!(user_session(&app, &pid).await);
-    let b = attempt!(body(&bytes));
-    let lines = attempt!(attachment_lines(&app, &b["files"]));
+async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let (sess, _) = user_session(&app, &pid).await?;
+    let b = body(&bytes)?;
+    let lines = attachment_lines(&app, &b["files"])?;
     let said = format!("{}{lines}", as_text(&b["text"]).trim());
     if said.trim().is_empty() || said.chars().count() > 20000 {
-        return text(StatusCode::BAD_REQUEST, "text, up to 20000 characters");
+        return Err(text(StatusCode::BAD_REQUEST, "text, up to 20000 characters"));
     }
     if let Some(src) = sessions::source_for(&sess) {
         app.watcher.touch_view(sess.pid);
-        return match src.send(&sess, said.trim()).await {
-            Ok(outcome) => {
-                app.watcher.nudge();
-                let mut res = json!({"ok": true});
-                if let Some(via) = outcome.via {
-                    res["via"] = json!(via);
-                }
-                if let Some(note) = outcome.note {
-                    res["note"] = json!(note);
-                }
-                ok(res)
-            }
-            Err(e) => conflict(e),
-        };
+        let outcome = src.send(&sess, said.trim()).await.map_err(conflict)?;
+        app.watcher.nudge();
+        let mut res = json!({"ok": true});
+        if let Some(via) = outcome.via {
+            res["via"] = json!(via);
+        }
+        if let Some(note) = outcome.note {
+            res["note"] = json!(note);
+        }
+        return Ok(ok(res));
     }
     // A background job shown in a parked terminal: typed there while its title names the job, else through its inbox.
     let (pid, elsewhere, name) = (sess.screen_pid(), sess.elsewhere(), sess.name.clone());
@@ -2561,7 +2735,7 @@ async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: 
         match harness::reply_to_job(&sess.rec, said.trim()).await {
             Ok(()) => {
                 app.watcher.nudge();
-                return ok(json!({"ok": true, "via": "job"}));
+                return Ok(ok(json!({"ok": true, "via": "job"})));
             }
             Err(e) if harness::job_reachable(&sess.rec) => job_err = Some(e),
             Err(_) => {}
@@ -2571,34 +2745,30 @@ async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: 
         return match harness::relay(&inbox, app.dispatcher.mode(), said.trim()).await {
             Ok(Delivery::Inbox) => {
                 app.watcher.nudge();
-                ok(json!({"ok": true, "via": "seimei"}))
+                Ok(ok(json!({"ok": true, "via": "seimei"})))
             }
             Ok(Delivery::Held(_)) => {
                 app.watcher.nudge();
-                ok(json!({"ok": true, "via": "seimei", "held": true, "note": harness::held_note(&sess.rec)}))
+                Ok(ok(json!({"ok": true, "via": "seimei", "held": true, "note": harness::held_note(&sess.rec)})))
             }
-            Ok(Delivery::Refused(why)) => conflict(why),
-            Err(e) => conflict(format!("Its inbox did not take the message: {e}")),
+            Ok(Delivery::Refused(why)) => Err(conflict(why)),
+            Err(e) => Err(conflict(format!("Its inbox did not take the message: {e}"))),
         };
     }
     if !typed && let Some(e) = job_err {
-        return conflict(format!("The background job did not take the message: {e}"));
+        return Err(conflict(format!("The background job did not take the message: {e}")));
     }
-    match terminal::type_message(pid, said.trim(), elsewhere.then_some(name.as_str())).await {
-        Ok(()) => {
-            app.watcher.nudge();
-            ok(json!({"ok": true}))
-        }
-        Err(e) => conflict(e),
-    }
+    terminal::type_message(pid, said.trim(), elsewhere.then_some(name.as_str())).await.map_err(conflict)?;
+    app.watcher.nudge();
+    Ok(ok(json!({"ok": true})))
 }
 
 /// Press an option of the session's open question, or answer it in the user's words.
-async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> Response {
-    let (sess, path) = attempt!(user_session(&app, &pid).await);
-    let b = attempt!(body(&bytes));
+async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let (sess, path) = user_session(&app, &pid).await?;
+    let b = body(&bytes)?;
     if let Some(app) = sess.app() {
-        return conflict(format!("Answer this one in {app}"));
+        return Err(conflict(format!("Answer this one in {app}")));
     }
     let (rec, spid) = (sess.rec.clone(), sess.screen_pid());
     let ask = tokio::task::spawn_blocking(move || {
@@ -2613,20 +2783,20 @@ async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes
     .ok()
     .flatten();
     let Some(ask) = ask.filter(|a| a["tool_id"] == b["tool_id"]) else {
-        return json_status(StatusCode::CONFLICT, json!({"error": "That question was already answered"}));
+        return Err(conflict("That question was already answered"));
     };
     if !truthy(&ask["answerable"]) {
-        return json_status(StatusCode::CONFLICT, json!({"error": "Answer this one on the server"}));
+        return Err(conflict("Answer this one on the server"));
     }
     let q = &ask["questions"][0];
     let question = as_text(&q["question"]);
     let options: Vec<String> =
         q["options"].as_array().into_iter().flatten().filter(|o| o.is_object()).map(|o| as_text(&o["label"])).collect();
     let done = if b.get("text").is_some() {
-        let lines = attempt!(attachment_lines(&app, &b["files"]));
+        let lines = attachment_lines(&app, &b["files"])?;
         let said = format!("{}{lines}", as_text(&b["text"]).trim());
         if said.trim().is_empty() {
-            return text(StatusCode::BAD_REQUEST, "text");
+            return Err(text(StatusCode::BAD_REQUEST, "text"));
         }
         let other = ask["other"].as_i64().filter(|&o| o != 0).unwrap_or(options.len() as i64 + 1);
         terminal::answer_text(sess.screen_pid(), &question, other, said.trim()).await
@@ -2638,26 +2808,19 @@ async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes
             _ => None,
         };
         let Some(n) = n.filter(|&n| n >= 1 && n <= options.len() as i64) else {
-            return text(StatusCode::BAD_REQUEST, "option");
+            return Err(text(StatusCode::BAD_REQUEST, "option"));
         };
         terminal::answer(sess.screen_pid(), &question, n, &options[n as usize - 1]).await
     };
-    match done {
-        Ok(()) => {
-            app.watcher.nudge();
-            ok(json!({"ok": true}))
-        }
-        Err(e) => conflict(e),
-    }
+    done.map_err(conflict)?;
+    app.watcher.nudge();
+    Ok(ok(json!({"ok": true})))
 }
 
 /// Open on server: the shikigami's session opens in a terminal there, and stays a shikigami.
-async fn worker_laptop(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
-    let w = attempt!(worker_of(&app, &id));
-    let win = match w.hand_over().await {
-        Ok(win) => win,
-        Err(e) => return conflict(e),
-    };
+async fn worker_laptop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let w = worker_of(&app, &id)?;
+    let win = w.hand_over().await.map_err(conflict)?;
     app.events.add(json!({"type": "system", "text": format!("{} is open in a terminal on the server", w.name())}));
     let line = format!(
         "the user opened shikigami {} ({}) on the server: its session now runs in a terminal window there, so message \
@@ -2666,32 +2829,27 @@ async fn worker_laptop(State(app): Shared, UrlPath(id): UrlPath<String>) -> Resp
         w.id
     );
     app.dispatcher.note(&line, None);
-    ok(json!({"ok": true, "window": win.map(|w| w["id"].clone())}))
+    Ok(ok(json!({"ok": true, "window": win.map(|w| w["id"].clone())})))
 }
 
 /// Take over: the shikigami becomes one of the user's sessions (their tap is the OK).
-async fn worker_release(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
-    let w = attempt!(worker_of(&app, &id));
+async fn worker_release(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let w = worker_of(&app, &id)?;
     if w.state() == "released" {
-        return json_status(StatusCode::CONFLICT, json!({"error": format!("{} is your session already.", w.name())}));
+        return Err(conflict(format!("{} is your session already.", w.name())));
     }
-    let said = match app.adopter.release(&w, false).await {
-        Ok(said) => said,
-        Err(e) => return conflict(e),
-    };
+    let said = app.adopter.release(&w, false).await.map_err(conflict)?;
     if w.state() != "released" {
-        return json_status(StatusCode::CONFLICT, json!({"error": said}));
+        return Err(conflict(said));
     }
     app.dispatcher.note(&format!("the user took it themselves: {said}"), None);
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 /// Hand off: adopt this session as a shikigami, through the same card as seimei's adopt.
-async fn session_adopt(State(app): Shared, UrlPath(pid): UrlPath<String>) -> Response {
-    let (sess, _) = attempt!(user_session(&app, &pid).await);
-    if let Err(e) = app.pool.adopt_harness(&sess.kind) {
-        return conflict(format!("{}: {e}", sess.name));
-    }
+async fn session_adopt(State(app): Shared, UrlPath(pid): UrlPath<String>) -> ApiResult {
+    let (sess, _) = user_session(&app, &pid).await?;
+    app.pool.adopt_harness(&sess.kind).map_err(|e| conflict(format!("{}: {e}", sess.name)))?;
     let app = app.clone();
     tokio::spawn(async move {
         let said = match app.adopter.request(&sess.pid.to_string(), "idle", Wish::default()).await {
@@ -2701,7 +2859,7 @@ async fn session_adopt(State(app): Shared, UrlPath(pid): UrlPath<String>) -> Res
         let line = format!("the user tapped Hand off on their session \"{}\": {said}", sess.name);
         app.dispatcher.note(&line, None);
     });
-    ok(json!({"ok": true}))
+    Ok(ok(json!({"ok": true})))
 }
 
 #[cfg(test)]
@@ -2725,31 +2883,24 @@ mod tests {
         (code, body.to_string())
     }
 
-    #[tokio::test]
-    async fn mcp_http_route_roundtrip_and_auth() {
-        let dir = std::env::temp_dir().join(format!("seimei-server-mcp-{}", seimei_core::util::uuid4()));
+    fn test_app(
+        tag: &str,
+        brand: Option<&str>,
+        theme: seimei_core::theme::Config,
+        prep: impl FnOnce(&Path, &EventLog, &Plugins),
+    ) -> (Arc<App>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("seimei-server-{tag}-{}", seimei_core::util::uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
         let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let push = Push::new(
-            events.clone(),
-            None,
-            seimei_core::push::Fcm::new(dir.join("fcm.json")),
-            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-            seimei_core::push::Apns::new(dir.join("apns")),
-        );
+        let fcm = seimei_core::push::Fcm::new(dir.join("fcm.json"));
+        let wp = seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost");
+        let apns = seimei_core::push::Apns::new(dir.join("apns"));
+        let push = match brand {
+            Some(b) => Push::with_brand(events.clone(), None, fcm, wp, apns, b),
+            None => Push::new(events.clone(), None, fcm, wp, apns),
+        };
         let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        plugins.set_http_base(format!("http://127.0.0.1:{port}"));
-
-        let own = plugins.own_server("seimei", None);
-        let token = own["headers"]["Authorization"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("Bearer ")
-            .unwrap()
-            .to_string();
-
+        prep(&dir, &events, &plugins);
         let app = Arc::new(
             App::new(Setup {
                 events,
@@ -2765,9 +2916,28 @@ mod tests {
                 asr: None,
                 voice: seimei_core::voice::Config::from_toml(None),
                 memory: seimei_core::memory::Config::default(),
+                theme,
             })
             .unwrap(),
         );
+        (app, dir)
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mcp_http_route_roundtrip_and_auth() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut token = String::new();
+        let (app, dir) = test_app("mcp", None, Default::default(), |_, _, plugins| {
+            plugins.set_http_base(format!("http://127.0.0.1:{port}"));
+            let own = plugins.own_server("seimei", None);
+            token = own["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
+        });
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, router(app)).await;
         });
@@ -2839,60 +3009,33 @@ mod tests {
 
     #[tokio::test]
     async fn worker_history_resets_when_after_exceeds_cold_log() {
-        let dir = std::env::temp_dir().join(format!("seimei-server-wh-{}", seimei_core::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let push = Push::new(
-            events.clone(),
-            None,
-            seimei_core::push::Fcm::new(dir.join("fcm.json")),
-            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-            seimei_core::push::Apns::new(dir.join("apns")),
-        );
-        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-        let wdir = dir.join("workers");
-        std::fs::create_dir_all(&wdir).unwrap();
-        let wlog = EventLog::open(&wdir.join("w1.jsonl")).unwrap();
-        wlog.add(json!({"type": "user", "text": "one"}));
-        wlog.add(json!({"type": "assistant", "text": "two"}));
-        drop(wlog);
-        std::fs::write(
-            dir.join("workers.json"),
-            json!([{"id": "w1", "name": "alpha", "cwd": "/tmp", "task": "t", "state": "done", "created": 1.0, "ended": 2.0}])
-                .to_string(),
-        )
-        .unwrap();
-        let app = Arc::new(
-            App::new(Setup {
-                events,
-                auth: None,
-                origins: ["https://example.test".into()].into(),
-                web: None,
-                state: dir.clone(),
-                push,
-                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
-                shikigami: "default".into(),
-                terminal: "sh".into(),
-                plugins,
-                asr: None,
-                voice: seimei_core::voice::Config::from_toml(None),
-                memory: seimei_core::memory::Config::default(),
-            })
-            .unwrap(),
-        );
+        let (app, dir) = test_app("wh", None, Default::default(), |dir, _, _| {
+            let wdir = dir.join("workers");
+            std::fs::create_dir_all(&wdir).unwrap();
+            let wlog = EventLog::open(&wdir.join("w1.jsonl")).unwrap();
+            wlog.add(json!({"type": "user", "text": "one"}));
+            wlog.add(json!({"type": "assistant", "text": "two"}));
+            std::fs::write(
+                dir.join("workers.json"),
+                json!([{
+                    "id": "w1", "name": "alpha", "cwd": "/tmp", "task": "t",
+                    "state": "done", "created": 1.0, "ended": 2.0
+                }])
+                    .to_string(),
+            )
+            .unwrap();
+        });
         // Stale cursor (after=99 > last_id=2) must reset and return the worker's events.
         let resp =
             worker_history(State(app.clone()), UrlPath("w1".into()), Query([("after".into(), "99".into())].into()))
                 .await;
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let v = body_json(resp).await;
         assert_eq!(v["reset"], true);
         assert_eq!(v["events"].as_array().unwrap().len(), 2);
 
         // Normal cursor (after=1) returns only event 2 without reset.
         let resp = worker_history(State(app), UrlPath("w1".into()), Query([("after".into(), "1".into())].into())).await;
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let v = body_json(resp).await;
         assert_eq!(v["reset"], false);
         assert_eq!(v["events"].as_array().unwrap().len(), 1);
         assert_eq!(v["events"][0]["text"], "two");
@@ -2901,48 +3044,17 @@ mod tests {
 
     #[tokio::test]
     async fn history_and_gallery_serve_disk_fallback_events() {
-        let dir = std::env::temp_dir().join(format!("seimei-server-hist-{}", seimei_core::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        // Seed more than CACHE (64) events so history and gallery hit the disk-fallback scan via spawn_blocking.
-        events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
-        for i in 0..80 {
-            events.add(json!({"type": "assistant", "text": format!("msg-{i}")}));
-        }
-        let push = Push::new(
-            events.clone(),
-            None,
-            seimei_core::push::Fcm::new(dir.join("fcm.json")),
-            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-            seimei_core::push::Apns::new(dir.join("apns")),
-        );
-        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-        let app = Arc::new(
-            App::new(Setup {
-                events,
-                auth: None,
-                origins: ["https://example.test".into()].into(),
-                web: None,
-                state: dir.clone(),
-                push,
-                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
-                shikigami: "default".into(),
-                terminal: "sh".into(),
-                plugins,
-                asr: None,
-                voice: seimei_core::voice::Config::from_toml(None),
-                memory: seimei_core::memory::Config::default(),
-            })
-            .unwrap(),
-        );
-        let resp = history(State(app.clone()), Query([("limit".into(), "200".into())].into())).await;
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let (app, dir) = test_app("hist", None, Default::default(), |_, events, _| {
+            // Seed more than CACHE (64) events so history and gallery hit the disk-fallback scan via spawn_blocking.
+            events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
+            for i in 0..80 {
+                events.add(json!({"type": "assistant", "text": format!("msg-{i}")}));
+            }
+        });
+        let v = body_json(history(State(app.clone()), Query([("limit".into(), "200".into())].into())).await).await;
         assert_eq!(v["events"].as_array().unwrap().len(), 81);
 
-        let resp = threads::gallery(State(app)).await;
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let v = body_json(threads::gallery(State(app)).await).await;
         assert_eq!(v["items"].as_array().unwrap().len(), 1);
         assert_eq!(v["items"][0]["file"], "f1");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2950,174 +3062,17 @@ mod tests {
 
     #[tokio::test]
     async fn session_stop_route_returns_404_for_missing_or_invalid_pid() {
-        let dir = std::env::temp_dir().join(format!("seimei-server-sstop-{}", seimei_core::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let push = Push::new(
-            events.clone(),
-            None,
-            seimei_core::push::Fcm::new(dir.join("fcm.json")),
-            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-            seimei_core::push::Apns::new(dir.join("apns")),
-        );
-        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-        let app = Arc::new(
-            App::new(Setup {
-                events,
-                auth: None,
-                origins: ["https://example.test".into()].into(),
-                web: None,
-                state: dir.clone(),
-                push,
-                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
-                shikigami: "default".into(),
-                terminal: "sh".into(),
-                plugins,
-                asr: None,
-                voice: seimei_core::voice::Config::from_toml(None),
-                memory: seimei_core::memory::Config::default(),
-            })
-            .unwrap(),
-        );
-        let resp = session_stop(State(app.clone()), UrlPath("not-a-pid".into())).await;
+        let (app, dir) = test_app("sstop", None, Default::default(), |_, _, _| {});
+        let resp = session_stop(State(app.clone()), UrlPath("not-a-pid".into())).await.into_response();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let resp = session_stop(State(app), UrlPath("999999999".into())).await;
+        let resp = session_stop(State(app), UrlPath("999999999".into())).await.into_response();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn branding_defaults_to_meimei_and_applies_custom_name() {
-        let make = |brand: Option<&str>| {
-            let dir = std::env::temp_dir().join(format!("seimei-server-brand-{}", seimei_core::util::uuid4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-            events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
-            let push = match brand {
-                Some(b) => Push::with_brand(
-                    events.clone(),
-                    None,
-                    seimei_core::push::Fcm::new(dir.join("fcm.json")),
-                    seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-                    seimei_core::push::Apns::new(dir.join("apns")),
-                    b,
-                ),
-                None => Push::new(
-                    events.clone(),
-                    None,
-                    seimei_core::push::Fcm::new(dir.join("fcm.json")),
-                    seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-                    seimei_core::push::Apns::new(dir.join("apns")),
-                ),
-            };
-            let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-            let app = Arc::new(
-                App::new(Setup {
-                    events,
-                    auth: None,
-                    origins: ["https://example.test".into()].into(),
-                    web: None,
-                    state: dir.clone(),
-                    push,
-                    dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
-                    shikigami: "default".into(),
-                    terminal: "sh".into(),
-                    plugins,
-                    asr: None,
-                    voice: seimei_core::voice::Config::from_toml(None),
-                    memory: seimei_core::memory::Config::default(),
-                })
-                .unwrap(),
-            );
-            (app, dir)
-        };
-
-        let body_json = |resp: Response| async {
-            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-            serde_json::from_slice::<Value>(&bytes).unwrap()
-        };
-
-        // Default branding: "meimei".
-        let (def, dir_def) = make(None);
-        assert_eq!(def.brand, "meimei");
-        assert_eq!(body_json(hello(State(def.clone())).await).await, json!({"seimei": 1, "name": "meimei"}));
-        let hist = body_json(history(State(def.clone()), Query(HashMap::new())).await).await;
-        assert_eq!(hist["name"], "meimei");
-        assert_eq!(hist["build_commit"], json!(seimei_core::build::BUILD_COMMIT));
-        assert_eq!(hist["client_protocol"], json!(seimei_core::build::CLIENT_PROTOCOL));
-        assert_eq!(hist["state"]["build_commit"], json!(seimei_core::build::BUILD_COMMIT));
-        assert_eq!(hist["state"]["client_protocol"], json!(seimei_core::build::CLIENT_PROTOCOL));
-        let me_body = body_json(me(State(def.clone())).await).await;
-        assert_eq!(me_body["name"], "meimei");
-        assert_eq!(me_body["build_commit"], json!(seimei_core::build::BUILD_COMMIT));
-        assert_eq!(me_body["client_protocol"], json!(seimei_core::build::CLIENT_PROTOCOL));
-        assert_eq!(body_json(threads::gallery(State(def.clone())).await).await["items"][0]["from"], "meimei");
-        fn asset_text(asset: &Asset) -> String {
-            let raw = if asset.gzip { gunzip_bytes(&asset.bytes).unwrap() } else { asset.bytes.clone() };
-            String::from_utf8(raw.to_vec()).unwrap()
-        }
-        assert!(asset_text(&def.pages["index.html"]).contains("<title>meimei</title>"));
-        assert!(asset_text(&def.pages["index.html"]).contains("<meta name=\"application-name\" content=\"meimei\">"));
-        assert!(asset_text(&def.pages["login.html"]).contains("<h1>meimei</h1>"));
-        let def_manifest: Value = serde_json::from_str(&asset_text(&def.assets["manifest.webmanifest"])).unwrap();
-        assert_eq!((&def_manifest["name"], &def_manifest["short_name"]), (&json!("meimei"), &json!("meimei")));
-
-        // Custom branding with HTML-special characters.
-        let (custom, dir_custom) = make(Some("Kuro & <Lab>"));
-        assert_eq!(custom.brand, "Kuro & <Lab>");
-        assert_eq!(body_json(hello(State(custom.clone())).await).await, json!({"seimei": 1, "name": "Kuro & <Lab>"}));
-        assert_eq!(body_json(me(State(custom.clone())).await).await["name"], "Kuro & <Lab>");
-        assert_eq!(body_json(history(State(custom.clone()), Query(HashMap::new())).await).await["name"], "Kuro & <Lab>");
-        assert_eq!(body_json(threads::gallery(State(custom.clone())).await).await["items"][0]["from"], "Kuro & <Lab>");
-        assert!(asset_text(&custom.pages["index.html"]).contains("<title>Kuro &amp; &lt;Lab&gt;</title>"));
-        assert!(asset_text(&custom.pages["index.html"]).contains("<meta name=\"application-name\" content=\"Kuro &amp; &lt;Lab&gt;\">"));
-        assert!(asset_text(&custom.pages["index.html"]).contains("<h1 id=\"title\">Kuro &amp; &lt;Lab&gt;</h1>"));
-        assert!(asset_text(&custom.pages["index.html"]).contains("placeholder=\"Message Kuro &amp; &lt;Lab&gt;\""));
-        assert!(asset_text(&custom.pages["login.html"]).contains("<h1>Kuro &amp; &lt;Lab&gt;</h1>"));
-        let manifest: Value = serde_json::from_str(&asset_text(&custom.assets["manifest.webmanifest"])).unwrap();
-        assert_eq!((&manifest["name"], &manifest["short_name"]), (&json!("Kuro & <Lab>"), &json!("Kuro & <Lab>")));
-        let sw = asset_text(&custom.assets["sw.js"]);
-        assert!(sw.contains("d.title || \"Kuro & <Lab>\""), "{sw}");
-
-        let resp = export(State(custom.clone()), Method::HEAD, HeaderMap::new()).await;
-        let cd = resp.headers().get(header::CONTENT_DISPOSITION).unwrap().to_str().unwrap();
-        assert!(cd.starts_with("attachment; filename=\"kuro-lab-export-"), "{cd}");
-
-        let _ = std::fs::remove_dir_all(&dir_def);
-        let _ = std::fs::remove_dir_all(&dir_custom);
-    }
-
-    #[tokio::test]
     async fn external_session_prompts_show_uploads_as_chips() {
-        let dir = std::env::temp_dir().join(format!("seimei-server-sfiles-{}", seimei_core::util::uuid4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
-        let push = Push::new(
-            events.clone(),
-            None,
-            seimei_core::push::Fcm::new(dir.join("fcm.json")),
-            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
-            seimei_core::push::Apns::new(dir.join("apns")),
-        );
-        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
-        let app = Arc::new(
-            App::new(Setup {
-                events,
-                auth: None,
-                origins: ["https://example.test".into()].into(),
-                web: None,
-                state: dir.clone(),
-                push,
-                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
-                shikigami: "default".into(),
-                terminal: "sh".into(),
-                plugins,
-                asr: None,
-                voice: seimei_core::voice::Config::from_toml(None),
-                memory: seimei_core::memory::Config::default(),
-            })
-            .unwrap(),
-        );
+        let (app, dir) = test_app("sfiles", None, Default::default(), |_, _, _| {});
         let src = dir.join("notes.txt");
         std::fs::write(&src, b"hello").unwrap();
         let up = app.uploads.add(&src, None).unwrap();
@@ -3145,5 +3100,258 @@ mod tests {
         hide_denied(&mut evs, &["/srv/keys/".into()]);
         assert_eq!(evs[0]["attachments"][0], json!({"name": "id.pem", "kind": "file", "denied": true}));
         assert_eq!(evs[0]["attachments"][1]["path"], "/srv/pics/a.png");
+    }
+
+    #[tokio::test]
+    async fn branding_defaults_to_seimei_and_applies_custom_name() {
+        let make = |brand: Option<&str>| {
+            test_app("brand", brand, Default::default(), |_, events, _| {
+                events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
+            })
+        };
+
+        // Default branding: "meimei".
+        let (def, dir_def) = make(None);
+        assert_eq!(def.brand, seimei_core::brand::DEFAULT);
+        let h_def = body_json(hello(State(def.clone())).await).await;
+        assert_eq!((&h_def["seimei"], &h_def["name"]), (&json!(1), &json!(seimei_core::brand::DEFAULT)));
+        assert_eq!(h_def["harnesses"]["default"], harness::KIND);
+        assert_eq!(h_def["harnesses"]["list"][harness::KIND]["effort"], true);
+        let me_body = body_json(me(State(def.clone())).await).await;
+        assert_eq!(me_body["name"], seimei_core::brand::DEFAULT);
+        assert_eq!(me_body["build_commit"], json!(seimei_core::build::BUILD_COMMIT));
+        assert_eq!(me_body["client_protocol"], json!(seimei_core::build::CLIENT_PROTOCOL));
+        let hist = body_json(history(State(def.clone()), Query(HashMap::new())).await).await;
+        assert_eq!(hist["name"], seimei_core::brand::DEFAULT);
+        assert_eq!(hist["build_commit"], json!(seimei_core::build::BUILD_COMMIT));
+        assert_eq!(hist["client_protocol"], json!(seimei_core::build::CLIENT_PROTOCOL));
+        assert_eq!(hist["state"]["build_commit"], json!(seimei_core::build::BUILD_COMMIT));
+        assert_eq!(hist["state"]["client_protocol"], json!(seimei_core::build::CLIENT_PROTOCOL));
+        assert_eq!(
+            body_json(threads::gallery(State(def.clone())).await).await["items"][0]["from"],
+            seimei_core::brand::DEFAULT
+        );
+        {
+            let def_web = def.web.read().unwrap();
+            let def_index = String::from_utf8_lossy(&raw_asset(&def_web.pages["index.html"])).into_owned();
+            let def_login = String::from_utf8_lossy(&raw_asset(&def_web.pages["login.html"])).into_owned();
+            assert!(def_index.contains("<title>meimei</title>"));
+            assert!(def_index.contains("<meta name=\"application-name\" content=\"meimei\">"));
+            assert!(def_login.contains("<h1>meimei</h1>"));
+            let def_manifest: Value =
+                serde_json::from_slice(&raw_asset(&def_web.assets["manifest.webmanifest"])).unwrap();
+            assert_eq!(
+                (&def_manifest["name"], &def_manifest["short_name"]),
+                (&json!(seimei_core::brand::DEFAULT), &json!(seimei_core::brand::DEFAULT))
+            );
+        }
+
+        // Custom branding with HTML-special characters.
+        let (custom, dir_custom) = make(Some("Kuro & <Lab>"));
+        assert_eq!(custom.brand, "Kuro & <Lab>");
+        let h_custom = body_json(hello(State(custom.clone())).await).await;
+        assert_eq!((&h_custom["seimei"], &h_custom["name"]), (&json!(1), &json!("Kuro & <Lab>")));
+        assert!(h_custom["harnesses"]["list"][harness::KIND]["models"].is_array());
+        assert_eq!(body_json(me(State(custom.clone())).await).await["name"], "Kuro & <Lab>");
+        assert_eq!(
+            body_json(history(State(custom.clone()), Query(HashMap::new())).await).await["name"],
+            "Kuro & <Lab>"
+        );
+        assert_eq!(body_json(threads::gallery(State(custom.clone())).await).await["items"][0]["from"], "Kuro & <Lab>");
+        {
+            let custom_web = custom.web.read().unwrap();
+            let custom_index = String::from_utf8_lossy(&raw_asset(&custom_web.pages["index.html"])).into_owned();
+            let custom_login = String::from_utf8_lossy(&raw_asset(&custom_web.pages["login.html"])).into_owned();
+            assert!(custom_index.contains("<title>Kuro &amp; &lt;Lab&gt;</title>"));
+            assert!(custom_index.contains("<meta name=\"application-name\" content=\"Kuro &amp; &lt;Lab&gt;\">"));
+            assert!(custom_index.contains("<h1 id=\"title\">Kuro &amp; &lt;Lab&gt;</h1>"));
+            assert!(custom_index.contains("placeholder=\"Message Kuro &amp; &lt;Lab&gt;\""));
+            assert!(custom_login.contains("<h1>Kuro &amp; &lt;Lab&gt;</h1>"));
+            let manifest: Value =
+                serde_json::from_slice(&raw_asset(&custom_web.assets["manifest.webmanifest"])).unwrap();
+            assert_eq!((&manifest["name"], &manifest["short_name"]), (&json!("Kuro & <Lab>"), &json!("Kuro & <Lab>")));
+            let sw_raw = raw_asset(&custom_web.assets["sw.js"]);
+            let sw = String::from_utf8_lossy(&sw_raw);
+            assert!(sw.contains("d.title || \"Kuro & <Lab>\""), "{sw}");
+        }
+        let resp = export(State(custom.clone()), Method::HEAD, HeaderMap::new()).await;
+        let cd = resp.headers().get(header::CONTENT_DISPOSITION).unwrap().to_str().unwrap();
+        assert!(cd.starts_with("attachment; filename=\"kuro-lab-export-"), "{cd}");
+
+        let _ = std::fs::remove_dir_all(&dir_def);
+        let _ = std::fs::remove_dir_all(&dir_custom);
+    }
+
+    #[tokio::test]
+    async fn custom_theme_config_flows_to_api_and_web_assets() {
+        let make = |theme_toml: Option<&str>| {
+            let theme =
+                theme_toml.map_or_else(Default::default, |s| seimei_core::theme::Config::from_toml_str(s).unwrap());
+            test_app("theme", None, theme, |_, _, _| {})
+        };
+
+        // Omitted [theme]: no "theme" field in API responses, no custom.json, no seimei-theme meta tag.
+        let (def, dir_def) = make(None);
+        assert!(body_json(hello(State(def.clone())).await).await.get("theme").is_none());
+        assert!(body_json(me(State(def.clone())).await).await.get("theme").is_none());
+        assert!(body_json(history(State(def.clone()), Query(HashMap::new())).await).await.get("theme").is_none());
+        {
+            let def_web = def.web.read().unwrap();
+            assert!(!def_web.assets.contains_key("themes/custom.json"));
+            assert!(
+                !String::from_utf8_lossy(&raw_asset(&def_web.pages["index.html"])).contains("name=\"seimei-theme\"")
+            );
+            assert!(
+                !String::from_utf8_lossy(&raw_asset(&def_web.pages["login.html"])).contains("name=\"seimei-theme\"")
+            );
+        }
+
+        // Custom [theme]: API exposes full resolved palette; web gets custom.json, meta tag, theme-color, manifest, and CSS vars.
+        let (custom, dir_custom) = make(Some(
+            r##"
+name = "Midnight"
+preset = "nord"
+mode = "dark"
+accent = "#f59"
+[dark]
+surface = "#101218"
+[light]
+surface = "#fafbff"
+"##,
+        ));
+        let h = body_json(hello(State(custom.clone())).await).await;
+        assert_eq!(h["theme"]["preset"], "custom");
+        assert_eq!(h["theme"]["mode"], "dark");
+        assert_eq!(h["theme"]["custom"]["name"], "Midnight");
+        assert_eq!(h["theme"]["custom"]["dark"]["surface"], "#101218");
+        assert_eq!(h["theme"]["custom"]["dark"]["primary"], "#ff5599");
+        assert_eq!(h["theme"]["custom"]["light"]["surface"], "#fafbff");
+        assert_eq!(body_json(me(State(custom.clone())).await).await["theme"], h["theme"]);
+        assert_eq!(
+            body_json(history(State(custom.clone()), Query(HashMap::new())).await).await["theme"],
+            h["theme"]
+        );
+
+        let custom_web = custom.web.read().unwrap();
+        let custom_index = String::from_utf8_lossy(&raw_asset(&custom_web.pages["index.html"])).into_owned();
+        let custom_login = String::from_utf8_lossy(&raw_asset(&custom_web.pages["login.html"])).into_owned();
+        assert!(custom_index.contains("<meta name=\"theme-color\" content=\"#101218\">"));
+        assert!(custom_index.contains("<meta name=\"seimei-theme\" content="));
+        assert!(custom_login.contains("<meta name=\"seimei-theme\" content="));
+        let custom_asset: Value =
+            serde_json::from_slice(&raw_asset(&custom_web.assets["themes/custom.json"])).unwrap();
+        assert_eq!(custom_asset["name"], "Midnight");
+        assert_eq!(custom_asset["dark"]["surface"], "#101218");
+        let manifest: Value = serde_json::from_slice(&raw_asset(&custom_web.assets["manifest.webmanifest"])).unwrap();
+        assert_eq!(manifest["background_color"], "#101218");
+        assert_eq!(manifest["theme_color"], "#101218");
+        let css_raw = raw_asset(&custom_web.assets["style.css"]);
+        drop(custom_web);
+        let css = String::from_utf8_lossy(&css_raw);
+        assert!(css.contains("--surface:#101218;") && css.contains("--primary:#ff5599;"));
+
+        let _ = std::fs::remove_dir_all(&dir_def);
+        let _ = std::fs::remove_dir_all(&dir_custom);
+    }
+
+    async fn get_raw(port: u16, path: &str, bearer: Option<&str>) -> (u16, HashMap<String, String>, String) {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let auth = bearer.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let mut lines = head.lines();
+        let code = lines.next().unwrap_or("").split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        (code, headers, body.to_string())
+    }
+
+    #[tokio::test]
+    async fn artifact_endpoint_enforces_auth_and_strict_sandbox_csp() {
+        let dir = std::env::temp_dir().join(format!("seimei-srv-art-{}", seimei_core::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let auth = Arc::new(Auth::new(&dir, "http://localhost"));
+        let token = auth.new_session("password", "test", None);
+        let push = Push::new(
+            events.clone(),
+            Some(auth.clone()),
+            seimei_core::push::Fcm::new(dir.join("fcm.json")),
+            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            seimei_core::push::Apns::new(dir.join("apns")),
+        );
+        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth: Some(auth),
+                origins: HashSet::from(["http://localhost".into()]),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                shikigami: "default".into(),
+                terminal: "sh".into(),
+                plugins,
+                asr: None,
+                voice: seimei_core::voice::Config::from_toml(None),
+                memory: seimei_core::memory::Config::default(),
+                theme: Default::default(),
+            })
+            .unwrap(),
+        );
+
+        let html = "<!doctype html><body><script>window.x=1</script></body>";
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>";
+        let (hid, _, _) = app.artifacts.save("html", html.as_bytes()).unwrap();
+        let (sid, _, _) = app.artifacts.save("svg", svg.as_bytes()).unwrap();
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(app)).await;
+        });
+
+        // Unauthenticated requests are rejected with 401.
+        let (code, _, _) = get_raw(port, &format!("/api/artifacts/{hid}"), None).await;
+        assert_eq!(code, 401);
+
+        // Authenticated HTML artifact carries exact strict sandbox CSP and nosniff.
+        let (code, hdrs, body) = get_raw(port, &format!("/api/artifacts/{hid}"), Some(&token)).await;
+        assert_eq!(code, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("text/html; charset=utf-8"));
+        assert_eq!(hdrs.get("content-security-policy").map(String::as_str), Some(SANDBOX_CSP));
+        assert_eq!(hdrs.get("x-content-type-options").map(String::as_str), Some("nosniff"));
+        assert_eq!(hdrs.get("referrer-policy").map(String::as_str), Some("no-referrer"));
+        assert_eq!(body, html);
+
+        // Authenticated SVG artifact with ?download=1 returns attachment disposition and strict CSP.
+        let (code, hdrs, body) =
+            get_raw(port, &format!("/api/artifacts/{sid}?download=1&name=My%20Chart"), Some(&token)).await;
+        assert_eq!(code, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("image/svg+xml; charset=utf-8"));
+        assert_eq!(hdrs.get("content-security-policy").map(String::as_str), Some(SANDBOX_CSP));
+        assert_eq!(hdrs.get("content-disposition").map(String::as_str), Some("attachment; filename=\"My Chart.svg\""));
+        assert_eq!(body, svg);
+
+        // Missing or invalid id returns 404.
+        let (code, _, _) = get_raw(port, "/api/artifacts/not-a-valid-id", Some(&token)).await;
+        assert_eq!(code, 404);
+
+        // Regular routes still receive the app shell CSP.
+        let (code, hdrs, _) = get_raw(port, "/api/hello", None).await;
+        assert_eq!(code, 200);
+        assert_eq!(hdrs.get("content-security-policy").map(String::as_str), Some(CSP));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

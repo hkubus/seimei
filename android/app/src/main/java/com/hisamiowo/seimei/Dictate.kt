@@ -8,7 +8,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -26,7 +25,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.FrameRateCategory
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.buildAnnotatedString
@@ -36,7 +38,6 @@ import kotlin.math.abs
 import kotlin.math.sin
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -66,7 +67,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.TransformedText
@@ -74,12 +74,14 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 /** Highlights [range] (the text just dictated) in the primary container color. */
-private class Tint(val range: TextRange?, val color: androidx.compose.ui.graphics.Color) : VisualTransformation {
+private class Tint(val range: TextRange?, val color: Color) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText {
         val r = range ?: return TransformedText(text, OffsetMapping.Identity)
         val start = r.start.coerceIn(0, text.length)
@@ -143,7 +145,8 @@ fun DraftField(
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = x.text),
         cursorBrush = SolidColor(cs.primary),
         visualTransformation = Tint(tint, cs.primary.copy(alpha = .22f)),
-        modifier = modifier.then(if (focus != null) Modifier.focusRequester(focus) else Modifier).semantics { contentDescription = hint },
+        modifier = modifier.preferredFrameRate(FrameRateCategory.Normal).graphicsLayer()
+            .then(if (focus != null) Modifier.focusRequester(focus) else Modifier).semantics { contentDescription = hint },
         decorationBox = { field ->
             Box {
                 if (text.isEmpty()) Text(hint, style = MaterialTheme.typography.bodyLarge, color = x.text3, maxLines = 1)
@@ -190,11 +193,14 @@ fun RecordingBar(d: Dictation, draft: String, modifier: Modifier) {
 
 @Composable
 private fun WaitingDots(color: Color) {
-    val pulse = rememberInfiniteTransition(label = "dots").animateFloat(
-        0f, 1f, infiniteRepeatable(tween(1200, easing = LinearEasing)), label = "dots",
-    )
-    Canvas(Modifier.fillMaxSize()) {
-        val p = pulse.value
+    val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
+    val pulse = if (started) {
+        rememberInfiniteTransition(label = "dots").animateFloat(
+            0f, 1f, infiniteRepeatable(tween(1200, easing = LinearEasing)), label = "dots",
+        )
+    } else null
+    Canvas(Modifier.fillMaxSize().preferredFrameRate(FrameRateCategory.Normal).graphicsLayer()) {
+        val p = pulse?.value ?: 0f
         val r = 2.dp.toPx()
         val gap = 6.dp.toPx()
         val startX = (size.width - 2 * gap) / 2f

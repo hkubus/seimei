@@ -13,10 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use regex::Regex;
-use seimei_proto::{
-    AssistantMessage, BoxFuture, Client, ContentBlock, Handler, Message, Options, Permission, PermissionRequest,
-    ResultMessage, SystemPrompt, UserContent, UserMessage, acp, codex,
-};
+use seimei_proto::{BoxFuture, Handler, Permission, PermissionRequest, acp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -25,11 +22,13 @@ use tokio::time::{Instant, sleep_until};
 use crate::aliases::Aliases;
 use crate::approvals::Approvals;
 use crate::archive::Archive;
+use crate::artifacts::Artifacts;
 use crate::audit::{Audit, Call};
 use crate::cost::Cost;
-use crate::dispatcher::{result_text, summarize};
+use crate::dispatcher::summarize;
 use crate::events::EventLog;
 use crate::files::Files;
+use crate::harness::{Callbacks, Ev, Fut, Harness, Role, Spec, TurnEnd};
 use crate::metrics::{self, WorkerEvents};
 use crate::paths::{expand, home};
 use crate::plugins::Plugins;
@@ -40,12 +39,10 @@ use crate::uploads::Uploads;
 use crate::usage::Usage;
 use crate::util::{as_text, chars, far, hex, now, random_bytes, read_state, save_json, sh_quote, uuid4};
 
-mod acp_session;
 pub mod claude; // lint: allow scoped-name
 mod thread;
 pub mod worktree;
-pub(crate) use acp_session::acp_servers;
-pub use acp_session::{Mode, acp_mode, acp_thread_mode, shaped};
+pub use crate::harness::acp::{Mode, acp_mode, acp_thread_mode, shaped};
 pub use claude as harness; // lint: allow scoped-name
 use harness::transcript;
 pub use thread::{NewThread, Quote, THREAD_AUTO, THREAD_TOOLS, Thread, split_title, thread_name};
@@ -60,10 +57,10 @@ Before reporting done, run the checks that prove it (tests, build, a command, a 
 Before your final message, wait for the background commands you started (or stop them): the report goes out only once they end.
 If you are blocked on a decision only the user can make, call mcp__shikigami__ask with the question and end your turn.
 If you need a token, password or key, never ask the user to paste it: ask seimei with mcp__shikigami__ask to get it on a secret card, and use the file path it sends you, never the value: let the program read the file (a *_file setting, stdin, --password-stdin), or else an environment variable (TOKEN=\"$(cat 'path')\" cmd), never a command's arguments, where ps shows it, and never printed.
-Subagents are fine for searches and lookups; they run on {subagents}. No big parallel fan-outs.
-Start every task with a short step list (3-8 steps, TaskCreate) and keep it current as you go (TaskUpdate: in_progress when you start a step, completed when it is done; add or delete steps when the plan changes). It shows live as your task's steps on the user's board. Skip it only for a one-step job.
+{subagents_line}
+{steps_line}
 When you switch to a queued board item, start it (mcp__shikigami__board); when it is deployed or delivered, ship it.
-To show the user a picture (a screenshot, a render) or hand them a file, use mcp__shikigami__show_image or mcp__shikigami__send_file.
+To show the user a picture (a screenshot, a render), hand them a file, or share an interactive HTML/SVG preview, use mcp__shikigami__show_image, mcp__shikigami__send_file, or mcp__shikigami__show_artifact.
 Before a reboot of the machine, leave what must happen after it with mcp__shikigami__after_reboot.
 ";
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -96,8 +93,6 @@ const SHELLS_DONE: &str = "seimei: your background commands have finished. Check
      with your report.";
 /// An ACP agent's text chunks are one event; this long without another, what came so far is said.
 const CHUNK_PAUSE: Duration = Duration::from_millis(500);
-/// The only skills a shikigami sees (the rest, like the vendor's document bundle, only fill its context).
-const SKILLS: [&str; 2] = ["code-review", "simplify"];
 /// A worker cut off by a restart is resumed with this; one resumed this often within the window stays interrupted instead (a crash loop would otherwise keep poking it).
 const RESUME: &str = "continue: seimei restarted, check your state first";
 const RESUME_CAP: usize = 3;
@@ -106,8 +101,6 @@ const RESUME_WINDOW: f64 = 3600.0;
 const RECENT: f64 = 24.0 * 3600.0;
 /// Tool calls a shikigami may make on a task without a step list before it is reminded, once.
 const NUDGE_AFTER: u64 = 15;
-const NUDGE: &str = "seimei: you have made about 15 tool calls on this task without a step list. Write one now (3-8 \
-                     steps, TaskCreate) and keep it current with TaskUpdate: it shows live on the user's board.";
 static STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Task #(\w+)").unwrap());
 /// An agent a shikigami can run on (config [agents.<name>]: command, args, env, protocol, model, models). It uses its own login:
 /// seimei never handles its keys.
@@ -505,9 +498,34 @@ impl Worker {
             return thread::prompt(&pool.about);
         }
         let subagents = if r.subagents.is_empty() { &crate::plan::get().quick } else { &r.subagents };
-        let mut text =
-            PROMPT.replace("{name}", &r.name).replace("{subagents}", subagents).replace("{about}", &pool.about)
-                + crate::dispatcher::FORMAT;
+        let (subagents_line, steps_line) = if self.agent().is_some() {
+            (
+                "Subagents are fine for searches and lookups. No big parallel fan-outs.".to_string(),
+                "Start every task with a short step list (3-8 steps) and keep it current as you go (in_progress when \
+                 you start a step, completed when it is done; add or delete steps when the plan changes). It shows \
+                 live as your task's steps on the user's board. Skip it only for a one-step job."
+                    .to_string(),
+            )
+        } else {
+            (
+                format!(
+                    "Subagents are fine for searches and lookups; they run on {subagents}. No big parallel fan-outs."
+                ),
+                format!(
+                    "Start every task with a short step list (3-8 steps, {}) and keep it current as you go ({}: \
+                     in_progress when you start a step, completed when it is done; add or delete steps when the plan \
+                     changes). It shows live as your task's steps on the user's board. Skip it only for a one-step job.",
+                    harness::TODO_TOOLS[0],
+                    harness::TODO_TOOLS[1]
+                ),
+            )
+        };
+        let mut text = PROMPT
+            .replace("{name}", &r.name)
+            .replace("{subagents_line}", &subagents_line)
+            .replace("{steps_line}", &steps_line)
+            .replace("{about}", &pool.about)
+            + crate::dispatcher::FORMAT;
         if let Some(t) = r.worktree.as_ref().filter(|t| !t.removed) {
             text += &format!(
                 "You work in a git worktree of your own, {}, on branch {} of {}: commit your work there, on that branch.\n",
@@ -538,38 +556,60 @@ impl Worker {
         env
     }
 
-    fn options(&self) -> Options {
-        if self.is_thread() {
-            return self.thread_options();
-        }
+    fn spec(self: &Arc<Self>) -> Result<Spec, String> {
         let r = self.rec();
-        let sid = r.session_id.clone();
-        let (resume, session_id) = if r.started { (Some(sid), None) } else { (None, Some(sid)) };
-        let (plugins, groups) = (&self.pool().plugins, self.granted());
-        Options {
-            cwd: Some(PathBuf::from(&r.cwd)),
-            model: Some(crate::plan::get().model_id(&r.model)),
-            permission_mode: Some(self.mode()),
-            // Whatever the agent would ask in a terminal becomes a card (in bypass only its safety checks ask: blocked).
-            can_use_tool: true,
-            // Its own tools and seimei's plugins carry their own cards; external MCP servers ask like the rest.
-            allowed_tools: [vec!["mcp__shikigami".into()], plugins.allowed(Some(&groups))].concat(),
-            setting_sources: Some(harness::SETTING_SOURCES.map(String::from).to_vec()),
-            system_prompt: SystemPrompt::Preset { append: Some(self.prompt()) },
-            sdk_mcp_servers: vec!["shikigami".into()],
-            mcp_servers: plugins.servers(&r.name, Some(&self.id), Some(&groups)),
-            mcp_config_file: Some(plugins.config_file(&self.id)),
-            disallowed_tools: harness::OFF_TOOLS.iter().chain(&harness::WORKER_OFF).map(|t| t.to_string()).collect(),
-            skills: Some(SKILLS.iter().map(|s| s.to_string()).collect()),
-            env: self.env(),
+        let pool = self.pool();
+        let thread = self.is_thread();
+        let agent = match self.agent() {
+            None => None,
+            Some(name) => Some(
+                (pool.agents.get().and_then(|m| m.get(&name)).cloned())
+                    .ok_or_else(|| format!("no ACP agent {name} in config [agents]"))?,
+            ),
+        };
+        let (mcp_servers, mcp_stdio_servers, mcp_config_file, own_server, own_stdio_server, allowed_tools) = if thread {
+            (Map::new(), Map::new(), None, Map::new(), Map::new(), vec![])
+        } else {
+            let (plugins, groups) = (&pool.plugins, self.granted());
+            (
+                plugins.servers(&r.name, Some(&self.id), Some(&groups)),
+                plugins.stdio_servers(&r.name, Some(&self.id), Some(&groups)),
+                Some(plugins.config_file(&self.id)),
+                plugins.own_server(&r.name, Some(&self.id)),
+                plugins.own_stdio_server(&r.name, Some(&self.id)),
+                plugins.allowed(Some(&groups)),
+            )
+        };
+        let env = match (&agent, thread) {
+            // ACP sessions share one process per agent config, so their process env stays session-neutral.
+            (Some(a), _) => pool.plugins.env(if a.protocol == "codex" { &r.name } else { "seimei" }),
+            (None, true) => harness::worker_env(&crate::plan::get().quick, None),
+            (None, false) => self.env(),
+        };
+        let explicit_model = Some(r.model.clone()).filter(|m| !m.is_empty() && !m.starts_with("acp:"));
+        Ok(Spec {
+            role: if thread { Role::Thread } else { Role::Worker },
+            label: r.name,
+            cwd: PathBuf::from(&r.cwd),
+            model: crate::plan::get().model_id(&r.model),
+            explicit_model,
             effort: r.effort.clone().filter(|e| !e.is_empty()),
-            extra_args: vec![("name".into(), Some(format!("shikigami {}", r.name)))],
-            hooks: harness::hooks(&["done", "nudge", "style"]),
-            settings: Some(harness::settings(&self.pool().denied(), None)),
-            resume,
-            session_id,
-            ..Options::default()
-        }
+            mode: self.mode(),
+            prompt: self.prompt(),
+            env,
+            session: r.session_id,
+            fresh: !r.started,
+            agent,
+            acp: pool.acp.clone(),
+            mcp_servers,
+            mcp_stdio_servers,
+            mcp_config_file,
+            own_server,
+            own_stdio_server,
+            allowed_tools,
+            deny: pool.denied(),
+            handler: Arc::new(Side { w: self.clone() }),
+        })
     }
 
     /// Its session's command channel, starting the task on first use.
@@ -810,11 +850,6 @@ impl Worker {
         if !crate::permissions::MODES.contains(&mode) {
             return Err(format!("mode is one of {}", crate::permissions::MODES.join(", ")));
         }
-        // An ACP agent's requests meet the mode in seimei (acp_mode), so the record is all there is to change.
-        if self.agent().is_some() {
-            self.mode_chosen(mode);
-            return Ok(());
-        }
         let (done, rx) = oneshot::channel();
         self.cmd(Cmd::SetMode { mode: mode.into(), done });
         rx.await.unwrap_or_else(|_| Err("its session ended".into()))
@@ -842,10 +877,22 @@ impl Worker {
         if calls != NUDGE_AFTER {
             return json!({});
         }
-        harness::after_tool_context(NUDGE)
+        let nudge = if self.agent().is_some() {
+            "seimei: you have made about 15 tool calls on this task without a step list. Write one now (3-8 steps) \
+             and keep it current: it shows live on the user's board."
+                .to_string()
+        } else {
+            format!(
+                "seimei: you have made about 15 tool calls on this task without a step list. Write one now (3-8 \
+                 steps, {}) and keep it current with {}: it shows live on the user's board.",
+                harness::TODO_TOOLS[0],
+                harness::TODO_TOOLS[1]
+            )
+        };
+        harness::after_tool_context(&nudge)
     }
 
-    /// Its own tools: ask, board, show_image, send_file, after_reboot.
+    /// Its own tools: ask, board, show_image, send_file, show_artifact, after_reboot.
     fn call(&self, name: &str, a: &Value) -> Value {
         let text = crate::tools::text;
         match name {
@@ -859,6 +906,17 @@ impl Worker {
                     let caption =
                         if caption.is_empty() { String::new() } else { format!(": {}", chars(&caption, 200)) };
                     pool.tell(&self.id, &format!("showed the user {what}{caption}"), false, None);
+                }
+                r
+            }
+            "show_artifact" => {
+                let pool = self.pool();
+                let from = json!({"from": self.name(), "worker": self.id, "lane": "c"});
+                let r = crate::tools::share_artifact(&pool.events, &pool.artifacts, &pool.denied(), a, from);
+                if r["isError"] != true {
+                    let title = chars(as_text(&a["title"]).trim(), 200);
+                    let suffix = if title.is_empty() { String::new() } else { format!(": {title}") };
+                    pool.tell(&self.id, &format!("showed the user an artifact{suffix}"), false, None);
                 }
                 r
             }
@@ -918,29 +976,19 @@ impl Worker {
 struct Session {
     w: Arc<Worker>,
     pool: Arc<Pool>,
-    client: Option<Client>,
-    /// Its agent, for a shikigami on one (harness acp:<agent>) instead of the default harness.
-    acp: Option<acp::Client>,
-    /// True when the ACP agent is Antigravity CLI (`agy`).
-    acp_agy: bool,
-    /// Latest token usage update from an ACP agent (e.g. Codex) before turn end.
-    acp_usage: Option<Value>,
-    /// An ACP turn runs; messages sent meanwhile wait in queued for the next one.
+    session: Option<Box<dyn Harness>>,
+    /// A turn runs on the connected harness.
     turn: bool,
-    queued: Vec<String>,
-    /// The agent's text so far, said in chunks: one assistant event once something else comes, or a pause.
+    /// True once `Ev::Usage` already incremented `r.turns` for the running turn.
+    turn_counted: bool,
+    /// Streamed text chunks (`Ev::Text`), flushed on pause or boundary; `streamed` marks the current reply as chunked.
     chunk: String,
     chunk_until: Option<Instant>,
-    /// The agent's thought so far, said in chunks: one update event once something else comes.
-    thought: String,
+    streamed: bool,
     /// The message the chunks make so far (a pause may say it in parts): its report is all of it.
     message: String,
-    /// A new ACP session: its first prompt carries the shikigami prompt.
-    fresh: bool,
     stopping: bool,
     stop_due: Option<Instant>,
-    /// The user's message cut into the running turn: that turn's end is not the task's end.
-    cut: bool,
     last_text: String,
     turn_text: bool,
     /// Subagents still working in the background: the turn may end before they report back.
@@ -949,8 +997,6 @@ struct Session {
     shells: HashSet<String>,
     /// Its turn ended while shells ran: the report waits for them, then for a turn that reads their output.
     shell_wait: bool,
-    /// /effort commands sent to the session whose own result (no model turn) is not a turn of the task.
-    quiet: u32,
     /// TaskCreate calls waiting for their result, which names the step's id.
     steps: HashMap<String, String>,
     grace: Option<Instant>,
@@ -959,7 +1005,7 @@ struct Session {
     aside: Option<oneshot::Sender<Result<String, String>>>,
 }
 
-/// The next message of a process that runs; without one, nothing ever.
+/// The next event of a process that runs; without one, nothing ever.
 async fn next<T>(recv: Option<impl Future<Output = Option<T>>>) -> Option<T> {
     match recv {
         Some(r) => r.await,
@@ -972,26 +1018,20 @@ impl Session {
         Session {
             pool: w.pool(),
             w,
-            client: None,
-            acp: None,
-            acp_agy: false,
-            acp_usage: None,
+            session: None,
             turn: false,
-            queued: vec![],
+            turn_counted: false,
             chunk: String::new(),
             chunk_until: None,
-            thought: String::new(),
+            streamed: false,
             message: String::new(),
-            fresh: false,
             stopping: false,
             stop_due: None,
-            cut: false,
             last_text: String::new(),
             turn_text: false,
             tasks: HashMap::new(),
             shells: HashSet::new(),
             shell_wait: false,
-            quiet: 0,
             steps: HashMap::new(),
             grace: None,
             idle: None,
@@ -1007,16 +1047,12 @@ impl Session {
                     Some(c) => self.command(c).await,
                     None => return,
                 },
-                msg = next(self.client.as_mut().map(Client::recv)) => match msg {
-                    Some(m) => self.handle(m).await,
-                    None => self.ended().await,
-                },
-                ev = next(self.acp.as_mut().map(acp::Client::recv)) => match ev {
-                    Some(e) => self.acp_event(e).await,
+                ev = next(self.session.as_mut().map(|h| h.recv())) => match ev {
+                    Some(ev) => self.handle(ev).await,
                     None => self.ended().await,
                 },
                 _ = sleep_until(grace.unwrap_or_else(far)), if grace.is_some() => self.settle(),
-                _ = sleep_until(chunk.unwrap_or_else(far)), if chunk.is_some() => self.said(),
+                _ = sleep_until(chunk.unwrap_or_else(far)), if chunk.is_some() => self.flush_chunk(),
                 _ = sleep_until(stop_due.unwrap_or_else(far)), if stop_due.is_some() => self.stop_timed_out().await,
                 _ = sleep_until(idle.unwrap_or_else(far)), if idle.is_some() => {
                     // Close an idle session's process; the next message resumes it.
@@ -1030,41 +1066,42 @@ impl Session {
     }
 
     async fn close(&mut self) {
-        if let Some(mut c) = self.client.take() {
-            c.close().await;
-        }
-        if let Some(mut c) = self.acp.take() {
-            c.close().await;
+        if let Some(mut h) = self.session.take() {
+            h.close().await;
         }
         // Keep the session's token across idle disconnects so resumes send the same MCP credentials.
         self.pool.plugins.disconnect(&self.w.name(), Some(&self.w.id));
         self.turn = false;
+        self.turn_counted = false;
         self.stopping = false;
         self.stop_due = None;
-        self.queued.clear();
         self.chunk.clear();
         self.chunk_until = None;
-        self.thought.clear();
+        self.streamed = false;
         self.shells.clear();
         self.shell_wait = false;
+    }
+
+    /// Records a system note when queued mid-turn messages were dropped, returning the suffix for failure reports.
+    fn note_dropped(&self, n: usize) -> String {
+        let unsent = match n {
+            0 => return String::new(),
+            1 => " The message sent during the turn did not go.".to_string(),
+            n => format!(" The {n} messages sent during the turn did not go."),
+        };
+        self.w.add(json!({"type": "system", "text": unsent.trim()}));
+        unsent
     }
 
     /// The stream ended: the agent process is gone.
     async fn ended(&mut self) {
         let stopping = self.stopping;
-        let dropped = self.queued.len();
+        let dropped = self.session.as_mut().map_or(0, |h| h.clear_queued());
         self.close().await;
         if let Some(done) = self.aside.take() {
             let _ = done.send(Err("its process exited".into()));
         }
-        if dropped > 0 {
-            let text = if dropped == 1 {
-                "The message sent during the turn did not go.".to_string()
-            } else {
-                format!("The {dropped} messages sent during the turn did not go.")
-            };
-            self.w.add(json!({"type": "system", "text": text}));
-        }
+        self.note_dropped(dropped);
         if stopping && stoppable(&self.w.state()) {
             self.stopped();
         } else if self.w.is_thread() && stoppable(&self.w.state()) {
@@ -1085,7 +1122,8 @@ impl Session {
         self.tasks.clear();
         self.grace = None;
         self.shell_wait = false;
-        self.drop_queued();
+        let dropped = self.session.as_mut().map_or(0, |h| h.clear_queued());
+        self.note_dropped(dropped);
         self.close().await;
         if stoppable(&self.w.state()) {
             self.stopped();
@@ -1112,7 +1150,7 @@ impl Session {
                 let _ = done.send(self.connect().await);
             }
             Cmd::Up { done } => {
-                let _ = done.send(self.client.is_some() || self.acp.is_some());
+                let _ = done.send(self.session.is_some());
             }
             Cmd::Close { done } => {
                 self.idle = None;
@@ -1122,6 +1160,22 @@ impl Session {
                 self.close().await;
                 let _ = done.send(());
             }
+        }
+    }
+
+    /// Sends `text` to the connected harness, reconnecting once if a previously connected child died before the write.
+    pub(super) async fn write_prompt(&mut self, text: &str) -> Result<(), String> {
+        let was_connected = self.session.is_some();
+        self.connect().await?;
+        let res = self.session.as_mut().expect("a session").send(text, &[]);
+        match res {
+            Ok(()) => Ok(()),
+            Err(_) if was_connected => {
+                self.close().await;
+                self.connect().await?;
+                self.session.as_mut().expect("a session").send(text, &[])
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -1135,14 +1189,6 @@ impl Session {
         self.idle = None;
         // Warm a cold log back up when a finished or archived worker receives a new message.
         self.w.log.set_cache(64);
-        // Only steer an already-connected live turn, not a cold resume after restart or idle wait.
-        let was_connected = self.client.is_some() || self.acp.is_some();
-        let running = self.client.is_some()
-            && self.w.state() == "running"
-            && self.grace.is_none()
-            && !self.shell_wait
-            && self.tasks.is_empty();
-        self.connect().await?;
         let mut ev = json!({"type": "user", "text": shown.unwrap_or_else(|| text.into())});
         if !files.is_empty() {
             ev["files"] = json!(files);
@@ -1152,57 +1198,48 @@ impl Session {
         }
         // The user's style rides on every message, for the model only (its log has what the user saw).
         let styled = crate::style::with(text, &crate::style::text(self.pool.state()));
-        if self.acp.is_some() {
-            let sent = match self.prompt_acp(styled.clone()) {
-                Ok(()) => Ok(()),
-                Err(_) if was_connected && !self.turn => {
-                    self.close().await;
-                    self.connect().await?;
-                    self.prompt_acp(styled)
-                }
-                Err(e) => Err(e),
-            };
-            sent?;
-            self.w.add(ev);
-            return Ok(());
-        }
+        let was_turn = self.turn;
+        self.write_prompt(&styled).await?;
         self.stopping = false;
         self.stop_due = None;
-        let sent = {
-            let client = self.client.as_ref().expect("a session");
-            if running { client.steer(json!(&styled)) } else { client.query(&styled) }
-        };
-        let (sent, cut) = match sent {
-            Ok(()) => (Ok(()), running),
-            // A previously connected child exited just before the write: reconnect once and send as a fresh turn.
-            Err(seimei_proto::Error::Closed) if was_connected => {
-                self.close().await;
-                self.connect().await?;
-                let client = self.client.as_ref().expect("a session");
-                (client.query(&styled), false)
-            }
-            Err(e) => (Err(e), false),
-        };
-        sent.map_err(|e| e.to_string())?;
+        self.grace = None;
+        if !was_turn {
+            self.last_text.clear();
+            self.message.clear();
+        }
         self.w.add(ev);
         self.w.set("running", |r| r.question = None);
         self.turn = true;
-        self.cut |= cut;
         Ok(())
     }
 
     async fn connect(&mut self) -> Result<(), String> {
-        if let Some(agent) = self.w.agent() {
-            return self.connect_acp(&agent).await;
+        if self.session.is_some() {
+            return Ok(());
         }
-        if self.client.is_none() {
-            let handler: Arc<dyn Handler> = Arc::new(Side { w: self.w.clone() });
-            let client = Client::connect(self.w.options(), handler).await.map_err(|e| e.to_string())?;
+        let started = self.w.rec().started;
+        let h = crate::harness::connect(self.w.spec()?).await?;
+        let r = self.w.rec();
+        if !self.w.is_thread() {
             // Its plugins run under this process: their session token is good only from there.
-            self.w.pool().plugins.root(&self.w.name(), Some(&self.w.id), client.pid());
-            self.client = Some(client);
-            self.w.edit(|r| r.started = true);
+            self.pool.plugins.root(&r.name, Some(&self.w.id), h.pid());
         }
+        let sid = h.session_id();
+        if !started {
+            let changed = self.w.edit(|r| {
+                let changed = r.session_id != sid;
+                r.session_id = sid.clone();
+                r.started = true;
+                changed
+            });
+            if changed {
+                self.pool.changed();
+            }
+        } else {
+            let (u, key) = (self.pool.usage.clone(), self.pool.harness_key(r.harness.as_deref()));
+            let _ = tokio::task::spawn_blocking(move || u.on_session_resume(&key, &sid)).await;
+        }
+        self.session = Some(h);
         Ok(())
     }
 
@@ -1211,32 +1248,10 @@ impl Session {
         if !stoppable(&state) {
             return;
         }
-        // Clear any steer marker and queued messages right away so nothing starts a new turn after cancel.
-        self.cut = false;
-        self.drop_queued();
-        if self.w.agent().is_some() {
-            if !self.turn {
-                self.stopping = false;
-                self.stop_due = None;
-                self.stopped();
-                return;
-            }
-            if let Some(c) = &self.acp {
-                self.stopping = true;
-                if let Err(e) = c.cancel() {
-                    eprintln!("seimei: cancelling {}: {e}", self.w.name());
-                    self.stopped();
-                    self.go_idle();
-                } else {
-                    self.stop_due = Some(Instant::now() + STOP_TIMEOUT);
-                }
-            } else {
-                self.stopped();
-                self.go_idle();
-            }
-            return;
-        }
-        let Some(client) = &self.client else {
+        // Drop queued messages right away so nothing starts a new turn after cancel.
+        let dropped = self.session.as_mut().map_or(0, |h| h.clear_queued());
+        self.note_dropped(dropped);
+        let Some(h) = self.session.as_mut() else {
             self.stopped();
             self.go_idle();
             return;
@@ -1244,7 +1259,7 @@ impl Session {
         if !self.turn {
             // No turn runs (asking after turn end, or waiting on subagents/shells/grace): no result will follow.
             if (!self.tasks.is_empty() || self.shell_wait)
-                && let Err(e) = client.interrupt().await
+                && let Err(e) = h.interrupt().await
             {
                 eprintln!("seimei: interrupting {}: {e}", self.w.name());
             }
@@ -1256,7 +1271,7 @@ impl Session {
             return;
         }
         self.stopping = true;
-        if let Err(e) = client.interrupt().await {
+        if let Err(e) = h.interrupt().await {
             eprintln!("seimei: interrupting {}: {e}", self.w.name());
             self.stopped();
             self.go_idle();
@@ -1275,10 +1290,8 @@ impl Session {
         let r = self.w.rec();
         let mut changed = vec![];
         if let Some(m) = model.filter(|m| r.model != *m) {
-            if let Some(c) = &self.client {
-                c.set_model(Some(&crate::plan::get().model_id(&m))).await.map_err(|e| e.to_string())?;
-            } else if let Some(c) = &self.acp {
-                c.set_model(&m).await.map_err(|e| e.to_string())?;
+            if let Some(h) = self.session.as_mut() {
+                h.set_model(&m).await?;
             }
             changed.push(format!("model {} → {m}", r.model));
             self.w.edit(|r| r.model = m);
@@ -1287,7 +1300,7 @@ impl Session {
         if let Some(e) = effort.filter(|e| now_effort != Some(e.as_str())) {
             changed.push(format!("effort {} → {e}", now_effort.unwrap_or("default")));
             // Not running: the next start picks it up from the record.
-            let running = self.client.is_some();
+            let running = self.session.is_some();
             self.w.edit(|r| if running { r.effort_next = Some(e) } else { r.effort = Some(e) });
         }
         if let Some(q) = quiet.filter(|q| r.quiet != *q) {
@@ -1310,11 +1323,10 @@ impl Session {
     fn apply_effort(&mut self) {
         let effort = self.w.edit(|r| r.effort_next.take());
         let Some(effort) = effort.filter(|e| !e.is_empty()) else { return };
-        if let Some(c) = &self.client {
-            self.quiet += 1;
-            if let Err(e) = c.query(&harness::effort_command(&effort)) {
-                eprintln!("seimei: /effort for {}: {e}", self.w.name());
-            }
+        if let Some(h) = self.session.as_mut()
+            && let Err(e) = h.set_effort(&effort)
+        {
+            eprintln!("seimei: /effort for {}: {e}", self.w.name());
         }
         self.w.edit(|r| r.effort = Some(effort));
         self.pool.changed();
@@ -1322,8 +1334,8 @@ impl Session {
 
     async fn set_mode(&mut self, mode: &str) -> Result<(), String> {
         let old = self.w.mode();
-        if let Some(c) = &self.client {
-            c.set_permission_mode(mode).await.map_err(|e| e.to_string())?;
+        if let Some(h) = self.session.as_mut() {
+            h.set_mode(mode).await?;
         }
         if mode != old {
             let (a, b) = (crate::permissions::label(&old), crate::permissions::label(mode));
@@ -1335,22 +1347,130 @@ impl Session {
         Ok(())
     }
 
-    async fn handle(&mut self, msg: Message) {
-        match msg {
-            Message::System(s) if s.subtype == "task_started" => {
-                let kind = s.data["task_type"].as_str().unwrap_or("");
-                if !kind.contains("bash") && !kind.contains("shell") {
-                    let what = s.data["description"].as_str().filter(|d| !d.is_empty()).unwrap_or("a subagent");
-                    self.tasks.insert(as_text(&s.data["task_id"]), what.into());
+    /// Records one assistant reply or flushed chunk (`append` accumulates pause-split chunks into `message`).
+    fn emit_reply(&mut self, text: String, append: bool) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.aside.is_some() {
+            if append {
+                self.message.push_str(&text);
+                self.last_text = self.message.clone();
+            } else {
+                self.last_text = text;
+            }
+            return;
+        }
+        if !append && !TRIVIAL.contains(&text.trim()) {
+            self.turn_goes_on();
+        }
+        let text = self.w.titled(&text);
+        if text.trim().is_empty() {
+            return;
+        }
+        self.w.add(json!({"type": "assistant", "text": text}));
+        if !append && TRIVIAL.contains(&text.trim()) {
+            return;
+        }
+        self.w.doing(json!({"text": first_line(&text, 160)}));
+        if append {
+            self.message.push_str(&text);
+            self.last_text = self.message.clone();
+        } else {
+            self.last_text = text;
+        }
+        self.turn_text = true;
+    }
+
+    /// Flushes streamed text chunks as one assistant event.
+    fn flush_chunk(&mut self) {
+        self.chunk_until = None;
+        let text = std::mem::take(&mut self.chunk);
+        self.emit_reply(text, true);
+    }
+
+    async fn handle(&mut self, ev: Ev) {
+        match ev {
+            Ev::Step => {
+                self.flush_chunk();
+                self.message.clear();
+                self.turn = true;
+            }
+            Ev::Text(t) => {
+                if self.aside.is_none() {
+                    self.turn_goes_on();
+                }
+                self.streamed = true;
+                self.chunk.push_str(&t);
+                self.chunk_until = Some(Instant::now() + CHUNK_PAUSE);
+            }
+            Ev::Reply(text) => {
+                if std::mem::take(&mut self.streamed) {
+                    self.flush_chunk();
                 } else {
-                    self.shells.insert(as_text(&s.data["task_id"]));
+                    self.emit_reply(text, false);
                 }
             }
-            Message::System(s) if s.subtype == "task_notification" => {
-                let id = s.data["task_id"].as_str().unwrap_or("");
-                self.tasks.remove(id);
+            Ev::Thinking | Ev::Own(_) | Ev::Compacted => {}
+            Ev::Update(text) => {
+                self.flush_chunk();
+                self.message.clear();
+                if self.aside.is_none() && !text.trim().is_empty() {
+                    self.w.add(json!({"type": "update", "text": text.trim()}));
+                }
+            }
+            Ev::Tool { id, name, input, display, agent } => {
+                let r = self.w.rec();
+                let (who, worker, session) = (&r.name, Some(self.w.id.as_str()), &r.session_id);
+                let call = Call { who, worker, session, agent: agent.as_deref(), id: &id, tool: &name, input: &input };
+                self.pool.audit.call(call);
+                if agent.is_some() || self.aside.is_some() {
+                    return;
+                }
+                self.flush_chunk();
+                self.message.clear();
+                self.turn_goes_on();
+                self.step(&id, &name, &input);
+                let (shown_name, summary) = display.unwrap_or_else(|| (name, summarize(&input)));
+                let mut ev = json!({"type": "tool", "tool_id": id, "name": shown_name, "summary": summary});
+                if let Some(cmd) = crate::transcripts::full_command(&input, &summary) {
+                    ev["command"] = json!(cmd);
+                }
+                self.w.add(ev);
+                self.w.doing(json!({"name": shown_name, "summary": summary}));
+            }
+            Ev::Result { id, text, error } => {
+                if self.aside.is_some() {
+                    return;
+                }
+                if let Some(subject) = self.steps.remove(&id)
+                    && !error
+                    && let Some(m) = STEP.captures(&text)
+                {
+                    self.pool.board.lock().unwrap().step(&self.w.id, &m[1], Some(&subject), None);
+                }
+                self.w.add(json!({"type": "tool_result", "tool_id": id, "error": error, "text": text}));
+            }
+            Ev::Plan(entries) => {
+                self.flush_chunk();
+                self.message.clear();
+                if !self.w.is_thread() && self.aside.is_none() {
+                    let pairs: Vec<(&str, &str)> =
+                        entries.iter().map(|e| (e.content.as_str(), e.status.as_str())).collect();
+                    self.pool.board.lock().unwrap().set_plan_steps(&self.w.id, &pairs);
+                }
+            }
+            Ev::TaskStarted { id, shell, description } => {
+                if shell {
+                    self.shells.insert(id);
+                } else {
+                    self.tasks.insert(id, description);
+                }
+            }
+            Ev::TaskEnded { id } => {
+                self.tasks.remove(&id);
                 // The last background shell ended: the process may close again, and a held report gets a turn to read the output (settle nudges it when none starts by itself).
-                if self.shells.remove(id) && self.shells.is_empty() {
+                if self.shells.remove(&id) && self.shells.is_empty() {
                     if self.shell_wait {
                         self.grace = Some(Instant::now() + SHELL_GRACE);
                     } else {
@@ -1358,103 +1478,31 @@ impl Session {
                     }
                 }
             }
-            Message::Assistant(a) => self.assistant(a),
-            Message::User(u) => self.user(u),
-            Message::Result(r) => {
-                if self.quiet > 0 && local_result(&r) {
-                    self.quiet -= 1;
-                    return;
+            Ev::Usage(session, usage) => {
+                let fresh = self.w.edit(|r| {
+                    r.turns += 1;
+                    r.turns == 1
+                });
+                self.turn_counted = true;
+                let r = self.w.rec();
+                let label = format!("{} {}", if self.w.is_thread() { "side thread" } else { "shikigami" }, r.name);
+                let (u, key) = (self.pool.usage.clone(), self.pool.harness_key(r.harness.as_deref()));
+                let _ =
+                    tokio::task::spawn_blocking(move || u.turn(&label, &key, &session, usage.as_ref(), fresh)).await;
+            }
+            Ev::RateLimit(info) => {
+                if let Some(d) = self.pool.dispatcher.get() {
+                    let r = self.w.rec();
+                    d.rate_limit(&info, &self.pool.harness_key(r.harness.as_deref()), &r.name, &r.session_id);
                 }
-                self.finish(&r);
+            }
+            Ev::End(end) => {
+                self.flush_chunk();
+                self.streamed = false;
+                self.finish(end).await;
                 if self.w.effort_pending() && self.w.state() != "running" {
                     self.apply_effort();
                 }
-            }
-            Message::RateLimit(info) => {
-                if let Some(d) = self.pool.dispatcher.get() {
-                    d.rate_limit(&info, harness::KIND, &self.w.name(), &self.w.rec().session_id);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn assistant(&mut self, msg: AssistantMessage) {
-        let r = self.w.rec();
-        for b in &msg.message.content {
-            if let ContentBlock::ToolUse { id, name, input } = b {
-                let (who, worker, session, agent) =
-                    (&r.name, Some(self.w.id.as_str()), &r.session_id, msg.parent_tool_use_id.as_deref());
-                self.pool.audit.call(Call { who, worker, session, agent, id, tool: name, input });
-            }
-        }
-        if msg.parent_tool_use_id.is_some() || self.aside.is_some() {
-            return;
-        }
-        let blocks = msg.message.content;
-        let texts =
-            || blocks.iter().filter_map(|b| if let ContentBlock::Text { text } = b { Some(text) } else { None });
-        // The CLI's own reply to a local command comes from no model.
-        if self.quiet > 0 && (msg.message.model == "<synthetic>" || texts().any(|t| effort_set(t))) {
-            return;
-        }
-        let goes_on = blocks.iter().any(|b| match b {
-            ContentBlock::ToolUse { .. } => true,
-            ContentBlock::Text { text } => !TRIVIAL.contains(&text.trim()),
-            _ => false,
-        });
-        if goes_on {
-            self.turn_goes_on();
-        }
-        for b in &blocks {
-            match b {
-                ContentBlock::Text { text } if !text.trim().is_empty() => {
-                    let text = &self.w.titled(text);
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    self.w.add(json!({"type": "assistant", "text": text}));
-                    if TRIVIAL.contains(&text.trim()) {
-                        continue;
-                    }
-                    self.last_text = text.clone();
-                    self.turn_text = true;
-                    self.w.doing(json!({"text": first_line(text, 160)}));
-                }
-                ContentBlock::Thinking { thinking, .. } if !thinking.trim().is_empty() => {
-                    self.w.add(json!({"type": "update", "text": thinking.trim()}));
-                }
-                ContentBlock::ToolUse { id, name, input } => {
-                    self.step(id, name, input);
-                    let summary = summarize(input);
-                    let mut ev = json!({"type": "tool", "tool_id": id, "name": name, "summary": summary});
-                    if let Some(cmd) = crate::transcripts::full_command(input, &summary) {
-                        ev["command"] = json!(cmd);
-                    }
-                    self.w.add(ev);
-                    self.w.doing(json!({"name": name, "summary": summary}));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn user(&mut self, msg: UserMessage) {
-        if msg.parent_tool_use_id.is_some() || self.aside.is_some() {
-            return;
-        }
-        let UserContent::Blocks(blocks) = msg.message.content else { return };
-        for b in blocks {
-            if let ContentBlock::ToolResult { tool_use_id, content, is_error } = b {
-                let error = is_error.unwrap_or(false);
-                let text = result_text(&content);
-                if let Some(subject) = self.steps.remove(&tool_use_id)
-                    && !error
-                    && let Some(m) = STEP.captures(&text)
-                {
-                    self.pool.board.lock().unwrap().step(&self.w.id, &m[1], Some(&subject), None);
-                }
-                self.w.add(json!({"type": "tool_result", "tool_id": tool_use_id, "error": error, "text": text}));
             }
         }
     }
@@ -1485,48 +1533,81 @@ impl Session {
         }
     }
 
-    fn finish(&mut self, msg: &ResultMessage) {
-        let fresh = self.w.edit(|r| {
-            r.turns += 1;
-            r.turns == 1
-        });
-        let label = format!("{} {}", if self.w.is_thread() { "side thread" } else { "shikigami" }, self.w.name());
-        self.pool.usage.turn(&label, harness::KIND, &msg.session_id, msg.model_usage.as_ref(), fresh);
+    async fn finish(&mut self, end: TurnEnd) {
+        self.stop_due = None;
+        if !std::mem::take(&mut self.turn_counted) {
+            self.w.edit(|r| r.turns += 1);
+        }
+        let r = self.w.rec();
+        if self.aside.is_none() {
+            let (u, key, sid) = (self.pool.usage.clone(), self.pool.harness_key(r.harness.as_deref()), r.session_id);
+            let notices =
+                tokio::task::spawn_blocking(move || u.check_prompt_cache(&key, &sid)).await.unwrap_or_default();
+            for text in notices {
+                eprintln!("seimei: {}: {text}", self.w.name());
+            }
+        }
+        self.pool.usage.nudge();
+        let agent_cmd = self
+            .w
+            .agent()
+            .and_then(|n| self.pool.agents.get()?.get(&n).map(|a| a.command.clone()))
+            .or_else(|| self.w.agent())
+            .unwrap_or_else(|| harness::KIND.into());
+        let said = end.result.as_deref().unwrap_or("").trim().to_string();
         if let Some(done) = self.aside.take() {
-            let said = split_title(msg.result.as_deref().unwrap_or("")).1.trim().to_string();
-            let _ = done.send(if msg.is_error { Err(crate::util::turn_error(&said)) } else { Ok(said) });
+            let raw = if said.is_empty() { &self.last_text } else { &said };
+            let reply = split_title(raw).1.trim().to_string();
+            let res = match end.error {
+                None => Ok(reply),
+                Some(why) => {
+                    Err(crate::util::turn_error(if reply.is_empty() { &why } else { &reply }, Some(&agent_cmd)))
+                }
+            };
+            let _ = done.send(res);
             self.go_idle();
             return;
         }
-        // The CLI cut the turn short for the message sent into it, and its next turn answers that message.
-        if std::mem::take(&mut self.cut) && msg.aborted() {
+        if end.continuing {
+            self.last_text.clear();
+            self.message.clear();
+            self.turn_text = false;
             return;
         }
+        let unsent = self.note_dropped(end.dropped);
+        let stopped = std::mem::take(&mut self.stopping) || end.error.as_deref() == Some("cancelled");
         if self.w.is_thread() {
-            self.thread_end(msg);
+            let raw = if said.is_empty() { &self.last_text } else { &said };
+            let text = split_title(raw).1.trim().to_string();
+            let error = end.error.map(|reason| {
+                crate::harness::acp::stop_reason(&reason)
+                    .filter(|_| end.result.is_none())
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        crate::util::turn_error(if text.is_empty() { &reason } else { &text }, Some(&agent_cmd))
+                    })
+            });
+            self.thread_finish(text, error, stopped);
             return;
         }
-        let said = msg.result.as_deref().unwrap_or("").trim().to_string();
-        let trivial = said == "No response requested." || said.is_empty() && !self.turn_text;
+        let trivial = end.result.is_some() && (said == "No response requested." || said.is_empty() && !self.turn_text);
         self.turn_text = false;
         if !trivial && !said.is_empty() {
             self.last_text = said.clone();
         }
         let text = if said.is_empty() { self.last_text.trim().to_string() } else { said };
         let state = self.w.state();
-        if (state == "asking" && !self.stopping)
-            || (trivial && matches!(state.as_str(), "done" | "failed" | "stopped"))
-        {
-        } else if self.stopping {
+        if (state == "asking" && !stopped) || (trivial && matches!(state.as_str(), "done" | "failed" | "stopped")) {
+        } else if stopped {
             self.stopped();
-        } else if !self.tasks.is_empty() && !msg.is_error {
+        } else if !self.tasks.is_empty() && end.error.is_none() {
             // Background subagents report back with a new turn; the report waits for that one.
             let n = self.tasks.len();
             let doing = format!("Waiting for {n} subagent{}", if n > 1 { "s" } else { "" });
             self.w.set("running", |r| r.doing = json!({"text": doing}));
             self.turn = false;
             return;
-        } else if !self.shells.is_empty() && !msg.is_error {
+        } else if !self.shells.is_empty() && end.error.is_none() {
             // Its background commands still run: reporting now would drop their result.
             let n = self.shells.len();
             let doing = format!("Waiting for {n} background command{}", if n > 1 { "s" } else { "" });
@@ -1534,10 +1615,19 @@ impl Session {
             self.shell_wait = true;
             self.turn = false;
             return;
-        } else if msg.is_error {
-            let said = crate::util::turn_error(if text.is_empty() { &msg.subtype } else { &text });
-            self.w.set("failed", |r| r.summary = first_line(&said, 160));
-            self.pool.report(&self.w, "failed", &said);
+        } else if let Some(reason) = end.error {
+            if end.result.is_none() {
+                let why = crate::harness::acp::stop_reason(&reason)
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("Failed: {reason}"));
+                self.w.set("failed", |r| r.summary = first_line(&why, 160));
+                let report = if text.is_empty() { why } else { format!("{why} It said: {text}") } + &unsent;
+                self.pool.report(&self.w, "failed", &report);
+            } else {
+                let said = crate::util::turn_error(if text.is_empty() { &reason } else { &text }, Some(&agent_cmd));
+                self.w.set("failed", |r| r.summary = first_line(&said, 160));
+                self.pool.report(&self.w, "failed", &(said + &unsent));
+            }
         } else if trivial && state == "running" {
             // Nothing said: most likely a replayed notification ahead of the user's message, so no report yet.
             self.grace = Some(Instant::now() + TRIVIAL_GRACE);
@@ -1555,8 +1645,8 @@ impl Session {
         self.grace = None;
         if std::mem::take(&mut self.shell_wait)
             && self.w.state() == "running"
-            && let Some(c) = &self.client
-            && c.query(SHELLS_DONE).is_ok()
+            && let Some(h) = self.session.as_mut()
+            && h.send(SHELLS_DONE, &[]).is_ok()
         {
             self.turn = true;
             return;
@@ -1603,14 +1693,14 @@ struct Side {
     w: Arc<Worker>,
 }
 
-impl Handler for Side {
-    fn can_use_tool(&self, req: PermissionRequest) -> BoxFuture<Permission> {
+impl Side {
+    fn decide(&self, req: PermissionRequest, mode: String) -> BoxFuture<Permission> {
         let w = self.w.clone();
         let seq = w.asked.fetch_add(1, Ordering::SeqCst) + 1;
         Box::pin(async move {
             let pool = w.pool();
             let waiting = |t: Option<String>| w.waiting_card(seq, t);
-            let (name, mode) = (w.name(), w.mode());
+            let name = w.name();
             let d = crate::permissions::can_use(
                 &pool.approvals,
                 &name,
@@ -1621,11 +1711,47 @@ impl Handler for Side {
                 Some(&waiting),
             )
             .await;
+            // A card's "from now on" option (allow edits, bypass) becomes the session's mode for subsequent requests.
             if let Some(m) = d.mode {
                 w.mode_chosen(&m);
             }
             d.permission
         })
+    }
+}
+
+impl Callbacks for Side {
+    fn mode(&self) -> String {
+        self.w.mode()
+    }
+
+    fn check_acp(&self, tool: &str, input: &Value, own: &[String]) -> Mode {
+        if self.w.is_thread() {
+            let r = self.w.rec();
+            return crate::harness::acp::acp_thread_mode(tool, input, Path::new(&r.cwd), &self.w.pool().denied());
+        }
+        acp_mode(&self.w.mode(), tool, own)
+    }
+
+    fn denied_acp(&self, tool: &str, why: &str) {
+        self.w.add(json!({"type": "system", "text": format!("Refused {tool} without a card: {why}.")}));
+    }
+
+    fn acp_card(&self, req: PermissionRequest) -> Fut<'_, Permission> {
+        // acp_mode already applied the session's mode; what is left is a card ("default").
+        self.decide(req, "default".into())
+    }
+
+    fn spawned(&self, pid: u32) {
+        if !self.w.is_thread() {
+            self.w.pool().plugins.root(&self.w.name(), Some(&self.w.id), Some(pid));
+        }
+    }
+}
+
+impl Handler for Side {
+    fn can_use_tool(&self, req: PermissionRequest) -> BoxFuture<Permission> {
+        self.decide(req, self.w.mode())
     }
 
     fn hook(&self, callback_id: String, input: Value, tool_use_id: Option<String>) -> BoxFuture<Value> {
@@ -1769,11 +1895,7 @@ fn spawn_detached(command: &str) -> Result<Value, String> {
     let argv = shlex::split(command).filter(|a| !a.is_empty()).ok_or("the terminal command does not parse")?;
     let mut c = std::process::Command::new(&argv[0]);
     c.args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy().starts_with("CLAUDE") {
-            c.env_remove(k);
-        }
-    }
+    harness::strip_env(&mut c);
     // SAFETY: setsid only moves the child into a session of its own; it runs between fork and exec.
     unsafe {
         c.pre_exec(|| {
@@ -1822,9 +1944,10 @@ pub struct Pool {
     usage: Arc<Usage>,
     pub(crate) approvals: Arc<Approvals>,
     pub audit: Arc<Audit>,
-    /// The pictures and files shown to the user, here for the shikigami's show_image and send_file.
+    /// The pictures, files, and artifacts shown to the user, here for the shikigami's share tools.
     pub files: Arc<Files>,
     pub uploads: Arc<Uploads>,
+    pub artifacts: Arc<Artifacts>,
     pub dispatcher: OnceLock<Arc<dyn Listener>>,
     /// The watch rules, for a shikigami's after_reboot note; set by the wiring.
     pub watches: OnceLock<Arc<crate::watches::Watches>>,
@@ -1857,9 +1980,8 @@ impl Pool {
         let path = state.join("workers.json");
         let archive = Archive::new(&state.join("archive.json"));
         let logs = load_records(state, "workers", |r| crate::archive::ENDED.contains(&r.state.as_str()))?;
-        let threads = load_records(state, "threads", |r| {
-            crate::archive::ENDED.contains(&r.state.as_str()) || archive.thread(r)
-        })?;
+        let threads =
+            load_records(state, "threads", |r| crate::archive::ENDED.contains(&r.state.as_str()) || archive.thread(r))?;
         let pool = Arc::new_cyclic(|me: &Weak<Pool>| {
             let workers = logs.into_iter().map(|(rec, log)| Worker::new(rec, log, me.clone())).collect();
             let threads = threads.into_iter().map(|(rec, log)| Worker::new(rec, log, me.clone())).collect();
@@ -1881,6 +2003,7 @@ impl Pool {
                 audit: parts.audit,
                 files: Arc::new(Files::new(state)),
                 uploads: Arc::new(Uploads::new(state)),
+                artifacts: Arc::new(Artifacts::new(state)),
                 dispatcher: OnceLock::new(),
                 watches: OnceLock::new(),
                 push: OnceLock::new(),
@@ -1953,6 +2076,38 @@ impl Pool {
         }
     }
 
+    /// Configured harnesses with their selectable models and effort support, for client model pickers.
+    pub fn harnesses(&self) -> Value {
+        let plan = crate::plan::get();
+        let mut list = serde_json::Map::new();
+        list.insert(
+            harness::KIND.into(),
+            json!({
+                "models": MODELS,
+                "default_model": plan.work,
+                "effort": true,
+                "efforts": EFFORTS,
+            }),
+        );
+        for (name, a) in self.agents.get().into_iter().flatten() {
+            let default_model = a.model.clone().or_else(|| a.models.first().cloned()).unwrap_or_default();
+            list.insert(
+                format!("acp:{name}"),
+                json!({
+                    "models": a.models,
+                    "default_model": default_model,
+                    "effort": false,
+                    "efforts": [],
+                }),
+            );
+        }
+        json!({
+            "default": self.default_harness().unwrap_or(harness::KIND),
+            "thread": self.thread_harness().unwrap_or(harness::KIND),
+            "list": Value::Object(list),
+        })
+    }
+
     /// The configured ACP agent for a harness name ("acp:<name>"), if any.
     pub fn agent(&self, harness: &str) -> Option<Agent> {
         let name = harness.strip_prefix("acp:")?;
@@ -1986,11 +2141,12 @@ impl Pool {
         ws.into_iter().map(|(_, w)| w).collect()
     }
 
-    /// seimei's state folder.
+    /// User-facing brand name from the server's push config.
     pub fn brand(&self) -> &str {
         self.push.get().map_or(crate::brand::DEFAULT, |p| p.brand())
     }
 
+    /// seimei's state folder.
     pub fn state(&self) -> &Path {
         self.path.parent().unwrap_or(Path::new("."))
     }
@@ -2012,7 +2168,8 @@ impl Pool {
     pub fn info(&self, r: &Record) -> Value {
         let mode = r.mode.as_deref().filter(|m| !m.is_empty()).unwrap_or(&self.mode);
         let mut out = json!({"id": r.id, "name": r.name, "state": r.state, "cwd": r.cwd, "model": r.model,
-            "effort": r.effort, "context_cap": r.context_cap, "subagents": r.subagents, "created": r.created,
+            "harness": r.harness.as_deref().unwrap_or(harness::KIND), "effort": r.effort,
+            "context_cap": r.context_cap, "subagents": r.subagents, "created": r.created,
             "updated": r.updated, "summary": r.summary, "question": r.question, "doing": r.doing, "card": r.card,
             "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "quiet": r.quiet, "started": r.started,
             "archived": self.archive.worker(r), "worktree": r.worktree});
@@ -2196,10 +2353,10 @@ impl Pool {
         let by_worker = events.get();
         let at = now();
         let mut out = HashMap::new();
-        for w in self.all() {
+        let mut add = |w: Arc<Worker>, is_thread: bool| {
             let rec = w.rec();
-            if rec.state == "released" || rec.session_id.is_empty() {
-                continue;
+            if (!is_thread && rec.state == "released") || rec.session_id.is_empty() {
+                return;
             }
             let log = w.log.scan_user_events();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
@@ -2207,8 +2364,8 @@ impl Pool {
             out.insert(
                 rec.session_id,
                 crate::usage::SessionMeta {
-                    worker_id: Some(rec.id),
-                    thread_id: None,
+                    worker_id: (!is_thread).then(|| rec.id.clone()),
+                    thread_id: is_thread.then_some(rec.id),
                     state: rec.state,
                     model: rec.model,
                     effort: rec.effort.unwrap_or_default(),
@@ -2216,41 +2373,27 @@ impl Pool {
                     cwd: rec.cwd,
                     wall_sec: m["wall"].as_f64().unwrap_or(0.0),
                     busy_sec: m["busy"].as_f64().unwrap_or(0.0),
-                    reopened: m["reopened"] == true,
-                    followups: m["followups"].as_u64().unwrap_or(0) as usize,
-                    followups_seimei: m["followups_by"]["seimei"].as_u64().unwrap_or(0) as usize,
-                    followups_user: m["followups_by"]["user"].as_u64().unwrap_or(0) as usize,
-                    asks: m["asks"].as_u64().unwrap_or(0) as usize,
+                    reopened: !is_thread && m["reopened"] == true,
+                    followups: if is_thread { 0 } else { m["followups"].as_u64().unwrap_or(0) as usize },
+                    followups_seimei: if is_thread {
+                        0
+                    } else {
+                        m["followups_by"]["seimei"].as_u64().unwrap_or(0) as usize
+                    },
+                    followups_user: if is_thread {
+                        0
+                    } else {
+                        m["followups_by"]["user"].as_u64().unwrap_or(0) as usize
+                    },
+                    asks: if is_thread { 0 } else { m["asks"].as_u64().unwrap_or(0) as usize },
                 },
             );
+        };
+        for w in self.all() {
+            add(w, false);
         }
         for w in self.threads() {
-            let rec = w.rec();
-            if rec.session_id.is_empty() {
-                continue;
-            }
-            let log = w.log.scan_user_events();
-            let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
-            let m = metrics::worker_evs(&rec, &log, evs, None, at);
-            out.insert(
-                rec.session_id,
-                crate::usage::SessionMeta {
-                    worker_id: None,
-                    thread_id: Some(rec.id),
-                    state: rec.state,
-                    model: rec.model,
-                    effort: rec.effort.unwrap_or_default(),
-                    context: rec.context_cap,
-                    cwd: rec.cwd,
-                    wall_sec: m["wall"].as_f64().unwrap_or(0.0),
-                    busy_sec: m["busy"].as_f64().unwrap_or(0.0),
-                    reopened: false,
-                    followups: 0,
-                    followups_seimei: 0,
-                    followups_user: 0,
-                    asks: 0,
-                },
-            );
+            add(w, true);
         }
         out
     }
@@ -2292,9 +2435,9 @@ impl Pool {
             found = rows
                 .iter()
                 .find(|s| s.pid == p || sessions::source_for(s).and_then(|src| src.holder_pid(s)) == Some(p));
-            match crate::util::stat_field(p, 1).and_then(|v| v.parse().ok()) {
+            match crate::procfs::stat(p) {
                 _ if found.is_some() => break,
-                Some(parent) if parent > 1 => p = parent,
+                Some(s) if s.ppid > 1 => p = s.ppid,
                 _ => break,
             }
         }
@@ -2302,12 +2445,19 @@ impl Pool {
             return crate::tools::text("seimei found no session of the user's that runs this server.", true);
         };
         let from = json!({"from": s.name, "session": s.session_id, "lane": "c"});
-        let r = crate::tools::share(&self.events, &self.files, &self.uploads, &self.denied(), tool, args, from);
+        let r = if tool == "show_artifact" {
+            crate::tools::share_artifact(&self.events, &self.artifacts, &self.denied(), args, from)
+        } else {
+            crate::tools::share(&self.events, &self.files, &self.uploads, &self.denied(), tool, args, from)
+        };
         if r["isError"] != true {
-            let what = if tool == "show_image" { "an image" } else { "a file" };
-            let caption = chars(&as_text(&args["caption"]), 200);
-            let caption = if caption.is_empty() { caption } else { format!(": {caption}") };
-            self.notify(&format!("the user's session \"{}\" showed the user {what}{caption}", s.name), false, None);
+            let (what, label) = if tool == "show_artifact" {
+                ("an artifact", chars(as_text(&args["title"]).trim(), 200))
+            } else {
+                (if tool == "show_image" { "an image" } else { "a file" }, chars(&as_text(&args["caption"]), 200))
+            };
+            let suffix = if label.is_empty() { label } else { format!(": {label}") };
+            self.notify(&format!("the user's session \"{}\" showed the user {what}{suffix}", s.name), false, None);
         }
         r
     }
@@ -2422,7 +2572,7 @@ impl Pool {
             .as_deref()
             .filter(|h| !h.is_empty())
             .or_else(|| self.default_harness())
-            .filter(|h| *h != "claude");
+            .filter(|h| *h != harness::KIND);
         let agent = if let Some(h) = harness {
             match self.agent(h) {
                 Some(a) => Some(a),
@@ -2430,7 +2580,7 @@ impl Pool {
                     let agents = self.agents.get().map(|a| a.keys().map(|k| format!("acp:{k}")).collect::<Vec<_>>());
                     let agents = agents.unwrap_or_default();
                     let known = if agents.is_empty() { "none in config".into() } else { agents.join(", ") };
-                    return Err(format!("harness is claude or an ACP agent from config [agents] ({known})"));
+                    return Err(format!("harness is {} or an ACP agent from config [agents] ({known})", harness::KIND));
                 }
             }
         } else {
@@ -2830,16 +2980,6 @@ fn load_records(state: &Path, kind: &str, cold: impl Fn(&Record) -> bool) -> std
     Ok(out)
 }
 
-/// The CLI's answer to /effort: words that may change, and no model turn.
-fn effort_set(text: &str) -> bool {
-    harness::EFFORT_SET.iter().any(|e| text.starts_with(e))
-}
-
-/// The result of a local command, which ran no model turn.
-fn local_result(r: &ResultMessage) -> bool {
-    r.num_turns == 0 || r.result.as_deref().is_some_and(effort_set)
-}
-
 /// A card opened (Some) or settled (None) among a worker's open ones: what its record shows now, when that changed. The newest open card is shown.
 fn open_card(open: &mut BTreeMap<u64, String>, seq: u64, text: Option<String>) -> Option<Option<String>> {
     let before = open.last_key_value().map(|(_, t)| t.clone());
@@ -2885,15 +3025,38 @@ mod tests {
     }
 
     #[test]
-    fn an_effort_result_is_quiet_whatever_it_says() {
-        let r = |turns: u64, text: &str| {
-            let v = json!({"subtype": "success", "is_error": false, "num_turns": turns, "result": text});
-            local_result(&serde_json::from_value(v).unwrap())
-        };
-        // As the CLI answers /effort high: no model turn.
-        assert!(r(0, "Effort set to high"));
-        assert!(r(1, "Set effort level to high"));
-        assert!(!r(1, "Effort set to high"));
+    fn side_registers_root_pid_on_spawned() {
+        let dir = std::env::temp_dir().join(format!("seimei-acp-spawned-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = json!([{
+            "id": "w1",
+            "name": "acp-worker",
+            "state": "starting",
+            "task": "hello",
+            "cwd": dir.display().to_string(),
+            "session_id": "s1",
+            "started": false,
+            "created": now(),
+            "updated": now()
+        }]);
+        std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts =
+            Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins: plugins.clone() };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let w = pool.get("w1").unwrap();
+        let _ = plugins.own_server(&w.name(), Some(&w.id));
+        let pid = std::process::id();
+        assert!(!plugins.root_holds(&w.name(), Some(&w.id), pid));
+        Side { w: w.clone() }.spawned(pid);
+        assert!(plugins.root_holds(&w.name(), Some(&w.id), pid));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2980,7 +3143,8 @@ mod tests {
             let approvals = Arc::new(Approvals::new(events.clone()));
             let audit = Arc::new(Audit::new(&dir));
             let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
-            let parts = Parts { events: events.clone(), board, usage, approvals, audit, terminal: "xterm".into(), plugins };
+            let parts =
+                Parts { events: events.clone(), board, usage, approvals, audit, terminal: "xterm".into(), plugins };
             (Pool::new(&dir, "default", "test", parts).unwrap(), events)
         };
         let (pool, events) = make_pool();

@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
@@ -62,7 +61,6 @@ import com.hisamiowo.seimei.shared.R
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.time.LocalDate
-import java.time.format.DateTimeFormatter
 
 /** A list screen: rows from the top, room for the clock above and the round edge below. */
 @Composable
@@ -76,8 +74,6 @@ fun Screen(state: LazyListState = rememberLazyListState(), top: Dp = 34.dp, cont
         ScrollIndicator(state, Modifier.align(Alignment.CenterEnd))
     }
 }
-
-private val DAY_FMT = DateTimeFormatter.ofPattern("EEE")
 
 /** Relative times move on by themselves while awake; paused in ambient mode. */
 @Composable
@@ -336,7 +332,7 @@ fun Usage(vm: Model) {
     val today = u?.optJSONObject("today")?.optJSONObject("sessions")
     Screen(top = 34.dp) {
         val windows = usageWindows(u)
-        val isAgy = u?.optString("source") == "agy"
+        val active = u?.str("harness")?.ifEmpty { null } ?: u?.str("source").orEmpty()
         for ((rowIdx, pair) in windows.chunked(2).withIndex()) {
             item("rings-$rowIdx") {
                 Row(Modifier.padding(top = if (rowIdx == 0) 5.dp else 2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -355,12 +351,20 @@ fun Usage(vm: Model) {
                     segment(i, rows.size)) { T("$turns ${if (turns == 1) "turn" else "turns"}", size = SMALL0, color = t.text3, lines = 1, tnum = true) }
             }
         }
-        val cost = if (isAgy) null else vm.cost
+        val cost = vm.cost?.let { c ->
+            if (active.isEmpty()) c
+            else c.optJSONObject("by_harness")?.let { bh ->
+                bh.optJSONObject(active) ?: bh.optJSONObject("acp:$active") ?: bh.optJSONObject(active.removePrefix("acp:"))
+            } ?: c.takeIf {
+                val ch = it.str("harness")
+                ch.isNotEmpty() && (ch == active || ch.removePrefix("acp:") == active.removePrefix("acp:"))
+            }
+        }
         if (cost != null) {
             item("h-cost") { Label("At API prices", t.text2, Modifier.padding(top = 6.dp)) }
-            val since = cost.optDouble("week_start").let { java.time.Instant.ofEpochMilli((it * 1000).toLong()).atZone(java.time.ZoneId.systemDefault())
-                .format(DAY_FMT) + " " + clock(it) }
-            val rows = listOf(Triple("day", "Today", ""), Triple("week", "This week", "Since $since"), Triple("all", "All time", ""))
+            val wkStart = cost.optDouble("week_start", 0.0)
+            val since = if (wkStart > 0.0) sinceDayLabel(wkStart) else ""
+            val rows = listOf(Triple("day", "Today", ""), Triple("week", "This week", since), Triple("all", "All time", ""))
                 .filter { cost.optJSONObject(it.first) != null }
             itemsIndexed(rows, key = { _, r -> "c" + r.first }) { i, (key, label, sub) ->
                 val p = cost.getJSONObject(key)
@@ -483,10 +487,12 @@ fun SettingsScreen(vm: Model) {
     val t = LocalT.current
     Screen {
         item("h") { Label("Theme", t.text2) }
-        items(THEMES.filter { it != "material-you" }, key = { it }) { name ->
+        items(availableThemes(vm.customTheme).filter { it != "material-you" }, key = { it }) { name ->
             val picked = vm.theme == name
+            val label = if (name == CUSTOM_THEME) vm.customTheme?.optString("name")?.ifEmpty { null } ?: "Custom"
+                else name.replace('-', ' ').cap()
             ListRow(
-                name.replace('-', ' ').cap(),
+                label,
                 bg = if (picked) t.primaryContainer else t.container,
                 color = if (picked) t.onPrimaryContainer else t.text,
                 lead = { if (picked) Ico(Icons.check, 18.dp, t.onPrimaryContainer) },

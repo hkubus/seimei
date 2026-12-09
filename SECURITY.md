@@ -1,6 +1,6 @@
 # Security
 
-Report a vulnerability privately through GitHub's private vulnerability reporting, not in a public issue. seimei lets a phone drive Claude Code with the user's own login, so a hole in seimei is a way into the user's machine.
+Report a vulnerability privately through GitHub's private vulnerability reporting, not in a public issue. seimei lets a phone drive coding agents (Claude Code, ACP or Codex) as your user, so a hole in seimei reaches the machine.
 
 [docs/security.md](docs/security.md) describes the model. It covers who can reach seimei, what its agents can do, which cards seimei raises and what bypass mode does not protect against.
 
@@ -18,7 +18,7 @@ These are in scope:
 - A card that shows one thing and approves another.
 - A computer action without its card: the `run` or `clipboard_read` tool acting on a paired computer without the card it raises.
 - A computer that keeps acting after unpair or lockdown: its socket still open, or its requests still served, past the 15-second check.
-- A value given on a secret card that reaches the chat, the events, a notification, the server log or the export, or a secret file another local user can read.
+- A secret card value that leaks into chat, events, notifications, server logs or exports. Or a secret file that another local user can read.
 - Another local user reading seimei's state, tokens or sockets.
 - A signature check in `seimei update` that accepts a binary not signed with `contrib/minisign.pub`.
 

@@ -17,7 +17,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::approvals::Approvals;
 use crate::audit::{Audit, Call};
 use crate::events::{Event, EventLog};
-use crate::harness::{self, Ev, Harness, Spec};
+use crate::harness::{self, Callbacks, Ev, Fut, Harness, Role, Spec};
 use crate::paths::expand;
 use crate::tools::Tools;
 use crate::usage::Usage;
@@ -259,7 +259,10 @@ mod tests {
         }
         fn interrupt(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
             self.interrupted += 1;
-            let _ = self.tx.send(super::Ev::End(Some("cancelled".into())));
+            let _ = self.tx.send(super::Ev::End(crate::harness::TurnEnd {
+                error: Some("cancelled".into()),
+                ..crate::harness::TurnEnd::default()
+            }));
             Box::pin(async { Ok(()) })
         }
         fn compact(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
@@ -270,7 +273,7 @@ mod tests {
                 }
                 let _ = self.tx.send(super::Ev::Step);
                 let _ = self.tx.send(super::Ev::Compacted);
-                let _ = self.tx.send(super::Ev::End(None));
+                let _ = self.tx.send(super::Ev::End(crate::harness::TurnEnd::default()));
             }
             Box::pin(async { Ok(()) })
         }
@@ -278,9 +281,9 @@ mod tests {
             self.models_set.push(model.into());
             Box::pin(async { Ok(()) })
         }
-        fn set_effort(&mut self, effort: &str) -> crate::harness::Fut<'_, Result<(), String>> {
+        fn set_effort(&mut self, effort: &str) -> Result<(), String> {
             self.efforts_set.push(effort.into());
-            Box::pin(async { Ok(()) })
+            Ok(())
         }
         fn context_used(&mut self) -> crate::harness::Fut<'_, Result<i64, String>> {
             let used = self.context.lock().unwrap().unwrap_or(0);
@@ -327,6 +330,7 @@ mod tests {
             watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
             files: pool.files.clone(),
             uploads: pool.uploads.clone(),
+            artifacts: pool.artifacts.clone(),
             pool,
             worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
             events: events.clone(),
@@ -400,7 +404,7 @@ mod tests {
             .send(super::Cmd::Deliver { text: "t1".into(), images: vec![], src: Some(super::Source::User(1)) })
             .unwrap();
         ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
         // Turn reaching compact_window triggers one compaction, then resets to 0 without looping.
@@ -409,7 +413,7 @@ mod tests {
             .send(super::Cmd::Deliver { text: "t2".into(), images: vec![], src: Some(super::Source::User(2)) })
             .unwrap();
         ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
         // Subsequent turn below threshold does not compact.
@@ -418,7 +422,7 @@ mod tests {
             .send(super::Cmd::Deliver { text: "t3".into(), images: vec![], src: Some(super::Source::User(3)) })
             .unwrap();
         ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
         // Later turn reaching compact_window again compacts a second time.
@@ -427,7 +431,7 @@ mod tests {
             .send(super::Cmd::Deliver { text: "t4".into(), images: vec![], src: Some(super::Source::User(4)) })
             .unwrap();
         ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
         let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -489,7 +493,7 @@ mod tests {
             .send(super::Cmd::Deliver { text: "fail".into(), images: vec![], src: Some(super::Source::User(1)) })
             .unwrap();
         ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(Some("error".into()))).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd { error: Some("error".into()), ..crate::harness::TurnEnd::default() })).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
         // Clean turn at 220k triggers compaction once; post-compaction 220k must not loop.
@@ -497,7 +501,7 @@ mod tests {
             .send(super::Cmd::Deliver { text: "t1".into(), images: vec![], src: Some(super::Source::User(2)) })
             .unwrap();
         ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
         // Another turn at unchanged 220k must not retry yet.
@@ -505,7 +509,7 @@ mod tests {
             .send(super::Cmd::Deliver { text: "t2".into(), images: vec![], src: Some(super::Source::User(3)) })
             .unwrap();
         ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
         // Growth past 220k retries once and still does not loop.
@@ -514,7 +518,7 @@ mod tests {
             .send(super::Cmd::Deliver { text: "t3".into(), images: vec![], src: Some(super::Source::User(4)) })
             .unwrap();
         ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
         let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -541,7 +545,7 @@ mod tests {
             .send(super::Cmd::Deliver { text: "first".into(), images: vec![], src: Some(super::Source::User(1)) })
             .unwrap();
         ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
         // User message arriving mid-compaction is held until compaction finishes.
@@ -558,7 +562,7 @@ mod tests {
         *ctx.lock().unwrap() = Some(0);
         ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::Compacted).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
         let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -672,7 +676,7 @@ mod tests {
 
         // Ending turn 1 pops ONLY "second", leaving "third" queued.
         ev_tx.send(super::Ev::Reply("done 1".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         assert_eq!(d.state()["queued"], json!(1));
 
@@ -715,6 +719,7 @@ mod tests {
                 id: "t1".into(),
                 name: "Bash".into(),
                 input: json!({"command": "echo hi"}),
+                display: None,
                 agent: None,
             })
             .unwrap();
@@ -727,7 +732,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::Reply("Steered answer.".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         // Case 2: Pre-steer turn had a tool + reply -> turn_done emitted immediately for turn 20 when steered by 21.
@@ -741,6 +746,7 @@ mod tests {
                 id: "t2".into(),
                 name: "Read".into(),
                 input: json!({"file_path": "/tmp/a"}),
+                display: None,
                 agent: None,
             })
             .unwrap();
@@ -754,7 +760,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::Reply("Final 21.".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -795,6 +801,7 @@ mod tests {
                 id: "t1".into(),
                 name: "Bash".into(),
                 input: json!({"command": "cargo build --release"}),
+                display: None,
                 agent: None,
             })
             .unwrap();
@@ -820,7 +827,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::Reply("Deployed and reset stuck rows.".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -859,7 +866,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
             ev_tx.send(super::Ev::Step).unwrap();
             ev_tx.send(super::Ev::Reply(reply.into())).unwrap();
-            ev_tx.send(super::Ev::End(None)).unwrap();
+            ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
 
@@ -953,6 +960,7 @@ mod tests {
                         id: format!("tool-{wid}"),
                         name: "Bash".into(),
                         input: json!({"command": "true"}),
+                        display: None,
                         agent: None,
                     })
                     .unwrap();
@@ -961,7 +969,7 @@ mod tests {
             if let Some(r) = reply {
                 ev_tx.send(super::Ev::Reply(r.into())).unwrap();
             }
-            ev_tx.send(super::Ev::End(None)).unwrap();
+            ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
 
@@ -1021,7 +1029,7 @@ mod tests {
         ev_tx.send(super::Ev::Text("chat: ".into())).unwrap();
         ev_tx.send(super::Ev::Text("OK.".into())).unwrap();
         ev_tx.send(super::Ev::Reply("chat: OK.".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         while let Ok(ev) = live_sub.try_recv() {
             assert_ne!(ev["type"], json!("delta"), "quiet watch ack must not flash deltas: {ev:?}");
@@ -1056,7 +1064,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::Reply("ok".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -1104,12 +1112,13 @@ mod tests {
                 id: "t1".into(),
                 name: "Bash".into(),
                 input: json!({"command": "echo start"}),
+                display: None,
                 agent: None,
             })
             .unwrap();
         ev_tx.send(super::Ev::Result { id: "t1".into(), text: "start".into(), error: false }).unwrap();
         ev_tx.send(super::Ev::Reply("Started background job.".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         let after_u1 = events.after(0);
@@ -1132,7 +1141,7 @@ mod tests {
             ev_tx.send(super::Ev::Own("timer wakeup".into())).unwrap();
             ev_tx.send(super::Ev::Step).unwrap();
             ev_tx.send(super::Ev::Reply(noop.into())).unwrap();
-            ev_tx.send(super::Ev::End(None)).unwrap();
+            ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let during_noops = events.after(before_noops);
@@ -1157,7 +1166,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::Reply("Disk 80% free.".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         // 4. A shikigami-finished event turn posts a fresh bubble with no replaces.
@@ -1172,7 +1181,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::Reply("worker-a finished: build passed.".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         // 5. A multi-step shikigami event turn starts a fresh bubble and still replaces intra-turn interim -> final.
@@ -1192,19 +1201,20 @@ mod tests {
                 id: "t2".into(),
                 name: "Bash".into(),
                 input: json!({"command": "echo verify"}),
+                display: None,
                 agent: None,
             })
             .unwrap();
         ev_tx.send(super::Ev::Result { id: "t2".into(), text: "ok".into(), error: false }).unwrap();
         ev_tx.send(super::Ev::Reply("worker-b verified.".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         // 6. An autonomous turn posts a fresh bubble with no replaces.
         ev_tx.send(super::Ev::Own("background update".into())).unwrap();
         ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::Reply("Progress: 50% done.".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         // Close session and simulate a restart.
@@ -1226,7 +1236,7 @@ mod tests {
         ev_tx2.send(super::Ev::Own("job finished".into())).unwrap();
         ev_tx2.send(super::Ev::Step).unwrap();
         ev_tx2.send(super::Ev::Reply("All done!".into())).unwrap();
-        ev_tx2.send(super::Ev::End(None)).unwrap();
+        ev_tx2.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         // 8. Second firing of the same watch after restart replaces its own previous bubble.
@@ -1244,7 +1254,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         ev_tx2.send(super::Ev::Step).unwrap();
         ev_tx2.send(super::Ev::Reply("Disk 75% free.".into())).unwrap();
-        ev_tx2.send(super::Ev::End(None)).unwrap();
+        ev_tx2.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         let (close_tx2, close_rx2) = tokio::sync::oneshot::channel();
@@ -1312,7 +1322,7 @@ mod tests {
         ev_tx.send(super::Ev::Reply("Still checking...".into())).unwrap();
         ev_tx.send(super::Ev::Reply("trajectory: intermediate note 2".into())).unwrap();
         ev_tx.send(super::Ev::Reply("All clear.".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -1388,6 +1398,7 @@ mod tests {
                 id: "u1_t1".into(),
                 name: "Bash".into(),
                 input: json!({"command": "stop-gpu"}),
+                display: None,
                 agent: None,
             })
             .unwrap();
@@ -1414,7 +1425,7 @@ mod tests {
 
         // 3. User turn u1 finishes cleanly; only then does the watch turn start.
         let mut live_sub = events.subscribe();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         // Drain u1's turn_done/state events before observing the watch turn's live stream.
@@ -1427,6 +1438,7 @@ mod tests {
                 id: "w_t1".into(),
                 name: "Bash".into(),
                 input: json!({"command": "check-gpu"}),
+                display: None,
                 agent: None,
             })
             .unwrap();
@@ -1434,7 +1446,7 @@ mod tests {
         ev_tx.send(super::Ev::Text("o".into())).unwrap();
         ev_tx.send(super::Ev::Text("k".into())).unwrap();
         ev_tx.send(super::Ev::Reply("ok".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         while let Ok(ev) = live_sub.try_recv() {
@@ -1464,12 +1476,12 @@ mod tests {
             })
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
         ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::Reply("GPU temp 95C!".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -1572,6 +1584,7 @@ mod tests {
                     id: format!("s1_t{i}"),
                     name: "Bash".into(),
                     input: json!({"command": format!("check-{i}")}),
+                    display: None,
                     agent: None,
                 })
                 .unwrap();
@@ -1581,7 +1594,7 @@ mod tests {
             ev_tx.send(super::Ev::Text(chunk.into())).unwrap();
         }
         ev_tx.send(super::Ev::Reply("ok.".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         // Case 2: Tool call + streamed quoted/backticked " `OK`\n" -> silent.
@@ -1593,6 +1606,7 @@ mod tests {
                 id: "s2_t1".into(),
                 name: "Read".into(),
                 input: json!({"file_path": "/tmp/status"}),
+                display: None,
                 agent: None,
             })
             .unwrap();
@@ -1601,7 +1615,7 @@ mod tests {
             ev_tx.send(super::Ev::Text(chunk.into())).unwrap();
         }
         ev_tx.send(super::Ev::Reply(" `OK`\n".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         // Case 3: Single-shot interim reply followed directly by single-shot "ok" -> interim stays in trajectory, zero chat.
@@ -1610,7 +1624,7 @@ mod tests {
         ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::Reply("Inspecting state...".into())).unwrap();
         ev_tx.send(super::Ev::Reply("ok".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         // Case 4: Tool call + streamed "c", "hat: ", "O", "K" -> silent, never promoted to chat.
@@ -1622,6 +1636,7 @@ mod tests {
                 id: "s4_t1".into(),
                 name: "Bash".into(),
                 input: json!({"command": "true"}),
+                display: None,
                 agent: None,
             })
             .unwrap();
@@ -1630,7 +1645,7 @@ mod tests {
             ev_tx.send(super::Ev::Text(chunk.into())).unwrap();
         }
         ev_tx.send(super::Ev::Reply("chat: OK".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         while let Ok(ev) = live_sub.try_recv() {
@@ -1690,12 +1705,12 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::Reply("Back online.".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::Reply("ok".into())).unwrap();
-        ev_tx.send(super::Ev::End(None)).unwrap();
+        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -2139,16 +2154,26 @@ impl Dispatcher {
         let grants = if agents.is_empty() {
             grants
         } else {
-            let list = agents.iter().map(|n| format!("acp:{n}")).collect::<Vec<_>>().join(", ");
+            let all: Vec<String> = std::iter::once(crate::workers::harness::KIND.to_string())
+                .chain(agents.iter().map(|n| format!("acp:{n}")))
+                .collect();
             match self.tools.pool.default_harness() {
-                Some(def) => format!(
-                    "{grants}- shikigami run on {def} by default (other harnesses: {list}); pick a model from \
-                     summon's model choices for each task.\n"
-                ),
-                None => format!(
-                    "{grants}- summon's harness option runs a shikigami on an ACP agent ({list}) instead of Claude \
-                     Code, on that agent's own login and model; only when the user asks for it.\n"
-                ),
+                Some(def) => {
+                    let others: Vec<&str> = all.iter().map(String::as_str).filter(|h| *h != def).collect();
+                    format!(
+                        "{grants}- shikigami run on {def} by default (other harnesses: {}); pick a model from \
+                         summon's model choices for each task.\n",
+                        others.join(", ")
+                    )
+                }
+                None => {
+                    let list = agents.iter().map(|n| format!("acp:{n}")).collect::<Vec<_>>().join(", ");
+                    format!(
+                        "{grants}- summon's harness option runs a shikigami on another configured harness ({list}) \
+                         instead of {}, on that agent's own login and model; only when the user asks for it.\n",
+                        crate::workers::harness::NAME
+                    )
+                }
             }
         };
         PROMPT
@@ -2524,7 +2549,12 @@ impl Dispatcher {
         let explicit_model = override_model.or_else(|| self.cfg.explicit_model.clone());
         let effort = self.runtime_effort.lock().unwrap().clone();
         Ok(Spec {
-            name: self.cfg.name.clone(),
+            role: Role::Dispatcher {
+                name: self.cfg.name.clone(),
+                checklist: self.state.join("compact-checklist.md"),
+                compact_window: self.cfg.compact_window,
+            },
+            label: "dispatcher".into(),
             cwd: self.cfg.cwd.clone(),
             model: spec_model,
             explicit_model,
@@ -2538,13 +2568,11 @@ impl Dispatcher {
             acp: self.tools.pool.acp.clone(),
             mcp_servers: plugins.servers("seimei", None, None),
             mcp_stdio_servers: plugins.stdio_servers("seimei", None, None),
-            mcp_config_file: plugins.config_file("seimei"),
+            mcp_config_file: Some(plugins.config_file("seimei")),
             own_server: plugins.own_server("seimei", None),
             own_stdio_server: plugins.own_stdio_server("seimei", None),
             allowed_tools: plugins.allowed(None),
             deny: self.tools.pool.denied(),
-            checklist: self.state.join("compact-checklist.md"),
-            compact_window: self.cfg.compact_window,
             handler,
         })
     }
@@ -2639,25 +2667,26 @@ pub struct Seimei {
     calls: Arc<std::sync::atomic::AtomicU64>,
 }
 
-impl Seimei {
-    /// The permission mode it runs in.
-    pub fn mode(&self) -> &str {
-        &self.mode
+impl Callbacks for Seimei {
+    fn mode(&self) -> String {
+        self.mode.clone()
     }
 
-    /// Question cards for AskUserQuestion's input: the answers, as AskUserQuestion's own.
-    pub async fn ask(&self, input: &Value) -> Permission {
-        crate::permissions::ask(&self.approvals, "seimei", input).await.permission
+    fn acp_card(&self, req: PermissionRequest) -> Fut<'_, Permission> {
+        // acp_mode already applied the session's mode; what is left is a card ("default").
+        Box::pin(async move {
+            crate::permissions::can_use(&self.approvals, "seimei", None, &req, &self.mode, "default", None)
+                .await
+                .permission
+        })
     }
 
-    /// A card for a call the mode left open, as for an ACP shikigami: the mode was applied already.
-    pub async fn card(&self, req: &PermissionRequest) -> Permission {
-        crate::permissions::can_use(&self.approvals, "seimei", None, req, &self.mode, "default", None).await.permission
-    }
-
-    /// Its agent's process started: its plugins run under it, so their session token is good from there on.
-    pub fn spawned(&self, pid: u32) {
+    fn spawned(&self, pid: u32) {
         self.tools.pool.plugins.root("seimei", None, Some(pid));
+    }
+
+    fn ask(&self, input: Value) -> Fut<'_, Permission> {
+        Box::pin(async move { crate::permissions::ask(&self.approvals, "seimei", &input).await.permission })
     }
 }
 
@@ -3470,9 +3499,8 @@ impl Turns {
             parts.push(format!("model to `{m}`"));
         }
         if let Some(e) = effort {
-            h.set_effort(&e).await?;
+            h.set_effort(&e)?;
             *self.d.runtime_effort.lock().unwrap() = Some(e.clone());
-            self.inputs.push(Source::Event("setting effort".into(), Class::Noise, None));
             parts.push(format!("effort to `{e}`"));
         }
         self.events.flash(self.d.state());
@@ -3570,7 +3598,7 @@ impl Turns {
 
     async fn handle(&mut self, ev: Ev) -> After {
         // Anything but more text (or the account's usage) ends the reply that streams.
-        if !matches!(ev, Ev::Text(_) | Ev::Usage(..) | Ev::RateLimit(_)) {
+        if !matches!(ev, Ev::Text(_) | Ev::Usage(..) | Ev::RateLimit(_) | Ev::TaskStarted { .. } | Ev::Plan(_)) {
             self.end_text();
         }
         match ev {
@@ -3599,7 +3627,7 @@ impl Turns {
                 }
                 self.reply(&text)
             }
-            Ev::Tool { id, name, input, agent } => {
+            Ev::Tool { id, name, input, agent, .. } => {
                 let call = Call {
                     who: "seimei",
                     worker: None,
@@ -3640,6 +3668,8 @@ impl Turns {
             Ev::Result { id, text, error } => {
                 self.events.add(json!({"type": "tool_result", "tool_id": id, "error": error, "text": text}));
             }
+            Ev::Plan(_) | Ev::TaskStarted { .. } => {}
+            Ev::TaskEnded { .. } => self.own = Some("a background task ended".into()),
             Ev::Own(what) => self.own = Some(what),
             Ev::Compacted => {
                 self.turn_compacted = true;
@@ -3661,10 +3691,10 @@ impl Turns {
                 let session = self.session.clone();
                 self.rate_limit(&info, &self.d.harness_key(), "seimei", &session)
             }
-            Ev::End(failed) => {
+            Ev::End(end) => {
                 self.d.usage.nudge();
                 self.handed_off();
-                return self.end(failed);
+                return self.end(end.error);
             }
         }
         After::Nothing
@@ -3807,7 +3837,17 @@ impl Turns {
             if cancelled {
                 self.events.add(json!({"type": "system", "text": "Stopped", "lane": lane}));
             } else {
-                let text = format!("Turn failed: {}", crate::util::turn_error(&why));
+                let cmd = if self.d.cfg.on_acp() {
+                    self.d
+                        .cfg
+                        .harness
+                        .strip_prefix("acp:")
+                        .and_then(|n| self.d.tools.pool.agents.get()?.get(n).map(|a| a.command.as_str()))
+                        .or_else(|| self.d.cfg.harness.strip_prefix("acp:"))
+                } else {
+                    Some(crate::workers::harness::KIND)
+                };
+                let text = format!("Turn failed: {}", crate::util::turn_error(&why, cmd));
                 self.events.add(json!({"type": "system", "level": "error", "text": text, "lane": lane}));
             }
         }

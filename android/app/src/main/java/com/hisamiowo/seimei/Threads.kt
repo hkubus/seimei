@@ -41,13 +41,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -57,11 +59,14 @@ import org.json.JSONObject
 
 @Composable
 fun ThreadsTab(vm: Seimei) {
-    // Relative times move on by themselves.
-    val now by produceState(System.currentTimeMillis()) {
-        while (true) {
-            delay(30_000)
-            value = System.currentTimeMillis()
+    // Relative times move on while the screen is visible.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val now by produceState(System.currentTimeMillis(), lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = System.currentTimeMillis()
+                delay(30_000)
+            }
         }
     }
     if (vm.threadArchOpen) return ThreadArchive(vm, now)
@@ -105,7 +110,6 @@ private fun ThreadArchive(vm: Seimei, now: Long) {
         vm.threadArchQuery = ""
     }
     val gesture = predictiveBack(onBack = close)
-    val cs = MaterialTheme.colorScheme
     val all = remember(vm.allThreads) { (vm.allThreads ?: emptyList()).filter { it.optBoolean("archived") }.map(::fromThread) }
     val q = vm.threadArchQuery.trim().lowercase()
     val hits = remember(all, q) { if (q.isEmpty()) all else all.filter { a -> a.find.any { it.lowercase().contains(q) } } }
@@ -198,12 +202,13 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
         "model" -> ModelSheet(vm, pg) { view = "details" }
         "shikigami" -> ShikigamiSheet(vm, pg, back = { view = "details" }, done = close)
         else -> Sheet(close, r.str("name")) {
-            Text("Side thread", Modifier.padding(top = 0.dp), fontSize = 13.sp, color = LocalExtra.current.text3)
+            Text("Side thread", fontSize = 13.sp, color = LocalExtra.current.text3)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (r.str("shikigami").isNotEmpty()) Fact("Model", r.str("model"))
+                val tunableModel = r.str("shikigami").isEmpty() && vm.modelsFor(r, thread = true).isNotEmpty()
+                if (!tunableModel) Fact("Model", r.str("model"))
                 else TuneFact("Model", r.str("model")) { view = "model" }
                 Fact("Context", r.context()?.let { "$it% used" } ?: "")
-                Fact("Started", atTime(r.optDouble("created")).replace(Regex("^at "), "today at ").cap())
+                Fact("Started", atTime(r.optDouble("created")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
             }
             if (r.str("shikigami").isEmpty()) FilledTonalButton({ view = "shikigami" }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 Icon(Icons.agents, null, Modifier.size(18.dp))
@@ -225,13 +230,14 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
 
 @Composable
 private fun ModelSheet(vm: Seimei, pg: Page, back: () -> Unit) {
-    var model by remember { mutableStateOf(pg.row.str("model").ifEmpty { "opus" }) }
+    val models = vm.modelsFor(pg.row, thread = true)
+    var model by remember { mutableStateOf(pg.row.str("model").ifEmpty { models.firstOrNull() ?: "opus" }) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     Sheet(back, "Change ${pg.row.str("name")}") {
         Label("Model")
-        Pills(MODELS, model) { model = it }
+        Pills(models, model) { model = it }
         Text("From its next message. A new model rebuilds the cache once.", fontSize = 13.sp, lineHeight = 18.sp, color = LocalExtra.current.text3)
         error?.let { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.error) }
         SheetButtons("Apply", !busy, back) {
@@ -250,9 +256,11 @@ private fun ModelSheet(vm: Seimei, pg: Page, back: () -> Unit) {
 @Composable
 private fun ShikigamiSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> Unit) {
     LaunchedEffect(Unit) { if (vm.lastCwd.isEmpty()) vm.loadThreads() }
+    val models = vm.modelsFor(pg.row)
+    val efforts = vm.effortsFor(pg.row)
     var name by remember { mutableStateOf(pg.row.str("name")) }
     var folder by remember { mutableStateOf<String?>(null) }
-    var model by remember { mutableStateOf(pg.row.str("model").ifEmpty { "opus" }) }
+    var model by remember { mutableStateOf(pg.row.str("model").ifEmpty { models.firstOrNull() ?: "opus" }) }
     var effort by remember { mutableStateOf("high") }
     var task by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -270,15 +278,20 @@ private fun ShikigamiSheet(vm: Seimei, pg: Page, back: () -> Unit, done: () -> U
         }
         field("Name", name, { name = it })
         field("Folder", cwd, { folder = it }, mono = true)
-        Label("Model")
-        Pills(MODELS, model) { model = it }
-        Label("Effort")
-        Pills(EFFORTS, effort) { effort = it }
+        if (models.isNotEmpty()) {
+            Label("Model")
+            Pills(models, model) { model = it }
+        }
+        if (efforts.isNotEmpty()) {
+            Label("Effort")
+            Pills(efforts, effort) { effort = it }
+        }
         field("Task", task, { task = it }, hint = "What it should do", lines = 3)
         error?.let { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.error) }
         SheetButtons("Summon", !busy && task.isNotBlank(), back) {
             busy = true
-            val body = JSONObject().put("name", name.trim()).put("cwd", cwd.trim()).put("model", model).put("effort", effort).put("task", task.trim())
+            val body = JSONObject().put("name", name.trim()).put("cwd", cwd.trim()).put("model", model).put("task", task.trim())
+            if (efforts.isNotEmpty()) body.put("effort", effort)
             scope.launch {
                 error = vm.threadShikigami(pg.id, body)
                 busy = false

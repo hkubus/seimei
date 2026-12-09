@@ -38,4 +38,25 @@ class NumbersTest {
         assertTrue(resetText((nowMs + 112 * 60_000L) / 1000.0, nowMs).endsWith(", in 1h 52m"))
         assertTrue(resetText((nowMs + 3 * 86_400_000L) / 1000.0, nowMs).endsWith(", in 3d"))
     }
+
+    @Test fun modelNameStripsVendorPrefix() {
+        assertEquals("Opus 4.5", modelName("vendor-opus-4-5"))
+        assertEquals("Sonnet 4", modelName("acme-sonnet-4"))
+        assertEquals("Gemini-2.5-pro", modelName("gemini-2.5-pro"))
+    }
+
+    @Test fun fmtModelAndFmtDurMatchServer() {
+        assertEquals("Opus 4.6", fmtModel("vendor-opus-4-6-high"))
+        assertEquals("Gemini 4 Neon", fmtModel("gemini-4-neon-high"))
+        assertEquals("GPT-5.3 Codex", fmtModel("gpt-5.3-codex"))
+        assertEquals("GPT-OSS 120B", fmtModel("gpt-oss-120b"))
+        assertEquals("1s", fmtDur(0.0))
+        assertEquals("45s", fmtDur(45.0))
+        assertEquals("12m", fmtDur(12 * 60.0))
+        assertEquals("2h 15m", fmtDur(135 * 60.0))
+        assertEquals("14h", fmtDur((14 * 60 + 20) * 60.0))
+        assertEquals("2d 3h", fmtDur(51 * 3600.0))
+        assertEquals("Since midnight", sinceDayLabel(0.0))
+        assertEquals("", sinceDateLabel(0.0))
+    }
 }

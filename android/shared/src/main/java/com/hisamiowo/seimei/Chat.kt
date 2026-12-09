@@ -50,6 +50,9 @@ sealed interface Item {
     /** A file seimei, a shikigami or a session handed over to download. */
     data class Sent(override val key: String, val file: FileRef, val caption: String, val t: Double = 0.0,
         val from: String = "", val worker: String = "") : Item
+    /** An interactive HTML or SVG artifact shown as a collapsed preview card. */
+    data class Artifact(override val key: String, val artifact: ArtifactRef, val t: Double = 0.0,
+        val from: String = "", val worker: String = "") : Item
 }
 
 /** One choice on a permission card: kind once, rule, dir, mode or deny; a rule option carries its rule and where. */
@@ -90,7 +93,6 @@ fun anchorText(text: String) = text.replace(WHITESPACE, " ").trim().let { if (it
 /** Events in lane "t" happened on their own (events.rs): the trajectory gets them whole, the chat a fold line. */
 fun JSONObject.inTraj() = str("lane") == "t"
 
-
 /** Shikigami id -> its open "asks" card, wherever it was drawn: a report in the trajectory settles a card in the chat. */
 class Asks : HashMap<String, Pair<Chat, Int>>()
 
@@ -100,6 +102,9 @@ private val ENDED = mapOf("done" to "finished", "failed" to "failed", "stopped" 
 data class FileRef(val id: String, val name: String, val size: Long, val kind: String)
 
 fun JSONObject.fileRef(id: String = str("id")) = FileRef(id, str("name"), optLong("size"), str("kind"))
+
+/** An interactive HTML or SVG artifact stored on the server (artifacts.rs), loaded only when opened. */
+data class ArtifactRef(val id: String, val title: String, val kind: String, val size: Long, val url: String)
 
 /** A file a session's prompt attached from the host, opened through api/local; no path when the server denies it, size -1 when unknown. */
 data class LocalRef(val path: String, val name: String, val size: Long, val kind: String)
@@ -295,7 +300,7 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             trig("from$key", ev.str("why"))
         } else if (lane == "c" && fromId == 0L) from = 0
         // The summoned card already says it; a question shows as its own card (as on the web).
-        if (type == "tool" && ev.str("name") in setOf("mcp__seimei__summon", "AskUserQuestion")) return
+        if (type == "tool" && ev.str("name") in setOf("mcp__seimei__summon", "AskUserQuestion", "mcp__seimei__ask")) return
         if (type == "tool") {
             val call = Call(ev.str("tool_id"), ev.str("name"), ev.str("summary"), command = ev.str("command"))
             val step = ActivityStep.Tool(call)
@@ -398,6 +403,11 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             "image" -> put(Item.Shown(key, ev.str("file"), ev.str("caption"), ev.optInt("w"), ev.optInt("h"), ev.str("from"), ev.str("worker")))
             // "file", not "id": the event log numbers every event with its own id.
             "file" -> put(Item.Sent(key, ev.fileRef(ev.str("file")), ev.str("caption"), t, ev.str("from"), ev.str("worker")))
+            "artifact" -> {
+                val aid = ev.str("artifact").ifEmpty { ev.str("url").substringAfterLast('/') }
+                val url = ev.str("url").ifEmpty { "/api/artifacts/$aid" }
+                put(Item.Artifact(key, ArtifactRef(aid, ev.str("title"), ev.str("kind"), ev.optLong("size"), url), t, ev.str("from"), ev.str("worker")))
+            }
             "approval" -> {
                 val aid = ev.str("aid")
                 approvals[aid] = put(Item.Approval(key, aid, ev.str("who"), ev.str("action"), ev.str("target"),
@@ -458,8 +468,8 @@ fun clock(t: Double): String =
 
 fun plural(n: Int, one: String, many: String) = if (n == 1) one else "$n $many"
 
-/** The built-in plugins' tools (mcp__browser__browser_tabs) read like seimei's own, as they were named before them. */
-private val PLUGIN_TOOL = Regex("^mcp__(desktop|browser|computer|music|queue)__")
+/** Map built-in plugin tool prefixes onto mcp__seimei__ for shared phrasing. */
+private val PLUGIN_TOOL = Regex("^mcp__(desktop|browser|computer|music|queue|watch)__")
 
 /** "ran 3 commands", "read a file": what a group of tool calls did. */
 fun phrase(tool: String, n: Int): String = phraseOf(PLUGIN_TOOL.replace(tool, "mcp__seimei__"), n)
@@ -474,13 +484,15 @@ private fun phraseOf(name: String, n: Int): String = when {
     name in setOf("Agent", "Task") -> "started ${plural(n, "a subagent", "subagents")}"
     name in setOf("TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet") -> "updated its steps"
     name == "ToolSearch" -> "loaded tools"
-    name == "AskUserQuestion" -> if (n == 1) "asked you a question" else "asked you $n questions"
+    name == "AskUserQuestion" || name == "mcp__seimei__ask" -> if (n == 1) "asked you a question" else "asked you $n questions"
     name == "mcp__seimei__workers" -> "checked the shikigami"
     name == "mcp__seimei__peek" -> if (n == 1) "looked in on a shikigami" else "looked in on shikigami $n times"
     name == "mcp__seimei__message" -> if (n == 1) "messaged a shikigami" else "sent $n shikigami messages"
     name == "mcp__seimei__stop" -> "stopped a shikigami"
+    name == "mcp__seimei__archive" -> if (n == 1) "archived a shikigami" else "archived $n shikigami"
     name == "mcp__seimei__show_image" -> if (n == 1) "showed you an image" else "showed you $n images"
     name == "mcp__seimei__send_file" -> if (n == 1) "sent you a file" else "sent you $n files"
+    name == "mcp__seimei__show_artifact" -> if (n == 1) "showed you an artifact" else "showed you $n artifacts"
     name == "mcp__seimei__browser_tabs" -> "looked at your tabs"
     name == "mcp__seimei__browser_read" -> if (n == 1) "read a page" else "read $n page parts"
     name == "mcp__seimei__browser_open" -> if (n == 1) "opened a tab" else "opened $n tabs"

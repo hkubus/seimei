@@ -6,6 +6,7 @@ import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, 
 import { openWorker, openThread, openDraft } from './agents.js';
 import { THR } from './threads.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
+import { artifactCard } from './artifact.js';
 import { renderTasks } from './tasks.js';
 import { sentDictated } from './mic.js';
 import { tintLoader } from './loader.js';
@@ -148,11 +149,12 @@ const ICONS = {
   Edit: 'M4 20h4L19 9l-4-4L4 16zM13 7l4 4',
   Search: 'M11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14zM16 16l4 4',
   Web: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18',
-  Tool: 'M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-2.4z',  Think: 'M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z',
+  Tool: 'M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-2.4z',
+  Think: 'M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z',
 };
 
-// The built-in plugins' tools (mcp__browser__browser_tabs) read like seimei's own, as they were named before them.
-const ours = name => name.replace(/^mcp__(desktop|browser|computer|music|queue)__/, 'mcp__seimei__');
+// Map built-in plugin tool prefixes onto mcp__seimei__ for shared phrasing.
+const ours = name => name.replace(/^mcp__(desktop|browser|computer|music|queue|watch)__/, 'mcp__seimei__');
 
 function phrase(name, n) {
   name = ours(name);
@@ -165,7 +167,7 @@ function phrase(name, n) {
   if (/^(Agent|Task)$/.test(name)) return `started ${plural(n, 'a subagent', 'subagents')}`;
   if (/^(TodoWrite|TaskCreate|TaskUpdate|TaskList|TaskGet)$/.test(name)) return 'updated its steps';
   if (name === 'ToolSearch') return 'loaded tools';
-  if (name === 'AskUserQuestion') return n === 1 ? 'asked you a question' : `asked you ${n} questions`;
+  if (name === 'AskUserQuestion' || name === 'mcp__seimei__ask') return n === 1 ? 'asked you a question' : `asked you ${n} questions`;
   if (name === 'mcp__seimei__workers') return 'checked the shikigami';
   if (name === 'mcp__seimei__peek') return n === 1 ? 'looked in on a shikigami' : `looked in on shikigami ${n} times`;
   if (name === 'mcp__seimei__message') return n === 1 ? 'messaged a shikigami' : `sent ${n} shikigami messages`;
@@ -173,6 +175,7 @@ function phrase(name, n) {
   if (name === 'mcp__seimei__archive') return n === 1 ? 'archived a shikigami' : `archived ${n} shikigami`;
   if (name === 'mcp__seimei__show_image') return n === 1 ? 'showed you an image' : `showed you ${n} images`;
   if (name === 'mcp__seimei__send_file') return n === 1 ? 'sent you a file' : `sent you ${n} files`;
+  if (name === 'mcp__seimei__show_artifact') return n === 1 ? 'showed you an artifact' : `showed you ${n} artifacts`;
   if (name === 'mcp__seimei__browser_tabs') return 'looked at your tabs';
   if (name === 'mcp__seimei__browser_read') return n === 1 ? 'read a page' : `read ${n} page parts`;
   if (name === 'mcp__seimei__browser_open') return n === 1 ? 'opened a tab' : `opened ${n} tabs`;
@@ -478,7 +481,7 @@ class Activity {
 
 // ---------- cards ----------
 
-export const loader = (cls = '', color = null) => {
+const loader = (cls = '', color = null) => {
   const l = el('span', `loader ${cls}`.trim());
   l.append(el('i'));
   if (color) tintLoader(l, color);
@@ -490,7 +493,6 @@ const ASK = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6
 const CHEV = 'M9.5 6l6 6-6 6';
 // The model as its product name ("opus" as "Opus"), then the effort
 const model = (ev) => [ev.model && humanModel(ev.model), ev.effort && humanEffort(ev.effort)].filter(Boolean).join(', ');
-const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 const oneSentence = (t) => (t || '').trim().split(/(?<=[.!?])\s/)[0].replace(/\.$/, '');
 
 // A chart or formula's kind and source, the same before and after it is drawn.
@@ -646,7 +648,7 @@ function workerCard(ev) {
   done.title = 'Mark done';
   done.setAttribute('aria-label', done.title);
   done.dataset.settle = ev.worker;
-  done.append(svg(ALLOW, 18));
+  done.append(svg(ICON.check, 18));
   head.append(badge, title, done);
   card.append(head);
   if (ev.text) {
@@ -753,8 +755,6 @@ const LOCK = 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1
 const PLAN = 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01';
 const PEN = 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4';
 const OUTCOME = { approved: 'Allowed', denied: 'Denied', restart: 'Canceled by a restart', cancelled: 'Canceled' };
-const ALLOW = 'M5 12.5l4.5 4.5L19 7.5';
-const ASKS = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1';
 const KEY = 'M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0 1 14.5 3.5zM16.5 7.5h.01';
 const EYE = 'M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z';
 const EYE_OFF = 'M3 3l18 18M10.6 10.6a2.5 2.5 0 0 0 2.8 2.8M9.9 5.2A10.4 10.4 0 0 1 12 5.5c6.5 0 10 6.5 10 6.5a17 17 0 0 1-3.3 4.3M6.2 6.8C3.6 8.6 2 12 2 12s3.5 6.5 10 6.5c1.5 0 2.9-.3 4.1-.9';
@@ -909,7 +909,7 @@ function secretCard(ev) {
   const foot = el('div', 'foot');
   const refuse = el('button', 'btn tonal sl morph', 'Refuse');
   const give = el('button', 'btn filled sl morph');
-  give.append(svg(ALLOW, 20), 'Give');
+  give.append(svg(ICON.check, 20), 'Give');
   refuse.type = give.type = 'button';
   give.disabled = true;
   foot.append(el('span', 'left'), refuse, give);
@@ -974,7 +974,7 @@ function approvalCard(ev) {
   const question = ev.action === 'question';
   const card = el('div', `wcard approval${perm ? ' perm' : ''}${ev.action === 'plan' ? ' plan' : ''}${question ? ' question' : ''}`);
   const badge = el('span', 'badge');
-  badge.append(svg(ev.action === 'plan' ? PLAN : question ? ASKS : LOCK, 18));
+  badge.append(svg(ev.action === 'plan' ? PLAN : question ? ASK : LOCK, 18));
   const head = el('div', 'head');
   const title = el('div', 'title');
   const actor = whoName(ev.who);
@@ -1034,7 +1034,7 @@ function approvalCard(ev) {
   const left = el('span', 'left');
   const deny = el('button', 'btn tonal sl morph', denyOpt?.label || 'Deny');
   const ok = el('button', 'btn filled sl morph');
-  ok.append(svg(ALLOW, 20), once?.label || 'Allow');
+  ok.append(svg(ICON.check, 20), once?.label || 'Allow');
   deny.type = ok.type = 'button';
   deny.addEventListener('click', () => answer('deny', 'deny', '', deny));
   ok.addEventListener('click', () => answer('approve', 'once', '', ok));
@@ -1240,6 +1240,12 @@ function sentFile(ev) {
   return fig;
 }
 
+function shownArtifact(ev) {
+  const fig = el('figure', 'shown artifact');
+  fig.append(...sharer(ev, 'showed you an artifact'), artifactCard(ev));
+  return fig;
+}
+
 function message(ev) {
   const node = el('div', `msg ${ev.type}`);
   if (ev.type === 'assistant') {
@@ -1314,8 +1320,6 @@ const inTraj = (ev) => ev.lane === 't';
 // Texts of the user's and seimei's messages by event id, for reply anchors and quotes.
 const said = new Map();
 const REPLY = 'M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11';
-const WAVE = 'M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4';
-const CHEVRON = 'M6 9l6 6 6-6';
 
 const ENDED = { done: 'finished', failed: 'failed', stopped: 'was stopped', interrupted: 'was interrupted' };
 
@@ -2127,7 +2131,7 @@ export class Renderer {
       || !!this.findReplacedEntry(ev.replaces)
     );
     const hidden = ev.type === 'tool_result'
-      || (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion'))
+      || (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion' || ev.name === 'mcp__seimei__ask'))
       || ((ev.type === 'update' || ev.type === 'reasoning') && !(ev.text || '').trim())
       || ev.type === 'voice_end' || ev.type === 'voice_summary'
       || (ev.type === 'worker' && (ev.event === 'replied' || ev.event === 'settled'));
@@ -2153,7 +2157,7 @@ export class Renderer {
       }
     }
     // The summoned card already says it.
-    if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion')) return;
+    if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion' || ev.name === 'mcp__seimei__ask')) return;
     if (ev.type === 'tool') {
       const tid = ev.turn_id ?? null;
       let act = tid != null ? this.liveActivities.get(tid) : (this.activity?.turnId === null ? this.activity : null);
@@ -2427,6 +2431,7 @@ export class Renderer {
     }
     else if (ev.type === 'image') this.put(shown(ev));
     else if (ev.type === 'file') this.put(sentFile(ev));
+    else if (ev.type === 'artifact') this.put(shownArtifact(ev));
     else if (ev.type === 'approval') {
       replyable(this.put(approvalCard(ev)), ev, `${whoName(ev.who)} wants to ${ev.target}`);
       this.card = { aid: ev.aid, done: outcomes.get(ev.aid)?.t ?? null };
@@ -2698,36 +2703,53 @@ export function onDelta(text, lane, streamKey = 'main', re = null) {
 const MAX_DOM = 600;
 const TRIM_TO = 450;
 
-function trimLiveDom() {
-  const big = thread.childElementCount > MAX_DOM ? thread : traj.childElementCount > MAX_DOM ? traj : null;
-  if (!big) return;
-  const kids = big.children;
+function trimLane(box) {
+  if (box.childElementCount <= MAX_DOM) return false;
+  const kids = box.children;
   let cutId = 0;
   for (let i = Math.max(0, kids.length - TRIM_TO); i < kids.length; i++) {
     const id = Number(kids[i].dataset.id);
     if (id > 0) { cutId = id; break; }
   }
-  if (!cutId) return;
+  if (!cutId) return false;
+  let removed = false;
+  let cur = box.firstElementChild;
+  while (cur) {
+    const next = cur.nextElementSibling;
+    const id = Number(cur.dataset.id);
+    if (id >= cutId) break;
+    const keep = cur.classList.contains('older') || cur.classList.contains('empty')
+      || cur.classList.contains('traj-empty') || cur.classList.contains('live')
+      || cur.classList.contains('asking')
+      || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
+    if (!keep) {
+      offscreenPing.removeNode(cur);
+      unobserveClips(cur);
+      unobserveCharts(cur);
+      cur.remove();
+      removed = true;
+    }
+    cur = next;
+  }
+  return removed;
+}
+
+function trimLiveDom() {
+  const trimmed = trimLane(thread) | trimLane(traj);
+  if (!trimmed) return;
+  // Clamp firstId to the oldest kept DOM element across both lanes so loadOlder never duplicates kept cards or messages.
+  let minId = Infinity;
   for (const box of [thread, traj]) {
-    let cur = box.firstElementChild;
-    while (cur) {
-      const next = cur.nextElementSibling;
+    for (let cur = box.firstElementChild; cur; cur = cur.nextElementSibling) {
       const id = Number(cur.dataset.id);
-      if (id >= cutId) break;
-      const keep = cur.classList.contains('older') || cur.classList.contains('empty')
-        || cur.classList.contains('traj-empty') || cur.classList.contains('live')
-        || cur.classList.contains('asking')
-        || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
-      if (!keep) {
-        offscreenPing.removeNode(cur);
-        cur.querySelectorAll('.rbody, .body').forEach((b) => clipWatch.unobserve(b));
-        cur.remove();
+      if (id > 0) {
+        if (id < minId) minId = id;
+        break;
       }
-      cur = next;
     }
   }
-  if (!firstId || cutId > firstId) firstId = cutId;
-  older.hidden = olderT.hidden = firstId <= 1;
+  if (Number.isFinite(minId) && (!firstId || minId > firstId)) firstId = minId;
+  older.hidden = olderT.hidden = !firstId || firstId <= 1;
 }
 
 // A logged event: draw it, keep the streaming replies last, and follow the bottom.
@@ -2755,7 +2777,7 @@ export function addEvent(ev) {
       trimLiveDom();
       toBottom();
     }
-    else if (!editedInPlace && /^(user|assistant|approval|worker|image)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
+    else if (!editedInPlace && /^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
       missed++;
       jumpState();
     }
@@ -2772,7 +2794,7 @@ export function addEvent(ev) {
 // The line the live region reads for an event: a card that arrives, a reply, a card that settles
 function spoken(ev) {
   if (ev.type === 'assistant') return `${brand()} replied`;
-  if (ev.type === 'approval') return `${ev.who === 'seimei' || !ev.who ? brand() : ev.who} wants to ${ev.target || ev.action}`;
+  if (ev.type === 'approval') return `${whoName(ev.who)} wants to ${ev.target || ev.action}`;
   if (ev.type === 'approval_done') return approvals.get(ev.aid)?.querySelector('.foot .left')?.textContent || '';
   if (ev.type === 'worker' && ev.event === 'asking') return `${ev.name} asks: ${oneSentence(ev.text || '')}`;
   if (ev.type === 'worker' && ev.event === 'done') return `${ev.name} finished`;

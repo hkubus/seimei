@@ -75,17 +75,15 @@ pub(crate) fn password_in(data: &Path) -> Option<String> {
 
 /// The window of the session with this pid; Err says why there is none.
 pub fn window(pid: i64) -> Result<Window, String> {
-    let raw = std::fs::read(format!("/proc/{pid}/environ")).map_err(|_| "The session is gone.".to_string())?;
-    let raw = String::from_utf8_lossy(&raw);
-    let env: HashMap<&str, &str> = raw.split('\0').filter_map(|x| x.split_once('=')).collect();
+    let env = crate::procfs::environ(pid).ok_or_else(|| "The session is gone.".to_string())?;
     let Some(id) = env.get("KITTY_WINDOW_ID") else {
         return Err("This session doesn't run in a kitty window".into());
     };
-    let (to, key) =
-        (env.get("KITTY_LISTEN_ON").copied().unwrap_or(""), env.get("KITTY_PUBLIC_KEY").copied().unwrap_or(""));
+    let to = env.get("KITTY_LISTEN_ON").map(String::as_str).unwrap_or("");
+    let key = env.get("KITTY_PUBLIC_KEY").map(String::as_str).unwrap_or("");
     match to.strip_prefix("unix:") {
         Some(sock) if !key.is_empty() && Path::new(sock).exists() => {
-            Ok(Window { to: to.into(), key: key.into(), id: (*id).into() })
+            Ok(Window { to: to.into(), key: key.into(), id: id.clone() })
         }
         _ => Err(REOPEN.into()),
     }
@@ -164,12 +162,11 @@ pub fn reachable(pid: i64) -> Option<String> {
 pub fn screen_of(pid: i64) -> i64 {
     let mut at = pid;
     for _ in 0..8 {
-        let env = std::fs::read(format!("/proc/{at}/environ")).unwrap_or_default();
-        if env.split(|b| *b == 0).any(|v| v.starts_with(b"KITTY_WINDOW_ID=")) {
+        if crate::procfs::env_var(at, "KITTY_WINDOW_ID").is_some() {
             return at;
         }
-        match crate::util::stat_field(at, 1).and_then(|p| p.parse::<i64>().ok()) {
-            Some(up) if up > 1 => at = up,
+        match crate::procfs::stat(at) {
+            Some(s) if s.ppid > 1 => at = s.ppid,
             _ => break,
         }
     }
@@ -409,9 +406,8 @@ pub fn visible(text: &str, question: &str, n: i64, label: &str) -> bool {
     block.contains(&q) && option.is_match(&block)
 }
 
-/// Type the text, then press the keys that submit it.
-/// Typed, not pasted: the agent hands a long paste to the model as pasted content, which reads as maybe not the user's own words.
-/// Line breaks go in as shift+Enter.
+/// Type the text (sending line breaks as shift+Enter) and press the submit keys.
+/// Typed rather than pasted so the agent treats it as the user's own input.
 async fn type_text(w: &Window, text: &str, submit: &[&str]) -> Result<(), String> {
     let lines: Vec<&str> = text.split('\n').collect();
     for (i, line) in lines.iter().enumerate() {

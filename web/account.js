@@ -1,9 +1,10 @@
 // Settings: fingerprint login, the phone app and its pairing, this browser's notifications, the theme, the activity log, the secrets, the data export, and logging out.
 import { deviceName, register, supported } from './passkey.js';
-import { $, S, brand, whoName, el, svg, clock, dayLabel, when, post, getJSON, toLogin, snack, ask, ICON } from './util.js';
+import { $, S, brand, whoName, el, svg, clock, dayKey, dayLabel, when, post, getJSON, toLogin, snack, ask, ICON } from './util.js';
 import { main, toBottom } from './chat.js';
 import { sheet, sheetOpen, showSheet } from './sheet.js';
 import { openThemes } from './themepick.js';
+import { openServerConfig } from './config.js';
 
 const card = $('fp-card');
 // Who is logged in (api/auth/me): without a login (a local server) there is nothing to pair or log out of.
@@ -32,6 +33,7 @@ const ICONS = {
   phone: 'M9 3h6a2.5 2.5 0 0 1 2.5 2.5v13A2.5 2.5 0 0 1 15 21H9a2.5 2.5 0 0 1-2.5-2.5v-13A2.5 2.5 0 0 1 9 3zM11 17.5h2',
   notify: 'M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16zM10 20.5a2 2 0 0 0 4 0',
   theme: 'M12 21a9 9 0 1 1 0-18c4.97 0 9 3.58 9 8 0 2.76-2.24 4-4.5 4H15a2 2 0 0 0-1.5 3.3A1.6 1.6 0 0 1 12 21zM7.5 11.5v.01M10 7.5v.01M14.5 7.5v.01M17 11v.01',
+  server: 'M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6zM4 15a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-3zM8 7.5h.01M8 16.5h.01',
   audit: 'M12 3 4.5 6v5.5c0 4.4 3.1 8.2 7.5 9.5 4.4-1.3 7.5-5.1 7.5-9.5V6L12 3zM9 12h6M9 15.5h4',
   export: 'M12 4v11M7 10.5l5 5 5-5M5 19.5h14',
   secrets: 'M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0 1 14.5 3.5zM16.5 7.5h.01',
@@ -39,7 +41,7 @@ const ICONS = {
 };
 
 // The Settings page: M3E segmented lists with trailing chevrons for sheet openers and a separate logout row.
-export function renderSettings() {
+function renderSettings() {
   const row = (icon, label, run, { chev = false, danger = false } = {}) => {
     const b = el('button', `mopt sl${danger ? ' danger' : ''}`);
     b.type = 'button';
@@ -61,7 +63,10 @@ export function renderSettings() {
     return sec;
   };
   const auth = !!me?.auth;
-  const general = [row('theme', 'Theme', openThemes, { chev: true })];
+  const general = [
+    row('theme', 'Theme', openThemes, { chev: true }),
+    row('server', 'Server config', openServerConfig, { chev: true }),
+  ];
   if (auth) general.push(row('phone', 'Phone app', openPhones, { chev: true }));
   if (auth && canPush()) general.push(row('notify', 'Notifications', openNotifications, { chev: true }));
   general.push(row('audit', 'Activity log', openAudit, { chev: true }));
@@ -177,7 +182,7 @@ async function openAudit() {
   const list = el('div', 'alist');
   let day = null;
   for (const c of r.calls) {
-    const d = new Date(c.t * 1000).toDateString();
+    const d = dayKey(c.t);
     if (d !== day) {
       day = d;
       list.append(el('div', 'aday', dayLabel(c.t)));

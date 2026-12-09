@@ -70,6 +70,7 @@ pub(crate) fn app_full(
         asr,
         voice,
         memory: seimei_core::memory::Config::default(),
+        theme: Default::default(),
     })
     .unwrap()
 }

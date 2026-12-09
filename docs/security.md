@@ -4,7 +4,7 @@ Only a logged-in browser, a paired phone or a paired desktop app reaches seimei,
 
 ## Who can reach seimei
 
-seimei listens on 127.0.0.1 only, and serves only the Host names of its configured origin and localhost. Every route needs a session, except the login routes, the first-run check, the push stream, the page's service worker and webhook deliveries.
+seimei listens on 127.0.0.1 only, and serves only the Host names of its configured origin and localhost. Every route needs a session, except the login routes, `/api/hello` (first-run status, `[server] name` and `[theme]`), the push stream, `/sw.js` and webhook deliveries.
 
 The service worker is `/sw.js`, and it holds no data. There are three kinds of session:
 
@@ -92,17 +92,17 @@ A plugin that reaches a service, such as homeassistant, proxmox, pbs or uptimeku
 An agent that needs a token, password or key asks with the `secret` tool. The user types or pastes it on a card, and it goes to a file. The value never passes through the chat or the model.
 
 - The card has a password field, or a text box for a value of many lines such as a key. The user gives it, refuses it, or lets it expire after 10 minutes. It shows in every permission mode.
-- The page marks the field as a new password, with the opt-outs of the common password managers, so the browser does not fill the seimei login into it. Firefox still shows its key icon in the address bar once a value is typed, offering to store it as the seimei login: leave it. While a secret card waits, the app keeps its screen out of screenshots, screen sharing and the recents list.
+- The page marks the field as a new password with password-manager opt-outs, so the browser does not autofill the seimei login. Firefox still shows its key icon in the address bar once a value is typed, offering to store it as the seimei login: leave it. While a secret card waits, the app keeps its screen out of screenshots, screen sharing and the recents list.
 - Only the dispatcher has the tool, on every harness. A shikigami asks seimei with ask, and seimei asks the user. Only one card per name is open at a time.
 - The value goes in a POST of its own to `/api/approvals/<id>/secret`. That needs a login, and seimei's own page or the app. A request from another `Origin`, or whose `Sec-Fetch-Site` is not `same-origin` or `none`, gets a 403. The card must still be open: an unknown, answered or expired card gets a 409. Approve alone does not answer a secret card. The value is never in an event, the events stream or the server log.
 - A notification, on the phone, on the lock screen or on the watch, says only "seimei asks for a secret" and the label. It has no buttons, and the voice partner never reads a value aloud.
-- seimei saves it in `secrets/<name>` in its data folder, mode 600, in a folder of mode 700. A name is 1 to 40 of `a-z`, `0-9`, `_` and `-`, so it cannot leave the folder. seimei refuses to write over a symlink, a hard link or anything that is not a plain file, both when asked and when the value comes.
+- seimei saves it in `secrets/<name>` in its data folder, mode 600, in a folder of mode 700. A name is 1 to 40 of `a-z`, `0-9`, `_` and `-`, so it cannot leave the folder. seimei refuses to write over a symlink, hard link or non-plain file, both when asked and on submit.
 - A one-line value loses a trailing line break, and keeps its spaces. A value of many lines has CRLF made LF and ends in exactly one line break. An empty value, a NUL, a line break in a one-line value or more than 16 KB is refused, and the card stays open.
 - The same name replaces the value given before, and the card says so. If the file cannot be written after the user gave the value, the chat says so and the agent is told.
-- The agent gets the file's path, never the value. The advice with it: let the program read the file itself, through a plugin's `*_file` setting, stdin or an option such as `--password-stdin`, or else pass it in an environment variable (`TOKEN="$(cat '<path>')" cmd`). Never put it in a command's arguments, where `ps` shows it to every local user, and never print it. The chat records only "Secret X saved, given from <device>". The audit log has the name, the label and the reason.
+- The agent gets the file's path, never the value. The advice with it: let the program read the file via `*_file`, stdin or `--password-stdin`, or pass it in an env var (`TOKEN="$(cat '<path>')" cmd`). Never put it in a command's arguments, where `ps` shows it to every local user, and never print it. The chat records only "Secret X saved, given from <device>". The audit log has the name, the label and the reason.
 - Settings lists each secret by name, label, time and device, with Delete. Nothing shows a value. Delete removes the file, but a plugin that read it at start keeps the value until seimei restarts, and nothing is revoked at the service. `secrets.json` in the data folder keeps those records, without the values.
 
-The limit: this keeps a secret out of the chat, the logs and the model's context, not out of the agents' reach. The agents run as the user, so a Bash command can still `cat` the file and print it. Claude Code's file tools are stopped by the denied paths, and in Ask mode a Claude Code command that reads it gets a card first, but in the other modes it runs. An ACP agent's or Codex's own permissions decide, so a dispatcher on one of them can read the file with its own file tool, with no card in any mode. If the user pastes a secret into the chat anyway, the dispatcher's prompt has it say that the secret is now in the chat history, offer the card instead, and suggest rotating it.
+The limit: this keeps a secret out of the chat, the logs and the model's context, not out of the agents' reach. The agents run as the user, so a Bash command can still `cat` the file and print it. Claude Code's file tools are stopped by denied paths. In Ask mode a Claude Code command reading it gets a card, but in other modes it runs. An ACP agent's or Codex's own permissions decide. A dispatcher on one of them can read the file with its own file tool, without a card. If the user pastes a secret into chat anyway, the dispatcher warns that it is now in history. It offers the secret card instead and suggests rotating the secret.
 
 ### Other computers
 
@@ -184,3 +184,11 @@ When a plugin's watch trigger fires, such as `uptimekuma_down` or `ha_state`, th
 A command_exits or time check command runs as the user at nice 19 once the user approves its card, see [Cards of seimei's own tools](#cards-of-seimeis-own-tools).
 
 A webhook delivery is untrusted as a whole, from its headers to its body: see [Webhooks](#webhooks).
+
+### Interactive artifacts
+
+HTML and SVG artifacts from `show_artifact` are untrusted content stored at `artifacts/` in mode 600, capped at 2 MB. They render only when opened in a modal viewer, never inline in the chat stream.
+
+- `/api/artifacts/<id>` requires a session and sends `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;` with `X-Content-Type-Options: nosniff`.
+- The web viewer mounts one opaque-origin `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">` and tears it down on close or when the tab goes hidden.
+- The Android viewer fetches the text through the API and loads it into one ephemeral WebView with a `null` origin. File and storage access stay off, JavaScript stays off for SVG, network requests are blocked, and dismiss or `ON_STOP` destroys it.

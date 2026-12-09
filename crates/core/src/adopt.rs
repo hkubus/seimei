@@ -12,10 +12,11 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use crate::approvals::Approvals;
+use crate::procfs::{self, alive, children, cmdline_text as cmdline, comm, kill_pid as kill};
 use crate::sessions;
 use crate::terminal;
 use crate::transcripts::brief;
-use crate::util::{as_text, chars, children, now, read_json, save_json, stat_field};
+use crate::util::{as_text, chars, now, read_json, save_json};
 use crate::workers::{Adoption, Agent, Pool, Worker, harness};
 
 const SHELLS: [&str; 5] = ["bash", "zsh", "fish", "sh", "dash"];
@@ -26,24 +27,6 @@ const SETTLE: u32 = 60;
 /// The registry's status "shell": its turn is over but a background shell still runs, which the harness shows as working.
 /// Adopting at idle waits on it too; past this, seimei hears what holds it.
 const SHELL_NOTE: f64 = 600.0;
-
-fn comm(pid: i64) -> String {
-    std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim().to_string()).unwrap_or_default()
-}
-
-fn cmdline(pid: i64) -> String {
-    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    String::from_utf8_lossy(&raw).replace('\0', " ").trim().to_string()
-}
-
-fn ppid(pid: i64) -> i64 {
-    stat_field(pid, 1).and_then(|p| p.parse().ok()).unwrap_or(0)
-}
-
-/// Running: a zombie has ended, it only waits for its parent to read its exit.
-fn alive(pid: i64) -> bool {
-    stat_field(pid, 0).is_some_and(|s| s != "Z")
-}
 
 /// The background jobs a session runs (its Bash calls and what they started), language servers left out.
 pub fn jobs(pid: i64) -> Vec<String> {
@@ -80,28 +63,20 @@ async fn ends(pid: i64, tries: u32) -> bool {
     false
 }
 
-fn kill(pid: i64, sig: i32) {
-    // SAFETY: kill only sends a signal.
-    unsafe {
-        libc::kill(pid as i32, sig);
-    }
-}
-
 /// SIGTERM, then SIGKILL after 5 s, the processes of kids still running (the same command line: pids get reused).
 async fn end_left(kids: &[(i64, String)]) {
-    let mut left: Vec<i64> = kids.iter().filter(|(p, c)| alive(*p) && cmdline(*p) == *c).map(|(p, _)| *p).collect();
-    for sig in [libc::SIGTERM, libc::SIGKILL] {
-        for p in &left {
-            kill(*p, sig);
-        }
-        for _ in 0..10 {
-            left.retain(|p| alive(*p));
-            if left.is_empty() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+    let left: Vec<(i64, u64)> = kids
+        .iter()
+        .filter(|(p, c)| alive(*p) && cmdline(*p) == *c)
+        .filter_map(|(p, _)| procfs::stat(*p).map(|s| (*p, s.start)))
+        .collect();
+    if left.is_empty() {
+        return;
     }
+    let _ = tokio::task::spawn_blocking(move || {
+        procfs::terminate_tree(&left, Vec::new, Duration::from_secs(5), Duration::from_secs(5));
+    })
+    .await;
 }
 
 fn find<'a>(rows: &'a [Value], key: &str) -> Option<&'a Value> {
@@ -124,7 +99,7 @@ fn holder(s: &Value) -> i64 {
 
 /// The app a session runs in, as the card and the report name it.
 fn app(s: &Value) -> &'static str {
-    sessions::source_for_kind(s["kind"].as_str().unwrap_or("")).map_or("Claude Code", |src| src.app())
+    sessions::source_for_kind(s["kind"].as_str().unwrap_or("")).map_or(harness::NAME, |src| src.app())
 }
 
 /// The model a session gets on an ACP agent: the one asked for, else its own when the agent has it, else the agent's default.
@@ -298,8 +273,9 @@ impl Adopter {
         let moment = if when == "now" { "Now, interrupting it if it works" } else { "When it next goes idle" };
         let ends = if bg {
             format!(
-                "its background job ({}) is stopped with claude stop, which keeps the conversation,",
-                as_text(&s["job"])
+                "its background job ({}) is stopped with {}, which keeps the conversation,",
+                as_text(&s["job"]),
+                harness::STOP_CMD
             )
         } else {
             format!("its {} (pid {proc}) ends", app(&s))
@@ -451,7 +427,7 @@ impl Adopter {
         let on = self.pool.adopt_harness(&as_text(&s["kind"]))?;
         let bg = harness::background(s);
         let win = if bg { None } else { terminal::window(proc).ok() };
-        let shell = if bg { 0 } else { ppid(proc) };
+        let shell = if bg { 0 } else { procfs::stat(proc).map_or(0, |s| s.ppid) };
         let shell = if SHELLS.contains(&comm(shell).as_str()) { shell } else { 0 };
         let a = adoption(s, wish, on.as_ref()).await?;
         let interrupted = interrupt && !idle(s) && self.interrupt(pid, proc, bg, &win).await?;
@@ -556,7 +532,7 @@ async fn adoption(s: &Value, wish: &Wish, on: Option<&(String, Agent)>) -> Resul
     let own = s["model"].as_str().filter(|m| !m.is_empty());
     let model = match (on, wish.model.as_str(), own) {
         (Some((h, a)), m, own) => acp_model(h, a, m, own.unwrap_or(""))?,
-        (None, "", Some(m)) => format!("claude-{m}"),
+        (None, "", Some(m)) => harness::model_name(m),
         (None, "", None) => crate::plan::get().work.clone(),
         (None, m, _) => m.into(),
     };
@@ -620,7 +596,11 @@ async fn close_window(win: &Option<terminal::Window>, shell: i64, bg: bool, clos
 
 /// The shikigami's first message: where it came from and what ended on the way.
 fn first_message(name: &str, bg: bool, interrupted: bool, died: &[String]) -> String {
-    let place = if bg { "in the background under Claude Code's daemon" } else { "in a terminal on the server" };
+    let place = if bg {
+        format!("in the background under {}", harness::DAEMON_NAME)
+    } else {
+        "in a terminal on the server".into()
+    };
     let mut first = format!(
         "seimei adopted you: you were the user's own session \"{name}\" {place}, and now you go on in the \
          background as a shikigami. "
@@ -642,10 +622,10 @@ async fn end(s: &Value, pid: i64, bg: bool) -> Result<(), String> {
         let j = job.clone();
         let err = tokio::task::spawn_blocking(move || harness::stop_job(&j)).await.map_err(|e| e.to_string())?;
         if !err.is_empty() {
-            return Err(format!("claude stop {job} failed: {err}"));
+            return Err(format!("{} {job} failed: {err}", harness::STOP_CMD));
         }
         if !ends(pid, 60).await {
-            return Err(format!("claude stop {job} returned but pid {pid} still runs; nothing adopted"));
+            return Err(format!("{} {job} returned but pid {pid} still runs; nothing adopted", harness::STOP_CMD));
         }
     } else {
         kill(pid, libc::SIGTERM);

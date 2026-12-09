@@ -49,6 +49,7 @@ async fn start_app(
             asr: None,
             voice: seimei_core::voice::Config::from_toml(None),
             memory: seimei_core::memory::Config::default(),
+            theme: Default::default(),
         })
         .unwrap(),
     );

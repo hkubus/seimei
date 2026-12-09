@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -99,9 +98,6 @@ import java.time.LocalDate
 private const val RECENT_THREADS = 3
 private const val RECENT_AGENTS = 4
 private const val RECENT_WATCHES = 3
-
-/** Whether the menu icon has news: a thread or an agent needs attention, or seimei has unread messages out of view. */
-fun drawerNews(vm: Seimei): Boolean = drawerNewsCount(vm) > 0
 
 /** Total waiting items shown on the menu badge: unread threads, agents waiting on the user, and unread chat messages. */
 fun drawerNewsCount(vm: Seimei): Int =
@@ -380,7 +376,7 @@ private fun Empty(title: String, line: String) {
 private sealed interface FileRow {
     data class Day(val label: String, val key: String) : FileRow
     data class Pics(val names: List<String>, val key: String) : FileRow
-    data class Doc(val item: org.json.JSONObject, val key: String) : FileRow
+    data class Doc(val item: JSONObject, val key: String) : FileRow
 }
 
 @Composable
@@ -398,8 +394,8 @@ fun FilesTab(vm: Seimei) {
                 images.chunked(3).forEachIndexed { idx, row ->
                     add(FileRow.Pics(row.map { it.str("file") }, "pics:$dayKey:$idx"))
                 }
-                for (f in files) {
-                    add(FileRow.Doc(f, "doc:${f.str("file")}:${f.optDouble("t")}"))
+                files.forEachIndexed { idx, f ->
+                    add(FileRow.Doc(f, "doc:$dayKey:$idx:${f.str("file")}:${f.optDouble("t")}"))
                 }
             }
         }
@@ -457,6 +453,8 @@ fun SettingsTab(vm: Seimei) {
     if (notifications) NotificationsSheet(vm) { notifications = false }
     var secrets by remember { mutableStateOf(false) }
     if (secrets) SecretsSheet(vm) { secrets = false }
+    var serverConfig by remember { mutableStateOf(false) }
+    if (serverConfig) ServerConfigSheet(vm) { serverConfig = false }
     val x = LocalTokens.current
     val cs = MaterialTheme.colorScheme
     val rows = buildList<Triple<String, ImageVector, () -> Unit>> {
@@ -464,6 +462,7 @@ fun SettingsTab(vm: Seimei) {
         add(Triple(if (r != null) "Update to ${r.version}" else "About ${vm.brand}", Icons.info) { vm.about = true; vm.checkUpdate() })
         if (Delivery.available) add(Triple("Notifications", Icons.bell) { vm.pushTest = null; notifications = true })
         add(Triple("Theme", Icons.palette) { themes = true })
+        add(Triple("Server config", Icons.server) { serverConfig = true })
         add(Triple("Activity log", Icons.shield) { audit = true })
         add(Triple("Secrets", Icons.key) { secrets = true })
         add(Triple(if (vm.exporting) "Exporting data" else "Export data", Icons.download) { vm.exportData() })

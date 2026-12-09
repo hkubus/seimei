@@ -21,7 +21,6 @@ class Vad(private val c: Phrases.Cut) {
     private val powers = DoubleArray(5)
     private var powerCount = 0
     private var powerPos = 0
-    private var powerSum = 0.0
     private val histCap = max(1, 10000 / c.frameMs)
     private val ring = ShortArray(histCap)
     private val bins = IntArray(HIST_BINS)
@@ -33,14 +32,11 @@ class Vad(private val c: Phrases.Cut) {
         val db = frameDb(f)
         if (n * c.frameMs <= c.warmupMs) return false
         val p = 10.0.pow(db / 10)
-        if (powerCount < 5) {
-            powers[powerCount++] = p
-            powerSum += p
-        } else {
-            powerSum += p - powers[powerPos]
-            powers[powerPos] = p
-            powerPos = (powerPos + 1) % 5
-        }
+        powers[powerPos] = p
+        powerPos = (powerPos + 1) % 5
+        if (powerCount < 5) powerCount++
+        var powerSum = 0.0
+        for (i in 0 until powerCount) powerSum += powers[i]
         val level = 10 * log10(max(powerSum / powerCount, 1e-12))
         // Digital silence (a muted mic) says nothing about the room.
         if (db > -85) {
@@ -79,7 +75,7 @@ class Vad(private val c: Phrases.Cut) {
 }
 
 /**
- * Cuts dictation into phrases at pauses (docs/asr.md), as web/phrases.js and the laptop's dictate tool do, so each phrase is transcribed while the next is spoken.
+ * Cuts dictation into phrases at pauses (docs/asr.md), as web/phrases.js does, so each phrase is transcribed while the next is spoken.
  * push() takes 20 ms frames; send(seq, frames) gets each phrase, and cancel(seq) drops an early send when speech goes on.
  * cancel returns false when that phrase's text is in the draft already: what follows is then a phrase of its own.
  */

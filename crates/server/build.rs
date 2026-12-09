@@ -32,8 +32,8 @@ fn main() {
     let mut out = String::from("pub static WEB: &[(&str, &[u8], bool)] = &[\n");
     for (idx, p) in files.iter().enumerate() {
         let name = p.strip_prefix(&web).unwrap().to_string_lossy().replace('\\', "/");
-        // Keep the tiny branded templates uncompressed so startup does not decompress them.
-        let keep_raw = matches!(name.as_str(), "index.html" | "login.html" | "manifest.webmanifest" | "sw.js");
+        // Keep HTML templates uncompressed so startup can rewrite asset URLs without decompressing them.
+        let keep_raw = matches!(name.as_str(), "index.html" | "login.html");
         if !keep_raw && is_compressible(&name) {
             let raw = std::fs::read(p).expect("read web asset");
             if raw.len() >= 256 {

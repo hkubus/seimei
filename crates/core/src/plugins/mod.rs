@@ -208,38 +208,19 @@ struct Grant {
 #[derive(Clone)]
 struct Root {
     pid: u32,
-    start: Option<String>,
+    start: Option<u64>,
 }
 
 impl Root {
     fn of(pid: u32) -> Root {
-        Root { pid, start: start_time(pid) }
+        Root { pid, start: crate::procfs::stat(pid.into()).map(|s| s.start) }
     }
 
     /// Whether pid is this process, still running, or runs under it.
     fn holds(&self, pid: u32) -> bool {
-        self.start.is_some() && start_time(self.pid) == self.start && descends(pid, self.pid)
+        self.start.is_some_and(|s| crate::procfs::alive_with_start(self.pid.into(), s))
+            && crate::procfs::descends_from(pid.into(), self.pid.into())
     }
-}
-
-/// A process's start time, field 22 of /proc/<pid>/stat.
-fn start_time(pid: u32) -> Option<String> {
-    crate::util::stat_field(pid.into(), 19)
-}
-
-/// Whether pid is root or runs under it.
-fn descends(pid: u32, root: u32) -> bool {
-    let mut p = pid;
-    for _ in 0..64 {
-        if p == root {
-            return true;
-        }
-        match crate::util::stat_field(p.into(), 1).and_then(|v| v.parse().ok()) {
-            Some(parent) if parent > 1 => p = parent,
-            _ => return false,
-        }
-    }
-    false
 }
 
 /// A built-in's tools inside seimei, for the session a token names: its cards go to the user.
@@ -913,7 +894,7 @@ pub trait Session: Send + Sync {
     fn card(&self, what: Value) -> Fut<'_, Result<String, String>>;
 }
 
-/// An integer argument, as Python's int() reads it.
+/// Parse an integer from a JSON number or trimmed integer string.
 pub fn int(v: &Value) -> Result<i64, String> {
     match v {
         Value::Number(n) => n.as_i64().or(n.as_f64().map(|f| f as i64)).ok_or(format!("not an integer: {n}")),
@@ -922,14 +903,112 @@ pub fn int(v: &Value) -> Result<i64, String> {
     }
 }
 
-/// Whitespace as Python's isspace() sees it: Unicode's, plus the four ASCII separators \x1c to \x1f.
+/// Unicode whitespace plus the four ASCII file/group/record/unit separators (\x1c to \x1f).
 pub fn space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-/// s without whitespace at either end, as Python's strip() leaves it.
+/// Trim Unicode whitespace and ASCII separators from both ends of `s`.
 pub fn strip(s: &str) -> &str {
     s.trim_matches(space)
+}
+
+/// Shared MCP tool-argument parsing, reply formatting, and blocking dispatch for built-in plugins.
+pub mod args {
+    use serde_json::Value;
+
+    use crate::tools::text;
+    use crate::util::as_text;
+
+    /// Required JSON argument `k`, or `"<k> is missing"`.
+    pub fn req<'a>(a: &'a Value, k: &str) -> Result<&'a Value, String> {
+        a.get(k).ok_or_else(|| format!("{k} is missing"))
+    }
+
+    /// Required string argument `k` (coerced with `as_text`).
+    pub fn req_str(a: &Value, k: &str) -> Result<String, String> {
+        req(a, k).map(as_text)
+    }
+
+    /// Optional non-empty string argument `k`.
+    pub fn opt_str(a: &Value, k: &str) -> Option<String> {
+        a.get(k).filter(|v| !v.is_null()).map(as_text).filter(|s| !s.is_empty())
+    }
+
+    /// Required integer argument `k` (accepts numbers and trimmed integer strings).
+    pub fn req_i64(a: &Value, k: &str) -> Result<i64, String> {
+        super::int(req(a, k)?)
+    }
+
+    /// Optional integer argument `k` (None when absent or null).
+    pub fn opt_i64(a: &Value, k: &str) -> Result<Option<i64>, String> {
+        match a.get(k) {
+            Some(v) if !v.is_null() => super::int(v).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Required finite float argument `k` (accepts numbers and trimmed float strings).
+    pub fn req_f64(a: &Value, k: &str) -> Result<f64, String> {
+        let n = match req(a, k)? {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => super::strip(s).parse().ok(),
+            _ => None,
+        };
+        n.ok_or_else(|| format!("{k} must be a number"))
+    }
+
+    /// Optional float argument `k`.
+    pub fn opt_f64(a: &Value, k: &str) -> Option<f64> {
+        a.get(k).and_then(Value::as_f64)
+    }
+
+    /// Wrap a `Result<String, String>` as an MCP text reply.
+    pub fn mcp_result(r: Result<String, String>) -> Value {
+        match r {
+            Ok(t) => text(&t, false),
+            Err(e) => text(&e, true),
+        }
+    }
+
+    /// Wrap a `Result<Value, String>` as an MCP reply, turning `Err` into an error text reply.
+    pub fn mcp_value(r: Result<Value, String>) -> Value {
+        r.unwrap_or_else(|e| text(&e, true))
+    }
+
+    /// Run a blocking plugin task off the async runtime.
+    pub async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        tokio::task::spawn_blocking(f).await.expect("a plugin blocking task")
+    }
+}
+
+/// Defines a built-in plugin's `pub const PLUGIN: Factory` with standard `plugin.toml`, `prompt.md`, and `tools.json` includes.
+#[macro_export]
+macro_rules! builtin_factory {
+    (
+        name: $name:expr,
+        what: $what:expr,
+        needs: $needs:expr,
+        found: $found:expr,
+        hosted: $hosted:expr,
+        $(prompt: $prompt:expr,)?
+        $(spec: $spec:expr,)?
+        make: $make:expr $(,)?
+    ) => {
+        pub const PLUGIN: $crate::plugins::Factory = $crate::plugins::Factory {
+            name: $name,
+            what: $what,
+            needs: $needs,
+            found: $found,
+            manifest: include_str!("../plugin.toml"),
+            prompt: $crate::builtin_factory!(@or $($prompt)? ; include_str!("../prompt.md")),
+            spec: $crate::builtin_factory!(@or $($spec)? ; include_str!("../tools.json")),
+            hosted: $hosted,
+            make: $make,
+        };
+    };
+    (@or $v:expr ; $def:expr) => { $v };
+    (@or ; $def:expr) => { $def };
 }
 
 /// Screenshots shot_file keeps.
@@ -1178,7 +1257,7 @@ mod tests {
         let me = std::process::id();
         assert!(Root::of(me).holds(me));
         // The same pid, started at another time: a process that got the pid again.
-        let reused = Root { pid: me, start: Some("1".into()) };
+        let reused = Root { pid: me, start: Some(1) };
         assert!(!reused.holds(me));
         assert!(!Root::of(u32::MAX).holds(me));
     }

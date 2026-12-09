@@ -69,6 +69,9 @@ export const S = {
   // Voice mode is on in the server, and a call runs (voice.js).
   voice: false,
   onCall: false,
+  harnesses: {},
+  defaultHarness: '',
+  threadHarness: '',
 };
 
 // Set by app.js: redraw the header and the drawer after state changes.
@@ -97,6 +100,17 @@ export function el(tag, cls, text) {
   if (cls) e.className = cls;
   if (text != null) e.textContent = text;
   return e;
+}
+
+// Reconcile a container's children in place without detaching already-mounted nodes.
+export function syncChildren(parent, next) {
+  const keep = new Set(next);
+  for (const child of [...parent.children]) {
+    if (!keep.has(child)) child.remove();
+  }
+  for (let i = 0; i < next.length; i++) {
+    if (parent.children[i] !== next[i]) parent.insertBefore(next[i], parent.children[i] || null);
+  }
 }
 
 export function svg(path, size = 16) {
@@ -141,7 +155,7 @@ const DAY_SHORT_FMT = new Intl.DateTimeFormat(undefined, { day: 'numeric', month
 export const clock = (t) => CLOCK_FMT.format(new Date(t * 1000));
 export const dayKey = (t) => new Date(t * 1000).toDateString();
 export const home = (p) => (p || '').replace(/^\/home\/[^/]+/, '~');
-// A shikigami's identity: an M3 Expressive shape (m3x.css), the same for a name everywhere, and a phase so working tiles don't morph in step.
+// A shikigami's identity: an M3 Expressive shape (style.css), the same for a name everywhere, and a phase so working tiles don't morph in step.
 // The order and the salt keep each name on its shape.
 const SHAPES = ['cookie4', 'cookie12', 'cookie6', 'sunny', 'cookie9', 'flower', 'clover8', 'clover4', 'puffy-diamond', 'gem', 'pentagon'];
 function nameHash(name) {
@@ -198,9 +212,92 @@ export function duration(sec) {
 
 export const fmtPct = (u) => `${Number(Math.max(0, Number(u || 0) * 100).toFixed(2))}%`;
 
+export const DEFAULT_MODELS = ['opus', 'sonnet', 'haiku'];
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const EFFORT_LABELS = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', default: 'Default' };
 export const humanEffort = (v) => EFFORT_LABELS[v] || (v ? v.charAt(0).toUpperCase() + v.slice(1) : 'Default');
 export const humanModel = (v) => (v ? v.charAt(0).toUpperCase() + v.slice(1) : 'Default');
+
+function parseHarnesses(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (!v || typeof v !== 'object') continue;
+    const models = Array.isArray(v.models) ? v.models.filter((m) => typeof m === 'string' && m) : null;
+    const hasEfforts = Array.isArray(v.efforts);
+    const effort = hasEfforts ? v.efforts.length > 0
+      : typeof v.effort === 'boolean' ? v.effort
+      : typeof v.supports_effort === 'boolean' ? v.supports_effort
+      : true;
+    const efforts = hasEfforts ? v.efforts.filter((e) => typeof e === 'string' && e) : (effort ? EFFORTS : []);
+    out[k] = { models, effort, efforts };
+  }
+  return out;
+}
+
+export function setHello(data) {
+  if (!data || typeof data !== 'object') return;
+  const h = data.harnesses;
+  if (h && typeof h === 'object') {
+    const list = h.list && typeof h.list === 'object' ? h.list : h;
+    S.harnesses = parseHarnesses(list);
+    if (typeof h.default === 'string') S.defaultHarness = h.default;
+    if (typeof h.thread === 'string') S.threadHarness = h.thread;
+  }
+  if (typeof data.default_harness === 'string') S.defaultHarness = data.default_harness;
+  else if (!S.defaultHarness && typeof data.harness === 'string') S.defaultHarness = data.harness;
+  if (Array.isArray(data.models) && !Object.keys(S.harnesses).length) {
+    const models = data.models.filter((m) => typeof m === 'string' && m);
+    if (models.length) S.harnesses = { default: { models, effort: true, efforts: EFFORTS } };
+  }
+}
+
+function lookupHarness(map, raw) {
+  if (!raw) return null;
+  const short = raw.replace(/^acp:/, '');
+  for (const k of [raw, short, `acp:${short}`]) {
+    if (k && map[k]) return map[k];
+  }
+  return null;
+}
+
+function harnessEntry(r, kind) {
+  const map = S.harnesses || {};
+  const keys = Object.keys(map);
+  if (!keys.length) return null;
+  const explicit = (r?.harness || (typeof r?.model === 'string' && r.model.startsWith('acp:') ? r.model : '')).trim();
+  const byExplicit = lookupHarness(map, explicit);
+  if (byExplicit) return byExplicit;
+  if (r?.model) {
+    for (const v of Object.values(map)) {
+      if (v.models?.includes(r.model)) return v;
+    }
+  }
+  const fallback = ((kind === 'thread' ? S.threadHarness : '') || S.defaultHarness || S.session?.harness || '').trim();
+  return lookupHarness(map, fallback) || map.default || map[keys[0]] || null;
+}
+
+export function harnessModels(r, kind) {
+  if (Array.isArray(r?.models) && r.models.length) return r.models;
+  const entry = harnessEntry(r, kind);
+  if (entry && Array.isArray(entry.models)) {
+    if (!entry.models.length) return [];
+    const base = [...entry.models];
+    if (r?.model && !r.model.startsWith('acp:') && !base.includes(r.model)) base.unshift(r.model);
+    return base;
+  }
+  const base = [...DEFAULT_MODELS];
+  if (r?.model && !r.model.startsWith('acp:') && !base.includes(r.model)) base.unshift(r.model);
+  return base;
+}
+
+export function harnessEfforts(r, kind) {
+  if (r?.effort_supported === false || r?.supports_effort === false) return [];
+  if (Array.isArray(r?.efforts)) return r.efforts;
+  const entry = harnessEntry(r, kind);
+  if (entry) return entry.effort ? (entry.efforts.length ? entry.efforts : EFFORTS) : [];
+  return EFFORTS;
+}
 
 // "at 10:28 PM" today, "on 18 Oct at 10:28 PM" another day.
 export function at(t) {
@@ -278,11 +375,9 @@ export async function post(path, body) {
   return r.json();
 }
 
-// A short note at the bottom for taps that could not do anything.
-let snackTimer = 0;
 // A short message at the bottom; action ({ label, run }) adds a button such as Undo.
-// It sits above whatever holds the bottom edge, never over the field: a page's composer, or the composer and navigation bar.
-// The rail layout has only the composer there.
+// Sits above whatever holds the bottom edge (a page's composer, the chat composer, or the bottom dock).
+let snackTimer = 0;
 function snackPlace() {
   const s = $('snack');
   const page = document.querySelector('#spage:not([hidden]) .scomposer');
@@ -442,7 +537,91 @@ export const ICON = {
   save: 'M12 4v11M7 10.5l5 5 5-5M5 19.5h14',
   close: 'M6 6l12 12M18 6L6 18',
   spark: 'M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z',
+  arch: 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4',
+  back: 'M15 5l-7 7 7 7',
+  search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5',
 };
+
+// Searchable archive sub-view shared by Agents, Tasks, and Side threads.
+export function createArchiveView({ stateKey, backLabel, searchLabel = 'Search the archive', container, scrollEl, items, match, renderBody, onOpen, onChange }) {
+  let open = false;
+  let query = '';
+  let ui = null;
+  const boxOf = () => (typeof container === 'function' ? container() : container);
+  const scrollerOf = () => (typeof scrollEl === 'function' ? scrollEl() : scrollEl || boxOf());
+
+  function ensureUI() {
+    if (ui) return ui;
+    const head = el('div', 'ahead');
+    const back = el('button', 'back sl');
+    back.type = 'button';
+    back.setAttribute('aria-label', backLabel);
+    back.append(svg(ICON.back, 22));
+    back.addEventListener('click', () => history.back());
+    const count = el('span', 'count');
+    head.append(back, el('h2', null, 'Archived'), count);
+    const search = el('label', 'asearch');
+    const input = el('input');
+    input.type = 'search';
+    input.placeholder = 'Search';
+    input.setAttribute('aria-label', searchLabel);
+    input.addEventListener('input', () => {
+      query = input.value;
+      render();
+    });
+    search.append(svg(ICON.search, 20), input);
+    ui = { head, count, search, input };
+    return ui;
+  }
+
+  function render(box = boxOf()) {
+    const u = ensureUI();
+    const list = items();
+    const q = query.trim().toLowerCase();
+    const hits = q ? list.filter((x) => match(x, q)) : list;
+    u.count.textContent = q ? `${hits.length} of ${list.length}` : `${list.length}`;
+    if (u.input.value !== query) u.input.value = query;
+    if (box.firstElementChild !== u.head) box.replaceChildren(u.head, u.search);
+    while (u.search.nextSibling) u.search.nextSibling.remove();
+    box.append(...renderBody(hits, q));
+  }
+
+  function reset() {
+    open = false;
+    query = '';
+    if (ui) ui.input.value = '';
+  }
+
+  function openView() {
+    open = true;
+    history.pushState({ [stateKey]: true }, '');
+    onChange();
+    const sc = scrollerOf();
+    if (sc) sc.scrollTop = 0;
+    onOpen?.();
+  }
+
+  function row(sub) {
+    const b = el('button', 'archrow sl');
+    b.type = 'button';
+    const t = el('span', 'txt');
+    t.append(el('b', null, 'Archived'), el('span', null, sub));
+    const tl = el('span', 'tile done');
+    tl.append(svg(ICON.arch, 20));
+    b.append(tl, t, svg(ICON.chev, 20));
+    b.addEventListener('click', openView);
+    return b;
+  }
+
+  return {
+    isOpen: () => open,
+    open: openView,
+    close: () => { reset(); onChange(); },
+    sync: () => { if (open && !history.state?.[stateKey]) reset(); },
+    render,
+    row,
+  };
+}
 
 vsave.append(svg(ICON.save, 20));
 $('viewer-close').append(svg(ICON.close, 20));

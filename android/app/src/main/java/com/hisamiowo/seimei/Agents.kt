@@ -11,7 +11,9 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.ui.FrameRateCategory
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.style.TextAlign
@@ -37,12 +39,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -62,7 +61,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
@@ -72,9 +70,7 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -85,7 +81,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.Button
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.ui.semantics.Role
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -117,12 +112,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.graphics.SolidColor
 
 /** Working agents, and how many things wait on the user. */
 fun agentCounts(vm: Seimei): Pair<Int, Int> {
@@ -134,11 +130,14 @@ fun agentCounts(vm: Seimei): Pair<Int, Int> {
 
 @Composable
 fun AgentsTab(vm: Seimei) {
-    // Relative times move on by themselves.
-    val now by produceState(System.currentTimeMillis()) {
-        while (true) {
-            delay(30_000)
-            value = System.currentTimeMillis()
+    // Relative times move on while the screen is visible.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val now by produceState(System.currentTimeMillis(), lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = System.currentTimeMillis()
+                delay(30_000)
+            }
         }
     }
     if (vm.archOpen) return ArchiveList(vm, now)
@@ -271,7 +270,6 @@ fun ArchiveList(vm: Seimei, now: Long) {
         vm.archQuery = ""
     }
     val gesture = predictiveBack(onBack = close)
-    val cs = MaterialTheme.colorScheme
     val all = remember(vm.allWorkers, vm.workers, vm.sessions, vm.seen) { archivedAgents(vm) }
     val q = vm.archQuery.trim().lowercase()
     val hits = remember(all, q) { if (q.isEmpty()) all else all.filter { a -> a.find.any { it.lowercase().contains(q) } } }
@@ -290,11 +288,7 @@ fun ArchiveList(vm: Seimei, now: Long) {
                 placeholder = { Text("Search") },
                 leadingIcon = { Icon(Icons.search, null, Modifier.size(20.dp)) },
                 trailingIcon = { if (vm.archQuery.isNotEmpty()) IconButton({ vm.archQuery = "" }) { Icon(Icons.close, "Clear the search", Modifier.size(18.dp)) } },
-                shape = RoundedCornerShape(24.dp),
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = cs.surfaceContainerHigh, unfocusedContainerColor = cs.surfaceContainerHigh,
-                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
-                ))
+                shape = RoundedCornerShape(24.dp), colors = fieldColors())
         }
         if (hits.isEmpty()) item("none") {
             Text(if (q.isEmpty()) "Nothing archived. Idle ones move here after 12 hours." else "No matches",
@@ -339,12 +333,13 @@ val SpringEasing = Easing { t ->
     SPRING_K[i] + (SPRING_K[i + 1] - SPRING_K[i]) * (x - i)
 }
 
-/** A tile in its owner's identity shape, as on the web (m3x.css).
+/** A tile in its owner's identity shape, as on the web (style.css).
  * A working one morphs between that shape and the soft burst and turns slowly in the draw phase. */
 @Composable
 fun ShapeTile(name: String, size: Dp, bg: Color, working: Boolean = false, content: @Composable () -> Unit) {
     val shapeName = remember(name) { shapeOf(name) }
-    if (!working || reducedMotion()) {
+    val started = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.STARTED)
+    if (!working || !started || reducedMotion()) {
         Box(Modifier.size(size).clip(shape(shapeName)).background(bg), contentAlignment = Alignment.Center) { content() }
         return
     }
@@ -357,7 +352,7 @@ fun ShapeTile(name: String, size: Dp, bg: Color, working: Boolean = false, conte
     val turn = run.animateFloat(0f, 360f, infiniteRepeatable(tween(9000, easing = LinearEasing)), "turn")
     val path = remember { Path() }
     Box(
-        Modifier.size(size).drawBehind {
+        Modifier.size(size).preferredFrameRate(FrameRateCategory.Normal).graphicsLayer().drawBehind {
             val at = (clock.value + phase) % 4800f
             val t = SpringEasing.transform(if (at < 2400f) at / 2400f else (4800f - at) / 2400f)
             writePolyPath(path, me, burst, t, this.size.width, this.size.height)
@@ -369,38 +364,35 @@ fun ShapeTile(name: String, size: Dp, bg: Color, working: Boolean = false, conte
 
 @Composable
 fun AgentTile(a: Agent) {
-    // Shape and tone say the state: a warm squircle asks, the loading indicator works, a circle waits or is done
     val t = LocalTokens.current
     val cs = MaterialTheme.colorScheme
-    val (bg, color) = when {
-        a.state == "ask" -> t.warn to t.onWarn
-        a.state == "work" -> cs.primaryContainer to cs.primary
-        a.bad -> cs.surfaceContainerHigh to cs.error
-        else -> cs.surfaceContainerHigh to LocalExtra.current.text2
-    }
-    // A live one wears its identity shape (a working one morphs it, with a centered upright glyph); finished ones are circles
+    // A live one wears its identity shape (a working one morphs it, with a centered upright glyph); finished ones are circles.
     if (a.state != "done") {
-        val work = a.state == "work"
-        ShapeTile(a.name, 44.dp, if (work) cs.primary else if (a.state == "idle") t.containerHighest else bg, work) {
-            when (a.state) {
-                "ask" -> Icon(Icons.question, null, Modifier.size(20.dp), tint = color)
-                "work" -> Icon(a.icon ?: if (a.kind == "session") Icons.bash else Icons.spark, null, Modifier.size(20.dp), tint = cs.onPrimary)
-                "idle" -> Icon(a.icon ?: Icons.clock, null, Modifier.size(20.dp), tint = color)
+        val (bg, color) = when (a.state) {
+            "ask" -> t.warn to t.onWarn
+            "work" -> cs.primary to cs.onPrimary
+            "idle" -> t.containerHighest to (if (a.bad) cs.error else LocalExtra.current.text2)
+            else -> cs.surfaceContainerHigh to (if (a.bad) cs.error else LocalExtra.current.text2)
+        }
+        ShapeTile(a.name, 44.dp, bg, a.state == "work") {
+            val icon = when (a.state) {
+                "ask" -> Icons.question
+                "work" -> a.icon ?: if (a.kind == "session") Icons.bash else Icons.spark
+                "idle" -> a.icon ?: Icons.clock
+                else -> null
             }
+            if (icon != null) Icon(icon, null, Modifier.size(20.dp), tint = color)
         }
         return
     }
-    Box(Modifier.size(44.dp).clip(CircleShape).background(bg), contentAlignment = Alignment.Center) {
-        when (a.state) {
-            "ask" -> Icon(Icons.question, null, Modifier.size(20.dp), tint = color)
-            "idle" -> Icon(Icons.clock, null, Modifier.size(20.dp), tint = color)
-            else -> Icon(when {
-                a.bad -> Icons.alert
-                a.end == "stopped" -> Icons.stopped
-                a.end == "interrupted" -> Icons.restarted
-                else -> Icons.check
-            }, null, Modifier.size(20.dp), tint = color)
-        }
+    val glyph = when {
+        a.bad -> Icons.alert
+        a.end == "stopped" -> Icons.stopped
+        a.end == "interrupted" -> Icons.restarted
+        else -> Icons.check
+    }
+    Box(Modifier.size(44.dp).clip(CircleShape).background(cs.surfaceContainerHigh), contentAlignment = Alignment.Center) {
+        Icon(glyph, null, Modifier.size(20.dp), tint = if (a.bad) cs.error else LocalExtra.current.text2)
     }
 }
 
@@ -570,7 +562,7 @@ fun AgentPage(vm: Seimei, pg: Page) {
                         contentPadding = PaddingValues(horizontal = 16.dp)) {
                         Text("Send", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                     }
-                if (!thread && canHand) FilledTonalButton({ vm.handoff(pg) }, Modifier.height(40.dp).padding(end = 0.dp)
+                if (!thread && canHand) FilledTonalButton({ vm.handoff(pg) }, Modifier.height(40.dp)
                     .semantics { contentDescription = if (pg.kind == "worker") "Take over ${a.name}" else "Hand ${a.name} off to ${vm.brand}" },
                     contentPadding = PaddingValues(horizontal = 16.dp)) {
                     Text(if (pg.kind == "worker") "Take over" else "Hand off", fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
@@ -837,6 +829,92 @@ val MODE_LABEL = mapOf("plan" to "Plan first", "default" to "Ask first", "accept
 val MODE_NOTE = mapOf("acceptEdits" to "Commands still ask", "auto" to "Agent decides", "dontAsk" to "Never asks",
     "bypassPermissions" to "Deny rules still apply")
 
+data class HarnessCaps(
+    val models: List<String>?,
+    val effort: Boolean,
+    val efforts: List<String> = if (effort) EFFORTS else emptyList(),
+)
+
+data class ParsedHarnesses(
+    val map: Map<String, HarnessCaps>,
+    val default: String,
+    val thread: String = default,
+)
+
+private fun org.json.JSONArray?.strList(): List<String> =
+    if (this == null) emptyList() else (0 until length()).mapNotNull { optString(it).takeIf(String::isNotEmpty) }
+
+fun parseHarnesses(hello: JSONObject?): ParsedHarnesses {
+    if (hello == null) return ParsedHarnesses(emptyMap(), "", "")
+    val raw = hello.optJSONObject("harnesses")
+    if (raw != null) {
+        val list = raw.optJSONObject("list") ?: raw
+        val def = raw.str("default").ifEmpty { hello.str("default_harness") }.ifEmpty { hello.str("harness") }
+        val thread = raw.str("thread").ifEmpty { def }
+        val out = linkedMapOf<String, HarnessCaps>()
+        for (k in list.keys()) {
+            val v = list.optJSONObject(k) ?: continue
+            val models = v.optJSONArray("models")?.strList()
+            val effortsArr = v.optJSONArray("efforts")
+            val efforts = effortsArr?.strList()
+            val effort = when {
+                efforts != null -> efforts.isNotEmpty()
+                v.has("effort") -> v.optBoolean("effort", true)
+                v.has("supports_effort") -> v.optBoolean("supports_effort", true)
+                else -> true
+            }
+            out[k] = HarnessCaps(models, effort, efforts ?: if (effort) EFFORTS else emptyList())
+        }
+        return ParsedHarnesses(out, def, thread)
+    }
+    val def = hello.str("default_harness").ifEmpty { hello.str("harness") }
+    val top = hello.optJSONArray("models").strList()
+    return ParsedHarnesses(
+        if (top.isNotEmpty()) mapOf("default" to HarnessCaps(top, true, EFFORTS)) else emptyMap(),
+        def,
+        def,
+    )
+}
+
+private fun lookupHarness(map: Map<String, HarnessCaps>, raw: String): HarnessCaps? {
+    val clean = raw.trim()
+    if (clean.isEmpty()) return null
+    val short = clean.removePrefix("acp:")
+    return map[clean] ?: map[short] ?: map["acp:$short"]
+}
+
+private fun harnessEntry(row: JSONObject, map: Map<String, HarnessCaps>, fallback: String): HarnessCaps? {
+    if (map.isEmpty()) return null
+    val model = row.str("model")
+    val explicit = row.str("harness").ifEmpty { if (model.startsWith("acp:")) model else "" }
+    lookupHarness(map, explicit)?.let { return it }
+    if (model.isNotEmpty()) map.values.firstOrNull { it.models != null && model in it.models }?.let { return it }
+    return lookupHarness(map, fallback) ?: map["default"] ?: map.values.firstOrNull()
+}
+
+fun harnessModels(row: JSONObject, map: Map<String, HarnessCaps>, fallback: String = ""): List<String> {
+    val inline = row.optJSONArray("models").strList()
+    if (inline.isNotEmpty()) return inline
+    val entry = harnessEntry(row, map, fallback)
+    val base = if (entry?.models != null) {
+        if (entry.models.isEmpty()) return emptyList()
+        entry.models.toMutableList()
+    } else {
+        MODELS.toMutableList()
+    }
+    val model = row.str("model")
+    if (model.isNotEmpty() && !model.startsWith("acp:") && model !in base) base.add(0, model)
+    return base
+}
+
+fun harnessEfforts(row: JSONObject, map: Map<String, HarnessCaps>, fallback: String = ""): List<String> {
+    if (row.has("effort_supported") && !row.optBoolean("effort_supported", true)) return emptyList()
+    if (row.has("supports_effort") && !row.optBoolean("supports_effort", true)) return emptyList()
+    row.optJSONArray("efforts")?.let { return it.strList() }
+    val entry = harnessEntry(row, map, fallback) ?: return EFFORTS
+    return if (entry.effort) entry.efforts.ifEmpty { EFFORTS } else emptyList()
+}
+
 private fun pillLabel(v: String): String = when (v) {
     "medium" -> "Med"
     "xhigh" -> "XHigh"
@@ -854,16 +932,22 @@ fun ChangeSheet(vm: Seimei, pg: Page, done: () -> Unit) {
     val r = pg.row
     val cs = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
+    val models = vm.modelsFor(r)
+    val efforts = vm.effortsFor(r)
     val effortNow = r.str("effort_next").ifEmpty { r.str("effort") }.ifEmpty { r.str("effort_now") }
     var effort by remember { mutableStateOf(effortNow.ifEmpty { "high" }) }
     var model by remember { mutableStateOf(r.str("model")) }
     var mode by remember { mutableStateOf(r.str("mode")) }
     var sending by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    Text("Effort", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3)
-    Pills(EFFORTS, effort) { effort = it }
-    Text("Model", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3)
-    Pills(MODELS, model) { model = it }
+    if (efforts.isNotEmpty()) {
+        Text("Effort", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3)
+        Pills(efforts, effort) { effort = it }
+    }
+    if (models.isNotEmpty()) {
+        Text("Model", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3)
+        Pills(models, model) { model = it }
+    }
     Text("From its next turn. A new model rebuilds the cache once.",
         style = MaterialTheme.typography.bodySmall, color = LocalExtra.current.text3)
     Text("Permissions", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3)
@@ -896,8 +980,8 @@ fun ChangeSheet(vm: Seimei, pg: Page, done: () -> Unit) {
         Spacer(Modifier.width(8.dp))
         Button({
             val body = JSONObject()
-            if (effort != effortNow) body.put("effort", effort)
-            if (model != r.str("model")) body.put("model", model)
+            if (efforts.isNotEmpty() && effort != effortNow) body.put("effort", effort)
+            if (models.isNotEmpty() && model != r.str("model")) body.put("model", model)
             if (mode != r.str("mode")) body.put("mode", mode)
             if (body.length() == 0) return@Button done()
             sending = true
@@ -945,6 +1029,8 @@ fun Details(vm: Seimei, pg: Page) {
             val effortText = if (r.str("effort_next").isNotEmpty()) "${effort.ifEmpty { "default" }} → ${r.str("effort_next")} at its next turn"
                 else if (effort.isEmpty()) "" else effort + if (pg.kind == "worker" && r.str("effort").isEmpty()) " · default" else ""
             // Model, effort and permissions of a live shikigami open the Change sheet; Wakeups toggles directly.
+            val hasModel = vm.modelsFor(r).isNotEmpty()
+            val hasEffort = vm.effortsFor(r).isNotEmpty()
             if (pg.kind == "worker" && r.str("state") !in listOf("released", "laptop")) {
                 var muting by remember { mutableStateOf(false) }
                 val quiet = r.optBoolean("quiet")
@@ -957,12 +1043,15 @@ fun Details(vm: Seimei, pg: Page) {
                         }
                     }
                 }
+                val rows = 2 + (if (hasModel) 1 else 0) + (if (hasEffort) 1 else 0)
+                var idx = 0
+                if (!hasModel) Fact("Model", r.str("model"))
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    TuneFact("Model", r.str("model"), segment(0, 4)) { changing = true }
-                    TuneFact("Effort", effortText, segment(1, 4)) { changing = true }
-                    TuneFact("Permissions", MODE_LABEL[r.str("mode")] ?: r.str("mode"), segment(2, 4)) { changing = true }
+                    if (hasModel) TuneFact("Model", r.str("model"), segment(idx++, rows)) { changing = true }
+                    if (hasEffort) TuneFact("Effort", effortText, segment(idx++, rows)) { changing = true }
+                    TuneFact("Permissions", MODE_LABEL[r.str("mode")] ?: r.str("mode"), segment(idx++, rows)) { changing = true }
                     Row(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(segment(3, 4)).background(cs.surfaceContainerHigh)
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(segment(idx, rows)).background(cs.surfaceContainerHigh)
                             .clickable(enabled = !muting, onClick = toggleQuiet).padding(horizontal = 14.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -979,8 +1068,8 @@ fun Details(vm: Seimei, pg: Page) {
             Fact("Compacts at", r.str("context_cap"))
             Fact("Subagents", r.str("subagents"))
             Fact("Context", r.context()?.let { "$it% used" } ?: "")
-            if (pg.kind == "worker") Fact("Started", atTime(r.optDouble("created")).replace(Regex("^at "), "today at ").cap())
-            else Fact("Last active", atTime(r.optDouble("active")).replace(Regex("^at "), "today at ").cap())
+            if (pg.kind == "worker") Fact("Started", atTime(r.optDouble("created")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
+            else Fact("Last active", atTime(r.optDouble("active")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
             // What its run took (metrics.rs), once the server has priced it.
             if (pg.kind == "worker") pg.metrics?.let { m -> for ((k, v) in metricFacts(m, vm.brand)) Fact(k, v) }
         }

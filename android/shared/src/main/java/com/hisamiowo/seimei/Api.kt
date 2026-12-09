@@ -70,8 +70,15 @@ class Api(server: String) {
 
     suspend fun bytes(path: String) = call(request(path).build())
 
+    suspend fun text(path: String) = String(bytes(path.trimStart('/')), Charsets.UTF_8)
+
     suspend fun post(path: String, body: JSONObject = JSONObject()): JSONObject {
         val req = request(path).post(body.toString().toRequestBody(JSON)).build()
+        return JSONObject(String(call(req)))
+    }
+
+    suspend fun put(path: String, body: JSONObject = JSONObject()): JSONObject {
+        val req = request(path).put(body.toString().toRequestBody(JSON)).build()
         return JSONObject(String(call(req)))
     }
 

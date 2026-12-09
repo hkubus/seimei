@@ -1,4 +1,4 @@
-# The offline checks a contributor runs (CONTRIBUTING.md): Rust tests and clippy, the desktop app's on Linux, macOS and Windows, the Android app's unit tests and build, the iPhone app's Simulator build and package tests, and a syntax check of the web page.
+# The offline checks a contributor runs (CONTRIBUTING.md): Rust tests and clippy, the desktop app's on Linux, macOS and Windows, the Android and Wear OS tests and builds, the iPhone app's Simulator build and package tests, and a syntax check of the web page.
 # The live tests (tests/live.sh) need an agent login and stay local.
 name: ci
 
@@ -60,8 +60,14 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v4
-      # The foss flavor: the fcm one needs a Firebase config that stays outside the repo.
-      - run: ./gradlew --no-daemon testFossDebugUnitTest assembleFossDebug
+      # webrtc.sh builds the echo canceller once per ABI with meson and ninja.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends meson ninja-build
+      - uses: actions/cache@v4
+        with:
+          path: android/shared/build/webrtc
+          key: webrtc-${{ runner.os }}-${{ hashFiles('android/shared/src/main/cpp/webrtc.sh', 'android/shared/build.gradle.kts') }}
+      # The foss flavor and Wear OS debug target: fcm needs a Firebase config that stays outside the repo.
+      - run: ./gradlew --no-daemon testFossDebugUnitTest assembleFossDebug :wear:testDebugUnitTest :wear:assembleDebug
 
   web:
     runs-on: ubuntu-24.04

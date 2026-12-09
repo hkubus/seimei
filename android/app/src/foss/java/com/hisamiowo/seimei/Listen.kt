@@ -37,7 +37,7 @@ class Listen : Service() {
         }
     }
 
-    // Pings every 30 s find a dead link (a network switch, a sleeping server); no read timeout between messages.
+    // Pings find a dead link (a network switch, a sleeping server); no read timeout between messages.
     private val client = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS)
         // Stay under reverse-proxy idle timeouts (e.g. Cloudflare Tunnel's 100s) while limiting radio wakeups.
         .pingInterval(75, TimeUnit.SECONDS).build()
@@ -47,11 +47,15 @@ class Listen : Service() {
     private var failures = 0
     private var stopped = false
     private var hasNetwork = true
+    private var activeNet: Network? = null
+    private val reconnectRunnable = Runnable { connect() }
     private val net = object : ConnectivityManager.NetworkCallback() {
         // Back on a network: try now instead of waiting out the backoff.
         override fun onAvailable(network: Network) {
             main.post {
+                activeNet = network
                 hasNetwork = true
+                main.removeCallbacks(reconnectRunnable)
                 if (!open && !stopped) connect()
             }
         }
@@ -59,8 +63,10 @@ class Listen : Service() {
         // Network gone: pause reconnect timers until connectivity returns.
         override fun onLost(network: Network) {
             main.post {
+                if (activeNet != null && activeNet != network) return@post
+                activeNet = null
                 hasNetwork = false
-                main.removeCallbacksAndMessages(null)
+                main.removeCallbacks(reconnectRunnable)
             }
         }
     }
@@ -86,7 +92,7 @@ class Listen : Service() {
     }
 
     private fun connect() {
-        main.removeCallbacksAndMessages(null)
+        main.removeCallbacks(reconnectRunnable)
         socket?.cancel()
         socket = null
         val prefs = Prefs(this)
@@ -142,7 +148,7 @@ class Listen : Service() {
             // 5 s, 10 s, 20 s ... up to 5 minutes, with jitter to avoid synchronized reconnect storms.
             val base = minOf(300_000L, 5_000L shl minOf(failures - 1, 6))
             val delayMs = (base * (0.8 + Math.random() * 0.4)).toLong()
-            main.postDelayed(::connect, delayMs)
+            main.postDelayed(reconnectRunnable, delayMs)
         }
     }
 

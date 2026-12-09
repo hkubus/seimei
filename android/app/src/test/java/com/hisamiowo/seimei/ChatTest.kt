@@ -76,6 +76,7 @@ class ChatTest {
     @Test fun summonToolIsSkipped() {
         val c = Chat(utc)
         c.add(ev("tool", kv = arrayOf("name" to "mcp__seimei__summon", "tool_id" to "s", "summary" to "x")))
+        c.add(ev("tool", kv = arrayOf("name" to "mcp__seimei__ask", "tool_id" to "q", "summary" to "x")))
         assertTrue(c.items.none { it is Item.Activity })
     }
 
@@ -171,6 +172,28 @@ class ChatTest {
         assertEquals(true, expired(1_800_000_000.0, now = 1_800_000_000.0 + 31 * 86400))
         assertEquals("2 KB", sizeText(2048))
         assertEquals("3.0 MB", sizeText(3L shl 20))
+    }
+
+    @Test fun artifacts() {
+        val c = Chat(utc)
+        c.add(ev("artifact", kv = arrayOf(
+            "artifact" to "0123456789abcdef0123456789abcdef",
+            "title" to "Demo Graph",
+            "kind" to "svg",
+            "size" to 4096,
+            "url" to "/api/artifacts/0123456789abcdef0123456789abcdef",
+            "from" to "worker-1",
+            "worker" to "w1",
+        )))
+        val item = c.items.last() as Item.Artifact
+        assertEquals(
+            ArtifactRef("0123456789abcdef0123456789abcdef", "Demo Graph", "svg", 4096L, "/api/artifacts/0123456789abcdef0123456789abcdef"),
+            item.artifact,
+        )
+        assertEquals("worker-1", item.from)
+        assertEquals("w1", item.worker)
+        assertEquals("showed you an artifact", phrase("mcp__seimei__show_artifact", 1))
+        assertEquals("showed you 2 artifacts", phrase("mcp__seimei__show_artifact", 2))
     }
 
     @Test fun sessionTimelineEvents() {
@@ -445,7 +468,31 @@ class MarkdownTest {
         // #61: the built-in plugins' tools have their own servers; old events keep the old names.
         assertEquals(phrase("mcp__seimei__browser_tabs", 1), phrase("mcp__browser__browser_tabs", 1))
         assertEquals("used screenshot", phrase("mcp__desktop__screenshot", 1))
+        assertEquals("used watch add", phrase("mcp__watch__watch_add", 1))
         assertEquals("used x tool", phrase("mcp__mytool__x_tool", 1))
         assertEquals("checked the shikigami", phrase("mcp__seimei__workers", 1))
+        assertEquals("archived a shikigami", phrase("mcp__seimei__archive", 1))
+        assertEquals("archived 2 shikigami", phrase("mcp__seimei__archive", 2))
+        assertEquals("asked you a question", phrase("mcp__seimei__ask", 1))
+    }
+
+    @Test fun harnessModelsAndEffortsFallbackAndOverride() {
+        val empty = parseHarnesses(null)
+        assertEquals(MODELS, harnessModels(JSONObject(), empty.map))
+        assertEquals(EFFORTS, harnessEfforts(JSONObject(), empty.map))
+
+        val hello = JSONObject(
+            """{"seimei":1,"name":"seimei","harnesses":{"default":"acp:agy","thread":"acp:plain","list":{"builtin":{"models":["opus","sonnet","haiku"],"default_model":"opus","effort":true,"efforts":["low","medium","high","xhigh","max"]},"acp:agy":{"models":["gemini-pro","gemini-flash"],"default_model":"gemini-pro","effort":false,"efforts":[]},"acp:plain":{"models":[],"default_model":"","effort":false,"efforts":[]}}}}"""
+        )
+        val parsed = parseHarnesses(hello)
+        assertEquals("acp:agy", parsed.default)
+        assertEquals("acp:plain", parsed.thread)
+        assertEquals(listOf("gemini-pro", "gemini-flash"), harnessModels(JSONObject().put("harness", "acp:agy"), parsed.map, parsed.default))
+        assertEquals(emptyList<String>(), harnessEfforts(JSONObject().put("harness", "acp:agy"), parsed.map, parsed.default))
+        assertEquals(listOf("opus", "sonnet", "haiku"), harnessModels(JSONObject().put("model", "opus"), parsed.map, parsed.default))
+        assertEquals(EFFORTS, harnessEfforts(JSONObject().put("model", "opus"), parsed.map, parsed.default))
+        assertEquals(emptyList<String>(), harnessModels(JSONObject().put("harness", "acp:plain"), parsed.map, parsed.default))
+        assertEquals(emptyList<String>(), harnessEfforts(JSONObject().put("harness", "acp:plain"), parsed.map, parsed.default))
+        assertEquals(emptyList<String>(), harnessModels(JSONObject(), parsed.map, parsed.thread))
     }
 }

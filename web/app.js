@@ -1,5 +1,5 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
-import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, snack, say } from './util.js';
+import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, snack, say, getJSON, setHello } from './util.js';
 import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, mainComposer, setCommands } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft, activePageComposer } from './agents.js';
 import { initAutofocus } from './autofocus.js';
@@ -13,7 +13,8 @@ import { account } from './account.js';
 import './local.js';
 import './voice.js';
 import { sheetOpen, closeSheet, sheetPop } from './sheet.js';
-import { init as initTheme, phone as phoneTheme } from './theme.js';
+import { artifactOpen, closeArtifact } from './artifact.js';
+import { init as initTheme, phone as phoneTheme, applyServerTheme } from './theme.js';
 import { initLoader } from './loader.js';
 
 let lastId = 0;
@@ -64,6 +65,7 @@ function show(tab) {
     // Back at the bottom only if the reader was following when they left
     if (was !== 'chat' && following()) requestAnimationFrame(toBottom);
     if (S.lane === 't') showLane('t');
+    else if (S.lane === 'k') ensureTasks();
   } else SHOW[tab]?.();
   chrome();
   lift();
@@ -138,6 +140,7 @@ window.addEventListener('popstate', () => {
   const run = afterPop;
   afterPop = null;
   if (viewing()) closeView(true);
+  else if (artifactOpen()) closeArtifact(true);
   else if (sheetPop()) {}
   else if (sheetOpen()) closeSheet(true);
   else if (drawerPop()) {}
@@ -159,6 +162,7 @@ window.addEventListener('popstate', () => {
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (viewing()) closeView();
+  else if (artifactOpen()) closeArtifact();
   else if (sheetOpen()) closeSheet();
   else if (drawerOpen()) closeDrawer();
   else if (pageOpen()) {
@@ -249,7 +253,7 @@ function handle(ev) {
     if (raw.length > 2 * KEEP_CHAT) raw = raw.slice(-KEEP_CHAT);
     saveChat();
     // seimei's count is for the conversation; the trajectory keeps its own.
-    if (!chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file)$/.test(ev.type)) {
+    if (!chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
       S.unread = (S.unread || 0) + 1;
     }
     renderSoon();
@@ -545,6 +549,7 @@ async function start() {
   }
   const url = kept?.length ? 'api/history?limit=0' : 'api/history?limit=200';
   account();
+  getJSON('api/hello').then(setHello);
   let res = await fetch(url).catch(() => null);
   // Nothing kept and no history yet (the server asleep, the phone offline): back off until it comes.
   let startWait = 2000;
@@ -568,6 +573,8 @@ async function start() {
       setCommands(r.commands);
       commandsLoaded = true;
     }
+    if (r.harnesses) setHello(r);
+    applyServerTheme(r.theme || null);
     if (!kept?.length) {
       loadHistory(r);
       lastId = r.last;

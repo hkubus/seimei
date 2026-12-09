@@ -1,7 +1,7 @@
 // The theme picker: Menu, then Theme. Each tile is a small chat drawn in its theme's own tokens.
 import { el } from './util.js';
 import { sheet, showSheet } from './sheet.js';
-import { THEMES, file, tokens, setVars, prefs, set, isDark, phoneSeed, seedOf, onTheme } from './theme.js';
+import { availableThemes, file, tokens, setVars, prefs, set, isDark, phoneSeed, seedOf, onTheme } from './theme.js';
 
 // An element with children (strings or nodes).
 function h(tag, cls, ...kids) {
@@ -27,7 +27,7 @@ async function tile(name, p) {
   const b = h('button', 'ttile' + (p.theme === name ? ' sel' : ''), prev, h('div', 'tlbl', el('b', null, f.name), sub));
   b.type = 'button';
   b.setAttribute('aria-pressed', String(p.theme === name));
-  b.addEventListener('click', () => pick({ theme: name }));
+  b.addEventListener('click', () => set({ theme: name }));
   if (!f.dynamic) {
     sub.textContent = f[d ? 'dark' : 'light'].label;
     return b;
@@ -46,7 +46,7 @@ function seedRow(p) {
   input.type = 'color';
   input.value = seed;
   input.setAttribute('aria-label', 'Material You seed color');
-  input.addEventListener('change', () => pick({ theme: 'material-you', seed: input.value }));
+  input.addEventListener('change', () => set({ theme: 'material-you', seed: input.value }));
   dot.append(input);
   return h('div', 'trow', el('span', 'trl', 'Seed color'), dot);
 }
@@ -62,7 +62,7 @@ async function accents(p) {
     b.title = n;
     b.setAttribute('aria-label', `Accent ${n}`);
     b.style.setProperty('background', t.primary);
-    b.addEventListener('click', () => pick({ accent: n }));
+    b.addEventListener('click', () => set({ accent: n }));
     dots.append(b);
   }
   return h('div', 'trow', el('span', 'trl', 'Accent'), dots);
@@ -80,7 +80,7 @@ function mountShell() {
     const b = el('button', 'sl', label);
     b.type = 'button';
     b.setAttribute('role', 'radio');
-    b.addEventListener('click', () => pick({ mode: m }));
+    b.addEventListener('click', () => set({ mode: m }));
     seg.append(b);
     btns.set(m, b);
   }
@@ -102,15 +102,11 @@ async function render() {
     b.classList.toggle('on', on);
     b.setAttribute('aria-checked', String(on));
   }
-  const grid = h('div', 'tgrid', ...(await Promise.all(THEMES.map((n) => tile(n, p)))));
+  const grid = h('div', 'tgrid', ...(await Promise.all(availableThemes().map((n) => tile(n, p)))));
   const extra = p.theme === 'catppuccin' ? await accents(p)
     : p.theme === 'material-you' && !phoneSeed() ? seedRow(p) : null;
   if (gen !== renderGen || sheet.view !== 'theme' || !ui.rest.isConnected) return;
   ui.rest.replaceChildren(grid, ...(extra ? [extra] : []));
-}
-
-async function pick(change) {
-  await set(change);
 }
 
 export async function openThemes() {
