@@ -394,30 +394,42 @@ function snackPlace() {
 addEventListener('resize', () => { if (!$('snack').hidden) snackPlace(); });
 new ResizeObserver(() => { if (!$('snack').hidden) snackPlace(); }).observe(document.querySelector('body > .bottom'));
 
-function unsnack() {
-  $('snack').hidden = true;
+export function unsnack() {
+  clearTimeout(snackTimer);
+  snackTimer = 0;
+  const s = $('snack');
+  if (s) s.hidden = true;
   document.body.classList.remove('snacked');
 }
 
 export function snack(text, action = null) {
   const s = $('snack');
+  if (!s) return;
   s.replaceChildren(el('span', null, text));
   if (action) {
     const b = el('button', 'sl', action.label);
     b.type = 'button';
     b.addEventListener('click', () => { unsnack(); action.run(); });
-    s.append(b);
+    const x = el('button', 'snack-x sl');
+    x.type = 'button';
+    x.setAttribute('aria-label', 'Dismiss');
+    x.append(svg(ICON.close, 16));
+    x.addEventListener('click', unsnack);
+    s.append(b, x);
   }
   s.hidden = false;
   // The thread makes room, so the bar never hides the end of it (a card's buttons)
   const log = $('log');
-  const end = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-  document.body.classList.add('snacked');
-  if (end) log.scrollTop = log.scrollHeight;
+  if (log) {
+    const end = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    document.body.classList.add('snacked');
+    if (end) log.scrollTop = log.scrollHeight;
+  } else {
+    document.body.classList.add('snacked');
+  }
   snackPlace();
   clearTimeout(snackTimer);
-  // One with an action stays until it's used or the next one replaces it (M3: actionable snackbars don't auto-dismiss)
-  if (!action) snackTimer = setTimeout(unsnack, 4000);
+  snackTimer = setTimeout(unsnack, action ? 6000 : 4000);
 }
 
 // gone runs on a 404: the server no longer has the thing (not the same as offline).
