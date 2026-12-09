@@ -1,8 +1,8 @@
 //! Concurrent quick-answer lane: answers quick chat messages alongside a busy dispatcher turn.
 //!
-//! Each request runs a short-lived read-only session on the dispatcher's configured harness (the default harness or an ACP agent), streams directly into the main chat with its own stream id, and leaves a note for the dispatcher so context stays unified.
+//! Each request runs a short-lived session on the dispatcher's configured harness (the default harness or an ACP agent) with read-only lookup tools and allowlisted seimei orchestration tools, streams directly into the main chat with its own stream id, and leaves a note for the dispatcher so context stays unified.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -10,13 +10,16 @@ use seimei_proto::{
     BoxFuture, Client, ContentBlock, Handler, Message, Options, Permission, PermissionRequest, SystemPrompt,
     UserContent, acp, codex,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 
 use crate::audit::{Audit, Call};
 use crate::dispatcher::{Dispatcher, FORMAT, human, quoted, result_text, summarize};
 use crate::events::{Event, EventLog};
+use crate::harness::acp::acp_servers;
 use crate::paths::home;
+use crate::plugins::Plugins;
+use crate::tools::Tools;
 use crate::util::{chars, local_time, now, uuid4};
 use crate::workers::{Mode, Pool, THREAD_TOOLS, acp_thread_mode, harness, shaped};
 
@@ -27,6 +30,22 @@ const CONTEXT_MSGS: usize = 12;
 const CONTEXT_CHARS: usize = 5000;
 const NOTES_CHARS: usize = 2500;
 
+/// Safe `seimei` orchestration tools granted to the concurrent quick-answer lane.
+pub const QUICK_SEIMEI_TOOLS: [&str; 12] = [
+    "threads",
+    "summon",
+    "workers",
+    "peek",
+    "message",
+    "stop",
+    "tasks",
+    "watch",
+    "sessions",
+    "session_peek",
+    "memory_search",
+    "notify",
+];
+
 const HANDOFF_PREFIX: &str = "handoff:";
 const STEER_PREFIX: &str = "steer:";
 const MARKER_PREFIXES: [&str; 2] = [HANDOFF_PREFIX, STEER_PREFIX];
@@ -34,13 +53,43 @@ const MARKER_PREFIXES: [&str; 2] = [HANDOFF_PREFIX, STEER_PREFIX];
 const PROMPT: &str = "\
 You are {brand}, routing and answering a message sent in the main chat while your main session is busy with another task on the user's {about}. Today is {today}.
 Check `[Main task currently running: ...]` and pick one of three outcomes:
-1. Answer inline: for pure questions, status or explanation lookups, or quick chat you can answer from context or read-only lookup tools (web search, web fetch, reading local files). Lead with the answer, keep it short and phone-friendly, avoid wide tables, and follow the user's [style].
+1. Answer or act inline: for questions, status or explanation lookups (web search, web fetch, reading local files), and seimei orchestration actions you can do directly with your tools: start, list, read, message or offer side threads (threads), summon, check, message or stop shikigami (summon, workers, peek, message, stop; use a worktree branch when another writer works in the same repo, and ask before running more than 5 at once), manage tasks (tasks) and watches (watch; shell commands and webhooks still ask the user on a card), check sessions (sessions, session_peek), search memory (memory_search), and send notifications (notify). Lead with the answer or result, keep it short and phone-friendly, avoid wide tables, and follow the user's [style].
 2. Steer the running task: when the user's message modifies, redirects, adds constraints to, or corrects the currently running task. Do not answer or apologize. Reply with ONLY this single marker line:
 steer: <short 3-8 word note of the change>
-3. Queue for after the current task: when the user's message is a separate follow-up task or action you cannot do read-only (run commands, edit files, start a thread or shikigami, use plugins, change settings) that should run after the current task finishes. Do not answer or apologize. Reply with ONLY this single marker line:
+3. Queue for after the current task: only when the user's message is a separate follow-up that needs direct shell commands, direct file edits in the main session, changing settings, or plugin tools (such as homeassistant, proxmox, computer, browser, or external plugins) that you do not have. Do not answer or apologize. Reply with ONLY this single marker line:
 handoff: <short 3-8 word summary of the action>
-You are strictly read-only: you cannot run commands, edit files, or call action plugins.
+You cannot run local shell commands, edit files, or call action plugins directly.
 ";
+
+/// Whether `tool` is an allowlisted `mcp__seimei__*` orchestration tool for the quick lane.
+pub fn is_quick_seimei_tool(tool: &str) -> bool {
+    tool.strip_prefix("mcp__seimei__").is_some_and(|name| QUICK_SEIMEI_TOOLS.contains(&name))
+}
+
+/// Permission check for the quick lane: allowlisted `seimei` orchestration tools and read-only lookups on non-denied paths are allowed; everything else is denied without a card.
+pub fn quick_tool_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String]) -> Mode {
+    if is_quick_seimei_tool(tool) {
+        return Mode::Allow;
+    }
+    acp_thread_mode(tool, input, cwd, denied)
+}
+
+fn quick_allowed_tools() -> Vec<String> {
+    THREAD_TOOLS
+        .iter()
+        .map(|t| (*t).to_string())
+        .chain(QUICK_SEIMEI_TOOLS.iter().map(|t| format!("mcp__seimei__{t}")))
+        .collect()
+}
+
+fn action_summary(tool: &str, input: &Value) -> Option<String> {
+    if !is_quick_seimei_tool(tool) {
+        return None;
+    }
+    let short = tool.strip_prefix("mcp__seimei__").unwrap_or(tool);
+    let summary = flat_case(&summarize(input));
+    Some(if summary.is_empty() { short.to_string() } else { format!("{short} ({})", chars(&summary, 100)) })
+}
 
 /// How the quick lane hands a message back to the main dispatcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +163,7 @@ impl HandoffGate {
 }
 
 enum QuickOutcome {
-    Answered(String),
+    Answered { text: String, actions: Vec<String> },
     Handoff(HandoffKind, String),
     Empty,
 }
@@ -197,12 +246,26 @@ impl QuickLane {
             self.run_default(user_id, &prompt, &user_prompt, &req.images, &re_text, started).await
         };
         match res {
-            Ok(QuickOutcome::Answered(answer)) => {
-                let note = format!(
-                    "While you were busy, the user asked in chat: \"{}\"\nAnswered alongside: \"{}\"",
-                    chars(&flat_case(&req.text), 400),
-                    chars(&flat_case(&answer), 600),
-                );
+            Ok(QuickOutcome::Answered { text: answer, actions }) => {
+                let asked = chars(&flat_case(&req.text), 400);
+                let note = if actions.is_empty() {
+                    format!(
+                        "While you were busy, the user asked in chat: \"{asked}\"\nAnswered alongside: \"{}\"",
+                        chars(&flat_case(&answer), 600),
+                    )
+                } else {
+                    let acted = chars(&actions.join("; "), 400);
+                    if answer.is_empty() {
+                        format!(
+                            "While you were busy, the user asked in chat: \"{asked}\"\nActions taken alongside: {acted}"
+                        )
+                    } else {
+                        format!(
+                            "While you were busy, the user asked in chat: \"{asked}\"\nActions taken alongside: {acted}\nAnswered alongside: \"{}\"",
+                            chars(&flat_case(&answer), 600),
+                        )
+                    }
+                };
                 self.dispatcher.note(&note, None);
             }
             Ok(QuickOutcome::Handoff(kind, summary)) => {
@@ -421,12 +484,14 @@ impl QuickLane {
     ) -> Result<QuickOutcome, String> {
         let plan = crate::plan::get();
         let sid = uuid4();
+        let cwd = self.dispatcher.config().cwd.clone();
         let opts = Options {
-            cwd: Some(self.dispatcher.config().cwd.clone()),
+            cwd: Some(cwd.clone()),
             model: Some(plan.model_id(&plan.work)),
             effort: Some("low".into()),
             permission_mode: Some("dontAsk".into()),
-            allowed_tools: THREAD_TOOLS.map(String::from).to_vec(),
+            allowed_tools: quick_allowed_tools(),
+            sdk_mcp_servers: vec!["seimei".into()],
             include_partial_messages: true,
             setting_sources: Some(harness::SETTING_SOURCES.map(String::from).to_vec()),
             system_prompt: SystemPrompt::Custom(system_prompt.into()),
@@ -442,7 +507,12 @@ impl QuickLane {
             session_id: Some(sid.clone()),
             ..Options::default()
         };
-        let handler = Arc::new(QuickDefaultHandler { audit: self.audit.clone() });
+        let handler = Arc::new(QuickDefaultHandler {
+            audit: self.audit.clone(),
+            tools: self.dispatcher.tools().clone(),
+            cwd,
+            denied: self.pool.denied(),
+        });
         let mut client = Client::connect(opts, handler).await.map_err(|e| e.to_string())?;
         let content = if images.is_empty() {
             json!(user_prompt)
@@ -461,6 +531,7 @@ impl QuickLane {
         let mut tools = 0usize;
         let mut thoughts = 0usize;
         let mut replies = vec![];
+        let mut actions = vec![];
         let mut last_answer = String::new();
         let mut handoff: Option<(HandoffKind, String)> = None;
         let mut gate = HandoffGate::new();
@@ -497,6 +568,9 @@ impl QuickLane {
                                 });
                                 if agent.is_none() {
                                     tools += 1;
+                                    if let Some(act) = action_summary(&name, &input) {
+                                        actions.push(act);
+                                    }
                                     let summary = summarize(&input);
                                     let mut ev = json!({
                                         "type": "tool",
@@ -588,7 +662,11 @@ impl QuickLane {
             return Ok(QuickOutcome::Handoff(kind, summary));
         }
         self.emit_turn_done(user_id, started, tools, thoughts, &replies);
-        Ok(if last_answer.is_empty() { QuickOutcome::Empty } else { QuickOutcome::Answered(last_answer) })
+        Ok(if last_answer.is_empty() && actions.is_empty() {
+            QuickOutcome::Empty
+        } else {
+            QuickOutcome::Answered { text: last_answer, actions }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -618,19 +696,30 @@ impl QuickLane {
         let mut env = self.pool.plugins.env("seimei");
         env.extend(a.env);
         let cwd = if cfg.cwd.as_os_str().is_empty() { home() } else { cfg.cwd.clone() };
+        let token_who = format!("seimei-quick-{}", uuid4());
+        let allowed: Vec<String> = QUICK_SEIMEI_TOOLS.iter().map(|t| (*t).to_string()).collect();
+        let (http_entry, stdio_entry) = self.pool.plugins.scoped_seimei_server(&token_who, &allowed);
+        let _token_guard = QuickTokenGuard { plugins: self.pool.plugins.clone(), who: token_who.clone() };
+        let http = Map::from_iter([("seimei".into(), Value::Object(http_entry))]);
+        let stdio = Map::from_iter([("seimei".into(), Value::Object(stdio_entry))]);
         let opts = acp::Options {
             program: a.command.into(),
             args: a.args,
             cwd: cwd.clone(),
             env,
             env_remove: vec![],
-            mcp_servers: vec![],
-            mcp_http_servers: vec![],
+            mcp_servers: acp_servers(stdio),
+            mcp_http_servers: acp_servers(http),
             load: None,
             model,
             instructions: (a.protocol == "codex").then(|| system_prompt.to_string()),
         };
-        let handler: Arc<dyn acp::Handler> = Arc::new(QuickAcpHandler { cwd, denied: self.pool.denied() });
+        let handler: Arc<dyn acp::Handler> = Arc::new(QuickAcpHandler {
+            cwd,
+            denied: self.pool.denied(),
+            plugins: self.pool.plugins.clone(),
+            token_who,
+        });
         let mut client = match a.protocol.as_str() {
             "codex" => codex::connect(opts, handler).await,
             _ => self.pool.acp.connect(opts, handler).await,
@@ -661,6 +750,7 @@ impl QuickLane {
         let mut tools = 0usize;
         let mut thoughts = 0usize;
         let mut replies = vec![];
+        let mut actions = vec![];
         let mut buf_reply = String::new();
         let mut buf_thought = String::new();
         let mut last_answer = String::new();
@@ -723,6 +813,9 @@ impl QuickLane {
                     flush_reply(&mut buf_reply, &mut last_answer, &mut replies, &mut handoff, &mut gate);
                     flush_thought(&mut buf_thought, &mut thoughts);
                     let (name, input) = shaped(&t);
+                    if let Some(act) = action_summary(&name, &input) {
+                        actions.push(act);
+                    }
                     self.audit.call(Call {
                         who: "seimei-quick",
                         worker: None,
@@ -785,7 +878,23 @@ impl QuickLane {
             return Ok(QuickOutcome::Handoff(kind, summary));
         }
         self.emit_turn_done(user_id, started, tools, thoughts, &replies);
-        Ok(if last_answer.is_empty() { QuickOutcome::Empty } else { QuickOutcome::Answered(last_answer) })
+        Ok(if last_answer.is_empty() && actions.is_empty() {
+            QuickOutcome::Empty
+        } else {
+            QuickOutcome::Answered { text: last_answer, actions }
+        })
+    }
+}
+
+/// Revokes a quick turn's scoped MCP token when the turn ends or is dropped.
+struct QuickTokenGuard {
+    plugins: Arc<Plugins>,
+    who: String,
+}
+
+impl Drop for QuickTokenGuard {
+    fn drop(&mut self) {
+        self.plugins.forget(&self.who, None);
     }
 }
 
@@ -810,17 +919,24 @@ impl Drop for QuickBusyGuard {
     }
 }
 
-/// Read-only default-harness handler for quick replies: never raises a card.
+/// Default-harness handler for quick replies: allows lookup tools and allowlisted `seimei` orchestration tools, never raises a permission card.
 struct QuickDefaultHandler {
     audit: Arc<Audit>,
+    tools: Arc<Tools>,
+    cwd: PathBuf,
+    denied: Vec<String>,
 }
 
 impl Handler for QuickDefaultHandler {
-    fn can_use_tool(&self, _req: PermissionRequest) -> BoxFuture<Permission> {
-        Box::pin(async {
-            Permission::Deny {
-                message: "Quick replies are read-only. Reply with ONLY `steer: <short note>` to redirect the running task, or `handoff: <short summary>` to queue a separate follow-up task for the main session.".into(),
-                interrupt: false,
+    fn can_use_tool(&self, req: PermissionRequest) -> BoxFuture<Permission> {
+        let mode = quick_tool_mode(&req.tool_name, &req.input, &self.cwd, &self.denied);
+        Box::pin(async move {
+            match mode {
+                Mode::Allow => Permission::Allow { updated_input: None, updated_permissions: None },
+                Mode::Deny(_) | Mode::Card => Permission::Deny {
+                    message: "Quick replies only allow read-only lookups and seimei orchestration tools. Reply with ONLY `steer: <short note>` to redirect the running task, or `handoff: <short summary>` to queue a separate follow-up task for the main session.".into(),
+                    interrupt: false,
+                },
             }
         })
     }
@@ -832,15 +948,25 @@ impl Handler for QuickDefaultHandler {
         })
     }
 
-    fn mcp(&self, _server: String, _message: Value) -> BoxFuture<Option<Value>> {
-        Box::pin(async { None })
+    fn mcp(&self, server: String, message: Value) -> BoxFuture<Option<Value>> {
+        let tools = self.tools.clone();
+        Box::pin(async move {
+            if server != "seimei" {
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                let error = json!({"code": -32601, "message": format!("Server '{server}' not found")});
+                return Some(json!({"jsonrpc": "2.0", "id": id, "error": error}));
+            }
+            tools.handle_allowed(message, &QUICK_SEIMEI_TOOLS).await
+        })
     }
 }
 
-/// Read-only ACP permission handler for quick replies: allows lookup tools on non-denied paths and denies the rest without a card.
+/// ACP permission handler for quick replies: allows lookup tools on non-denied paths and allowlisted `seimei` orchestration tools, and denies the rest without a card.
 struct QuickAcpHandler {
     cwd: PathBuf,
     denied: Vec<String>,
+    plugins: Arc<Plugins>,
+    token_who: String,
 }
 
 impl acp::Handler for QuickAcpHandler {
@@ -851,11 +977,15 @@ impl acp::Handler for QuickAcpHandler {
             let reject = pick("reject_once").map_or(acp::Outcome::Cancelled, acp::Outcome::Selected);
             let Some(allow) = pick("allow_once") else { return reject };
             let (name, input) = shaped(&req.tool);
-            match acp_thread_mode(&name, &input, &cwd, &denied) {
+            match quick_tool_mode(&name, &input, &cwd, &denied) {
                 Mode::Allow => acp::Outcome::Selected(allow),
                 Mode::Deny(_) | Mode::Card => reject,
             }
         })
+    }
+
+    fn spawned(&self, pid: u32) {
+        self.plugins.root(&self.token_who, None, Some(pid));
     }
 }
 
@@ -897,7 +1027,17 @@ fn flat_case(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{HandoffGate, HandoffKind, parse_handoff};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use seimei_proto::{Handler, Permission, PermissionRequest, acp};
+    use serde_json::{Value, json};
+
+    use super::{
+        HandoffGate, HandoffKind, QUICK_SEIMEI_TOOLS, QuickAcpHandler, QuickDefaultHandler, is_quick_seimei_tool,
+        parse_handoff, quick_tool_mode,
+    };
+    use crate::workers::{Mode, THREAD_TOOLS};
 
     #[test]
     fn parse_handoff_extracts_steer_and_queue_markers_and_ignores_normal_text() {
@@ -947,5 +1087,229 @@ mod tests {
         assert_eq!(g.push("st"), None);
         assert_eq!(g.push("atus looks good"), Some("status looks good".into()));
         assert_eq!(g.push("!"), Some("!".into()));
+    }
+
+    #[test]
+    fn quick_tool_mode_allows_lookups_and_orchestration_and_denies_mutations() {
+        let cwd = PathBuf::from("/tmp");
+        let denied = vec!["/srv/secrets/".to_string()];
+
+        for t in QUICK_SEIMEI_TOOLS {
+            let full = format!("mcp__seimei__{t}");
+            assert!(is_quick_seimei_tool(&full), "{full}");
+            assert_eq!(quick_tool_mode(&full, &json!({}), &cwd, &denied), Mode::Allow, "{full}");
+        }
+        for t in THREAD_TOOLS {
+            assert_eq!(quick_tool_mode(t, &json!({"file_path": "/etc/hostname"}), &cwd, &denied), Mode::Allow, "{t}");
+        }
+        assert!(matches!(
+            quick_tool_mode("Read", &json!({"file_path": "/srv/secrets/key.pem"}), &cwd, &denied),
+            Mode::Deny(_)
+        ));
+        for blocked in [
+            "Bash",
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "NotebookEdit",
+            "Agent",
+            "execute",
+            "edit",
+            "mcp__seimei",
+            "mcp__seimei__archive",
+            "mcp__seimei__adopt",
+            "mcp__seimei__release",
+            "mcp__seimei__secret",
+            "mcp__seimei__session_message",
+            "mcp__seimei__show_image",
+            "mcp__seimei__send_file",
+            "mcp__seimei__show_artifact",
+            "mcp__seimei__end_call",
+            "mcp__seimei__mute_call",
+            "mcp__seimei__unmute_call",
+            "mcp__seimei__ask",
+            "mcp__seimei__tune",
+            "mcp__seimei__usage",
+            "mcp__seimei__presence",
+            "mcp__seimei__alias",
+            "mcp__seimei__voice_summary",
+            "mcp__proxmox__vm_start",
+            "mcp__homeassistant__call",
+            "mcp__computer__click",
+        ] {
+            assert!(!is_quick_seimei_tool(blocked), "{blocked}");
+            assert!(matches!(quick_tool_mode(blocked, &json!({}), &cwd, &denied), Mode::Deny(_)), "{blocked}");
+        }
+    }
+
+    fn test_tools(
+        dir: &std::path::Path,
+    ) -> (Arc<crate::audit::Audit>, Arc<crate::plugins::Plugins>, Arc<crate::tools::Tools>) {
+        let events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(crate::usage::Usage::new(dir, None));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), dir, &[]));
+        let parts = crate::workers::Parts {
+            events: events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit: audit.clone(),
+            terminal: String::new(),
+            plugins: plugins.clone(),
+        };
+        let pool = crate::workers::Pool::new(dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            crate::push::Apns::new(dir.join("apns")),
+        );
+        let tools = Arc::new(crate::tools::Tools {
+            line: Default::default(),
+            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), dir),
+            watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            artifacts: pool.artifacts.clone(),
+            pool,
+            worker_events: Arc::new(crate::metrics::WorkerEvents::new(events.clone())),
+            events: events.clone(),
+            board,
+            usage,
+            cost: Arc::new(crate::cost::Cost::new(dir)),
+            push,
+            secrets: Arc::new(crate::secrets::Secrets::new(dir, events, approvals)),
+            memory: Arc::new(crate::memory::MemoryIndex::new(dir.join("memory"), dir.join("notes.md"))),
+            ask: true,
+            offer: Default::default(),
+        });
+        (audit, plugins, tools)
+    }
+
+    #[tokio::test]
+    async fn quick_default_and_acp_handlers_enforce_seimei_allowlist() {
+        let dir = std::env::temp_dir().join(format!("seimei-quick-handler-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (audit, plugins, tools) = test_tools(&dir);
+        let denied = vec!["/srv/secrets/".to_string()];
+
+        // Default handler: can_use_tool allows lookups and allowlisted seimei tools, denies Bash/Write/Edit and disallowed MCP tools.
+        let def = QuickDefaultHandler { audit, tools, cwd: dir.clone(), denied: denied.clone() };
+        let ask_def = |name: &str, input: Value| {
+            def.can_use_tool(PermissionRequest { tool_name: name.into(), input, ..PermissionRequest::default() })
+        };
+        assert!(matches!(ask_def("mcp__seimei__threads", json!({"action": "list"})).await, Permission::Allow { .. }));
+        assert!(matches!(ask_def("mcp__seimei__summon", json!({})).await, Permission::Allow { .. }));
+        assert!(matches!(ask_def("Read", json!({"file_path": "/etc/hostname"})).await, Permission::Allow { .. }));
+        assert!(matches!(ask_def("Read", json!({"file_path": "/srv/secrets/key.pem"})).await, Permission::Deny { .. }));
+        assert!(matches!(ask_def("Bash", json!({"command": "ls"})).await, Permission::Deny { .. }));
+        assert!(matches!(ask_def("Write", json!({"file_path": "/tmp/a"})).await, Permission::Deny { .. }));
+        assert!(matches!(ask_def("Edit", json!({"file_path": "/tmp/a"})).await, Permission::Deny { .. }));
+        assert!(matches!(ask_def("mcp__seimei__archive", json!({"worker": "w1"})).await, Permission::Deny { .. }));
+        assert!(matches!(ask_def("mcp__proxmox__status", json!({})).await, Permission::Deny { .. }));
+
+        // Default handler: in-process MCP lists only QUICK_SEIMEI_TOOLS, runs allowed tools, and rejects disallowed tools and other servers.
+        let listed =
+            def.mcp("seimei".into(), json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
+        let names: Vec<&str> =
+            listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), QUICK_SEIMEI_TOOLS.len(), "{names:?}");
+        for expected in QUICK_SEIMEI_TOOLS {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+        assert!(!names.contains(&"archive") && !names.contains(&"ask") && !names.contains(&"secret"));
+
+        let ok = def
+            .mcp(
+                "seimei".into(),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "tasks", "arguments": {"action": "list"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok["result"]["isError"], false, "{ok}");
+
+        let blocked = def
+            .mcp(
+                "seimei".into(),
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "archive", "arguments": {"worker": "w1"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+        assert!(blocked["result"]["content"][0]["text"].as_str().unwrap().contains("not allowed"));
+
+        let other = def.mcp("proxmox".into(), json!({"jsonrpc": "2.0", "id": 4, "method": "ping"})).await.unwrap();
+        assert_eq!(other["error"]["code"], json!(-32601));
+
+        // ACP handler: allows double-underscore, single-underscore, and lazy MCP names in the allowlist; denies mutations and other MCP tools.
+        let acp_h = QuickAcpHandler { cwd: dir.clone(), denied, plugins, token_who: "seimei-quick-test".into() };
+        let opts = vec![
+            acp::PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
+            acp::PermissionOption { id: "reject".into(), name: "Reject".into(), kind: "reject_once".into() },
+        ];
+        let ask_acp = |name: &str, title: &str, kind: &str, input: Option<Value>| {
+            acp::Handler::permission(
+                &acp_h,
+                acp::PermissionRequest {
+                    tool: acp::ToolCall {
+                        id: "t1".into(),
+                        name: name.into(),
+                        title: title.into(),
+                        kind: kind.into(),
+                        status: String::new(),
+                        input,
+                        content: vec![],
+                    },
+                    options: opts.clone(),
+                },
+            )
+        };
+        assert_eq!(
+            ask_acp("mcp__seimei__threads", "threads", "other", Some(json!({"action": "list"}))).await,
+            acp::Outcome::Selected("allow".into())
+        );
+        assert_eq!(
+            ask_acp("mcp_seimei_summon", "Run mcp_seimei_summon", "other", Some(json!({}))).await,
+            acp::Outcome::Selected("allow".into())
+        );
+        assert_eq!(
+            ask_acp(
+                "call_mcp_tool",
+                "call_mcp_tool",
+                "other",
+                Some(json!({"ServerName": "seimei", "ToolName": "workers", "Arguments": {}}))
+            )
+            .await,
+            acp::Outcome::Selected("allow".into())
+        );
+        assert_eq!(
+            ask_acp("Read", "Read", "read", Some(json!({"file_path": "/etc/hostname"}))).await,
+            acp::Outcome::Selected("allow".into())
+        );
+        assert_eq!(
+            ask_acp("Bash", "Run ls", "execute", Some(json!({"command": "ls"}))).await,
+            acp::Outcome::Selected("reject".into())
+        );
+        assert_eq!(
+            ask_acp("Write", "Write", "edit", Some(json!({"file_path": "/tmp/a"}))).await,
+            acp::Outcome::Selected("reject".into())
+        );
+        assert_eq!(
+            ask_acp("mcp__seimei__archive", "archive", "other", Some(json!({"worker": "w1"}))).await,
+            acp::Outcome::Selected("reject".into())
+        );
+        assert_eq!(
+            ask_acp("mcp_seimei_secret", "Run mcp_seimei_secret", "other", Some(json!({}))).await,
+            acp::Outcome::Selected("reject".into())
+        );
+        assert_eq!(
+            ask_acp("mcp__proxmox__status", "status", "other", Some(json!({}))).await,
+            acp::Outcome::Selected("reject".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2093,6 +2093,10 @@ impl Dispatcher {
         &self.cfg
     }
 
+    pub fn tools(&self) -> &Arc<Tools> {
+        &self.tools
+    }
+
     pub fn state_dir(&self) -> &Path {
         &self.state
     }

@@ -477,6 +477,24 @@ impl Tools {
         serve(&spec, message, |name, args| async move { self.call(&name, &args).await }).await
     }
 
+    /// One JSON-RPC message restricted to `allowed` tool names; None for a notification.
+    pub async fn handle_allowed(self: Arc<Self>, message: Value, allowed: &[&str]) -> Option<Value> {
+        if message["method"] == "tools/call" {
+            let name = message["params"]["name"].as_str().unwrap_or("");
+            if !allowed.contains(&name) {
+                let id = message.get("id").cloned()?;
+                let res = text(&format!("Tool '{name}' is not allowed in this session."), true);
+                return Some(json!({"jsonrpc": "2.0", "id": id, "result": res}));
+            }
+        }
+        let needs_spec = matches!(message["method"].as_str(), Some("initialize" | "tools/list"));
+        let mut spec = if needs_spec { self.spec() } else { Value::Null };
+        if let Some(tools) = spec["tools"].as_array_mut() {
+            tools.retain(|t| t["name"].as_str().is_some_and(|n| allowed.contains(&n)));
+        }
+        serve(&spec, message, |name, args| async move { self.call(&name, &args).await }).await
+    }
+
     /// The server as the harness sees it: summon offers the plugins' tool groups and config `[agents]`, and the watch tool lists the plugins' triggers too.
     fn spec(&self) -> Value {
         let mut spec = SERVER.clone();
