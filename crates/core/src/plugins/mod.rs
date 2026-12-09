@@ -201,6 +201,8 @@ struct Grant {
     who: String,
     worker: Option<String>,
     plugins: Vec<String>,
+    /// Optional allowlist of tool names for the `seimei` MCP server; None allows all tools.
+    seimei_tools: Option<Vec<String>>,
     root: Option<Root>,
 }
 
@@ -429,10 +431,32 @@ impl Plugins {
         let mut tokens = self.tokens.lock().unwrap();
         if let Some((t, g)) = tokens.iter_mut().find(|(_, g)| g.who == who && g.worker.as_deref() == worker) {
             g.plugins = plugins.to_vec();
+            g.seimei_tools = None;
             return t.clone();
         }
         let t = token_urlsafe(24);
-        let g = Grant { who: who.into(), worker: worker.map(String::from), plugins: plugins.to_vec(), root: None };
+        let g = Grant {
+            who: who.into(),
+            worker: worker.map(String::from),
+            plugins: plugins.to_vec(),
+            seimei_tools: None,
+            root: None,
+        };
+        tokens.insert(t.clone(), g);
+        t
+    }
+
+    /// A session token scoped strictly to `seimei` with an explicit tool allowlist.
+    fn scoped_token(&self, who: &str, allowed: &[String]) -> String {
+        let mut tokens = self.tokens.lock().unwrap();
+        let plugins = vec!["seimei".into()];
+        if let Some((t, g)) = tokens.iter_mut().find(|(_, g)| g.who == who && g.worker.is_none()) {
+            g.plugins = plugins;
+            g.seimei_tools = Some(allowed.to_vec());
+            return t.clone();
+        }
+        let t = token_urlsafe(24);
+        let g = Grant { who: who.into(), worker: None, plugins, seimei_tools: Some(allowed.to_vec()), root: None };
         tokens.insert(t.clone(), g);
         t
     }
@@ -592,6 +616,21 @@ impl Plugins {
         self.build_own_server(who, worker, None)
     }
 
+    /// Scoped `seimei` MCP server entries (HTTP when available, plus stdio fallback) carrying an allowlist of tool names.
+    pub fn scoped_seimei_server(&self, who: &str, allowed: &[String]) -> (Map<String, Value>, Map<String, Value>) {
+        let token = self.scoped_token(who, allowed);
+        let stdio = Map::from_iter([
+            ("command".into(), json!(self.exe)),
+            ("args".into(), json!(["plugin", "seimei"])),
+            ("env".into(), self.link_env(token.clone())),
+        ]);
+        let http = match self.http_base.get() {
+            Some(base) => self.http_entry(base, "seimei", &token),
+            None => stdio.clone(),
+        };
+        (http, stdio)
+    }
+
     fn build_own_server(&self, who: &str, worker: Option<&str>, http_base: Option<&str>) -> Map<String, Value> {
         let own = if worker.is_some() { "shikigami" } else { "seimei" };
         let mut names = (self.tokens.lock().unwrap().values())
@@ -653,7 +692,7 @@ impl Plugins {
         let task = tokio::spawn(async move {
             if plugin_owned == "seimei" {
                 let tools = me.seimei.get()?;
-                return tools(msg).await;
+                return call_seimei_tools(tools, msg, grant.seimei_tools.as_deref()).await;
             }
             if plugin_owned == "shikigami" {
                 let worker = grant.worker?;
@@ -821,7 +860,7 @@ impl Plugins {
                     (None, _) => json!({"error": "unknown session"}),
                     (Some(g), _) if !mine(&g) => json!({"error": "not this session's process"}),
                     (Some(g), Some("mcp")) => {
-                        // The dispatcher's own tools: only its token carries them.
+                        // The dispatcher's own tools: only tokens granted "seimei" carry them.
                         let tools =
                             me.seimei.get().filter(|_| g.worker.is_none() && g.plugins.iter().any(|p| p == "seimei"));
                         let Some(tools) = tools else {
@@ -830,7 +869,7 @@ impl Plugins {
                         };
                         // The call went away (cancelled, or its session ended): drop it, cards and all.
                         tokio::select! {
-                            r = tools(req["message"].clone()) => json!({"result": r}),
+                            r = call_seimei_tools(tools, req["message"].clone(), g.seimei_tools.as_deref()) => json!({"result": r}),
                             _ = rd.read_u8() => return,
                         }
                     }
@@ -882,6 +921,29 @@ impl Plugins {
             });
         }
     }
+}
+
+/// Forwards a `seimei` MCP JSON-RPC message, enforcing an optional tool allowlist on `tools/list` and `tools/call`.
+async fn call_seimei_tools(tools: &SeimeiTools, msg: Value, allowed: Option<&[String]>) -> Option<Value> {
+    if let Some(allowed) = allowed
+        && msg["method"] == "tools/call"
+    {
+        let id = msg.get("id").cloned()?;
+        let name = msg["params"]["name"].as_str().unwrap_or("");
+        if !allowed.iter().any(|a| a == name) {
+            let res = crate::tools::text(&format!("Tool '{name}' is not allowed in this session."), true);
+            return Some(json!({"jsonrpc": "2.0", "id": id, "result": res}));
+        }
+    }
+    let is_list = msg["method"] == "tools/list";
+    let mut reply = tools(msg).await?;
+    if is_list
+        && let Some(allowed) = allowed
+        && let Some(list) = reply["result"]["tools"].as_array_mut()
+    {
+        list.retain(|t| t["name"].as_str().is_some_and(|n| allowed.iter().any(|a| a == n)));
+    }
+    Some(reply)
 }
 
 /// A boxed future, for the plugin traits' async methods.
@@ -1408,6 +1470,101 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ok["result"], json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scoped_seimei_server_filters_tools_and_isolates_dispatcher_token() {
+        let dir = std::env::temp_dir().join(format!("seimei-scoped-mcp-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg: toml::Table = "enabled = [\"dummy\"]\n".parse().unwrap();
+        let plugins = Arc::new(Plugins::load_at(&cfg, &dir, "seimei", &[dummy_factory()]));
+        plugins.set_http_base("http://127.0.0.1:8417".into());
+        let _ = plugins.seimei.set(Box::new(|msg| {
+            Box::pin(async move {
+                let id = msg.get("id").cloned()?;
+                let result = match msg["method"].as_str().unwrap_or("") {
+                    "tools/list" => json!({"tools": [
+                        {"name": "threads"},
+                        {"name": "tasks"},
+                        {"name": "archive"}
+                    ]}),
+                    "tools/call" => crate::tools::text(msg["params"]["name"].as_str().unwrap_or(""), false),
+                    _ => json!({}),
+                };
+                Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+            })
+        }));
+
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let approvals = Arc::new(Approvals::new(events));
+
+        let disp = plugins.own_server("seimei", None);
+        let disp_tok = disp["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
+
+        let (http, stdio) = plugins.scoped_seimei_server("seimei-quick-1", &["threads".into(), "tasks".into()]);
+        assert_eq!(http["url"], "http://127.0.0.1:8417/_mcp/seimei");
+        assert_eq!(stdio["args"], json!(["plugin", "seimei"]));
+        let tok = http["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
+        assert_eq!(stdio["env"]["SEIMEI_TOKEN"], tok);
+        assert_ne!(tok, disp_tok);
+
+        // Scoped token only sees allowed tools in tools/list.
+        let list = plugins
+            .handle_http_mcp("seimei", &tok, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), &approvals)
+            .await
+            .unwrap()
+            .unwrap();
+        let names: Vec<&str> =
+            list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["threads", "tasks"]);
+
+        // Allowed tool executes; disallowed tool is rejected with isError: true.
+        let ok = plugins
+            .handle_http_mcp(
+                "seimei",
+                &tok,
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "threads", "arguments": {}}}),
+                &approvals,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok["result"]["isError"], false);
+        assert_eq!(ok["result"]["content"][0]["text"], "threads");
+
+        let blocked = plugins
+            .handle_http_mcp(
+                "seimei",
+                &tok,
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "archive", "arguments": {}}}),
+                &approvals,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(blocked["result"]["isError"], true);
+        assert!(blocked["result"]["content"][0]["text"].as_str().unwrap().contains("not allowed"));
+
+        // Scoped token cannot reach other plugins.
+        let err = plugins
+            .handle_http_mcp("dummy", &tok, json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}), &approvals)
+            .await;
+        assert_eq!(err, Err(McpError::Forbidden));
+
+        // Revoking the scoped token does not affect the dispatcher's full token.
+        plugins.forget("seimei-quick-1", None);
+        let gone = plugins
+            .handle_http_mcp("seimei", &tok, json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}), &approvals)
+            .await;
+        assert_eq!(gone, Err(McpError::Unauthorized));
+
+        let disp_list = plugins
+            .handle_http_mcp("seimei", &disp_tok, json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}), &approvals)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(disp_list["result"]["tools"].as_array().unwrap().len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -53,6 +53,9 @@ async fn start_app(
         })
         .unwrap(),
     );
+    if let Some(sock) = app.pool.plugins.bind_socket() {
+        tokio::spawn(app.pool.plugins.clone().listen_on(sock, app.approvals.clone()));
+    }
     let handle = tokio::spawn({
         let app = app.clone();
         async move {
@@ -242,6 +245,51 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
             .iter()
             .any(|m| m.contains("While you were busy, the user asked in chat:") && m.contains("Answered alongside:")),
         "quiet note should reach dispatcher: {:?}",
+        heard(&log)
+    );
+
+    // Quick lane can call allowlisted seimei orchestration tools (e.g. starting a side thread) and blocks disallowed ones.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            after(&srv, from).iter().any(|e| e["type"] == "assistant" && e["text"] == "Halfway through the long task.")
+        })
+        .await
+    );
+    send_api(
+        port,
+        json!({"text": r#"!quickcall threads {"action":"start","text":"check the docs"}"#, "mode": "parallel"}),
+    )
+    .await;
+    send_api(port, json!({"text": r#"!quickcall archive {"worker":"w1"}"#, "mode": "parallel"})).await;
+    assert!(
+        until(15, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy()
+                && srv.dispatcher.state()["quick_busy"] == json!(0)
+                && evs.iter().any(|e| {
+                    e["type"] == "assistant"
+                        && e["quick"] == json!(true)
+                        && e["text"].as_str().unwrap_or("").contains("Started the side thread")
+                })
+                && evs.iter().any(|e| {
+                    e["type"] == "assistant"
+                        && e["quick"] == json!(true)
+                        && e["text"].as_str().unwrap_or("").contains("ERROR Tool 'archive' is not allowed")
+                })
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    assert!(!srv.pool.threads().is_empty(), "alongside threads start should create a side thread");
+    let _ = turn(&srv, "sync after quick action").await;
+    assert!(
+        heard(&log).iter().any(|m| m.contains("Actions taken alongside:")
+            && m.contains("threads")
+            && m.contains("Answered alongside:")),
+        "quiet note should record alongside orchestration actions: {:?}",
         heard(&log)
     );
 
@@ -658,6 +706,89 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     assert_eq!(slow_done["tools"], json!(2));
     assert_eq!(slow_done["interim"], json!(1));
     assert_eq!(slow_done["steps"], json!(3));
+
+    // ACP quick lane attaches the scoped seimei MCP server, allows orchestration tools, and denies disallowed tools and file edits.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            srv.dispatcher.busy()
+                && after(&srv, from).iter().any(|e| e["type"] == "tool_result" && e["tool_id"] == "call_st1")
+        })
+        .await
+    );
+    send_api(port, json!({"text": r#"!dshcall mcp__seimei__threads {"action":"list"}"#, "mode": "parallel"})).await;
+    send_api(port, json!({"text": r#"!dshcall mcp__seimei__archive {"worker":"w1"}"#, "mode": "parallel"})).await;
+    send_api(port, json!({"text": r#"!dshcall write_file {"path":"/tmp/x"}"#, "mode": "parallel"})).await;
+    assert!(
+        until(15, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy()
+                && srv.dispatcher.state()["quick_busy"] == json!(0)
+                && evs.iter().filter(|e| e["type"] == "assistant" && e["quick"] == json!(true)).count() == 3
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    let evs = after(&srv, from);
+    assert!(!evs.iter().any(|e| e["type"] == "approval"), "quick ACP permissions must not open cards: {evs:?}");
+    let reply_for = |prompt: &str| {
+        let uid = evs.iter().find(|e| e["type"] == "user" && e["text"] == prompt).unwrap()["id"].clone();
+        evs.iter().find(|e| e["type"] == "assistant" && e["quick"] == json!(true) && e["re"] == uid).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(reply_for(r#"!dshcall mcp__seimei__threads {"action":"list"}"#), "Ran it (allow-once).");
+    assert_eq!(reply_for(r#"!dshcall mcp__seimei__archive {"worker":"w1"}"#), "Did not run it (reject-once).");
+    assert_eq!(reply_for(r#"!dshcall write_file {"path":"/tmp/x"}"#), "Did not run it (reject-once).");
+
+    // ACP quick lane calls the scoped seimei MCP server over plugins.sock to start a side thread and rejects disallowed tools.
+    let from = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            srv.dispatcher.busy()
+                && after(&srv, from).iter().any(|e| e["type"] == "tool_result" && e["tool_id"] == "call_st1")
+        })
+        .await
+    );
+    send_api(
+        port,
+        json!({"text": r#"!call seimei threads {"action":"start","text":"check acp thread"}"#, "mode": "parallel"}),
+    )
+    .await;
+    send_api(port, json!({"text": r#"!call seimei archive {"worker":"w1"}"#, "mode": "parallel"})).await;
+    assert!(
+        until(15, || {
+            let evs = after(&srv, from);
+            !srv.dispatcher.busy()
+                && srv.dispatcher.state()["quick_busy"] == json!(0)
+                && evs.iter().filter(|e| e["type"] == "assistant" && e["quick"] == json!(true)).count() == 2
+        })
+        .await,
+        "{:?}",
+        after(&srv, from)
+    );
+    let evs = after(&srv, from);
+    assert!(
+        evs.iter().any(|e| {
+            e["type"] == "assistant"
+                && e["quick"] == json!(true)
+                && e["text"].as_str().unwrap_or("").contains("Started the side thread")
+        }),
+        "ACP quick call should start a side thread via scoped seimei MCP: {evs:?}"
+    );
+    assert!(
+        evs.iter().any(|e| {
+            e["type"] == "assistant"
+                && e["quick"] == json!(true)
+                && e["text"].as_str().unwrap_or("").contains("Tool 'archive' is not allowed")
+        }),
+        "ACP quick scoped seimei MCP must reject disallowed tools: {evs:?}"
+    );
+    assert!(!srv.pool.threads().is_empty(), "ACP quick call should create a side thread");
 
     // ACP quick-lane handoff: streams "handoff: ..." suppressed and queues onto main dispatcher cleanly.
     let from = srv.events.last_id();
