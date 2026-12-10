@@ -130,6 +130,8 @@ const offscreenPing = createOffscreenPing({
   isActive: () => S.tab === 'chat' && S.lane === 'c' && !thread.hidden && !document.body.classList.contains('spage-open'),
   onJump: (node) => {
     pinned = false;
+    const ep = node.closest?.('.ep-group');
+    if (ep && !ep.classList.contains('open')) ep.querySelector(':scope > .ep-btn')?.click();
     node.scrollIntoView({ block: 'center', behavior: reduced() ? 'auto' : 'smooth' });
     flashPingTarget(node);
     jumpState();
@@ -1281,6 +1283,7 @@ function message(ev) {
     }
     if (ev.text) node.append(document.createTextNode(ev.text));
   }
+  if (ev.command) node.dataset.command = ev.command;
   node.dataset.t = ev.t;
   return node;
 }
@@ -1440,6 +1443,7 @@ export class Renderer {
     // Trajectory: the dispatcher turn being drawn.
     this.turn = null;
     this.cur = null;
+    this.curT = 0;
     // The user's spoken messages in a voice call, by event id: seimei's replies to them carry the voice mark too.
     this.spoken = new Set();
   }
@@ -1538,11 +1542,11 @@ export class Renderer {
 
   findWatchEntry(watchId, replaces = null) {
     const direct = watchId && this.watchMessages.get(watchId);
-    if (direct && direct.node?.parentNode) return direct;
+    if (direct && direct.node?.parentNode && !direct.node.closest?.('.ep-group')) return direct;
     if (replaces != null) {
       const mapped = this.watchByMsgId.get(replaces);
       const via = mapped && this.watchMessages.get(mapped);
-      if (via && via.node?.parentNode) return via;
+      if (via && via.node?.parentNode && !via.node.closest?.('.ep-group')) return via;
     }
     return null;
   }
@@ -1898,6 +1902,7 @@ export class Renderer {
     // The last thing drawn, when it is an approval card (add sets it after this)
     this.card = null;
     if (this.cur && !node.dataset.id) node.dataset.id = this.cur;
+    if (this.curT && !node.dataset.t) node.dataset.t = String(this.curT);
     this.target.insertBefore(node, this.before);
     // What the last drawn node says happened ("dev finished"): a trigger line naming it right after repeats it
     this.said = node.dataset.said || null;
@@ -1973,6 +1978,7 @@ export class Renderer {
     const l = foldLabel(ev);
     if (!l && !this.folded?.node.parentNode) return;
     this.cur = ev.id;
+    this.curT = ev.t || 0;
     this.daily(ev);
     if (!this.folded?.node.parentNode) {
       const node = this.put(el('button', 'fold sl'), { keepFold: true });
@@ -2062,6 +2068,7 @@ export class Renderer {
     const b = el('button', 'btn tonal sl offerbtn');
     b.type = 'button';
     b.dataset.ask = ev.re;
+    if (ev.re != null) b.dataset.id = String(ev.re);
     b.append(svg(THR, 20), el('span', null, 'Ask on the side'));
     at.after(b);
   }
@@ -2088,6 +2095,7 @@ export class Renderer {
       return;
     }
     this.cur = ev.id;
+    this.curT = ev.t || 0;
     if (ev.type === 'system' && ev.handoff) {
       this.daily(ev);
       this.upgradeUserHandoff(ev.re, ev.handoff_action || 'queue');
@@ -2440,6 +2448,344 @@ export class Renderer {
   }
 }
 
+// ---------- finished episode folds ----------
+
+const EP_FALLBACK_MAX = 120;
+const SLASH_CMD_RE = /^\/(new|compact|stop|model|task|thread|usage|workers|watches|help)(?:\s|$)/i;
+
+// Collapses a multi-line or bulleted rollover recap into a compact summary string for a fold row.
+export function formatEpisodeRecap(recap) {
+  const lines = String(recap || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim().replace(/^(?:[#>*+\-\u2022]|\d+\.)\s+/, '').trim())
+    .filter(Boolean);
+  if (!lines.length) return '';
+  let out = lines[0];
+  for (let i = 1; i < lines.length; i++) {
+    out += /[.!?]$/.test(out) ? ` ${lines[i]}` : ` \u00B7 ${lines[i]}`;
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+export function clipEpisodeFallback(text) {
+  const flat = String(text || '').trim().replace(/\s+/g, ' ');
+  if (!flat) return '';
+  if (flat.length <= EP_FALLBACK_MAX) return flat;
+  return `${flat.slice(0, EP_FALLBACK_MAX - 1).trimEnd()}\u2026`;
+}
+
+// Summary text for a closed episode: recap first, else the first user message, else a generic label.
+export function episodeFoldText(ep, fallbackText = '') {
+  const recap = formatEpisodeRecap(ep?.recap);
+  if (recap) return recap;
+  const fb = clipEpisodeFallback(ep?.fallback || fallbackText);
+  return fb || 'Earlier conversation';
+}
+
+// Closed episode containing `id`, or null when `id` belongs to the current open session.
+export function episodeForId(list, id) {
+  if (!(id > 0) || !list?.length) return null;
+  for (const ep of list) {
+    if (id <= ep.end_id) return ep;
+  }
+  return null;
+}
+
+function collectEpisodes(r) {
+  const out = [];
+  if (Array.isArray(r?.episodes)) out.push(...r.episodes);
+  if (Array.isArray(r?.events)) {
+    for (const ev of r.events) {
+      if (ev?.episode && typeof ev.episode === 'object') out.push(ev.episode);
+    }
+  }
+  return out;
+}
+
+function isStaticRow(ch) {
+  return ch.classList.contains('older')
+    || ch.id === 'hello'
+    || ch.classList.contains('traj-empty')
+    || ch.classList.contains('pending')
+    || ch.classList.contains('live');
+}
+
+// Groups finished sessions in the Chat lane into collapsible fold rows while keeping the active session open.
+export class EpisodeFolder {
+  constructor(box) {
+    this.box = box;
+    this.byId = new Map();
+    this.sorted = [];
+    this.groups = new Map();
+    this.unfolded = new Set();
+    this.userClosed = new Set();
+  }
+
+  hasEpisodes() {
+    return this.sorted.length > 0;
+  }
+
+  list() {
+    return this.sorted.slice();
+  }
+
+  merge(eps) {
+    if (!Array.isArray(eps) || !eps.length) return false;
+    let changed = false;
+    for (const ep of eps) {
+      if (!ep || !(ep.id > 0) || !(ep.end_id > 0)) continue;
+      const prev = this.byId.get(ep.id);
+      if (!prev || prev.end_id !== ep.end_id || prev.start_id !== ep.start_id
+        || prev.recap !== ep.recap || prev.fallback !== ep.fallback
+        || prev.started_at !== ep.started_at || prev.ended_at !== ep.ended_at) {
+        this.byId.set(ep.id, ep);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.sorted = [...this.byId.values()].sort((a, b) => a.end_id - b.end_id);
+    }
+    return changed;
+  }
+
+  setOpen(epId, open, byUser = false) {
+    const g = this.groups.get(epId);
+    if (!g) return;
+    if (open) {
+      this.unfolded.add(epId);
+      this.userClosed.delete(epId);
+    } else {
+      this.unfolded.delete(epId);
+      if (byUser) this.userClosed.add(epId);
+    }
+    g.node.classList.toggle('open', open);
+    g.body.hidden = !open;
+    g.btn.setAttribute('aria-expanded', String(open));
+    this.syncDays();
+  }
+
+  makeGroup(ep) {
+    const node = el('div', 'ep-group');
+    node.dataset.ep = String(ep.id);
+    node.dataset.endId = String(ep.end_id);
+    if (ep.start_id) node.dataset.startId = String(ep.start_id);
+    const btn = el('button', 'ep-btn sl');
+    btn.type = 'button';
+    btn.setAttribute('aria-expanded', 'false');
+    const chev = svg(ICON.chev || CHEV, 16);
+    chev.classList.add('chev');
+    const textEl = el('span', 'ep-text');
+    const timeEl = el('span', 'ep-time');
+    btn.append(chev, textEl, timeEl);
+    const body = el('div', 'ep-body');
+    body.hidden = true;
+    node.append(btn, body);
+    const g = { ep, node, btn, textEl, timeEl, body };
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setOpen(ep.id, !node.classList.contains('open'), true);
+    });
+    this.groups.set(ep.id, g);
+    return g;
+  }
+
+  extractFallback(body) {
+    for (const ch of body.children) {
+      if (!ch.classList.contains('msg') || !ch.classList.contains('user')) continue;
+      if (ch.dataset.command) continue;
+      let raw = '';
+      if (ch.childNodes.length === 0) {
+        raw = ch.textContent || '';
+      } else {
+        for (const n of ch.childNodes) {
+          if (n.nodeType === 3) raw += n.textContent || '';
+        }
+      }
+      const trimmed = raw.trim();
+      if (!trimmed || SLASH_CMD_RE.test(trimmed)) continue;
+      return trimmed;
+    }
+    return '';
+  }
+
+  updateGroupMeta(g) {
+    const ep = this.byId.get(g.ep.id) || g.ep;
+    g.ep = ep;
+    let minId = 0;
+    let firstT = 0;
+    for (const ch of g.body.children) {
+      if (ch.classList.contains('day')) continue;
+      const cid = Number(ch.dataset.id);
+      if (cid > 0 && (!minId || cid < minId)) minId = cid;
+      const ct = Number(ch.dataset.t);
+      if (ct > 0 && !firstT) firstT = ct;
+    }
+    if (minId > 0) g.node.dataset.firstId = String(minId);
+    const t = ep.started_at || firstT || ep.ended_at || 0;
+    if (t) g.node.dataset.t = String(t);
+    g.textEl.textContent = episodeFoldText(ep, ep.fallback || this.extractFallback(g.body));
+    g.timeEl.textContent = t ? clock(t) : '';
+    g.timeEl.hidden = !t;
+    const hasOpenCard = !!g.body.querySelector('.wcard.approval:not(.settled), .wcard.asking');
+    const wantOpen = this.unfolded.has(ep.id) || (hasOpenCard && !this.userClosed.has(ep.id));
+    g.node.classList.toggle('open', wantOpen);
+    g.body.hidden = !wantOpen;
+    g.btn.setAttribute('aria-expanded', String(wantOpen));
+  }
+
+  insertOrdered(body, node) {
+    const nid = Number(node.dataset.id);
+    if (nid > 0) {
+      for (const ch of body.children) {
+        if (ch.classList.contains('day')) continue;
+        const cid = Number(ch.dataset.id);
+        if (cid > nid) {
+          body.insertBefore(node, ch);
+          return;
+        }
+      }
+    }
+    body.append(node);
+  }
+
+  sync() {
+    if (!this.sorted.length) return;
+    for (const [id, g] of [...this.groups.entries()]) {
+      if (g.node.parentNode !== this.box) this.groups.delete(id);
+    }
+    const seenGroup = new Set();
+    const prependRuns = new Map();
+    const appendRuns = new Map();
+    let lastEp = null;
+    for (const ch of [...this.box.children]) {
+      if (isStaticRow(ch) || ch.classList.contains('day')) continue;
+      if (ch.classList.contains('ep-group')) {
+        const epId = Number(ch.dataset.ep);
+        seenGroup.add(epId);
+        lastEp = this.byId.get(epId) || null;
+        continue;
+      }
+      const cid = Number(ch.dataset.id);
+      const ep = cid > 0 ? episodeForId(this.sorted, cid) : lastEp;
+      lastEp = ep;
+      if (!ep) continue;
+      let g = this.groups.get(ep.id);
+      if (!g) {
+        g = this.makeGroup(ep);
+        this.box.insertBefore(g.node, ch);
+        seenGroup.add(ep.id);
+      }
+      if (seenGroup.has(ep.id)) {
+        let list = appendRuns.get(ep.id);
+        if (!list) {
+          list = [];
+          appendRuns.set(ep.id, list);
+        }
+        list.push(ch);
+      } else {
+        let list = prependRuns.get(ep.id);
+        if (!list) {
+          list = [];
+          prependRuns.set(ep.id, list);
+        }
+        list.push(ch);
+      }
+    }
+    for (const [epId, nodes] of prependRuns.entries()) {
+      const g = this.groups.get(epId);
+      if (g) g.body.prepend(...nodes);
+    }
+    for (const [epId, nodes] of appendRuns.entries()) {
+      const g = this.groups.get(epId);
+      if (!g) continue;
+      for (const n of nodes) this.insertOrdered(g.body, n);
+    }
+    for (const [id, g] of [...this.groups.entries()]) {
+      const hasRow = [...g.body.children].some((c) => !c.classList.contains('day'));
+      if (!hasRow) {
+        g.node.remove();
+        this.groups.delete(id);
+      } else {
+        this.updateGroupMeta(g);
+      }
+    }
+    this.syncDays();
+  }
+
+  // Keeps day chips consistent with what is visible: a closed fold does not advance the visible day.
+  syncDays() {
+    let lastDay = null;
+    const syncContainer = (container, topLevel) => {
+      let i = 0;
+      while (i < container.children.length) {
+        const ch = container.children[i];
+        if (ch.classList.contains('day')) {
+          const next = container.children[i + 1];
+          if (!next || next.classList.contains('day')
+            || next.classList.contains('pending') || next.classList.contains('live')) {
+            ch.remove();
+            continue;
+          }
+          i++;
+          continue;
+        }
+        if (topLevel && isStaticRow(ch)) {
+          i++;
+          continue;
+        }
+        const t = Number(ch.dataset.t) || 0;
+        const dk = t > 0 ? dayKey(t) : null;
+        if (dk) {
+          const prev = i > 0 ? container.children[i - 1] : null;
+          const prevDay = prev?.classList.contains('day') ? prev : null;
+          if (dk !== lastDay) {
+            const label = dayLabel(t);
+            if (prevDay) {
+              if (prevDay.textContent !== label) prevDay.textContent = label;
+              prevDay.dataset.t = String(t);
+            } else {
+              const d = el('div', 'note day', label);
+              d.dataset.t = String(t);
+              container.insertBefore(d, ch);
+              i++;
+            }
+            lastDay = dk;
+          } else if (prevDay) {
+            prevDay.remove();
+            i--;
+          }
+        }
+        if (topLevel && ch.classList.contains('ep-group')) {
+          const g = this.groups.get(Number(ch.dataset.ep));
+          if (g) {
+            if (ch.classList.contains('open')) {
+              syncContainer(g.body, false);
+            } else {
+              for (const inner of [...g.body.children]) {
+                if (inner.classList.contains('day')) inner.remove();
+              }
+            }
+          }
+        }
+        i++;
+      }
+    };
+    syncContainer(this.box, true);
+  }
+}
+
+export const epFolder = new EpisodeFolder(thread);
+
+export function mergeEpisodes(list) {
+  if (!epFolder.merge(list)) return;
+  const stick = pinned;
+  epFolder.sync();
+  hello();
+  if (stick) toBottom();
+}
+
+export const cachedEpisodes = () => epFolder.list().slice(-50);
+
 const asks = new Map();
 const completedTurns = new Map();
 const pendingDoneTurns = new Map();
@@ -2708,7 +3054,7 @@ function trimLane(box) {
   const kids = box.children;
   let cutId = 0;
   for (let i = Math.max(0, kids.length - TRIM_TO); i < kids.length; i++) {
-    const id = Number(kids[i].dataset.id);
+    const id = Number(kids[i].dataset.id || kids[i].dataset.firstId);
     if (id > 0) { cutId = id; break; }
   }
   if (!cutId) return false;
@@ -2716,12 +3062,13 @@ function trimLane(box) {
   let cur = box.firstElementChild;
   while (cur) {
     const next = cur.nextElementSibling;
-    const id = Number(cur.dataset.id);
+    const id = Number(cur.dataset.endId || cur.dataset.id || cur.dataset.firstId);
     if (id >= cutId) break;
     const keep = cur.classList.contains('older') || cur.classList.contains('empty')
       || cur.classList.contains('traj-empty') || cur.classList.contains('live')
       || cur.classList.contains('asking')
-      || (cur.classList.contains('approval') && !cur.classList.contains('settled'));
+      || (cur.classList.contains('approval') && !cur.classList.contains('settled'))
+      || (cur.classList.contains('ep-group') && !!cur.querySelector('.wcard.approval:not(.settled), .wcard.asking'));
     if (!keep) {
       offscreenPing.removeNode(cur);
       unobserveClips(cur);
@@ -2741,7 +3088,7 @@ function trimLiveDom() {
   let minId = Infinity;
   for (const box of [thread, traj]) {
     for (let cur = box.firstElementChild; cur; cur = cur.nextElementSibling) {
-      const id = Number(cur.dataset.id);
+      const id = Number(cur.dataset.id || cur.dataset.firstId);
       if (id > 0) {
         if (id < minId) minId = id;
         break;
@@ -2770,6 +3117,12 @@ export function addEvent(ev) {
   let editedInPlace = false;
   try {
     route(ev);
+    if (ev.episode) {
+      epFolder.merge([ev.episode]);
+      epFolder.sync();
+    } else if (epFolder.hasEpisodes() && !inTraj(ev)) {
+      epFolder.sync();
+    }
     editedInPlace = liveRowEvents.some((info) => info.inPlace);
     appendLiveNodes();
     hello();
@@ -2920,6 +3273,8 @@ let firstId = null;
 let loadingOlder = false;
 
 export function loadHistory(r) {
+  const eps = collectEpisodes(r);
+  if (eps.length) epFolder.merge(eps);
   batching = true;
   try {
     r.events.forEach((ev) => route(ev));
@@ -2927,6 +3282,7 @@ export function loadHistory(r) {
     batching = false;
   }
   if (!r.fromCache && !r.state?.busy) main.finishLegacy();
+  if (epFolder.hasEpisodes()) epFolder.sync();
   firstId = r.events[0]?.id ?? null;
   older.hidden = olderT.hidden = !firstId || firstId <= 1;
   hello();
@@ -2957,9 +3313,16 @@ async function loadOlder(limit = 200) {
     page.finishLegacy();
     thread.insertBefore(frag, anchor);
     traj.insertBefore(fragT, anchorT);
-    // Drop the day chip that now repeats right after the inserted page.
-    for (const a of [anchor, anchorT]) {
-      if (a?.classList?.contains('day') && a.textContent === dayLabel(r.events.at(-1).t)) a.remove();
+    const pageEps = collectEpisodes(r);
+    if (pageEps.length) epFolder.merge(pageEps);
+    if (epFolder.hasEpisodes()) {
+      epFolder.sync();
+      if (anchorT?.classList?.contains('day') && anchorT.textContent === dayLabel(r.events.at(-1).t)) anchorT.remove();
+    } else {
+      // Drop the day chip that now repeats right after the inserted page.
+      for (const a of [anchor, anchorT]) {
+        if (a?.classList?.contains('day') && a.textContent === dayLabel(r.events.at(-1).t)) a.remove();
+      }
     }
     firstId = r.events[0].id;
     older.hidden = olderT.hidden = firstId <= 1;

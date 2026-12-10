@@ -1441,6 +1441,9 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let limit = limit.clamp(0, 1000) as usize;
     let ev = app.events.clone();
     let events: Vec<Event> = tokio::task::spawn_blocking(move || ev.before(before, limit)).await.unwrap_or_default();
+    let min_id = events.first().and_then(|e| e["id"].as_i64());
+    let max_id = events.last().and_then(|e| e["id"].as_i64());
+    let episodes = app.dispatcher.episodes.for_range(min_id, max_id);
     let events: Vec<Cow<Value>> = events.iter().map(|e| app.sized(e)).collect();
     let mut buf = Vec::with_capacity(events.len() * 256 + 1024);
     buf.extend_from_slice(b"{\"events\":[");
@@ -1450,7 +1453,9 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
         }
         let _ = serde_json::to_writer(&mut buf, e.as_ref());
     }
-    buf.extend_from_slice(b"],\"last\":");
+    buf.extend_from_slice(b"],\"episodes\":");
+    let _ = serde_json::to_writer(&mut buf, &episodes);
+    buf.extend_from_slice(b",\"last\":");
     let _ = serde_json::to_writer(&mut buf, &app.events.last_id());
     buf.extend_from_slice(b",\"state\":");
     let _ = serde_json::to_writer(&mut buf, &app.state());
@@ -2263,13 +2268,13 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
         && infos.is_empty()
         && let Some((cmd_name, cmd_arg)) = commands::parse(&said)
     {
-        let mut uev = json!({"type": "user", "text": said, "lane": "c"});
+        let mut uev = json!({"type": "user", "text": said, "lane": "c", "command": cmd_name});
         if let Some(c) = cid.as_deref() {
             uev["cid"] = json!(c);
         }
         let user_ev = app.events.add(uev);
         let user_id = user_ev["id"].as_i64().unwrap_or(0);
-        let reply_text = commands::run(&app, cmd_name, cmd_arg).await;
+        let reply_text = commands::run(&app, cmd_name, cmd_arg, user_id).await;
         let reply_ev = app.events.add(json!({
             "type": "assistant",
             "text": reply_text,
@@ -3057,6 +3062,43 @@ mod tests {
         let v = body_json(threads::gallery(State(app)).await).await;
         assert_eq!(v["items"].as_array().unwrap().len(), 1);
         assert_eq!(v["items"][0]["file"], "f1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn history_exposes_closed_episodes_across_pages() {
+        let (app, dir) = test_app("eps", None, Default::default(), |_, events, _| {
+            let u1 = events.add(json!({"type": "user", "text": "first topic", "lane": "c"}));
+            events.add(json!({"type": "assistant", "text": "first reply", "lane": "c", "re": u1["id"]}));
+        });
+        let end1 = app.events.last_id();
+        app.dispatcher.episodes.close(end1, Some("Wrapped up first topic."), &app.events).unwrap();
+        let u2 = app.events.add(json!({"type": "user", "text": "second topic", "lane": "c"}));
+        app.events.add(json!({"type": "assistant", "text": "second reply", "lane": "c", "re": u2["id"]}));
+        let end2 = app.events.last_id();
+        app.dispatcher.episodes.close(end2, None, &app.events).unwrap();
+        let u3 = app.events.add(json!({"type": "user", "text": "current topic", "lane": "c"}));
+        app.events.add(json!({"type": "assistant", "text": "current reply", "lane": "c", "re": u3["id"]}));
+
+        let v = body_json(history(State(app.clone()), Query([("limit".into(), "200".into())].into())).await).await;
+        let eps = v["episodes"].as_array().expect("episodes array");
+        assert_eq!(eps.len(), 2, "{v}");
+        assert_eq!(eps[0]["id"], json!(1));
+        assert_eq!(eps[0]["end_id"], json!(end1));
+        assert_eq!(eps[0]["recap"], json!("Wrapped up first topic."));
+        assert_eq!(eps[1]["id"], json!(2));
+        assert!(eps[1].get("recap").is_none());
+        assert_eq!(eps[1]["fallback"], json!("second topic"));
+
+        // Older page query also includes episodes covering those events.
+        let older = body_json(
+            history(State(app), Query([("before".into(), u3["id"].to_string()), ("limit".into(), "4".into())].into()))
+                .await,
+        )
+        .await;
+        let older_eps = older["episodes"].as_array().expect("older episodes array");
+        assert!(older_eps.iter().any(|e| e["id"] == 1));
+        assert!(older_eps.iter().any(|e| e["id"] == 2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

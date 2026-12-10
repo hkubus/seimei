@@ -1,6 +1,6 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
 import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, snack, say, getJSON, setHello } from './util.js';
-import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, mainComposer, setCommands } from './chat.js';
+import { render, onDelta, clearLive, addEvent, loadHistory, mergeEpisodes, cachedEpisodes, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, mainComposer, setCommands } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft, activePageComposer } from './agents.js';
 import { initAutofocus } from './autofocus.js';
 import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
@@ -41,7 +41,7 @@ let raw = [];
 const KEEP_CHAT = 300;
 // An older copy is not drawn: a night brings about a thousand events, and drawing a copy only to reload it would flash.
 const KEPT_FOR = 4 * 3600e3;
-const saveChat = () => keep.later('chat', () => ({ events: raw.slice(-KEEP_CHAT), at: Date.now() }));
+const saveChat = () => keep.later('chat', () => ({ events: raw.slice(-KEEP_CHAT), episodes: cachedEpisodes(), at: Date.now() }));
 
 // ---------- pages ----------
 
@@ -542,7 +542,7 @@ async function start() {
   const kept = copy && Date.now() - (copy.at || 0) < KEPT_FOR ? copy.events : null;
   if (kept?.length) {
     raw = kept;
-    loadHistory({ events: kept, fromCache: true });
+    loadHistory({ events: kept, episodes: copy.episodes || [], fromCache: true });
     lastId = kept.at(-1).id;
     show(location.hash.slice(1) || 'chat');
     render();
@@ -579,6 +579,9 @@ async function start() {
       loadHistory(r);
       lastId = r.last;
       raw = r.events;
+      saveChat();
+    } else if (Array.isArray(r.episodes) && r.episodes.length) {
+      mergeEpisodes(r.episodes);
       saveChat();
     }
     S.session = r.state;

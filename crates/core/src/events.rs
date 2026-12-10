@@ -810,6 +810,49 @@ impl EventLog {
         rev.reverse();
         rev
     }
+
+    /// Visits stored events with `start_id <= id <= end_id` in rising id order.
+    pub fn for_each_in_range(&self, start_id: i64, end_id: i64, mut visit: impl FnMut(&Value)) {
+        if end_id < start_id {
+            return;
+        }
+        let cached: Option<Vec<Event>> = {
+            let g = self.inner.lock().unwrap();
+            if !g.has_older || g.events.front().is_some_and(|(e, _)| id(e) <= start_id) {
+                Some(
+                    g.events
+                        .iter()
+                        .map(|(e, _)| e)
+                        .filter(|e| {
+                            let eid = id(e);
+                            eid >= start_id && eid <= end_id
+                        })
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(evs) = cached {
+            for ev in evs {
+                visit(&ev);
+            }
+            return;
+        }
+        scan_disk_from(&self.path, Some(start_id), |trimmed| {
+            let Ok(ev) = serde_json::from_slice::<Value>(trimmed) else { return true };
+            let eid = id(&ev);
+            if eid < start_id {
+                return true;
+            }
+            if eid > end_id {
+                return false;
+            }
+            visit(&ev);
+            true
+        });
+    }
 }
 
 impl Inner {

@@ -134,6 +134,17 @@ export function svg(path, size = 16) {
 export function flash(root, id) {
   const node = root.querySelector(`[data-id="${id}"]:not(.day, .trig, .evline)`) || root.querySelector(`[data-id="${id}"]`);
   if (!node) return null;
+  const ep = node.closest('.ep-group');
+  if (ep && !ep.classList.contains('open')) {
+    const btn = ep.querySelector(':scope > .ep-btn');
+    if (btn?.click) btn.click();
+    else {
+      const body = ep.querySelector(':scope > .ep-body');
+      if (body) body.hidden = false;
+      ep.classList.add('open');
+      btn?.setAttribute('aria-expanded', 'true');
+    }
+  }
   const trace = node.closest('.turn-trace');
   if (trace && !trace.classList.contains('open')) {
     const body = trace.querySelector('.trace-body');

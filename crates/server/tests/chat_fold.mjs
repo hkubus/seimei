@@ -28,8 +28,16 @@ function matchSingle(node, sel) {
     if (node.tagName !== tagM[1].toUpperCase()) return false;
     rest = rest.slice(tagM[0].length);
   }
+  const negs = [];
+  rest = rest.replace(/:not\(([^)]+)\)/g, (_, inner) => {
+    negs.push(inner.trim());
+    return '';
+  });
   for (const m of rest.matchAll(/\.([a-zA-Z0-9_-]+)/g)) {
     if (!node.classList.contains(m[1])) return false;
+  }
+  for (const neg of negs) {
+    if (neg.split(',').some((s) => matchSingle(node, s.trim()))) return false;
   }
   for (const m of rest.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)) {
     const attr = m[1];
@@ -49,8 +57,27 @@ function matchSingle(node, sel) {
   return true;
 }
 
+function splitTopLevelCommas(sel) {
+  const out = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < sel.length; i++) {
+    const c = sel[i];
+    if (c === '(') depth++;
+    else if (c === ')') depth = Math.max(0, depth - 1);
+    else if (c === ',' && depth === 0) {
+      const part = sel.slice(start, i).trim();
+      if (part) out.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = sel.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
 function query(root, sel, firstOnly) {
-  const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+  const parts = splitTopLevelCommas(sel);
   const out = [];
   const walk = (parent, directOnly, singleSel) => {
     for (const ch of parent.childNodes) {
@@ -144,8 +171,20 @@ function makeNode(tag = 'div', cls = null, text = null) {
       for (const fn of [...(this._listeners.get(ev.type) || [])]) fn(ev);
       return !ev.defaultPrevented;
     },
+    click() {
+      this.dispatchEvent({ type: 'click', stopPropagation() {}, preventDefault() {} });
+    },
+    scrollIntoView() {},
     getBoundingClientRect() { return { top: 0, bottom: 40, height: 40, width: 320 }; },
     matches(sel) { return sel.split(',').some((s) => matchSingle(this, s.trim())); },
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
     closest(sel) {
       let cur = this;
       while (cur && cur.nodeType === 1) {
@@ -297,7 +336,7 @@ export const view = () => {};
 export const snack = () => {};
 export const finePointer = true;
 export const toLogin = () => {};
-export const ICON = { close: '', down: '' };
+export const ICON = { close: '', down: '', chev: '' };
 export const wearShape = () => {};
 export const say = () => {};
 export const enter = () => {};
@@ -330,7 +369,16 @@ registerHooks({
 });
 
 const root = new URL('../../../', import.meta.url);
-const { Renderer, addEvent } = await import(new URL('web/chat.js', root));
+const {
+  Renderer,
+  addEvent,
+  loadHistory,
+  mergeEpisodes,
+  EpisodeFolder,
+  formatEpisodeRecap,
+  episodeFoldText,
+  episodeForId,
+} = await import(new URL('web/chat.js', root));
 
 const fails = [];
 const check = (what, want, got) => {
@@ -571,6 +619,233 @@ function makePair(opts = {}) {
   worker.add({ id: 2, type: 'system', level: 'warn', quiet: true, text: 'some quiet diagnostic', t: 1700000961 });
   worker.add({ id: 3, type: 'system', level: 'error', text: 'Turn failed: boom', t: 1700000962 });
   check('single-lane renderer hides quiet/cache notes and keeps real error', 1, workerBox.children.filter((n) => n.classList.contains('note') && !n.classList.contains('day')).length);
+}
+
+// 10. Pure episode fold helpers: recap formatting, fallback priority, 120-char clip, and id-range lookup.
+{
+  check('formatEpisodeRecap: bulleted multi-line recap', 'Active: shipped fold. Next: deploy tonight', formatEpisodeRecap('- Active: shipped fold.\n- Next: deploy tonight\n'));
+  check('formatEpisodeRecap: plain sentence stays intact', 'Asked about disk alerts.', formatEpisodeRecap('Asked about disk alerts.'));
+  check('episodeFoldText: recap wins over fallback', 'Recap text', episodeFoldText({ recap: '- Recap text', fallback: 'user fallback' }, 'dom fallback'));
+  check('episodeFoldText: falls back to ep.fallback when recap missing', 'deploy nginx', episodeFoldText({ recap: null, fallback: 'deploy nginx' }, 'dom fallback'));
+  check('episodeFoldText: falls back to DOM user message when ep.fallback missing', 'check backups', episodeFoldText({ recap: null }, '  check   backups '));
+  const clipped = episodeFoldText({ recap: null }, 'x'.repeat(140));
+  check('episodeFoldText: clips long fallback to 120 chars with ellipsis', 120, clipped.length);
+  check('episodeFoldText: clipped fallback ends with ellipsis', true, clipped.endsWith('\u2026'));
+  check('episodeFoldText: empty falls back to Earlier conversation', 'Earlier conversation', episodeFoldText({ recap: null }, ''));
+
+  const eps = [
+    { id: 1, start_id: 1, end_id: 10 },
+    { id: 2, start_id: 11, end_id: 25 },
+  ];
+  check('episodeForId: empty list returns null', null, episodeForId([], 5));
+  check('episodeForId: maps ids to closed episodes and leaves newer open', [1, 1, 2, 2, null], [1, 10, 11, 25, 26].map((id) => episodeForId(eps, id)?.id ?? null));
+}
+
+// 11. EpisodeFolder: history grouping, fallback skipping commands, expand/collapse, and day dividers across midnight.
+{
+  const box = makeNode('div');
+  box._isRoot = true;
+  const r = new Renderer(box, null, { compact: true, global: true });
+  const folder = new EpisodeFolder(box);
+
+  // Day 1 = 86400 * 20000, Day 2 = 86400 * 20001.
+  const d1 = 86400 * 20000 + 36000;
+  const d2Early = 86400 * 20001 + 32400;
+  const d2Noon = 86400 * 20001 + 43200;
+
+  // Episode 1 spans Day 1 -> Day 2 with a bulleted recap.
+  r.add({ id: 1, type: 'user', text: 'first episode msg', lane: 'c', t: d1 });
+  r.add({ id: 2, type: 'assistant', text: 'reply next morning', lane: 'c', re: 1, t: d2Early });
+  // Episode 2 has no recap and starts with a /usage command before the real user message.
+  r.add({ id: 3, type: 'user', text: '/usage', lane: 'c', command: 'usage', t: d2Noon });
+  r.add({ id: 4, type: 'assistant', text: 'Today: 2k', lane: 'c', re: 3, command: 'usage', t: d2Noon + 1 });
+  r.add({ id: 5, type: 'user', text: 'check nginx certs', lane: 'c', t: d2Noon + 2 });
+  r.add({ id: 6, type: 'assistant', text: 'Certs valid.', lane: 'c', re: 5, t: d2Noon + 3 });
+  // Episode 3 (current active session) stays open.
+  r.add({ id: 7, type: 'user', text: 'current active msg', lane: 'c', t: d2Noon + 10 });
+  r.add({ id: 8, type: 'assistant', text: 'Current reply.', lane: 'c', re: 7, t: d2Noon + 11 });
+
+  // Before any closed episodes exist, nothing folds.
+  folder.sync();
+  check('pre-rollover: zero episode folds', 0, box.querySelectorAll('.ep-group').length);
+
+  folder.merge([
+    { id: 1, start_id: 1, end_id: 2, started_at: d1, ended_at: d2Early, recap: '- Checked logs.\n- All green.' },
+    { id: 2, start_id: 3, end_id: 6, started_at: d2Noon, ended_at: d2Noon + 3, recap: null },
+  ]);
+  folder.sync();
+
+  const groups = box.querySelectorAll('.ep-group');
+  check('two finished episodes folded', 2, groups.length);
+  check('ep1 collapsed by default', false, groups[0].classList.contains('open'));
+  check('ep1 body hidden by default', true, groups[0].querySelector(':scope > .ep-body').hidden);
+  check('ep1 fold text shows formatted recap', 'Checked logs. All green.', groups[0].querySelector('.ep-text').textContent);
+  check('ep2 fold text skips /usage command and uses first user msg', 'check nginx certs', groups[1].querySelector('.ep-text').textContent);
+  check('current active session stays top-level and open', ['7', '8'], box.children.filter((n) => n.classList.contains('msg')).map((n) => String(n.dataset.id)));
+  check('day chips while ep1 collapsed: Day 1 before ep1 and Day 2 before ep2', ['Day 20000', 'Day 20001'], box.children.filter((n) => n.classList.contains('day')).map((n) => n.textContent));
+
+  // Expanding ep1 reveals its messages and moves Day 2 inside ep1 before msg 2 (no duplicate Day 2 before ep2).
+  groups[0].querySelector(':scope > .ep-btn').click();
+  check('ep1 opens on click', true, groups[0].classList.contains('open'));
+  check('ep1 body visible when open', false, groups[0].querySelector(':scope > .ep-body').hidden);
+  check('ep1 aria-expanded true when open', 'true', groups[0].querySelector(':scope > .ep-btn').getAttribute('aria-expanded'));
+  check('top-level day chips when ep1 open: only Day 1', ['Day 20000'], box.children.filter((n) => n.classList.contains('day')).map((n) => n.textContent));
+  check('inner day chips in ep1 when open: Day 2 before msg 2', ['Day 20001'], groups[0].querySelector(':scope > .ep-body').children.filter((n) => n.classList.contains('day')).map((n) => n.textContent));
+
+  // Collapsing ep1 restores top-level Day 2 before ep2.
+  groups[0].querySelector(':scope > .ep-btn').click();
+  check('ep1 closes on second click', false, groups[0].classList.contains('open'));
+  check('top-level day chips restored after closing ep1', ['Day 20000', 'Day 20001'], box.children.filter((n) => n.classList.contains('day')).map((n) => n.textContent));
+}
+
+// 12. Pagination: prepending an older page merges into a split episode without duplicating its fold row.
+{
+  const box = makeNode('div');
+  box._isRoot = true;
+  const olderBtn = makeNode('button', 'older');
+  box.append(olderBtn);
+  const folder = new EpisodeFolder(box);
+  const newer = new Renderer(box, null, { compact: true, global: true });
+
+  const t0 = 86400 * 20010 + 36000;
+  // Newer page loads the second half of ep 2 (ids 20-21) and active ep 3 (ids 30-31).
+  newer.add({ id: 20, type: 'user', text: 'second half of ep2', lane: 'c', t: t0 + 100 });
+  newer.add({ id: 21, type: 'assistant', text: 'ep2 end', lane: 'c', re: 20, t: t0 + 101 });
+  newer.add({ id: 30, type: 'user', text: 'active ep3', lane: 'c', t: t0 + 200 });
+  newer.add({ id: 31, type: 'assistant', text: 'active reply', lane: 'c', re: 30, t: t0 + 201 });
+  folder.merge([{ id: 2, start_id: 11, end_id: 21, started_at: t0 + 50, ended_at: t0 + 101, recap: null }]);
+  folder.sync();
+  check('pagination initial: 1 fold (ep2)', 1, box.querySelectorAll('.ep-group').length);
+  const ep2Initial = box.querySelector('.ep-group');
+  check('pagination initial: ep2 fallback from loaded tail', 'second half of ep2', ep2Initial.querySelector('.ep-text').textContent);
+
+  // User opens ep2 before loading older history; open state must be preserved across prepend.
+  ep2Initial.querySelector(':scope > .ep-btn').click();
+  check('pagination initial: ep2 opened by user', true, ep2Initial.classList.contains('open'));
+
+  // Older page loads ep 1 (ids 1-2) and first half of ep 2 (ids 11-12).
+  const frag = makeFragment();
+  const page = new Renderer(frag, null, { compact: true, global: true });
+  page.add({ id: 1, type: 'user', text: 'ep1 prompt', lane: 'c', t: t0 });
+  page.add({ id: 2, type: 'assistant', text: 'ep1 reply', lane: 'c', re: 1, t: t0 + 1 });
+  page.add({ id: 11, type: 'user', text: 'true first msg of ep2', lane: 'c', t: t0 + 50 });
+  page.add({ id: 12, type: 'assistant', text: 'ep2 mid', lane: 'c', re: 11, t: t0 + 51 });
+  box.insertBefore(frag, olderBtn.nextElementSibling);
+  folder.merge([
+    { id: 1, start_id: 1, end_id: 2, started_at: t0, ended_at: t0 + 1, recap: 'Wrapped up ep1.' },
+    { id: 2, start_id: 11, end_id: 21, started_at: t0 + 50, ended_at: t0 + 101, recap: null },
+  ]);
+  folder.sync();
+
+  const groups = box.querySelectorAll('.ep-group');
+  check('pagination merged: exactly 2 episode folds (ep1, ep2)', ['1', '2'], groups.map((g) => String(g.dataset.ep)));
+  check('pagination merged: ep1 collapsed with recap', 'Wrapped up ep1.', groups[0].querySelector('.ep-text').textContent);
+  check('pagination merged: ep2 kept open state', true, groups[1].classList.contains('open'));
+  check('pagination merged: ep2 messages in chronological order', ['11', '12', '20', '21'], groups[1].querySelector(':scope > .ep-body').children.filter((n) => n.classList.contains('msg')).map((n) => String(n.dataset.id)));
+  check('pagination merged: ep2 fallback updated to true first user message', 'true first msg of ep2', groups[1].querySelector('.ep-text').textContent);
+}
+
+// 13. Unsettled approval card inside a closed episode keeps that episode expanded so cards are never hidden.
+{
+  const box = makeNode('div');
+  box._isRoot = true;
+  const r = new Renderer(box, null, { compact: true, global: true });
+  const folder = new EpisodeFolder(box);
+  const t = 1700010000;
+  r.add({ id: 1, type: 'user', text: 'run deploy', lane: 'c', t });
+  r.add({ id: 2, type: 'approval', aid: 'a-open', who: 'worker', action: 'command', target: 'run cmd', detail: 'deploy.sh', lane: 'c', t: t + 1 });
+  r.add({ id: 3, type: 'user', text: 'next session', lane: 'c', t: t + 10 });
+  folder.merge([{ id: 1, start_id: 1, end_id: 2, started_at: t, ended_at: t + 2, recap: 'Started deploy.' }]);
+  folder.sync();
+  const g = box.querySelector('.ep-group');
+  check('unsettled approval card auto-opens its closed episode', true, g.classList.contains('open'));
+  check('unsettled approval card body is visible', false, g.querySelector(':scope > .ep-body').hidden);
+
+  // Settled approval card inside a closed episode stays collapsed by default.
+  const box2 = makeNode('div');
+  box2._isRoot = true;
+  const r2 = new Renderer(box2, null, { compact: true, global: true });
+  const folder2 = new EpisodeFolder(box2);
+  r2.add({ id: 1, type: 'user', text: 'run deploy', lane: 'c', t });
+  r2.add({ id: 2, type: 'approval', aid: 'a-done', who: 'worker', action: 'command', target: 'run cmd', detail: 'deploy.sh', lane: 'c', t: t + 1 });
+  r2.add({ id: 3, type: 'approval_done', aid: 'a-done', outcome: 'approved', chosen: 'Allow', lane: 'c', t: t + 2 });
+  r2.add({ id: 4, type: 'user', text: 'next session', lane: 'c', t: t + 10 });
+  folder2.merge([{ id: 1, start_id: 1, end_id: 3, started_at: t, ended_at: t + 3, recap: 'Ran deploy.' }]);
+  folder2.sync();
+  const g2 = box2.querySelector('.ep-group');
+  check('settled approval card stays collapsed', false, g2.classList.contains('open'));
+  check('settled approval card body is hidden', true, g2.querySelector(':scope > .ep-body').hidden);
+}
+
+// 14. Live /new rollover via addEvent folds prior messages smoothly and leaves /new + confirmation open below.
+{
+  const thread = getById('thread');
+  const traj = getById('traj');
+  const t = 1700020000;
+  addEvent({ id: 1100, type: 'user', text: 'check cluster health', lane: 'c', t });
+  addEvent({ id: 1101, type: 'assistant', text: 'All nodes healthy.', lane: 'c', re: 1100, t: t + 1 });
+  addEvent({ id: 1102, type: 'user', text: '/new', lane: 'c', command: 'new', t: t + 5 });
+  addEvent({
+    id: 1103,
+    type: 'system',
+    lane: 't',
+    quiet: true,
+    text: 'Started a fresh session.',
+    episode: {
+      id: 100,
+      start_id: 1100,
+      end_id: 1101,
+      started_at: t,
+      ended_at: t + 5,
+      recap: '- Checked cluster health.\n- All nodes healthy.',
+      fallback: 'check cluster health',
+    },
+    t: t + 6,
+  });
+  addEvent({ id: 1104, type: 'assistant', text: 'Started a fresh session with recap and recent messages.', lane: 'c', re: 1102, command: 'new', t: t + 7 });
+
+  const fold = thread.querySelector('.ep-group[data-ep="100"]');
+  check('live /new: closed episode fold created', true, !!fold);
+  check('live /new: closed episode is collapsed', false, fold.classList.contains('open'));
+  check('live /new: closed episode shows formatted recap', 'Checked cluster health. All nodes healthy.', fold.querySelector('.ep-text').textContent);
+  check('live /new: prior messages moved into collapsed body', ['1100', '1101'], fold.querySelector(':scope > .ep-body').children.filter((n) => n.classList.contains('msg') && Number(n.dataset.id) >= 1100).map((n) => String(n.dataset.id)));
+  const openIds = thread.children.filter((n) => n.classList.contains('msg') && Number(n.dataset.id) >= 1100).map((n) => String(n.dataset.id));
+  check('live /new: /new and confirmation remain open in new session', ['1102', '1104'], openIds);
+  check('live /new: trajectory received rollover notice', true, traj.children.some((n) => n.classList.contains('note') && n.textContent.includes('Started a fresh session.')));
+
+  // Jumping to a message inside a collapsed episode opens the fold and targets the inner message, not the wrapper.
+  const target = thread.querySelector('[data-id="1100"]:not(.day, .trig, .evline)');
+  check('jump into fold: resolves inner message node', 'msg user', target?.className);
+  const hostFold = target.closest('.ep-group');
+  hostFold.querySelector(':scope > .ep-btn').click();
+  check('jump into fold: opens host episode fold', true, hostFold.classList.contains('open'));
+  check('jump into fold: inner body is revealed', false, hostFold.querySelector(':scope > .ep-body').hidden);
+
+  // Live auto-rollover (no /new): a message sent during flush with id > end_id stays open while prior turns fold.
+  addEvent({ id: 1200, type: 'user', text: 'deploy staging', lane: 'c', t: t + 100 });
+  addEvent({ id: 1201, type: 'assistant', text: 'Staging deployed.', lane: 'c', re: 1200, t: t + 101 });
+  addEvent({ id: 1202, type: 'user', text: 'queued during auto rollover', lane: 'c', t: t + 105 });
+  addEvent({
+    id: 1203,
+    type: 'system',
+    lane: 't',
+    quiet: true,
+    text: 'Started a fresh session (180k tokens).',
+    episode: {
+      id: 101,
+      start_id: 1102,
+      end_id: 1201,
+      started_at: t + 100,
+      ended_at: t + 105,
+      recap: null,
+      fallback: 'deploy staging',
+    },
+    t: t + 106,
+  });
+  const autoFold = thread.querySelector('.ep-group[data-ep="101"]');
+  check('live auto-rollover: episode fold created', true, !!autoFold);
+  check('live auto-rollover: falls back to first non-command user message', 'deploy staging', autoFold.querySelector('.ep-text').textContent);
+  check('live auto-rollover: message queued during flush stays open outside fold', ['1202'], thread.children.filter((n) => n.classList.contains('msg') && Number(n.dataset.id) >= 1200).map((n) => String(n.dataset.id)));
 }
 
 if (fails.length) {

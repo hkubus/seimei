@@ -17,6 +17,7 @@ pub mod cost;
 pub mod deploys;
 pub mod dispatcher;
 pub mod dsh_web;
+pub mod episodes;
 pub mod events;
 pub mod export;
 pub mod files;

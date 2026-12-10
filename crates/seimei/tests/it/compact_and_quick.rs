@@ -1058,6 +1058,16 @@ async fn run_episode_rollover(state: PathBuf, work: PathBuf, log: PathBuf) {
     assert_eq!(notice["lane"], json!("t"));
     assert_eq!(notice["quiet"], json!(true));
     assert!(notice.get("level").is_none());
+    let new_uid = new_res["id"].as_i64().unwrap();
+    assert_eq!(notice["episode"]["id"], json!(1));
+    assert_eq!(notice["episode"]["end_id"], json!(new_uid - 1));
+    assert!(
+        notice["episode"]["recap"].as_str().is_some_and(|r| r.contains("Active work: continuing current episode.")),
+        "{notice}"
+    );
+    assert_eq!(notice["episode"]["fallback"], json!("remember alpha"));
+    assert_eq!(srv.dispatcher.episodes.list().len(), 1);
+    assert!(state.join("episodes.json").exists(), "episodes.json persisted after /new");
     assert!(
         !new_evs.iter().any(|e| e["type"] == "system" && e["lane"] == "c"),
         "rollover must not emit noisy chat system events: {new_evs:?}"
@@ -1116,6 +1126,7 @@ async fn run_episode_rollover(state: PathBuf, work: PathBuf, log: PathBuf) {
     let after_prompt_msg = heard(&log).pop().unwrap();
     assert!(after_prompt_msg.starts_with("[seimei] After compaction"), "{after_prompt_msg}");
     assert!(after_prompt_msg.contains("after prompt rollover"), "{after_prompt_msg}");
+    assert_eq!(srv2.dispatcher.episodes.list().len(), 2, "prompt-change rollover persists episode 2");
 
     tokio::time::timeout(Duration::from_secs(10), srv2.dispatcher.close()).await.unwrap();
     let _ = disp2.await;
