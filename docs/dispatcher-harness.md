@@ -15,7 +15,7 @@ The dispatcher relies on a small set of session capabilities from its harness. C
 - **Denied paths**: `deny_paths` passed as `permissions.deny` rules on Claude Code.
 - **Approval cards**: whatever the agent would ask in a terminal becomes a card.
 - **Questions**: multiple-choice questions become question cards.
-- **Compaction**: automatic or on-demand compaction, followed by the After compaction block (notes, open board items, running shikigami, and recent user messages).
+- **Episode rollover and compaction**: automatic fresh-session rollover (when `compact_window` is exceeded, after 45 minutes idle with at least 40k tokens, or when the system prompt changes while idle) and manual `/new` close the old harness session after a brief trajectory-only flush turn and seed the fresh session with `notes.md`, open board items, running shikigami, a concise recap, and the last 10 chat messages. Manual `/compact` still runs in-place compaction when supported.
 - **Resume**: reconnecting to the same conversation after a restart or deploy, or rolling over cleanly when the harness cannot resume.
 - **System prompt**: `dispatcher.md` on top of the harness's own prompt, plus a fixed session name on Claude Code for peer replies.
 - **Images and files**: photos as image blocks when supported, attached files as paths in text.
@@ -47,7 +47,7 @@ Where a protocol differs, seimei handles the gap directly:
 - **Mid-turn messages**: Claude Code, Antigravity CLI, Codex app-server, and other steerable ACP agents steer the running turn directly. Agents that take one prompt at a time queue mid-turn messages until the turn ends, and an interrupt clears the queue before cancelling.
 - **MCP transport**: seimei serves Streamable HTTP MCP on `127.0.0.1` at `/_mcp/{plugin}` with a per-session bearer token. It prefers HTTP whenever the agent supports it (`mcpCapabilities.http` on ACP, or URL servers on Codex). Otherwise it falls back to stdio (`seimei plugin seimei` and `seimei plugin <name>`), authenticated on `plugins.sock` by token and process tree.
 - **Questions on ACP**: ACP v1 has no question request. seimei's MCP server exposes an `ask` tool that raises the same question card on any harness.
-- **Compaction and `compact_window`**: `[dispatcher] compact_window` sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` on Claude Code only. Codex and ACP agents use their own automatic compaction windows. Manual and idle compaction send `/compact` on Claude Code and Antigravity CLI, with `CHECKPOINT` detection on Antigravity CLI.
+- **Compaction and `compact_window`**: `[dispatcher] compact_window` triggers automatic fresh-session rollover after a turn on harnesses that report per-turn context usage, and sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` as a mid-turn safety net on Claude Code. Manual `/compact` sends `/compact` on Claude Code and Antigravity CLI, with `CHECKPOINT` detection on Antigravity CLI.
 - **The checklist**: only Claude Code has a `PreCompact` hook. On Codex and ACP agents, `notes.md` and the After compaction block carry what must survive.
 - **The compaction signal**: Claude Code emits `compact_boundary`, Codex reports a compaction item, and Antigravity CLI detects new `CHECKPOINT` records in its transcript. Generic ACP agents without a compaction signal get no After compaction block.
 - **Usage and pricing**: `cost.rs` and `usage_cache.rs` track tokens, spend, and prompt-cache rates across Claude Code, Antigravity CLI, and Codex. Published API rate tables cover Claude, Gemini, and GPT or Codex models.
@@ -102,7 +102,7 @@ Most of the seed comes from disk via `recall.rs`:
 
 - `notes.md`, the dispatcher's persistent notes.
 - Open board items and running shikigami.
-- The user's last five messages from the event log.
+- The last 10 chat messages (user and assistant) from the event log, plus any short recap from the closing session's flush turn.
 
 Before a planned restart or deploy on a non-resumable harness, seimei also keeps rollover state:
 

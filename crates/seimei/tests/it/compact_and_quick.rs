@@ -974,3 +974,150 @@ async fn run_steerable_acp_watch(state: PathBuf, work: PathBuf, fake: PathBuf) {
     disp.abort();
     http.abort();
 }
+
+#[test]
+fn fresh_episode_rollover_via_new_and_prompt_change() {
+    let base = std::env::temp_dir().join(format!("seimei-episode-rollover-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (state, work, agent) = (base.join("state"), base.join("work"), base.join("agent"));
+    for d in [&state, &work, &agent, &base.join("cfg/seimei"), &base.join("run")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let log = base.join("heard.jsonl");
+    let mut env = crate::env::Env::lock();
+    env.set("SEIMEI_CLAUDE", root.join("tests/fakes/claude.py"));
+    env.set("CLAUDE_CONFIG_DIR", &agent);
+    env.set("FAKE_CLAUDE_LOG", &log);
+    env.set("XDG_CONFIG_HOME", base.join("cfg"));
+    env.set("XDG_RUNTIME_DIR", base.join("run"));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(run_episode_rollover(state, work.canonicalize().unwrap(), log));
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+async fn run_episode_rollover(state: PathBuf, work: PathBuf, log: PathBuf) {
+    use seimei_core::tasks::{self, NewTask};
+
+    let (srv, port, http) = start_app(&state, &work, "").await;
+    std::fs::write(state.join("notes.md"), "Durable fact: production uses port 8417.").unwrap();
+    srv.board.lock().unwrap().add(NewTask::new("Ship episode rollover", "seimei", tasks::YOU)).unwrap();
+    {
+        let board = srv.board.clone();
+        let _ = srv.dispatcher.recall.set(Box::new(move || {
+            Some(format!("## Open board items\n{}\n\n## Shikigami at work\n(none)", board.lock().unwrap().text(false)))
+        }));
+    }
+
+    let disp = tokio::spawn(srv.dispatcher.clone().run());
+
+    // Initial conversation establishes chat history and a live session id.
+    let evs1 = turn(&srv, "remember alpha").await;
+    assert!(evs1.iter().any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap().contains("remember alpha")));
+    let (_, old_sid) = crate::dispatcher::saved(&state);
+
+    // /new while a turn is running returns a clear busy message and never interrupts the active turn.
+    let busy_from = srv.events.last_id();
+    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    assert!(
+        until(10, || {
+            after(&srv, busy_from)
+                .iter()
+                .any(|e| e["type"] == "assistant" && e["text"] == "Halfway through the long task.")
+        })
+        .await
+    );
+    let busy_new = send_api(port, json!({"text": "/new", "cid": "cid-new-busy"})).await;
+    assert_eq!(busy_new["mode"], json!("command"));
+    assert_eq!(busy_new["command"], json!("new"));
+    assert!(busy_new["reply"]["text"].as_str().unwrap().contains("busy"), "{busy_new}");
+    assert!(
+        until(15, || {
+            !srv.dispatcher.busy()
+                && after(&srv, busy_from).iter().any(|e| e["type"] == "assistant" && e["text"] == "Long task finished.")
+        })
+        .await
+    );
+    assert_eq!(crate::dispatcher::saved(&state).1, old_sid, "busy /new must not interrupt or reset the session");
+
+    // Manual /new while idle runs the trajectory-only flush turn, resets to a fresh session id, and confirms inline.
+    let before_new = srv.events.last_id();
+    let new_res = send_api(port, json!({"text": "/new", "cid": "cid-new"})).await;
+    assert_eq!(new_res["mode"], json!("command"));
+    assert_eq!(new_res["command"], json!("new"));
+    assert!(new_res["reply"]["text"].as_str().unwrap().contains("Started a fresh session with recap"), "{new_res}");
+    let (_, new_sid) = crate::dispatcher::saved(&state);
+    assert_ne!(new_sid, old_sid, "/new must spin up a brand-new harness session");
+
+    let new_evs = after(&srv, before_new);
+    let notice = new_evs
+        .iter()
+        .find(|e| e["type"] == "system" && e["text"] == "Started a fresh session.")
+        .expect("quiet rollover notice emitted");
+    assert_eq!(notice["lane"], json!("t"));
+    assert_eq!(notice["quiet"], json!(true));
+    assert!(notice.get("level").is_none());
+    assert!(
+        !new_evs.iter().any(|e| e["type"] == "system" && e["lane"] == "c"),
+        "rollover must not emit noisy chat system events: {new_evs:?}"
+    );
+
+    // Next turn on the new session carries recap, notes.md, open tasks, and recent user/assistant chat messages once.
+    let _ = turn(&srv, "after fresh rollover").await;
+    let msgs = heard(&log);
+    let seeded = msgs.last().unwrap();
+    assert!(seeded.starts_with("[seimei] After compaction"), "{seeded}");
+    assert!(seeded.contains("## Recap from previous session"), "{seeded}");
+    assert!(seeded.contains("Active work: continuing current episode."), "{seeded}");
+    assert!(seeded.contains("Durable fact: production uses port 8417."), "{seeded}");
+    assert!(seeded.contains("Ship episode rollover"), "{seeded}");
+    assert!(seeded.contains("## Recent chat messages, oldest first"), "{seeded}");
+    assert!(seeded.contains("user: remember alpha"), "{seeded}");
+    assert!(seeded.contains("assistant: Echo: remember alpha"), "{seeded}");
+    assert!(seeded.contains("after fresh rollover"), "{seeded}");
+
+    // Following turn on the same fresh session is plain (seed consumed once).
+    let _ = turn(&srv, "plain follow-up").await;
+    assert!(heard(&log).last().unwrap().starts_with("plain follow-up"));
+
+    // Visible chat history remains completely intact across rollover.
+    let all_evs = srv.events.after(0);
+    assert!(all_evs.iter().any(|e| e["type"] == "user" && e["text"] == "remember alpha"));
+    assert!(all_evs.iter().any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap().contains("remember alpha")));
+    assert!(all_evs.iter().any(|e| e["type"] == "user" && e["text"] == "after fresh rollover"));
+
+    // Restart with a modified prompt.md triggers automatic idle rollover to a new session with the latest prompt.
+    tokio::time::timeout(Duration::from_secs(10), srv.dispatcher.close()).await.unwrap();
+    let _ = disp.await;
+    http.abort();
+    drop(srv);
+
+    std::fs::write(state.join("prompt.md"), "older deployed system prompt").unwrap();
+    let (srv2, _port2, http2) = start_app(&state, &work, "").await;
+    let from_restart = srv2.events.last_id();
+    let disp2 = tokio::spawn(srv2.dispatcher.clone().run());
+    assert!(
+        until(15, || {
+            srv2.dispatcher.session_id().is_some_and(|sid| sid != new_sid)
+                && after(&srv2, from_restart).iter().any(|e| {
+                    e["type"] == "system"
+                        && e["lane"] == "t"
+                        && e["quiet"] == json!(true)
+                        && e["text"] == "Started a fresh session (system prompt updated)."
+                })
+        })
+        .await,
+        "expected automatic prompt-change rollover: {:?}",
+        after(&srv2, from_restart)
+    );
+    assert_eq!(std::fs::read_to_string(state.join("prompt.md")).unwrap(), srv2.dispatcher.prompt());
+    let _ = turn(&srv2, "after prompt rollover").await;
+    let after_prompt_msg = heard(&log).pop().unwrap();
+    assert!(after_prompt_msg.starts_with("[seimei] After compaction"), "{after_prompt_msg}");
+    assert!(after_prompt_msg.contains("after prompt rollover"), "{after_prompt_msg}");
+
+    tokio::time::timeout(Duration::from_secs(10), srv2.dispatcher.close()).await.unwrap();
+    let _ = disp2.await;
+    http2.abort();
+}

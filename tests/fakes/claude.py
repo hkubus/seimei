@@ -470,6 +470,8 @@ async def dispatcher(self: Fake, text: str, images: int):
         heard = next((ln[6:] for ln in text.splitlines() if ln.startswith("user: ")), "nothing")
         await self.tool("mcp__seimei__voice_summary", {"call": int(m[1]), "text": f"The user asked {heard}."})
         await self.say("Summed up.")
+    elif text.startswith("[seimei] Session rollover:"):
+        await self.say("- Active work: continuing current episode.\n- Pending: follow up on open items.")
     elif text.startswith("[seimei] mark this reply"):
         await self.say("trajectory:")
     elif text.strip().split("\n\n")[-1].startswith("[seimei]"):

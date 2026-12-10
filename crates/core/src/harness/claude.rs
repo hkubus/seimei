@@ -27,6 +27,8 @@ pub struct Session {
     cut: bool,
     /// Local /effort commands whose synthetic reply and zero-turn result are not a turn of the task.
     quiet: u32,
+    /// Input context tokens reported on the last main-thread assistant message.
+    last_context: Option<i64>,
 }
 
 impl Session {
@@ -34,7 +36,16 @@ impl Session {
         let handler: Arc<dyn Handler> = spec.handler.clone();
         let (session, label) = (spec.session.clone(), spec.label.clone());
         let client = Client::connect(options(spec), handler).await.map_err(|e| e.to_string())?;
-        Ok(Session { client, session, label, queue: VecDeque::new(), turn: false, cut: false, quiet: 0 })
+        Ok(Session {
+            client,
+            session,
+            label,
+            queue: VecDeque::new(),
+            turn: false,
+            cut: false,
+            quiet: 0,
+            last_context: None,
+        })
     }
 
     /// One message as the events the turn loop reads.
@@ -81,6 +92,14 @@ impl Session {
                 }
                 if agent.is_none() {
                     self.turn = true;
+                    if let Some(u) = a.message.usage.as_ref() {
+                        let inp = u["input_tokens"].as_i64().unwrap_or(0)
+                            + u["cache_read_input_tokens"].as_i64().unwrap_or(0)
+                            + u["cache_creation_input_tokens"].as_i64().unwrap_or(0);
+                        if inp > 0 {
+                            self.last_context = Some(inp);
+                        }
+                    }
                 }
                 for b in a.message.content {
                     match b {
@@ -127,7 +146,10 @@ impl Session {
             Message::System(s) if s.subtype == "task_notification" => {
                 q.push_back(Ev::TaskEnded { id: as_text(&s.data["task_id"]) });
             }
-            Message::System(s) if s.subtype == "compact_boundary" => q.push_back(Ev::Compacted),
+            Message::System(s) if s.subtype == "compact_boundary" => {
+                self.last_context = Some(0);
+                q.push_back(Ev::Compacted);
+            }
             Message::Result(r) => {
                 q.push_back(Ev::Usage(r.session_id.clone(), r.model_usage.clone()));
                 let error = r.is_error.then(|| r.result.clone().filter(|t| !t.is_empty()).unwrap_or(r.subtype));
@@ -206,6 +228,10 @@ impl Harness for Session {
             let v = self.client.context_usage().await.map_err(|e| e.to_string())?;
             Ok(v["totalTokens"].as_i64().unwrap_or(0))
         })
+    }
+
+    fn turn_context_used(&self) -> Option<i64> {
+        self.last_context
     }
 
     fn set_model(&mut self, model: &str) -> Fut<'_, Result<(), String>> {

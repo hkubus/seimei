@@ -20,6 +20,7 @@ pub struct Spec {
 
 /// Ordered list of all v1 server-driven slash commands.
 pub const COMMANDS: &[Spec] = &[
+    Spec { name: "new", args: "", summary: "Start a fresh session with recap and recent messages" },
     Spec { name: "compact", args: "", summary: "Compact dispatcher context now" },
     Spec { name: "stop", args: "[worker]", summary: "Stop the active turn, or a named shikigami" },
     Spec { name: "model", args: "[name]", summary: "Show or switch the dispatcher model or effort" },
@@ -59,6 +60,7 @@ pub fn parse(text: &str) -> Option<(&'static str, &str)> {
 /// Runs a parsed slash command directly on the server and returns its inline markdown reply.
 pub async fn run(app: &Arc<App>, name: &'static str, arg: &str) -> String {
     match name {
+        "new" => cmd_new(app).await,
         "compact" => cmd_compact(app).await,
         "stop" => cmd_stop(app, arg).await,
         "model" => cmd_model(app, arg).await,
@@ -69,6 +71,13 @@ pub async fn run(app: &Arc<App>, name: &'static str, arg: &str) -> String {
         "watches" => cmd_watches(app),
         "help" => cmd_help(),
         _ => format!("Unknown command `/{name}`. Run `/help` to list available commands."),
+    }
+}
+
+async fn cmd_new(app: &Arc<App>) -> String {
+    match app.dispatcher.rollover().await {
+        Ok(msg) => msg,
+        Err(why) => format!("Could not start a fresh session: {why}."),
     }
 }
 

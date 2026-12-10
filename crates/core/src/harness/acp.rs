@@ -41,6 +41,8 @@ pub struct Session {
     agy_context: i64,
     /// True while a manual or idle `/compact` turn is running on an Antigravity session.
     compacting: bool,
+    /// Per-turn input context tokens reported by non-Antigravity ACP or Codex usage updates.
+    last_context: Option<i64>,
 }
 
 impl Session {
@@ -143,6 +145,7 @@ impl Session {
             agy_checkpoints,
             agy_context,
             compacting: false,
+            last_context: None,
         })
     }
 
@@ -257,7 +260,15 @@ impl Session {
                 self.flush_thought();
                 self.queue.push_back(Ev::Compacted);
             }
-            Event::Update(Update::Usage(u)) => self.usage = Some(u),
+            Event::Update(Update::Usage(u)) => {
+                let ctx = u["last"]["inputTokens"]
+                    .as_i64()
+                    .or_else(|| (!u["total"].is_object()).then(|| u["inputTokens"].as_i64()).flatten());
+                if let Some(n) = ctx.filter(|&n| n > 0) {
+                    self.last_context = Some(n);
+                }
+                self.usage = Some(u);
+            }
             Event::Update(Update::RateLimits(snap)) => self.queue.extend(windows(&snap).into_iter().map(Ev::RateLimit)),
             Event::Update(_) => {}
             Event::Superseded(end) => {
@@ -394,7 +405,8 @@ impl Harness for Session {
 
     fn context_used(&mut self) -> Fut<'_, Result<i64, String>> {
         if !self.is_agy {
-            return Box::pin(async { Ok(0) });
+            let used = self.last_context.unwrap_or(0);
+            return Box::pin(async move { Ok(used) });
         }
         let sid = self.client.session_id.clone();
         Box::pin(async move {
@@ -403,7 +415,7 @@ impl Harness for Session {
     }
 
     fn turn_context_used(&self) -> Option<i64> {
-        self.is_agy.then_some(self.agy_context)
+        if self.is_agy { Some(self.agy_context) } else { self.last_context }
     }
 
     fn has_pending_turn(&self) -> bool {
@@ -749,6 +761,7 @@ mod tests {
             agy_checkpoints: 0,
             agy_context: 0,
             compacting: false,
+            last_context: None,
         };
         (sess, dir)
     }

@@ -42,10 +42,14 @@ const RESULT_CHARS: usize = 4000;
 /// What a reply quotes to seimei: the first this many chars of the message, or a card's first line.
 const QUOTE: usize = 200;
 
-/// Idle this long after a turn (the 1 h prompt cache still warm) with at least IDLE_COMPACT_MIN tokens of context:
-/// compact now, at a natural break, instead of mid-task at the window's edge.
-const IDLE_COMPACT: Duration = Duration::from_secs(40 * 60);
-const IDLE_COMPACT_MIN: i64 = 150_000;
+/// Idle this long after a turn with at least IDLE_ROLLOVER_MIN tokens of context:
+/// roll over to a fresh session at a natural break instead of compacting mid-task.
+const IDLE_ROLLOVER: Duration = Duration::from_secs(45 * 60);
+const IDLE_ROLLOVER_MIN: i64 = 40_000;
+/// Maximum time to wait for a rollover's trajectory-only flush turn before falling back without a recap.
+const ROLLOVER_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum length of the 1-hop recap carried into the fresh session.
+const ROLLOVER_RECAP_MAX: usize = 2000;
 
 const PROMPT: &str = include_str!("dispatcher.md");
 /// How a reply draws charts and maths; the shikigami and side threads get it too.
@@ -388,71 +392,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn window_compact_triggers_at_threshold_and_skips_below() {
+    async fn window_rollover_triggers_at_threshold_and_skips_below() {
         let (dir, events, mut t) = test_turns("compact_window = 200000");
+        t.d.save_saved_session("sess-old");
         let ctx = std::sync::Arc::new(std::sync::Mutex::new(Some(199_999)));
-        let (mut h, ev_tx) = MockHarness::new(ctx.clone(), Some(0), true);
+        let (mut h, ev_tx) = MockHarness::new(ctx.clone(), None, false);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         t.set(Some(true), Some(false));
         let handle = tokio::spawn(async move {
-            let _ = t.session(&mut h, &mut cmd_rx).await;
-            (h.compacted, t.busy, t.compacting)
+            let why = t.session(&mut h, &mut cmd_rx).await;
+            (why, t.rolling_over, t.recap, h.sent, h.compacted)
         });
 
-        // Turn below threshold must not trigger compaction.
+        // Turn below threshold must not trigger rollover.
+        let u1 = events.add(json!({"type": "user", "text": "t1", "lane": "c"}))["id"].as_i64().unwrap();
         cmd_tx
-            .send(super::Cmd::Deliver { text: "t1".into(), images: vec![], src: Some(super::Source::User(1)) })
+            .send(super::Cmd::Deliver { text: "t1".into(), images: vec![], src: Some(super::Source::User(u1)) })
             .unwrap();
         ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("r1".into())).unwrap();
         ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
-        // Turn reaching compact_window triggers one compaction, then resets to 0 without looping.
-        *ctx.lock().unwrap() = Some(200_000);
+        // Failed turn above threshold must not trigger rollover.
+        *ctx.lock().unwrap() = Some(220_000);
+        let u2 = events.add(json!({"type": "user", "text": "fail", "lane": "c"}))["id"].as_i64().unwrap();
         cmd_tx
-            .send(super::Cmd::Deliver { text: "t2".into(), images: vec![], src: Some(super::Source::User(2)) })
+            .send(super::Cmd::Deliver { text: "fail".into(), images: vec![], src: Some(super::Source::User(u2)) })
             .unwrap();
         ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx
+            .send(super::Ev::End(crate::harness::TurnEnd {
+                error: Some("error".into()),
+                ..crate::harness::TurnEnd::default()
+            }))
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // Clean turn reaching compact_window runs trajectory-only flush turn and rolls over.
+        let u3 = events.add(json!({"type": "user", "text": "t3", "lane": "c"}))["id"].as_i64().unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "t3".into(), images: vec![], src: Some(super::Source::User(u3)) })
+            .unwrap();
+        ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("r3".into())).unwrap();
         ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
-        // Subsequent turn below threshold does not compact.
-        *ctx.lock().unwrap() = Some(50_000);
-        cmd_tx
-            .send(super::Cmd::Deliver { text: "t3".into(), images: vec![], src: Some(super::Source::User(3)) })
-            .unwrap();
+        // Flush reply with chat: marker and trailing "?" must never leak to chat lane.
         ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-
-        // Later turn reaching compact_window again compacts a second time.
-        *ctx.lock().unwrap() = Some(210_000);
-        cmd_tx
-            .send(super::Cmd::Deliver { text: "t4".into(), images: vec![], src: Some(super::Source::User(4)) })
+        ev_tx.send(super::Ev::Text("chat: - Open question: deploy tonight?".into())).unwrap();
+        ev_tx
+            .send(super::Ev::Reply("chat: - Active: ship rollover.\n- Open question: deploy tonight?".into()))
             .unwrap();
-        ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
-        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
-        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
-        let _ = close_rx.await;
-        let (compacted, busy, compacting) = handle.await.unwrap();
-        assert_eq!(compacted, 2);
-        assert!(!busy && !compacting);
+        let (why, rolling_over, recap, sent, compacted) = handle.await.unwrap();
+        assert_eq!(why, "session rollover");
+        assert!(rolling_over);
+        assert_eq!(compacted, 0, "automatic window threshold uses fresh-session rollover, not /compact");
+        assert_eq!(sent.len(), 4, "3 user turns + 1 flush turn: {sent:?}");
+        assert!(sent[3].starts_with("[seimei] Session rollover:"), "{}", sent[3]);
+        assert_eq!(recap.as_deref(), Some("- Active: ship rollover.\n- Open question: deploy tonight?"));
+        assert!(!dir.join("session.json").exists(), "session.json must be cleared for fresh connect");
+        assert!(dir.join("compacted").exists(), "compacted seed marker must be written");
+        assert!(dir.join("recap.md").exists(), "recap.md must be persisted");
+
         let evs = events.after(0);
-        let compacted: Vec<_> =
-            evs.iter().filter(|e| e["type"] == "system" && e["text"] == "Older context was compacted").collect();
-        assert_eq!(compacted.len(), 2);
-        assert!(compacted.iter().all(|e| e["lane"] == "t" && e["quiet"] == true), "{compacted:?}");
-        let starting: Vec<_> = evs
+        let notice: Vec<_> = evs
             .iter()
             .filter(|e| {
-                e["type"] == "system" && e["text"].as_str().is_some_and(|s| s.starts_with("Compacting older context"))
+                e["type"] == "system" && e["text"].as_str().is_some_and(|s| s.starts_with("Started a fresh session"))
             })
             .collect();
-        assert_eq!(starting.len(), 2);
-        assert!(starting.iter().all(|e| e["lane"] == "t" && e["quiet"] == true), "{starting:?}");
+        assert_eq!(notice.len(), 1, "{evs:?}");
+        assert_eq!(notice[0]["lane"], json!("t"));
+        assert_eq!(notice[0]["quiet"], json!(true));
+        assert!(notice[0].get("level").is_none());
+        assert!(
+            !evs.iter()
+                .any(|e| e["type"] == "assistant"
+                    && e["lane"] == "c"
+                    && e["text"].as_str().is_some_and(|s| s.contains("ship rollover"))),
+            "flush recap must never appear in chat lane: {evs:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -476,133 +499,208 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn window_compact_guards_against_loops_and_failed_turns() {
-        let (dir, _events, mut t) = test_turns("compact_window = 200000");
-        // Compaction leaves context still above compact_window: must not loop.
-        let ctx = std::sync::Arc::new(std::sync::Mutex::new(Some(220_000)));
-        let (mut h, ev_tx) = MockHarness::new(ctx.clone(), Some(220_000), true);
-        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        t.set(Some(true), Some(false));
-        let handle = tokio::spawn(async move {
-            let _ = t.session(&mut h, &mut cmd_rx).await;
-            h.compacted
+    async fn rollover_flush_fallbacks_succeed_on_empty_error_timeout_and_exit() {
+        // 1. Empty session (0 turns): manual rollover skips flush turn and resets immediately.
+        let (dir1, _events1, mut t1) = test_turns("");
+        t1.d.save_saved_session("sess-empty");
+        let (mut h1, _ev_tx1) = MockHarness::new(std::sync::Arc::new(std::sync::Mutex::new(None)), None, false);
+        let (cmd_tx1, mut cmd_rx1) = tokio::sync::mpsc::unbounded_channel();
+        t1.set(Some(true), Some(false));
+        let (done_tx1, done_rx1) = tokio::sync::oneshot::channel();
+        cmd_tx1.send(super::Cmd::Rollover(done_tx1)).unwrap();
+        let why1 = t1.session(&mut h1, &mut cmd_rx1).await;
+        assert_eq!(why1, "session rollover");
+        assert!(t1.rolling_over);
+        assert!(h1.sent.is_empty(), "empty session skips flush turn");
+        assert!(!dir1.join("session.json").exists());
+        t1.complete_rollover(Ok(()));
+        assert!(done_rx1.await.unwrap().unwrap().contains("fresh session"));
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2. Flush turn errors: rollover completes cleanly with no recap and no chat error popup.
+        let (dir2, events2, mut t2) = test_turns("");
+        t2.session_turns = 2;
+        let (mut h2, ev_tx2) = MockHarness::new(std::sync::Arc::new(std::sync::Mutex::new(None)), None, false);
+        let (cmd_tx2, mut cmd_rx2) = tokio::sync::mpsc::unbounded_channel();
+        t2.set(Some(true), Some(false));
+        let (done_tx2, _done_rx2) = tokio::sync::oneshot::channel();
+        cmd_tx2.send(super::Cmd::Rollover(done_tx2)).unwrap();
+        let hnd2 = tokio::spawn(async move {
+            let why = t2.session(&mut h2, &mut cmd_rx2).await;
+            (why, t2.rolling_over, t2.recap)
         });
-
-        // Failed turn above threshold must not trigger compaction.
-        cmd_tx
-            .send(super::Cmd::Deliver { text: "fail".into(), images: vec![], src: Some(super::Source::User(1)) })
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        ev_tx2.send(super::Ev::Step).unwrap();
+        ev_tx2
+            .send(super::Ev::End(crate::harness::TurnEnd {
+                error: Some("overloaded".into()),
+                ..crate::harness::TurnEnd::default()
+            }))
             .unwrap();
-        ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(crate::harness::TurnEnd { error: Some("error".into()), ..crate::harness::TurnEnd::default() })).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let (why2, rolling2, recap2) = hnd2.await.unwrap();
+        assert_eq!(why2, "session rollover");
+        assert!(rolling2 && recap2.is_none());
+        assert!(!events2.after(0).iter().any(|e| e["level"] == "error"), "flush error must not pop up in chat");
+        let _ = std::fs::remove_dir_all(&dir2);
 
-        // Clean turn at 220k triggers compaction once; post-compaction 220k must not loop.
-        cmd_tx
-            .send(super::Cmd::Deliver { text: "t1".into(), images: vec![], src: Some(super::Source::User(2)) })
-            .unwrap();
-        ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        // 3. Flush turn times out: interrupts flush and completes rollover without recap.
+        let (dir3, _events3, mut t3) = test_turns("");
+        t3.session_turns = 2;
+        t3.flush_timeout = std::time::Duration::from_millis(40);
+        let (mut h3, _ev_tx3) = MockHarness::new(std::sync::Arc::new(std::sync::Mutex::new(None)), None, false);
+        let (cmd_tx3, mut cmd_rx3) = tokio::sync::mpsc::unbounded_channel();
+        t3.set(Some(true), Some(false));
+        let (done_tx3, _done_rx3) = tokio::sync::oneshot::channel();
+        cmd_tx3.send(super::Cmd::Rollover(done_tx3)).unwrap();
+        let why3 = t3.session(&mut h3, &mut cmd_rx3).await;
+        assert_eq!(why3, "session rollover");
+        assert!(t3.rolling_over && t3.recap.is_none());
+        assert_eq!(h3.interrupted, 1);
+        let _ = std::fs::remove_dir_all(&dir3);
 
-        // Another turn at unchanged 220k must not retry yet.
-        cmd_tx
-            .send(super::Cmd::Deliver { text: "t2".into(), images: vec![], src: Some(super::Source::User(3)) })
-            .unwrap();
-        ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-
-        // Growth past 220k retries once and still does not loop.
-        *ctx.lock().unwrap() = Some(240_000);
-        cmd_tx
-            .send(super::Cmd::Deliver { text: "t3".into(), images: vec![], src: Some(super::Source::User(4)) })
-            .unwrap();
-        ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-
-        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
-        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
-        let _ = close_rx.await;
-        assert_eq!(handle.await.unwrap(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
+        // 4. Harness exits mid-flush: completes rollover cleanly without recap.
+        let (dir4, _events4, mut t4) = test_turns("");
+        t4.session_turns = 2;
+        let (mut h4, ev_tx4) = MockHarness::new(std::sync::Arc::new(std::sync::Mutex::new(None)), None, false);
+        let (cmd_tx4, mut cmd_rx4) = tokio::sync::mpsc::unbounded_channel();
+        t4.set(Some(true), Some(false));
+        let (done_tx4, _done_rx4) = tokio::sync::oneshot::channel();
+        cmd_tx4.send(super::Cmd::Rollover(done_tx4)).unwrap();
+        let hnd4 = tokio::spawn(async move {
+            let why = t4.session(&mut h4, &mut cmd_rx4).await;
+            (why, t4.rolling_over, t4.recap)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        drop(ev_tx4);
+        let (why4, rolling4, recap4) = hnd4.await.unwrap();
+        assert_eq!(why4, "session rollover");
+        assert!(rolling4 && recap4.is_none());
+        let _ = std::fs::remove_dir_all(&dir4);
     }
 
     #[tokio::test]
-    async fn deliveries_during_window_compact_wait_and_get_recall_block() {
-        let (dir, _events, mut t) = test_turns("compact_window = 200000");
+    async fn deliveries_during_rollover_wait_and_get_recap_and_recall_block() {
+        let (dir, events, mut t) = test_turns("compact_window = 200000");
+        std::fs::write(dir.join("notes.md"), "Durable note: port 8417.").unwrap();
         let ctx = std::sync::Arc::new(std::sync::Mutex::new(Some(210_000)));
         let (mut h, ev_tx) = MockHarness::new(ctx.clone(), None, false);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         t.set(Some(true), Some(false));
         let handle = tokio::spawn(async move {
-            let _ = t.session(&mut h, &mut cmd_rx).await;
-            (h.compacted, h.sent)
+            let why = t.session(&mut h, &mut cmd_rx).await;
+            (why, t, h.sent)
         });
 
-        // Turn 1 ends above window and starts compaction (kept open while auto_finish_compact = false).
+        // Turn 1 ends above window and starts rollover flush turn.
+        let u1 = events.add(json!({"type": "user", "text": "first question", "lane": "c"}))["id"].as_i64().unwrap();
         cmd_tx
-            .send(super::Cmd::Deliver { text: "first".into(), images: vec![], src: Some(super::Source::User(1)) })
+            .send(super::Cmd::Deliver {
+                text: "first question".into(),
+                images: vec![],
+                src: Some(super::Source::User(u1)),
+            })
             .unwrap();
         ev_tx.send(super::Ev::Step).unwrap();
+        ev_tx.send(super::Ev::Reply("first answer".into())).unwrap();
         ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
-        // User message arriving mid-compaction is held until compaction finishes.
+        // User message arriving mid-flush is held for the fresh session.
+        let u2 = events.add(json!({"type": "user", "text": "queued during rollover", "lane": "c"}))["id"]
+            .as_i64()
+            .unwrap();
         cmd_tx
             .send(super::Cmd::Deliver {
-                text: "queued during compact".into(),
+                text: "queued during rollover".into(),
                 images: vec![],
-                src: Some(super::Source::User(2)),
+                src: Some(super::Source::User(u2)),
             })
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 
-        // Finish compaction: deferred message now delivers with the After compaction block.
-        *ctx.lock().unwrap() = Some(0);
+        // Finish flush turn with a concise recap.
         ev_tx.send(super::Ev::Step).unwrap();
-        ev_tx.send(super::Ev::Compacted).unwrap();
+        ev_tx.send(super::Ev::Reply("- Active: finishing migration.".into())).unwrap();
         ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let (why, mut t, old_sent) = handle.await.unwrap();
+        assert_eq!(why, "session rollover");
+        assert!(t.rolling_over);
+        assert_eq!(old_sent.len(), 2, "old session gets only turn 1 + flush prompt: {old_sent:?}");
+
+        // Connect fresh session: held message delivers immediately with recap, notes, and recent chat messages.
+        t.rolling_over = false;
+        let ctx2 = std::sync::Arc::new(std::sync::Mutex::new(Some(0)));
+        let (mut h2, ev_tx2) = MockHarness::new(ctx2, None, false);
+        let (cmd_tx2, mut cmd_rx2) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let handle2 = tokio::spawn(async move {
+            let _ = t.session(&mut h2, &mut cmd_rx2).await;
+            h2.sent
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        ev_tx2.send(super::Ev::Step).unwrap();
+        ev_tx2.send(super::Ev::Reply("fresh reply".into())).unwrap();
+        ev_tx2.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 
         let (close_tx, close_rx) = tokio::sync::oneshot::channel();
-        cmd_tx.send(super::Cmd::Close(close_tx)).unwrap();
+        cmd_tx2.send(super::Cmd::Close(close_tx)).unwrap();
         let _ = close_rx.await;
-        let (compacted, sent) = handle.await.unwrap();
-        assert_eq!(compacted, 1);
-        assert_eq!(sent.len(), 2);
-        assert!(sent[1].contains("[seimei] After compaction"), "{}", sent[1]);
-        assert!(sent[1].contains("queued during compact"), "{}", sent[1]);
+        let new_sent = handle2.await.unwrap();
+        assert_eq!(new_sent.len(), 1);
+        assert!(new_sent[0].contains("[seimei] After compaction"), "{}", new_sent[0]);
+        assert!(new_sent[0].contains("## Recap from previous session\n- Active: finishing migration."), "{}", new_sent[0]);
+        assert!(new_sent[0].contains("Durable note: port 8417."), "{}", new_sent[0]);
+        assert!(new_sent[0].contains("user: first question"), "{}", new_sent[0]);
+        assert!(new_sent[0].contains("assistant: first answer"), "{}", new_sent[0]);
+        assert!(new_sent[0].contains("queued during rollover"), "{}", new_sent[0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn idle_compact_respects_lower_compact_window() {
-        let (dir_low, _events, mut t_low) = test_turns("compact_window = 100000");
+    async fn idle_rollover_respects_threshold_and_prompt_change() {
+        assert_eq!(super::IDLE_ROLLOVER, std::time::Duration::from_secs(45 * 60));
+        assert_eq!(super::IDLE_ROLLOVER_MIN, 40_000);
+
+        let (dir_low, _events, mut t_low) = test_turns("compact_window = 30000");
         t_low.set(Some(true), Some(false));
-        assert_eq!(t_low.idle_compact_min(), 100_000);
-        let ctx = std::sync::Arc::new(std::sync::Mutex::new(Some(90_000)));
-        let (mut h, _ev_tx) = MockHarness::new(ctx.clone(), Some(0), false);
-        t_low.idle_compact(&mut h).await;
-        assert_eq!(h.compacted, 0);
-        *ctx.lock().unwrap() = Some(110_000);
-        t_low.idle_compact(&mut h).await;
-        assert_eq!(h.compacted, 1);
+        t_low.session_turns = 1;
+        assert_eq!(t_low.idle_rollover_min(), 30_000);
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(Some(29_999)));
+        let (mut h, _ev_tx) = MockHarness::new(ctx.clone(), None, false);
+        assert_eq!(t_low.idle_rollover(&mut h).await, super::RolloverStep::None);
+        *ctx.lock().unwrap() = Some(30_000);
+        assert_eq!(t_low.idle_rollover(&mut h).await, super::RolloverStep::Flushing);
         let _ = std::fs::remove_dir_all(&dir_low);
 
+        // Default threshold is 40_000 tokens; prompt_changed rolls over while idle but never while busy.
+        let (dir_def, _events, mut t_def) = test_turns("");
+        t_def.set(Some(true), Some(false));
+        t_def.session_turns = 1;
+        assert_eq!(t_def.idle_rollover_min(), 40_000);
+        let ctx_def = std::sync::Arc::new(std::sync::Mutex::new(Some(39_999)));
+        let (mut h_def, _ev_tx) = MockHarness::new(ctx_def.clone(), None, false);
+        assert_eq!(t_def.idle_rollover(&mut h_def).await, super::RolloverStep::None);
+        t_def.prompt_changed = true;
+        t_def.set(None, Some(true));
+        assert_eq!(t_def.idle_rollover(&mut h_def).await, super::RolloverStep::None, "must never interrupt busy turn");
+        t_def.set(None, Some(false));
+        assert_eq!(t_def.idle_rollover(&mut h_def).await, super::RolloverStep::Flushing);
+        let _ = std::fs::remove_dir_all(&dir_def);
+
+        // compact_window = 0 disables post-turn window rollover, keeps idle threshold at 40_000.
         let (dir_zero, _events, mut t_zero) = test_turns("compact_window = 0");
         t_zero.set(Some(true), Some(false));
-        assert_eq!(t_zero.idle_compact_min(), super::IDLE_COMPACT_MIN);
-        assert!(!t_zero.window_compact(&mut h).await);
-        assert_eq!(h.compacted, 1);
+        assert_eq!(t_zero.idle_rollover_min(), super::IDLE_ROLLOVER_MIN);
+        assert_eq!(t_zero.window_rollover(&mut h), super::RolloverStep::None);
         let _ = std::fs::remove_dir_all(&dir_zero);
 
-        // Harnesses that manage their own window return turn_context_used() == None.
+        // Harnesses without turn_context_used() return None and skip post-turn window rollover.
         let (dir_none, _events, mut t_none) = test_turns("compact_window = 100000");
         t_none.set(Some(true), Some(false));
         let (mut h_none, _ev_tx) = MockHarness::new(std::sync::Arc::new(std::sync::Mutex::new(None)), None, false);
-        assert!(!t_none.window_compact(&mut h_none).await);
-        assert_eq!(h_none.compacted, 0);
+        assert_eq!(t_none.window_rollover(&mut h_none), super::RolloverStep::None);
         let _ = std::fs::remove_dir_all(&dir_none);
     }
 
@@ -1902,6 +2000,8 @@ enum Cmd {
     Interrupt,
     /// Trigger an immediate context compaction while idle.
     Compact(oneshot::Sender<Result<String, String>>),
+    /// Roll over to a fresh harness session while idle, with a brief trajectory-only flush turn.
+    Rollover(oneshot::Sender<Result<String, String>>),
     /// Switch the dispatcher's model and/or effort level at runtime.
     Tune {
         model: Option<String>,
@@ -2010,6 +2110,10 @@ fn tool_doing(name: &str) -> String {
         s => format!("Using {s}"),
     }
 }
+
+type SessionSig = Option<(std::time::SystemTime, u64)>;
+type SessionCache = std::collections::HashMap<PathBuf, (SessionSig, SessionSig, Option<(String, String)>)>;
+static SESSION_CACHE: LazyLock<std::sync::Mutex<SessionCache>> = LazyLock::new(Default::default);
 
 type Text = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
@@ -2188,34 +2292,6 @@ impl Dispatcher {
             .replace("{ask}", if self.cfg.on_acp() { "mcp__seimei__ask" } else { "AskUserQuestion" })
             .replace("{format}", FORMAT.trim_end())
             .replace("{plugins}", &plugins.prompt(None))
-    }
-
-    /// A resumed session keeps the system prompt it had until its next compaction: when a deploy changed the prompt, the new and changed lines go to the dispatcher once as a note.
-    fn prompt_news(&self) {
-        let file = self.state.join("prompt.md");
-        let now = self.prompt();
-        let seen = std::fs::read_to_string(&file).ok();
-        let _ = std::fs::write(&file, &now);
-        let Some(seen) = seen.filter(|s| *s != now) else { return };
-        let old: std::collections::HashSet<&str> = seen.lines().collect();
-        let cur: std::collections::HashSet<&str> = now.lines().collect();
-        let new: Vec<&str> = now.lines().filter(|l| !l.trim().is_empty() && !old.contains(l)).collect();
-        let gone = seen.lines().filter(|l| !l.trim().is_empty() && !cur.contains(l)).count();
-        if new.is_empty() && gone == 0 {
-            return;
-        }
-        let mut text = format!(
-            "this deploy changed your system prompt; your session sees the new one only after its next compaction, \
-             so until then these lines apply:\n{}",
-            new.join("\n")
-        );
-        if gone > 0 {
-            text += &format!("\n(and {gone} old line(s) were dropped or reworded)");
-        }
-        if text.chars().count() > 4000 {
-            text = chars(&text, 4000) + "\n[... more in the new prompt]";
-        }
-        self.note(&text, Some("prompt"));
     }
 
     /// The user's message from the page: shown at once, delivered with a [re: ...] line when it answers a message or a card, and the list of files they attached. images: (media type, base64 data) of photos saved as `names`.
@@ -2440,6 +2516,31 @@ impl Dispatcher {
         }
     }
 
+    /// Roll over to a fresh harness session while keeping visible chat history untouched.
+    pub async fn rollover(&self) -> Result<String, String> {
+        if !self.connected.load(Ordering::Relaxed) {
+            self.clear_saved_session();
+            let _ = std::fs::remove_file(self.state.join("recap.md"));
+            let _ = std::fs::write(self.state.join("compacted"), "");
+            self.events.add(json!({
+                "type": "system",
+                "lane": "t",
+                "quiet": true,
+                "text": "Session reset; next turn starts a fresh session.",
+            }));
+            return Ok("Reset session; the next turn will start a fresh session with notes and recent messages.".into());
+        }
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Cmd::Rollover(tx)).is_err() {
+            return Err("dispatcher is not running".into());
+        }
+        match tokio::time::timeout(Duration::from_secs(45), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("dispatcher closed before rolling over".into()),
+            Err(_) => Err("session rollover timed out".into()),
+        }
+    }
+
     /// Switch the dispatcher's model and/or effort level; applies immediately when connected or on next connect.
     pub async fn tune(&self, model: Option<String>, effort: Option<String>) -> Result<String, String> {
         if model.is_none() && effort.is_none() {
@@ -2474,16 +2575,26 @@ impl Dispatcher {
         self.saved_session().map(|(_, id)| id)
     }
 
+    /// Saves the active harness and session id to session.json and invalidates the read cache.
+    fn save_saved_session(&self, id: &str) {
+        save_json(&self.state.join("session.json"), &json!({"harness": self.cfg.harness, "session": id}));
+        SESSION_CACHE.lock().unwrap().remove(&self.state);
+    }
+
+    /// Clears saved session files so the next connect starts a brand-new harness session.
+    fn clear_saved_session(&self) {
+        let _ = std::fs::remove_file(self.state.join("session.json"));
+        let _ = std::fs::remove_file(self.state.join("session_id"));
+        SESSION_CACHE.lock().unwrap().remove(&self.state);
+    }
+
     /// session.json: the harness of its last session and that session's id. An older state's session_id file is the default harness's.
     fn saved_session(&self) -> Option<(String, String)> {
-        type Sig = Option<(std::time::SystemTime, u64)>;
-        type Cache = std::collections::HashMap<PathBuf, (Sig, Sig, Option<(String, String)>)>;
-        static CACHE: std::sync::LazyLock<std::sync::Mutex<Cache>> = std::sync::LazyLock::new(Default::default);
         let p_json = self.state.join("session.json");
         let p_id = self.state.join("session_id");
         let sig_of = |p: &Path| std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
         let (s1, s2) = (sig_of(&p_json), sig_of(&p_id));
-        if let Some((ps1, ps2, val)) = CACHE.lock().unwrap().get(&self.state)
+        if let Some((ps1, ps2, val)) = SESSION_CACHE.lock().unwrap().get(&self.state)
             && *ps1 == s1
             && *ps2 == s2
         {
@@ -2497,7 +2608,7 @@ impl Dispatcher {
             }
         };
         let val = Some(saved).filter(|(_, id)| !id.is_empty());
-        let mut cache = CACHE.lock().unwrap();
+        let mut cache = SESSION_CACHE.lock().unwrap();
         if cache.len() >= 16 {
             cache.clear();
         }
@@ -2584,7 +2695,6 @@ impl Dispatcher {
     /// The session, for good: it reconnects (1 s, doubling to 60 s) whenever the agent exits or fails to start.
     pub async fn run(self: Arc<Self>) {
         let Some(mut rx) = self.rx.lock().unwrap().take() else { return };
-        self.prompt_news();
         let mut t = Turns::new(self.clone());
         let (mut delay, mut failures) = (Duration::from_secs(1), 0u32);
         let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -2606,11 +2716,43 @@ impl Dispatcher {
                 Ok(mut session) => {
                     // An ACP agent names its sessions itself.
                     let id = session.session_id();
-                    save_json(&self.state.join("session.json"), &json!({"harness": self.cfg.harness, "session": id}));
-                    t.rolled(before.as_deref().is_some_and(|b| b != id));
-                    if before.as_deref() == Some(id.as_str()) {
-                        let (usage, key, sid) = (self.usage.clone(), self.harness_key(), id.clone());
-                        let _ = tokio::task::spawn_blocking(move || usage.on_session_resume(&key, &sid)).await;
+                    self.save_saved_session(&id);
+                    let resumed = before.as_deref() == Some(id.as_str());
+                    let was_rollover = std::mem::take(&mut t.rolling_over);
+                    let current_prompt = self.prompt();
+                    let prompt_file = self.state.join("prompt.md");
+                    if was_rollover {
+                        let _ = std::fs::write(&prompt_file, &current_prompt);
+                        t.session_prompt = current_prompt;
+                        t.prompt_changed = false;
+                        t.session_turns = 0;
+                        t.compact_after_used = None;
+                        if !t.pending.is_empty() {
+                            let first = std::mem::take(&mut t.pending[0].text);
+                            t.pending[0].text = t.restore(first);
+                        }
+                        t.complete_rollover(Ok(()));
+                    } else {
+                        t.rolled(before.as_deref().is_some_and(|b| b != id));
+                        if resumed {
+                            let (usage, key, sid) = (self.usage.clone(), self.harness_key(), id.clone());
+                            let _ = tokio::task::spawn_blocking(move || usage.on_session_resume(&key, &sid)).await;
+                            t.session_turns = 1;
+                            let disk_prompt = std::fs::read_to_string(&prompt_file).ok();
+                            if let Some(old) = disk_prompt.filter(|p| *p != current_prompt) {
+                                t.session_prompt = old;
+                                t.prompt_changed = true;
+                            } else {
+                                let _ = std::fs::write(&prompt_file, &current_prompt);
+                                t.session_prompt = current_prompt;
+                                t.prompt_changed = false;
+                            }
+                        } else {
+                            let _ = std::fs::write(&prompt_file, &current_prompt);
+                            t.session_prompt = current_prompt;
+                            t.prompt_changed = false;
+                            t.session_turns = 0;
+                        }
                     }
                     t.session = id;
                     // Its plugins run under this process: their session token is good only from there.
@@ -2624,13 +2766,24 @@ impl Dispatcher {
                     session.close().await;
                     t.cancel_handoff();
                     if let Some(done) = t.closing.take() {
+                        t.complete_rollover(Err("seimei is shutting down".into()));
                         t.set(Some(false), Some(false));
                         let _ = done.send(());
                         return;
                     }
+                    if t.rolling_over {
+                        t.clear_turn();
+                        t.set(Some(false), Some(false));
+                        continue;
+                    }
                     why
                 }
-                Err(e) => e,
+                Err(e) => {
+                    if std::mem::take(&mut t.rolling_over) {
+                        t.complete_rollover(Err(format!("session reset, but failed to start fresh session: {e}")));
+                    }
+                    e
+                }
             };
             eprintln!("seimei: dispatcher session failed: {why}");
             if failures == 0 {
@@ -2751,6 +2904,41 @@ struct TurnMeta {
     watch_id: Option<String>,
 }
 
+/// Why a fresh-session episode rollover started.
+#[derive(Clone, Debug)]
+enum RolloverReason {
+    Manual,
+    Window(i64),
+    Idle(i64),
+    PromptChanged,
+}
+
+impl RolloverReason {
+    fn notice(&self) -> String {
+        match self {
+            Self::Manual => "Started a fresh session.".into(),
+            Self::Window(used) => format!("Started a fresh session ({}k tokens).", used / 1000),
+            Self::Idle(used) => format!("Started a fresh session while idle ({}k tokens).", used / 1000),
+            Self::PromptChanged => "Started a fresh session (system prompt updated).".into(),
+        }
+    }
+}
+
+/// Active trajectory-only flush turn running before closing the old session.
+struct Rollover {
+    reason: RolloverReason,
+    done: Option<oneshot::Sender<Result<String, String>>>,
+    said: String,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RolloverStep {
+    None,
+    Flushing,
+    Ready,
+}
+
 /// Everything about the dispatcher's turns, owned by its task.
 struct Turns {
     d: Arc<Dispatcher>,
@@ -2758,12 +2946,30 @@ struct Turns {
     connected: bool,
     busy: bool,
     stopping: bool,
-    /// True while a compaction turn started by seimei is running.
+    /// True while a manual compaction turn started by seimei is running.
     compacting: bool,
     /// True when `Ev::Compacted` arrived during the active turn.
     turn_compacted: bool,
     /// Context size left after a compaction that stayed at or above `compact_window`; retry only after further growth.
     compact_after_used: Option<i64>,
+    /// Active trajectory-only flush turn before closing the old session for a fresh episode.
+    rollover: Option<Rollover>,
+    /// True when the current session exited intentionally to reconnect with a brand-new harness session.
+    rolling_over: bool,
+    /// Waiting manual `/new` caller, answered once the fresh harness session connects (or fails).
+    rollover_done: Option<(oneshot::Sender<Result<String, String>>, String)>,
+    /// Short 1-hop recap captured from the previous session, seeded once on the new session's first turn.
+    recap: Option<String>,
+    /// User deliveries held while a rollover flush turn is running.
+    after_rollover: Vec<Deferred>,
+    /// Completed turns in the current session (or >= 1 when resumed from disk).
+    session_turns: usize,
+    /// System prompt the current connected session was started with.
+    session_prompt: String,
+    /// True when the system prompt changed since the current session started.
+    prompt_changed: bool,
+    /// Timeout for the rollover flush turn before falling back to no recap.
+    flush_timeout: Duration,
     /// Active chat-lane turn metadata for progress reporting and post-turn compaction.
     turn_meta: Option<TurnMeta>,
     /// Start time of an event/watch turn so its promoted chat trace reports full duration.
@@ -2818,6 +3024,10 @@ enum After {
     Idle {
         failed: bool,
     },
+    /// The rollover flush turn finished; exit the session loop to start a fresh harness session.
+    RolloverDone {
+        failed: bool,
+    },
 }
 
 /// Sends queued messages in order; on error, restores the failed item and any unsent tail at the front.
@@ -2847,6 +3057,7 @@ fn send_or_requeue(pending: &mut Vec<Content>, c: Content, h: &mut dyn Harness) 
 
 impl Turns {
     fn new(d: Arc<Dispatcher>) -> Turns {
+        let session_prompt = d.prompt();
         Turns {
             events: d.events.clone(),
             d,
@@ -2856,6 +3067,15 @@ impl Turns {
             compacting: false,
             turn_compacted: false,
             compact_after_used: None,
+            rollover: None,
+            rolling_over: false,
+            rollover_done: None,
+            recap: None,
+            after_rollover: vec![],
+            session_turns: 0,
+            session_prompt,
+            prompt_changed: false,
+            flush_timeout: ROLLOVER_FLUSH_TIMEOUT,
             turn_meta: None,
             event_turn_started: None,
             pending: vec![],
@@ -3138,7 +3358,7 @@ impl Turns {
         let why = self.session_loop(h, rx).await;
         self.compacting = false;
         self.turn_compacted = false;
-        if self.closing.is_none() {
+        if self.closing.is_none() && !self.rolling_over {
             self.defer_to_pending();
         }
         why
@@ -3148,11 +3368,19 @@ impl Turns {
         if let Err(e) = flush_pending(&mut self.pending, h) {
             return e;
         }
-        if !self.busy && !self.compacting && self.handoff.is_none() {
-            let started = if !self.queued.is_empty() {
+        if !self.busy && !self.compacting && self.rollover.is_none() && self.handoff.is_none() {
+            let started = if !self.after_rollover.is_empty() {
+                self.flush_after_rollover(h)
+            } else if !self.queued.is_empty() {
                 self.pop_queued(h)
             } else if !self.queued_events.is_empty() {
                 self.pop_queued_event(h)
+            } else if self.needs_prompt_rollover() {
+                match self.begin_rollover(h, RolloverReason::PromptChanged, None) {
+                    RolloverStep::Ready => return "session rollover".into(),
+                    RolloverStep::Flushing => Ok(true),
+                    RolloverStep::None => Ok(false),
+                }
             } else {
                 Ok(false)
             };
@@ -3163,14 +3391,23 @@ impl Turns {
         loop {
             let notes_due = self.notes_due;
             let idle_due = self.idle_due;
+            let rollover_due = self.rollover.as_ref().map(|r| r.deadline);
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(Cmd::Interrupt) => {
                         self.pending.clear();
                         self.after_compact.clear();
+                        self.after_rollover.clear();
                         self.queued.clear();
                         self.queued_events.clear();
                         self.sync_queued(true);
+                        if self.rollover.is_some() {
+                            if self.connected {
+                                let _ = h.interrupt().await;
+                            }
+                            self.finish_rollover(None);
+                            return "session rollover".into();
+                        }
                         if self.connected && self.busy {
                             self.stopping = true;
                             if let Err(e) = h.interrupt().await {
@@ -3188,6 +3425,8 @@ impl Turns {
                             Err("dispatcher is not connected".into())
                         } else if self.compacting {
                             Err("compaction is already running".into())
+                        } else if self.rollover.is_some() {
+                            Err("session rollover is in progress".into())
                         } else if self.busy {
                             Err("dispatcher is busy; wait for the current turn or run /stop first".into())
                         } else if self.handoff.is_some() {
@@ -3199,6 +3438,23 @@ impl Turns {
                         };
                         let _ = done.send(res);
                     }
+                    Some(Cmd::Rollover(done)) => {
+                        if !self.connected {
+                            let _ = done.send(Err("dispatcher is not connected".into()));
+                        } else if self.rollover.is_some() {
+                            let _ = done.send(Err("session rollover is already running".into()));
+                        } else if self.compacting {
+                            let _ = done.send(Err("compaction is already running".into()));
+                        } else if self.busy {
+                            let _ = done.send(Err(
+                                "dispatcher is busy; wait for the current turn or run /stop first".into(),
+                            ));
+                        } else if self.handoff.is_some() {
+                            let _ = done.send(Err("handoff is in progress".into()));
+                        } else if self.begin_rollover(h, RolloverReason::Manual, Some(done)) == RolloverStep::Ready {
+                            return "session rollover".into();
+                        }
+                    }
                     Some(Cmd::Tune { model, effort, done }) => {
                         let res = self.apply_tune(h, model, effort).await;
                         let _ = done.send(res);
@@ -3209,19 +3465,26 @@ impl Turns {
                         }
                     }
                     Some(Cmd::Close(done)) => {
+                        self.rollover = None;
+                        self.rolling_over = false;
                         self.closing = Some(done);
                         return "seimei is shutting down".into();
                     }
-                    // Never inject a background watch or system event into an in-flight turn, compaction, or handoff.
+                    // Never inject a background watch or system event into an in-flight turn, compaction, rollover, or handoff.
                     Some(Cmd::Deliver { text, images, src: Some(src @ Source::Event(..)) })
-                        if self.busy || self.compacting || self.handoff.is_some() =>
+                        if self.busy || self.compacting || self.rollover.is_some() || self.handoff.is_some() =>
                     {
                         self.queued_events.push(Deferred { text, images, src: Some(src) });
+                    }
+                    Some(Cmd::Deliver { text, images, src }) if self.rollover.is_some() => {
+                        self.after_rollover.push(Deferred { text, images, src });
                     }
                     Some(Cmd::Deliver { text, images, src }) if self.compacting => {
                         self.after_compact.push(Deferred { text, images, src });
                     }
-                    Some(Cmd::Queue { text, images, src }) if self.busy || self.compacting => {
+                    Some(Cmd::Queue { text, images, src })
+                        if self.busy || self.compacting || self.rollover.is_some() =>
+                    {
                         self.queued.push(Deferred { text, images, src });
                         self.sync_queued(true);
                     }
@@ -3242,12 +3505,29 @@ impl Turns {
                     None => return "seimei is shutting down".into(),
                 },
                 ev = h.recv() => match ev {
-                    None => return "the agent exited".into(),
+                    None => {
+                        if self.rollover.is_some() {
+                            self.finish_rollover(None);
+                            return "session rollover".into();
+                        }
+                        return "the agent exited".into();
+                    }
                     Some(ev) => match self.handle(ev).await {
                         After::Nothing => {}
+                        After::RolloverDone { failed } => {
+                            let recap = (!failed)
+                                .then(|| self.rollover.as_ref().map(|r| r.said.trim().to_string()))
+                                .flatten()
+                                .filter(|s| !s.is_empty());
+                            self.finish_rollover(recap);
+                            return "session rollover".into();
+                        }
                         After::Idle { failed } => {
                             let was_compacting = std::mem::take(&mut self.compacting);
                             let turn_compacted = std::mem::take(&mut self.turn_compacted);
+                            if !was_compacting {
+                                self.session_turns += 1;
+                            }
                             if (was_compacting || turn_compacted)
                                 && let Some(used) = h.turn_context_used()
                             {
@@ -3270,11 +3550,20 @@ impl Turns {
                                     Err(e) => return e,
                                 }
                             } else if !failed && !was_compacting && !turn_compacted && self.handoff.is_none() {
-                                self.window_compact(h).await
+                                match self.window_rollover(h) {
+                                    RolloverStep::Ready => return "session rollover".into(),
+                                    RolloverStep::Flushing => true,
+                                    RolloverStep::None => false,
+                                }
                             } else {
                                 false
                             };
-                            if !started_next && !self.queued.is_empty() && self.handoff.is_none() && !self.compacting {
+                            if !started_next
+                                && !self.queued.is_empty()
+                                && self.handoff.is_none()
+                                && !self.compacting
+                                && self.rollover.is_none()
+                            {
                                 match self.pop_queued(h) {
                                     Ok(sent) => started_next = sent,
                                     Err(e) => return e,
@@ -3284,20 +3573,43 @@ impl Turns {
                                 && !self.queued_events.is_empty()
                                 && self.handoff.is_none()
                                 && !self.compacting
+                                && self.rollover.is_none()
                             {
                                 match self.pop_queued_event(h) {
                                     Ok(sent) => started_next = sent,
                                     Err(e) => return e,
                                 }
                             }
-                            if !started_next && !was_compacting {
-                                self.idle_due = Some(Instant::now() + IDLE_COMPACT);
+                            if !started_next
+                                && !failed
+                                && !was_compacting
+                                && self.is_idle_for_auto()
+                                && self.needs_prompt_rollover()
+                            {
+                                match self.begin_rollover(h, RolloverReason::PromptChanged, None) {
+                                    RolloverStep::Ready => return "session rollover".into(),
+                                    RolloverStep::Flushing => started_next = true,
+                                    RolloverStep::None => {}
+                                }
+                            }
+                            if !started_next && !was_compacting && self.rollover.is_none() {
+                                self.idle_due = Some(Instant::now() + IDLE_ROLLOVER);
                             }
                         }
                     },
                 },
+                _ = sleep_until(rollover_due.unwrap_or_else(crate::util::far)), if rollover_due.is_some() => {
+                    eprintln!("seimei: rollover flush timed out; rolling over without recap");
+                    let _ = h.interrupt().await;
+                    self.finish_rollover(None);
+                    return "session rollover".into();
+                }
                 _ = sleep_until(notes_due.unwrap_or_else(crate::util::far)),
-                    if notes_due.is_some() && !self.busy && !self.compacting && self.handoff.is_none() =>
+                    if notes_due.is_some()
+                        && !self.busy
+                        && !self.compacting
+                        && self.rollover.is_none()
+                        && self.handoff.is_none() =>
                 {
                     // Notes waited HOLD with no turn to ride on: they go now, as a turn of their own.
                     self.notes_due = None;
@@ -3311,9 +3623,17 @@ impl Turns {
                         }
                     }
                 }
-                _ = sleep_until(idle_due.unwrap_or_else(crate::util::far)), if idle_due.is_some() => {
+                _ = sleep_until(idle_due.unwrap_or_else(crate::util::far)),
+                    if idle_due.is_some()
+                        && !self.busy
+                        && !self.compacting
+                        && self.rollover.is_none()
+                        && self.handoff.is_none() =>
+                {
                     self.idle_due = None;
-                    self.idle_compact(h).await;
+                    if self.idle_rollover(h).await == RolloverStep::Ready {
+                        return "session rollover".into();
+                    }
                 }
             }
         }
@@ -3325,6 +3645,7 @@ impl Turns {
             Cmd::Interrupt => {
                 self.pending.clear();
                 self.after_compact.clear();
+                self.after_rollover.clear();
                 self.queued.clear();
                 self.queued_events.clear();
                 self.sync_queued(true);
@@ -3339,6 +3660,22 @@ impl Turns {
             }
             Cmd::Compact(done) => {
                 let _ = done.send(Err("dispatcher is not connected".into()));
+            }
+            Cmd::Rollover(done) => {
+                self.d.clear_saved_session();
+                self.session.clear();
+                self.recap = None;
+                let _ = std::fs::remove_file(self.d.state.join("recap.md"));
+                let _ = std::fs::write(self.d.state.join("compacted"), "");
+                self.events.add(json!({
+                    "type": "system",
+                    "lane": "t",
+                    "quiet": true,
+                    "text": "Session reset; next turn starts a fresh session.",
+                }));
+                let _ = done.send(Ok(
+                    "Reset session; the next turn will start a fresh session with notes and recent messages.".into(),
+                ));
             }
             Cmd::Tune { model, effort, done } => {
                 let mut parts = vec![];
@@ -3392,7 +3729,12 @@ impl Turns {
                 None
             }
             // No session to hand off.
-            Cmd::Interrupt | Cmd::Compact(_) | Cmd::Tune { .. } | Cmd::Handoff(_) | Cmd::Close(_) => None,
+            Cmd::Interrupt
+            | Cmd::Compact(_)
+            | Cmd::Rollover(_)
+            | Cmd::Tune { .. }
+            | Cmd::Handoff(_)
+            | Cmd::Close(_) => None,
             Cmd::RateLimit(info, harness, from, session) => {
                 self.rate_limit(&info, &harness, &from, &session);
                 None
@@ -3441,14 +3783,22 @@ impl Turns {
         }
     }
 
-    /// The first message after a compaction puts back what the summary may have lost.
+    /// The first message after a compaction or rollover puts back notes, board state, optional recap, and recent chat messages.
     /// A new session in place of one that could not be resumed gets what the last one handed off first.
     fn restore(&mut self, mut text: String) -> String {
         let compacted = self.d.state.join("compacted");
+        let recap_path = self.d.state.join("recap.md");
         if compacted.exists() {
             let _ = std::fs::remove_file(&compacted);
+            let recap = self.recap.take().or_else(|| {
+                let s = std::fs::read_to_string(&recap_path).ok()?;
+                let s = s.trim().to_string();
+                (!s.is_empty()).then_some(s)
+            });
+            let _ = std::fs::remove_file(&recap_path);
             let state = self.d.recall.get().and_then(|f| f()).unwrap_or_default();
-            let back = crate::recall::block(&self.d.notes_path(), &self.events.before(None, 3000), &state);
+            let back =
+                crate::recall::block(&self.d.notes_path(), &self.events.before(None, 3000), &state, recap.as_deref());
             text = if text.is_empty() { back } else { format!("{back}\n\n{text}") };
         }
         let handoff = self.d.state.join("handoff.md");
@@ -3461,14 +3811,132 @@ impl Turns {
         text
     }
 
-    /// Minimum context tokens before an idle compaction runs, capped by `compact_window` when smaller.
-    fn idle_compact_min(&self) -> i64 {
-        if self.d.cfg.compact_window > 0 { IDLE_COMPACT_MIN.min(self.d.cfg.compact_window) } else { IDLE_COMPACT_MIN }
+    /// Whether the session is completely idle and safe for an automatic fresh-session rollover.
+    fn is_idle_for_auto(&self) -> bool {
+        !self.busy
+            && !self.compacting
+            && self.rollover.is_none()
+            && self.handoff.is_none()
+            && self.connected
+            && self.pending.is_empty()
+            && self.after_compact.is_empty()
+            && self.after_rollover.is_empty()
+            && self.queued.is_empty()
+            && self.queued_events.is_empty()
     }
 
-    /// Starts a compaction turn and keeps its output in the trajectory.
-    async fn start_compact(&mut self, h: &mut dyn Harness, text: String, label: &str) -> bool {
-        self.start_compact_checked(h, text, label).await.is_ok()
+    /// Whether the system prompt changed since this session started.
+    fn needs_prompt_rollover(&self) -> bool {
+        self.prompt_changed || self.session_prompt != self.d.prompt()
+    }
+
+    /// Minimum context tokens before an idle rollover runs, capped by `compact_window` when smaller.
+    fn idle_rollover_min(&self) -> i64 {
+        if self.d.cfg.compact_window > 0 { IDLE_ROLLOVER_MIN.min(self.d.cfg.compact_window) } else { IDLE_ROLLOVER_MIN }
+    }
+
+    fn rollover_flush_prompt(&self) -> String {
+        format!(
+            "[seimei] Session rollover: this session is about to close and a fresh session will take over. \
+             First, save any unsaved durable facts, decisions, or ongoing state to {}. \
+             Then reply with only a concise 5-8 line recap of active and pending items for the next session \
+             (no greeting, no markdown fence).",
+            self.d.notes_path().display()
+        )
+    }
+
+    /// Starts a fresh-session rollover, running a brief trajectory-only flush turn when the session has had turns.
+    fn begin_rollover(
+        &mut self,
+        h: &mut dyn Harness,
+        reason: RolloverReason,
+        done: Option<oneshot::Sender<Result<String, String>>>,
+    ) -> RolloverStep {
+        self.idle_due = None;
+        self.stopping = false;
+        if self.session_turns == 0 {
+            self.finish_rollover_with(reason, done, None, false);
+            return RolloverStep::Ready;
+        }
+        let prompt = self.rollover_flush_prompt();
+        self.set(None, Some(true));
+        self.inputs.push(Source::Event("session rollover".into(), Class::Noise, None));
+        self.rollover =
+            Some(Rollover { reason, done, said: String::new(), deadline: Instant::now() + self.flush_timeout });
+        if let Err(e) = h.send(&prompt, &[]) {
+            eprintln!("seimei: rollover flush send failed: {e}");
+            self.finish_rollover(None);
+            return RolloverStep::Ready;
+        }
+        RolloverStep::Flushing
+    }
+
+    /// Finalizes an in-flight rollover flush turn with an optional recap.
+    fn finish_rollover(&mut self, recap: Option<String>) {
+        let Some(r) = self.rollover.take() else { return };
+        self.finish_rollover_with(r.reason, r.done, recap, true);
+    }
+
+    fn finish_rollover_with(
+        &mut self,
+        reason: RolloverReason,
+        done: Option<oneshot::Sender<Result<String, String>>>,
+        recap: Option<String>,
+        ran_flush: bool,
+    ) {
+        let recap_path = self.d.state.join("recap.md");
+        let cleaned =
+            recap.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(|s| chars(&s, ROLLOVER_RECAP_MAX));
+        let has_recap = match cleaned {
+            Some(text) => {
+                let _ = std::fs::write(&recap_path, &text);
+                self.recap = Some(text);
+                true
+            }
+            None => {
+                if ran_flush {
+                    self.recap = None;
+                    let _ = std::fs::remove_file(&recap_path);
+                }
+                self.recap.is_some()
+            }
+        };
+        self.d.clear_saved_session();
+        self.session.clear();
+        let _ = std::fs::write(self.d.state.join("compacted"), "");
+        self.notes.retain(|n| !n.starts_with("\0prompt\0"));
+        if self.notes.is_empty() {
+            self.notes_due = None;
+        }
+        self.compact_after_used = None;
+        self.idle_due = None;
+        self.session_turns = 0;
+        self.prompt_changed = false;
+        self.inputs.clear();
+        self.clear_turn();
+        self.set(None, Some(false));
+        self.events.add(json!({
+            "type": "system",
+            "lane": "t",
+            "quiet": true,
+            "text": reason.notice(),
+        }));
+        self.rolling_over = true;
+        if let Some(tx) = done {
+            let msg = if has_recap {
+                "Started a fresh session with recap and recent messages.".into()
+            } else {
+                "Started a fresh session with notes and recent messages.".into()
+            };
+            self.rollover_done = Some((tx, msg));
+        }
+    }
+
+    /// Resolves any waiting manual `/new` caller once the fresh session has connected (or failed).
+    fn complete_rollover(&mut self, res: Result<(), String>) {
+        if let Some((tx, msg)) = self.rollover_done.take() {
+            let _ = tx.send(res.map(|()| msg));
+        }
     }
 
     async fn start_compact_checked(&mut self, h: &mut dyn Harness, text: String, label: &str) -> Result<(), String> {
@@ -3493,7 +3961,7 @@ impl Turns {
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<String, String> {
-        if effort.is_some() && (self.busy || self.compacting) {
+        if effort.is_some() && (self.busy || self.compacting || self.rollover.is_some()) {
             return Err("cannot switch effort while a turn is running; wait or run /stop first".into());
         }
         let mut parts = vec![];
@@ -3530,9 +3998,28 @@ impl Turns {
         Ok(sent)
     }
 
-    /// Moves deferred post-compaction messages into `pending` when the session drops before compaction ends.
+    /// Delivers messages held while a rollover flush turn ran onto the fresh session.
+    fn flush_after_rollover(&mut self, h: &mut dyn Harness) -> Result<bool, String> {
+        if self.after_rollover.is_empty() {
+            return Ok(false);
+        }
+        let mut drained = std::mem::take(&mut self.after_rollover).into_iter();
+        let mut sent = false;
+        while let Some(d) = drained.next() {
+            if let Some(c) = self.deliver(d.text, d.images, d.src) {
+                if let Err(e) = send_or_requeue(&mut self.pending, c, h) {
+                    self.after_rollover = drained.collect();
+                    return Err(e);
+                }
+                sent = true;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Moves deferred post-compaction messages into `pending` when the session drops unexpectedly.
     fn defer_to_pending(&mut self) {
-        if self.after_compact.is_empty() {
+        if self.after_compact.is_empty() && self.after_rollover.is_empty() {
             return;
         }
         let was = self.connected;
@@ -3540,57 +4027,53 @@ impl Turns {
         for d in std::mem::take(&mut self.after_compact) {
             self.deliver(d.text, d.images, d.src);
         }
+        for d in std::mem::take(&mut self.after_rollover) {
+            self.deliver(d.text, d.images, d.src);
+        }
         self.connected = was;
     }
 
-    /// Compacts right after a clean turn when the harness relies on seimei to enforce `compact_window`.
-    async fn window_compact(&mut self, h: &mut dyn Harness) -> bool {
-        if self.busy || self.compacting || !self.connected || !self.pending.is_empty() || self.d.cfg.compact_window <= 0
-        {
-            return false;
-        }
-        let Some(used) = h.turn_context_used() else { return false };
-        if used < self.d.cfg.compact_window {
-            self.compact_after_used = None;
-            return false;
-        }
-        if self.compact_after_used.is_some_and(|prev| used <= prev) {
-            return false;
-        }
-        let text = format!("Compacting older context ({}k tokens).", used / 1000);
-        if !self.start_compact(h, text, "window").await {
-            self.compact_after_used = Some(used);
-            return false;
-        }
-        true
-    }
-
-    /// Idle with a big context and a warm cache: compact now.
-    /// The PreCompact hook adds the checklist, as it does for every compaction; the next message gets the After compaction block.
-    async fn idle_compact(&mut self, h: &mut dyn Harness) {
+    /// Rolls over to a fresh session after a clean turn when context reached `compact_window`.
+    fn window_rollover(&mut self, h: &mut dyn Harness) -> RolloverStep {
         if self.busy
             || self.compacting
+            || self.rollover.is_some()
             || !self.connected
             || !self.pending.is_empty()
-            || !self.after_compact.is_empty()
-            || !self.queued.is_empty()
-            || !self.queued_events.is_empty()
-            || !self.notes.is_empty()
+            || self.d.cfg.compact_window <= 0
         {
-            return;
+            return RolloverStep::None;
+        }
+        let Some(used) = h.turn_context_used() else { return RolloverStep::None };
+        if used < self.d.cfg.compact_window {
+            self.compact_after_used = None;
+            return RolloverStep::None;
+        }
+        if self.compact_after_used.is_some_and(|prev| used <= prev) {
+            return RolloverStep::None;
+        }
+        self.begin_rollover(h, RolloverReason::Window(used), None)
+    }
+
+    /// Idle with enough context (or a changed system prompt): roll over to a fresh session now.
+    async fn idle_rollover(&mut self, h: &mut dyn Harness) -> RolloverStep {
+        if !self.is_idle_for_auto() || !self.notes.is_empty() {
+            return RolloverStep::None;
+        }
+        if self.needs_prompt_rollover() {
+            return self.begin_rollover(h, RolloverReason::PromptChanged, None);
         }
         let used = match h.context_used().await {
             Ok(n) => n,
             Err(e) => {
                 eprintln!("seimei: context usage failed: {e}");
-                return;
+                return RolloverStep::None;
             }
         };
-        if used < self.idle_compact_min() || self.busy {
-            return;
+        if used < self.idle_rollover_min() || self.busy {
+            return RolloverStep::None;
         }
-        let text = format!("Compacting older context while idle ({}k tokens).", used / 1000);
-        let _ = self.start_compact(h, text, "idle").await;
+        self.begin_rollover(h, RolloverReason::Idle(used), None)
     }
 
     /// Emit prompt-cache invalidation notices to the trajectory only so they never pop up in chat.
@@ -3610,7 +4093,9 @@ impl Turns {
                 self.set(None, Some(true));
                 self.step();
             }
+            Ev::Text(_) if self.rollover.is_some() => {}
             Ev::Text(text) => self.text(text),
+            Ev::Thinking if self.rollover.is_some() => {}
             Ev::Thinking => {
                 // More of the turn follows the held reply: it did not end the turn, so it stays in the trajectory.
                 self.route_held(false);
@@ -3625,6 +4110,18 @@ impl Turns {
                 }
             }
             Ev::Reply(text) => {
+                if let Some(r) = &mut self.rollover {
+                    let (_, _, body) = head(text.trim(), true).expect("a final head");
+                    let body = body.trim();
+                    if !body.is_empty() {
+                        if !r.said.is_empty() {
+                            r.said.push('\n');
+                        }
+                        r.said.push_str(body);
+                        self.events.add(json!({"type": "assistant", "text": body, "lane": "t"}));
+                    }
+                    return After::Nothing;
+                }
                 if let Some((_, said)) = &mut self.handoff {
                     said.push_str(&text);
                     said.push('\n');
@@ -3697,6 +4194,11 @@ impl Turns {
             }
             Ev::End(end) => {
                 self.d.usage.nudge();
+                if self.rollover.is_some() {
+                    self.clear_turn();
+                    self.set(None, Some(false));
+                    return After::RolloverDone { failed: end.error.is_some() };
+                }
                 self.handed_off();
                 return self.end(end.error);
             }

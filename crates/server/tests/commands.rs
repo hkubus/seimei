@@ -112,6 +112,7 @@ async fn send_cmd(port: u16, text: &str, cid: &str) -> Value {
 
 #[test]
 fn parse_matches_only_known_commands() {
+    assert_eq!(seimei_server::commands::parse("/new"), Some(("new", "")));
     assert_eq!(seimei_server::commands::parse("/compact"), Some(("compact", "")));
     assert_eq!(seimei_server::commands::parse("  /HELP  "), Some(("help", "")));
     assert_eq!(seimei_server::commands::parse("/Task   Buy milk "), Some(("task", "Buy milk")));
@@ -134,7 +135,7 @@ async fn commands_endpoint_and_bootstrap_list_all_v1_commands() {
     assert_eq!(status, 200);
     let arr = cmds.as_array().expect("commands array");
     let names: Vec<&str> = arr.iter().filter_map(|c| c["name"].as_str()).collect();
-    assert_eq!(names, vec!["compact", "stop", "model", "task", "thread", "usage", "workers", "watches", "help"]);
+    assert_eq!(names, vec!["new", "compact", "stop", "model", "task", "thread", "usage", "workers", "watches", "help"]);
     for c in arr {
         assert!(c["name"].is_string());
         assert!(c["args"].is_string());
@@ -181,7 +182,7 @@ async fn slash_commands_execute_inline_and_unknown_paths_pass_through() {
     assert_eq!(r["reply"]["command"], "help");
     assert_eq!(r["reply"]["re"], r["id"]);
     let help_text = r["reply"]["text"].as_str().unwrap();
-    for name in ["compact", "stop", "model", "task", "thread", "usage", "workers", "watches", "help"] {
+    for name in ["new", "compact", "stop", "model", "task", "thread", "usage", "workers", "watches", "help"] {
         assert!(help_text.contains(&format!("/{name}")), "missing /{name} in {help_text}");
     }
 
@@ -289,6 +290,23 @@ async fn slash_commands_execute_inline_and_unknown_paths_pass_through() {
     let r_compact = send_cmd(port, "/compact", "c-compact").await;
     assert_eq!(r_compact["command"], "compact");
     assert!(r_compact["reply"]["text"].as_str().unwrap().contains("not connected"));
+
+    // 8b. /new (resets saved session, marks rehydration seed, logs quiet trajectory event, preserves chat history)
+    std::fs::write(state.join("session.json"), json!({"harness": "claude", "session": "old-sid"}).to_string()).unwrap();
+    let before_new = app.events.last_id();
+    let r_new = send_cmd(port, "/new", "c-new").await;
+    assert_eq!(r_new["mode"], "command");
+    assert_eq!(r_new["command"], "new");
+    assert!(r_new["reply"]["text"].as_str().unwrap().contains("fresh session"), "{r_new}");
+    assert!(!state.join("session.json").exists(), "/new must clear saved session");
+    assert!(state.join("compacted").exists(), "/new must mark rehydration seed");
+    let new_evs = app.events.after(before_new);
+    let notice = new_evs
+        .iter()
+        .find(|e| e["type"] == "system" && e["lane"] == "t" && e["quiet"] == json!(true))
+        .expect("quiet trajectory notice emitted");
+    assert!(notice.get("level").is_none(), "rollover notice must not be a warn popup: {notice}");
+    assert!(app.events.after(0).iter().any(|e| e["type"] == "user" && e["text"] == "/help"));
 
     // 9. /thread (empty arg returns usage)
     let r_thread0 = send_cmd(port, "/thread", "c-thread-0").await;
