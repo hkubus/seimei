@@ -1817,7 +1817,6 @@ function shown(reopen) {
   sp.hidden = false;
   document.body.classList.add('spage-open');
   syncAgentsTimer();
-  hooks.syncTaskBar?.();
   if (!reopen && !history.state?.spage) history.pushState({ spage: true }, '');
   requestAnimationFrame(() => {
     if (P) {
@@ -1901,7 +1900,6 @@ export function closePage() {
     sp.replaceChildren();
     document.body.classList.remove('spage-open');
     syncAgentsTimer();
-    hooks.syncTaskBar?.();
     if (opener?.isConnected) opener.focus({ preventScroll: true });
     opener = null;
   };

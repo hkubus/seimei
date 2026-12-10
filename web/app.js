@@ -69,7 +69,6 @@ function show(tab) {
   } else SHOW[tab]?.();
   chrome();
   lift();
-  hooks.syncTaskBar?.();
   hooks.syncPing?.();
 }
 

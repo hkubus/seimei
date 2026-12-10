@@ -16,12 +16,10 @@ const log = $('log');
 const thread = $('thread');
 const traj = $('traj');
 const older = $('older'), olderT = $('older-t'), working = $('working');
-const taskBar = $('task-bar'), taskLabel = $('task-label'), taskStop = $('task-stop');
 const input = $('input'), sendBtn = $('send'), stopBtn = $('stop'), talkBtn = $('talk');
 
 // Active streaming replies by stream id ("main" for the dispatcher, "q:<id>" for concurrent quick replies).
 const streams = new Map();
-let taskTimer = 0;
 
 export const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 120;
 // Whether the reader sits at the bottom; content that grows later (pictures loading) keeps them there.
@@ -2514,45 +2512,7 @@ export function updateComposer() {
     input.placeholder = placeholder;
     input.setAttribute('aria-label', placeholder);
   }
-  syncTaskBar();
 }
-
-function updateTaskBarText() {
-  if (!taskLabel) return;
-  const waiting = waitingApprovals().length > 0;
-  const parts = [waiting ? 'Waiting for your answer' : 'Working'];
-  const steps = S.session.turn_steps || 0;
-  if (!waiting && steps > 0) parts.push(plural(steps, '1 step', 'steps'));
-  if (S.session.turn_started) parts.push(elapsed(S.session.turn_started));
-  if (!waiting && S.session.turn_doing) parts.push(`${S.session.turn_doing}\u2026`);
-  const queued = S.session.queued || 0;
-  if (queued > 0) parts.push(`${queued} queued`);
-  taskLabel.textContent = parts.join(' \u00B7 ');
-}
-
-function syncTaskBar() {
-  if (!taskBar) return;
-  // Keep Stop reachable while the dispatcher is busy, including while typing or when a card waits.
-  const show = !!(S.online && S.session.busy && S.lane !== 'k');
-  if (taskBar.hidden === show) {
-    taskBar.hidden = !show;
-    if (!jump.hidden) positionJump();
-  }
-  if (show) {
-    updateTaskBarText();
-    taskStop.disabled = stopping;
-    const needTick = !document.hidden && S.tab === 'chat' && !document.body.classList.contains('spage-open') && !!S.session.turn_started;
-    if (needTick && !taskTimer) taskTimer = setInterval(updateTaskBarText, 1000);
-    else if (!needTick && taskTimer) {
-      clearInterval(taskTimer);
-      taskTimer = 0;
-    }
-  } else if (taskTimer) {
-    clearInterval(taskTimer);
-    taskTimer = 0;
-  }
-}
-hooks.syncTaskBar = syncTaskBar;
 
 function anyLiveIn(parent) {
   for (const s of streams.values()) {
@@ -2598,7 +2558,6 @@ export function render() {
     }
   }
   syncWorking();
-  syncTaskBar();
   updateComposer();
   hooks.chrome();
 }
@@ -2631,7 +2590,6 @@ function scheduleStream(s) {
 }
 
 document.addEventListener('visibilitychange', () => {
-  syncTaskBar();
   if (document.hidden) return;
   for (const s of streams.values()) {
     if (s.dirty) scheduleStream(s);
@@ -3314,7 +3272,6 @@ async function requestStop() {
   }
 }
 stopBtn.addEventListener('click', requestStop);
-taskStop?.addEventListener('click', requestStop);
 
 // ---------- images ----------
 
