@@ -146,6 +146,7 @@ public struct LiveActivityInput: Equatable, Sendable {
     public let pendingApprovalCount: Int
     public let chatToolDetail: String
     public let chatError: String
+    public let hasPendingOutgoing: Bool
 
     public init(
         brand: String = Brand.defaultName,
@@ -161,7 +162,8 @@ public struct LiveActivityInput: Equatable, Sendable {
         pendingApprovals: [PendingApprovalInfo] = [],
         pendingApprovalCount: Int = 0,
         chatToolDetail: String = "",
-        chatError: String = ""
+        chatError: String = "",
+        hasPendingOutgoing: Bool = false
     ) {
         self.brand = Brand.normalize(brand)
         self.dispatcherBusy = dispatcherBusy
@@ -177,6 +179,7 @@ public struct LiveActivityInput: Equatable, Sendable {
         self.pendingApprovalCount = max(0, pendingApprovalCount)
         self.chatToolDetail = chatToolDetail
         self.chatError = chatError
+        self.hasPendingOutgoing = hasPendingOutgoing
     }
 
     /// Extracts the most specific live action from the active chat turn's activity steps.
@@ -246,7 +249,8 @@ public struct LiveActivityInput: Equatable, Sendable {
     /// Parses an `api/history` response so background refresh and live SSE share one reducer.
     public static func fromHistoryJSON(
         _ json: [String: Any],
-        fallbackBrand: String = Brand.defaultName
+        fallbackBrand: String = Brand.defaultName,
+        fallbackSessions: [SessionInfo] = []
     ) -> LiveActivityInput {
         let brand = Brand.normalize((json["name"] as? String) ?? fallbackBrand)
         let st = (json["state"] as? [String: Any]) ?? [:]
@@ -259,8 +263,12 @@ public struct LiveActivityInput: Equatable, Sendable {
         let rawWorkers = (json["workers"] as? [[String: Any]]) ?? []
         let workers = rawWorkers.compactMap(WorkerInfo.init)
 
-        let rawSessions = (json["sessions"] as? [[String: Any]]) ?? []
-        let sessions = rawSessions.compactMap(SessionInfo.init)
+        let sessions: [SessionInfo]
+        if let rawSessions = json["sessions"] as? [[String: Any]] {
+            sessions = rawSessions.compactMap(SessionInfo.init)
+        } else {
+            sessions = fallbackSessions
+        }
 
         let rawThreadsObj = (json["threads"] as? [String: Any]) ?? [:]
         let rawThreads = (rawThreadsObj["list"] as? [[String: Any]])
@@ -479,6 +487,9 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         now: Date = Date()
     ) -> LiveActivitySnapshot? {
         let activePrevious: LiveActivitySnapshot? = (previous?.phase.isTerminal == true) ? nil : previous
+        let previousWasPendingSend = activePrevious?.items.count == 1
+            && activePrevious?.items.first?.id == "chat:sending"
+        let batchPrevious = previousWasPendingSend ? nil : activePrevious
 
         let askingWorkers = input.workers
             .filter { !$0.archived && $0.state == "asking" }
@@ -510,7 +521,7 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         let activeWorkCount = runningCount + agentAskingCount
         let (completedTasks, totalTasks) = resolveTaskBatchProgress(
             activeWorkCount: activeWorkCount,
-            previous: activePrevious
+            previous: batchPrevious
         )
 
         let startedAt = resolveStartedAt(
@@ -756,8 +767,36 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
             )
         }
 
-        // Priority 3: idle transition emits one terminal `.done` or `.failed` snapshot; already idle returns nil.
-        guard let activePrevious else { return nil }
+        // Priority 3: optimistic placeholder while an outgoing message is in flight so foreground ActivityKit starts before backgrounding.
+        if input.hasPendingOutgoing {
+            let sendingDetail = "Sending\u{2026}"
+            return LiveActivitySnapshot(
+                title: input.brand,
+                detail: sendingDetail,
+                runningCount: 1,
+                needsApproval: false,
+                approvalCount: 0,
+                startedAt: startedAt,
+                phase: .running,
+                route: .chat,
+                items: [
+                    LiveActivityTaskItem(
+                        id: "chat:sending",
+                        name: cleanLiveLine(input.brand, limit: 36),
+                        detail: sendingDetail,
+                        phase: .running
+                    ),
+                ],
+                extraCount: 0,
+                completedSteps: 0,
+                totalSteps: 0,
+                completedTasks: 0,
+                totalTasks: 1
+            )
+        }
+
+        // Priority 4: idle transition emits one terminal `.done` or `.failed` snapshot; an unused sending placeholder ends silently.
+        guard let activePrevious, !previousWasPendingSend else { return nil }
         return buildTerminalSnapshot(from: input, previous: activePrevious, now: now)
     }
 
@@ -1158,6 +1197,24 @@ public enum LiveActivityEffect: Equatable, Sendable {
 public struct LiveActivityCoordinator: Equatable, Sendable {
     public static let activeStaleInterval: TimeInterval = 30 * 60
     public static let staleRefreshInterval: TimeInterval = 10 * 60
+
+    /// Picks the permitted BGAppRefreshTask identifier from Info.plist so resigned builds with rewritten bundle IDs still match.
+    public static func resolveBackgroundRefreshIdentifier(
+        permittedIdentifiers: [String],
+        bundleIdentifier: String?
+    ) -> String {
+        let cleaned = permittedIdentifiers
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if let refresh = cleaned.first(where: { $0.hasSuffix(".refresh") }) {
+            return refresh
+        }
+        if let first = cleaned.first {
+            return first
+        }
+        let base = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (base.isEmpty ? "com.hisamiowo.seimei" : base) + ".refresh"
+    }
 
     public private(set) var lastSnapshot: LiveActivitySnapshot?
     public private(set) var lastSyncedSnapshot: LiveActivitySnapshot?

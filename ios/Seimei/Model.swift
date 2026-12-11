@@ -47,6 +47,7 @@ struct PendingMessage: Identifiable, Equatable {
     let filesData: [(name: String, data: Data)]
     let reply: ReplyTo?
     var mode: String? = nil
+    var expectsReply = true
     var failed = false
 
     static func == (lhs: PendingMessage, rhs: PendingMessage) -> Bool {
@@ -283,7 +284,12 @@ final class Model {
     @ObservationIgnored private var pendingPushToken: Data?
     @ObservationIgnored private var pendingAnswers: [Answer] = []
     @ObservationIgnored private var away: Date? = .distantPast
-    @ObservationIgnored private let http = URLSession(configuration: .ephemeral)
+    @ObservationIgnored private let http: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
     @ObservationIgnored private let imageCache = NSCache<NSString, UIImage>()
     @ObservationIgnored private let thumbCache = NSCache<NSString, UIImage>()
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
@@ -292,7 +298,10 @@ final class Model {
     @ObservationIgnored private var networkWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private let streamClock = StreamClock()
+    @ObservationIgnored private var consecutiveBehindSyncs = 0
     @ObservationIgnored private var backgroundSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var sendGraceTask: Task<Void, Never>?
+    @ObservationIgnored private var sendGraceActive = false
     @ObservationIgnored private var awayGraceTask: Task<Void, Never>?
     @ObservationIgnored private var seenTask: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
@@ -502,6 +511,7 @@ final class Model {
             sendPresence(focused: false, immediate: true)
             if shouldKeepAlive {
                 syncLiveActivity()
+                liveActivity.flushPendingUpdateIfNeeded()
                 liveActivity.scheduleBackgroundRefresh()
                 beginLiveActivityBackgroundGrace()
                 if backgroundLiveUpdates {
@@ -803,6 +813,8 @@ final class Model {
     }
 
     func lock(clearLiveActivity: Bool = true) {
+        clearSendGrace()
+        consecutiveBehindSyncs = 0
         backgroundKeepAlive.stop()
         stopBackgroundSync()
         endLiveActivityBgTask()
@@ -837,6 +849,8 @@ final class Model {
     }
 
     private func forget(why: String?) {
+        clearSendGrace()
+        consecutiveBehindSyncs = 0
         backgroundKeepAlive.stop()
         stopBackgroundSync()
         endLiveActivityBgTask()
@@ -1271,6 +1285,7 @@ final class Model {
             if type == "assistant" {
                 let isCommand = (ev["command"] as? String).map { !$0.isEmpty } ?? false
                 if !isCommand {
+                    clearSendGrace()
                     let isQuick = (ev["quick"] as? Bool) ?? false
                     let turnId = jsonInt64(ev, "turn_id")
                     let reId = jsonInt64(ev, "re")
@@ -1688,7 +1703,7 @@ final class Model {
         if detailKind == kind && detailId == id {
             detailPending.append(pending)
         }
-        reconcileBackgroundKeepAlive()
+        syncLiveActivity()
         postDetailPending(kind: kind, id: id, pending: pending)
     }
 
@@ -1726,6 +1741,7 @@ final class Model {
                 var body: [String: Any] = ["text": pending.text]
                 if !uploadedIds.isEmpty { body["files"] = uploadedIds }
                 _ = try await api.post(path, body)
+                startSendGrace()
                 if detailKind == kind && detailId == id {
                     await refreshDetail(reset: false)
                 }
@@ -1733,7 +1749,8 @@ final class Model {
                 if let idx = detailPending.firstIndex(where: { $0.id == pending.id }) {
                     detailPending[idx].failed = true
                 }
-                reconcileBackgroundKeepAlive()
+                clearSendGrace()
+                syncLiveActivity()
             }
         }
     }
@@ -2143,10 +2160,10 @@ final class Model {
             : nil
         let pending = PendingMessage(
             id: cid, text: trimmed, imageData: images,
-            fileNames: files.map(\.name), filesData: files, reply: reply, mode: mode
+            fileNames: files.map(\.name), filesData: files, reply: reply, mode: mode, expectsReply: !isCmd
         )
         pendingMessages.append(pending)
-        reconcileBackgroundKeepAlive()
+        syncLiveActivity()
         postChatPending(pending)
     }
 
@@ -2154,13 +2171,13 @@ final class Model {
         if let idx = pendingMessages.firstIndex(where: { $0.id == pending.id }) {
             pendingMessages[idx].failed = false
         }
-        reconcileBackgroundKeepAlive()
+        syncLiveActivity()
         postChatPending(pending)
     }
 
     func dismissPending(_ id: String) {
         pendingMessages.removeAll { $0.id == id }
-        reconcileBackgroundKeepAlive()
+        syncLiveActivity()
     }
 
     private func postChatPending(_ pending: PendingMessage) {
@@ -2185,6 +2202,9 @@ final class Model {
                 if let reply = pending.reply { body["reply"] = reply.id }
                 if let mode = pending.mode { body["mode"] = mode }
                 let res = try await api.post("api/send", body)
+                if pending.expectsReply && res["reply"] == nil {
+                    startSendGrace()
+                }
                 if let ev = res["event"] as? [String: Any] {
                     applyImmediateSendEvent(ev)
                 }
@@ -2195,7 +2215,8 @@ final class Model {
                 if let idx = pendingMessages.firstIndex(where: { $0.id == pending.id }) {
                     pendingMessages[idx].failed = true
                 }
-                reconcileBackgroundKeepAlive()
+                clearSendGrace()
+                syncLiveActivity()
             }
         }
     }
@@ -2404,11 +2425,42 @@ final class Model {
     }
 
     private var hasPendingOutgoing: Bool {
-        pendingMessages.contains(where: { !$0.failed }) || detailPending.contains(where: { !$0.failed })
+        sendGraceActive
+            || pendingMessages.contains(where: { !$0.failed })
+            || detailPending.contains(where: { !$0.failed })
+    }
+
+    private var hasOptimisticLiveSend: Bool {
+        sendGraceActive
+            || pendingMessages.contains(where: { !$0.failed && $0.expectsReply })
+            || detailPending.contains(where: { !$0.failed })
     }
 
     private var shouldKeepAlive: Bool {
         phase == .open && isAuthenticated && (hasActiveWork || liveActivity.hasPendingCompletion || hasPendingOutgoing)
+    }
+
+    /// Bridges the brief gap after POST /api/send returns before SSE delivers busy state.
+    private func startSendGrace() {
+        sendGraceTask?.cancel()
+        sendGraceActive = true
+        sendGraceTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(5))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.sendGraceActive = false
+            self.sendGraceTask = nil
+            self.syncLiveActivity()
+        }
+    }
+
+    private func clearSendGrace() {
+        sendGraceTask?.cancel()
+        sendGraceTask = nil
+        sendGraceActive = false
     }
 
     private func makeLiveActivityInput() -> LiveActivityInput {
@@ -2426,12 +2478,16 @@ final class Model {
             pendingApprovals: PendingApprovalInfo.fromChatItems(chatItems, brand: brand),
             pendingApprovalCount: waitingApprovals,
             chatToolDetail: LiveActivityInput.extractChatDetail(from: chatItems),
-            chatError: LiveActivityInput.extractChatError(from: chatItems)
+            chatError: LiveActivityInput.extractChatError(from: chatItems),
+            hasPendingOutgoing: hasOptimisticLiveSend
         )
     }
 
     private func syncLiveActivity() {
         guard !loadingHistory, !batchingLiveActivitySync, phase == .open else { return }
+        if hasActiveWork && sendGraceActive {
+            clearSendGrace()
+        }
         let input = makeLiveActivityInput()
         let isForeground = currentScenePhase != .background
         liveActivity.sync(input: input, isForeground: isForeground) { [weak self] in
@@ -2522,8 +2578,17 @@ final class Model {
                 applyThreads(th)
             }
             let serverLast = jsonInt64(r, "last")
-            if serverLast > lastEventId && streamClock.age > 10 {
+            if !online {
                 needsStreamRestart = true
+                consecutiveBehindSyncs = 0
+            } else if serverLast > lastEventId {
+                consecutiveBehindSyncs += 1
+                if streamClock.age > 10 || consecutiveBehindSyncs >= 2 {
+                    needsStreamRestart = true
+                    consecutiveBehindSyncs = 0
+                }
+            } else {
+                consecutiveBehindSyncs = 0
             }
         }
         if let tb = tasksJSON {
@@ -2545,11 +2610,14 @@ final class Model {
         liveActivityBgTask = UIApplication.shared.beginBackgroundTask(withName: "seimei.live-activity") { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if !self.backgroundKeepAlive.isActive {
+                if self.backgroundKeepAlive.isActive {
+                    self.backgroundKeepAlive.ensurePlaying()
+                }
+                if !self.backgroundKeepAlive.isPlaying {
                     if self.liveActivity.hasPendingCompletion {
                         self.liveActivity.flushPendingCompletionToSystem()
-                        await self.liveActivity.waitForPendingOperations()
                     }
+                    await self.liveActivity.waitForPendingOperations()
                     self.stopBackgroundSync()
                     self.stopStream()
                     if self.hasActiveWork {
@@ -2634,6 +2702,7 @@ final class Model {
 
         let currentApi = api
         let fallbackBrand = brand
+        let activeSessions = sessions.filter { !$0.archived && ($0.uiState == "work" || $0.uiState == "ask") }
         let fetch = Task { @MainActor [weak self] in
             do {
                 async let historyReq = currentApi.get("api/history?limit=100")
@@ -2642,11 +2711,25 @@ final class Model {
                 if let tasksJSON = await tasksReq {
                     response["tasks"] = tasksJSON
                 }
+                var refreshedSessions: [SessionInfo] = []
+                for session in activeSessions {
+                    if let detail = try? await currentApi.get("api/sessions/\(session.pid)"),
+                       let row = detail["session"] as? [String: Any],
+                       let parsed = SessionInfo(json: row) {
+                        refreshedSessions.append(parsed)
+                    } else {
+                        refreshedSessions.append(session)
+                    }
+                }
                 guard let self, !Task.isCancelled else {
                     runner.finish(success: false)
                     return
                 }
-                let input = LiveActivityInput.fromHistoryJSON(response, fallbackBrand: fallbackBrand)
+                let input = LiveActivityInput.fromHistoryJSON(
+                    response,
+                    fallbackBrand: fallbackBrand,
+                    fallbackSessions: refreshedSessions
+                )
                 self.liveActivity.sync(input: input, isForeground: false, allowDeferredDismissal: false)
                 await self.liveActivity.waitForPendingOperations()
                 if self.liveActivity.isWorking {
