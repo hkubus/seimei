@@ -1930,10 +1930,12 @@ mod tests {
         let mut agents = BTreeMap::new();
         let agent = |cmd: &str| Agent { command: cmd.into(), ..Agent::default() };
         agents.insert("gem".to_string(), agent("/usr/bin/agy"));
+        agents.insert("gem-wrap".to_string(), agent("/usr/local/bin/agy-fixed"));
         agents.insert("codex".to_string(), agent("codex-acp"));
         assert_eq!(harness_key(None, Some(&agents)), harness::KIND);
         assert_eq!(harness_key(Some(harness::KIND), Some(&agents)), harness::KIND);
         assert_eq!(harness_key(Some("acp:gem"), Some(&agents)), "agy");
+        assert_eq!(harness_key(Some("acp:gem-wrap"), Some(&agents)), "agy");
         assert_eq!(harness_key(Some("acp:codex"), Some(&agents)), "codex");
         assert_eq!(harness_key(Some("acp:gone"), None), "gone");
         assert_eq!(harness_title("codex"), "Codex");

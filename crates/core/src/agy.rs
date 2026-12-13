@@ -256,8 +256,8 @@ pub struct Held {
 
 /// An interactive `agy` command line: the `agy` binary without a non-interactive subcommand like `acp`.
 fn is_agy(args: &[String]) -> bool {
-    let first = args.first().and_then(|a| Path::new(a.trim()).file_name()).and_then(|n| n.to_str()).unwrap_or("");
-    if first != "agy" {
+    let Some(first) = args.first().map(|a| Path::new(a.trim())) else { return false };
+    if !is_binary(first) {
         return false;
     }
     !args.get(1).is_some_and(|a| SUBCOMMANDS.contains(&a.as_str()))
@@ -1602,9 +1602,11 @@ pub struct QuotaPoll {
     pub primary_model: String,
 }
 
-/// Whether a command path runs the `agy` binary.
+/// Whether a command path runs the `agy` binary or a suffixed wrapper such as `agy-wrapper` or `agy.sh`.
 pub fn is_binary(program: &Path) -> bool {
-    program.file_name().and_then(|n| n.to_str()) == Some("agy")
+    let Some(name) = program.file_name().and_then(|n| n.to_str()) else { return false };
+    let Some(rest) = name.strip_prefix("agy") else { return false };
+    rest.is_empty() || (rest.starts_with(['-', '_', '.']) && rest.len() > 1)
 }
 
 /// Default Antigravity app data directory (`~/.gemini/antigravity-cli`).
@@ -2101,9 +2103,40 @@ mod tests {
         assert!(is_agy(&args(&["agy"])));
         assert!(is_agy(&args(&["/home/u/.local/bin/agy", "--continue"])));
         assert!(is_agy(&args(&["/home/u/.local/bin/agy", "-r", "abc"])));
+        assert!(is_agy(&args(&["/home/u/.local/bin/agy-fixed", "--continue"])));
+        assert!(!is_agy(&args(&["/home/u/.local/bin/agy-fixed", "acp"])));
         assert!(!is_agy(&args(&["/home/u/.local/bin/agy", "acp"])));
         assert!(!is_agy(&args(&["agy", "models"])));
         assert!(!is_agy(&args(&["vim", "agy"])));
+    }
+
+    #[test]
+    fn is_binary_and_quota_config_match_agy_and_suffixed_wrappers() {
+        for ok in ["agy", "/usr/local/bin/agy", "/home/u/.local/bin/agy-fixed", "agy_dev", "/opt/bin/agy.sh"] {
+            assert!(is_binary(Path::new(ok)), "expected match for {ok}");
+        }
+        for bad in ["", "agysomething", "my-agy", "agy-", "agy.", "vibe-acp", "codex"] {
+            assert!(!is_binary(Path::new(bad)), "unexpected match for {bad}");
+        }
+
+        let agent = Agent {
+            command: "/home/u/.local/bin/agy-fixed".into(),
+            args: vec!["acp".into()],
+            env: vec![("FOO".into(), "bar".into())],
+            protocol: "acp".into(),
+            model: Some("gemini-4-neon-medium".into()),
+            models: vec![],
+        };
+        let agents = BTreeMap::from([("agy".to_string(), agent)]);
+        let poll = quota_config("acp:agy", "gemini-4-neon-high", Some("acp:agy"), &agents).expect("quota poll");
+        assert_eq!(poll.command, PathBuf::from("/home/u/.local/bin/agy-fixed"));
+        assert_eq!(poll.env, vec![("FOO".into(), "bar".into())]);
+        assert_eq!(poll.primary_model, "gemini-4-neon-high");
+        assert_eq!(SOURCE.agent(&agents), Ok("agy".into()));
+        assert_eq!(
+            resume_argv(&agents["agy"], "c0ffee").unwrap(),
+            ["/home/u/.local/bin/agy-fixed", "--conversation", "c0ffee"]
+        );
     }
 
     #[test]

@@ -66,7 +66,7 @@ pub async fn run(app: &Arc<App>, name: &'static str, arg: &str, user_id: i64) ->
         "model" => cmd_model(app, arg).await,
         "task" => cmd_task(app, arg),
         "thread" => cmd_thread(app, arg).await,
-        "usage" => cmd_usage(app),
+        "usage" => cmd_usage(app).await,
         "workers" => cmd_workers(app),
         "watches" => cmd_watches(app),
         "help" => cmd_help(),
@@ -226,7 +226,8 @@ async fn cmd_thread(app: &Arc<App>, arg: &str) -> String {
     }
 }
 
-fn cmd_usage(app: &Arc<App>) -> String {
+async fn cmd_usage(app: &Arc<App>) -> String {
+    let _ = app.usage.refresh_agy(60.0).await;
     let snap = app.usage.snapshot();
     let mut lines = vec![];
     let at = now();
