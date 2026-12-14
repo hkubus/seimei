@@ -93,12 +93,49 @@ const CHECK_OUT_CHARS: usize = 2000;
 const CHECK_ERR_CHARS: usize = 1000;
 /// Maximum raw bytes buffered in memory from a check command's stdout or stderr pipe.
 const CHECK_CAPTURE_BYTES: usize = 64 * 1024;
+/// Per-worker character limit for inlined reports in a bundled `shikigami_all_done` wake-up.
+const BUNDLE_ONE_MAX: usize = 600;
+/// Total character budget across all inlined reports in a bundled `shikigami_all_done` wake-up.
+const BUNDLE_TOTAL_MAX: usize = 4000;
+/// Grace window for suppressing the last worker's redundant end wake-up if `all_ended` fires first.
+const BUNDLE_GRACE: f64 = 30.0;
+/// One-shot restart handoff note file under seimei's data directory.
+pub const AFTER_RESTART_FILE: &str = "after_restart";
 
 /// Extracts the watch rule id from a watch wake line (e.g. `"watch w1f3a0 fired: ..."` -> `"w1f3a0"`).
 pub fn watch_id(text: &str) -> Option<String> {
     static WATCH_ID: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^(?:\[seimei\]\s*)?(?:-\s*)?watch\s+([A-Za-z0-9_-]+)\s+fired\b").unwrap());
     WATCH_ID.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string())
+}
+
+/// Persists (or clears when blank) a one-shot `<state>/after_restart` note file atomically.
+pub fn save_after_restart_note(state: &Path, note: &str) -> std::io::Result<bool> {
+    let path = state.join(AFTER_RESTART_FILE);
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    let body = format!("{}\n", chars(trimmed, 2000));
+    crate::util::write_file(&path, body.as_bytes())?;
+    Ok(true)
+}
+
+/// Atomically consumes and deletes `<state>/after_restart`, returning its trimmed text if non-empty.
+pub fn take_after_restart_note(state: &Path) -> Option<String> {
+    static CLAIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = state.join(AFTER_RESTART_FILE);
+    let n = CLAIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let claim = state.join(format!("{AFTER_RESTART_FILE}.taking.{}.{n}", std::process::id()));
+    std::fs::rename(&path, &claim).ok()?;
+    let text = std::fs::read_to_string(&claim).unwrap_or_default();
+    let _ = std::fs::remove_file(&claim);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// "40s", "12 min", "3 h 5 min".
@@ -119,6 +156,8 @@ pub type Line = Box<dyn Fn(&str) + Send + Sync>;
 pub type WorkerState = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// Looks up a user session's current state by id, returning `"ended"` once gone from live scans.
 pub type SessionState = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Looks up a shikigami's concise final report by id for bundled `shikigami_all_done` rules.
+pub type WorkerReport = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 fn worker_done(state: &str) -> bool {
     ENDED.contains(&state) || state == "released"
@@ -167,6 +206,8 @@ pub struct NewRule {
     pub shikigami: Vec<(String, String, String)>,
     /// session_all_idle: the sessions target names, as (id, name, state now).
     pub sessions: Vec<(String, String, String)>,
+    /// shikigami_all_done: inline concise final reports in the fired wake-up and suppress intermediate end wake-ups.
+    pub bundle: bool,
 }
 
 /// "30m", "6h", "1d" or "1d12h" for a repeat.
@@ -478,6 +519,10 @@ pub struct Watches {
     pub worker_state: OnceLock<WorkerState>,
     /// Looks up a user session's live state by id so `session_all_idle` observes ended sessions and add-time races.
     pub session_state: OnceLock<SessionState>,
+    /// Looks up a shikigami's final report by id for `shikigami_all_done` rules with `bundle: true`.
+    pub worker_report: OnceLock<WorkerReport>,
+    /// Worker ids whose bundled watch just fired, so a trailing `Pool::report` does not send a duplicate wake-up.
+    recently_bundled: Mutex<HashMap<String, f64>>,
     /// A command seimei started ended: look now, not at the next tick.
     ended: Arc<tokio::sync::Notify>,
     /// The webhook rules' secrets and the deliveries they took, in hooks.json.
@@ -499,6 +544,8 @@ impl Watches {
             detach: OnceLock::new(),
             worker_state: OnceLock::new(),
             session_state: OnceLock::new(),
+            worker_report: OnceLock::new(),
+            recently_bundled: Mutex::default(),
             ended: Arc::default(),
             hooks: Hooks::new(&path.with_file_name("hooks.json")),
         }
@@ -685,6 +732,9 @@ impl Watches {
                     .iter()
                     .map(|(id, name, state)| json!({"id": id, "name": name, "state": state}))
                     .collect();
+                if r.bundle {
+                    rule["bundle"] = json!(true);
+                }
             }
             "session_all_idle" => {
                 if r.sessions.is_empty() {
@@ -708,16 +758,87 @@ impl Watches {
         Ok(rule)
     }
 
+    /// Whether `worker_id` is covered by an active (or just-fired) bundled `shikigami_all_done` watch.
+    pub fn bundles_worker(&self, worker_id: &str) -> bool {
+        let active = self.rules.lock().unwrap().iter().any(|r| {
+            r["trigger"] == "shikigami_all_done"
+                && r["bundle"] == true
+                && r["shikigami"].as_array().is_some_and(|a| a.iter().any(|w| w["id"].as_str() == Some(worker_id)))
+        });
+        if active {
+            return true;
+        }
+        let at = now();
+        let mut recent = self.recently_bundled.lock().unwrap();
+        recent.retain(|_, t| at - *t <= BUNDLE_GRACE);
+        recent.remove(worker_id).is_some()
+    }
+
+    /// Formats concise per-worker final reports for a bundled `shikigami_all_done` wake-up.
+    fn bundled_reports(&self, them: &[Value]) -> String {
+        let mut lines = vec![];
+        let mut total = 0usize;
+        for w in them {
+            let id = w["id"].as_str().unwrap_or("");
+            let name = as_text(&w["name"]);
+            let state = as_text(&w["state"]);
+            let raw = self
+                .worker_report
+                .get()
+                .and_then(|lookup| lookup(id))
+                .or_else(|| {
+                    let s = as_text(&w["summary"]);
+                    (!s.trim().is_empty()).then_some(s)
+                })
+                .unwrap_or_default();
+            let flat = raw.trim();
+            let line = if flat.is_empty() {
+                format!("- {name} ({state}): (no report)")
+            } else {
+                let compact = if flat.chars().count() > BUNDLE_ONE_MAX {
+                    format!("{}...", chars(flat, BUNDLE_ONE_MAX).trim_end())
+                } else {
+                    flat.to_string()
+                };
+                format!("- {name} ({state}): {compact}")
+            };
+            let len = line.chars().count();
+            if !lines.is_empty() && total + len + 1 > BUNDLE_TOTAL_MAX {
+                let left = them.len() - lines.len();
+                lines.push(format!("... (+{left} more; use peek for full reports)"));
+                break;
+            }
+            total += len + 1;
+            lines.push(line);
+        }
+        if lines.is_empty() { String::new() } else { format!("\nReports:\n{}", lines.join("\n")) }
+    }
+
     /// Fires a shikigami_all_done rule whose shikigami have all ended; false when some still work or it is gone.
     fn all_ended(&self, r: &Value) -> bool {
         let them = r["shikigami"].as_array().cloned().unwrap_or_default();
-        if !them.iter().all(|w| worker_done(w["state"].as_str().unwrap_or(""))) || !self.take(&r["id"]) {
+        if !them.iter().all(|w| worker_done(w["state"].as_str().unwrap_or(""))) {
+            return false;
+        }
+        if r["bundle"] == true {
+            // Record before removing the rule so a trailing worker report cannot race past bundles_worker.
+            let at = now();
+            let mut recent = self.recently_bundled.lock().unwrap();
+            recent.retain(|_, t| at - *t <= BUNDLE_GRACE);
+            for w in &them {
+                if let Some(id) = w["id"].as_str().filter(|id| !id.is_empty()) {
+                    recent.insert(id.to_string(), at);
+                }
+            }
+        }
+        if !self.take(&r["id"]) {
             return false;
         }
         let each: Vec<String> =
             them.iter().map(|w| format!("{} {}", as_text(&w["name"]), as_text(&w["state"]))).collect();
         let what = format!("every shikigami you listed has ended: {}.", each.join(", "));
-        self.woke(r, &as_text(&r["target"]), &what, &what, "");
+        let more = if r["bundle"] == true { self.bundled_reports(&them) } else { String::new() };
+        self.woke(r, &as_text(&r["target"]), &what, &what, &more);
         true
     }
 
@@ -728,12 +849,12 @@ impl Watches {
         {
             let mut rules = self.rules.lock().unwrap();
             for r in rules.iter_mut().filter(|r| r["trigger"] == "shikigami_all_done") {
+                let bundled = r["bundle"] == true;
                 let mut moved = false;
                 for w in r["shikigami"].as_array_mut().into_iter().flatten() {
                     let id = w["id"].as_str().unwrap_or("");
-                    let state = list
-                        .iter()
-                        .find(|x| x["id"] == w["id"])
+                    let row = list.iter().find(|x| x["id"] == w["id"]);
+                    let state = row
                         .and_then(|x| x["state"].as_str())
                         .map(String::from)
                         .or_else(|| self.worker_state.get().and_then(|lookup| lookup(id)));
@@ -741,6 +862,13 @@ impl Watches {
                         && w["state"].as_str() != Some(state.as_str())
                     {
                         w["state"] = json!(state);
+                        moved = true;
+                    }
+                    if bundled
+                        && let Some(summary) = row.and_then(|x| x["summary"].as_str()).filter(|s| !s.trim().is_empty())
+                        && w["summary"].as_str() != Some(summary)
+                    {
+                        w["summary"] = json!(summary);
                         moved = true;
                     }
                 }
@@ -1199,9 +1327,13 @@ impl Watches {
             let (group, head, sub, at) = match trigger.as_str() {
                 "time" => {
                     let check_line = line(&r["check"]);
+                    let is_dur = target.chars().next().is_some_and(|c| c.is_ascii_digit())
+                        && !target.contains(':')
+                        && matches!(target.chars().last(), Some('s' | 'm' | 'h' | 'd'));
+                    let fallback = if is_dur { format!("in {target}") } else { format!("at {target}") };
                     (
                         "time",
-                        or(&note, or(&title, or(&check_line, format!("at {target}")))),
+                        or(&note, or(&title, or(&check_line, fallback))),
                         or(&by, brand.into()),
                         &r["due"],
                     )
@@ -1213,7 +1345,7 @@ impl Watches {
                 }
                 "after_reboot" => {
                     let session = format!("resume {}", as_text(&r["session"]["name"]));
-                    let head = or(&note, if r["session"].is_object() { session } else { "after a reboot".into() });
+                    let head = or(&note, if r["session"].is_object() { session } else { "After reboot".into() });
                     (
                         "reboot",
                         head,
@@ -1222,11 +1354,11 @@ impl Watches {
                     )
                 }
                 "after_restart" => {
-                    let head = or(&note, or(&title, "after a restart".into()));
+                    let head = or(&note, or(&title, "After restart".into()));
                     (
                         "reboot",
                         head,
-                        if by.is_empty() { "after restart".into() } else { format!("after restart · {by}") },
+                        if by.is_empty() { "After restart".into() } else { format!("After restart · {by}") },
                         &r["created"],
                     )
                 }
@@ -1236,10 +1368,17 @@ impl Watches {
                         "shikigami_failed" => format!("when {} fails", any("shikigami")),
                         "shikigami_asks" => format!("when {} asks", any("shikigami")),
                         "shikigami_ends" => format!("when {} ends", any("shikigami")),
-                        "shikigami_all_done" => format!("when {} have all ended", target.replace(',', ", ")),
+                        "shikigami_all_done" => {
+                            if target.contains(',') {
+                                format!("when {} all finish", target.replace(',', ", "))
+                            } else {
+                                format!("when {target} finishes")
+                            }
+                        }
                         "session_asks" => format!("when {} asks", any("session")),
                         "session_idle" => format!("when {} goes idle", any("session")),
                         "session_all_idle" => format!("when {} are all idle", target.replace(',', ", ")),
+                        _ if target == "*" || target.is_empty() => t.replace('_', " "),
                         _ => format!("{} {target}", t.replace('_', " ")),
                     };
                     // The title is the notification's template: the page says when it pings.
@@ -1331,7 +1470,11 @@ impl Watches {
                     .map(|w| format!("{} ({})", as_text(&w["name"]), as_text(&w["state"])))
                     .collect();
                 let expires = mins(r["expires"].as_f64().unwrap_or(0.0) - at);
-                format!("{id}: shikigami_all_done {target}, waiting on {}, expires in {expires}", left.join(", "))
+                let bundled = if r["bundle"] == true { ", bundled" } else { "" };
+                format!(
+                    "{id}: shikigami_all_done {target}, waiting on {}{bundled}, expires in {expires}",
+                    left.join(", ")
+                )
             }
             "session_all_idle" => {
                 let them = r["sessions"].as_array().cloned().unwrap_or_default();

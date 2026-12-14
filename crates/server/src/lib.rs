@@ -68,7 +68,7 @@ fn conflict(e: impl std::fmt::Display) -> Response {
 }
 
 fn bad_request() -> Response {
-    text(StatusCode::BAD_REQUEST, "400: Bad Request")
+    text(StatusCode::BAD_REQUEST, "Bad request.")
 }
 
 /// Request body caps: before login, for a message with pictures, for a webhook delivery, and for the rest.
@@ -248,6 +248,20 @@ impl App {
         let _ = watches.plugins.set(pool.plugins.clone());
         let p = pool.clone();
         let _ = watches.worker_state.set(Box::new(move |id| p.get(id).map(|w| w.state())));
+        let p = pool.clone();
+        let _ = watches.worker_report.set(Box::new(move |id| {
+            let w = p.get(id)?;
+            let r = w.rec();
+            let text = if !r.result.trim().is_empty() {
+                r.result
+            } else if let Some(last) = seimei_core::tools::peek_log_last_assistant(w.log.path()) {
+                last
+            } else {
+                r.summary
+            };
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }));
         let line = Arc::new(seimei_core::voice::Line::default());
         let secrets = Arc::new(Secrets::new(state, events.clone(), approvals.clone()));
         let memory_index = Arc::new(seimei_core::memory::MemoryIndex::new(memory.dir, state.join("notes.md")));
@@ -731,6 +745,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/sessions/{pid}/archive", post(session_archive))
         .route("/api/sessions/{pid}/answer", post(session_answer))
         .route("/api/asr", get(asr::status).post(asr::transcribe))
+        .route("/api/asr/ws", get(asr::ws))
         .route("/api/asr/edit", post(asr::edited))
         .route("/api/voice", get(voice::status))
         .route("/api/voice/ws", get(voice::ws))
@@ -849,7 +864,7 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         && !public
         && !auth.session(req.headers())
     {
-        return text(StatusCode::UNAUTHORIZED, "log in first");
+        return text(StatusCode::UNAUTHORIZED, "Sign in required.");
     }
     let wants_gzip = accepts_gzip(req.headers());
     let mutating = matches!(method, Method::POST | Method::PUT);
@@ -1119,7 +1134,7 @@ async fn register(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiRe
     App::alarm(
         &app.events,
         &app.push,
-        "Fingerprint login was added",
+        "Passkey added",
         &format!(
             "{}. If it was not you, run `seimei lockdown` on the server.",
             if name.is_empty() { "Unnamed" } else { &name }
@@ -2052,6 +2067,9 @@ async fn upload(State(app): Shared, Query(q): Query<HashMap<String, String>>, re
         }
     }
     let id = inc.finish();
+    let uploads = app.uploads.clone();
+    let id_c = id.clone();
+    let _ = tokio::task::spawn_blocking(move || uploads.prepare_media(&id_c)).await;
     match app.uploads.info(&id) {
         Some(i) => ok(json!({"id": i["id"], "name": i["name"], "size": i["size"], "kind": i["kind"]})),
         None => text(StatusCode::INTERNAL_SERVER_ERROR, "could not store the file"),
@@ -2230,10 +2248,17 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
         return Err(text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files")));
     }
     let id = |v: &Value| v.as_str().map_or_else(|| v.to_string(), String::from);
-    let infos: Option<Vec<Value>> = attached.iter().map(|f| app.uploads.info(&id(f))).collect();
-    let Some(infos) = infos else { return Err(text(StatusCode::BAD_REQUEST, "unknown file")) };
+    let ids: Vec<String> = attached.iter().map(id).collect();
+    let uploads = app.uploads.clone();
+    let infos: Option<Vec<Value>> = tokio::task::spawn_blocking(move || {
+        ids.iter().map(|i| uploads.model_info(i)).collect()
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(mut infos) = infos else { return Err(text(StatusCode::BAD_REQUEST, "unknown file")) };
     // Every image is checked before any is stored, so a refused one leaves none behind.
-    let mut raw_b64s: Vec<String> = Vec::with_capacity(images.len());
+    let mut decoded: Vec<(Vec<u8>, String)> = Vec::with_capacity(images.len());
     for img in &mut images {
         let Value::String(raw_b64) = img["data"].take() else {
             return Err(text(StatusCode::BAD_REQUEST, "an image is not base64"));
@@ -2247,18 +2272,44 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
         if let Err(e) = Files::check(&data) {
             return Err(text(StatusCode::BAD_REQUEST, &seimei_core::util::chars(&e, 200)));
         }
-        raw_b64s.push(raw_b64);
+        decoded.push((data, raw_b64));
     }
     drop(images);
     let (mut names, mut saved) = (vec![], vec![]);
-    for raw_b64 in raw_b64s {
-        let Some(data) = seimei_core::util::b64_decode(&raw_b64) else {
-            return Err(text(StatusCode::BAD_REQUEST, "an image is not base64"));
-        };
+    for (data, raw_b64) in decoded {
+        let anim_gif = seimei_core::files::is_animated_gif(&data);
         match app.files.save(&data) {
             Ok((name, kind)) => {
-                names.push(name);
-                saved.push((kind.to_string(), raw_b64));
+                names.push(name.clone());
+                if anim_gif {
+                    let files = app.files.clone();
+                    let n = name.clone();
+                    let converted = tokio::task::spawn_blocking(move || files.video(&n)).await.ok().and_then(Result::ok);
+                    if let Some(mp4) = converted
+                        && let Ok(meta) = std::fs::metadata(&mp4)
+                    {
+                        infos.push(json!({
+                            "hidden": true,
+                            "path": mp4.to_string_lossy(),
+                            "size": meta.len(),
+                            "kind": "video",
+                            "model_note": "converted from animated GIF",
+                        }));
+                    } else {
+                        saved.push((kind.to_string(), raw_b64));
+                        if let Some(gif_path) = app.files.path(&name) {
+                            infos.push(json!({
+                                "hidden": true,
+                                "path": gif_path.to_string_lossy(),
+                                "size": data.len() as u64,
+                                "kind": "image",
+                                "model_note": "animated GIF",
+                            }));
+                        }
+                    }
+                } else {
+                    saved.push((kind.to_string(), raw_b64));
+                }
             }
             Err(e) => return Err(text(StatusCode::INTERNAL_SERVER_ERROR, &seimei_core::util::chars(&e, 200))),
         }
@@ -2398,14 +2449,21 @@ async fn secret_delete(State(app): Shared, UrlPath(name): UrlPath<String>, heade
 const ATTACHED: &str = "\n\nAttached from my phone (untrusted files, in seimei's uploads):\n";
 
 /// The uploads a message names, or why not.
-fn attached(app: &App, files: &Value) -> Result<Vec<Value>, Response> {
+async fn attached(app: &App, files: &Value) -> Result<Vec<Value>, Response> {
     let list = match files {
         Value::Null => return Ok(vec![]),
         Value::Array(a) if a.len() <= MAX_FILES => a,
         _ => return Err(text(StatusCode::BAD_REQUEST, &format!("up to {MAX_FILES} files"))),
     };
     let id = |v: &Value| v.as_str().map_or_else(|| v.to_string(), String::from);
-    let infos: Option<Vec<Value>> = list.iter().map(|f| app.uploads.info(&id(f))).collect();
+    let ids: Vec<String> = list.iter().map(id).collect();
+    let uploads = app.uploads.clone();
+    let infos: Option<Vec<Value>> = tokio::task::spawn_blocking(move || {
+        ids.iter().map(|i| uploads.model_info(i)).collect()
+    })
+    .await
+    .ok()
+    .flatten();
     infos.ok_or_else(|| text(StatusCode::BAD_REQUEST, "unknown file"))
 }
 
@@ -2414,13 +2472,17 @@ fn worker_of(app: &App, id: &str) -> Result<Arc<seimei_core::workers::Worker>, R
 }
 
 /// What the user wrote, with the paths of their files for the session, and the files as chips for the log.
-pub(crate) fn said(app: &App, b: &Value) -> Result<(String, String, Vec<Value>), Response> {
+pub(crate) async fn said(app: &App, b: &Value) -> Result<(String, String, Vec<Value>), Response> {
     let shown = as_text(&b["text"]).trim().to_string();
-    let infos = attached(app, &b["files"])?;
+    let infos = attached(app, &b["files"]).await?;
     let mut said = shown.clone();
     if !infos.is_empty() {
         said += ATTACHED;
-        said += &infos.iter().map(|i| i["path"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n");
+        said += &infos
+            .iter()
+            .map(|i| i["model_path"].as_str().or_else(|| i["path"].as_str()).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
     }
     let chips =
         infos.iter().map(|i| json!({"id": i["id"], "name": i["name"], "size": i["size"], "kind": i["kind"]})).collect();
@@ -2431,7 +2493,7 @@ pub(crate) fn said(app: &App, b: &Value) -> Result<(String, String, Vec<Value>),
 async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
     let w = worker_of(&app, &id)?;
     let b = body(&bytes)?;
-    let (said, shown, chips) = said(&app, &b)?;
+    let (said, shown, chips) = said(&app, &b).await?;
     if said.is_empty() {
         return Err(bad_request());
     }
@@ -2532,12 +2594,13 @@ fn hide_denied(events: &mut Value, denied: &[String]) {
 }
 
 /// The paths a session gets for the user's files; the chat shows chips instead.
-fn attachment_lines(app: &App, files: &Value) -> Result<String, Response> {
-    let infos = attached(app, files)?;
+async fn attachment_lines(app: &App, files: &Value) -> Result<String, Response> {
+    let infos = attached(app, files).await?;
     if infos.is_empty() {
         return Ok(String::new());
     }
-    let paths: Vec<&str> = infos.iter().map(|i| i["path"].as_str().unwrap_or("")).collect();
+    let paths: Vec<&str> =
+        infos.iter().map(|i| i["model_path"].as_str().or_else(|| i["path"].as_str()).unwrap_or("")).collect();
     Ok(format!("{ATTACHED}{}", paths.join("\n")))
 }
 
@@ -2708,7 +2771,7 @@ async fn session_stop(State(app): Shared, UrlPath(pid): UrlPath<String>) -> ApiR
 async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: Bytes) -> ApiResult {
     let (sess, _) = user_session(&app, &pid).await?;
     let b = body(&bytes)?;
-    let lines = attachment_lines(&app, &b["files"])?;
+    let lines = attachment_lines(&app, &b["files"]).await?;
     let said = format!("{}{lines}", as_text(&b["text"]).trim());
     if said.trim().is_empty() || said.chars().count() > 20000 {
         return Err(text(StatusCode::BAD_REQUEST, "text, up to 20000 characters"));
@@ -2757,11 +2820,11 @@ async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: 
                 Ok(ok(json!({"ok": true, "via": "seimei", "held": true, "note": harness::held_note(&sess.rec)})))
             }
             Ok(Delivery::Refused(why)) => Err(conflict(why)),
-            Err(e) => Err(conflict(format!("Its inbox did not take the message: {e}"))),
+            Err(e) => Err(conflict(format!("Could not deliver message to inbox: {e}"))),
         };
     }
     if !typed && let Some(e) = job_err {
-        return Err(conflict(format!("The background job did not take the message: {e}")));
+        return Err(conflict(format!("Could not deliver message to background job: {e}")));
     }
     terminal::type_message(pid, said.trim(), elsewhere.then_some(name.as_str())).await.map_err(conflict)?;
     app.watcher.nudge();
@@ -2798,10 +2861,10 @@ async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes
     let options: Vec<String> =
         q["options"].as_array().into_iter().flatten().filter(|o| o.is_object()).map(|o| as_text(&o["label"])).collect();
     let done = if b.get("text").is_some() {
-        let lines = attachment_lines(&app, &b["files"])?;
+        let lines = attachment_lines(&app, &b["files"]).await?;
         let said = format!("{}{lines}", as_text(&b["text"]).trim());
         if said.trim().is_empty() {
-            return Err(text(StatusCode::BAD_REQUEST, "text"));
+            return Err(text(StatusCode::BAD_REQUEST, "Message text is required."));
         }
         let other = ask["other"].as_i64().filter(|&o| o != 0).unwrap_or(options.len() as i64 + 1);
         terminal::answer_text(sess.screen_pid(), &question, other, said.trim()).await
@@ -2813,7 +2876,7 @@ async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes
             _ => None,
         };
         let Some(n) = n.filter(|&n| n >= 1 && n <= options.len() as i64) else {
-            return Err(text(StatusCode::BAD_REQUEST, "option"));
+            return Err(text(StatusCode::BAD_REQUEST, "Option is required."));
         };
         terminal::answer(sess.screen_pid(), &question, n, &options[n as usize - 1]).await
     };

@@ -1131,6 +1131,7 @@ public final class ChatLog {
         let text = jsonStr(ev, "text")
         return text.hasPrefix("cache invalidated:")
             || text == "Older context was compacted"
+            || text == "Context compacted."
             || text.hasPrefix("Compacting older context")
     }
 

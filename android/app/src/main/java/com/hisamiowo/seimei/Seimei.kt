@@ -136,7 +136,14 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     private fun spoken(ev: JSONObject): String? = when (ev.str("type")) {
         "assistant" -> "$brand replied"
-        "approval" -> "${ev.str("who").let { if (it.isEmpty() || it == "seimei") brand else it }} wants to ${ev.str("target").ifEmpty { ev.str("action") }}"
+        "approval" -> {
+            val who = ev.str("who").let { if (it.isEmpty() || it == "seimei") brand else it }
+            when (ev.str("action")) {
+                "question" -> "$who asked a question"
+                "secret" -> "$who requested a secret"
+                else -> "$who wants to ${ev.str("target").ifEmpty { ev.str("action") }}"
+            }
+        }
         "approval_done" -> when (ev.str("outcome")) { "approved" -> "Allowed"; "denied" -> "Denied"; else -> "Canceled" }
         "worker" -> when (ev.str("event")) {
             "asking" -> "${ev.str("name")} asks: ${firstSentence(ev.str("text"))}"
@@ -242,7 +249,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         }
         authBusy = true
         viewModelScope.launch {
-            val notSeimei = "${a.shown} answers, but it isn't $brand"
+            val notSeimei = "${a.shown} is not a $brand server."
             try {
                 val hello = Api(a.url).get("api/hello")
                 if (hello.has("seimei")) {
@@ -254,11 +261,11 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                 } else serverError = notSeimei
             } catch (e: HttpError) {
                 // 421: seimei, but its config names another address; a browser login would fail the same way.
-                serverError = if (e.code == 421) "${a.shown} is $brand, but its config.toml gives another address as origin. Use that one." else notSeimei
+                serverError = if (e.code == 421) "Address mismatch. Use the server's configured origin URL." else notSeimei
             } catch (e: JSONException) {
                 serverError = notSeimei
             } catch (e: IOException) {
-                serverError = "Couldn't reach ${a.shown}"
+                serverError = "Can't reach ${a.shown}."
             } finally {
                 authBusy = false
             }
@@ -292,7 +299,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                     } catch (e: HttpError) {
                         if (e.code != 401) throw e
                         val wait = runCatching { JSONObject(e.body).optInt("wait") }.getOrDefault(0)
-                        authError = if (wait > 0) "Too many wrong tries. Try again in $wait s." else "Wrong password"
+                        authError = if (wait > 0) "Too many attempts. Try again in ${wait}s." else "Incorrect password."
                         return@launch
                     }
                     api.postAsPage("api/devices/pair").getString("code")
@@ -309,23 +316,23 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             } catch (e: HttpError) {
                 DeviceKey.delete()
                 authError = when (e.code) {
-                    401 -> "Wrong or expired code"
+                    401 -> "Invalid or expired code."
                     // The Origin check: the address typed is not the one in the server's config.
-                    403 -> "The server refused this address. Use the one its config.toml gives as origin."
-                    else -> "The server said: ${e.message}"
+                    403 -> "Address mismatch. Use the server's configured origin URL."
+                    else -> "Request failed (HTTP ${e.code})."
                 }
             } catch (e: JSONException) {
                 DeviceKey.delete()
-                authError = "The server's answer made no sense. Is this $brand?"
+                authError = "Unexpected response from server."
             } catch (e: IOException) {
                 DeviceKey.delete()
-                authError = "Couldn't reach ${server.substringAfter("://")}"
+                authError = "Can't reach ${server.substringAfter("://")}."
             } catch (e: GeneralSecurityException) {
                 DeviceKey.delete()
-                authError = "This phone's keystore couldn't make the key (${e.message})"
+                authError = "Couldn't create device key."
             } catch (e: ProviderException) {
                 DeviceKey.delete()
-                authError = "This phone's keystore couldn't make the key (${e.message})"
+                authError = "Couldn't create device key."
             } finally {
                 withContext(NonCancellable) { api.endPageSession() }
                 authBusy = false
@@ -381,11 +388,11 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                 checkUpdate()
                 pendingShare?.let { pendingShare = null; applyShare(it) }
             } catch (e: HttpError) {
-                authError = "Login failed (${e.code})"
+                authError = "Sign-in failed (HTTP ${e.code})."
             } catch (e: IOException) {
-                authError = "Couldn't reach the server"
+                authError = "Can't reach server."
             } catch (e: GeneralSecurityException) {
-                authError = "The key of this phone didn't sign (${e.message})"
+                authError = "Couldn't sign in with device key."
             } finally {
                 authBusy = false
             }
@@ -412,10 +419,10 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             } catch (e: HttpError) {
                 val wait = runCatching { JSONObject(e.body).optInt("wait") }.getOrDefault(0)
                 authError = when {
-                    e.code == 401 && wait > 0 -> "Too many wrong tries. Try again in $wait s."
-                    e.code == 401 -> "Wrong password"
-                    e.code == 403 -> "The server refused this address. Use the one its config.toml gives as origin."
-                    else -> "Login failed (${e.code})"
+                    e.code == 401 && wait > 0 -> "Too many attempts. Try again in ${wait}s."
+                    e.code == 401 -> "Incorrect password."
+                    e.code == 403 -> "Address mismatch. Use the server's configured origin URL."
+                    else -> "Sign-in failed (HTTP ${e.code})."
                 }
             } catch (e: IOException) {
                 authError = "Couldn't reach the server"
@@ -813,6 +820,8 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         private set
     var searchMore by mutableStateOf(false)
         private set
+    var searching by mutableStateOf(false)
+        private set
     private var searchRun = 0
 
     /** Searches the history for `q` afresh, or with `more` for the matches before the last hit. */
@@ -822,10 +831,12 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             searched = ""
             searchHits = emptyList()
             searchMore = false
+            searching = false
             return
         }
         // The exact time, so the next page starts right after the last hit.
         val before = if (more) searchHits.lastOrNull()?.let { java.math.BigDecimal.valueOf(it.optDouble("t")).toPlainString() } else null
+        searching = true
         viewModelScope.launch {
             try {
                 val r = api.get("api/search?q=" + java.net.URLEncoder.encode(q, "UTF-8") + (before?.let { "&before=$it" } ?: ""))
@@ -836,6 +847,8 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                 searched = q
             } catch (e: IOException) {
                 if (run == searchRun) snack = errorOf(e)
+            } finally {
+                if (run == searchRun) searching = false
             }
         }
     }
@@ -869,38 +882,54 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     } ?: ("file" to -1L)
 
     /** Photos and files for the page: each uploads to the server at once, and the message names it by path. */
-    fun pageAttach(uris: List<Uri>) {
+    fun pageAttach(uris: List<Uri>, mimeHint: String? = null, hold: Any? = null) {
         val pg = page ?: return
         val cr = getApplication<Application>().contentResolver
         for (uri in uris) {
             if (pg.files.size >= MAX_FILES) break
-            val (name, size) = fileMeta(uri)
+            val (rawName, size) = fileMeta(uri)
+            val mime = cr.getType(uri)?.takeIf { it.isNotEmpty() } ?: mimeHint.orEmpty()
+            val name = nameWithExt(rawName, mime)
             if (size > MAX_FILE) {
                 pg.note = "$name is larger than 50 MB."
                 continue
             }
-            val preview = if (cr.getType(uri) in PICTURES) try {
-                ImageDecoder.decodeBitmap(ImageDecoder.createSource(cr, uri)) { d, info, _ ->
-                    val k = maxOf(1, maxOf(info.size.width, info.size.height) / 256)
-                    d.setTargetSize(info.size.width / k, info.size.height / k)
-                }.asImageBitmap()
-            } catch (e: Exception) {
-                null
-            } else null
-            val doc = Attachment.Doc(name, preview)
+            val isImage = mime in PICTURES || mime.startsWith("image/") || name.lowercase().endsWith(".gif")
+            val isGif = mime == "image/gif" || name.lowercase().endsWith(".gif")
+            // Keyboard content URIs carry short-lived read grants: copy bytes up front when a hold token is passed.
+            val doc = Attachment.Doc(name, null, gif = isGif)
             pg.files = pg.files + doc
             doc.job = viewModelScope.launch {
                 try {
-                    withContext(Dispatchers.IO) { cr.openInputStream(uri)?.close() ?: throw IOException("cannot read $name") }
-                    doc.id = api.upload(name) { cr.openInputStream(uri) ?: throw IOException("cannot read $name") }.str("id")
+                    val bytes = if (hold != null || isImage) {
+                        val b = withContext(Dispatchers.IO) {
+                            cr.openInputStream(uri)?.use { it.readBytes() } ?: throw IOException("cannot read $name")
+                        }
+                        if (b.size.toLong() > MAX_FILE) throw IOException("$name is larger than 50 MB.")
+                        if (isImage) doc.preview = withContext(Dispatchers.Default) { decodePreview(b) }
+                        if (isGifBytes(b)) {
+                            doc.name = nameWithExt(rawName, "image/gif")
+                            doc.gif = isGif || isAnimatedGif(b)
+                        }
+                        b
+                    } else null
+                    val id = if (bytes != null) {
+                        api.upload(doc.name) { bytes.inputStream() }.str("id")
+                    } else {
+                        withContext(Dispatchers.IO) { cr.openInputStream(uri)?.close() ?: throw IOException("cannot read $name") }
+                        api.upload(doc.name) { cr.openInputStream(uri) ?: throw IOException("cannot read $name") }.str("id")
+                    }
+                    doc.id = id
                 } catch (e: SecurityException) {
                     pg.files = pg.files - doc
-                    pg.note = "$brand may not read $name."
+                    pg.note = "Can't read ${doc.name}."
                 } catch (e: IOException) {
                     pg.files = pg.files - doc
-                    pg.note = "Couldn't upload $name: ${errorOf(e)}"
+                    pg.note = "Couldn't upload ${doc.name}: ${errorOf(e)}"
                 } finally {
                     doc.uploading = false
+                    // Keep the IME content token referenced until the read finishes.
+                    hold?.hashCode()
                 }
             }
         }
@@ -910,6 +939,42 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         val pg = page ?: return
         pg.files = pg.files - d
         d.job?.cancel()
+    }
+
+    /** Attaches a recorded voice note WAV to the active chat or agent page composer (zero ASR). */
+    override fun onVoiceNote(target: String, wav: ByteArray) {
+        val name = "voice-note.wav"
+        if (target == "chat") {
+            if (attachments.count { it is Attachment.Doc } >= MAX_FILES) return
+            val doc = Attachment.Doc(name)
+            attachments = attachments + doc
+            doc.job = viewModelScope.launch {
+                try {
+                    doc.id = api.upload(name) { wav.inputStream() }.str("id")
+                } catch (e: IOException) {
+                    attachments = attachments - doc
+                    chat.local("Couldn't upload $name: ${errorOf(e)}")
+                    publish()
+                } finally {
+                    doc.uploading = false
+                }
+            }
+            return
+        }
+        val pg = page?.takeIf { it.chatKey == target } ?: return
+        if (pg.files.size >= MAX_FILES) return
+        val doc = Attachment.Doc(name)
+        pg.files = pg.files + doc
+        doc.job = viewModelScope.launch {
+            try {
+                doc.id = api.upload(name) { wav.inputStream() }.str("id")
+            } catch (e: IOException) {
+                pg.files = pg.files - doc
+                pg.note = "Couldn't upload $name: ${errorOf(e)}"
+            } finally {
+                doc.uploading = false
+            }
+        }
     }
 
     /** Hides a finished shikigami or an idle session from the list, or brings it back; nothing is stopped. */
@@ -971,9 +1036,9 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     } catch (e: HttpError) {
         // The server says why as {"error": ...}; the page shows that line too.
         runCatching { JSONObject(e.body).optString("error") }.getOrNull()?.ifEmpty { null }
-            ?: e.body.trim().take(200).ifEmpty { "The server said no (${e.code})" }
+            ?: e.body.trim().take(200).ifEmpty { "Request failed (HTTP ${e.code})." }
     } catch (_: IOException) {
-        "The server didn't answer"
+        "Can't reach server."
     }
 
     /** Opens the shikigami in a terminal on the server; null when it worked, else why not. */
@@ -992,8 +1057,8 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                 api.post(if (worker) "api/workers/${pg.id}/release" else "api/sessions/${pg.id}/adopt")
                 if (worker) {
                     closePage()
-                    snack = "${pg.row.str("name")} is yours, on the server"
-                } else snack = "Allow it in Chat to hand it off"
+                    snack = "Moved ${pg.row.str("name")} to your terminal."
+                } else snack = "Approve the handoff card in Chat."
             } catch (e: IOException) {
                 snack = errorOf(e)
             }
@@ -1002,7 +1067,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     // ---------- usage ----------
 
-    fun refreshCost() = throttledCost {
+    fun refreshCost(force: Boolean = false) = throttledCost(force = force) {
         coroutineScope {
             val uJob = async { runCatching { api.get("api/usage") }.getOrNull() }
             val cJob = async { runCatching { api.get("api/cost") }.getOrNull() }
@@ -1024,6 +1089,18 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         attachments = emptyList()
         replyTo = null
         if (lane != "c") lane = "c"
+    }
+
+    /** Moves a failed pending message back into the composer so the user can edit or resend it. */
+    fun editPending(p: Pending) {
+        pending.remove(p)
+        if (p.text.isNotEmpty()) {
+            edit(if (draft.isBlank()) p.text else "$draft\n${p.text}")
+        }
+        val keep = p.sending.filter { it !is Attachment.Doc || it.id != null }
+        if (keep.isNotEmpty()) attachments = attachments + keep
+        if (replyTo == null && p.reply != null) replyTo = p.reply
+        focusComposer = true
     }
 
     fun interrupt(onFail: () -> Unit = {}) {
@@ -1064,16 +1141,71 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         }
     }
 
-    fun attach(uris: List<Uri>) {
+    fun attach(uris: List<Uri>) = attachImages(uris, mimeHint = null, hold = null)
+
+    /** GIFs, stickers and images inserted from the keyboard or pasted into the chat composer. */
+    fun attachFromKeyboard(uris: List<Uri>, mimeHint: String?, hold: Any?) = attachImages(uris, mimeHint, hold)
+
+    private fun attachImages(uris: List<Uri>, mimeHint: String?, hold: Any?) {
+        val cr = getApplication<Application>().contentResolver
         viewModelScope.launch {
-            for (uri in uris) {
-                if (attachments.count { it is Attachment.Photo } >= MAX_IMAGES) break
-                try {
-                    attachments = attachments + withContext(Dispatchers.Default) { prepare(uri) }
-                } catch (e: Exception) {
-                    chat.local("Couldn't read that image")
-                    publish()
+            try {
+                for (uri in uris) {
+                    val (rawName, size) = fileMeta(uri)
+                    if (size > MAX_FILE) {
+                        chat.local("$rawName is larger than 50 MB.")
+                        publish()
+                        continue
+                    }
+                    try {
+                        val raw = withContext(Dispatchers.IO) {
+                            cr.openInputStream(uri)?.use { it.readBytes() } ?: throw IOException("cannot read")
+                        }
+                        if (raw.size.toLong() > MAX_FILE) {
+                            chat.local("$rawName is larger than 50 MB.")
+                            publish()
+                            continue
+                        }
+                        val mime = cr.getType(uri)?.takeIf { it.isNotEmpty() } ?: mimeHint.orEmpty()
+                        val animatedGif = isAnimatedGif(raw)
+                        if (animatedGif) {
+                            val name = nameWithExt(rawName, "image/gif")
+                            val preview = withContext(Dispatchers.Default) { decodePreview(raw) }
+                            // Animated GIFs are never flattened to static JPEG: keep small ones inline and upload large ones.
+                            if (raw.size <= MAX_MODEL_BYTES && preview != null && attachments.count { it is Attachment.Photo } < MAX_IMAGES) {
+                                attachments = attachments + Attachment.Photo(Base64.getEncoder().encodeToString(raw), preview, gif = true)
+                            } else if (attachments.count { it is Attachment.Doc } < MAX_FILES) {
+                                uploadBytes(name, raw, preview, gif = true)
+                            }
+                        } else {
+                            if (attachments.count { it is Attachment.Photo } >= MAX_IMAGES) break
+                            attachments = attachments + withContext(Dispatchers.Default) { prepare(raw, mime) }
+                        }
+                    } catch (e: Exception) {
+                        chat.local("Couldn't read that image")
+                        publish()
+                    }
                 }
+            } finally {
+                // Keep the IME content token alive until every URI stream has been read.
+                hold?.hashCode()
+            }
+        }
+    }
+
+    private fun uploadBytes(name: String, raw: ByteArray, preview: ImageBitmap?, gif: Boolean) {
+        val doc = Attachment.Doc(name, preview, gif = gif)
+        attachments = attachments + doc
+        doc.job = viewModelScope.launch {
+            try {
+                doc.id = api.upload(name) { raw.inputStream() }.str("id")
+            } catch (e: IOException) {
+                attachments = attachments - doc
+                val why = (e as? HttpError)?.let { try { JSONObject(it.body).str("error") } catch (x: JSONException) { "" } }
+                chat.local("Couldn't upload $name" + if (why.isNullOrEmpty()) "" else ": $why")
+                publish()
+            } finally {
+                doc.uploading = false
             }
         }
     }
@@ -1088,18 +1220,21 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         val cr = getApplication<Application>().contentResolver
         val pictures = mutableListOf<Uri>()
         for (uri in uris) {
-            if (cr.getType(uri) in PICTURES && attachments.count { it is Attachment.Photo } + pictures.size < MAX_IMAGES) {
+            val (name, size) = fileMeta(uri)
+            val mime = cr.getType(uri).orEmpty()
+            val isPicture = mime in PICTURES || name.lowercase().endsWith(".gif")
+            if (isPicture && attachments.count { it is Attachment.Photo } + pictures.size < MAX_IMAGES) {
                 pictures += uri
                 continue
             }
             if (attachments.count { it is Attachment.Doc } >= MAX_FILES) break
-            val (name, size) = fileMeta(uri)
             if (size > MAX_FILE) {
                 chat.local("$name is larger than 50 MB.")
                 publish()
                 continue
             }
-            val doc = Attachment.Doc(name)
+            val isGif = mime == "image/gif" || name.lowercase().endsWith(".gif")
+            val doc = Attachment.Doc(name, null, gif = isGif)
             attachments = attachments + doc
             doc.job = viewModelScope.launch {
                 try {
@@ -1108,7 +1243,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                     doc.id = api.upload(name) { cr.openInputStream(uri) ?: throw IOException("cannot read $name") }.str("id")
                 } catch (e: SecurityException) {
                     attachments = attachments - doc
-                    chat.local("$brand may not read $name. Share it again from the app it is in.")
+                    chat.local("Can't read $name. Share it again from the source app.")
                     publish()
                 } catch (e: IOException) {
                     attachments = attachments - doc
@@ -1295,11 +1430,19 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         }
     }
 
-    /** The model reads images up to 1568 px on the long side; anything bigger only costs upload time. */
-    private fun prepare(uri: Uri): Attachment {
-        val cr = getApplication<Application>().contentResolver
-        val raw = cr.openInputStream(uri)!!.use { it.readBytes() }
-        val mime = cr.getType(uri) ?: ""
+    /** Decodes a small first-frame thumbnail for composer previews. */
+    private fun decodePreview(raw: ByteArray, maxSide: Int = 256): ImageBitmap? = try {
+        ImageDecoder.decodeBitmap(ImageDecoder.createSource(raw)) { dec, info, _ ->
+            val k = maxOf(1, maxOf(info.size.width, info.size.height) / maxSide)
+            dec.setTargetSize(maxOf(1, info.size.width / k), maxOf(1, info.size.height / k))
+            dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }.asImageBitmap()
+    } catch (_: Exception) {
+        null
+    }
+
+    /** The model reads static images up to 1568 px on the long side; animated GIFs bypass this and stay untouched. */
+    private fun prepare(raw: ByteArray, mime: String): Attachment {
         var scaled = false
         val bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(raw)) { dec, info, _ ->
             val side = maxOf(info.size.width, info.size.height)
@@ -1310,13 +1453,17 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             }
             dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         }
+        val gif = isGifBytes(raw)
+        if (gif && isAnimatedGif(raw) && raw.size <= MAX_MODEL_BYTES) {
+            return Attachment.Photo(Base64.getEncoder().encodeToString(raw), bmp.asImageBitmap(), gif = true)
+        }
         val lossless = mime in setOf("image/png", "image/gif", "image/webp")
         val bytes = if (!scaled && lossless && raw.size <= 3_500_000) raw else ByteArrayOutputStream().also {
             val flat = Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888)
             android.graphics.Canvas(flat).apply { drawColor(android.graphics.Color.WHITE); drawBitmap(bmp, 0f, 0f, null) }
             flat.compress(Bitmap.CompressFormat.JPEG, 85, it)
         }.toByteArray()
-        return Attachment.Photo(Base64.getEncoder().encodeToString(bytes), bmp.asImageBitmap())
+        return Attachment.Photo(Base64.getEncoder().encodeToString(bytes), bmp.asImageBitmap(), gif = gif)
     }
 
     private suspend fun loadImage(key: String, apiPath: String, full: Boolean, cap: Int): ImageBitmap? {
@@ -1537,8 +1684,66 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         const val MAX_SIDE = 1568
         const val MAX_IMAGES = 6
         const val MAX_FILES = 10
+        const val MAX_MODEL_BYTES = 5 shl 20
         const val MAX_FILE = 50L shl 20
         val PICTURES = setOf("image/jpeg", "image/png", "image/webp", "image/gif")
+
+        fun isGifBytes(raw: ByteArray): Boolean = raw.size >= 6 &&
+            raw[0] == 'G'.code.toByte() && raw[1] == 'I'.code.toByte() && raw[2] == 'F'.code.toByte() &&
+            raw[3] == '8'.code.toByte() && (raw[4] == '7'.code.toByte() || raw[4] == '9'.code.toByte()) &&
+            raw[5] == 'a'.code.toByte()
+
+        /** Returns true when [raw] is a GIF87a/GIF89a stream containing more than one image frame. */
+        fun isAnimatedGif(raw: ByteArray): Boolean {
+            if (!isGifBytes(raw) || raw.size < 14) return false
+            val packed = raw[10].toInt() and 0xFF
+            var i = 13 + if ((packed and 0x80) != 0) 3 * (1 shl ((packed and 0x07) + 1)) else 0
+            var frames = 0
+            while (i < raw.size) {
+                when (raw[i].toInt() and 0xFF) {
+                    0x3B -> return false
+                    0x00 -> i++
+                    0x2C -> {
+                        frames++
+                        if (frames > 1) return true
+                        if (i + 10 > raw.size) return false
+                        val lp = raw[i + 9].toInt() and 0xFF
+                        i += 10 + if ((lp and 0x80) != 0) 3 * (1 shl ((lp and 0x07) + 1)) else 0
+                        if (i >= raw.size) return false
+                        i++ // LZW minimum code size
+                        while (i < raw.size) {
+                            val len = raw[i++].toInt() and 0xFF
+                            if (len == 0) break
+                            i += len
+                        }
+                    }
+                    0x21 -> {
+                        if (i + 2 >= raw.size) return false
+                        i += 2 // introducer + label
+                        while (i < raw.size) {
+                            val len = raw[i++].toInt() and 0xFF
+                            if (len == 0) break
+                            i += len
+                        }
+                    }
+                    else -> return false
+                }
+            }
+            return false
+        }
+
+        /** Adds a matching image extension when a keyboard/content URI reports a bare display name like "file". */
+        fun nameWithExt(name: String, mime: String): String {
+            if ('.' in name) return name
+            val ext = when (mime) {
+                "image/gif" -> "gif"
+                "image/webp" -> "webp"
+                "image/png" -> "png"
+                "image/jpeg" -> "jpg"
+                else -> return name
+            }
+            return "${name.ifEmpty { "image" }}.$ext"
+        }
 
         fun mimeOf(name: String) = MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"

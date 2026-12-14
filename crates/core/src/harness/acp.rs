@@ -154,21 +154,32 @@ impl Session {
         !self.compacting && (self.is_agy || self.client.supports_steer())
     }
 
-    /// A new turn (or a mid-turn steer) on a message: its text, and its images as blocks where the agent takes them.
+    /// A new turn (or a mid-turn steer) on a message: its text, plus image and audio blocks where the agent takes them.
     fn start(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
         let mut text = match self.prompt.as_deref() {
             Some(p) => format!("{p}\n\n{text}"),
             None => text.to_string(),
         };
-        let sent = if self.client.takes_images() {
-            let mut blocks: Vec<Value> =
-                images.iter().map(|(kind, data)| json!({"type": "image", "mimeType": kind, "data": data})).collect();
+        let mut blocks: Vec<Value> = vec![];
+        let mut missed_images = 0usize;
+        for (kind, data) in images {
+            if kind.starts_with("audio/") {
+                if self.client.takes_audio() {
+                    blocks.push(json!({"type": "audio", "mimeType": kind, "data": data}));
+                }
+            } else if self.client.takes_images() {
+                blocks.push(json!({"type": "image", "mimeType": kind, "data": data}));
+            } else {
+                missed_images += 1;
+            }
+        }
+        if missed_images > 0 {
+            text = format!("[The user attached {missed_images} photo(s), which this agent cannot see.]\n{text}");
+        }
+        let sent = if !blocks.is_empty() {
             blocks.push(json!({"type": "text", "text": text}));
             self.client.prompt(blocks)
         } else {
-            if !images.is_empty() {
-                text = format!("[The user attached {} photo(s), which this agent cannot see.]\n{text}", images.len());
-            }
             self.client.prompt_text(&text)
         };
         sent.map_err(|e| e.to_string())?;
@@ -356,6 +367,14 @@ impl Harness for Session {
         self.client.resumes()
     }
 
+    fn takes_audio(&self) -> bool {
+        self.client.takes_audio()
+    }
+
+    fn can_steer(&self) -> bool {
+        Session::can_steer(self)
+    }
+
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
         if self.turn && !self.can_steer() {
             self.waiting.push((text.to_string(), images.to_vec()));
@@ -387,6 +406,7 @@ impl Harness for Session {
             return Box::pin(async { Err("the agent compacts by itself".into()) });
         }
         self.compacting = true;
+        // Send bare `/compact` only: trailing text after `/compact` causes Antigravity to run an extra model turn.
         let res = self.start("/compact", &[]);
         if res.is_err() {
             self.compacting = false;
@@ -613,8 +633,8 @@ pub fn acp_mode(mode: &str, tool: &str, own: &[String]) -> Mode {
     match mode {
         "bypassPermissions" => Mode::Allow,
         "acceptEdits" if tool == "Write" => Mode::Allow,
-        "dontAsk" => Mode::Deny("the mode is dontAsk, so only allowed tools run".into()),
-        "plan" => Mode::Deny("the mode is plan: only reads until the plan is approved".into()),
+        "dontAsk" => Mode::Deny("allowed-only mode permits pre-approved tools only".into()),
+        "plan" => Mode::Deny("plan mode permits read-only tools until the plan is approved".into()),
         _ => Mode::Card,
     }
 }

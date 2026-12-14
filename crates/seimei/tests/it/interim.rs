@@ -44,6 +44,10 @@ async fn run(state: PathBuf, work: PathBuf) {
         harness: None,
         worktree: None,
         quiet: false,
+        ephemeral: false,
+        timeout_mins: None,
+        handoff_from: None,
+        role: None,
     };
     let w = app.pool.summon(s).await.unwrap();
     let w2 = w.clone();

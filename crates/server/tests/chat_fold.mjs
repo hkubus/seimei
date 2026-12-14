@@ -304,6 +304,7 @@ globalThis.document = {
   addEventListener() {},
 };
 globalThis.addEventListener = () => {};
+globalThis.window = globalThis;
 globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
 globalThis.cancelAnimationFrame = () => {};
 globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };

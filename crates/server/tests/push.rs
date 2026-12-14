@@ -176,8 +176,8 @@ async fn rules_who_gets_what_when() {
     let out = took(&f);
     assert_eq!(toks(&out), ["tokB"], "approval goes to closed phones only");
     assert_eq!((&out[0].1["alert"], &out[0].1["kind"]), (&json!("1"), &json!("approval")));
-    // 29 characters is one past M3's limit: the verb stays, the command is the body
-    assert_eq!((&out[0].1["title"], &out[0].1["body"]), (&json!("meimei wants to run"), &json!("claude stop x")));
+    // Up to 40 characters stays intact in the title; longer targets truncate cleanly with an ellipsis.
+    assert_eq!((&out[0].1["title"], &out[0].1["body"]), (&json!("meimei wants to run a command"), &json!("claude stop x")));
     assert_eq!((&out[0].1["tag"], &out[0].1["aid"]), (&json!("approval:a1"), &json!("a1")), "one notification per card");
     assert!(out.iter().all(|(_, x)| x.as_object().unwrap().values().all(Value::is_string)), "all values are strings");
     events.add(json!({"type": "approval", "aid": "a2", "who": "lapdog", "action": "edit",
@@ -187,17 +187,17 @@ async fn rules_who_gets_what_when() {
     assert_eq!(out.len(), 1, "a second card adds its own, the first stays");
     let n = &out[0].1;
     assert_eq!((&n["tag"], &n["group"], &n["alert"]), (&json!("approval:a2"), &json!("approvals"), &json!("1")));
-    // A title past 28 characters keeps the verb; the target leads the body
-    assert_eq!(n["title"], "lapdog wants to edit");
-    assert_eq!(n["body"], "~/Development/Projects/seimei/web/chat.js\na diff");
+    // A title past 40 characters truncates cleanly; the full target leads the body.
+    assert_eq!(n["title"], "lapdog wants to edit ~/Development/Proj…");
+    assert_eq!(n["body"], "edit ~/Development/Projects/seimei/web/chat.js\na diff");
     events.add(json!({"type": "approval", "aid": "a3", "who": "seimei", "action": "computer",
                       "target": "run a command on desk", "detail": "rm -r build"}));
     settle().await;
     let out = took(&f);
     assert_eq!(
         (&out[0].1["title"], &out[0].1["body"]),
-        (&json!("meimei wants to run"), &json!("a command on desk\nrm -r build")),
-        "the body keeps the machine a command runs on"
+        (&json!("meimei wants to run a command on desk"), &json!("rm -r build")),
+        "the title keeps the machine when within 40 characters"
     );
     events.add(json!({"type": "approval_done", "aid": "a3", "outcome": "denied"}));
     settle().await;
@@ -881,7 +881,7 @@ async fn push_delivers_to_ntfy_with_presence_and_non_blocking_errors() {
     settle().await;
     let got = took_ntfy(&f);
     assert_eq!(got.len(), 1);
-    assert_eq!(got[0].1["title"], "kuro asks you");
+    assert_eq!(got[0].1["title"], "kuro asked a question");
     assert_eq!(got[0].1["priority"], "4");
     assert_eq!(got[0].1["tags"], "question,approval");
     assert_eq!(got[0].2, "Deploy to staging?");

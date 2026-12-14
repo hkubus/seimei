@@ -1402,20 +1402,21 @@ fn approval_note(a: &Value, brand: &str) -> Value {
         // Answered in the app, where the options are: no Allow or Deny in the shade
         let q = a["detail"].as_str().unwrap_or("");
         return json!({"kind": "approval", "tag": format!("approval:{aid}"), "group": "approvals", "alert": 1, "tab": "chat",
-                      "title": format!("{who} asks you"), "body": chars(q, 300), "plain": 1});
+                      "title": format!("{who} asked a question"), "body": chars(q, 300), "plain": 1});
     }
     if a["action"] == "secret" {
         // No aid, so no actions: a secret is typed in the open app, never in the shade, on a lock screen or the watch.
         let label = a["secret"]["label"].as_str().unwrap_or("");
         return json!({"kind": "approval", "tag": format!("approval:{aid}"), "group": "approvals", "alert": 1, "tab": "chat",
-                      "title": format!("{who} asks for a secret"), "body": chars(label, 120), "plain": 1});
+                      "title": format!("{who} requested a secret"), "body": chars(label, 120), "plain": 1});
     }
     let target = a["target"].as_str().unwrap_or("");
     let detail = a["detail"].as_str().unwrap_or("");
     let whole = format!("{who} wants to {target}");
-    let (title, lead) = match target.split_once(' ') {
-        Some((verb, rest)) if whole.chars().count() > 28 => (format!("{who} wants to {verb}"), rest.to_string()),
-        _ => (whole, String::new()),
+    let (title, lead) = if whole.chars().count() > 40 {
+        (format!("{}…", chars(&whole, 39).trim_end()), target.to_string())
+    } else {
+        (whole, String::new())
     };
     // "a command" or "a web page" adds nothing to the detail, but "a command on desk" names the machine
     let generic = (lead.starts_with("a ") || lead.starts_with("an ")) && lead.split_whitespace().count() <= 3;
@@ -1539,22 +1540,25 @@ mod tests {
             )
         };
         let (here, there) = (note("run a command"), note("run a command on desk"));
-        assert_eq!((&here["title"], &here["body"]), (&json!("meimei wants to run"), &json!("ls -la")));
-        assert_eq!(there["body"], "a command on desk\nls -la", "the machine leads the body");
+        assert_eq!((&here["title"], &here["body"]), (&json!("meimei wants to run a command"), &json!("ls -la")));
+        assert_eq!((&there["title"], &there["body"]), (&json!("meimei wants to run a command on desk"), &json!("ls -la")));
+        let long = note("run a long command on a distant machine");
+        assert_eq!(long["title"], "meimei wants to run a long command on a…");
+        assert_eq!(long["body"], "run a long command on a distant machine\nls -la");
         let page = note("open a web page");
-        assert_eq!((&page["title"], &page["body"]), (&json!("meimei wants to open"), &json!("ls -la")));
+        assert_eq!((&page["title"], &page["body"]), (&json!("meimei wants to open a web page"), &json!("ls -la")));
         let custom = approval_note(
             &json!({"who": "seimei", "aid": "a1", "target": "run a command", "detail": "ls -la"}),
             "kuro",
         );
         assert_eq!((&custom["title"], &custom["body"]), (&json!("kuro wants to run a command"), &json!("ls -la")));
         let custom_long = approval_note(
-            &json!({"who": "seimei", "aid": "a1", "target": "run a command on desk", "detail": "ls -la"}),
+            &json!({"who": "seimei", "aid": "a1", "target": "run a long command on a distant machine", "detail": "ls -la"}),
             "kuro",
         );
         assert_eq!(
             (&custom_long["title"], &custom_long["body"]),
-            (&json!("kuro wants to run"), &json!("a command on desk\nls -la"))
+            (&json!("kuro wants to run a long command on a d…"), &json!("run a long command on a distant machine\nls -la"))
         );
     }
 
@@ -1565,10 +1569,10 @@ mod tests {
             "secret": {"name": "ha_token", "label": "Home Assistant token", "reason": "for the plugin"}});
         let note = approval_note(&card, crate::brand::DEFAULT);
         let shown = (note["title"].as_str(), note["body"].as_str(), note["plain"].as_i64());
-        assert_eq!(shown, (Some("meimei asks for a secret"), Some("Home Assistant token"), Some(1)));
+        assert_eq!(shown, (Some("meimei requested a secret"), Some("Home Assistant token"), Some(1)));
         assert!(note.get("aid").is_none() && note.get("perm").is_none(), "{note}");
         let custom = approval_note(&card, "kuro");
-        assert_eq!(custom["title"].as_str(), Some("kuro asks for a secret"));
+        assert_eq!(custom["title"].as_str(), Some("kuro requested a secret"));
     }
 
     #[test]

@@ -41,7 +41,7 @@ async fn only_a_paired_app_connects_to_a_plugin() {
     let bearer = format!("Bearer {token}");
     let only_apps = json!({"error": "only a paired app connects"}).to_string();
 
-    assert_eq!(refused(p, "computer", None).await, (401, "log in first".into()));
+    assert_eq!(refused(p, "computer", None).await, (401, "Sign in required.".into()));
     assert_eq!(refused(p, "computer", Some((COOKIE, &browser))).await, (403, only_apps.clone()));
     assert_eq!(refused(p, "computer", Some((COOKIE, &as_cookie))).await, (403, only_apps));
     let none = json!({"error": "this plugin takes no connections"}).to_string();

@@ -270,6 +270,7 @@ async fn slash_commands_execute_inline_and_unknown_paths_pass_through() {
         by: String::new(),
         shikigami: vec![],
         sessions: vec![],
+        bundle: false,
     };
     app.watches.add(rule).unwrap();
     let r_w1 = send_cmd(port, "/watches", "c-watches-1").await;

@@ -35,6 +35,28 @@ const FIVE: f64 = 5.0 * 3600.0;
 const TOP: usize = 10;
 const AGY_POLL: Duration = Duration::from_secs(300);
 pub const AGY_MIN_GAP: f64 = 120.0;
+const AGY_PRIOR_CAP: usize = 64;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct AgyCacheState {
+    #[serde(flatten)]
+    step: agy::StepUsage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prior_totals: Vec<u64>,
+}
+
+fn push_agy_prior(prior: &mut Vec<u64>, prev_total: u64, cur_total: u64) {
+    if cur_total == 0 {
+        return;
+    }
+    if prev_total >= 4_000 && cur_total * 2 < prev_total {
+        prior.clear();
+    }
+    if prior.len() >= AGY_PRIOR_CAP {
+        prior.remove(0);
+    }
+    prior.push(cur_total);
+}
 
 fn title_words(raw: &str) -> String {
     let mut out = Vec::new();
@@ -247,6 +269,32 @@ pub struct Usage {
     primary: OnceLock<String>,
     agy: AgyState,
     codex: Mutex<HarnessCache>,
+}
+
+/// Cached quota threshold above which `summon` appends an inline non-blocking heads-up.
+pub const QUOTA_HEADS_UP: f64 = 0.75;
+
+fn model_matches_window(model: &str, wkey: &str, w: &Value) -> bool {
+    let m = model.to_ascii_lowercase();
+    let tag = format!(
+        "{} {} {}",
+        wkey.to_ascii_lowercase(),
+        w["group"].as_str().unwrap_or("").to_ascii_lowercase(),
+        w["label"].as_str().unwrap_or("").to_ascii_lowercase()
+    );
+    if tag.contains("gemini") {
+        return m.contains("gemini") || (!m.contains("opus") && !m.contains("sonnet") && !m.contains("haiku") && !m.contains("fable") && !m.contains("gpt"));
+    }
+    if tag.contains("3p") {
+        return !m.contains("gemini");
+    }
+    if tag.contains("opus") {
+        return m.contains("opus") || m.contains("fable");
+    }
+    if tag.contains("sonnet") {
+        return m.contains("sonnet");
+    }
+    true
 }
 
 impl Usage {
@@ -463,6 +511,38 @@ impl Usage {
         Some(util)
     }
 
+    /// Non-blocking inline quota heads-up from already-cached windows when any matching active window is >= 75% used.
+    pub fn quota_heads_up(&self, harness_key: &str, model: &str) -> Option<String> {
+        self.quota_heads_up_at(harness_key, model, now())
+    }
+
+    /// Like `quota_heads_up`, with an explicit timestamp for deterministic tests.
+    pub fn quota_heads_up_at(&self, harness_key: &str, model: &str, at: f64) -> Option<String> {
+        let d = self.data.lock().unwrap();
+        let windows = d["by_harness"][harness_key]["windows"].as_object()?;
+        let mut hits = vec![];
+        for (wkey, w) in windows {
+            let Some(used) = w["utilization"].as_f64() else { continue };
+            if used < QUOTA_HEADS_UP {
+                continue;
+            }
+            let resets = w["resets_at"].as_f64().filter(|&r| r > 0.0);
+            if resets.is_some_and(|r| r <= at) {
+                continue;
+            }
+            if !model_matches_window(model, wkey, w) {
+                continue;
+            }
+            let label = window_label(wkey, w);
+            let reset_part = match resets {
+                Some(r) => format!(" (resets {})", local_time(r, "%a %H:%M")),
+                None => String::new(),
+            };
+            hits.push(format!("{label} window {}% used{reset_part}", pct(used)));
+        }
+        if hits.is_empty() { None } else { Some(format!("Quota heads-up: {}.", hits.join(", "))) }
+    }
+
     /// All-time spend per session id across non-default harnesses (Antigravity and Codex).
     pub fn extra_sessions(&self, agy_root: &Path, codex_root: &Path) -> HashMap<String, Spend> {
         let mut out = self.agy.tally.lock().unwrap().all_sessions(agy_root);
@@ -556,7 +636,7 @@ impl Usage {
         if !new.is_empty() {
             at.extend(new.iter().map(|l| json!(l)));
             let when = resets.map_or_else(|| "later".into(), |r| local_time(r, "%H:%M"));
-            let text = format!("{label} {}% used, resets {when}", pct(used));
+            let text = format!("{label} {:.0}% used, resets {when}.", used * 100.0);
             let clock = resets.map_or_else(|| json!([]), |r| json!([[r, when]]));
             if let Some(ev) = &self.events {
                 ev.add(json!({"type": "system", "level": "warn", "text": text, "clock": clock}));
@@ -652,8 +732,18 @@ impl Usage {
         if self.data.lock().unwrap()["agy_cache"].get(session).is_some() {
             return;
         }
-        let Some(last) = agy::last_step_usage(root, session) else { return };
-        let Ok(val) = serde_json::to_value(last) else { return };
+        let steps = agy::read_step_usage(root, session, None);
+        let Some(last) = steps.last().cloned() else { return };
+        let mut prior_totals = vec![];
+        let mut prev_total = 0u64;
+        for s in &steps {
+            let total = s.input_tokens + s.cache_read_tokens;
+            push_agy_prior(&mut prior_totals, prev_total, total);
+            if total > 0 {
+                prev_total = total;
+            }
+        }
+        let Ok(val) = serde_json::to_value(AgyCacheState { step: last, prior_totals }) else { return };
         let mut d = self.data.lock().unwrap();
         let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
         if cache.contains_key(session) {
@@ -669,26 +759,36 @@ impl Usage {
         if session.is_empty() {
             return vec![];
         }
-        let prev: Option<agy::StepUsage> = {
+        let prev_state: Option<AgyCacheState> = {
             let d = self.data.lock().unwrap();
             d["agy_cache"].get(session).and_then(|v| serde_json::from_value(v.clone()).ok())
         };
-        let after = prev.as_ref().map(|p| p.step_index);
+        let after = prev_state.as_ref().map(|p| p.step.step_index);
         let steps = agy::read_step_usage(root, session, after);
         if steps.is_empty() {
             return vec![];
         }
+        let mut prior_totals = prev_state.as_ref().map(|p| p.prior_totals.clone()).unwrap_or_default();
+        if let Some(p) = prev_state.as_ref() {
+            let pt = p.step.input_tokens + p.step.cache_read_tokens;
+            if pt > 0 && prior_totals.last().copied() != Some(pt) {
+                push_agy_prior(&mut prior_totals, 0, pt);
+            }
+        }
         let mut notices = vec![];
         for (i, cur) in steps.iter().enumerate() {
-            let p = if i == 0 { prev.as_ref() } else { Some(&steps[i - 1]) };
+            let p = if i == 0 { prev_state.as_ref().map(|s| &s.step) } else { Some(&steps[i - 1]) };
             if let Some(p) = p
-                && let Some(msg) = agy::cache_invalidation_notice(p, cur, steps.get(i + 1))
+                && let Some(msg) = agy::cache_invalidation_notice(p, cur, steps.get(i + 1), &prior_totals)
             {
                 notices.push(msg);
             }
+            let prev_total = p.map_or(0, |s| s.input_tokens + s.cache_read_tokens);
+            let cur_total = cur.input_tokens + cur.cache_read_tokens;
+            push_agy_prior(&mut prior_totals, prev_total, cur_total);
         }
-        if let Some(last) = steps.last()
-            && let Ok(val) = serde_json::to_value(last)
+        if let Some(last) = steps.last().cloned()
+            && let Ok(val) = serde_json::to_value(AgyCacheState { step: last, prior_totals })
         {
             let mut d = self.data.lock().unwrap();
             let cache = d["agy_cache"].as_object_mut().expect("agy_cache is an object");
@@ -1077,7 +1177,7 @@ fn external_session_name(sid: &str, title: Option<&str>, cwd: Option<&str>, fall
         cwd.and_then(|c| Path::new(c).file_name().map(|n| n.to_string_lossy().into_owned())).filter(|f| !f.is_empty());
     match folder {
         Some(f) => format!("{f} ({short})"),
-        None if fallback_q => format!("? ({short})"),
+        None if fallback_q => format!("Unnamed ({short})"),
         None => short,
     }
 }
@@ -1622,14 +1722,16 @@ fn reopened_text(who: &str, followups: usize, by_seimei: usize, by_user: usize, 
         .filter(|(n, _)| *n > 0)
         .map(|(n, who)| format!("{n} {who}"))
         .collect();
-    let mut parts = vec![if followups > 0 {
+    let mut parts = vec![];
+    if followups > 0 {
         let count = if followups == 1 { "Once".into() } else { format!("{followups} times") };
-        if from.is_empty() { count } else { format!("{count} ({})", from.join(", ")) }
-    } else {
-        "Never".into()
-    }];
+        parts.push(if from.is_empty() { count } else { format!("{count} ({})", from.join(", ")) });
+    }
     if asks > 0 {
         parts.push(format!("{asks} {}", if asks == 1 { "question" } else { "questions" }));
+    }
+    if parts.is_empty() {
+        return "Never".into();
     }
     parts.join(", ")
 }
@@ -1698,7 +1800,7 @@ fn ttl_display_json(c: &Value) -> Value {
         }
         (None, Some(h)) => format!("Survived up to {}", fmt_dur(h)),
         (Some(m), None) => format!("Missed after {}", fmt_dur(m)),
-        (None, None) => "Not enough gaps yet".into(),
+        (None, None) => "Not enough data yet".into(),
     };
     json!({"label": "TTL (LRU)", "val": val, "note": note})
 }
@@ -2054,7 +2156,7 @@ mod tests {
         std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
 
         let notices = u.check_agy_cache(Some(&root), sid);
-        assert_eq!(notices, vec!["cache invalidated: 84k -> 0 cached (85k uncached, 7 min gap, idle expiry)"]);
+        assert_eq!(notices, vec!["Prompt cache reset: 84k to 0 cached (85k uncached, 7 min gap, idle expiry)."]);
         // Re-scanning without new steps never double-emits.
         assert!(u.check_agy_cache(Some(&root), sid).is_empty());
 
@@ -2067,8 +2169,8 @@ mod tests {
         assert_eq!(
             after_restart,
             vec![
-                "cache invalidated: 85k -> 0 cached (86k uncached, 50 s gap, model gemini-4-neon-high -> \
-                 gemini-4-hydrogen-medium)"
+                "Prompt cache reset: 85k to 0 cached (86k uncached, 50 s gap, model gemini-4-neon-high -> \
+                 gemini-4-hydrogen-medium)."
             ]
         );
 
@@ -2080,7 +2182,7 @@ mod tests {
         let transient = u2.check_agy_cache(Some(&root), sid);
         assert_eq!(
             transient,
-            vec!["cache invalidated: 88k -> 0 cached (90k uncached, 10 s gap) (1-step upstream miss, rebuilt)"]
+            vec!["Prompt cache reset: 88k to 0 cached (90k uncached, 10 s gap, temporary upstream miss)."]
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2251,7 +2353,7 @@ mod tests {
         assert_eq!(fmt_rate_pct(0.0), "0%");
         assert_eq!(fmt_rate_pct(87.34), "87.3%");
         assert_eq!(fmt_rate_pct(100.0), "100%");
-        assert_eq!(reopened_text("shikigami", 0, 0, 0, 1), "Never, 1 question");
+        assert_eq!(reopened_text("shikigami", 0, 0, 0, 1), "1 question");
         assert_eq!(reopened_text("shikigami", 2, 1, 1, 0), "2 times (1 seimei, 1 you)");
         assert_eq!(reopened_text("yours", 1, 1, 0, 0), "");
 
@@ -2379,6 +2481,38 @@ mod tests {
         assert!(report.contains("Weekly (OAuth) window: 5.00% used"), "{report}");
         assert!(report.contains("Custom Window Key window: 2.00% used"), "{report}");
         assert!(!report.contains("seven_day_opus"), "{report}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quota_heads_up_reads_cached_windows_non_blocking_and_filters_by_model() {
+        let dir = std::env::temp_dir().join(format!("seimei-quota-hu-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let u = Usage::new(&dir, None);
+        let at = 1_800_000_000.0;
+
+        // No cached windows -> None.
+        assert_eq!(u.quota_heads_up_at(harness::KIND, "sonnet", at), None);
+
+        // Below 75% -> None; expired window past reset -> None; active Opus >= 75% warns Opus only.
+        let mut wins = Map::new();
+        wins.insert("five_hour".into(), json!({"label": "5-hour", "utilization": 0.60, "resets_at": at + 3600.0}));
+        wins.insert("seven_day".into(), json!({"label": "Weekly", "utilization": 0.90, "resets_at": at - 60.0}));
+        wins.insert("seven_day_opus".into(), json!({"label": "Weekly (Opus)", "utilization": 0.82, "resets_at": at + 86400.0}));
+        u.set_windows(harness::KIND, wins, "allowed", "test");
+
+        assert_eq!(u.quota_heads_up_at(harness::KIND, "sonnet", at), None);
+        let opus = u.quota_heads_up_at(harness::KIND, "opus", at).expect("opus heads-up");
+        assert!(opus.starts_with("Quota heads-up:") && opus.contains("Weekly (Opus) window 82.00% used"), "{opus}");
+
+        // Multi-pool harness filters Gemini vs 3P pools cleanly.
+        let mut agy_wins = Map::new();
+        agy_wins.insert("five_hour".into(), json!({"label": "Gemini 5-hour", "group": "Gemini", "utilization": 0.88, "resets_at": at + 3600.0}));
+        agy_wins.insert("3p-5h".into(), json!({"label": "3P 5-hour", "group": "3P", "utilization": 0.40, "resets_at": at + 3600.0}));
+        u.set_windows("agy", agy_wins, "allowed", "test");
+        assert!(u.quota_heads_up_at("agy", "gemini-pro", at).is_some());
+        assert_eq!(u.quota_heads_up_at("agy", "opus", at), None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

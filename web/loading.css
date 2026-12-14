@@ -38,5 +38,5 @@
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .loader > i { animation: loader-turn 6s linear infinite; }
+  .loader > i { animation: none; }
 }

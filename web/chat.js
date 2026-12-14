@@ -16,7 +16,7 @@ const log = $('log');
 const thread = $('thread');
 const traj = $('traj');
 const older = $('older'), olderT = $('older-t'), working = $('working');
-const input = $('input'), sendBtn = $('send'), stopBtn = $('stop'), talkBtn = $('talk');
+const input = $('input'), sendBtn = $('send'), stopBtn = $('stop');
 
 // Active streaming replies by stream id ("main" for the dispatcher, "q:<id>" for concurrent quick replies).
 const streams = new Map();
@@ -25,14 +25,20 @@ export const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHei
 // Whether the reader sits at the bottom; content that grows later (pictures loading) keeps them there.
 let pinned = true;
 export const toBottom = () => {
+  if (S.lane === 'k') return;
   log.scrollTop = log.scrollHeight;
   pinned = true;
   jumpState();
 };
-export const following = () => pinned;
+export const following = () => S.lane !== 'k' && pinned;
 // Only a move up lets go: a scroll event can come late (a background tab fires it on return), after the thread grew below.
 let lastTop = 0;
 log.addEventListener('scroll', () => {
+  if (S.lane === 'k') {
+    pinned = false;
+    jumpState();
+    return;
+  }
   const sh = log.scrollHeight, st = log.scrollTop, ch = log.clientHeight;
   pinned = (sh - st - ch < 120) || (pinned && st >= lastTop);
   lastTop = st;
@@ -137,7 +143,7 @@ const offscreenPing = createOffscreenPing({
 });
 hooks.syncPing = () => offscreenPing.refreshVisibility();
 // Pictures loading, fonts swapping in and card buttons all grow the thread after it is drawn.
-const grow = new ResizeObserver(() => { if (pinned) log.scrollTop = log.scrollHeight; });
+const grow = new ResizeObserver(() => { if (pinned && S.lane !== 'k') log.scrollTop = log.scrollHeight; });
 grow.observe(thread);
 grow.observe(traj);
 
@@ -169,7 +175,9 @@ function phrase(name, n) {
   if (name === 'ToolSearch') return 'loaded tools';
   if (name === 'AskUserQuestion' || name === 'mcp__seimei__ask') return n === 1 ? 'asked you a question' : `asked you ${n} questions`;
   if (name === 'mcp__seimei__workers') return 'checked the shikigami';
-  if (name === 'mcp__seimei__peek') return n === 1 ? 'looked in on a shikigami' : `looked in on shikigami ${n} times`;
+  if (name === 'mcp__seimei__peek') return n === 1 ? 'checked a shikigami' : `checked shikigami ${n} times`;
+  if (name === 'mcp__seimei__session_peek') return n === 1 ? 'checked a session' : `checked sessions ${n} times`;
+  if (name === 'mcp__seimei__screenshot') return n === 1 ? 'took a screenshot' : `took ${n} screenshots`;
   if (name === 'mcp__seimei__message') return n === 1 ? 'messaged a shikigami' : `sent ${n} shikigami messages`;
   if (name === 'mcp__seimei__stop') return 'stopped a shikigami';
   if (name === 'mcp__seimei__archive') return n === 1 ? 'archived a shikigami' : `archived ${n} shikigami`;
@@ -754,7 +762,7 @@ const outcomes = new Map();
 const LOCK = 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1z';
 const PLAN = 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01';
 const PEN = 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4';
-const OUTCOME = { approved: 'Allowed', denied: 'Denied', restart: 'Canceled by a restart', cancelled: 'Canceled' };
+const OUTCOME = { approved: 'Allowed', denied: 'Denied', restart: 'Canceled (server restarted)', cancelled: 'Canceled' };
 const KEY = 'M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0 1 14.5 3.5zM16.5 7.5h.01';
 const EYE = 'M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z';
 const EYE_OFF = 'M3 3l18 18M10.6 10.6a2.5 2.5 0 0 0 2.8 2.8M9.9 5.2A10.4 10.4 0 0 1 12 5.5c6.5 0 10 6.5 10 6.5a17 17 0 0 1-3.3 4.3M6.2 6.8C3.6 8.6 2 12 2 12s3.5 6.5 10 6.5c1.5 0 2.9-.3 4.1-.9';
@@ -816,7 +824,7 @@ function syncExpiryTimer() {
 }
 document.addEventListener('visibilitychange', syncExpiryTimer);
 
-const SUB = { desktop: 'a desktop action', computer: 'a computer action' };
+const SUB = { desktop: 'Desktop action', browser: 'Browser action', computer: 'Computer action' };
 
 function approvalSub(ev) {
   if (ev.options) return ev.sub || (ev.action === 'edit' ? home((ev.detail || '').split('\n')[0]).split('/').pop() : '');
@@ -845,7 +853,7 @@ function choice(o) {
   b.type = 'button';
   if (o.kind === 'rule' && o.rule) {
     b.append(o.label.startsWith('Always') ? 'Always allow ' : 'Allow ', el('code', null, o.rule), ' ', el('small', null, o.where || ''));
-    if (o.broad) b.append(' ', el('small', 'warn', 'runs any code'));
+    if (o.broad) b.append(' ', el('small', 'warn', 'Allows arbitrary commands'));
   } else if (o.kind === 'choice') {
     b.append(el('b', null, o.label));
     if (o.sub) b.append(el('small', null, o.sub));
@@ -863,7 +871,7 @@ function secretCard(ev) {
   const badge = el('span', 'badge');
   badge.append(svg(KEY, 18));
   const title = el('div', 'title');
-  title.append(el('b', null, `${whoName(ev.who)} asks for a secret`), el('span', 'sub', s.name ? `saved as ${s.name}` : ''));
+  title.append(el('b', null, `${whoName(ev.who)} requested a secret`), el('span', 'sub', s.name ? `saved as ${s.name}` : ''));
   const head = el('div', 'head');
   head.append(badge, title);
   const body = el('div', 'body task');
@@ -878,12 +886,12 @@ function secretCard(ev) {
   field.spellcheck = false;
   field.setAttribute('autocapitalize', 'off');
   field.setAttribute('aria-label', s.label || 'Secret');
-  field.placeholder = s.multiline ? 'Paste it here' : 'Type or paste it here';
+  field.placeholder = s.multiline ? 'Paste secret' : 'Enter or paste secret';
   const err = el('p', 'err');
   err.hidden = true;
   const box = el('div', 'secret-box');
   // The warning sits by the field, never below a long reason's scroll.
-  if (s.replaces) box.append(el('p', 'warn', `It replaces the secret given before as ${s.name}.`));
+  if (s.replaces) box.append(el('p', 'warn', `Replaces existing secret ${s.name}.`));
   let eye = null;
   if (s.multiline) {
     box.append(field);
@@ -905,7 +913,7 @@ function secretCard(ev) {
     wrap.append(field, eye);
     box.append(wrap);
   }
-  box.append(el('small', null, 'It goes to a file your agents use by path, never to the chat'), err);
+  box.append(el('small', null, 'Stored in a private file on the server and never posted to chat.'), err);
   const foot = el('div', 'foot');
   const refuse = el('button', 'btn tonal sl morph', 'Refuse');
   const give = el('button', 'btn filled sl morph');
@@ -979,7 +987,7 @@ function approvalCard(ev) {
   const title = el('div', 'title');
   const actor = whoName(ev.who);
   const who = ev.subagent ? `${actor}'s subagent` : actor;
-  title.append(el('b', null, question ? `${who} asks you` : `${who} wants to ${ev.target}`));
+  title.append(el('b', null, question ? `${who} asked a question` : `${who} wants to ${ev.target}`));
   // The subtitle names what it touches, not the title again: the session a command names, the file an edit writes.
   const sub = approvalSub(ev);
   if (sub) title.append(el('span', 'sub', sub));
@@ -1124,20 +1132,20 @@ function settle(done) {
   const had = card.contains(document.activeElement);
   foot.querySelectorAll('button').forEach((b) => b.remove());
   let text = OUTCOME[outcome] || outcome;
-  if (outcome === 'expired') text = card.expires ? 'No answer in time, denied' : 'No answer, denied';
-  if (outcome === 'approved' && card.classList.contains('plan')) text = 'Went ahead';
+  if (outcome === 'expired') text = card.expires ? 'Timed out (denied)' : 'No answer (denied)';
+  if (outcome === 'approved' && card.classList.contains('plan')) text = 'Approved';
   if (outcome === 'approved' && done.chosen === 'Allow') text = 'Allowed once';
   else if (outcome === 'approved' && done.chosen) text = done.chosen.replace(/^Always allow/, 'Always allowed').replace(/^Allow /, 'Allowed ');
-  if (outcome === 'denied' && done.by === 'chat') text = 'Denied: you wrote in the chat';
+  if (outcome === 'denied' && done.by === 'chat') text = 'Denied (replied in chat)';
   else if (outcome === 'denied' && done.note) text = `Denied: “${done.note}”`;
   if (card.classList.contains('question')) {
-    text = { approved: `Answered: ${done.chosen || `“${done.note || ''}”`}`, expired: 'No answer in time',
-      denied: done.by === 'chat' ? 'You answered in the chat' : 'Skipped' }[outcome] || text;
+    text = { approved: `Answered: ${done.chosen || `“${done.note || ''}”`}`, expired: 'Timed out',
+      denied: done.by === 'chat' ? 'Answered in chat' : 'Skipped' }[outcome] || text;
     // Answered, it is the question and its answer: no header, no warm card
     card.querySelector('.head')?.remove();
   }
   if (card.classList.contains('secret')) {
-    text = { approved: `Given, saved as ${card.dataset.name}`, denied: 'Refused', expired: 'No answer in time, not given' }[outcome] || text;
+    text = { approved: `Saved as ${card.dataset.name}`, denied: 'Refused', expired: 'Timed out (not given)' }[outcome] || text;
   }
   const left = foot.querySelector('.left');
   left.classList.remove('expires', 'soon', 'urgent');
@@ -1338,6 +1346,7 @@ function isQuietSystem(ev) {
   const text = ev.text || '';
   return text.startsWith('cache invalidated:')
     || text === 'Older context was compacted'
+    || text === 'Context compacted.'
     || text.startsWith('Compacting older context');
 }
 
@@ -2439,7 +2448,10 @@ export class Renderer {
     else if (ev.type === 'file') this.put(sentFile(ev));
     else if (ev.type === 'artifact') this.put(shownArtifact(ev));
     else if (ev.type === 'approval') {
-      replyable(this.put(approvalCard(ev)), ev, `${whoName(ev.who)} wants to ${ev.target}`);
+      const label = ev.action === 'question' ? `${whoName(ev.who)} asked a question`
+        : ev.action === 'secret' ? `${whoName(ev.who)} requested a secret`
+        : `${whoName(ev.who)} wants to ${ev.target}`;
+      replyable(this.put(approvalCard(ev)), ev, label);
       this.card = { aid: ev.aid, done: outcomes.get(ev.aid)?.t ?? null };
     }
     else if (ev.type === 'rate_limit') this.put(el('div', `note ${ev.status === 'rejected' ? 'error' : 'warn'}`, limitText(ev)));
@@ -2839,19 +2851,17 @@ export function updateComposer() {
   const parallelBusy = !!(S.session.busy && !waiting);
   const typing = input.value.trim() !== '' || attachments.length > 0;
   const stop = !!(S.session.busy && !typing);
-  // An empty composer offers a voice call in place of a send that could not send.
-  const talk = !!(S.voice && !typing && !stop);
-  const send = !stop && !talk;
+  // Keep Send in the composer slot so an empty double-tap never triggers a voice call.
+  const send = !stop;
   const placeholder = parallelBusy ? 'Send alongside or follow up\u2026'
     : S.lane === 't' ? `Message ${brand()} (switches to Chat)` : `Message ${brand()}`;
-  const key = `${typing}:${stop}:${talk}:${send}:${stopping}:${parallelBusy}:${S.lane}:${placeholder}`;
+  const key = `${typing}:${stop}:${send}:${stopping}:${parallelBusy}:${S.lane}:${placeholder}`;
   if (key === lastComposer) return;
   lastComposer = key;
   stopBtn.hidden = !stop;
   stopBtn.disabled = stopping;
   stopBtn.classList.toggle('stopping', stopping);
   stopBtn.setAttribute('aria-label', stopping ? 'Stopping' : 'Stop');
-  talkBtn.hidden = !talk;
   sendBtn.hidden = !send;
   sendBtn.disabled = !typing;
   if (input.placeholder !== placeholder) {
@@ -2904,6 +2914,7 @@ export function render() {
     }
   }
   syncWorking();
+  hello();
   updateComposer();
   hooks.chrome();
 }
@@ -3121,7 +3132,11 @@ function hello() {
     }
     return true;
   };
-  $('hello').hidden = S.lane !== 'c' || !empty(thread);
+  const isEmpty = empty(thread);
+  const connecting = $('connecting');
+  const showConnecting = S.lane === 'c' && isEmpty && !S.online && !S.awaySince;
+  if (connecting) connecting.hidden = !showConnecting;
+  $('hello').hidden = S.lane !== 'c' || !isEmpty || showConnecting;
   $('traj-empty').hidden = !empty(traj);
 }
 
@@ -3185,7 +3200,7 @@ export function showLane(lane, goto = null) {
       }
     }
     const was = { top: outOffset - scroll, height: out.offsetHeight, scroll, offset: outOffset, viewH, visible };
-    scrolls[S.lane] = pinned ? null : log.scrollTop;
+    scrolls[S.lane] = S.lane === 'k' ? log.scrollTop : (pinned ? null : log.scrollTop);
     S.lane = lane;
     thread.hidden = lane !== 'c';
     traj.hidden = lane !== 't';
@@ -3206,8 +3221,12 @@ export function showLane(lane, goto = null) {
     syncWorking();
     updateComposer();
     hello();
-    if (scrolls[lane] === null) toBottom();
-    else {
+    if (lane === 'k') {
+      log.scrollTop = scrolls.k ?? 0;
+      pinned = false;
+    } else if (scrolls[lane] === null) {
+      toBottom();
+    } else {
       log.scrollTop = scrolls[lane];
       pinned = nearBottom();
     }
@@ -3216,7 +3235,7 @@ export function showLane(lane, goto = null) {
     slideOut(out, was, dir);
     const into = { c: thread, t: traj, k: $('tasks') }[lane];
     enter(into, `translateX(${dir * 25}%)`);
-    if (!reduced()) into.animate([{ opacity: 0 }, { opacity: 0, offset: 0.25 }, { opacity: 1 }], { duration: 300 });
+    if (!reduced()) into.animate([{ opacity: 0 }, { opacity: 0, offset: 0.25 }, { opacity: 1 }], { duration: 225, easing: 'linear(0, .241, .548, .757, .876, .938, .97, .986, .993, .997, 1)' });
     hooks.lift?.();
   }
   if (goto && flash(lane === 't' ? traj : thread, goto)) pinned = nearBottom();
@@ -3371,7 +3390,7 @@ $('composer').addEventListener('submit', async (e) => {
   const sending = attachments.splice(0);
   if ((!text && !sending.length) || !S.online) {
     attachments.push(...sending);
-    if (!S.online) snack('Offline. Your message stays here.');
+    if (!S.online) snack("You're offline. Draft saved.");
     return;
   }
   sentDictated(text);
@@ -3460,15 +3479,40 @@ async function deliver(text, sending, reply = null) {
   } catch {
     if (!pending.has(cid)) return;
     node.classList.add('failed');
-    const again = el('button', 'retry sl', 'Not sent. Tap to retry.');
-    again.type = 'button';
+    const row = el('div', 'failed-acts');
+    const msg = el('span', null, 'Failed to send.');
+    const again = el('button', 'retry sl', 'Retry');
+    const edit = el('button', 'retry sl', 'Edit');
+    const del = el('button', 'retry sl', 'Delete');
+    again.type = edit.type = del.type = 'button';
     again.addEventListener('click', () => {
       pending.delete(cid);
       node.remove();
       // A file whose upload failed is gone; the rest go again.
       deliver(text, sending.filter((a) => a.kind !== 'file' || a.id), reply);
     });
-    node.append(again);
+    edit.addEventListener('click', () => {
+      pending.delete(cid);
+      for (const img of node.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+      node.remove();
+      if (text) {
+        input.value = input.value ? `${text}\n${input.value}` : text;
+        autosize();
+        updateComposer();
+        saveDraft(true);
+      }
+      if (reply) replyIn(reply.id);
+      else input.focus();
+      hello();
+    });
+    del.addEventListener('click', () => {
+      pending.delete(cid);
+      for (const img of node.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+      node.remove();
+      hello();
+    });
+    row.append(msg, again, edit, del);
+    node.append(row);
     return;
   }
   if (res?.event) addEvent(res.event);
@@ -3649,6 +3693,46 @@ const toBase64 = (blob) => new Promise((resolve, reject) => {
   r.readAsDataURL(blob);
 });
 
+const MAX_MODEL_BYTES = 5 << 20;
+
+// Returns true when bytes are a GIF87a/GIF89a stream with more than one image frame.
+function isAnimatedGif(bytes) {
+  if (bytes.length < 14 || bytes[0] !== 0x47 || bytes[1] !== 0x49 || bytes[2] !== 0x46
+      || bytes[3] !== 0x38 || (bytes[4] !== 0x37 && bytes[4] !== 0x39) || bytes[5] !== 0x61) return false;
+  const packed = bytes[10];
+  let i = 13 + ((packed & 0x80) ? 3 * (1 << ((packed & 0x07) + 1)) : 0);
+  let frames = 0;
+  while (i < bytes.length) {
+    const b = bytes[i];
+    if (b === 0x3b) return false;
+    if (b === 0x00) { i++; continue; }
+    if (b === 0x2c) {
+      if (++frames > 1) return true;
+      if (i + 10 > bytes.length) return false;
+      const lp = bytes[i + 9];
+      i += 10 + ((lp & 0x80) ? 3 * (1 << ((lp & 0x07) + 1)) : 0);
+      if (i >= bytes.length) return false;
+      i++; // LZW minimum code size
+      while (i < bytes.length) {
+        const len = bytes[i++];
+        if (len === 0) break;
+        i += len;
+      }
+    } else if (b === 0x21) {
+      if (i + 2 >= bytes.length) return false;
+      i += 2;
+      while (i < bytes.length) {
+        const len = bytes[i++];
+        if (len === 0) break;
+        i += len;
+      }
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
 async function prepare(file) {
   const bmp = await createImageBitmap(file);
   const scale = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
@@ -3670,10 +3754,12 @@ async function prepare(file) {
 
 const MAX_FILE = 50 << 20;
 const PICTURE = /^image\/(jpeg|png|webp|gif)$/;
+const isGifFile = (f) => f.type === 'image/gif' || /\.gif$/i.test(f.name || '');
 
 // Any other file goes up to the server right away; the message then names it by id.
 function uploadFile(f) {
-  const a = { kind: 'file', name: f.name || 'file', size: f.size, id: null };
+  const isImg = f.type.startsWith('image/') || isGifFile(f);
+  const a = { kind: 'file', name: f.name || 'file', size: f.size, id: null, url: isImg ? URL.createObjectURL(f) : null };
   a.upload = fetch(`api/upload?name=${encodeURIComponent(a.name)}`, {
     method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: f,
   }).then(async (r) => {
@@ -3682,6 +3768,7 @@ function uploadFile(f) {
     if (!r.ok || !body?.id) throw new Error(body?.error || 'upload failed');
     Object.assign(a, { id: body.id, kind: 'file', fkind: body.kind });
   }).catch((e) => {
+    if (a.url) URL.revokeObjectURL(a.url);
     attachments.splice(attachments.indexOf(a) >>> 0, attachments.includes(a) ? 1 : 0);
     main.add({ type: 'system', level: 'error', text: `Couldn't upload ${a.name}: ${e.message}` });
   }).finally(() => { a.upload = null; renderAttachments(); });
@@ -3693,28 +3780,44 @@ async function addFiles(list) {
     const pics = attachments.filter((a) => a.kind === 'image').length;
     const files = attachments.length - pics;
     try {
-      if (PICTURE.test(f.type) && pics < 6) attachments.push(await prepare(f));
-      else if (f.size > MAX_FILE) main.add({ type: 'system', level: 'error', text: `${f.name} is larger than 50 MB.` });
-      else if (files < 10) attachments.push(uploadFile(f));
+      const gif = isGifFile(f);
+      if (gif && isAnimatedGif(new Uint8Array(await f.arrayBuffer()))) {
+        // Animated GIFs are never flattened through canvas: keep small ones inline and upload larger ones.
+        if (f.size <= MAX_MODEL_BYTES && pics < 6) {
+          attachments.push({ kind: 'image', data: await toBase64(f), url: URL.createObjectURL(f) });
+        } else if (f.size > MAX_FILE) {
+          main.add({ type: 'system', level: 'error', text: `${f.name} is larger than 50 MB.` });
+        } else if (files < 10) {
+          attachments.push(uploadFile(f));
+        }
+      } else if ((PICTURE.test(f.type) || gif) && pics < 6) {
+        attachments.push(await prepare(f));
+      } else if (f.size > MAX_FILE) {
+        main.add({ type: 'system', level: 'error', text: `${f.name} is larger than 50 MB.` });
+      } else if (files < 10) {
+        attachments.push(uploadFile(f));
+      }
     } catch {
       main.add({ type: 'system', level: 'error', text: `Couldn't read ${f.name || 'that file'}` });
     }
   }
   renderAttachments();
 }
+window.addEventListener('seimei:voice-note', (e) => { if (e.detail) addFiles([e.detail]); });
 
 function renderAttachments() {
   const box = $('attachments');
   box.replaceChildren();
   attachments.forEach((a, i) => {
-    const item = el('div', `att${a.kind === 'file' ? ' file' : ''}${a.upload ? ' busy' : ''}`);
-    if (a.kind === 'file') {
-      item.append(svg(fileIcon(a.fkind), 20), el('span', 'fname', a.name));
-    } else {
+    const hasImg = !!a.url;
+    const item = el('div', `att${hasImg ? '' : ' file'}${a.upload ? ' busy' : ''}`);
+    if (hasImg) {
       const img = el('img');
       img.src = a.url;
-      img.alt = '';
+      img.alt = a.name || '';
       item.append(img);
+    } else {
+      item.append(svg(fileIcon(a.fkind), 20), el('span', 'fname', a.name));
     }
     const x = el('button', 'remove sl');
     x.type = 'button';
@@ -3740,7 +3843,7 @@ $('file').addEventListener('change', (e) => {
   e.target.value = '';
 });
 function pasteFiles(files) {
-  const imgs = [...(files || [])].filter((f) => f.type.startsWith('image/'));
+  const imgs = [...(files || [])].filter((f) => f.type.startsWith('image/') || isGifFile(f));
   if (!imgs.length) return false;
   addFiles(imgs);
   return true;

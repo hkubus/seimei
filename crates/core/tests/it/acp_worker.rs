@@ -100,6 +100,10 @@ async fn acp_shikigami() {
         harness: Some(harness.into()),
         worktree: None,
         quiet: false,
+        ephemeral: false,
+        timeout_mins: None,
+        handoff_from: None,
+        role: None,
     };
     let e = pool.summon(summon("acp:nope")).await.err().unwrap();
     assert!(e.contains("acp:fake"), "{e}");
@@ -315,7 +319,7 @@ async fn acp_shikigami() {
     w.set_mode("dontAsk").await.unwrap();
     let (from, _) = turn(&w, "!dsh echo quiet", "done").await;
     assert_eq!((said(&w, from), n()), (vec!["Did not run it (reject-once).".to_string()], before + 3));
-    let refused = log(&w)[from..].iter().any(|e| e["text"] == "Refused Bash without a card: the mode is dontAsk, so only allowed tools run.");
+    let refused = log(&w)[from..].iter().any(|e| e["text"] == "Blocked Bash: allowed-only mode permits pre-approved tools only.");
     assert!(refused, "{:?}", &log(&w)[from..]);
     w.set_mode("default").await.unwrap();
 
@@ -470,6 +474,10 @@ async fn acp_multiplexed_shikigami() {
         harness: Some("acp:mux".into()),
         worktree: None,
         quiet: false,
+        ephemeral: false,
+        timeout_mins: None,
+        handoff_from: None,
+        role: None,
     };
 
     // 1. Two concurrent shikigami in one folder share one OS process.
