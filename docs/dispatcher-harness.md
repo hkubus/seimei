@@ -15,7 +15,7 @@ The dispatcher relies on a small set of session capabilities from its harness. C
 - **Denied paths**: `deny_paths` passed as `permissions.deny` rules on Claude Code.
 - **Approval cards**: whatever the agent would ask in a terminal becomes a card.
 - **Questions**: multiple-choice questions become question cards.
-- **Episode rollover and compaction**: automatic fresh-session rollover (when `compact_window` is exceeded, after 45 minutes idle with at least 40k tokens, or when the system prompt changes while idle) and manual `/new` close the old harness session after a brief trajectory-only flush turn and seed the fresh session with `notes.md`, open board items, running shikigami, a concise recap, and the last 10 chat messages. Manual `/compact` still runs in-place compaction when supported.
+- **Session rollover and compaction**: automatic fresh-session rollover (when `compact_window` is exceeded, after 45 minutes idle with at least 40k tokens, or when the system prompt changes while idle) and manual `/new` close the old harness session after a brief trajectory-only flush turn and seed the fresh session with `notes.md`, open board items, running shikigami, a concise recap, and the last 10 chat messages. Manual `/compact` still runs in-place compaction when supported.
 - **Resume**: reconnecting to the same conversation after a restart or deploy, or rolling over cleanly when the harness cannot resume.
 - **System prompt**: `dispatcher.md` on top of the harness's own prompt, plus a fixed session name on Claude Code for peer replies.
 - **Images and files**: photos as image blocks when supported, attached files as paths in text.

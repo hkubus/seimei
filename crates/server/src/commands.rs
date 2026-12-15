@@ -58,9 +58,9 @@ pub fn parse(text: &str) -> Option<(&'static str, &str)> {
 }
 
 /// Runs a parsed slash command directly on the server and returns its inline markdown reply.
-pub async fn run(app: &Arc<App>, name: &'static str, arg: &str, user_id: i64) -> String {
+pub async fn run(app: &Arc<App>, name: &'static str, arg: &str) -> String {
     match name {
-        "new" => cmd_new(app, user_id).await,
+        "new" => cmd_new(app).await,
         "compact" => cmd_compact(app).await,
         "stop" => cmd_stop(app, arg).await,
         "model" => cmd_model(app, arg).await,
@@ -74,8 +74,8 @@ pub async fn run(app: &Arc<App>, name: &'static str, arg: &str, user_id: i64) ->
     }
 }
 
-async fn cmd_new(app: &Arc<App>, user_id: i64) -> String {
-    match app.dispatcher.rollover_before(Some(user_id.saturating_sub(1))).await {
+async fn cmd_new(app: &Arc<App>) -> String {
+    match app.dispatcher.rollover().await {
         Ok(msg) => msg,
         Err(why) => format!("Could not start a fresh session: {why}."),
     }

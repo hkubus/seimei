@@ -16,7 +16,6 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::approvals::Approvals;
 use crate::audit::{Audit, Call};
-use crate::episodes::Episodes;
 use crate::events::{Event, EventLog};
 use crate::harness::{self, Callbacks, Ev, Fut, Harness, Role, Spec};
 use crate::paths::expand;
@@ -606,12 +605,8 @@ mod tests {
         assert_eq!(notice[0]["lane"], json!("t"));
         assert_eq!(notice[0]["quiet"], json!(true));
         assert!(notice[0].get("level").is_none());
-        assert_eq!(notice[0]["episode"]["id"], json!(1));
-        assert_eq!(
-            notice[0]["episode"]["recap"],
-            json!("- Active: ship rollover.\n- Open question: deploy tonight?")
-        );
-        assert!(dir.join("episodes.json").exists(), "episodes.json must be persisted");
+        assert!(notice[0].get("episode").is_none());
+        assert!(!dir.join("episodes.json").exists(), "episodes.json must not be written");
         assert!(
             !evs.iter()
                 .any(|e| e["type"] == "assistant"
@@ -650,7 +645,7 @@ mod tests {
         let (cmd_tx1, mut cmd_rx1) = tokio::sync::mpsc::unbounded_channel();
         t1.set(Some(true), Some(false));
         let (done_tx1, done_rx1) = tokio::sync::oneshot::channel();
-        cmd_tx1.send(super::Cmd::Rollover { done: done_tx1, end_id: None }).unwrap();
+        cmd_tx1.send(super::Cmd::Rollover(done_tx1)).unwrap();
         let why1 = t1.session(&mut h1, &mut cmd_rx1).await;
         assert_eq!(why1, "session rollover");
         assert!(t1.rolling_over);
@@ -667,7 +662,7 @@ mod tests {
         let (cmd_tx2, mut cmd_rx2) = tokio::sync::mpsc::unbounded_channel();
         t2.set(Some(true), Some(false));
         let (done_tx2, _done_rx2) = tokio::sync::oneshot::channel();
-        cmd_tx2.send(super::Cmd::Rollover { done: done_tx2, end_id: None }).unwrap();
+        cmd_tx2.send(super::Cmd::Rollover(done_tx2)).unwrap();
         let hnd2 = tokio::spawn(async move {
             let why = t2.session(&mut h2, &mut cmd_rx2).await;
             (why, t2.rolling_over, t2.recap)
@@ -694,7 +689,7 @@ mod tests {
         let (cmd_tx3, mut cmd_rx3) = tokio::sync::mpsc::unbounded_channel();
         t3.set(Some(true), Some(false));
         let (done_tx3, _done_rx3) = tokio::sync::oneshot::channel();
-        cmd_tx3.send(super::Cmd::Rollover { done: done_tx3, end_id: None }).unwrap();
+        cmd_tx3.send(super::Cmd::Rollover(done_tx3)).unwrap();
         let why3 = t3.session(&mut h3, &mut cmd_rx3).await;
         assert_eq!(why3, "session rollover");
         assert!(t3.rolling_over && t3.recap.is_none());
@@ -708,7 +703,7 @@ mod tests {
         let (cmd_tx4, mut cmd_rx4) = tokio::sync::mpsc::unbounded_channel();
         t4.set(Some(true), Some(false));
         let (done_tx4, _done_rx4) = tokio::sync::oneshot::channel();
-        cmd_tx4.send(super::Cmd::Rollover { done: done_tx4, end_id: None }).unwrap();
+        cmd_tx4.send(super::Cmd::Rollover(done_tx4)).unwrap();
         let hnd4 = tokio::spawn(async move {
             let why = t4.session(&mut h4, &mut cmd_rx4).await;
             (why, t4.rolling_over, t4.recap)
@@ -770,11 +765,6 @@ mod tests {
         assert_eq!(why, "session rollover");
         assert!(t.rolling_over);
         assert_eq!(old_sent.len(), 2, "old session gets only turn 1 + flush prompt: {old_sent:?}");
-        let closed = t.d.episodes.list();
-        assert_eq!(closed.len(), 1, "expected 1 closed episode: {closed:?}");
-        assert!(closed[0].end_id < u2, "message queued during flush must stay in the new episode: {closed:?}, u2={u2}");
-        assert_eq!(closed[0].recap.as_deref(), Some("- Active: finishing migration."));
-        assert_eq!(closed[0].fallback.as_deref(), Some("first question"));
 
         // Connect fresh session: held message delivers immediately with recap, notes, and recent chat messages.
         t.rolling_over = false;
@@ -2295,10 +2285,7 @@ enum Cmd {
     /// Trigger an immediate context compaction while idle.
     Compact(oneshot::Sender<Result<String, String>>),
     /// Roll over to a fresh harness session while idle, with a brief trajectory-only flush turn.
-    Rollover {
-        done: oneshot::Sender<Result<String, String>>,
-        end_id: Option<i64>,
-    },
+    Rollover(oneshot::Sender<Result<String, String>>),
     /// Switch the dispatcher's model and/or effort level at runtime.
     Tune {
         model: Option<String>,
@@ -2440,8 +2427,6 @@ pub struct Dispatcher {
     takes_audio: AtomicBool,
     tx: mpsc::UnboundedSender<Cmd>,
     rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Cmd>>>,
-    /// Persisted closed-episode boundaries and recaps for chat history folding.
-    pub episodes: Arc<Episodes>,
     /// Where the task board and the shikigami disagree, and paused items that may be dead; set by the wiring.
     pub drift: OnceLock<Text>,
     /// The open board items and running shikigami, for the block after a compaction; set by the wiring.
@@ -2475,7 +2460,6 @@ impl Dispatcher {
     ) -> Arc<Dispatcher> {
         let (tx, rx) = mpsc::unbounded_channel();
         let effort = cfg.effort.clone();
-        let episodes = Arc::new(Episodes::open(&state.join("episodes.json"), &events));
         Arc::new(Dispatcher {
             cfg,
             events,
@@ -2494,7 +2478,6 @@ impl Dispatcher {
             takes_audio: AtomicBool::new(false),
             tx,
             rx: std::sync::Mutex::new(Some(rx)),
-            episodes,
             drift: OnceLock::new(),
             recall: OnceLock::new(),
         })
@@ -2885,31 +2868,20 @@ impl Dispatcher {
 
     /// Roll over to a fresh harness session while keeping visible chat history untouched.
     pub async fn rollover(&self) -> Result<String, String> {
-        self.rollover_before(None).await
-    }
-
-    /// Roll over to a fresh harness session, closing the finished episode through `end_id` when given.
-    pub async fn rollover_before(&self, end_id: Option<i64>) -> Result<String, String> {
         if !self.connected.load(Ordering::Relaxed) {
             self.clear_saved_session();
             let _ = std::fs::remove_file(self.state.join("recap.md"));
             let _ = std::fs::write(self.state.join("compacted"), "");
-            let close_end = end_id.unwrap_or_else(|| self.events.last_id());
-            let closed = self.episodes.close(close_end, None, &self.events);
-            let mut ev = json!({
+            self.events.add(json!({
                 "type": "system",
                 "lane": "t",
                 "quiet": true,
                 "text": "Session reset; next turn starts a fresh session.",
-            });
-            if let Some(ep) = closed {
-                ev["episode"] = serde_json::to_value(ep).unwrap_or(Value::Null);
-            }
-            self.events.add(ev);
+            }));
             return Ok("Reset session; the next turn will start a fresh session with notes and recent messages.".into());
         }
         let (tx, rx) = oneshot::channel();
-        if self.tx.send(Cmd::Rollover { done: tx, end_id }).is_err() {
+        if self.tx.send(Cmd::Rollover(tx)).is_err() {
             return Err("dispatcher is not running".into());
         }
         match tokio::time::timeout(Duration::from_secs(45), rx).await {
@@ -3288,7 +3260,7 @@ struct TurnMeta {
     watch_id: Option<String>,
 }
 
-/// Why a fresh-session episode rollover started.
+/// Why a fresh-session rollover started.
 #[derive(Clone, Debug)]
 enum RolloverReason {
     Manual,
@@ -3312,7 +3284,6 @@ impl RolloverReason {
 struct Rollover {
     reason: RolloverReason,
     done: Option<oneshot::Sender<Result<String, String>>>,
-    end_id: i64,
     said: String,
     deadline: Instant,
 }
@@ -3337,7 +3308,7 @@ struct Turns {
     turn_compacted: bool,
     /// Context size left after a compaction that stayed at or above `compact_window`; retry only after further growth.
     compact_after_used: Option<i64>,
-    /// Active trajectory-only flush turn before closing the old session for a fresh episode.
+    /// Active trajectory-only flush turn before closing the old session.
     rollover: Option<Rollover>,
     /// True when the current session exited intentionally to reconnect with a brand-new harness session.
     rolling_over: bool,
@@ -3779,7 +3750,7 @@ impl Turns {
             } else if !self.queued_events.is_empty() {
                 self.pop_queued_event(h)
             } else if self.needs_prompt_rollover() {
-                match self.begin_rollover(h, RolloverReason::PromptChanged, None, None) {
+                match self.begin_rollover(h, RolloverReason::PromptChanged, None) {
                     RolloverStep::Ready => return "session rollover".into(),
                     RolloverStep::Flushing => Ok(true),
                     RolloverStep::None => Ok(false),
@@ -3841,7 +3812,7 @@ impl Turns {
                         };
                         let _ = done.send(res);
                     }
-                    Some(Cmd::Rollover { done, end_id }) => {
+                    Some(Cmd::Rollover(done)) => {
                         if !self.connected {
                             let _ = done.send(Err("dispatcher is not connected".into()));
                         } else if self.rollover.is_some() {
@@ -3854,7 +3825,7 @@ impl Turns {
                             ));
                         } else if self.handoff.is_some() {
                             let _ = done.send(Err("handoff is in progress".into()));
-                        } else if self.begin_rollover(h, RolloverReason::Manual, Some(done), end_id)
+                        } else if self.begin_rollover(h, RolloverReason::Manual, Some(done))
                             == RolloverStep::Ready
                         {
                             return "session rollover".into();
@@ -3996,7 +3967,7 @@ impl Turns {
                                 && self.is_idle_for_auto()
                                 && self.needs_prompt_rollover()
                             {
-                                match self.begin_rollover(h, RolloverReason::PromptChanged, None, None) {
+                                match self.begin_rollover(h, RolloverReason::PromptChanged, None) {
                                     RolloverStep::Ready => return "session rollover".into(),
                                     RolloverStep::Flushing => started_next = true,
                                     RolloverStep::None => {}
@@ -4071,24 +4042,18 @@ impl Turns {
             Cmd::Compact(done) => {
                 let _ = done.send(Err("dispatcher is not connected".into()));
             }
-            Cmd::Rollover { done, end_id } => {
+            Cmd::Rollover(done) => {
                 self.d.clear_saved_session();
                 self.session.clear();
                 self.recap = None;
                 let _ = std::fs::remove_file(self.d.state.join("recap.md"));
                 let _ = std::fs::write(self.d.state.join("compacted"), "");
-                let close_end = end_id.unwrap_or_else(|| self.events.last_id());
-                let closed = self.d.episodes.close(close_end, None, &self.events);
-                let mut ev = json!({
+                self.events.add(json!({
                     "type": "system",
                     "lane": "t",
                     "quiet": true,
                     "text": "Session reset; next turn starts a fresh session.",
-                });
-                if let Some(ep) = closed {
-                    ev["episode"] = serde_json::to_value(ep).unwrap_or(Value::Null);
-                }
-                self.events.add(ev);
+                }));
                 let _ = done.send(Ok(
                     "Reset session; the next turn will start a fresh session with notes and recent messages.".into(),
                 ));
@@ -4147,7 +4112,7 @@ impl Turns {
             // No session to hand off.
             Cmd::Interrupt
             | Cmd::Compact(_)
-            | Cmd::Rollover { .. }
+            | Cmd::Rollover(_)
             | Cmd::Tune { .. }
             | Cmd::Handoff(_)
             | Cmd::Close(_) => None,
@@ -4291,13 +4256,11 @@ impl Turns {
         h: &mut dyn Harness,
         reason: RolloverReason,
         done: Option<oneshot::Sender<Result<String, String>>>,
-        end_id_override: Option<i64>,
     ) -> RolloverStep {
         self.idle_due = None;
         self.stopping = false;
-        let end_id = end_id_override.unwrap_or_else(|| self.events.last_id());
         if self.session_turns == 0 {
-            self.finish_rollover_with(reason, done, end_id, None, false);
+            self.finish_rollover_with(reason, done, None, false);
             return RolloverStep::Ready;
         }
         let prompt = self.rollover_flush_prompt();
@@ -4306,7 +4269,6 @@ impl Turns {
         self.rollover = Some(Rollover {
             reason,
             done,
-            end_id,
             said: String::new(),
             deadline: Instant::now() + self.flush_timeout,
         });
@@ -4321,21 +4283,19 @@ impl Turns {
     /// Finalizes an in-flight rollover flush turn with an optional recap.
     fn finish_rollover(&mut self, recap: Option<String>) {
         let Some(r) = self.rollover.take() else { return };
-        self.finish_rollover_with(r.reason, r.done, r.end_id, recap, true);
+        self.finish_rollover_with(r.reason, r.done, recap, true);
     }
 
     fn finish_rollover_with(
         &mut self,
         reason: RolloverReason,
         done: Option<oneshot::Sender<Result<String, String>>>,
-        end_id: i64,
         recap: Option<String>,
         ran_flush: bool,
     ) {
         let recap_path = self.d.state.join("recap.md");
         let cleaned =
             recap.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(|s| chars(&s, ROLLOVER_RECAP_MAX));
-        let closed = self.d.episodes.close(end_id, cleaned.as_deref(), &self.events);
         let has_recap = match cleaned {
             Some(text) => {
                 let _ = std::fs::write(&recap_path, &text);
@@ -4364,16 +4324,12 @@ impl Turns {
         self.inputs.clear();
         self.clear_turn();
         self.set(None, Some(false));
-        let mut notice = json!({
+        self.events.add(json!({
             "type": "system",
             "lane": "t",
             "quiet": true,
             "text": reason.notice(),
-        });
-        if let Some(ep) = closed {
-            notice["episode"] = serde_json::to_value(ep).unwrap_or(Value::Null);
-        }
-        self.events.add(notice);
+        }));
         self.rolling_over = true;
         if let Some(tx) = done {
             let msg = if has_recap {
@@ -4508,7 +4464,7 @@ impl Turns {
         if self.compact_after_used.is_some_and(|prev| used <= prev) {
             return RolloverStep::None;
         }
-        self.begin_rollover(h, RolloverReason::Window(used), None, None)
+        self.begin_rollover(h, RolloverReason::Window(used), None)
     }
 
     /// Idle with enough context (or a changed system prompt): roll over to a fresh session now.
@@ -4517,7 +4473,7 @@ impl Turns {
             return RolloverStep::None;
         }
         if self.needs_prompt_rollover() {
-            return self.begin_rollover(h, RolloverReason::PromptChanged, None, None);
+            return self.begin_rollover(h, RolloverReason::PromptChanged, None);
         }
         let used = match h.context_used().await {
             Ok(n) => n,
@@ -4529,7 +4485,7 @@ impl Turns {
         if used < self.idle_rollover_min() || self.busy {
             return RolloverStep::None;
         }
-        self.begin_rollover(h, RolloverReason::Idle(used), None, None)
+        self.begin_rollover(h, RolloverReason::Idle(used), None)
     }
 
     /// Emit prompt-cache invalidation notices to the trajectory only so they never pop up in chat.
