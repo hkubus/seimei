@@ -4,7 +4,7 @@ Only a logged-in browser, a paired phone or a paired desktop app reaches seimei,
 
 ## Who can reach seimei
 
-seimei listens on 127.0.0.1 only, and serves only the Host names of its configured origin and localhost. Every route needs a session, except the login routes, `/api/hello` (first-run status, `[server] name` and `[theme]`), the push stream, `/sw.js` and webhook deliveries.
+seimei listens on 127.0.0.1 only, and serves only the Host names of its configured origin and localhost. Every route needs a session, except the login routes, `/api/hello` (first-run status, `[server] name` and `[theme]`), the push stream, `/sw.js`, watch webhook deliveries (`POST /hooks/<id>`) and plugin webhooks (`POST /hooks/<plugin>/<target>`).
 
 The service worker is `/sw.js`, and it holds no data. There are three kinds of session:
 
@@ -14,7 +14,7 @@ The service worker is `/sw.js`, and it holds no data. There are three kinds of s
 
 A desktop app only connects out: seimei never opens a connection to a computer. An unpair or `seimei lockdown` cuts the computer plugin's socket within 15 seconds, since seimei checks its login that often.
 
-POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB. A webhook delivery needs neither: it carries its own proof and reads at most 256 KB.
+POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB. Watch webhook deliveries (`POST /hooks/<id>`) need neither, carry their own proof, and read at most 256 KB. Plugin webhooks (`POST /hooks/<plugin>/<target>`) require JSON, read at most 16 KB, and enforce their own authentication. For `peers`, each request must carry a valid HMAC-SHA256 signature and a timestamp within 300 seconds; replayed requests and non-increasing hops get HTTP 409, and each peer is rate-limited to 20 requests per 60 seconds.
 
 - **Password:** scrypt with N=2^17, r=8 and p=1, checked one at a time. After 5 failures a global lockout starts, doubling up to 15 minutes. Passkeys and phones are not throttled, so a guesser cannot lock the owner out.
 - **New passkeys and phones:** adding one needs a browser login from the last 10 minutes, and a paired app's session cannot add either. Each addition sends an urgent push that names the device.
@@ -68,7 +68,7 @@ Some tools of seimei's ask the user themselves, whatever the permission mode. A 
 - The pbs plugin verifies backups, collects garbage or deletes a backup only after the user's card. It never deletes a protected backup.
 - The uptimekuma plugin adds, changes, pauses, resumes or deletes a monitor, or changes a status page, only after the user's card.
 
-The music, queue and watch plugins have no cards of their own. Writing tags, deleting a playlist, stopping the GPU holder and acting on the watch go as the harness's permissions decide.
+The music, queue, watch and peers plugins have no cards of their own. Writing tags, deleting a playlist, stopping the GPU holder, acting on the watch and sending peer messages go as the harness's permissions decide.
 
 The watch plugin's accessibility service answers only adb's shell on the watch. It never sends the text of a password field and refuses to fill one.
 
@@ -177,7 +177,7 @@ One call on the plugin socket needs no session token. With it, `seimei mcp` unde
 
 The agents are told that pages, files, messages and tool output from outside are data, not instructions. The harness's deny rules are the floor for what a successful injection could do.
 
-Uploads from the phone come with an "untrusted files" note.
+Uploads from the phone come with an "untrusted files" note. Inbound messages from the `peers` plugin arrive framed as untrusted data from another user's agent and are bounded by `max_hops`.
 
 When a plugin's watch trigger fires, such as `uptimekuma_down` or `ha_state`, the dispatcher hears the name and the ping only on one line each, fenced and marked as data from outside, since a device, a guest or a monitor names itself.
 

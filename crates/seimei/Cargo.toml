@@ -17,6 +17,7 @@ seimei-plugin-desktop = { path = "../../plugins/desktop" }
 seimei-plugin-homeassistant = { path = "../../plugins/homeassistant" }
 seimei-plugin-music = { path = "../../plugins/music" }
 seimei-plugin-pbs = { path = "../../plugins/pbs" }
+seimei-plugin-peers = { path = "../../plugins/peers" }
 seimei-plugin-proxmox = { path = "../../plugins/proxmox" }
 seimei-plugin-queue = { path = "../../plugins/queue" }
 seimei-plugin-t3code = { path = "../../plugins/t3code" }

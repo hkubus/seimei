@@ -16,7 +16,7 @@ enabled = ["desktop", "music", "mytool"]
 
 ## Built in
 
-seimei has eleven built-in plugins: desktop, browser, computer, music, queue, watch, homeassistant, proxmox, pbs, uptimekuma and t3code. Each one needs some programs on the server, on the computers it drives, or a service it reaches.
+seimei has twelve built-in plugins: desktop, browser, computer, music, queue, watch, homeassistant, proxmox, pbs, uptimekuma, t3code and peers. Each one needs some programs on the server, on the computers it drives, or a service it reaches.
 
 | plugin | what | needs |
 |---|---|---|
@@ -31,6 +31,7 @@ seimei has eleven built-in plugins: desktop, browser, computer, music, queue, wa
 | `pbs` | the backups and their datastores | a Proxmox Backup Server and an API token |
 | `uptimekuma` | the monitors on the user's services | an Uptime Kuma server and an API key, and its login to change monitors |
 | `t3code` | T3 Code projects and coding threads | a T3 Code external MCP URL and a scoped session token |
+| `peers` | HMAC-signed messaging between two seimei servers | `[plugins.peers.<name>]` entries and shared secret files |
 
 The desktop plugin also keeps a layout memory and unlocks the screen. After a WM restart or a reboot, `layout-previous.json` in its state folder lists what was open, and seimei reopens what the user asks for. On niri, sway and Hyprland it also reads the clipboard and mako's notifications. On niri, KDE Plasma and GNOME it also runs the agent display, see [below](#the-agent-display-and-the-agent-browser).
 
@@ -415,6 +416,39 @@ Copy the MCP URL from T3 Code's Settings under Sharing & access, and issue a sco
 - `t3_read` reads recent messages or activity (with optional `include_diff`), `t3_diff` returns a compact diff stat and `ui_files_changed` review summary, `t3_send` sends or steers a follow-up, `t3_interrupt` stops a running turn, `t3_settle` settles or unsettles a finished thread, and `t3_pending` lists, reads or responds to pending user questions.
 
 Responding to a pending question with `t3_pending` asks the user with a card first. Thread content comes from agents and repositories and is marked untrusted.
+
+### Peers
+
+The peers plugin sends and receives HMAC-signed messages between two seimei servers for agent-to-agent coordination. Each peer uses a shared secret stored in a mode-600 file on both machines.
+
+Configure each peer under `[plugins.peers.<name>]` in `config.toml`:
+
+```toml
+[plugins]
+enabled = ["peers"]
+
+[plugins.peers]
+self_name = "alice"
+
+[plugins.peers.bob]
+url = "https://bob.example.com"
+secret_file = "~/.local/share/seimei/secrets/peer-bob"
+max_hops = 4
+timeout_secs = 15
+description = "Bob's seimei on the shared workstation"
+```
+
+- `url` is the peer's base URL without a trailing path.
+- `secret_file` holds the shared secret, trimmed on read and never logged or returned by `/api/config`.
+- `as_name` overrides `self_name` for one peer and sets the `<name>` segment in `POST /hooks/peers/<name>` on the remote server. When both are omitted, seimei posts to the peer's own table name.
+- `max_hops` caps exchanges per thread to stop ping-pong loops, defaulting to 4.
+- `timeout_secs` sets the outbound HTTP timeout, defaulting to 15 seconds.
+- `description` is a short note shown by the `peers` tool.
+
+Inbound requests arrive at `POST /hooks/peers/<name>` with a JSON body of at most 16 KiB holding `message`, `hop` and `thread_id`. seimei checks `X-Seimei-Peer-Timestamp` within 300 seconds and verifies `X-Seimei-Peer-Signature` (`sha256=<hex>` HMAC-SHA256 over `{timestamp}.{raw_body}`) in constant time. Replayed requests and non-increasing hops on a thread get HTTP 409, while requests past `max_hops` or the per-peer rate limit (20 per 60 seconds) get HTTP 429; accepted messages go to the audit log and wake the dispatcher framed with a per-message nonce as untrusted data.
+
+- `peer_send` sends a signed message on a new or existing `thread_id`, advancing the hop count and refusing locally past `max_hops`.
+- `peers` lists configured peers and recent inbound and outbound messages, persisted in `peers.json` in the state folder.
 
 ## External MCP servers
 

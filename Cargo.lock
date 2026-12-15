@@ -1929,6 +1929,7 @@ dependencies = [
  "seimei-plugin-homeassistant",
  "seimei-plugin-music",
  "seimei-plugin-pbs",
+ "seimei-plugin-peers",
  "seimei-plugin-proxmox",
  "seimei-plugin-queue",
  "seimei-plugin-t3code",
@@ -2042,6 +2043,22 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "seimei-plugin-peers"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "http",
+ "openssl",
+ "reqwest",
+ "seimei-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "url",
 ]
 
 [[package]]

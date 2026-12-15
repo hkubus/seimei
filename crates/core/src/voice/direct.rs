@@ -22,7 +22,7 @@ const TAIL: Duration = Duration::from_millis(300);
 /// Audio goes to the client this far ahead of what it plays, no more: a barge then has little to cut.
 const AHEAD: Duration = Duration::from_millis(500);
 /// Pieces of a reply rendered at once.
-const RENDERING: usize = 2;
+const RENDERING: usize = 3;
 /// The user's level is the quietest of this many of their last turns.
 const USER_TURNS: usize = 5;
 /// After the words before a call tool played on the client: its jitter buffer and the network still hold this much.

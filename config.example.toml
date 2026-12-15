@@ -73,6 +73,7 @@ enabled = []
 #   proxmox  the host's VMs and containers through Proxmox VE's API.
 #   pbs      the backups and their datastores through Proxmox Backup Server's API.
 #   uptimekuma  the monitors on the user's services through Uptime Kuma's metrics and socket.io API.
+#   peers    symmetric HMAC-signed messaging between seimei servers (`POST /hooks/peers/<name>`).
 
 # [plugins.desktop]
 # backend = "niri"     # niri, sway, hyprland, kde, gnome or x11 (any EWMH window manager); found from the session when left out
@@ -134,6 +135,16 @@ enabled = []
 # token_file = "~/.config/seimei/t3code-token"   # bearer token from `t3 auth session issue --scope orchestration:read --scope orchestration:operate`
 # ca_file = "~/.config/seimei/t3code-ca.pem"   # for a self-signed https: its certificate, or the CA that signed it
 # settled = false   # set true to include settled threads in the Sessions list
+
+# [plugins.peers]
+# self_name = "alice"         # default name used in remote /hooks/peers/<name> URLs (overridden per peer by as_name)
+# [plugins.peers.bob]
+# url = "https://bob.example.com"
+# secret_file = "~/.local/share/seimei/secrets/peer-bob"   # shared secret file (trimmed, never logged)
+# as_name = "alice"           # optional override for the remote peer name
+# max_hops = 4                # per-thread hop limit to stop ping-pong loops
+# timeout_secs = 15           # outbound HTTP timeout
+# description = "Bob's seimei on the shared workstation"
 
 # Anything else in enabled is an external MCP server, as Claude Code's mcpServers takes it (command/args/env, or url/headers), plus the prompt section it brings:
 # [plugins.mytool]
@@ -215,7 +226,7 @@ enabled = []
 # Direct mode (docs/voice-direct.md): the dispatcher answers. Uses [asr] google_key_file (or [asr] key_file on OpenRouter).
 # engine = "phonic"                 # "direct" for direct mode
 # native_audio = false              # send turn WAV straight to the dispatcher (zero ASR); automatic when no ASR key is set
-# end_native_ms = 650               # silence in ms that ends a turn in native-audio mode
+# end_native_ms = 1400              # silence in ms that ends a turn in native-audio mode
 # google_tts_model = "gemini-3.8-flash-lite-tts"   # direct Gemini TTS model ("gemini-3.8-flash-tts" for higher fidelity)
 # google_tts_voice = "Zephyr"                      # direct Gemini prebuilt or designed voice id (e.g. "voice_...")
 # google_tts_instructions = ""                     # optional style instructions (speechMetadata.style)
@@ -224,7 +235,7 @@ enabled = []
 # heygen_model = "heygen-voice-1-turbo"   # HeyGen speech model
 # heygen_key_file = "~/.config/heygen/api_key"
 # tts_fallback = true               # fall back to HeyGen or OpenRouter when the primary TTS fails
-# end_finished_ms = 400             # silence that ends a turn whose words sound finished
+# end_finished_ms = 1200            # silence that ends a turn whose words sound finished
 # end_trailing_ms = 2500            # silence that ends a turn that trails off ("and", "like", "um", a comma)
 # near_db = 15                      # speech this far under your own level is someone else's
 # floor_db = -60                    # the least level of your voice, in dBFS

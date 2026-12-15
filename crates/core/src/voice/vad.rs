@@ -358,6 +358,30 @@ mod tests {
         assert_eq!(got, ["start"]);
     }
 
+    /// A brief mid-sentence pause under the default end_finished_ms does not cut off a finished turn; silence past it does.
+    #[test]
+    fn a_mid_sentence_pause_does_not_prematurely_end_turn() {
+        let cfg = super::super::Config::from_toml(None);
+        assert!(cfg.end_finished_ms >= 1000, "end_finished_ms = {}", cfg.end_finished_ms);
+        assert!(cfg.end_native_ms >= 1200, "end_native_ms = {}", cfg.end_native_ms);
+        let mut c = Cutter::default();
+        let got = run(&mut c, &[(1000, 0.002), (800, 0.3), (400, 0.002)]);
+        assert!(got.contains(&"pause".to_string()) && !got.contains(&"end".to_string()), "{got:?}");
+        c.set_end(cfg.end_finished_ms);
+        // 500 ms more silence (~900 ms total) still holds the turn open, and speech resumes it.
+        let mid = run(&mut c, &[(500, 0.002), (500, 0.3)]);
+        assert!(!mid.contains(&"end".to_string()), "{mid:?}");
+        assert!(mid.contains(&"resume".to_string()), "{mid:?}");
+        assert!(c.in_turn());
+        // Silence past end_finished_ms ends the turn.
+        let tail = run(&mut c, &[(400, 0.002)]);
+        assert!(tail.contains(&"pause".to_string()) && !tail.contains(&"end".to_string()), "{tail:?}");
+        c.set_end(cfg.end_finished_ms);
+        let done = run(&mut c, &[(cfg.end_finished_ms, 0.002)]);
+        assert!(done.contains(&"end".to_string()), "{done:?}");
+        assert!(!c.in_turn());
+    }
+
     #[test]
     fn a_clause_keeps_its_preroll() {
         let mut c = Cutter::default();
