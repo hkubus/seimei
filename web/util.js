@@ -637,3 +637,108 @@ export function createArchiveView({ stateKey, backLabel, searchLabel = 'Search t
 
 vsave.append(svg(ICON.save, 20));
 $('viewer-close').append(svg(ICON.close, 20));
+
+// Scroll an overflow container reliably to its bottom, recovering if iOS momentum or smooth-scroll quirks stall it.
+const bottomScrollCancels = new WeakMap();
+
+export function cancelScrollToBottom(el) {
+  bottomScrollCancels.get(el)?.();
+}
+
+export function scrollToBottom(el, { smooth = true, onDone = null, onCancel = null } = {}) {
+  if (!el) return () => {};
+  bottomScrollCancels.get(el)?.();
+  const maxTop = () => Math.max(0, el.scrollHeight - el.clientHeight);
+  const atEnd = () => maxTop() - el.scrollTop <= 2;
+  const stopMomentum = () => {
+    const prev = el.style.overflowY;
+    el.style.overflowY = 'hidden';
+    void el.offsetHeight;
+    el.style.overflowY = prev;
+  };
+  const snap = () => {
+    stopMomentum();
+    el.scrollTop = maxTop();
+  };
+
+  let active = true;
+  let raf = 0;
+  let timer = 0;
+  const finish = (cancelled) => {
+    if (!active) return;
+    active = false;
+    if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+    clearTimeout(timer);
+    el.removeEventListener?.('touchstart', interrupt);
+    el.removeEventListener?.('wheel', interrupt);
+    el.removeEventListener?.('pointerdown', interrupt);
+    if (bottomScrollCancels.get(el) === cancel) bottomScrollCancels.delete(el);
+    if (cancelled) onCancel?.();
+    else onDone?.();
+  };
+  const cancel = () => finish(true);
+  const interrupt = () => cancel();
+  bottomScrollCancels.set(el, cancel);
+
+  el.addEventListener?.('touchstart', interrupt, { passive: true });
+  el.addEventListener?.('wheel', interrupt, { passive: true });
+  el.addEventListener?.('pointerdown', interrupt, { passive: true });
+
+  if (!smooth || reduced() || typeof el.scrollTo !== 'function' || typeof requestAnimationFrame !== 'function' || atEnd()) {
+    snap();
+    if (typeof requestAnimationFrame === 'function') {
+      raf = requestAnimationFrame(() => {
+        if (!active) return;
+        if (!atEnd()) snap();
+        finish(false);
+      });
+    } else {
+      finish(false);
+    }
+    return cancel;
+  }
+
+  const startTop = el.scrollTop;
+  // Clear iOS top rubber-band overscroll before starting smooth scroll so WebKit does not abort it.
+  if (startTop < 0) {
+    stopMomentum();
+    el.scrollTop = 0;
+  }
+  el.scrollTo({ top: maxTop(), behavior: 'smooth' });
+
+  let frames = 0;
+  let last = el.scrollTop;
+  let stalled = 0;
+  const check = () => {
+    if (!active) return;
+    if (atEnd()) {
+      el.scrollTop = maxTop();
+      return finish(false);
+    }
+    frames++;
+    const cur = el.scrollTop;
+    // Active upward momentum overrode smooth scroll: break momentum and snap straight to bottom.
+    if (cur < startTop - 1) {
+      snap();
+      return finish(false);
+    }
+    if (cur > last + 0.5) {
+      stalled = 0;
+      last = cur;
+    } else {
+      stalled++;
+      if (frames >= 3 && stalled >= 3) {
+        snap();
+        return finish(false);
+      }
+    }
+    raf = requestAnimationFrame(check);
+  };
+  raf = requestAnimationFrame(check);
+  timer = setTimeout(() => {
+    if (!active) return;
+    if (!atEnd()) snap();
+    finish(false);
+  }, 850);
+  return cancel;
+}

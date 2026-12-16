@@ -2546,8 +2546,13 @@ public struct BottomPinState: Equatable, Sendable {
         self.settleUntil = 0
     }
 
+    public func isSettling(at now: Double) -> Bool {
+        pinned && now < settleUntil
+    }
+
     public mutating func beginPin(now: Double, settleFor: Double = 0.9) {
         pinned = true
+        userInteracting = false
         if settleFor > 0 {
             settleUntil = max(settleUntil, now + settleFor)
         }
@@ -2558,11 +2563,14 @@ public struct BottomPinState: Equatable, Sendable {
         settleUntil = 0
     }
 
-    public mutating func setUserInteracting(_ active: Bool) {
+    public mutating func setUserInteracting(_ active: Bool, now: Double? = nil) {
         userInteracting = active
         if active {
             settleUntil = 0
         } else if hasGeometry {
+            if let now, pinned, now < settleUntil {
+                return
+            }
             pinned = lastDistance <= Self.reattachThreshold
         }
     }
@@ -2578,6 +2586,8 @@ public struct BottomPinState: Equatable, Sendable {
         now: Double
     ) -> Bool {
         let dist = max(0, distanceFromBottom)
+        let hadGeometry = hasGeometry
+        let prevDistance = lastDistance
         hasGeometry = true
         lastDistance = dist
         if userInteracting {
@@ -2595,8 +2605,13 @@ public struct BottomPinState: Equatable, Sendable {
             || abs(newViewportHeight - oldViewportHeight) > 1
         let settling = now < settleUntil
         if pinned {
-            if dist > Self.repinThreshold && (sizeChanged || settling) {
-                return true
+            if dist > Self.repinThreshold {
+                if sizeChanged {
+                    return true
+                }
+                if settling && (!hadGeometry || dist >= prevDistance - 1) {
+                    return true
+                }
             }
             if !sizeChanged && !settling && dist > Self.externalUnpinThreshold {
                 pinned = false

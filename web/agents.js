@@ -1,5 +1,5 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
-import { $, S, hooks, brand, el, svg, clock, dayLabel, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, view, snack, ask, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash } from './util.js';
+import { $, S, hooks, brand, el, svg, clock, dayLabel, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, view, snack, ask, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash, scrollToBottom, cancelScrollToBottom } from './util.js';
 import { Renderer, COPY, doing as doingPhrase, elapsed, unobserveClips } from './chat.js';
 import { unobserveCharts } from './chart.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
@@ -1065,8 +1065,12 @@ function openPageMsgMenu(msg) {
 // Like a chat: new events keep the reader at the bottom unless they scrolled up.
 const nearBottom = () => P.main.scrollHeight - P.main.scrollTop - P.main.clientHeight < 120;
 function stick(force = false) {
-  if (P && (force || P.pinned)) {
-    P.main.scrollTop = P.main.scrollHeight;
+  if (P && (force || (P.pinned && !P.jumping))) {
+    if (force) {
+      cancelScrollToBottom(P.main);
+      P.jumping = false;
+    }
+    P.main.scrollTop = Math.max(0, P.main.scrollHeight - P.main.clientHeight);
     if (force) {
       P.pinned = true;
       syncPageJump();
@@ -1606,9 +1610,25 @@ function build(kind, id, row) {
   jumpBtn.append(svg('M12 5v14M6 13l6 6 6-6', 20), el('span', null, 'Latest'), el('b'));
   jumpBtn.addEventListener('click', () => {
     if (!P) return;
-    P.main.scrollTo({ top: P.main.scrollHeight, behavior: 'smooth' });
-    P.pinned = true;
+    const p = P;
+    p.jumping = true;
+    p.pinned = true;
     syncPageJump();
+    scrollToBottom(p.main, {
+      smooth: true,
+      onDone: () => {
+        if (P !== p) return;
+        p.jumping = false;
+        p.pinned = true;
+        syncPageJump();
+      },
+      onCancel: () => {
+        if (P !== p) return;
+        p.jumping = false;
+        p.pinned = nearBottom();
+        syncPageJump();
+      },
+    });
   });
 
   const noteEl = el('p', 'snote');
@@ -1653,13 +1673,14 @@ function build(kind, id, row) {
   sp.replaceChildren(bar, banner, diffbar, main, jumpBtn, foot);
 
   if (P) {
+    cancelScrollToBottom(P.main);
     savePageDraft(true);
     clearStopping(P);
     P.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   }
   P?.grow?.disconnect();
   P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, diffbar, diffKey: '', badge, quote, main, thread, older, jump: jumpBtn, foot, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
-    files: [], next: null, ask: null, askKey: undefined, pinned: true, missed: 0, renderer: new Renderer(thread), byId: new Map(), raw: [], last: 0, firstId: 0, loadedEarlier: false, loadingOlder: false, pending: [],
+    files: [], next: null, ask: null, askKey: undefined, pinned: true, jumping: false, missed: 0, renderer: new Renderer(thread), byId: new Map(), raw: [], last: 0, firstId: 0, loadedEarlier: false, loadingOlder: false, pending: [],
     stopping: false, stopTimer: 0, draftTimer: 0 };
 
   restorePageDraft();
@@ -1712,7 +1733,11 @@ function build(kind, id, row) {
   let lastTop = 0;
   main.addEventListener('scroll', () => {
     if (P) {
-      P.pinned = nearBottom() || (P.pinned && main.scrollTop >= lastTop);
+      if (P.jumping) {
+        if (nearBottom()) P.pinned = true;
+      } else {
+        P.pinned = nearBottom() || (P.pinned && main.scrollTop >= lastTop);
+      }
       syncPageJump();
     }
     lastTop = main.scrollTop;
@@ -1898,6 +1923,7 @@ export function closePage() {
   clearTimeout(seenTimer);
   closeSheet(true);
   if (P) {
+    cancelScrollToBottom(P.main);
     savePageDraft(true);
     clearStopping(P);
     P.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));

@@ -2,7 +2,7 @@
 import { md, mdBlocks } from './md.js';
 import { drawCharts, unobserveCharts } from './chart.js';
 import { drawMaths } from './tex.js';
-import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash } from './util.js';
+import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash, scrollToBottom, cancelScrollToBottom } from './util.js';
 import { openWorker, openThread, openDraft } from './agents.js';
 import { THR } from './threads.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
@@ -24,9 +24,13 @@ const streams = new Map();
 export const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 120;
 // Whether the reader sits at the bottom; content that grows later (pictures loading) keeps them there.
 let pinned = true;
+let jumping = false;
 export const toBottom = () => {
   if (S.lane === 'k') return;
-  log.scrollTop = log.scrollHeight;
+  cancelScrollToBottom(log);
+  jumping = false;
+  log.scrollTop = Math.max(0, log.scrollHeight - log.clientHeight);
+  lastTop = log.scrollTop;
   pinned = true;
   jumpState();
 };
@@ -40,6 +44,12 @@ log.addEventListener('scroll', () => {
     return;
   }
   const sh = log.scrollHeight, st = log.scrollTop, ch = log.clientHeight;
+  if (jumping) {
+    lastTop = st;
+    if (sh - st - ch < 120) pinned = true;
+    jumpState(sh, st, ch);
+    return;
+  }
   pinned = (sh - st - ch < 120) || (pinned && st >= lastTop);
   lastTop = st;
   jumpState(sh, st, ch);
@@ -55,7 +65,8 @@ jump.append(svg('M12 5v14M6 13l6 6 6-6', 20), el('span', null, 'Latest'), el('b'
 document.body.append(jump);
 function positionJump() {
   const c = document.getElementById('composer')?.getBoundingClientRect();
-  if (c?.height) jump.style.bottom = `${Math.round(innerHeight - c.top + 28)}px`;
+  const vh = document.documentElement?.clientHeight || innerHeight;
+  if (c?.height) jump.style.bottom = `${Math.max(16, Math.round(vh - c.top + 28))}px`;
 }
 function jumpState(sh, st, ch) {
   if (pinned) {
@@ -82,20 +93,45 @@ function jumpState(sh, st, ch) {
   jump.setAttribute('aria-label', missed ? `Jump to latest, ${missed} new` : 'Jump to latest');
   if (revealed) positionJump();
 }
-jump.addEventListener('click', () => {
+function jumpToLatest() {
+  if (S.lane === 'k') return;
   const view = log.getBoundingClientRect();
-  const open = [...(S.lane === 't' ? traj : thread).querySelectorAll('.wcard.approval:not(.settled), .wcard.asking')].pop();
-  if (open && open.getBoundingClientRect().bottom < view.top) {
-    open.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    return;
+  const cards = [...(S.lane === 't' ? traj : thread).querySelectorAll('.wcard.approval:not(.settled), .wcard.asking')];
+  for (let i = cards.length - 1; i >= 0; i--) {
+    const r = cards[i].getBoundingClientRect();
+    if (r.height > 0 && r.bottom < view.top) {
+      cards[i].scrollIntoView({ block: 'center', behavior: reduced() ? 'auto' : 'smooth' });
+      return;
+    }
   }
-  log.scrollTo({ top: log.scrollHeight, behavior: 'smooth' });
-});
-addEventListener('resize', () => {
+  jumping = true;
+  pinned = true;
+  lastTop = log.scrollTop;
+  jumpState();
+  scrollToBottom(log, {
+    smooth: true,
+    onDone: () => {
+      jumping = false;
+      pinned = true;
+      lastTop = log.scrollTop;
+      jumpState();
+    },
+    onCancel: () => {
+      jumping = false;
+      pinned = nearBottom();
+      lastTop = log.scrollTop;
+      jumpState();
+    },
+  });
+}
+jump.addEventListener('click', jumpToLatest);
+const onViewportResize = () => {
   jumpState();
   if (!jump.hidden) positionJump();
   offscreenPing.position();
-});
+};
+addEventListener('resize', onViewportResize);
+globalThis.visualViewport?.addEventListener('resize', onViewportResize);
 
 // Subtle top pill for live edits and finished turns scrolled above the chat viewport.
 function flashPingTarget(node) {
@@ -141,7 +177,7 @@ const offscreenPing = createOffscreenPing({
 });
 hooks.syncPing = () => offscreenPing.refreshVisibility();
 // Pictures loading, fonts swapping in and card buttons all grow the thread after it is drawn.
-const grow = new ResizeObserver(() => { if (pinned && S.lane !== 'k') log.scrollTop = log.scrollHeight; });
+const grow = new ResizeObserver(() => { if (pinned && !jumping && S.lane !== 'k') log.scrollTop = log.scrollHeight; });
 grow.observe(thread);
 grow.observe(traj);
 

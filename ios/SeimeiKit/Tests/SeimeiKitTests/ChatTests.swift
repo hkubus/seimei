@@ -696,6 +696,64 @@ final class ChatTests: XCTestCase {
         )
     }
 
+    func testBottomPinStateLatestJumpWhileDeceleratingAndAnimatedProgress() {
+        var pin = BottomPinState(pinned: true)
+        // User flicks upward and ScrollView is still decelerating (userInteracting == true).
+        pin.setUserInteracting(true, now: 300.0)
+        XCTAssertFalse(
+            pin.updateGeometry(
+                oldContentHeight: 5000, newContentHeight: 5000,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 2400, loadingOlder: false, now: 300.1
+            )
+        )
+        XCTAssertFalse(pin.pinned)
+        XCTAssertTrue(pin.userInteracting)
+
+        // User taps Latest while deceleration is still active -> clears userInteracting and starts settle window.
+        pin.beginPin(now: 300.2, settleFor: 1.0)
+        XCTAssertTrue(pin.pinned)
+        XCTAssertFalse(pin.userInteracting)
+        XCTAssertTrue(pin.isSettling(at: 300.25))
+
+        // Trailing .decelerating -> .idle callback right after tap must not unpin during the settle window.
+        pin.setUserInteracting(false, now: 300.25)
+        XCTAssertTrue(pin.pinned)
+
+        // Smooth animation frames reducing distanceFromBottom do not trigger fighting repins.
+        XCTAssertFalse(
+            pin.updateGeometry(
+                oldContentHeight: 5000, newContentHeight: 5000,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 1600, loadingOlder: false, now: 300.3
+            )
+        )
+        XCTAssertTrue(pin.pinned)
+
+        // Stalled frame (no downward progress) during settle triggers repin recovery.
+        XCTAssertTrue(
+            pin.updateGeometry(
+                oldContentHeight: 5000, newContentHeight: 5000,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 1600, loadingOlder: false, now: 300.35
+            )
+        )
+
+        // New user touch mid-jump cancels settling immediately and hands control back.
+        pin.setUserInteracting(true, now: 300.4)
+        XCTAssertFalse(pin.isSettling(at: 300.4))
+        XCTAssertFalse(
+            pin.updateGeometry(
+                oldContentHeight: 5000, newContentHeight: 5000,
+                oldViewportHeight: 620, newViewportHeight: 620,
+                distanceFromBottom: 1200, loadingOlder: false, now: 300.45
+            )
+        )
+        XCTAssertFalse(pin.pinned)
+        pin.setUserInteracting(false, now: 300.5)
+        XCTAssertFalse(pin.pinned)
+    }
+
     func testBottomPinStateDistanceAccountsForContentInsets() {
         // Overflowing scroll view with top header (113pt) and bottom composer + safe area (95pt).
         let atBottom = BottomPinState.distanceFromBottom(

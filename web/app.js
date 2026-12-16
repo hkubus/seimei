@@ -1,5 +1,5 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
-import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, snack, say, getJSON, setHello } from './util.js';
+import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, snack, say, getJSON, setHello, scrollToBottom } from './util.js';
 import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, mainComposer, setCommands } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft, activePageComposer } from './agents.js';
 import { initAutofocus } from './autofocus.js';
@@ -89,7 +89,8 @@ for (const t of TABS) pages[t].addEventListener('scroll', liftSoon, { passive: t
 // Chat is home: other pages sit one step of history above it, so the phone's back button returns to the chat.
 function go(tab) {
   if (tab === S.tab) {
-    pages[tab].scrollTo({ top: tab === 'chat' ? pages[tab].scrollHeight : 0, behavior: 'smooth' });
+    if (tab === 'chat') scrollToBottom(pages[tab], { smooth: true });
+    else pages[tab].scrollTo({ top: 0, behavior: reduced() ? 'auto' : 'smooth' });
     return;
   }
   if (tab === 'chat') {

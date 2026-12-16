@@ -24,6 +24,7 @@ struct ChatView: View {
     @State private var pingState = OffscreenPingState()
     @State private var visibility = VisibleRowsTracker()
     @State private var settleTask: Task<Void, Never>?
+    @State private var bottomScrollRequest = BottomScrollRequest()
     @State private var lightboxFile: String?
     @State private var downloadShareURL: URL?
     @State private var composerHeight: CGFloat = 68
@@ -70,6 +71,7 @@ struct ChatView: View {
                         .padding(.trailing, 16)
                         .padding(.bottom, max(64, composerHeight + 12))
                         .transition(.scale(scale: 0.85).combined(with: .opacity))
+                        .zIndex(2)
                 }
             }
             .overlay(alignment: .top) {
@@ -116,30 +118,45 @@ struct ChatView: View {
         }
     }
 
-    private func pinToBottom(proxy: ScrollViewProxy, animated: Bool, settle: Bool) {
-        guard model.gotoItemKey == nil else { return }
-        pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: settle ? 0.9 : 0.25)
-        if !isPinned { isPinned = true }
-        settleTask?.cancel()
-        if animated {
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        if #available(iOS 18.0, *) {
+            bottomScrollRequest = BottomScrollRequest(id: bottomScrollRequest.id + 1, animated: animated)
+        } else if animated {
             withAnimation(Motion.spring) {
+                if let lastId = items.last?.id {
+                    proxy.scrollTo(lastId, anchor: .bottom)
+                }
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
         } else {
+            if let lastId = items.last?.id {
+                proxy.scrollTo(lastId, anchor: .bottom)
+            }
             proxy.scrollTo("bottom", anchor: .bottom)
         }
+    }
+
+    private func pinToBottom(proxy: ScrollViewProxy, animated: Bool, settle: Bool) {
+        guard model.gotoItemKey == nil else { return }
+        pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: settle ? 1.0 : 0.25)
+        if !isPinned { isPinned = true }
+        settleTask?.cancel()
+        scrollToBottom(proxy: proxy, animated: animated)
         guard settle else { return }
         settleTask = runBottomSettle(
             proxy: proxy,
+            delaysMs: animated ? [260, 480, 750] : [30, 90, 220, 450],
             isPinned: { pinTracker.state.pinned },
             isInteracting: { pinTracker.state.userInteracting },
             isLoadingOlder: { model.loadingOlder },
-            needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
+            needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold },
+            scrollToBottom: { scrollToBottom(proxy: proxy, animated: false) }
         )
     }
 
     private func latestButton(proxy: ScrollViewProxy) -> some View {
         Button {
+            model.gotoItemKey = nil
             pinToBottom(proxy: proxy, animated: true, settle: true)
         } label: {
             HStack(spacing: 5) {
@@ -291,6 +308,7 @@ struct ChatView: View {
             .padding(.top, 12)
         }
         .defaultScrollAnchor(.bottom)
+        .modifier(BottomScrollEdgeAdapter(request: bottomScrollRequest))
         .scrollDismissesKeyboard(.interactively)
         .background(t.surfaceLow)
         .trackBottomScroll(
@@ -306,7 +324,7 @@ struct ChatView: View {
                 guard pinTracker.state.pinned, !pinTracker.state.userInteracting, !model.loadingOlder, model.gotoItemKey == nil else {
                     return
                 }
-                proxy.scrollTo("bottom", anchor: .bottom)
+                scrollToBottom(proxy: proxy, animated: false)
             }
         )
         .onAppear {
@@ -2651,9 +2669,9 @@ final class BottomPinTracker {
         state.pinned = pinned
     }
 
-    func setUserInteracting(_ active: Bool, onPinnedChange: ((Bool) -> Void)? = nil) {
+    func setUserInteracting(_ active: Bool, now: Double? = nil, onPinnedChange: ((Bool) -> Void)? = nil) {
         let wasPinned = state.pinned
-        state.setUserInteracting(active)
+        state.setUserInteracting(active, now: now)
         if state.pinned != wasPinned { onPinnedChange?(state.pinned) }
     }
 
@@ -2688,21 +2706,65 @@ private struct ScrollBottomMetrics: Equatable {
     let distanceFromBottom: Double
 }
 
+private struct BottomScrollRequest: Equatable {
+    var id: Int = 0
+    var animated: Bool = false
+}
+
+private struct BottomScrollEdgeAdapter: ViewModifier {
+    let request: BottomScrollRequest
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.modifier(BottomScrollEdgeModifier(request: request))
+        } else {
+            content
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+private struct BottomScrollEdgeModifier: ViewModifier {
+    let request: BottomScrollRequest
+    @State private var position = ScrollPosition(edge: .bottom)
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($position)
+            .onChange(of: request.id) { _, _ in
+                if request.animated {
+                    withAnimation(Motion.spring) {
+                        position.scrollTo(edge: .bottom)
+                    }
+                } else {
+                    position.scrollTo(edge: .bottom)
+                }
+            }
+    }
+}
+
 @MainActor
 func runBottomSettle(
     proxy: ScrollViewProxy,
+    delaysMs: [UInt64] = [30, 90, 220, 450],
     isPinned: @escaping @MainActor () -> Bool,
     isInteracting: @escaping @MainActor () -> Bool,
     isLoadingOlder: @escaping @MainActor () -> Bool = { false },
-    needsTick: @escaping @MainActor () -> Bool
+    needsTick: @escaping @MainActor () -> Bool,
+    scrollToBottom: (@MainActor () -> Void)? = nil
 ) -> Task<Void, Never> {
     Task { @MainActor in
         // Re-anchor across initial LazyVStack measurement passes so tall markdown/image rows settle at the real bottom.
-        for delayMs in [30 as UInt64, 90, 220, 450] {
+        for delayMs in delaysMs {
             try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
             guard !Task.isCancelled, isPinned(), !isInteracting(), !isLoadingOlder() else { return }
             if needsTick() {
-                proxy.scrollTo("bottom", anchor: .bottom)
+                if let scrollToBottom {
+                    scrollToBottom()
+                } else {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
             }
         }
     }
@@ -2721,9 +2783,20 @@ extension View {
         if #available(iOS 18.0, *) {
             self
                 .onScrollPhaseChange { _, newPhase in
-                    let active = newPhase == .tracking || newPhase == .interacting || newPhase == .decelerating
-                    if active { onUserScrollStart() }
-                    tracker.setUserInteracting(active, onPinnedChange: onPinnedChange)
+                    let now = Date().timeIntervalSinceReferenceDate
+                    let touchActive = newPhase == .tracking || newPhase == .interacting
+                    if touchActive {
+                        onUserScrollStart()
+                        tracker.setUserInteracting(true, now: now, onPinnedChange: onPinnedChange)
+                    } else if newPhase == .decelerating {
+                        // Ignore trailing momentum during an explicit jump-to-bottom settle window.
+                        if !tracker.state.isSettling(at: now) {
+                            onUserScrollStart()
+                            tracker.setUserInteracting(true, now: now, onPinnedChange: onPinnedChange)
+                        }
+                    } else {
+                        tracker.setUserInteracting(false, now: now, onPinnedChange: onPinnedChange)
+                    }
                 }
                 .onScrollGeometryChange(for: ScrollBottomMetrics.self) { geo in
                     let contentHeight = Double(geo.contentSize.height).rounded()

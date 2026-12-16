@@ -344,6 +344,12 @@ export const enter = () => {};
 export const leave = () => ({ finished: Promise.resolve() });
 export const reduced = () => true;
 export const flash = () => false;
+export const scrollToBottom = (el, { onDone } = {}) => {
+  if (el) el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+  onDone?.();
+  return () => {};
+};
+export const cancelScrollToBottom = () => {};
 `;
 
 const noopStubs = {
@@ -661,6 +667,38 @@ function makePair(opts = {}) {
   check('live rollover: zero episode folds', 0, thread.querySelectorAll('.ep-group').length);
   check('live rollover: all messages stay continuous top-level', ['1100', '1101', '1102', '1104', '1105', '1106'], thread.children.filter((n) => n.classList.contains('msg') && Number(n.dataset.id) >= 1100).map((n) => String(n.dataset.id)));
   check('live rollover: trajectory received rollover notice', true, traj.children.some((n) => n.classList.contains('note') && n.textContent.includes('Started a fresh session.')));
+}
+
+// ---------- Latest jump button: hidden approval cards must not block scroll-to-bottom ----------
+{
+  const logEl = document.getElementById('log');
+  const thread = document.getElementById('thread');
+  const jumpBtn = document.body.children.find((n) => n.classList.contains('jump'));
+  check('jump button mounted in body', true, !!jumpBtn);
+
+  logEl.scrollHeight = 2400;
+  logEl.clientHeight = 600;
+  logEl.getBoundingClientRect = () => ({ top: 116, bottom: 716, height: 600 });
+
+  // Simulate user scrolling up away from bottom so jump button reveals.
+  logEl.scrollTop = 1800;
+  logEl.dispatchEvent({ type: 'scroll' });
+  logEl.scrollTop = 400;
+  logEl.dispatchEvent({ type: 'scroll' });
+  check('jump button visible after scrolling up', false, jumpBtn.hidden);
+
+  // A hidden (0-height) unsettled approval card reports bottom=0 < view.top=116 and must be skipped.
+  const ghostCard = makeNode('div', 'wcard approval');
+  ghostCard.getBoundingClientRect = () => ({ top: 0, bottom: 0, height: 0 });
+  let ghostScrolled = false;
+  ghostCard.scrollIntoView = () => { ghostScrolled = true; };
+  thread.append(ghostCard);
+
+  jumpBtn.dispatchEvent({ type: 'click' });
+  check('hidden card skipped by Latest click', false, ghostScrolled);
+  check('Latest click scrolls log to bottom', 1800, logEl.scrollTop);
+  check('Latest click hides jump button', true, jumpBtn.hidden);
+  ghostCard.remove();
 }
 
 if (fails.length) {
