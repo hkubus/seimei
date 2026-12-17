@@ -368,6 +368,11 @@ final class Model {
             }
         }
         pathMonitor.start(queue: DispatchQueue(label: "seimei.net", qos: .utility))
+        AudioClipPlayer.shared.onSessionRelease = { [weak self] in
+            guard let self, self.backgroundKeepAlive.isActive else { return false }
+            self.backgroundKeepAlive.restoreSessionAfterClip()
+            return true
+        }
     }
 
     private func updateNetworkAvailability(_ available: Bool, interfaceMask: UInt8) {
@@ -815,6 +820,7 @@ final class Model {
     func lock(clearLiveActivity: Bool = true) {
         clearSendGrace()
         consecutiveBehindSyncs = 0
+        AudioClipPlayer.shared.stop()
         backgroundKeepAlive.stop()
         stopBackgroundSync()
         endLiveActivityBgTask()
@@ -851,6 +857,7 @@ final class Model {
     private func forget(why: String?) {
         clearSendGrace()
         consecutiveBehindSyncs = 0
+        AudioClipPlayer.shared.stop(clearCache: true)
         backgroundKeepAlive.stop()
         stopBackgroundSync()
         endLiveActivityBgTask()
@@ -1443,6 +1450,24 @@ final class Model {
         let url = URL.temporaryDirectory.appendingPathComponent(safeName)
         try data.write(to: url, options: .atomic)
         return url
+    }
+
+    func cachedAudioURL(_ file: FileRef) async throws -> URL {
+        let dir = AudioClipPlayer.cacheDirectory
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let ext = file.audioExtension ?? "audio"
+        let safeId = file.id.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        let dest = dir.appendingPathComponent("\(safeId.isEmpty ? "clip" : safeId).\(ext)")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
+           let bytes = attrs[.size] as? NSNumber, bytes.int64Value > 0 {
+            return dest
+        }
+        let (data, http) = try await api.bytes("api/uploads/\(Api.escape(file.id))")
+        guard (200..<300).contains(http.statusCode) else {
+            throw http.statusCode == 401 ? ApiError.unauthorized : ApiError.status(http.statusCode, "HTTP \(http.statusCode)")
+        }
+        try data.write(to: dest, options: .atomic)
+        return dest
     }
 
     // MARK: - Navigation & Jumping

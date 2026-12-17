@@ -20,6 +20,32 @@ public struct FileRef: Equatable, Hashable, Sendable {
         }
         return "\(max(1, Int64((Double(size) / 1024.0).rounded()))) KB"
     }
+
+    public static let playableAudioExtensions: Set<String> = [
+        "flac", "mp3", "wav", "m4a", "aac", "ogg", "oga", "opus", "weba",
+    ]
+
+    public var audioExtension: String? {
+        guard let dot = name.lastIndex(of: "."), dot > name.startIndex else { return nil }
+        let ext = name[name.index(after: dot)...].lowercased()
+        return Self.playableAudioExtensions.contains(ext) ? ext : nil
+    }
+
+    public var isPlayableAudio: Bool {
+        audioExtension != nil
+    }
+
+    public static func formatAudioTime(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let total = Int(seconds)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%d:%02d", m, s)
+    }
 }
 
 /// A chip quoting another message; a tap jumps to it.

@@ -1221,13 +1221,286 @@ const KIND_LABEL = { pdf: 'PDF', archive: 'Zip', audio: 'Audio', video: 'Video',
 
 // The server deletes files after 30 days (uploads.rs KEEP_DAYS); older chips show as expired.
 const KEEP = 30 * 86400;
+const AUDIO_MIME = {
+  flac: 'audio/flac',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  opus: 'audio/opus',
+  weba: 'audio/webm',
+};
+let activeAudio = null;
 
-// A file as a download chip; the server always serves it as an attachment, never rendered.
+function audioExt(f) {
+  const name = typeof f?.name === 'string' ? f.name : '';
+  const dot = name.lastIndexOf('.');
+  if (dot > 0 && dot < name.length - 1) {
+    const ext = name.slice(dot + 1).toLowerCase();
+    if (AUDIO_MIME[ext]) return ext;
+  }
+  const m = typeof f?.mime === 'string' ? f.mime.toLowerCase() : '';
+  if (m.startsWith('audio/') && !m.includes('midi')) return 'audio';
+  return null;
+}
+
+function fmtAudioTime(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  const s = Math.floor(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${m}:${String(r).padStart(2, '0')}`;
+}
+
+function solidIcon(path, size = 18) {
+  const s = svg(path, size);
+  s.setAttribute('fill', 'currentColor');
+  s.setAttribute('stroke', 'none');
+  return s;
+}
+
+function claimAudio(audio) {
+  if (activeAudio && activeAudio !== audio) activeAudio.pause();
+  activeAudio = audio;
+}
+
+// Inline audio player card: streams with HTTP Range support, falls back to an authenticated blob URL if WebKit media fails.
+function audioChip(f, from, ext) {
+  const id = encodeURIComponent(f.id);
+  const name = f.name || f.id;
+  const streamUrl = `api/uploads/${id}`;
+  const dlUrl = `api/uploads/${id}?download=1`;
+
+  const card = el('div', 'achip');
+  const audio = document.createElement('audio');
+  audio.preload = 'none';
+  audio.setAttribute('playsinline', '');
+
+  const playBtn = el('button', 'achip-play sl');
+  playBtn.type = 'button';
+  const PLAY_PATH = 'M8 5.5v13l10.5-6.5z';
+  const PAUSE_PATH = 'M7 5h3.5v14H7zM13.5 5H17v14h-3.5z';
+  const setBtn = (state) => {
+    card.classList.toggle('playing', state === 'pause');
+    card.classList.toggle('loading', state === 'loading');
+    playBtn.setAttribute('aria-label', `${state === 'pause' ? 'Pause' : 'Play'} ${name}`);
+    playBtn.replaceChildren(solidIcon(state === 'pause' ? PAUSE_PATH : PLAY_PATH, 18));
+  };
+  setBtn('play');
+
+  const info = el('div', 'achip-info');
+  const meta = el('div', 'achip-meta');
+  if (ext !== 'audio') meta.append(el('span', 'art-pill', ext.toUpperCase()));
+  const detail = from ? `${from}, ${size(f.size || 0)}` : size(f.size || 0);
+  meta.append(el('small', null, detail));
+  info.append(el('b', null, name), meta);
+
+  const dl = el('a', 'achip-dl sl');
+  dl.href = dlUrl;
+  dl.download = name;
+  dl.setAttribute('aria-label', `Download ${name}`);
+  dl.title = 'Download';
+  dl.append(svg('M12 4v11M7 10.5l5 5 5-5M5 20h14', 18));
+
+  const top = el('div', 'achip-top');
+  top.append(playBtn, info, dl);
+
+  const seek = document.createElement('input');
+  seek.type = 'range';
+  seek.className = 'achip-seek';
+  seek.min = '0';
+  seek.max = '1000';
+  seek.step = '1';
+  seek.value = '0';
+  seek.setAttribute('aria-label', `Seek ${name}`);
+  seek.style.setProperty('--p', '0%');
+
+  const timeEl = el('span', 'achip-time', '0:00');
+  const ctrl = el('div', 'achip-ctrl');
+  ctrl.append(seek, timeEl);
+
+  const errEl = el('small', 'achip-err');
+  errEl.hidden = true;
+  const showErr = (msg) => {
+    errEl.textContent = msg;
+    errEl.hidden = !msg;
+  };
+
+  let loaded = false;
+  let triedBlob = false;
+  let loading = false;
+  let scrubbing = false;
+  let pendingSeekRatio = null;
+
+  const setProgress = (cur, dur) => {
+    const hasDur = Number.isFinite(dur) && dur > 0;
+    const pct = hasDur ? Math.max(0, Math.min(1, cur / dur)) : 0;
+    if (!scrubbing) seek.value = String(Math.round(pct * 1000));
+    seek.style.setProperty('--p', `${(pct * 100).toFixed(2)}%`);
+    timeEl.textContent = hasDur ? `${fmtAudioTime(cur)} / ${fmtAudioTime(dur)}` : fmtAudioTime(cur);
+  };
+
+  const loadViaBlob = async (autoplay) => {
+    if (triedBlob) return false;
+    triedBlob = true;
+    loading = true;
+    setBtn('loading');
+    showErr('');
+    try {
+      const res = await fetch(streamUrl, { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const raw = await res.blob();
+      const mimeType = AUDIO_MIME[ext] || raw.type || 'application/octet-stream';
+      const typed = raw.type === mimeType ? raw : new Blob([raw], { type: mimeType });
+      audio.src = URL.createObjectURL(typed);
+      loaded = true;
+      loading = false;
+      if (autoplay) {
+        claimAudio(audio);
+        try {
+          await audio.play();
+        } catch (err) {
+          setBtn('play');
+          if (err?.name !== 'NotAllowedError' && err?.name !== 'AbortError') {
+            showErr('Cannot play this format in this browser; tap download.');
+          }
+        }
+      } else {
+        setBtn('play');
+      }
+      return true;
+    } catch {
+      loading = false;
+      setBtn('play');
+      showErr('Could not load audio; tap download.');
+      return false;
+    }
+  };
+
+  playBtn.addEventListener('click', () => {
+    if (loading) return;
+    if (!audio.paused) {
+      audio.pause();
+      return;
+    }
+    showErr('');
+    claimAudio(audio);
+    if (!loaded) {
+      audio.src = streamUrl;
+      loaded = true;
+    }
+    if (audio.ended) audio.currentTime = 0;
+    setBtn('loading');
+    const p = audio.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(async (err) => {
+        if (err?.name === 'AbortError') return;
+        if (!triedBlob) {
+          await loadViaBlob(true);
+          return;
+        }
+        setBtn('play');
+        if (err?.name !== 'NotAllowedError') {
+          showErr('Cannot play this format in this browser; tap download.');
+        }
+      });
+    }
+  });
+
+  audio.addEventListener('play', () => {
+    claimAudio(audio);
+    setBtn('pause');
+  });
+  audio.addEventListener('playing', () => {
+    loading = false;
+    setBtn('pause');
+    showErr('');
+  });
+  audio.addEventListener('waiting', () => {
+    if (!audio.paused) setBtn('loading');
+  });
+  audio.addEventListener('pause', () => {
+    loading = false;
+    if (activeAudio === audio) activeAudio = null;
+    setBtn('play');
+  });
+  audio.addEventListener('ended', () => {
+    loading = false;
+    if (activeAudio === audio) activeAudio = null;
+    setBtn('play');
+    setProgress(audio.duration || 0, audio.duration);
+  });
+  const onMeta = () => {
+    if (pendingSeekRatio != null && Number.isFinite(audio.duration) && audio.duration > 0) {
+      audio.currentTime = pendingSeekRatio * audio.duration;
+      pendingSeekRatio = null;
+    }
+    setProgress(audio.currentTime, audio.duration);
+  };
+  audio.addEventListener('loadedmetadata', onMeta);
+  audio.addEventListener('durationchange', onMeta);
+  audio.addEventListener('timeupdate', () => {
+    if (!card.isConnected && !audio.paused) {
+      audio.pause();
+      return;
+    }
+    if (!scrubbing) setProgress(audio.currentTime, audio.duration);
+  });
+  audio.addEventListener('error', () => {
+    if (!loaded) return;
+    if (!triedBlob) {
+      loadViaBlob(!audio.paused || card.classList.contains('loading'));
+      return;
+    }
+    loading = false;
+    setBtn('play');
+    showErr('Cannot play this format in this browser; tap download.');
+  });
+
+  const endScrub = () => {
+    if (!scrubbing) return;
+    scrubbing = false;
+    const ratio = Number(seek.value) / 1000;
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      audio.currentTime = ratio * audio.duration;
+    } else {
+      pendingSeekRatio = ratio;
+      if (!loaded) {
+        audio.src = streamUrl;
+        loaded = true;
+        audio.load();
+      }
+    }
+  };
+  seek.addEventListener('pointerdown', () => { scrubbing = true; });
+  seek.addEventListener('touchstart', () => { scrubbing = true; }, { passive: true });
+  seek.addEventListener('input', () => {
+    scrubbing = true;
+    const ratio = Number(seek.value) / 1000;
+    seek.style.setProperty('--p', `${(ratio * 100).toFixed(2)}%`);
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      timeEl.textContent = `${fmtAudioTime(ratio * audio.duration)} / ${fmtAudioTime(audio.duration)}`;
+    }
+  });
+  seek.addEventListener('change', endScrub);
+  seek.addEventListener('pointerup', endScrub);
+  seek.addEventListener('pointercancel', () => { scrubbing = false; });
+
+  card.append(top, ctrl, errEl, audio);
+  return card;
+}
+
+// A file as a download chip, or an inline player card for supported audio formats.
 export function fileChip(f, t, from = null) {
   const expired = t && Date.now() / 1000 - t > KEEP;
+  const ext = !expired && f?.id ? audioExt(f) : null;
+  if (ext) return audioChip(f, from, ext);
   const a = el(expired ? 'div' : 'a', `fchip${expired ? ' expired' : ' sl'}`);
   if (!expired) {
-    a.href = `api/uploads/${f.id}`;
+    a.href = `api/uploads/${encodeURIComponent(f.id)}`;
     a.download = f.name;
   }
   const what = from ? `${from}, ${size(f.size)}` : `${size(f.size)} ${KIND_LABEL[f.kind] || 'File'}`;
@@ -3562,7 +3835,7 @@ function onTap(e) {
     return go;
   }
   const msg = e.target.closest('.msg');
-  if (!msg || e.target.closest('a, .turn-trace') || getSelection().toString()) return;
+  if (!msg || e.target.closest('a, .turn-trace, .achip') || getSelection().toString()) return;
   const t = msg.querySelector(':scope > .time');
   if (t) t.remove();
   else if (msg.dataset.t) msg.append(el('span', 'time', clock(+msg.dataset.t)));

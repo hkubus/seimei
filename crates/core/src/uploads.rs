@@ -1,6 +1,6 @@
 //! Files besides pictures, both ways: what the user attaches, and what the dispatcher hands over to download.
 //! Untrusted data.
-//! Each file sits alone in <state>/uploads/<id>/<safe name>, mode 600, outside anything that is run or imported, and is only ever served as a download (application/octet-stream, attachment).
+//! Each file sits alone in <state>/uploads/<id>/<safe name>, mode 600, outside anything that is run or imported; audio files may stream inline, and everything else is served only as a download (application/octet-stream, attachment).
 
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -40,7 +40,7 @@ pub fn kind(name: &str) -> &'static str {
         "zip" | "tar" | "gz" | "tgz" | "xz" | "zst" | "7z" | "rar" | "bz2" => "archive",
         "py" | "js" | "ts" | "kt" | "rs" | "c" | "cc" | "cpp" | "h" | "go" | "sh" | "json" | "toml" | "yaml"
         | "yml" | "xml" | "html" | "css" => "code",
-        "mp3" | "wav" | "ogg" | "oga" | "opus" | "flac" | "m4a" | "aac" | "mid" | "midi" => "audio",
+        "mp3" | "wav" | "ogg" | "oga" | "opus" | "flac" | "m4a" | "aac" | "weba" | "mid" | "midi" => "audio",
         "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "mpeg" | "mpg" => "video",
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "tif" | "tiff" | "ico" | "heic" | "avif" => "image",
         "txt" | "md" | "csv" | "tsv" | "log" | "rtf" | "ics" | "vcf" | "srt" | "vtt" => "text",

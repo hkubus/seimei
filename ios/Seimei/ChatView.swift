@@ -1399,8 +1399,14 @@ struct ChatRowView: View {
                         }
                     }
                     ForEach(files, id: \.id) { f in
-                        FileChipView(file: f, expired: expiredUpload(ts), onUser: true) {
-                            onDownloadFile?(f)
+                        if f.isPlayableAudio && !expiredUpload(ts) {
+                            AudioFilePlayerView(file: f, model: model, onUser: true) {
+                                onDownloadFile?(f)
+                            }
+                        } else {
+                            FileChipView(file: f, expired: expiredUpload(ts), onUser: true) {
+                                onDownloadFile?(f)
+                            }
                         }
                     }
                     if !text.isEmpty {
@@ -1990,8 +1996,14 @@ struct ChatRowView: View {
                 }
                 .buttonStyle(.plain)
             }
-            FileChipView(file: file, expired: expiredUpload(ts), onUser: false) {
-                onDownloadFile?(file)
+            if file.isPlayableAudio && !expiredUpload(ts) {
+                AudioFilePlayerView(file: file, model: model, onUser: false) {
+                    onDownloadFile?(file)
+                }
+            } else {
+                FileChipView(file: file, expired: expiredUpload(ts), onUser: false) {
+                    onDownloadFile?(file)
+                }
             }
             if !caption.isEmpty {
                 Text(caption).font(.caption).foregroundStyle(t.text3)

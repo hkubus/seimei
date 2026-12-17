@@ -657,7 +657,87 @@ async fn stream_file(path: &Path) -> Option<(Body, u64)> {
     Some((Body::from_stream(stream), size))
 }
 
+/// Streams `[start, start + len)` from disk in 32 KiB chunks for HTTP Range requests.
+async fn stream_file_range(path: &Path, start: u64, len: u64) -> Option<Body> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    if start > 0 {
+        file.seek(std::io::SeekFrom::Start(start)).await.ok()?;
+    }
+    let stream = tokio_util::io::ReaderStream::with_capacity(file.take(len), 32 * 1024);
+    Some(Body::from_stream(stream))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ByteRange {
+    /// No usable Range header: serve the full file.
+    Full,
+    /// Inclusive `[start, end]` byte span inside `0..size`.
+    Partial(u64, u64),
+    /// Syntactically valid `bytes=` range outside `0..size`.
+    Unsatisfiable,
+}
+
+/// Parses a single HTTP `Range: bytes=...` header per RFC 9110 section 14.1.2.
+fn parse_byte_range(raw: &str, size: u64) -> ByteRange {
+    let Some(spec) = raw.trim().strip_prefix("bytes=") else {
+        return ByteRange::Full;
+    };
+    let spec = spec.trim();
+    if spec.is_empty() || spec.contains(',') {
+        return ByteRange::Full;
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return ByteRange::Full;
+    };
+    let (start_s, end_s) = (start_s.trim(), end_s.trim());
+    if start_s.is_empty() {
+        let Ok(suffix) = end_s.parse::<u64>() else {
+            return ByteRange::Full;
+        };
+        if size == 0 || suffix == 0 {
+            return ByteRange::Unsatisfiable;
+        }
+        return ByteRange::Partial(size.saturating_sub(suffix), size - 1);
+    }
+    let Ok(start) = start_s.parse::<u64>() else {
+        return ByteRange::Full;
+    };
+    let end = if end_s.is_empty() {
+        if size == 0 || start >= size {
+            return ByteRange::Unsatisfiable;
+        }
+        size - 1
+    } else {
+        let Ok(e) = end_s.parse::<u64>() else {
+            return ByteRange::Full;
+        };
+        if size == 0 || start >= size || e < start {
+            return ByteRange::Unsatisfiable;
+        }
+        e.min(size - 1)
+    };
+    ByteRange::Partial(start, end)
+}
+
+fn audio_mime(name: &str) -> Option<&'static str> {
+    match name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "flac" => Some("audio/flac"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "m4a" => Some("audio/mp4"),
+        "aac" => Some("audio/aac"),
+        "ogg" | "oga" => Some("audio/ogg"),
+        "opus" => Some("audio/opus"),
+        "weba" => Some("audio/webm"),
+        _ => None,
+    }
+}
+
 fn mime(name: &str) -> &'static str {
+    if let Some(m) = audio_mime(name) {
+        return m;
+    }
     match name.rsplit('.').next().unwrap_or("") {
         "html" => "text/html",
         "css" => "text/css",
@@ -668,8 +748,8 @@ fn mime(name: &str) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "gif" => "image/gif",
         "woff2" => "font/woff2",
-        "wav" => "audio/wav",
         "txt" | "LICENSE" => "text/plain",
         _ => "application/octet-stream",
     }
@@ -2102,25 +2182,83 @@ async fn upload(State(app): Shared, Query(q): Query<HashMap<String, String>>, re
     }
 }
 
-async fn uploaded(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
+async fn uploaded(
+    State(app): Shared,
+    UrlPath(id): UrlPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
     let Some(path) = app.uploads.path(&id) else { return not_found().await };
-    let Some((body, size)) = stream_file(&path).await else { return not_found().await };
+    let Ok(meta) = tokio::fs::metadata(&path).await else { return not_found().await };
+    let size = meta.len();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let disp = format!(
-        "attachment; filename*=UTF-8''{}",
-        percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC)
-    );
-    // Always a download, never rendered: the file is untrusted.
-    (
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream")),
-            (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
-            (header::CONTENT_LENGTH, HeaderValue::from(size)),
-            (header::CONTENT_DISPOSITION, HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static("attachment"))),
-        ],
-        body,
-    )
-        .into_response()
+    let audio_ct = audio_mime(&name);
+    let want_dl = q.get("download").is_some_and(|d| !d.is_empty());
+    let encoded = percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC);
+    // Audio uploads stream inline unless ?download=1; all other uploads stay untrusted downloads.
+    let (ctype, disp_kind, cache) = match (audio_ct, want_dl) {
+        (Some(ct), false) => (ct, "inline", "private, max-age=3600"),
+        (Some(ct), true) => (ct, "attachment", "private, no-store"),
+        (None, _) => ("application/octet-stream", "attachment", "private, no-store"),
+    };
+    let disp = format!("{disp_kind}; filename*=UTF-8''{encoded}");
+    let disp_hv = HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static(disp_kind));
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map_or(ByteRange::Full, |r| parse_byte_range(r, size));
+
+    match range {
+        ByteRange::Unsatisfiable => {
+            let mut r = (StatusCode::RANGE_NOT_SATISFIABLE, Body::empty()).into_response();
+            let h = r.headers_mut();
+            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                h.insert(header::CONTENT_RANGE, hv);
+            }
+            r
+        }
+        ByteRange::Partial(start, end) => {
+            let len = end - start + 1;
+            let body = if method == Method::HEAD {
+                Body::empty()
+            } else {
+                let Some(b) = stream_file_range(&path, start, len).await else { return not_found().await };
+                b
+            };
+            let mut r = (StatusCode::PARTIAL_CONTENT, body).into_response();
+            let h = r.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")) {
+                h.insert(header::CONTENT_RANGE, hv);
+            }
+            h.insert(header::CONTENT_DISPOSITION, disp_hv);
+            r
+        }
+        ByteRange::Full => {
+            let body = if method == Method::HEAD {
+                Body::empty()
+            } else {
+                let Some((b, _)) = stream_file(&path).await else { return not_found().await };
+                b
+            };
+            (
+                [
+                    (header::CONTENT_TYPE, HeaderValue::from_static(ctype)),
+                    (header::CACHE_CONTROL, HeaderValue::from_static(cache)),
+                    (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+                    (header::CONTENT_LENGTH, HeaderValue::from(size)),
+                    (header::CONTENT_DISPOSITION, disp_hv),
+                ],
+                body,
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn usage_view(State(app): Shared) -> Response {
@@ -3469,6 +3607,183 @@ surface = "#fafbff"
         let (code, hdrs, _) = get_raw(port, "/api/hello", None).await;
         assert_eq!(code, 200);
         assert_eq!(hdrs.get("content-security-policy").map(String::as_str), Some(CSP));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn req_raw(
+        port: u16,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> (u16, HashMap<String, String>, Vec<u8>) {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
+        if let Some(t) = bearer {
+            req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+        }
+        for (k, v) in extra {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let body = if split + 4 <= raw.len() { raw[split + 4..].to_vec() } else { Vec::new() };
+        let mut lines = head.lines();
+        let code = lines.next().unwrap_or("").split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        (code, headers, body)
+    }
+
+    #[test]
+    fn byte_range_and_audio_mime_parsing() {
+        assert_eq!(audio_mime("mix.FLAC"), Some("audio/flac"));
+        assert_eq!(audio_mime("track.mp3"), Some("audio/mpeg"));
+        assert_eq!(audio_mime("voice.wav"), Some("audio/wav"));
+        assert_eq!(audio_mime("clip.m4a"), Some("audio/mp4"));
+        assert_eq!(audio_mime("stream.aac"), Some("audio/aac"));
+        assert_eq!(audio_mime("song.ogg"), Some("audio/ogg"));
+        assert_eq!(audio_mime("song.oga"), Some("audio/ogg"));
+        assert_eq!(audio_mime("note.opus"), Some("audio/opus"));
+        assert_eq!(audio_mime("page.html"), None);
+        assert_eq!(audio_mime("noext"), None);
+
+        assert_eq!(parse_byte_range("bytes=0-1", 100), ByteRange::Partial(0, 1));
+        assert_eq!(parse_byte_range("bytes=0-", 100), ByteRange::Partial(0, 99));
+        assert_eq!(parse_byte_range("bytes=50-999", 100), ByteRange::Partial(50, 99));
+        assert_eq!(parse_byte_range("bytes=-10", 100), ByteRange::Partial(90, 99));
+        assert_eq!(parse_byte_range("bytes=-500", 100), ByteRange::Partial(0, 99));
+        assert_eq!(parse_byte_range("bytes=100-", 100), ByteRange::Unsatisfiable);
+        assert_eq!(parse_byte_range("bytes=20-10", 100), ByteRange::Unsatisfiable);
+        assert_eq!(parse_byte_range("bytes=-0", 100), ByteRange::Unsatisfiable);
+        assert_eq!(parse_byte_range("bytes=0-0", 0), ByteRange::Unsatisfiable);
+        assert_eq!(parse_byte_range("bytes=0-1, 4-5", 100), ByteRange::Full);
+        assert_eq!(parse_byte_range("items=0-5", 100), ByteRange::Full);
+    }
+
+    #[tokio::test]
+    async fn uploaded_audio_supports_mime_types_ranges_and_safe_non_audio() {
+        let dir = std::env::temp_dir().join(format!("seimei-srv-audio-{}", seimei_core::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let auth = Arc::new(Auth::new(&dir, "http://localhost"));
+        let token = auth.new_session("password", "test", None);
+        let push = Push::new(
+            events.clone(),
+            Some(auth.clone()),
+            seimei_core::push::Fcm::new(dir.join("fcm.json")),
+            seimei_core::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            seimei_core::push::Apns::new(dir.join("apns")),
+        );
+        let plugins = Arc::new(Plugins::load_at(&Default::default(), &dir, "seimei", &[]));
+        let app = Arc::new(
+            App::new(Setup {
+                events,
+                auth: Some(auth),
+                origins: HashSet::from(["http://localhost".into()]),
+                web: None,
+                state: dir.clone(),
+                push,
+                dispatcher: dispatcher::Config::new(&Default::default(), "default", "test", false),
+                shikigami: "default".into(),
+                terminal: "sh".into(),
+                plugins,
+                asr: None,
+                voice: seimei_core::voice::Config::from_toml(None),
+                memory: seimei_core::memory::Config::default(),
+                theme: Default::default(),
+            })
+            .unwrap(),
+        );
+
+        let payload: Vec<u8> = (0u8..=25).collect();
+        let flac_id = app.uploads.save_bytes("render.flac", &payload).unwrap()["id"].as_str().unwrap().to_string();
+        let mp3_id = app.uploads.save_bytes("mix.mp3", &payload).unwrap()["id"].as_str().unwrap().to_string();
+        let html_id = app.uploads.save_bytes("evil.html", b"<script>alert(1)</script>").unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(app)).await;
+        });
+
+        // Unauthenticated requests are rejected with 401.
+        let (code, _, _) = req_raw(port, "GET", &format!("/api/uploads/{flac_id}"), None, &[]).await;
+        assert_eq!(code, 401);
+
+        // Full GET returns accurate audio MIME, inline disposition, and Accept-Ranges.
+        let (code, hdrs, body) = req_raw(port, "GET", &format!("/api/uploads/{flac_id}"), Some(&token), &[]).await;
+        assert_eq!(code, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("audio/flac"));
+        assert_eq!(hdrs.get("accept-ranges").map(String::as_str), Some("bytes"));
+        assert_eq!(hdrs.get("content-length").map(String::as_str), Some("26"));
+        assert!(hdrs.get("content-disposition").is_some_and(|v| v.starts_with("inline;")));
+        assert_eq!(body, payload);
+
+        // Safari-style probe Range: bytes=0-1 returns 206 Partial Content with exact 2-byte slice.
+        let (code, hdrs, body) =
+            req_raw(port, "GET", &format!("/api/uploads/{flac_id}"), Some(&token), &[("Range", "bytes=0-1")]).await;
+        assert_eq!(code, 206);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("audio/flac"));
+        assert_eq!(hdrs.get("accept-ranges").map(String::as_str), Some("bytes"));
+        assert_eq!(hdrs.get("content-range").map(String::as_str), Some("bytes 0-1/26"));
+        assert_eq!(hdrs.get("content-length").map(String::as_str), Some("2"));
+        assert_eq!(body, &payload[0..2]);
+
+        // Open-ended range and suffix range return accurate partial slices.
+        let (code, hdrs, body) =
+            req_raw(port, "GET", &format!("/api/uploads/{mp3_id}"), Some(&token), &[("Range", "bytes=20-")]).await;
+        assert_eq!(code, 206);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("audio/mpeg"));
+        assert_eq!(hdrs.get("content-range").map(String::as_str), Some("bytes 20-25/26"));
+        assert_eq!(body, &payload[20..]);
+
+        let (code, hdrs, body) =
+            req_raw(port, "GET", &format!("/api/uploads/{mp3_id}"), Some(&token), &[("Range", "bytes=-4")]).await;
+        assert_eq!(code, 206);
+        assert_eq!(hdrs.get("content-range").map(String::as_str), Some("bytes 22-25/26"));
+        assert_eq!(body, &payload[22..]);
+
+        // Unsatisfiable range returns 416 with total length.
+        let (code, hdrs, body) =
+            req_raw(port, "GET", &format!("/api/uploads/{flac_id}"), Some(&token), &[("Range", "bytes=999-")]).await;
+        assert_eq!(code, 416);
+        assert_eq!(hdrs.get("content-range").map(String::as_str), Some("bytes */26"));
+        assert!(body.is_empty());
+
+        // HEAD returns headers and content-length with an empty body.
+        let (code, hdrs, body) = req_raw(port, "HEAD", &format!("/api/uploads/{flac_id}"), Some(&token), &[]).await;
+        assert_eq!(code, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("audio/flac"));
+        assert_eq!(hdrs.get("content-length").map(String::as_str), Some("26"));
+        assert!(body.is_empty());
+
+        // ?download=1 forces attachment disposition while preserving audio MIME.
+        let (code, hdrs, _) =
+            req_raw(port, "GET", &format!("/api/uploads/{flac_id}?download=1"), Some(&token), &[]).await;
+        assert_eq!(code, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("audio/flac"));
+        assert!(hdrs.get("content-disposition").is_some_and(|v| v.starts_with("attachment;")));
+
+        // Untrusted non-audio uploads remain application/octet-stream attachments.
+        let (code, hdrs, _) = req_raw(port, "GET", &format!("/api/uploads/{html_id}"), Some(&token), &[]).await;
+        assert_eq!(code, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("application/octet-stream"));
+        assert!(hdrs.get("content-disposition").is_some_and(|v| v.starts_with("attachment;")));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

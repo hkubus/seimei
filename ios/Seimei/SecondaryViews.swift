@@ -867,15 +867,20 @@ struct FilesView: View {
                         }
 
                         ForEach(files) { item in
-                            VStack(alignment: .leading, spacing: 2) {
-                                FileChipView(file: item.fileRef, expired: expiredUpload(item.t)) {
-                                    Task {
-                                        if let url = try? await model.downloadUpload(item.fileRef) {
-                                            shareURL = url
-                                        } else {
-                                            model.showToast("Couldn't download \(item.name)")
-                                        }
+                            let dlAction: () -> Void = {
+                                _ = Task {
+                                    if let url = try? await model.downloadUpload(item.fileRef) {
+                                        shareURL = url
+                                    } else {
+                                        model.showToast("Couldn't download \(item.name)")
                                     }
+                                }
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                if item.fileRef.isPlayableAudio && !expiredUpload(item.t) {
+                                    AudioFilePlayerView(file: item.fileRef, model: model, onUser: false, onDownload: dlAction)
+                                } else {
+                                    FileChipView(file: item.fileRef, expired: expiredUpload(item.t), onTap: dlAction)
                                 }
                                 if !item.from.isEmpty {
                                     Text(item.from)

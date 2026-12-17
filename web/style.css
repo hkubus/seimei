@@ -504,6 +504,42 @@ body:not([data-tab="chat"]) .callbar { background: var(--container); border-radi
 .fchip small { font-size: 12px; color: var(--text-3); }
 .fchip > svg { flex: none; color: var(--text-3); }
 .fchip.expired { opacity: .6; }
+.achip {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0; width: min(100%, 360px); padding: 10px 12px; border-radius: 16px;
+  background: var(--container-high); color: var(--text);
+}
+.achip-top { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.achip-play {
+  flex: none; width: 40px; height: 40px; padding: 0; border: 0; border-radius: var(--shape-full); display: grid; place-items: center;
+  background: var(--primary); color: var(--on-primary); transition: opacity var(--effects-fast-ms) var(--effects-fast);
+}
+.achip.loading .achip-play { opacity: .65; }
+.achip-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.achip-info b { font-weight: 500; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.achip-meta { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.achip-meta small { font-size: 12px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.achip-dl {
+  position: relative; overflow: visible; flex: none; width: 36px; height: 36px; border-radius: var(--shape-full); display: grid; place-items: center;
+  color: var(--text-3); text-decoration: none;
+}
+.achip-dl::before { content: ""; position: absolute; inset: -4px; }
+.achip-ctrl { display: flex; align-items: center; gap: 10px; }
+.achip-seek {
+  flex: 1; min-width: 0; height: 28px; margin: 0; padding: 0; background: transparent; appearance: none; -webkit-appearance: none; cursor: pointer;
+  touch-action: pan-y;
+}
+.achip-seek::-webkit-slider-runnable-track {
+  height: 4px; border-radius: var(--shape-full);
+  background: linear-gradient(to right, var(--primary) var(--p, 0%), var(--container-highest) var(--p, 0%));
+}
+.achip-seek::-webkit-slider-thumb {
+  -webkit-appearance: none; width: 14px; height: 14px; margin-top: -5px; border: 0; border-radius: var(--shape-full); background: var(--primary);
+}
+.achip-seek::-moz-range-track { height: 4px; border-radius: var(--shape-full); background: var(--container-highest); }
+.achip-seek::-moz-range-progress { height: 4px; border-radius: var(--shape-full); background: var(--primary); }
+.achip-seek::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radius: var(--shape-full); background: var(--primary); }
+.achip-time { flex: none; font: 400 11px/16px var(--mono); font-variant-numeric: tabular-nums; color: var(--text-3); }
+.achip-err { font-size: 12px; color: var(--error); }
 .acard {
   display: flex; align-items: center; gap: 12px; min-width: 0; width: min(100%, 360px); padding: 10px 12px 10px 10px; border-radius: 16px;
   background: var(--container-high); color: var(--text); cursor: pointer;
@@ -540,6 +576,17 @@ body:not([data-tab="chat"]) .callbar { background: var(--container); border-radi
 .msg.user .files { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
 .msg.user .fchip { background: color-mix(in srgb, var(--on-primary-container) 10%, transparent); color: var(--on-primary-container); }
 .msg.user .fchip small, .msg.user .fchip > svg { color: inherit; opacity: .75; }
+.msg.user .achip { width: min(100%, 300px); background: color-mix(in srgb, var(--on-primary-container) 12%, transparent); color: var(--on-primary-container); }
+.msg.user .achip-play { background: var(--on-primary-container); color: var(--primary-container); }
+.msg.user .achip-meta small, .msg.user .achip-dl, .msg.user .achip-time { color: inherit; opacity: .78; }
+.msg.user .achip .art-pill { background: color-mix(in srgb, var(--on-primary-container) 18%, transparent); color: var(--on-primary-container); }
+.msg.user .achip-seek::-webkit-slider-runnable-track {
+  background: linear-gradient(to right, var(--on-primary-container) var(--p, 0%), color-mix(in srgb, var(--on-primary-container) 28%, transparent) var(--p, 0%));
+}
+.msg.user .achip-seek::-webkit-slider-thumb { background: var(--on-primary-container); }
+.msg.user .achip-seek::-moz-range-track { background: color-mix(in srgb, var(--on-primary-container) 28%, transparent); }
+.msg.user .achip-seek::-moz-range-progress { background: var(--on-primary-container); }
+.msg.user .achip-seek::-moz-range-thumb { background: var(--on-primary-container); }
 .att.file { width: auto; max-width: 180px; display: flex; align-items: center; gap: 8px; padding: 0 30px 0 12px; color: var(--text-2); }
 .att.file .fname { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .att.busy { opacity: .55; }
@@ -1719,12 +1766,12 @@ body:not([data-tab="chat"]) .jump, body[data-lane="k"] .jump, body.spage-open .j
 .fgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
 .fgrid img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: var(--shape-md); display: block; cursor: pointer; background: var(--container); }
 .flist { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; }
-.flist .fchip {
-  max-width: none; min-height: 56px; padding: 10px 16px 10px 12px; border-radius: var(--shape-xs); background: var(--container);
+.flist .fchip, .flist .achip {
+  width: 100%; max-width: none; min-height: 56px; padding: 10px 16px 10px 12px; border-radius: var(--shape-xs); background: var(--container);
 }
 .agroup.done .agent { background: color-mix(in srgb, var(--container) 55%, var(--surface-low)); }
-.flist .fchip:first-child { border-top-left-radius: var(--shape-lg-inc); border-top-right-radius: var(--shape-lg-inc); }
-.flist .fchip:last-child { border-bottom-left-radius: var(--shape-lg-inc); border-bottom-right-radius: var(--shape-lg-inc); }
+.flist .fchip:first-child, .flist .achip:first-child { border-top-left-radius: var(--shape-lg-inc); border-top-right-radius: var(--shape-lg-inc); }
+.flist .fchip:last-child, .flist .achip:last-child { border-bottom-left-radius: var(--shape-lg-inc); border-bottom-right-radius: var(--shape-lg-inc); }
 #watches .agroup:first-child { margin-top: 8px; }
 .offerbtn { align-self: flex-start; display: inline-flex; align-items: center; gap: 8px; }
 .seg { display: flex; gap: 2px; flex: none; }

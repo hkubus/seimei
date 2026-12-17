@@ -1205,4 +1205,26 @@ final class ChatTests: XCTestCase {
         }
         XCTAssertEqual(detailNotes, ["Turn failed: boom"])
     }
+
+    func testFileRefAudioHelpers() {
+        for (name, ext) in [
+            ("render.flac", "flac"), ("mix.MP3", "mp3"), ("voice.wav", "wav"),
+            ("clip.m4a", "m4a"), ("stream.aac", "aac"), ("song.ogg", "ogg"),
+            ("track.opus", "opus"), ("note.weba", "weba"),
+        ] {
+            let f = FileRef(id: "abc", name: name, size: 1234, kind: "audio")
+            XCTAssertTrue(f.isPlayableAudio, "expected playable audio for \(name)")
+            XCTAssertEqual(f.audioExtension, ext)
+        }
+        for name in ["song.mid", "notes.txt", "archive.zip", ".flac", "noext"] {
+            let f = FileRef(id: "abc", name: name, size: 1234, kind: "file")
+            XCTAssertFalse(f.isPlayableAudio, "expected non-audio for \(name)")
+            XCTAssertNil(f.audioExtension)
+        }
+        XCTAssertEqual(FileRef.formatAudioTime(0), "0:00")
+        XCTAssertEqual(FileRef.formatAudioTime(65.9), "1:05")
+        XCTAssertEqual(FileRef.formatAudioTime(3661), "1:01:01")
+        XCTAssertEqual(FileRef.formatAudioTime(-5), "0:00")
+        XCTAssertEqual(FileRef.formatAudioTime(.nan), "0:00")
+    }
 }

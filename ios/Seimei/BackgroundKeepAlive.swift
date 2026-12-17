@@ -91,14 +91,30 @@ final class BackgroundKeepAlive {
         player = nil
         let wasActive = isActive
         isActive = false
-        if wasActive {
+        if wasActive && !AudioClipPlayer.shared.isPlaying {
             // Mix-with-others never interrupts other apps, so avoid notifying them to resume on deactivation.
             try? AVAudioSession.sharedInstance().setActive(false)
         }
     }
 
+    /// Restores silent mixed playback after an inline audio clip pauses or finishes.
+    func restoreSessionAfterClip() {
+        guard isActive else { return }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            ensurePlaying()
+        } catch {
+            // Keep isActive true so interruption-end or the next sync tick can recover.
+        }
+    }
+
     private func configureAndActivateSession(_ session: AVAudioSession) throws {
-        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        // Keep an active inline audio clip's non-mixing playback session intact while it plays.
+        if !AudioClipPlayer.shared.isPlaying {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
         try session.setActive(true)
     }
 
