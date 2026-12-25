@@ -14,6 +14,7 @@ import './local.js';
 import './voice.js';
 import { sheetOpen, closeSheet, sheetPop } from './sheet.js';
 import { artifactOpen, closeArtifact } from './artifact.js';
+import { tableModalOpen, closeTableModal } from './table-ui.js';
 import { init as initTheme, phone as phoneTheme, applyServerTheme } from './theme.js';
 import { initLoader } from './loader.js';
 
@@ -158,7 +159,8 @@ function openFromHash(hash) {
 window.addEventListener('popstate', () => {
   const run = afterPop;
   afterPop = null;
-  if (viewing()) closeView(true);
+  if (tableModalOpen()) closeTableModal(true);
+  else if (viewing()) closeView(true);
   else if (artifactOpen()) closeArtifact(true);
   else if (sheetPop()) {}
   else if (sheetOpen()) closeSheet(true);
@@ -182,7 +184,8 @@ window.addEventListener('popstate', () => {
 // Single Escape dispatcher in z-order so stacked overlays close one layer at a time.
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  if (viewing()) closeView();
+  if (tableModalOpen()) closeTableModal();
+  else if (viewing()) closeView();
   else if (artifactOpen()) closeArtifact();
   else if (sheetOpen()) closeSheet();
   else if (drawerOpen()) closeDrawer();
@@ -194,7 +197,7 @@ document.addEventListener('keydown', (e) => {
 
 // Unfocused printable typing and paste go straight into whichever composer is on screen.
 initAutofocus({
-  hasOverlay: () => viewing() || sheetOpen() || !$('sheet-wrap').hidden || drawerOpen()
+  hasOverlay: () => tableModalOpen() || viewing() || sheetOpen() || !$('sheet-wrap').hidden || drawerOpen()
     || [...document.querySelectorAll('[aria-modal="true"]')].some((n) => !n.closest('[hidden]')),
   activeComposer: () => {
     if (pageOpen()) return activePageComposer();

@@ -1,6 +1,7 @@
 // Charts in replies: a ```chart block holding JSON, drawn as SVG at the width it gets, in the theme's chart colors.
 // The app checks the same rules (android/shared/.../Chart.kt): a block that breaks them stays a code block, with the reason under it.
 import { el } from './util.js';
+import { createCardTools, enhanceTables } from './table-ui.js';
 
 const KINDS = ['line', 'bar', 'scatter', 'range', 'matrix', 'timeline', 'meter', 'calendar', 'treemap', 'compare'];
 // Past three series the colors stop telling apart for color-blind readers.
@@ -404,6 +405,14 @@ export function drawCharts(root) {
     specs.set(box, { spec, w: 0 });
     sizes.observe(box);
   }
+  enhanceTables(root);
+}
+
+function chartHeader(box, title) {
+  const head = el('div', 'chart-head');
+  if (title) head.append(el('div', 'chart-title', title));
+  head.append(createCardTools(box));
+  return head;
 }
 
 function draw(box, spec, width) {
@@ -419,7 +428,7 @@ const legendOf = (names, shape) => (names.length > 1 ? names.map((name, i) => ({
 // The parts every plot has: the title, its legend, the plot with its readout, and the values as a table for screen readers.
 function frame(box, s, legend, height, width, table) {
   box.replaceChildren();
-  if (s.title) box.append(el('div', 'chart-title', s.title));
+  box.append(chartHeader(box, s.title));
   if (legend.length) {
     const lg = el('div', 'chart-legend');
     for (const { name, mark } of legend) {
@@ -848,7 +857,7 @@ function scatter(box, s, width) {
 // How full things are: a bar per row, in the warning color from its warn value on.
 function meter(box, s) {
   box.replaceChildren();
-  if (s.title) box.append(el('div', 'chart-title', s.title));
+  box.append(chartHeader(box, s.title));
   const list = el('div', 'chart-meters');
   for (const r of s.rows) {
     const over = r.value > r.max || (r.warn != null && r.value >= r.warn);
@@ -974,7 +983,8 @@ function tableOf(head, rows) {
 
 function matrix(box, s) {
   box.replaceChildren();
-  if (s.title) box.append(el('div', 'chart-title', s.title));
+  box.classList.add('chart-table');
+  box.append(chartHeader(box, s.title));
   const ends = s.columns.map((_, ci) => {
     const vs = s.values.map((r) => r[ci]).filter(isNum);
     return [Math.min(...vs), Math.max(...vs)];
@@ -1005,7 +1015,8 @@ function matrix(box, s) {
 
 function compare(box, s) {
   box.replaceChildren();
-  if (s.title) box.append(el('div', 'chart-title', s.title));
+  box.classList.add('chart-table');
+  box.append(chartHeader(box, s.title));
   const rows = s.rows.map((r) => {
     // A row that's the same for each says nothing about which to pick.
     const known = r.values.filter((v) => v !== null);
