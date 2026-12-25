@@ -260,6 +260,10 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 }
 .tbl-close-btn::before { inset: -4px; }
 .tbl-copy-btn:active, .tbl-close-btn:active { border-radius: var(--shape-md); scale: .94; }
+/* Hover reuses .sl::after (8% currentColor); raise focus ring above siblings in 2px-gap groups. */
+:is(.card-tool-btn, .tbl-zoom-btn, .tbl-zoom-lbl, .tbl-copy-btn, .tbl-close-btn):focus-visible { z-index: 1; }
+:is(.card-tool-btn, .tbl-zoom-btn, .tbl-zoom-lbl, .tbl-copy-btn, .tbl-close-btn):focus-visible::after { opacity: .10; }
+:is(.card-tool-btn, .tbl-zoom-btn, .tbl-zoom-lbl, .tbl-copy-btn, .tbl-close-btn):active::after { opacity: .14; }
 .tbl-stage {
   flex: 1; min-height: 0; overflow: auto; -webkit-overflow-scrolling: touch; padding: 16px;
   background: var(--surface); scrollbar-width: thin; scrollbar-color: var(--container-highest) transparent;
