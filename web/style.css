@@ -189,48 +189,77 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .msg.assistant table { border-collapse: collapse; font-size: 14px; line-height: 20px; width: 100%; min-width: 100%; }
 .msg.assistant .table th, .msg.assistant .table td { padding: 8px 12px; text-align: left; vertical-align: top; overflow-wrap: normal; word-break: normal; }
 .msg.assistant th { font-weight: 600; color: var(--text-2); white-space: nowrap; }
+.msg.assistant .table thead th, .tbl-modal-content .table thead th { background: color-mix(in srgb, var(--primary) 10%, transparent); color: var(--on-primary-container); }
 .msg.assistant td { min-width: 7ch; }
 .msg.assistant .table td code { white-space: nowrap; }
 .msg.assistant tr + tr td, .msg.assistant tbody tr:first-child td, .chart tbody tr + tr th, .chart tbody tr:first-child th { box-shadow: inset 0 1px var(--container-highest); }
 
 /* Action buttons and full-screen overlay for tables and charts (table-ui.js). */
-.table-head, .chart-head { display: flex; align-items: center; gap: 8px; min-height: 28px; }
-.table-head { justify-content: flex-end; margin: 0 0 4px; }
+.table-head, .chart-head { display: flex; align-items: center; gap: 8px; min-height: 34px; }
+.table-head { justify-content: flex-end; margin: 0 0 6px; }
 .chart-title { font-size: 14px; font-weight: 600; flex: 1; min-width: 0; }
-.card-tools { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; flex: none; }
+.card-tools { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; flex: none; }
 .card-tool-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
-  min-width: 28px; height: 28px; padding: 0 6px; border: 0; border-radius: var(--shape-sm);
-  background: var(--container-high); color: var(--text-2); font: 500 12px/1 var(--sans);
-  transition: background var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
+  position: relative; overflow: visible; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  min-width: 36px; height: 34px; padding: 0 11px; border: 0; border-radius: var(--shape-xs);
+  background: var(--tonal); color: var(--on-tonal); font: var(--type-label-m); font-weight: 500;
+  transition: border-radius var(--spring-fast-ms) var(--spring-fast), scale var(--spring-fast-ms) var(--spring-fast), background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
 }
-.card-tool-btn:hover { background: var(--container-highest); color: var(--text); }
-.card-tool-btn[data-state="ok"] { color: var(--ok); }
-.card-tool-btn[data-state="err"] { color: var(--error); }
+.card-tool-btn::before { content: ""; position: absolute; inset: -7px -1px; }
+.card-tools .card-tool-btn:first-child { border-radius: var(--shape-full) var(--shape-xs) var(--shape-xs) var(--shape-full); }
+.card-tools .card-tool-btn:last-child { border-radius: var(--shape-xs) var(--shape-full) var(--shape-full) var(--shape-xs); }
+.card-tools .card-tool-btn:only-child { border-radius: var(--shape-full); }
+.card-tool-btn:active { border-radius: var(--shape-sm); scale: .94; }
+.card-tool-btn[data-state="ok"] { padding: 0 12px; border-radius: var(--shape-full); background: var(--ok-container); color: var(--on-ok-container); font-weight: var(--w-emph); }
+.card-tool-btn[data-state="err"] { padding: 0 12px; border-radius: var(--shape-full); background: var(--error-container); color: var(--on-error-container); font-weight: var(--w-emph); }
 .card-tool-lbl { white-space: nowrap; }
 
 .tbl-modal {
   position: fixed; inset: 0; z-index: 30; display: grid; place-items: center;
   padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom));
 }
-.tbl-scrim { position: absolute; inset: 0; border: 0; padding: 0; background: color-mix(in srgb, var(--surface-lowest) 88%, transparent); cursor: pointer; }
+.tbl-scrim {
+  position: absolute; inset: 0; border: 0; padding: 0;
+  background: color-mix(in srgb, var(--surface-lowest) 88%, transparent); cursor: pointer;
+  animation: fadeIn var(--effects-ms) var(--effects);
+}
 .tbl-panel {
   position: relative; z-index: 1; width: min(100%, 1160px); max-height: 100%; height: min(92dvh, 920px);
   display: flex; flex-direction: column; border-radius: var(--shape-xl); overflow: hidden;
-  background: var(--surface); border: 1px solid var(--container-highest);
+  background: var(--surface); border: 1px solid var(--outline-variant);
   box-shadow: 0 12px 40px color-mix(in srgb, var(--surface-lowest) 65%, transparent);
+  animation: rise var(--spring-fast-ms) var(--spring);
 }
 .tbl-head {
-  flex: none; display: flex; align-items: center; gap: 10px; padding: 10px 12px 10px 16px;
-  background: var(--container); border-bottom: 1px solid var(--container-highest);
+  flex: none; display: flex; align-items: center; gap: 10px; min-height: 60px; padding: 10px 12px 10px 20px;
+  background: var(--container); border-bottom: 1px solid var(--outline-variant);
 }
 .tbl-title { margin: 0; flex: 1; min-width: 0; font: var(--type-title-m); font-weight: var(--w-emph); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tbl-actions { flex: none; display: inline-flex; align-items: center; gap: 4px; }
-.tbl-zoom-lbl {
-  min-width: 44px; height: 28px; padding: 0 6px; border: 0; border-radius: var(--shape-sm);
-  background: transparent; color: var(--text-2); font: 500 12px/1 var(--sans); font-variant-numeric: tabular-nums;
+.tbl-actions { flex: none; display: inline-flex; align-items: center; gap: 8px; }
+.tbl-zoom-grp { display: inline-flex; align-items: center; gap: 2px; }
+.tbl-zoom-btn, .tbl-zoom-lbl {
+  position: relative; overflow: visible; height: 40px; border: 0; border-radius: var(--shape-xs);
+  background: var(--container-high); color: var(--text);
+  transition: border-radius var(--spring-fast-ms) var(--spring-fast), scale var(--spring-fast-ms) var(--spring-fast), background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
 }
-.tbl-zoom-lbl:hover { background: var(--container-high); color: var(--text); }
+.tbl-zoom-btn::before, .tbl-zoom-lbl::before { content: ""; position: absolute; inset: -4px -1px; }
+.tbl-zoom-btn { min-width: 40px; padding: 0; }
+.tbl-zoom-grp .tbl-zoom-btn:first-child { border-radius: var(--shape-full) var(--shape-xs) var(--shape-xs) var(--shape-full); }
+.tbl-zoom-grp .tbl-zoom-btn:last-child { border-radius: var(--shape-xs) var(--shape-full) var(--shape-full) var(--shape-xs); }
+.tbl-zoom-lbl { min-width: 52px; padding: 0 10px; color: var(--text-2); font: var(--type-label-m); font-variant-numeric: tabular-nums; }
+.tbl-zoom-lbl.zoomed { background: var(--primary-container); color: var(--on-primary-container); font-weight: var(--w-emph); }
+.tbl-zoom-btn:active, .tbl-zoom-lbl:active { border-radius: var(--shape-md); scale: .94; }
+.tbl-copy-btn {
+  min-width: 40px; height: 40px; padding: 0 10px; border-radius: var(--shape-full);
+  background: var(--tonal); color: var(--on-tonal);
+}
+.tbl-copy-btn::before { inset: -4px; }
+.tbl-close-btn {
+  min-width: 40px; width: 40px; height: 40px; padding: 0; border-radius: var(--shape-full);
+  background: var(--container-high); color: var(--text);
+}
+.tbl-close-btn::before { inset: -4px; }
+.tbl-copy-btn:active, .tbl-close-btn:active { border-radius: var(--shape-md); scale: .94; }
 .tbl-stage {
   flex: 1; min-height: 0; overflow: auto; -webkit-overflow-scrolling: touch; padding: 16px;
   background: var(--surface); scrollbar-width: thin; scrollbar-color: var(--container-highest) transparent;
@@ -248,9 +277,13 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 @media (max-width: 520px) {
   .tbl-modal { padding: 0; }
   .tbl-panel { width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; border: 0; }
-  .tbl-head { padding: max(8px, env(safe-area-inset-top)) 8px 8px 12px; gap: 6px; }
+  .tbl-head { padding: max(8px, env(safe-area-inset-top)) 8px 8px 14px; gap: 6px; min-height: 56px; }
+  .tbl-actions { gap: 6px; }
+  .tbl-zoom-btn { min-width: 36px; height: 38px; }
+  .tbl-zoom-lbl { min-width: 44px; height: 38px; padding: 0 6px; }
+  .tbl-copy-btn { min-width: 38px; height: 38px; padding: 0 8px; }
+  .tbl-close-btn { min-width: 38px; width: 38px; height: 38px; }
   .tbl-stage { padding: 12px; }
-  .tbl-zoom-lbl { min-width: 38px; padding: 0 4px; }
 }
 
 /* Charts in replies (chart.js). --chart-bg is what the chart sits on: the ring around a dot takes its color. */
@@ -315,7 +348,7 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .chart th .unit { font-weight: 400; color: var(--text-3); }
 .chart td { font-variant-numeric: tabular-nums; }
 .chart td.none, .chart tr.same :is(th, td) { color: var(--text-3); }
-.chart td.best { font-weight: 600; background: color-mix(in srgb, var(--chart-1) 22%, transparent); }
+.chart td.best { font-weight: 600; color: var(--on-primary-container); background: color-mix(in srgb, var(--primary) 24%, transparent); }
 .chart-note { font-size: 12px; color: var(--text-3); }
 
 /* Maths (tex.js): its source until KaTeX has drawn it, or when KaTeX can't read it. */
@@ -1914,7 +1947,8 @@ textarea.sfield { min-height: 120px; max-height: 40dvh; overflow-y: auto; }
   #usage .ustile.sh.work::before, .tr.k-run .prog i::before, .tile.sh.work::before, .tr.k-run .prog.zero i, .tr.k-run .prog.ind i, .allclear .shape, .fab.stopping .square, .field .mic.busy .spin, .call.run b, .field .live .wait i {
     animation: none;
   }
-  .fab:active, .btn:active, .chip:active { scale: none; }
+  .fab:active, .btn:active, .chip:active, .card-tool-btn:active, .tbl-zoom-lbl:active { scale: none; }
+  .tbl-scrim, .tbl-panel { animation: none; }
   .thread > * { animation: fadeIn .2s; }
   .drawer, .dwrap .scrim, .sheet, .sheet-wrap .scrim, .dwrap.closing .scrim, .dwrap.closing .drawer, .sheet-wrap.closing .scrim, .sheet-wrap.closing .sheet { animation: none; }
 }

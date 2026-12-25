@@ -944,8 +944,8 @@ function range(box, s, width) {
 
 // ---------- matrix: options against criteria, each column shaded from its worst to its best ----------
 
-// The shade's strength, in % of the chart color, from worst to best; text stays readable on both.
-const FAINT = 8, STRONG = 50;
+// The shade's strength, in % of the active accent color, from worst to best; text stays readable on both.
+const FAINT = 8, STRONG = 42;
 
 // A value without its unit, which its column's header carries: 1,200 under "price $".
 function bare(v, unit) {
@@ -1001,7 +1001,7 @@ function matrix(box, s) {
     const v = s.values[ri][ci];
     const td = el('td', v === null ? 'none' : null, v === null ? '–' : bare(v, c.unit));
     const t = rank(v, ci);
-    if (t !== null) td.style.background = `color-mix(in srgb, var(--chart-1) ${Math.round(FAINT + (STRONG - FAINT) * t)}%, transparent)`;
+    if (t !== null) td.style.background = `color-mix(in srgb, var(--primary) ${Math.round(FAINT + (STRONG - FAINT) * t)}%, transparent)`;
     if (t === 1) {
       td.classList.add('best');
       td.append(el('span', 'sr', ' (best)'));

@@ -40,7 +40,7 @@ function toolBtn(iconPath, label, cls = '') {
   btn.type = 'button';
   btn.title = label;
   btn.setAttribute('aria-label', label);
-  btn.append(makeIcon(iconPath, 15));
+  btn.append(makeIcon(iconPath, 18));
   return btn;
 }
 
@@ -49,12 +49,12 @@ function flashBtn(btn, text, ok = true) {
   const origLabel = btn.dataset.label || btn.getAttribute('aria-label') || 'Copy as image';
   btn.dataset.label = origLabel;
   btn.dataset.state = ok ? 'ok' : 'err';
-  btn.replaceChildren(makeIcon(ok ? ICON.check : ICON.close, 14), makeEl('span', 'card-tool-lbl', text));
+  btn.replaceChildren(makeIcon(ok ? ICON.check : ICON.close, 16), makeEl('span', 'card-tool-lbl', text));
   btn.setAttribute('aria-label', text);
   btn.title = text;
   btn._resetTimer = setTimeout(() => {
     delete btn.dataset.state;
-    btn.replaceChildren(makeIcon(ICON.copy, 15));
+    btn.replaceChildren(makeIcon(ICON.copy, 18));
     btn.setAttribute('aria-label', origLabel);
     btn.title = origLabel;
   }, 1600);
@@ -92,7 +92,7 @@ function cleanText(node) {
 
 function isOpaque(color) {
   if (!color || color === 'transparent') return false;
-  const m = color.match(/rgba?\([^,]+,[^,]+,[^,]+,\s*([\d.]+)\s*\)/);
+  const m = color.match(/rgba?\([^,]+,[^,]+,[^,]+,\s*([\d.]+)\s*\)/) || color.match(/\/\s*([\d.]+)\s*\)/);
   return !m || parseFloat(m[1]) > 0.01;
 }
 
@@ -571,6 +571,7 @@ let activeZoom = 1;
 function applyZoom() {
   if (!zoomBox || !zoomLabel) return;
   zoomLabel.textContent = `${Math.round(activeZoom * 100)}%`;
+  zoomLabel.classList.toggle('zoomed', activeZoom !== 1);
   const svg = zoomBox.querySelector('.chart-plot svg');
   if (svg) {
     const baseW = Number(svg.dataset.baseW) || 0;
@@ -613,6 +614,9 @@ function ensureModal() {
   titleNode.id = 'tbl-modal-title';
 
   const actions = makeEl('div', 'tbl-actions');
+  const zoomGrp = makeEl('div', 'tbl-zoom-grp');
+  zoomGrp.setAttribute('role', 'group');
+  zoomGrp.setAttribute('aria-label', 'Zoom');
   const zoomOut = toolBtn(ICON.minus, 'Zoom out', 'tbl-zoom-btn');
   zoomLabel = makeEl('button', 'tbl-zoom-lbl sl', '100%');
   zoomLabel.type = 'button';
@@ -621,6 +625,7 @@ function ensureModal() {
   zoomOut.addEventListener('click', () => setZoom(activeZoom - 0.25));
   zoomLabel.addEventListener('click', () => setZoom(1));
   zoomIn.addEventListener('click', () => setZoom(activeZoom + 0.25));
+  zoomGrp.append(zoomOut, zoomLabel, zoomIn);
 
   copyModalBtn = toolBtn(ICON.copy, 'Copy as image', 'tbl-copy-btn');
   copyModalBtn.addEventListener('click', () => {
@@ -630,7 +635,7 @@ function ensureModal() {
   const closeBtn = toolBtn(ICON.close, 'Close', 'tbl-close-btn');
   closeBtn.addEventListener('click', () => closeTableModal());
 
-  actions.append(zoomOut, zoomLabel, zoomIn, copyModalBtn, closeBtn);
+  actions.append(zoomGrp, copyModalBtn, closeBtn);
   head.append(titleNode, actions);
 
   stage = makeEl('div', 'tbl-stage');
