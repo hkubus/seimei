@@ -459,6 +459,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         r.optJSONObject("state")?.let(::setState)
         takeWorkers(r.optJSONArray("workers").objects())
         r.optJSONObject("threads")?.let(::takeThreads)
+        // The history bootstrap carries the swarms too, so a restart shows them before any mutation.
+        r.optJSONArray("swarms")?.let { takeSwarms(it.objects()) }
     }
 
     private suspend fun loadHistory() {

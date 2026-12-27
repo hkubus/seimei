@@ -1123,6 +1123,15 @@ impl Tools {
                     Err(e) => text(&e, true),
                 }
             }
+            "resume" => {
+                let Some(s) = swarms.find(&arg(a, "swarm_id")) else {
+                    return text(&format!("No swarm \"{}\".", arg(a, "swarm_id")), true);
+                };
+                match swarms.resume(&s.id) {
+                    Ok(s) => text(&format!("Swarm \"{}\" is {}.", s.title, s.status), false),
+                    Err(e) => text(&e, true),
+                }
+            }
             "close" => {
                 let Some(s) = swarms.find(&arg(a, "swarm_id")) else {
                     return text(&format!("No swarm \"{}\".", arg(a, "swarm_id")), true);
@@ -1139,7 +1148,7 @@ impl Tools {
                     Err(e) => text(&e, true),
                 }
             }
-            _ => text("action is create, add, status, post, pause, stop or close.", true),
+            _ => text("action is create, add, status, post, pause, resume, stop or close.", true),
         }
     }
 

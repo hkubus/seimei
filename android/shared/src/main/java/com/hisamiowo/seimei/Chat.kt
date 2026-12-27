@@ -46,6 +46,9 @@ sealed interface Item {
         val secret: Secret? = null,
         /** The worker this card belongs to, when the event names one; its row carries the swarm it sits in. */
         val worker: String = "",
+        /** The swarm this card belongs to, when the server tagged the event (approvals.rs); the badge falls
+         *  back to the worker row when the event carries none. */
+        val swarmId: String = "", val swarmTitle: String = "",
     ) : Item
     /** A swarm lifecycle or board event (swarm.rs): created, post, paused, stopped, done, closed. */
     data class Swarm(
@@ -99,8 +102,10 @@ data class Anchor(val text: String, val goto: String, val lane: String)
 
 fun anchorText(text: String) = text.replace(WHITESPACE, " ").trim().let { if (it.length > 60) it.take(60) + "…" else it }
 
-/** Events in lane "t" happened on their own (events.rs): the trajectory gets them whole, the chat a fold line. */
-fun JSONObject.inTraj() = str("lane") == "t"
+/** Events in lane "t" happened on their own (events.rs): the trajectory gets them whole, the chat a fold line.
+ *  A swarm board or lifecycle event is trajectory material too (events.rs apply_lane), so an old event
+ *  without the lane tag still never shows as a chat card per hop. */
+fun JSONObject.inTraj() = str("lane") == "t" || str("type") == "swarm"
 
 /** Shikigami id -> its open "asks" card, wherever it was drawn: a report in the trajectory settles a card in the chat. */
 class Asks : HashMap<String, Pair<Chat, Int>>()
@@ -428,7 +433,7 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
                     ev.str("sub"), ev.optBoolean("subagent"), outcomes[aid],
                     ev.optJSONObject("secret")?.let { s ->
                         Secret(s.str("name"), s.str("label"), s.str("reason"), s.optBoolean("multiline"), s.optBoolean("replaces")) },
-                    ev.str("worker")))
+                    ev.str("worker"), ev.str("swarm_id"), ev.str("swarm_title")))
                 card = aid to (doneAt[aid] ?: 0.0)
             }
             "rate_limit" -> put(Item.Note(key, limitText(ev), if (ev.str("status") == "rejected") "error" else "warn"))

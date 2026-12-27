@@ -853,6 +853,9 @@ impl Inner {
         }
         let trajectory = (kind == "worker" && !matches!(what, Some("asking" | "replied" | "settled")))
             || kind == "system"
+            // A swarm board post or lifecycle event is what the swarm did on its own: the trajectory,
+            // never a chat card per hop (the swarm summary card carries the state).
+            || kind == "swarm"
             || (kind == "rate_limit" && ev.get("status").and_then(Value::as_str) != Some("rejected"));
         if trajectory {
             ev.insert("lane".into(), json!("t"));

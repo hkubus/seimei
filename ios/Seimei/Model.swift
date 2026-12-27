@@ -1094,6 +1094,11 @@ final class Model {
         if let ws = r["workers"] as? [[String: Any]] { workers = ws.compactMap(WorkerInfo.init) }
         if let ss = r["sessions"] as? [[String: Any]] { sessions = ss.compactMap(SessionInfo.init) }
         if let th = r["threads"] as? [String: Any] { applyThreads(th) }
+        // The history bootstrap carries the swarms too, so a restart shows them before any mutation.
+        if let sw = r["swarms"] as? [[String: Any]] {
+            let next = sw.compactMap(SwarmInfo.init)
+            if swarms != next { swarms = next }
+        }
         if let u = r["usage"] as? [String: Any] { usageJSON = u }
         if let tb = r["tasks"] as? [String: Any] { taskBoard = TaskBoard(json: tb) }
         let echoed = Set(evs.map { jsonStr($0, "cid") }.filter { !$0.isEmpty })
@@ -1141,9 +1146,11 @@ final class Model {
         publishLogs()
     }
 
-    /// Routes events to their lane matching Android (`Seimei.kt:860-865`): `"t"` events go to Trajectory and fold into Chat; chat events stay in Chat.
+    /// Routes events to their lane matching Android (`BaseModel.kt route`): `"t"` events go to Trajectory and fold
+    /// into Chat; chat events stay in Chat. A swarm event is trajectory material too (events.rs apply_lane), so
+    /// an old event without the lane tag still never shows as a chat card per hop.
     private func routeEvent(_ ev: [String: Any]) {
-        if jsonStr(ev, "lane") == "t" {
+        if jsonStr(ev, "lane") == "t" || jsonStr(ev, "type") == "swarm" {
             trajLog.add(ev)
             chatLog.fold(ev)
         } else {
@@ -1541,12 +1548,21 @@ final class Model {
         }
     }
 
-    /// Pauses a running swarm (swarms.rs pause). The REST API has no resume: the coordinator resumes on the server.
+    /// Pauses a running swarm (swarms.rs pause): no new board posts; its members keep running.
     func swarmPause(_ id: String) async {
         do {
             _ = try await api.post("api/swarms/\(Api.escape(id))/pause")
         } catch {
             showToast("Couldn't pause the swarm")
+        }
+    }
+
+    /// Resumes a paused swarm (swarms.rs resume): running again, so the board takes posts.
+    func swarmResume(_ id: String) async {
+        do {
+            _ = try await api.post("api/swarms/\(Api.escape(id))/resume")
+        } catch {
+            showToast("Couldn't resume the swarm")
         }
     }
 
@@ -2654,6 +2670,10 @@ final class Model {
             }
             if let th = r["threads"] as? [String: Any] {
                 applyThreads(th)
+            }
+            if let sw = r["swarms"] as? [[String: Any]] {
+                let next = sw.compactMap(SwarmInfo.init)
+                if swarms != next { swarms = next }
             }
             let serverLast = jsonInt64(r, "last")
             if !online {

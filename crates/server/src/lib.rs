@@ -238,6 +238,8 @@ impl App {
         let swarms = seimei_core::swarm::Swarms::open(&state.join("swarms.json"), events.clone());
         swarms.set_pool(&pool);
         let _ = pool.swarms.set(swarms.clone());
+        // Approval cards of a swarm member carry the swarm's tag for the [swarm: title] pill.
+        approvals.set_pool(&pool);
         let _ = pool.cost.set(cost.clone());
         if disp.harness.starts_with("acp:") {
             let _ = pool.thread_harness.set(disp.harness.clone());
@@ -827,6 +829,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/swarms/{id}", get(swarms::get))
         .route("/api/swarms/{id}/post", post(swarms::post))
         .route("/api/swarms/{id}/pause", post(swarms::pause))
+        .route("/api/swarms/{id}/resume", post(swarms::resume))
         .route("/api/swarms/{id}/stop", post(swarms::stop))
         .route("/api/swarms/{id}/close", post(swarms::close))
         .route("/api/watches", get(threads::watches))
@@ -1598,6 +1601,10 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     let _ = serde_json::to_writer(&mut buf, &app.pool.listing()["list"]);
     buf.extend_from_slice(b",\"threads\":");
     let _ = serde_json::to_writer(&mut buf, &app.pool.thread_listing());
+    // The swarms ride the history bootstrap too, so a phone that restarts shows them without waiting
+    // for the stream's first snapshot or a mutation.
+    buf.extend_from_slice(b",\"swarms\":");
+    let _ = serde_json::to_writer(&mut buf, &app.swarms.snapshot(&app.pool)["list"]);
     buf.extend_from_slice(b",\"name\":");
     let _ = serde_json::to_writer(&mut buf, &app.brand);
     buf.extend_from_slice(b",\"commands\":");

@@ -1229,13 +1229,24 @@ impl Worker {
             Err(e) => return text(&e, true),
         };
         // Who this post wakes: @all is every other member, @coordinator is seimei; a running member reads the board itself.
+        // Past the hop budget no member-to-member mention wakes anyone: the board would loop forever.
+        // The coordinator still hears @coordinator, and the cap itself was reported once above.
+        let spent = swarm.hop_count >= swarm.max_hops;
         let mut wake_names: Vec<String> = vec![];
         let mut wake_coordinator = capped;
         for m in &mentions {
             match m.as_str() {
-                "all" => wake_names.extend(swarm.members.iter().map(|m| m.name.clone())),
+                "all" => {
+                    if !spent {
+                        wake_names.extend(swarm.members.iter().map(|m| m.name.clone()));
+                    }
+                }
                 "coordinator" => wake_coordinator = true,
-                name => wake_names.push(name.to_string()),
+                name => {
+                    if !spent {
+                        wake_names.push(name.to_string());
+                    }
+                }
             }
         }
         wake_names.retain(|n| *n != from);
@@ -1275,6 +1286,8 @@ impl Worker {
         }
         if capped {
             said += "; the hop budget is spent, so seimei was notified";
+        } else if spent && !mentions.is_empty() {
+            said += "; the hop budget is spent, so no member was woken";
         }
         text(&said, false)
     }

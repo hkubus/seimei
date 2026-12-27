@@ -267,11 +267,14 @@ fun SwarmPage(vm: Seimei, id: String) {
                     }
                 }
             }
-            // Pause / Stop / Close. The REST API has no resume: a paused swarm is resumed on the server.
+            // Pause / Resume / Stop / Close, by what the status allows.
             Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (s.status == "running") {
                     OutlinedButton({ vm.swarmPause(s.id) }, Modifier.weight(1f)) { Text("Pause") }
+                }
+                if (s.status == "paused") {
+                    OutlinedButton({ vm.swarmResume(s.id) }, Modifier.weight(1f)) { Text("Resume") }
                 }
                 if (s.status == "running" || s.status == "paused") {
                     OutlinedButton({ vm.swarmStop(s.id) }, Modifier.weight(1f)) { Text("Stop") }

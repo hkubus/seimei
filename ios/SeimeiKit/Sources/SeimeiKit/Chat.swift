@@ -182,7 +182,7 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
         detail: String, expires: Double, outcome: String?,
         options: [ApprovalOption], sub: String, subagent: Bool,
         done: ApprovalDone?, secret: SecretRequest?,
-        worker: String = ""
+        worker: String = "", swarmId: String = "", swarmTitle: String = ""
     )
     case swarm(
         key: String, event: String, swarm: String, title: String,
@@ -200,7 +200,7 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
              .note(let k, _, _, _, _),
              .activity(let k, _),
              .worker(let k, _, _, _, _, _, _, _, _, _, _),
-             .approval(let k, _, _, _, _, _, _, _, _, _, _, _, _, _),
+             .approval(let k, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _),
              .swarm(let k, _, _, _, _, _, _),
              .shown(let k, _, _, _, _, _, _),
              .sent(let k, _, _, _, _, _):
@@ -219,7 +219,7 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
             let first = text.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
             let clean = first.trimmingCharacters(in: CharacterSet(charactersIn: "#>*- \t"))
             return ReplyTo(id: eventId, text: "\(name) \(verb): \(clean)", lane: lane)
-        case .approval(_, _, let who, _, let target, _, _, _, _, _, _, _, _, _):
+        case .approval(_, _, let who, _, let target, _, _, _, _, _, _, _, _, _, _, _):
             return ReplyTo(id: eventId, text: "\(who) wants to \(target)", lane: lane)
         default:
             return nil
@@ -1269,10 +1269,11 @@ public final class ChatLog {
             doneAt[aid] = at
             if card?.0 == aid { card = (aid, at) }
             if let idx = approvals[aid],
-               case .approval(let k, let a, let who, let act, let tgt, let det, let exp, _, let opts, let sub, let suba, _, let sec, let w) = items[idx] {
+               case .approval(let k, let a, let who, let act, let tgt, let det, let exp, _, let opts, let sub, let suba, _, let sec, let w, let sid, let stitle) = items[idx] {
                 items[idx] = .approval(
                     key: k, aid: a, who: who, action: act, target: tgt, detail: det, expires: exp,
-                    outcome: done.outcome, options: opts, sub: sub, subagent: suba, done: done, secret: sec, worker: w
+                    outcome: done.outcome, options: opts, sub: sub, subagent: suba, done: done, secret: sec, worker: w,
+                    swarmId: sid, swarmTitle: stitle
                 )
             }
             return
@@ -1713,7 +1714,8 @@ public final class ChatLog {
                 target: jsonStr(ev, "target"), detail: jsonStr(ev, "detail"),
                 expires: jsonDouble(ev, "expires"), outcome: done?.outcome,
                 options: opts, sub: jsonStr(ev, "sub"), subagent: (ev["subagent"] as? Bool) ?? false,
-                done: done, secret: sec, worker: jsonStr(ev, "worker")
+                done: done, secret: sec, worker: jsonStr(ev, "worker"),
+                swarmId: jsonStr(ev, "swarm_id"), swarmTitle: jsonStr(ev, "swarm_title")
             ))
             card = (aid, doneAt[aid] ?? 0.0)
         case "swarm":
@@ -2198,7 +2200,7 @@ public final class ChatLog {
                 }
             case .note(_, let text, _, _, _):
                 notes[text] = i
-            case .approval(_, let aid, _, _, _, _, _, _, _, _, _, _, _, _):
+            case .approval(_, let aid, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
                 approvals[aid] = i
             case .msg(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
                 if k.hasPrefix("e"), let evId = Int64(k.dropFirst()) {

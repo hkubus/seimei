@@ -2,7 +2,7 @@
 //! Unanswered, a card is denied after WAIT.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::events::EventLog;
 use crate::util::{chars, hex, now, random_bytes};
+use crate::workers::Pool;
 
 /// How long a card waits for the user, by default.
 pub const WAIT: Duration = Duration::from_secs(600);
@@ -36,11 +37,34 @@ pub struct Approvals {
     open: Mutex<HashMap<String, Option<String>>>,
     /// How long hold waits for the user: WAIT, or less in a test.
     pub wait: Mutex<Duration>,
+    /// The pool, to tag a card with the swarm its worker belongs to; set by the wiring once both exist.
+    pool: OnceLock<Weak<Pool>>,
 }
 
 impl Approvals {
     pub fn new(events: Arc<EventLog>) -> Approvals {
-        Approvals { events, waiting: Mutex::default(), open: Mutex::default(), wait: Mutex::new(WAIT) }
+        Approvals {
+            events,
+            waiting: Mutex::default(),
+            open: Mutex::default(),
+            wait: Mutex::new(WAIT),
+            pool: OnceLock::new(),
+        }
+    }
+
+    pub fn set_pool(&self, pool: &Arc<Pool>) {
+        let _ = self.pool.set(Arc::downgrade(pool));
+    }
+
+    /// The swarm a worker belongs to, as (id, title); None for seimei or a worker in no swarm.
+    fn swarm_of(&self, worker: Option<&str>) -> Option<(String, String)> {
+        let pool = self.pool.get().and_then(Weak::upgrade)?;
+        let w = pool.get(worker?)?;
+        let rec = w.rec();
+        let sid = rec.swarm.as_deref()?;
+        let swarms = pool.swarms.get()?;
+        let s = swarms.get(sid)?;
+        Some((s.id, s.title))
     }
 
     /// Cards left open by a restart: their tool calls died with the old sessions.
@@ -121,6 +145,11 @@ impl Approvals {
             self.open.lock().unwrap().insert(aid.clone(), worker.map(String::from));
         }
         let mut ev = json!({"type": "approval", "aid": aid, "who": who, "worker": worker});
+        // A card a swarm member raised wears the swarm's tag, so the pages show the [swarm: title] pill.
+        if let Some((sid, title)) = self.swarm_of(worker) {
+            ev["swarm_id"] = json!(sid);
+            ev["swarm_title"] = json!(title);
+        }
         for (k, v) in what.as_object().into_iter().flatten() {
             ev[k] = match v.as_str() {
                 Some(s) => json!(chars(s, if k == "detail" { DETAIL } else { TARGET })),

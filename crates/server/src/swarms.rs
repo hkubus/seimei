@@ -84,6 +84,13 @@ pub async fn pause(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResul
     Ok(ok(seimei_core::swarm::row(&s, &app.pool)))
 }
 
+/// Resumes a paused swarm: running again, so the board takes posts.
+pub async fn resume(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let s = swarm_of(&app, &id)?;
+    let s = app.swarms.resume(&s.id).map_err(conflict)?;
+    Ok(ok(seimei_core::swarm::row(&s, &app.pool)))
+}
+
 /// Stops every running member and marks the swarm stopped.
 pub async fn stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
     let s = swarm_of(&app, &id)?;

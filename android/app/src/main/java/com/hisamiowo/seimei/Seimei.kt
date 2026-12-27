@@ -729,11 +729,14 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         presence()
     }
 
+    // A swarm id in a REST path, URL-encoded like the web page does (encodeURIComponent).
+    private fun swarmPath(id: String) = "api/swarms/" + java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+
     /** A post to the swarm's board (swarms.rs post): wakes the @mentioned idle members. */
     fun swarmPost(id: String, text: String, done: () -> Unit = {}) {
         launchIo {
             try {
-                api.post("api/swarms/$id/post", JSONObject().put("text", text))
+                api.post("${swarmPath(id)}/post", JSONObject().put("text", text))
             } catch (e: IOException) {
                 snack = errorOf(e)
             } finally {
@@ -742,11 +745,22 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         }
     }
 
-    /** Pauses a running swarm (swarms.rs pause). The REST API has no resume: the coordinator resumes on the server. */
+    /** Pauses a running swarm (swarms.rs pause): no new board posts; its members keep running. */
     fun swarmPause(id: String) {
         launchIo {
             try {
-                api.post("api/swarms/$id/pause")
+                api.post("${swarmPath(id)}/pause")
+            } catch (e: IOException) {
+                snack = errorOf(e)
+            }
+        }
+    }
+
+    /** Resumes a paused swarm (swarms.rs resume): running again, so the board takes posts. */
+    fun swarmResume(id: String) {
+        launchIo {
+            try {
+                api.post("${swarmPath(id)}/resume")
             } catch (e: IOException) {
                 snack = errorOf(e)
             }
@@ -757,7 +771,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     fun swarmStop(id: String) {
         launchIo {
             try {
-                api.post("api/swarms/$id/stop")
+                api.post("${swarmPath(id)}/stop")
             } catch (e: IOException) {
                 snack = errorOf(e)
             }
@@ -768,7 +782,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     fun swarmClose(id: String, removeWorktrees: Boolean) {
         launchIo {
             try {
-                api.post("api/swarms/$id/close", JSONObject().put("remove_worktrees", removeWorktrees))
+                api.post("${swarmPath(id)}/close", JSONObject().put("remove_worktrees", removeWorktrees))
                 if (swarmOpen == id) closeSwarm()
             } catch (e: IOException) {
                 snack = errorOf(e)

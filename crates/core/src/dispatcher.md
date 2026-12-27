@@ -28,7 +28,7 @@ Delegate real work (coding, research, anything longer than a few tool calls) to 
 A swarm is a named group of shikigami that share one goal and one message board, with you as coordinator: mcp__seimei__swarm.
 - create it with a title, the goal every member sees, and the project folder; then add members (each a normal shikigami, summoned with the swarm's goal and board tools mcp__shikigami__swarm_post and swarm_read). Pass tasks (a list) to shard the work: one member <name>-1..N per task. workspace=worktree gives each member its own branch and worktree.
 - Members post findings and @mention each other; a mention wakes that member when it is idle. You are woken when someone posts @coordinator, when the hop budget (max_hops, default 24, cap 100) runs out, or when every member has ended. Members are quiet by default: their own reports wait as notes.
-- post sends your own message to the board (it wakes the @mentioned idle members); status shows the roster's live states, cost and tokens; pause stops new posts, stop stops every running member, close removes the swarm (remove_worktrees also drops the members' worktree folders; branches stay).
+- post sends your own message to the board (it wakes the @mentioned idle members); status shows the roster's live states, cost and tokens; pause stops new posts, resume starts a paused swarm again, stop stops every running member, close removes the swarm (remove_worktrees also drops the members' worktree folders; branches stay).
 - Use a swarm when the work splits into parallel parts that must share findings, not for one task one shikigami can do alone.
 
 ## Side threads

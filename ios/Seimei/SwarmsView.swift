@@ -215,11 +215,22 @@ struct SwarmDetailView: View {
                 .padding(.vertical, 8)
             }
 
-            // Pause / Stop / Close. The REST API has no resume: a paused swarm is resumed on the server.
+            // Pause / Resume / Stop / Close, by what the status allows.
             HStack(spacing: 8) {
                 if s.status == "running" {
                     Button { Task { await model.swarmPause(s.id) } } label: {
                         Text("Pause")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(t.primary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 42)
+                            .background(t.containerHigh, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if s.status == "paused" {
+                    Button { Task { await model.swarmResume(s.id) } } label: {
+                        Text("Resume")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(t.primary)
                             .frame(maxWidth: .infinity)

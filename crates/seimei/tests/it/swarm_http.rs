@@ -95,12 +95,20 @@ fn swarm_routes() {
     // An empty post is refused.
     assert_eq!(post_json(p, "/api/swarms/abc123def456/post", &[&cookie], "{\"text\": \"\"}").status, 400);
 
-    // pause refuses new posts; stop marks it stopped; close removes it.
+    // pause refuses new posts; resume takes them again; stop marks it stopped; close removes it.
     let r = post_json(p, "/api/swarms/abc123def456/pause", &[&cookie], "{}");
     assert_eq!(r.status, 200, "{}", r.body);
     let paused: Value = serde_json::from_str(&r.body).unwrap();
     assert_eq!(paused["status"], "paused");
     assert_eq!(post_json(p, "/api/swarms/abc123def456/post", &[&cookie], "{\"text\": \"again\"}").status, 409);
+    // resume: a paused swarm runs again; a running one is a conflict.
+    let r = post_json(p, "/api/swarms/abc123def456/resume", &[&cookie], "{}");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let resumed: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(resumed["status"], "running");
+    assert_eq!(post_json(p, "/api/swarms/abc123def456/resume", &[&cookie], "{}").status, 409);
+    assert_eq!(post_json(p, "/api/swarms/abc123def456/post", &[&cookie], "{\"text\": \"again\"}").status, 200);
+    assert_eq!(post_json(p, "/api/swarms/nope/resume", &[&cookie], "{}").status, 404);
     let r = post_json(p, "/api/swarms/abc123def456/stop", &[&cookie], "{}");
     assert_eq!(r.status, 200, "{}", r.body);
     let stopped: Value = serde_json::from_str(&r.body).unwrap();

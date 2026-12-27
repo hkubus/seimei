@@ -1379,15 +1379,14 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
     val who = if (a.subagent) "$actor's subagent" else actor
     // An answered question keeps only the question and the answer.
     val brief = question && a.outcome != null
+    // A card of a swarm member wears the swarm's badge: the event's own tag (approvals.rs), or the worker row.
+    val swarmWorker = if (a.worker.isNotEmpty()) vm.workers.firstOrNull { it.str("id") == a.worker } else null
+    val swarmTitle = a.swarmTitle.ifEmpty { swarmWorker?.str("swarm_title").orEmpty() }
+    val swarmId = a.swarmId.ifEmpty { swarmWorker?.str("swarm_id").orEmpty() }
     Card(highlight = a.outcome == null, corner = 28.dp, pad = 16.dp) {
-        // A card of a swarm member wears the swarm's badge, looked up from the worker row.
-        if (a.worker.isNotEmpty()) {
-            val w = vm.workers.firstOrNull { it.str("id") == a.worker }
-            val title = w?.str("swarm_title").orEmpty()
-            if (title.isNotEmpty()) {
-                Row(Modifier.padding(bottom = 8.dp)) {
-                    SwarmBadge(title) { vm.openSwarm(w!!.str("swarm_id")) }
-                }
+        if (swarmTitle.isNotEmpty() && swarmId.isNotEmpty()) {
+            Row(Modifier.padding(bottom = 8.dp)) {
+                SwarmBadge(swarmTitle) { vm.openSwarm(swarmId) }
             }
         }
         if (!brief) CardHead(if (a.action == "plan") PLAN else if (question) Icons.question else Icons.lock, bg, fg,

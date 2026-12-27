@@ -110,8 +110,9 @@ pub struct Swarms {
 
 impl Swarms {
     pub fn open(path: &Path, events: Arc<EventLog>) -> Arc<Swarms> {
+        // read_state, like workers.json: a corrupt file is kept as swarms.json.bad, not silently dropped.
         let list =
-            crate::util::read_json(path).and_then(|v| serde_json::from_value::<Vec<Swarm>>(v).ok()).unwrap_or_default();
+            crate::util::read_state(path).and_then(|v| serde_json::from_value::<Vec<Swarm>>(v).ok()).unwrap_or_default();
         Arc::new(Swarms { path: path.into(), events, list: Mutex::new(list), pool: OnceLock::new() })
     }
 
@@ -242,6 +243,23 @@ impl Swarms {
         Ok(swarm)
     }
 
+    /// Resumes a paused swarm: running again, so board posts are taken. Err when it is not paused.
+    pub fn resume(&self, id: &str) -> Result<Swarm, String> {
+        let mut list = self.list.lock().unwrap();
+        let Some(s) = list.iter_mut().find(|s| s.id == id) else { return Err("no such swarm".into()) };
+        if s.status != "paused" {
+            return Err(format!("swarm \"{}\" is {}", s.title, s.status));
+        }
+        s.status = "running".into();
+        s.updated_at = now();
+        let swarm = s.clone();
+        drop(list);
+        self.save();
+        self.events.add(json!({"type": "swarm", "event": "resumed", "swarm": id, "title": swarm.title}));
+        self.changed();
+        Ok(swarm)
+    }
+
     /// Removes a swarm from the file; its members' worker records keep their swarm id, now dangling.
     pub fn remove(&self, id: &str) -> Result<Swarm, String> {
         let mut list = self.list.lock().unwrap();
@@ -329,6 +347,10 @@ mod tests {
         assert_eq!(parse_mentions("mail me @ home", &roster()), Vec::<String>::new());
         assert_eq!(parse_mentions("@nobody here", &roster()), Vec::<String>::new());
         assert_eq!(parse_mentions("@SCOUT-1 @scout-1", &roster()), vec!["scout-1"]);
+        // A name that is only a prefix of a roster name is no mention: "@scout" matches no "scout-1".
+        assert_eq!(parse_mentions("@scout", &roster()), Vec::<String>::new());
+        assert_eq!(parse_mentions("@scout-1x", &roster()), Vec::<String>::new());
+        assert_eq!(parse_mentions("@scout-1x hi @scout-1", &roster()), vec!["scout-1"]);
     }
 
     #[test]
@@ -398,6 +420,12 @@ mod tests {
         swarms.set_status(&s.id, "paused").unwrap();
         // A paused swarm takes no posts.
         assert!(swarms.post(&s.id, "coordinator", "hi", vec![]).is_err());
+        // resume only works from paused, and puts the swarm back to running.
+        assert!(swarms.resume(&s.id).is_ok());
+        assert_eq!(swarms.get(&s.id).unwrap().status, "running");
+        assert!(swarms.resume(&s.id).is_err(), "a running swarm is not paused");
+        assert!(swarms.post(&s.id, "coordinator", "hi", vec![]).is_ok());
+        swarms.set_status(&s.id, "paused").unwrap();
         swarms.set_status(&s.id, "running").unwrap();
         assert!(swarms.post(&s.id, "coordinator", "hi", vec![]).is_ok());
         swarms.set_status(&s.id, "stopped").unwrap();
@@ -424,6 +452,22 @@ mod tests {
         swarms.post(&s.id, "coordinator", "more work", vec![]).unwrap();
         swarms.mark_settled(&s.id, None);
         assert!(swarms.get(&s.id).unwrap().settled_at.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_file_is_kept_as_bad() {
+        let dir = std::env::temp_dir().join(format!("seimei-swarm-test-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("swarms.json");
+        std::fs::write(&path, b"{not json").unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let swarms = Swarms::open(&path, events);
+        assert!(swarms.all().is_empty());
+        // The corrupt bytes are backed up next to the file, like workers.json does.
+        let mut bad = path.as_os_str().to_owned();
+        bad.push(".bad");
+        assert_eq!(std::fs::read(&bad).unwrap(), b"{not json");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

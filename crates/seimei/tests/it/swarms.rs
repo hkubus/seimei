@@ -224,12 +224,24 @@ async fn swarm_tool_lifecycle_and_sharded_add() {
     let w1c = w1.clone();
     assert!(until(20, || said_from(&w1c, 1).iter().any(|t| t.contains("You said:"))).await, "{:?}", said(&w1, 0));
 
-    // pause refuses new posts; stop ends the swarm; close removes it.
+    // pause refuses new posts; resume takes them again; stop ends the swarm; close removes it.
     let r = swarm(&rig.tools, json!({"action": "pause", "swarm_id": id})).await;
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(rig.swarms.get(&id).unwrap().status, "paused");
     let r = swarm(&rig.tools, json!({"action": "post", "swarm_id": id, "text": "again"})).await;
     assert_eq!(r["isError"], true, "{r}");
+    // resume: the paused swarm runs again and takes posts; a running swarm is not paused.
+    let r = swarm(&rig.tools, json!({"action": "resume", "swarm_id": id})).await;
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(rig.swarms.get(&id).unwrap().status, "running");
+    assert!(
+        rig.events.after(0).iter().any(|e| e["type"] == "swarm" && e["event"] == "resumed" && e["swarm"] == json!(id)),
+        "a resumed event was emitted"
+    );
+    let r = swarm(&rig.tools, json!({"action": "resume", "swarm_id": id})).await;
+    assert_eq!(r["isError"], true, "{r}");
+    let r = swarm(&rig.tools, json!({"action": "post", "swarm_id": id, "text": "again"})).await;
+    assert_eq!(r["isError"], false, "{r}");
     let r = swarm(&rig.tools, json!({"action": "stop", "swarm_id": id})).await;
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(rig.swarms.get(&id).unwrap().status, "stopped");

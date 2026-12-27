@@ -331,7 +331,7 @@ function highlightMention(node, name) {
   }
 }
 
-// Pause, Stop, Close: the swarm's controls, enabled by what its status allows.
+// Pause, Resume, Stop, Close: the swarm's controls, enabled by what its status allows.
 function actions() {
   if (!P) return;
   const s = P.row;
@@ -347,6 +347,7 @@ function actions() {
   };
   const active = s.status === 'running' || s.status === 'done';
   mk('Pause', 'tonal', () => act('pause', 'Pause this swarm?', 'Pause'), s.status !== 'running');
+  if (s.status === 'paused') mk('Resume', 'tonal', () => act('resume', 'Resume this swarm?', 'Resume'));
   mk('Stop', 'tonal', () => act('stop', 'Stop every running member?', 'Stop'), !active);
   mk('Close', 'text danger', () => closeAsk());
   box.append(row);
@@ -435,7 +436,7 @@ export function swarmTrajRow(ev) {
   if (ev.type === 'tool' && /(^|__)swarm(_|$)/.test(ev.name || '')) {
     label = `swarm: ${ev.summary || 'call'}`;
   } else if (ev.type === 'swarm') {
-    const what = { created: 'created', post: `post from ${ev.from || ''}`, paused: 'paused', stopped: 'stopped', done: 'settled', closed: 'closed' }[ev.event] || ev.event;
+    const what = { created: 'created', post: `post from ${ev.from || ''}`, paused: 'paused', resumed: 'resumed', stopped: 'stopped', done: 'settled', closed: 'closed' }[ev.event] || ev.event;
     label = `swarm ${what}`;
     if (ev.event === 'post' && ev.text) label += `: ${ev.text.slice(0, 80)}`;
   }

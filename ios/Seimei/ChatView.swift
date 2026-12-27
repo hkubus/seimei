@@ -405,7 +405,7 @@ struct ChatView: View {
         .onChange(of: bottomSignature) { oldSig, newSig in
             guard !items.isEmpty, !model.loadingOlder else { return }
             let isOpenApproval: Bool = {
-                if case .approval(_, _, _, _, _, _, _, let outcome, _, _, _, _, _, _) = items.last {
+                if case .approval(_, _, _, _, _, _, _, let outcome, _, _, _, _, _, _, _, _) = items.last {
                     return outcome == nil
                 }
                 return false
@@ -1328,11 +1328,11 @@ struct ChatRowView: View {
             shownRow(file: file, caption: caption, w: w, h: h, from: from, worker: worker)
         case .sent(_, let file, let caption, let ts, let from, let worker):
             sentRow(file: file, caption: caption, ts: ts, from: from, worker: worker)
-        case .approval(_, let aid, let who, let action, let target, let detail, let expires, let outcome, let options, let sub, let subagent, let done, let secret, let worker):
+        case .approval(_, let aid, let who, let action, let target, let detail, let expires, let outcome, let options, let sub, let subagent, let done, let secret, let worker, let swarmId, let swarmTitle):
             approvalRow(
                 aid: aid, who: who, action: action, target: target, detail: detail,
                 expires: expires, outcome: outcome, options: options, sub: sub, subagent: subagent,
-                done: done, secret: secret, worker: worker
+                done: done, secret: secret, worker: worker, swarmId: swarmId, swarmTitle: swarmTitle
             )
         }
     }
@@ -2083,7 +2083,8 @@ struct ChatRowView: View {
     private func approvalRow(
         aid: String, who: String, action: String, target: String, detail: String,
         expires: Double, outcome: String?, options: [ApprovalOption], sub: String, subagent: Bool,
-        done: ApprovalDone?, secret: SecretRequest?, worker: String = ""
+        done: ApprovalDone?, secret: SecretRequest?, worker: String = "",
+        swarmId: String = "", swarmTitle: String = ""
     ) -> some View {
         let settled = outcome != nil
         let busy = model.decidingAids.contains(aid)
@@ -2101,9 +2102,11 @@ struct ChatRowView: View {
         }()
 
         VStack(alignment: .leading, spacing: 10) {
-            // A card of a swarm member wears the swarm's badge, looked up from the worker row.
-            if !worker.isEmpty, let w = model.workers.first(where: { $0.id == worker }), !w.swarmTitle.isEmpty {
-                swarmBadge(title: w.swarmTitle, swarmId: w.swarmId)
+            // A card of a swarm member wears the swarm's badge: the event's own tag (approvals.rs), or the worker row.
+            let badgeTitle = !swarmTitle.isEmpty ? swarmTitle : (model.workers.first(where: { $0.id == worker })?.swarmTitle ?? "")
+            let badgeId = !swarmId.isEmpty ? swarmId : (model.workers.first(where: { $0.id == worker })?.swarmId ?? "")
+            if !badgeTitle.isEmpty && !badgeId.isEmpty {
+                swarmBadge(title: badgeTitle, swarmId: badgeId)
             }
             // Card header
             HStack(alignment: .center, spacing: 12) {
