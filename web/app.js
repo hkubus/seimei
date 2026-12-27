@@ -9,6 +9,7 @@ import { showSearch } from './search.js';
 import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';
 import { setUsage, renderUsage } from './usage.js';
 import { setTasks, loadTasks, tasksArchOpen, closeTasksArch } from './tasks.js';
+import { setSwarms, swarmEvent, openSwarm, closeSwarm, swarmPageOpen } from './swarms.js';
 import { account } from './account.js';
 import './local.js';
 import './voice.js';
@@ -55,6 +56,7 @@ const SHOW = { search: showSearch, threads: showThreads, agents: showAgents, wat
 
 function show(tab) {
   if (!TABS.includes(tab)) tab = 'chat';
+  if (swarmPageOpen()) closeSwarm(true);
   if (pageOpen()) closePage();
   const was = S.tab;
   S.tab = tab;
@@ -153,6 +155,11 @@ function openFromHash(hash) {
     openPage('session', decodeURIComponent(ss));
     return true;
   }
+  const sw = hash.match(/^#swarm\/(.+)$/)?.[1];
+  if (sw) {
+    openSwarm(decodeURIComponent(sw));
+    return true;
+  }
   return false;
 }
 
@@ -165,6 +172,7 @@ window.addEventListener('popstate', () => {
   else if (sheetPop()) {}
   else if (sheetOpen()) closeSheet(true);
   else if (drawerPop()) {}
+  else if (swarmPageOpen()) closeSwarm(true);
   // Closing a sheet over the page goes back to the page's own entry: the page stays.
   else if (pageOpen() && !history.state?.spage) {
     closePage();
@@ -189,6 +197,10 @@ document.addEventListener('keydown', (e) => {
   else if (artifactOpen()) closeArtifact();
   else if (sheetOpen()) closeSheet();
   else if (drawerOpen()) closeDrawer();
+  else if (swarmPageOpen()) {
+    if (history.state?.spage) history.back();
+    else closeSwarm();
+  }
   else if (pageOpen()) {
     if (history.state?.spage) history.back();
     else closePage();
@@ -300,6 +312,10 @@ function handle(ev) {
     setSessions(ev.list);
   } else if (ev.type === 'tasks') {
     setTasks(ev);
+  } else if (ev.type === 'swarms') {
+    setSwarms(ev);
+  } else if (ev.type === 'swarm') {
+    swarmEvent(ev);
   } else if (ev.type === 'threads') {
     setThreads(ev);
   } else if (ev.type === 'theme') {
@@ -612,7 +628,7 @@ async function start() {
   autosize();
   // Deep links (#thread=, #worker/, #session/) open their page cleanly.
   const hash = location.hash;
-  const isDeep = /^#(thread=|worker\/|session\/)/.test(hash);
+  const isDeep = /^#(thread=|worker\/|session\/|swarm\/)/.test(hash);
   if (!kept?.length || isDeep) show(isDeep ? 'chat' : hash.slice(1) || 'chat');
   if (isDeep) openFromHash(hash);
   render();

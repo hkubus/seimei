@@ -5,6 +5,7 @@ import { unobserveCharts } from './chart.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
 import { current as themeNow } from './theme.js';
 import { THR, threadDetails, sendSheet, threadSeen } from './threads.js';
+import { swarmCards } from './swarms.js';
 
 const page = $('agents');
 const sp = $('spage');
@@ -165,6 +166,8 @@ function changed() {
   hooks.chrome();
   if (S.tab === 'agents') renderAgents();
 }
+// swarms.js calls this when a snapshot changes while the Agents page shows.
+hooks.agentsRender = () => { if (S.tab === 'agents' && !arch.isOpen() && !pageOpen()) renderAgents(); };
 
 let agentsTimeTimer = 0;
 export function refreshRelativeTimes(root) {
@@ -366,16 +369,18 @@ function renderAgents() {
     page.scrollTop = top;
     return;
   }
-  const items = [...S.workers.filter((w) => ACTIVE.has(w.state)).map(fromWorker), ...S.sessions.map(fromSession)]
+  // Swarm members sit in their swarm's card; the standalone lists below keep the rest.
+  const standalone = (w) => !w.swarm_id;
+  const items = [...S.workers.filter((w) => ACTIVE.has(w.state) && standalone(w)).map(fromWorker), ...S.sessions.map(fromSession)]
     .filter((x) => !x.archived);
   const by = (st) => items.filter((x) => x.state === st).sort((a, b) => b.since - a.since);
   const ask = by('ask'), work = by('work'), idle = by('idle');
-  const parts = [];
+  const parts = [...swarmCards()];
   if (ask.length) parts.push(group('Needs you', 'ask', ask));
   if (work.length) parts.push(group('Working', 'work', work));
   if (idle.length) parts.push(group('Idle', 'idle', idle));
   // One given to the user (released) is with their sessions now.
-  const done = (all || S.workers).filter((w) => !ACTIVE.has(w.state) && !w.archived && w.state !== 'released').sort((a, b) => b.updated - a.updated);
+  const done = (all || S.workers).filter((w) => !ACTIVE.has(w.state) && !w.archived && w.state !== 'released' && standalone(w)).sort((a, b) => b.updated - a.updated);
   if (done.length) {
     const shown = showAll ? done : done.slice(0, 15);
     parts.push(group('Finished', 'done', shown.map(fromWorker)));

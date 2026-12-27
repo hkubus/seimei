@@ -11,6 +11,7 @@ import { renderTasks } from './tasks.js';
 import { sentDictated } from './mic.js';
 import { tintLoader } from './loader.js';
 import { createOffscreenPing } from './ping.js';
+import { swarmPill, swarmTrajRow, swarmEvent } from './swarms.js';
 
 const log = $('log');
 const thread = $('thread');
@@ -392,6 +393,18 @@ class Activity {
   add(ev) {
     this.first ??= ev.name;
     this.counts.set(ev.name, (this.counts.get(ev.name) || 0) + 1);
+    // A swarm tool call gets a compact row that jumps to the swarm page instead of a plain call row.
+    if (/(^|__)swarm(_|$)/.test(ev.name || '')) {
+      const srow = swarmTrajRow(ev);
+      if (srow) {
+        srow.classList.add('call', 'run');
+        this.calls.append(srow);
+        this.rows.set(ev.tool_id, { row: srow, detail: null, cmd: null, out: null, name: ev.name, swarm: true });
+        this.running++;
+        this.label();
+        return;
+      }
+    }
     const row = el('button', 'call sl run');
     row.type = 'button';
     row.append(el('b', null, ev.name.startsWith('mcp__') ? ev.name.split('__').pop() : ev.name), el('span', null, ev.summary));
@@ -479,6 +492,13 @@ class Activity {
     if (!r || !r.row.classList.contains('run')) return;
     r.row.classList.remove('run');
     r.row.classList.toggle('err', ev.error);
+    // A swarm row has no output box; its result only settles the running state.
+    if (r.swarm) {
+      this.running--;
+      if (ev.error) this.failed++;
+      this.label();
+      return;
+    }
     const text = ev.text || '';
     if (text || !r.cmd) {
       r.out.textContent = text || 'No output';
@@ -659,13 +679,14 @@ function threadLine(ev) {
 // What a shikigami event shows in chat, or nothing: the user wrote their own reply on its page.
 function workerCard(ev) {
   const name = el('b', null, ev.name);
+  const pill = swarmPill(ev);
   if (ev.event === 'replied' || ev.event === 'settled') return null;
-  if (ev.event === 'summoned') return evline(ev, '', name, el('small', null, model(ev)));
-  if (ev.event === 'failed') return evline(ev, 'failed ', name, ' failed', el('small', null, oneSentence(firstLine(ev.text))));
+  if (ev.event === 'summoned') return evline(ev, '', name, pill, el('small', null, model(ev)));
+  if (ev.event === 'failed') return evline(ev, 'failed ', name, pill, ' failed', el('small', null, oneSentence(firstLine(ev.text))));
   if (ev.event === 'done') {
     const report = el('div', 'report');
     report.dataset.worker = ev.worker;
-    report.append(evline(ev, '', name, ' finished'));
+    report.append(evline(ev, '', name, pill, ' finished'));
     if (ev.text) {
       const body = el('div', 'rbody');
       rich(body, ev.text);
@@ -684,6 +705,7 @@ function workerCard(ev) {
   const head = el('div', 'head');
   const title = el('div', 'title');
   title.append(name);
+  if (pill) title.append(pill);
   // A question that went stale is marked done here, with nothing sent.
   const done = el('button', 'btn icon settle');
   done.type = 'button';
@@ -1022,6 +1044,8 @@ function approvalCard(ev) {
   const actor = whoName(ev.who);
   const who = ev.subagent ? `${actor}'s subagent` : actor;
   title.append(el('b', null, question ? `${who} asked a question` : `${who} wants to ${ev.target}`));
+  const pill = swarmPill(ev);
+  if (pill) title.append(pill);
   // The subtitle names what it touches, not the title again: the session a command names, the file an edit writes.
   const sub = approvalSub(ev);
   if (sub) title.append(el('span', 'sub', sub));
@@ -1630,7 +1654,8 @@ function resets(t) {
 const REPEAT = 900;
 
 // Events in lane "t" happened on their own (crates/core/src/events.rs): the trajectory renders them, the chat folds each run into one line.
-const inTraj = (ev) => ev.lane === 't';
+// Swarm board and lifecycle events are trajectory material: what the swarm did on its own.
+const inTraj = (ev) => ev.lane === 't' || ev.type === 'swarm';
 
 // Texts of the user's and seimei's messages by event id, for reply anchors and quotes.
 const said = new Map();
@@ -1658,6 +1683,7 @@ function isQuietSystem(ev) {
 
 function foldLabel(ev) {
   if (ev.type === 'worker') return `${ev.name} ${ENDED[ev.event] || ev.event}`;
+  if (ev.type === 'swarm') return `swarm ${ev.event || ''}`.trim();
   if (ev.type === 'system') return isQuietSystem(ev) ? '' : noteText(ev).replace(/\.$/, '');
   if (ev.type === 'rate_limit') return limitText(ev);
   // A reply of the user's turn that seimei marked trajectory:.
@@ -2724,6 +2750,12 @@ export class Renderer {
     if (ev.type === 'system') {
       if (this.legacy && (ev.level === 'error' || ev.text === 'Stopped')) this.legacy.broken = true;
       this.note(ev);
+    }
+    else if (ev.type === 'swarm') {
+      // A board hop or lifecycle event: one compact row that jumps to the swarm page.
+      swarmEvent(ev);
+      const row = swarmTrajRow(ev);
+      if (row) this.put(row);
     }
     else if (ev.type === 'worker') {
       const open = this.asks.get(ev.worker);
