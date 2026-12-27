@@ -254,7 +254,11 @@ fn brief_of(r: &Record) -> Value {
     // The ring fills toward the point where this shikigami compacts.
     let context = match cap {
         Some(cap) if used > 0.0 => json!((100.0 * used / cap).round()),
-        _ => b["context"].clone(),
+        _ if b["context"].is_number() => b["context"].clone(),
+        _ => match r.last_context {
+            Some(pct) if pct > 0 => json!(pct),
+            _ => Value::Null,
+        },
     };
     let project = if b["project"].is_string() {
         b["project"].clone()
@@ -269,12 +273,16 @@ enum Cmd {
         text: String,
         shown: Option<String>,
         files: Vec<Value>,
+        images: Vec<(String, String)>,
         /// More fields for its user event in the log.
         extra: Map<String, Value>,
         done: oneshot::Sender<Result<(), String>>,
     },
     Stop {
         done: oneshot::Sender<()>,
+    },
+    Compact {
+        done: oneshot::Sender<Result<String, String>>,
     },
     Tune {
         effort: Option<String>,
@@ -372,6 +380,9 @@ pub struct Record {
     /// Number of context compactions observed on this worker.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub compactions: u64,
+    /// Last reported context usage percent (for ACP/Codex harnesses without Claude JSONL transcripts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_context: Option<i64>,
     /// "acp:<agent>"; None for the default harness.
     pub harness: Option<String>,
     /// The plugin groups summon granted.
@@ -542,10 +553,19 @@ impl Worker {
         }
     }
 
-    /// Its permission mode: what summon or the user set, else the configured one.
+    /// Its permission mode: what summon or the user set, else the configured one (dispatcher's for threads).
     pub fn mode(&self) -> String {
         let m = self.rec.lock().unwrap().mode.clone();
-        m.filter(|m| !m.is_empty()).unwrap_or_else(|| self.pool().mode.clone())
+        if let Some(m) = m.filter(|m| !m.is_empty()) {
+            return m;
+        }
+        let pool = self.pool();
+        if self.is_thread()
+            && let Some(m) = pool.thread_mode.get()
+        {
+            return m.clone();
+        }
+        pool.mode.clone()
     }
 
     /// A new state, with what else f changes; its board task follows.
@@ -572,9 +592,15 @@ impl Worker {
         }
     }
 
-    fn add(&self, ev: Value) {
+    pub(crate) fn add(&self, ev: Value) {
+        self.add_event(ev);
+    }
+
+    /// Appends an event to this worker or thread log and notifies live subscribers.
+    pub fn add_event(&self, ev: Value) -> crate::events::Event {
         let ev = self.log.add(ev);
         self.pool().events.flash(json!({"type": "w", "worker": self.id, "ev": &*ev}));
+        ev
     }
 
     /// The latest step, for the Agents page; the next listing write carries it to disk.
@@ -595,6 +621,10 @@ impl Worker {
         let Some(card) = open_card(&mut self.cards.lock().unwrap(), seq, text.clone()) else { return };
         self.edit(|r| r.card = card.clone());
         let pool = self.pool();
+        if self.is_thread() {
+            pool.changed_threads();
+            return;
+        }
         pool.changed();
         let state = if card.is_some() { "asking".to_string() } else { self.state() };
         let card_note = card.as_deref().map(|t| format!("permission card: {t}"));
@@ -610,12 +640,24 @@ impl Worker {
         self.rec.lock().unwrap().tools.iter().filter(|g| enabled.contains(g)).cloned().collect()
     }
 
-    /// Its system prompt: the shikigami prompt with its name, the machine and the plugins' notes filled in.
+    /// Its system prompt: dispatcher-grade for side threads, or shikigami prompt with plugins' notes filled in.
     pub fn prompt(&self) -> String {
         let r = self.rec();
         let pool = self.pool();
         if r.thread.is_some() {
-            return thread::prompt(&pool.about);
+            let notes_path = pool.state.join("notes.md").display().to_string();
+            let ask = if self.agent().is_some() { "mcp__seimei__ask" } else { "AskUserQuestion" };
+            let groups = pool.plugins.names();
+            let grants = if groups.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "- summon's tools option grants a shikigami plugin tool groups ({}); it gets none unless you grant \
+                     them, and they come with the same cards and rules as yours.\n",
+                    groups.join(", ")
+                )
+            };
+            return thread::prompt(&pool.about, &notes_path, ask, &grants, &pool.plugins.prompt(None));
         }
         let subagents = if r.subagents.is_empty() { &crate::plan::get().quick } else { &r.subagents };
         let (subagents_line, steps_line) = if self.agent().is_some() {
@@ -745,7 +787,15 @@ impl Worker {
             ),
         };
         let (mcp_servers, mcp_stdio_servers, mcp_config_file, own_server, own_stdio_server, allowed_tools) = if thread {
-            (Map::new(), Map::new(), None, Map::new(), Map::new(), vec![])
+            let plugins = &pool.plugins;
+            (
+                plugins.servers(&r.name, Some(&self.id), None),
+                plugins.stdio_servers(&r.name, Some(&self.id), None),
+                Some(plugins.config_file(&self.id)),
+                plugins.own_seimei_server(&r.name, &self.id),
+                plugins.own_seimei_stdio_server(&r.name, &self.id),
+                plugins.allowed(None),
+            )
         } else {
             let (plugins, groups) = (&pool.plugins, self.granted());
             (
@@ -760,7 +810,11 @@ impl Worker {
         let mut env = match (&agent, thread) {
             // ACP sessions share one process per agent config, so generic ACP env stays session-neutral.
             (Some(a), _) => pool.plugins.env(if a.protocol == "codex" { &r.name } else { "seimei" }),
-            (None, true) => harness::worker_env(&crate::plan::get().quick, None),
+            (None, true) => {
+                let mut e = pool.plugins.env(&r.name);
+                e.extend(harness::worker_env(&crate::plan::get().quick, None));
+                e
+            }
             (None, false) => self.env(),
         };
         // Mark shikigami worker subprocesses (never dispatcher or side threads) so native agent hooks can scope to workers.
@@ -823,6 +877,17 @@ impl Worker {
         files: Vec<Value>,
         extra: Map<String, Value>,
     ) -> Result<(), String> {
+        self.send_with_images(text, shown, files, vec![], extra).await
+    }
+
+    pub(super) async fn send_with_images(
+        self: &Arc<Self>,
+        text: &str,
+        shown: Option<&str>,
+        files: Vec<Value>,
+        images: Vec<(String, String)>,
+        extra: Map<String, Value>,
+    ) -> Result<(), String> {
         if self.state() == "released" {
             return Err(format!(
                 "{} is now your own session. Message it there, or tap Hand off to return it.",
@@ -835,7 +900,14 @@ impl Worker {
         let _wt = self.worktree_lock.read().await;
         self.log.set_cache(crate::events::CACHE);
         let (done, rx) = oneshot::channel();
-        self.cmd(Cmd::Send { text: text.into(), shown: shown.map(String::from), files, extra, done });
+        self.cmd(Cmd::Send { text: text.into(), shown: shown.map(String::from), files, images, extra, done });
+        rx.await.unwrap_or_else(|_| Err("its session ended".into()))
+    }
+
+    /// Manually compacts this session's context (used by `/compact` and the thread details sheet).
+    pub async fn compact(self: &Arc<Self>) -> Result<String, String> {
+        let (done, rx) = oneshot::channel();
+        self.cmd(Cmd::Compact { done });
         rx.await.unwrap_or_else(|_| Err("its session ended".into()))
     }
 
@@ -1545,6 +1617,10 @@ struct Session {
     just_compacted: bool,
     /// Context size recorded at the last compaction (or post-compact trough) to prevent repeat re-compaction loops.
     last_compact_ctx: Option<i64>,
+    /// Buffered opening delta text while an unnamed side thread's first line may still be `title: ...`.
+    delta_buf: String,
+    /// True once the opening `title:` check passed for the current streaming turn.
+    delta_head_done: bool,
     /// Follow-up sends deferred while `compacting_cap` runs so they execute cleanly after compaction ends.
     deferred_sends: VecDeque<DeferredSend>,
     /// True after a compaction so the next follow-up message re-injects the concise worker closing contract.
@@ -1555,6 +1631,7 @@ struct DeferredSend {
     text: String,
     shown: Option<String>,
     files: Vec<Value>,
+    images: Vec<(String, String)>,
     extra: Map<String, Value>,
     done: oneshot::Sender<Result<(), String>>,
 }
@@ -1730,6 +1807,8 @@ impl Session {
             compacting_cap: false,
             just_compacted: false,
             last_compact_ctx: None,
+            delta_buf: String::new(),
+            delta_head_done: false,
             deferred_sends: VecDeque::new(),
             contract_due: false,
         }
@@ -1798,6 +1877,8 @@ impl Session {
         self.chunk.clear();
         self.chunk_until = None;
         self.streamed = false;
+        self.delta_buf.clear();
+        self.delta_head_done = false;
         self.shells.clear();
         self.shell_wait = false;
         self.timeout_due = None;
@@ -1859,12 +1940,15 @@ impl Session {
 
     async fn command(&mut self, c: Cmd) {
         match c {
-            Cmd::Send { text, shown, files, extra, done } => {
+            Cmd::Send { text, shown, files, images, extra, done } => {
                 if self.compacting_cap {
-                    self.deferred_sends.push_back(DeferredSend { text, shown, files, extra, done });
+                    self.deferred_sends.push_back(DeferredSend { text, shown, files, images, extra, done });
                 } else {
-                    let _ = done.send(self.send(&text, shown, files, extra).await);
+                    let _ = done.send(self.send(&text, shown, files, images, extra).await);
                 }
+            }
+            Cmd::Compact { done } => {
+                let _ = done.send(self.compact_now().await);
             }
             Cmd::Quiet { text, done } => self.quiet_turn(&text, done).await,
             Cmd::Stop { done } => {
@@ -1908,18 +1992,52 @@ impl Session {
 
     /// Sends `text` to the connected harness, reconnecting once if a previously connected child died before the write.
     pub(super) async fn write_prompt(&mut self, text: &str) -> Result<(), String> {
+        self.write_prompt_with(text, &[]).await
+    }
+
+    /// Sends `text` and optional inline images to the connected harness, reconnecting once on a stale child.
+    async fn write_prompt_with(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
         let was_connected = self.session.is_some();
         self.connect().await?;
-        let res = self.session.as_mut().expect("a session").send(text, &[]);
+        let res = self.session.as_mut().expect("a session").send(text, images);
         match res {
             Ok(()) => Ok(()),
             Err(_) if was_connected => {
                 self.close().await;
                 self.connect().await?;
-                self.session.as_mut().expect("a session").send(text, &[])
+                self.session.as_mut().expect("a session").send(text, images)
             }
             Err(e) => Err(e),
         }
+    }
+
+    async fn compact_now(&mut self) -> Result<String, String> {
+        if self.compacting_cap {
+            return Err("compaction is already running".into());
+        }
+        if self.turn || ACTIVE.contains(&self.w.state().as_str()) {
+            return Err("it is busy; wait for the current turn or run /stop first".into());
+        }
+        if !self.w.rec().started {
+            return Err("no session to compact yet".into());
+        }
+        self.idle = None;
+        self.pool.warm_remove(&self.w.id);
+        self.connect().await?;
+        let Some(h) = self.session.as_mut() else {
+            return Err("not connected".into());
+        };
+        self.w.add(json!({"type": "system", "text": "Compacting context on request."}));
+        self.compacting_cap = true;
+        self.just_compacted = true;
+        self.turn = true;
+        if let Err(e) = h.compact().await {
+            self.compacting_cap = false;
+            self.turn = false;
+            self.go_idle();
+            return Err(e);
+        }
+        Ok("Compacting context now.".into())
     }
 
     async fn send(
@@ -1927,6 +2045,7 @@ impl Session {
         text: &str,
         shown: Option<String>,
         files: Vec<Value>,
+        images: Vec<(String, String)>,
         extra: Map<String, Value>,
     ) -> Result<(), String> {
         self.idle = None;
@@ -1952,12 +2071,14 @@ impl Session {
         if !was_turn && self.shells.is_empty() && self.w.tools_stale.load(Ordering::SeqCst) {
             self.close().await;
         }
-        self.write_prompt(&styled).await?;
+        self.write_prompt_with(&styled, &images).await?;
         // Always clear peer_handed_off on every incoming message so a mid-turn reply cannot suppress the final report.
         self.w.peer_handed_off.store(false, Ordering::SeqCst);
         self.stopping = false;
         self.stop_due = None;
         self.grace = None;
+        self.delta_buf.clear();
+        self.delta_head_done = false;
         if !was_turn {
             self.last_text.clear();
             self.message.clear();
@@ -1981,10 +2102,8 @@ impl Session {
         let h = crate::harness::connect(self.w.spec()?).await?;
         self.w.tools_stale.store(false, Ordering::SeqCst);
         let r = self.w.rec();
-        if !self.w.is_thread() {
-            // Its plugins run under this process: their session token is good only from there.
-            self.pool.plugins.root(&r.name, Some(&self.w.id), h.pid());
-        }
+        // Its plugins run under this process: their session token is good only from there.
+        self.pool.plugins.root(&r.name, Some(&self.w.id), h.pid());
         let sid = h.session_id();
         if !started {
             let changed = self.w.edit(|r| {
@@ -2146,8 +2265,52 @@ impl Session {
     /// Flushes streamed text chunks as one assistant event.
     fn flush_chunk(&mut self) {
         self.chunk_until = None;
+        self.delta_buf.clear();
+        self.delta_head_done = false;
         let text = std::mem::take(&mut self.chunk);
         self.emit_reply(text, true);
+    }
+
+    /// Streams a live token delta to subscribed clients, holding back an unnamed thread's opening `title:` line.
+    fn flash_delta(&mut self, t: &str) {
+        if t.is_empty() || self.aside.is_some() || self.compacting_cap {
+            return;
+        }
+        let unnamed = !self.delta_head_done && self.w.rec().thread.is_some_and(|th| !th.named);
+        if unnamed {
+            self.delta_buf.push_str(t);
+            let trimmed = self.delta_buf.trim_start();
+            let may_be_title = "title:".starts_with(&trimmed.to_ascii_lowercase())
+                || trimmed.to_ascii_lowercase().starts_with("title:");
+            if self.delta_buf.contains('\n') || (!may_be_title && self.delta_buf.len() >= 6) {
+                self.delta_head_done = true;
+                let body = split_title(&self.delta_buf).1.to_string();
+                self.delta_buf.clear();
+                if !body.is_empty() {
+                    self.pool.events.flash(json!({"type": "w_delta", "worker": self.w.id, "text": body}));
+                }
+            }
+            return;
+        }
+        self.pool.events.flash(json!({"type": "w_delta", "worker": self.w.id, "text": t}));
+    }
+
+    /// Records the harness's reported context usage percentage on the record for ACP/Codex context rings.
+    async fn record_context(&mut self, context_cap: &str) {
+        let Some(h) = self.session.as_mut() else { return };
+        let Ok(used) = h.context_used().await else { return };
+        if used <= 0 {
+            return;
+        }
+        let cap = if self.w.is_agy() {
+            agy_worker_cap(context_cap)
+        } else {
+            CONTEXTS.iter().find(|c| c.0 == context_cap).map(|c| c.1 as i64).unwrap_or(200_000)
+        };
+        if cap > 0 {
+            let pct = ((100 * used + cap / 2) / cap).clamp(1, 100);
+            self.w.edit(|r| r.last_context = Some(pct));
+        }
     }
 
     async fn handle(&mut self, ev: Ev) {
@@ -2167,6 +2330,7 @@ impl Session {
                 self.streamed = true;
                 self.chunk.push_str(&t);
                 self.chunk_until = Some(Instant::now() + CHUNK_PAUSE);
+                self.flash_delta(&t);
             }
             Ev::Reply(text) => {
                 if self.compacting_cap {
@@ -2335,15 +2499,17 @@ impl Session {
         self.polling.on_turn_end();
         if std::mem::take(&mut self.compacting_cap) {
             self.turn = false;
+            let cap = self.w.rec().context_cap;
             if let Some(h) = self.session.as_mut()
                 && let Ok(used_after) = h.context_used().await
                 && used_after > 0
             {
                 self.last_compact_ctx = Some(used_after);
             }
+            self.record_context(&cap).await;
             let mut started_followup = false;
             while let Some(d) = self.deferred_sends.pop_front() {
-                let res = self.send(&d.text, d.shown, d.files, d.extra).await;
+                let res = self.send(&d.text, d.shown, d.files, d.images, d.extra).await;
                 if res.is_ok() {
                     started_followup = true;
                 }
@@ -2397,6 +2563,7 @@ impl Session {
         let unsent = self.note_dropped(end.dropped);
         let stopped = std::mem::take(&mut self.stopping) || end.error.as_deref() == Some("cancelled");
         if self.w.is_thread() {
+            self.record_context(&r.context_cap).await;
             let raw = if said.is_empty() { &self.last_text } else { &said };
             let text = split_title(raw).1.trim().to_string();
             let error = end.error.map(|reason| {
@@ -2408,6 +2575,9 @@ impl Session {
                     })
             });
             self.thread_finish(text, error, stopped);
+            if !self.maybe_cap_compact(&r.context_cap, stopped).await {
+                self.go_idle();
+            }
             return;
         }
         let trivial = end.result.is_some() && (said == "No response requested." || said.is_empty() && !self.turn_text);
@@ -2461,17 +2631,17 @@ impl Session {
             let handed_off = self.w.peer_handed_off.swap(false, Ordering::SeqCst);
             self.done(&text, handed_off);
         }
+        self.record_context(&r.context_cap).await;
         if !self.maybe_cap_compact(&r.context_cap, stopped).await {
             self.go_idle();
         }
     }
 
-    /// Enforce `context_cap` at turn boundaries on Antigravity workers; returns true when a `/compact` turn started.
+    /// Enforce `context_cap` at turn boundaries on Antigravity sessions; returns true when a `/compact` turn started.
     async fn maybe_cap_compact(&mut self, context_cap: &str, stopped: bool) -> bool {
         if stopped
-            || self.w.is_thread()
             || !self.w.is_agy()
-            || !matches!(self.w.state().as_str(), "done" | "asking")
+            || !matches!(self.w.state().as_str(), "done" | "asking" | "idle")
         {
             return false;
         }
@@ -2567,12 +2737,12 @@ impl Session {
         self.schedule_idle();
     }
 
-    /// Schedules idle disconnect: warm 5m LRU pool for done/asking Antigravity workers, 5s disconnect otherwise.
+    /// Schedules idle disconnect: warm 5m LRU pool for idle Antigravity sessions, 5s disconnect otherwise.
     fn schedule_idle(&mut self) {
         if self.w.tools_stale.load(Ordering::SeqCst) {
             self.pool.warm_remove(&self.w.id);
             self.idle = Some(Instant::now());
-        } else if self.w.is_agy() && !self.w.is_thread() && matches!(self.w.state().as_str(), "done" | "asking") {
+        } else if self.w.is_agy() && matches!(self.w.state().as_str(), "done" | "asking" | "idle") {
             self.idle = Some(Instant::now() + WARM_IDLE_DISCONNECT);
             self.pool.warm_register(&self.w.id);
         } else {
@@ -2582,7 +2752,7 @@ impl Session {
     }
 }
 
-/// What a shikigami's harness asks of seimei: permission cards, the audit's hooks, its own tools.
+/// What a shikigami or side thread's harness asks of seimei: permission cards, the audit's hooks, its own tools.
 struct Side {
     w: Arc<Worker>,
 }
@@ -2595,12 +2765,23 @@ impl Side {
             let pool = w.pool();
             let waiting = |t: Option<String>| w.waiting_card(seq, t);
             let name = w.name();
+            if w.is_thread() && req.tool_name == "AskUserQuestion" {
+                waiting(Some("has a question".into()));
+                let d = crate::permissions::ask_for(&pool.approvals, &name, Some(&w.id), &req.input).await;
+                waiting(None);
+                return d.permission;
+            }
+            let ceiling = if w.is_thread() {
+                pool.thread_mode.get().map(String::as_str).unwrap_or(&pool.mode)
+            } else {
+                pool.mode.as_str()
+            };
             let d = crate::permissions::can_use(
                 &pool.approvals,
                 &name,
                 Some(&w.id),
                 &req,
-                &pool.mode,
+                ceiling,
                 &mode,
                 Some(&waiting),
             )
@@ -2619,11 +2800,7 @@ impl Callbacks for Side {
         self.w.mode()
     }
 
-    fn check_acp(&self, tool: &str, input: &Value, own: &[String]) -> Mode {
-        if self.w.is_thread() {
-            let r = self.w.rec();
-            return crate::harness::acp::acp_thread_mode(tool, input, Path::new(&r.cwd), &self.w.pool().denied());
-        }
+    fn check_acp(&self, tool: &str, _input: &Value, own: &[String]) -> Mode {
         acp_mode(&self.w.mode(), tool, own)
     }
 
@@ -2637,9 +2814,20 @@ impl Callbacks for Side {
     }
 
     fn spawned(&self, pid: u32) {
-        if !self.w.is_thread() {
-            self.w.pool().plugins.root(&self.w.name(), Some(&self.w.id), Some(pid));
-        }
+        self.w.pool().plugins.root(&self.w.name(), Some(&self.w.id), Some(pid));
+    }
+
+    fn ask(&self, input: Value) -> Fut<'_, Permission> {
+        let w = self.w.clone();
+        let seq = w.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        Box::pin(async move {
+            let pool = w.pool();
+            let name = w.name();
+            w.waiting_card(seq, Some("has a question".into()));
+            let d = crate::permissions::ask_for(&pool.approvals, &name, Some(&w.id), &input).await;
+            w.waiting_card(seq, None);
+            d.permission
+        })
     }
 }
 
@@ -2667,6 +2855,12 @@ impl Handler for Side {
     fn mcp(&self, server: String, message: Value) -> BoxFuture<Option<Value>> {
         let w = self.w.clone();
         Box::pin(async move {
+            if w.is_thread() && server == "seimei" {
+                let tools = w.pool().tools.get().and_then(|t| t.upgrade());
+                if let Some(tools) = tools {
+                    return tools.handle_for(message, Some(w)).await;
+                }
+            }
             if server != "shikigami" {
                 let id = message.get("id").cloned().unwrap_or(Value::Null);
                 let error = json!({"code": -32601, "message": format!("Server '{server}' not found")});
@@ -2867,9 +3061,13 @@ pub struct Pool {
     pub agents: OnceLock<BTreeMap<String, Agent>>,
     /// The default harness for shikigami when summon names none (config [workers] harness), set once at startup.
     pub default_harness: OnceLock<String>,
-    /// The dispatcher's ACP harness and explicit model, for side threads; set once at startup.
+    /// The dispatcher's ACP harness, explicit model, permission mode, and cwd, for side threads; set once at startup.
     pub thread_harness: OnceLock<String>,
     pub thread_model: OnceLock<String>,
+    pub thread_mode: OnceLock<String>,
+    pub thread_cwd: OnceLock<PathBuf>,
+    /// The dispatcher's own MCP tools, shared with side threads; set once at startup.
+    pub tools: OnceLock<Weak<crate::tools::Tools>>,
     /// The paths no agent may read or edit (config [approvals] deny_paths), set once at startup.
     pub deny_paths: OnceLock<Vec<String>>,
     batch: Mutex<Batch>,
@@ -2927,6 +3125,9 @@ impl Pool {
                 default_harness: OnceLock::new(),
                 thread_harness: OnceLock::new(),
                 thread_model: OnceLock::new(),
+                thread_mode: OnceLock::new(),
+                thread_cwd: OnceLock::new(),
+                tools: OnceLock::new(),
                 deny_paths: OnceLock::new(),
                 batch: Mutex::new(vec![]),
                 flushing: AtomicBool::new(false),
@@ -2957,6 +3158,14 @@ impl Pool {
         let _ = pool.plugins.share.set(Box::new(move |pid, tool, args| match me.upgrade() {
             Some(pool) => pool.share_for(pid, tool, args),
             None => crate::tools::text("seimei is shutting down", true),
+        }));
+        let me = Arc::downgrade(&pool);
+        let _ = pool.approvals.mirror.set(Box::new(move |id, ev| {
+            if let Some(pool) = me.upgrade()
+                && let Some(t) = pool.thread(id).filter(|t| t.id == id)
+            {
+                t.add(ev.clone());
+            }
         }));
         Ok(pool)
     }
@@ -3308,6 +3517,26 @@ impl Pool {
             out.push(m);
         }
         out
+    }
+
+    /// Metrics for one side thread, matching `metrics()`'s shape for the Thread Details sheet.
+    pub fn thread_metrics(&self, cost: &Cost, events: &WorkerEvents, id: &str) -> Option<Value> {
+        let w = self.thread(id).filter(|w| w.id == id)?;
+        cost.refresh();
+        let mut spend = cost.sessions(0.0, f64::INFINITY);
+        let extra = self.usage.extra_sessions(&crate::agy::default_root(), &crate::usage_cache::default_codex_root());
+        for (sid, s) in extra {
+            spend.entry(sid).or_default().merge(&s);
+        }
+        let by_worker = events.get();
+        let at = now();
+        let rec = w.rec();
+        let log = w.log.scan_user_events();
+        let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
+        let s = spend.get(&rec.session_id);
+        let mut m = metrics::worker_evs(&rec, &log, evs, s, at);
+        m["harness"] = json!(self.harness_key(rec.harness.as_deref()));
+        Some(m)
     }
 
     /// Per-session metadata for all shikigami and side threads, keyed by session id, for Usage enrichment.

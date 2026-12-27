@@ -247,6 +247,8 @@ impl App {
         if let Some(m) = &disp.explicit_model {
             let _ = pool.thread_model.set(m.clone());
         }
+        let _ = pool.thread_mode.set(disp.mode.clone());
+        let _ = pool.thread_cwd.set(disp.cwd.clone());
         let (files, uploads, artifacts) = (pool.files.clone(), pool.uploads.clone(), pool.artifacts.clone());
         let p = pool.clone();
         let _ = audit.tell.set(Box::new(move |w, line, urgent, key| p.tell(w, line, urgent, key)));
@@ -295,10 +297,18 @@ impl App {
             offer: Default::default(),
         });
         // A harness that cannot serve the dispatcher's tools in-process reaches them through the plugin socket.
+        let _ = pool.tools.set(Arc::downgrade(&tools));
         let weak = Arc::downgrade(&tools);
         let _ = pool.plugins.seimei.set(Box::new(move |msg| {
             let tools = weak.upgrade();
             Box::pin(async move { tools?.handle(msg).await })
+        }));
+        let weak_for = Arc::downgrade(&tools);
+        let weak_pool = Arc::downgrade(&pool);
+        let _ = pool.plugins.seimei_for.set(Box::new(move |msg, worker_id| {
+            let tools = weak_for.upgrade();
+            let thread = worker_id.and_then(|id| weak_pool.upgrade()?.thread(&id).filter(|t| t.id == id));
+            Box::pin(async move { tools?.handle_for(msg, thread).await })
         }));
         let reader = tools.clone();
         let about = disp.about.clone();
@@ -396,8 +406,15 @@ impl App {
     }
 
     /// Pictures carry their size, so lazy images keep their space before they load.
-    fn sized<'a>(&self, ev: &'a Value) -> Cow<'a, Value> {
+    pub(crate) fn sized<'a>(&self, ev: &'a Value) -> Cow<'a, Value> {
         let mut ev = Cow::Borrowed(ev);
+        if ev["type"] == "w" && ev.get("ev").is_some_and(Value::is_object) {
+            let inner = self.sized(&ev["ev"]);
+            if matches!(inner, Cow::Owned(_)) {
+                ev.to_mut()["ev"] = inner.into_owned();
+            }
+            return ev;
+        }
         if ev["type"] == "image"
             && ev.get("w").is_none()
             && let Some([w, h]) = self.files.dims(ev["file"].as_str().unwrap_or(""))
@@ -428,6 +445,11 @@ impl App {
     /// Metrics for every shikigami (or one), newest first. Blocking: it prices transcripts.
     fn metrics(&self, only: Option<&str>) -> Vec<Value> {
         self.pool.metrics(&self.cost, &self.worker_events, only)
+    }
+
+    /// Metrics for one side thread. Blocking: it prices transcripts.
+    pub(crate) fn thread_metrics(&self, id: &str) -> Option<Value> {
+        self.pool.thread_metrics(&self.cost, &self.worker_events, id)
     }
 }
 
@@ -815,13 +837,16 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/workers/{id}/laptop", post(worker_laptop))
         .route("/api/workers/{id}/release", post(worker_release))
         .route("/api/threads", get(threads::list).post(threads::start))
-        .route("/api/threads/{id}", get(threads::history))
+        .route("/api/threads/{id}", get(threads::history).delete(threads::delete))
         .route("/api/threads/{id}/send", post(threads::send))
         .route("/api/threads/{id}/stop", post(threads::stop))
         .route("/api/threads/{id}/summary", post(threads::summary))
         .route("/api/threads/{id}/post", post(threads::post))
         .route("/api/threads/{id}/seen", post(threads::seen))
         .route("/api/threads/{id}/tune", post(threads::tune))
+        .route("/api/threads/{id}/mode", post(threads::mode))
+        .route("/api/threads/{id}/compact", post(threads::compact))
+        .route("/api/threads/{id}/metrics", get(threads::metrics))
         .route("/api/threads/{id}/rename", post(threads::rename))
         .route("/api/threads/{id}/archive", post(threads::archive))
         .route("/api/threads/{id}/shikigami", post(threads::shikigami))
@@ -892,7 +917,7 @@ fn ok(v: Value) -> Response {
 }
 
 /// Runs a blocking closure off the async runtime and wraps its JSON result as a 200 response.
-async fn blocking_json<F>(f: F) -> Response
+pub(crate) async fn blocking_json<F>(f: F) -> Response
 where
     F: FnOnce() -> Value + Send + 'static,
 {
@@ -2415,34 +2440,15 @@ async fn worker_history(
 const MAX_IMAGES: usize = 6;
 const MAX_FILES: usize = 10;
 
-async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
-    let mut b = body(&bytes)?;
-    drop(bytes);
-    let said = as_text(&b["text"]).trim().to_string();
-    let take_list = |b: &mut Value, k: &str| match b[k].take() {
-        Value::Null => Some(vec![]),
-        Value::Array(a) => Some(a),
-        _ => None,
-    };
-    let (Some(mut images), Some(attached)) = (take_list(&mut b, "images"), take_list(&mut b, "files")) else {
-        return Err(text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files")));
-    };
-    if (said.is_empty() && images.is_empty() && attached.is_empty())
-        || images.len() > MAX_IMAGES
-        || attached.len() > MAX_FILES
-    {
-        return Err(text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files")));
+/// Validates, decodes, and stores inline base64 images, appending animated GIF sidecar entries into `infos`.
+pub(crate) async fn decode_images(
+    app: &App,
+    mut images: Vec<Value>,
+    infos: &mut Vec<Value>,
+) -> Result<(Vec<String>, Vec<(String, String)>), Response> {
+    if images.len() > MAX_IMAGES {
+        return Err(text(StatusCode::BAD_REQUEST, &format!("up to {MAX_IMAGES} images")));
     }
-    let id = |v: &Value| v.as_str().map_or_else(|| v.to_string(), String::from);
-    let ids: Vec<String> = attached.iter().map(id).collect();
-    let uploads = app.uploads.clone();
-    let infos: Option<Vec<Value>> = tokio::task::spawn_blocking(move || {
-        ids.iter().map(|i| uploads.model_info(i)).collect()
-    })
-    .await
-    .ok()
-    .flatten();
-    let Some(mut infos) = infos else { return Err(text(StatusCode::BAD_REQUEST, "unknown file")) };
     // Every image is checked before any is stored, so a refused one leaves none behind.
     let mut decoded: Vec<(Vec<u8>, String)> = Vec::with_capacity(images.len());
     for img in &mut images {
@@ -2500,6 +2506,38 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
             Err(e) => return Err(text(StatusCode::INTERNAL_SERVER_ERROR, &seimei_core::util::chars(&e, 200))),
         }
     }
+    Ok((names, saved))
+}
+
+async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
+    let mut b = body(&bytes)?;
+    drop(bytes);
+    let said = as_text(&b["text"]).trim().to_string();
+    let take_list = |b: &mut Value, k: &str| match b[k].take() {
+        Value::Null => Some(vec![]),
+        Value::Array(a) => Some(a),
+        _ => None,
+    };
+    let (Some(images), Some(attached)) = (take_list(&mut b, "images"), take_list(&mut b, "files")) else {
+        return Err(text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files")));
+    };
+    if (said.is_empty() && images.is_empty() && attached.is_empty())
+        || images.len() > MAX_IMAGES
+        || attached.len() > MAX_FILES
+    {
+        return Err(text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files")));
+    }
+    let id = |v: &Value| v.as_str().map_or_else(|| v.to_string(), String::from);
+    let ids: Vec<String> = attached.iter().map(id).collect();
+    let uploads = app.uploads.clone();
+    let infos: Option<Vec<Value>> = tokio::task::spawn_blocking(move || {
+        ids.iter().map(|i| uploads.model_info(i)).collect()
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(mut infos) = infos else { return Err(text(StatusCode::BAD_REQUEST, "unknown file")) };
+    let (names, saved) = decode_images(&app, images, &mut infos).await?;
     let cid = Some(seimei_core::util::chars(&as_text(&b["cid"]), 40)).filter(|c| !c.is_empty());
     if names.is_empty()
         && infos.is_empty()
@@ -2655,6 +2693,42 @@ async fn attached(app: &App, files: &Value) -> Result<Vec<Value>, Response> {
 
 fn worker_of(app: &App, id: &str) -> Result<Arc<seimei_core::workers::Worker>, Response> {
     app.pool.get(id).ok_or_else(|| text(StatusCode::NOT_FOUND, "404: Not Found"))
+}
+
+/// Parsed user message with optional uploaded files and inline base64 images.
+pub(crate) struct SaidMedia {
+    pub text: String,
+    pub shown: String,
+    pub chips: Vec<Value>,
+    pub image_names: Vec<String>,
+    pub images: Vec<(String, String)>,
+}
+
+/// What the user wrote, with attached files and optional inline images decoded and saved.
+pub(crate) async fn said_media(app: &App, b: &mut Value) -> Result<SaidMedia, Response> {
+    let shown = as_text(&b["text"]).trim().to_string();
+    let mut infos = attached(app, &b["files"]).await?;
+    let raw_images = match b["images"].take() {
+        Value::Null => vec![],
+        Value::Array(a) => a,
+        _ => return Err(text(StatusCode::BAD_REQUEST, &format!("up to {MAX_IMAGES} images"))),
+    };
+    let (image_names, images) = decode_images(app, raw_images, &mut infos).await?;
+    let mut text = shown.clone();
+    if !infos.is_empty() {
+        text += ATTACHED;
+        text += &infos
+            .iter()
+            .map(|i| i["model_path"].as_str().or_else(|| i["path"].as_str()).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let chips = infos
+        .iter()
+        .filter(|i| !i["hidden"].as_bool().unwrap_or(false))
+        .map(|i| json!({"id": i["id"], "name": i["name"], "size": i["size"], "kind": i["kind"]}))
+        .collect();
+    Ok(SaidMedia { text: text.trim().to_string(), shown, chips, image_names, images })
 }
 
 /// What the user wrote, with the paths of their files for the session, and the files as chips for the log.

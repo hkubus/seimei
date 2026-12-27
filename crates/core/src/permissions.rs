@@ -401,6 +401,11 @@ pub async fn can_use(
 /// The answers go back as the tool's own (updatedInput.answers, question to label), so the model reads them as the user's choice.
 /// A card counts as skipped after DISPATCHER_WAIT.
 pub(crate) async fn ask(approvals: &Approvals, who: &str, input: &Value) -> Decided {
+    ask_for(approvals, who, None, input).await
+}
+
+/// AskUserQuestion cards scoped to an optional worker or side thread id.
+pub(crate) async fn ask_for(approvals: &Approvals, who: &str, worker: Option<&str>, input: &Value) -> Decided {
     let questions = input["questions"].as_array().cloned().unwrap_or_default();
     let mut answers = Map::new();
     for q in &questions {
@@ -420,7 +425,7 @@ pub(crate) async fn ask(approvals: &Approvals, who: &str, input: &Value) -> Deci
         if let Some(h) = q["header"].as_str().filter(|h| !h.is_empty()) {
             card["sub"] = json!(h);
         }
-        let answer = approvals.card(card, who, None, Some(Duration::from_secs(DISPATCHER_WAIT)), None).await;
+        let answer = approvals.card(card, who, worker, Some(Duration::from_secs(DISPATCHER_WAIT)), None).await;
         let picked = (answer.outcome == "approved")
             .then(|| match answer.option.as_deref() {
                 Some(id) if id.starts_with('c') => {

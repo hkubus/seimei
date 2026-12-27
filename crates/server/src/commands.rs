@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::response::Response;
 use seimei_core::tasks::{self, NewTask};
 use seimei_core::util::{as_text, chars, now};
-use seimei_core::workers::{NewThread, first_line};
+use seimei_core::workers::{EFFORTS, MODELS, NewThread, Worker, first_line};
 use serde_json::{Value, json};
 
 use crate::{App, ok};
@@ -25,7 +25,7 @@ pub const COMMANDS: &[Spec] = &[
     Spec { name: "stop", args: "[worker]", summary: "Stop the active turn, or a named shikigami" },
     Spec { name: "model", args: "[name]", summary: "Show or switch the dispatcher model or effort" },
     Spec { name: "task", args: "<title>", summary: "Add an open task to the Tasks board" },
-    Spec { name: "thread", args: "<topic>", summary: "Start a read-only side thread" },
+    Spec { name: "thread", args: "<topic>", summary: "Start a side thread" },
     Spec { name: "usage", args: "", summary: "Show today's usage, quota, and cache hit rate" },
     Spec { name: "workers", args: "", summary: "List active and recent shikigami" },
     Spec { name: "watches", args: "", summary: "List active watch rules" },
@@ -71,6 +71,97 @@ pub async fn run(app: &Arc<App>, name: &'static str, arg: &str) -> String {
         "watches" => cmd_watches(app),
         "help" => cmd_help(),
         _ => format!("Unknown command `/{name}`. Run `/help` to list available commands."),
+    }
+}
+
+/// Runs a parsed slash command inside a side thread, scoping `/compact`, `/stop`, and `/model` to it.
+pub async fn run_thread(app: &Arc<App>, w: &Arc<Worker>, name: &'static str, arg: &str) -> String {
+    match name {
+        "new" => "Side threads keep their own session. Start a new one with `/thread <topic>` or archive this thread."
+            .into(),
+        "compact" => match w.compact().await {
+            Ok(msg) => msg,
+            Err(why) => format!("Could not compact: {why}."),
+        },
+        "stop" => {
+            if !arg.trim().is_empty() {
+                return cmd_stop(app, arg).await;
+            }
+            if matches!(w.state().as_str(), "starting" | "running" | "asking") {
+                w.stop().await;
+                "Stopping the active turn.".into()
+            } else {
+                "Thread is already idle.".into()
+            }
+        }
+        "model" => cmd_thread_model(app, w, arg).await,
+        _ => run(app, name, arg).await,
+    }
+}
+
+async fn cmd_thread_model(app: &Arc<App>, w: &Arc<Worker>, arg: &str) -> String {
+    let rec = w.rec();
+    let harness_key = rec.harness.as_deref().unwrap_or(seimei_core::workers::harness::KIND);
+    let (models, efforts): (Vec<String>, &'static [&'static str]) =
+        match rec.harness.as_deref().and_then(|h| app.pool.agent(h)) {
+            Some(a) => (a.models.clone(), &[]),
+            None => (MODELS.iter().map(|s| (*s).to_string()).collect(), &EFFORTS),
+        };
+    let current_effort = rec.effort_next.as_deref().or(rec.effort.as_deref()).unwrap_or("default");
+    let arg = arg.trim();
+    if arg.is_empty() {
+        let mut lines =
+            vec![format!("Thread model: `{}` | effort: `{current_effort}` (harness: `{harness_key}`)", rec.model)];
+        if !models.is_empty() {
+            let list: Vec<String> = models.iter().map(|m| format!("`{m}`")).collect();
+            lines.push(format!("Models: {}", list.join(", ")));
+        }
+        if !efforts.is_empty() {
+            let list: Vec<String> = efforts.iter().map(|e| format!("`{e}`")).collect();
+            lines.push(format!("Efforts: {}", list.join(", ")));
+            lines.push("Switch with `/model <name>`, `/model <effort>`, or `/model <name> <effort>`.".into());
+        } else if !models.is_empty() {
+            lines.push("Switch with `/model <name>`.".into());
+        }
+        return lines.join("\n");
+    }
+    let tokens: Vec<&str> = arg.split_whitespace().collect();
+    if tokens.len() > 2 {
+        return model_usage(&models, efforts);
+    }
+    let mut chosen_model: Option<String> = None;
+    let mut chosen_effort: Option<String> = None;
+    for raw in tokens {
+        if let Some(e) = raw.strip_prefix("effort=") {
+            if let Some(matched) = efforts.iter().find(|x| x.eq_ignore_ascii_case(e)) {
+                if chosen_effort.is_some() {
+                    return model_usage(&models, efforts);
+                }
+                chosen_effort = Some((*matched).to_string());
+                continue;
+            }
+            return format!("Unknown effort `{e}`.\n{}", model_usage(&models, efforts));
+        }
+        if let Some(m) = models.iter().find(|x| x.eq_ignore_ascii_case(raw)) {
+            if chosen_model.is_some() {
+                return model_usage(&models, efforts);
+            }
+            chosen_model = Some(m.clone());
+            continue;
+        }
+        if let Some(e) = efforts.iter().find(|x| x.eq_ignore_ascii_case(raw)) {
+            if chosen_effort.is_some() {
+                return model_usage(&models, efforts);
+            }
+            chosen_effort = Some((*e).to_string());
+            continue;
+        }
+        return format!("Unknown model or effort `{raw}`.\n{}", model_usage(&models, efforts));
+    }
+    match w.tune(chosen_effort.as_deref(), chosen_model.as_deref(), None, "the user").await {
+        Ok(changed) if changed.is_empty() => "Already set to that model and effort.".into(),
+        Ok(changed) => format!("Updated thread: {}.", changed.join(", ")),
+        Err(why) => format!("Could not switch model: {why}."),
     }
 }
 
@@ -209,14 +300,12 @@ fn cmd_task(app: &Arc<App>, arg: &str) -> String {
 async fn cmd_thread(app: &Arc<App>, arg: &str) -> String {
     let topic = arg.trim();
     if topic.is_empty() {
-        return "Usage: `/thread <topic>` - start a read-only side thread.".into();
+        return "Usage: `/thread <topic>` - start a side thread.".into();
     }
     let req = NewThread {
         text: topic.to_string(),
         shown: Some(topic.to_string()),
-        files: vec![],
-        quote: None,
-        by_seimei: false,
+        ..NewThread::default()
     };
     match app.pool.start_thread(req).await {
         Ok(w) => {

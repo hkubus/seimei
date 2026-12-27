@@ -496,6 +496,11 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
     public let shikigami: String
     public let archived: Bool
     public let model: String
+    public let effort: String
+    public let mode: String
+    public let cwd: String
+    public let card: String
+    public let harness: String
     public let created: Double
     public let updated: Double
     public let tokens: Int64
@@ -538,6 +543,11 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
         self.shikigami = jsonStr(json, "shikigami")
         self.archived = (json["archived"] as? Bool) ?? false
         self.model = jsonStr(json, "model")
+        self.effort = jsonStr(json, "effort")
+        self.mode = jsonStr(json, "mode")
+        self.cwd = jsonStr(json, "cwd")
+        self.card = jsonStr(json, "card")
+        self.harness = jsonStr(json, "harness")
         self.created = jsonDouble(json, "created")
         self.updated = jsonDouble(json, "updated")
         self.tokens = jsonInt64(json, "tokens")

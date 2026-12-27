@@ -19,15 +19,20 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.ui.semantics.Role
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -192,28 +197,84 @@ fun SendSheet(vm: Seimei, pg: Page, done: () -> Unit) {
     }
 }
 
-/** Details: its model (tunable), context and start; then Make this a shikigami and Archive. */
+/** Details: model/effort/permissions (tunable), folder, context, compact, rename, shikigami, archive, delete. */
 @Composable
 fun ThreadDetails(vm: Seimei, pg: Page) {
     var view by remember { mutableStateOf("details") }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var compacting by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val r = pg.row
     val close = { pg.details = false }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete ${r.str("name")}?") },
+            text = { Text("Removes this side thread and its log permanently.") },
+            confirmButton = {
+                Button({
+                    confirmDelete = false
+                    scope.launch {
+                        val err = vm.threadDelete(pg.id)
+                        if (err != null) vm.snack = err else close()
+                    }
+                }, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = { TextButton({ confirmDelete = false }) { Text("Cancel") } },
+        )
+    }
     when (view) {
-        "model" -> ModelSheet(vm, pg) { view = "details" }
+        "change" -> ThreadChangeSheet(vm, pg) { view = "details" }
+        "rename" -> RenameThreadSheet(vm, pg) { view = "details" }
         "shikigami" -> ShikigamiSheet(vm, pg, back = { view = "details" }, done = close)
         else -> Sheet(close, r.str("name")) {
             Text("Side thread", fontSize = 13.sp, color = LocalExtra.current.text3)
+            val tunable = r.str("shikigami").isEmpty()
+            val models = vm.modelsFor(r, thread = true)
+            val efforts = vm.effortsFor(r, thread = true)
+            val mode = r.str("mode").ifEmpty { "default" }
+            if (tunable) {
+                val count = 1 + (if (models.isNotEmpty()) 1 else 0) + (if (efforts.isNotEmpty()) 1 else 0)
+                var idx = 0
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    if (models.isNotEmpty()) TuneFact("Model", r.str("model"), segment(idx++, count)) { view = "change" }
+                    if (efforts.isNotEmpty()) TuneFact("Effort", r.str("effort").ifEmpty { "default" }, segment(idx++, count)) { view = "change" }
+                    TuneFact("Permissions", MODE_LABEL[mode] ?: mode, segment(idx, count)) { view = "change" }
+                }
+            }
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val tunableModel = r.str("shikigami").isEmpty() && vm.modelsFor(r, thread = true).isNotEmpty()
-                if (!tunableModel) Fact("Model", r.str("model"))
-                else TuneFact("Model", r.str("model")) { view = "model" }
+                val cwd = r.str("cwd")
+                if (cwd.isNotEmpty()) Fact("Folder", home(cwd), mono = true)
+                if (!tunable || models.isEmpty()) Fact("Model", r.str("model"))
+                if (!tunable) {
+                    if (r.str("effort").isNotEmpty()) Fact("Effort", r.str("effort"))
+                    Fact("Permissions", MODE_LABEL[mode] ?: mode)
+                }
                 Fact("Context", r.context()?.let { "$it% used" } ?: "")
                 Fact("Started", atTime(r.optDouble("created")).let { if (it.startsWith("at ")) "today $it" else it }.cap())
             }
-            if (r.str("shikigami").isEmpty()) FilledTonalButton({ view = "shikigami" }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                Icon(Icons.agents, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Make this a shikigami")
+            if (tunable) {
+                val busy = r.str("state") in setOf("running", "starting")
+                FilledTonalButton({
+                    compacting = true
+                    scope.launch {
+                        val err = vm.threadCompact(pg.id)
+                        compacting = false
+                        if (err != null) vm.snack = err else close()
+                    }
+                }, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !busy && !compacting) {
+                    Text(if (compacting) "Compacting…" else "Compact context")
+                }
+                FilledTonalButton({ view = "rename" }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text("Rename")
+                }
+                FilledTonalButton({ view = "shikigami" }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Icon(Icons.agents, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Make this a shikigami")
+                }
             }
             val a = fromThread(r)
             FilledTonalButton({
@@ -224,29 +285,104 @@ fun ThreadDetails(vm: Seimei, pg: Page) {
                 Spacer(Modifier.width(8.dp))
                 Text(if (a.archived) "Unarchive" else "Archive")
             }
+            TextButton({ confirmDelete = true }, Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                Text("Delete thread")
+            }
         }
     }
 }
 
 @Composable
-private fun ModelSheet(vm: Seimei, pg: Page, back: () -> Unit) {
-    val models = vm.modelsFor(pg.row, thread = true)
-    var model by remember { mutableStateOf(pg.row.str("model").ifEmpty { models.firstOrNull() ?: "opus" }) }
+private fun RenameThreadSheet(vm: Seimei, pg: Page, back: () -> Unit) {
+    var name by remember { mutableStateOf(pg.row.str("name")) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    Sheet(back, "Change ${pg.row.str("name")}") {
-        Label("Model")
-        Pills(models, model) { model = it }
-        Text("From its next message. A new model rebuilds the cache once.", fontSize = 13.sp, lineHeight = 18.sp, color = LocalExtra.current.text3)
+    Sheet(back, "Rename side thread") {
+        TextField(name, { name = it }, Modifier.fillMaxWidth(), singleLine = true,
+            shape = RoundedCornerShape(16.dp), colors = fieldColors())
         error?.let { Text(it, fontSize = 13.sp, color = MaterialTheme.colorScheme.error) }
-        SheetButtons("Apply", !busy, back) {
-            if (model == pg.row.str("model")) return@SheetButtons back()
+        SheetButtons("Save", !busy && name.isNotBlank(), back) {
+            val trimmed = name.trim()
+            if (trimmed == pg.row.str("name")) return@SheetButtons back()
             busy = true
             scope.launch {
-                error = vm.threadTune(pg.id, model)
+                error = vm.threadRename(pg.id, trimmed)
                 busy = false
                 if (error == null) back()
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThreadChangeSheet(vm: Seimei, pg: Page, back: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val models = vm.modelsFor(pg.row, thread = true)
+    val efforts = vm.effortsFor(pg.row, thread = true)
+    val curModel = pg.row.str("model")
+    val curEffort = pg.row.str("effort")
+    val curMode = pg.row.str("mode").ifEmpty { "default" }
+    var model by remember { mutableStateOf(curModel.ifEmpty { models.firstOrNull() ?: "opus" }) }
+    var effort by remember { mutableStateOf(curEffort.ifEmpty { efforts.firstOrNull() ?: "high" }) }
+    var mode by remember { mutableStateOf(curMode) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val shown = buildList {
+        addAll(listOf("plan", "default", "acceptEdits", "bypassPermissions"))
+        if (curMode !in this) add(3, curMode)
+    }
+    Sheet(back, "Change ${pg.row.str("name")}") {
+        if (efforts.isNotEmpty()) {
+            Label("Effort")
+            Pills(efforts, effort) { effort = it }
+        }
+        if (models.isNotEmpty()) {
+            Label("Model")
+            Pills(models, model) { model = it }
+        }
+        Text("From its next message. A new model rebuilds the cache once.", fontSize = 13.sp, lineHeight = 18.sp, color = LocalExtra.current.text3)
+        Label("Permissions")
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            shown.forEachIndexed { i, m ->
+                val picked = m == mode
+                val note = MODE_NOTE[m].orEmpty()
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(segment(i, shown.size))
+                        .background(if (picked) cs.primaryContainer else cs.surfaceContainerHigh)
+                        .selectable(selected = picked, role = Role.RadioButton) { mode = m }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(selected = picked, onClick = null)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(MODE_LABEL[m] ?: m, style = MaterialTheme.typography.bodyLarge,
+                            color = if (picked) cs.onPrimaryContainer else cs.onSurface)
+                        if (note.isNotEmpty()) Text(note, style = MaterialTheme.typography.bodySmall,
+                            color = if (picked) cs.onPrimaryContainer.copy(alpha = .8f) else LocalExtra.current.text3)
+                    }
+                }
+            }
+        }
+        error?.let { Text(it, fontSize = 13.sp, color = cs.error) }
+        SheetButtons("Apply", !busy, back) {
+            busy = true
+            scope.launch {
+                val newModel = if (models.isNotEmpty() && model != curModel) model else null
+                val newEffort = if (efforts.isNotEmpty() && effort != curEffort) effort else null
+                var err: String? = null
+                if (newModel != null || newEffort != null) {
+                    err = vm.threadTune(pg.id, model = newModel, effort = newEffort)
+                }
+                if (err == null && mode != curMode) {
+                    err = vm.threadMode(pg.id, mode)
+                }
+                busy = false
+                error = err
+                if (err == null) back()
             }
         }
     }

@@ -11,7 +11,7 @@ use seimei_core::util::{as_text, chars, flag};
 use seimei_core::workers::{EFFORTS, MODELS, NewThread, Quote, Summon, Worker};
 use serde_json::{Map, Value, json};
 
-use crate::{ApiResult, App, body, conflict, log_page, ok, said, text};
+use crate::{ApiResult, App, blocking_json, body, commands, conflict, log_page, ok, said_media, text};
 
 type Shared = State<Arc<App>>;
 
@@ -27,9 +27,9 @@ pub async fn list(State(app): Shared) -> Response {
 
 /// A new thread on the user's first message, from the top bar or from a message in the chat (quote: its event id).
 pub async fn start(State(app): Shared, bytes: Bytes) -> ApiResult {
-    let b = body(&bytes)?;
-    let (said, shown, files) = said(&app, &b).await?;
-    if said.is_empty() {
+    let mut b = body(&bytes)?;
+    let m = said_media(&app, &mut b).await?;
+    if m.text.is_empty() && m.images.is_empty() && m.chips.is_empty() {
         return Err(text(StatusCode::BAD_REQUEST, "a thread starts with a message"));
     }
     let quote = match b["quote"].as_i64().or_else(|| as_text(&b["quote"]).parse().ok()) {
@@ -49,7 +49,23 @@ pub async fn start(State(app): Shared, bytes: Bytes) -> ApiResult {
             Some(Quote { id, text: quoted })
         }
     };
-    let t = NewThread { text: said, shown: Some(shown), files, quote, by_seimei: false };
+    let opt = |k: &str| {
+        let s = as_text(&b[k]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    let t = NewThread {
+        text: m.text,
+        shown: Some(m.shown),
+        files: m.chips,
+        images: m.images,
+        image_names: m.image_names,
+        quote,
+        by_seimei: false,
+        cwd: opt("cwd"),
+        model: opt("model"),
+        effort: opt("effort"),
+        mode: opt("mode"),
+    };
     let w = app.pool.start_thread(t).await.map_err(conflict)?;
     Ok(ok(json!({"thread": app.pool.thread_row(&w)})))
 }
@@ -69,19 +85,75 @@ pub async fn history(
     let listed = app.pool.thread_listing();
     let open = listed["list"].as_array().into_iter().flatten().find(|r| r["id"] == json!(w.id));
     row["context"] = open.map_or(Value::Null, |r| r["context"].clone());
-    let events: Vec<&Value> = events.iter().map(|e| &**e).collect();
+    let events: Vec<Value> = events.iter().map(|e| app.sized(e).into_owned()).collect();
     Ok(ok(json!({"thread": row, "events": events, "reset": reset})))
 }
 
 /// The user writes in a thread.
 pub async fn send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
     let w = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
-    let (said, shown, files) = said(&app, &b).await?;
-    if said.is_empty() {
+    let mut b = body(&bytes)?;
+    let m = said_media(&app, &mut b).await?;
+    if m.text.is_empty() && m.images.is_empty() && m.chips.is_empty() {
         return Err(text(StatusCode::BAD_REQUEST, "400: Bad Request"));
     }
-    app.pool.thread_say(&w, &said, Some(&shown), files, false, Map::new()).await.map_err(conflict)?;
+    let cid = Some(chars(&as_text(&b["cid"]), 40)).filter(|c| !c.is_empty());
+    if m.image_names.is_empty()
+        && m.chips.is_empty()
+        && let Some((cmd_name, cmd_arg)) = commands::parse(&m.shown)
+    {
+        let mut uev = json!({"type": "user", "text": m.shown});
+        if let Some(c) = cid.as_deref() {
+            uev["cid"] = json!(c);
+        }
+        let user_ev = w.add_event(uev);
+        let user_id = user_ev["id"].as_i64().unwrap_or(0);
+        let reply_text = commands::run_thread(&app, &w, cmd_name, cmd_arg).await;
+        let reply_ev = w.add_event(json!({
+            "type": "assistant",
+            "text": reply_text,
+            "re": user_id,
+            "command": cmd_name,
+        }));
+        app.pool.thread_seen(&w, w.log.last_id());
+        return Ok(ok(json!({
+            "ok": true,
+            "mode": "command",
+            "command": cmd_name,
+            "id": user_id,
+            "event": app.sized(&user_ev),
+            "reply": app.sized(&reply_ev),
+        })));
+    }
+    let mut extra = Map::new();
+    if let Some(c) = cid {
+        extra.insert("cid".into(), json!(c));
+    }
+    if !m.image_names.is_empty() {
+        extra.insert("images".into(), json!(m.image_names));
+    }
+    let reply_id = match &b["reply"] {
+        Value::Number(n) => n.as_i64(),
+        Value::String(t) => t.trim().parse().ok(),
+        _ => None,
+    };
+    let mut text = m.text;
+    if let Some(n) = reply_id {
+        let w2 = w.clone();
+        if let Some(rev) = tokio::task::spawn_blocking(move || w2.log.get(n)).await.ok().flatten() {
+            let (qshown, qsaid) = seimei_core::dispatcher::quoted(&rev);
+            if !qshown.is_empty() {
+                extra.insert("quote".into(), json!(chars(&qshown, 120)));
+                extra.insert("quote_id".into(), rev["id"].clone());
+                text = format!("[re: {qsaid}]\n{text}");
+            }
+        }
+    }
+    app.approvals.chat_for(Some(&w.id));
+    app.pool
+        .thread_say_media(&w, &text, Some(&m.shown), m.chips, m.images, false, extra)
+        .await
+        .map_err(conflict)?;
     Ok(ok(json!({"ok": true})))
 }
 
@@ -128,14 +200,59 @@ pub async fn seen(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes
     Ok(ok(json!({"ok": true})))
 }
 
-/// The user switches the thread's model.
+/// The user switches the thread's model or effort.
 pub async fn tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
     let w = thread_of(&app, &id)?;
     let b = body(&bytes)?;
-    w.tune(None, Some(&as_text(&b["model"])), None, "the user")
-        .await
-        .map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
+    let model = as_text(&b["model"]).trim().to_string();
+    let effort = as_text(&b["effort"]).trim().to_string();
+    if model.is_empty() && effort.is_empty() {
+        return Err(text(StatusCode::BAD_REQUEST, "model or effort"));
+    }
+    w.tune(
+        (!effort.is_empty()).then_some(effort.as_str()),
+        (!model.is_empty()).then_some(model.as_str()),
+        None,
+        "the user",
+    )
+    .await
+    .map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
     Ok(ok(app.pool.thread_row(&w)))
+}
+
+/// The user switches the thread's permission mode.
+pub async fn mode(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let w = thread_of(&app, &id)?;
+    let b = body(&bytes)?;
+    let m = as_text(&b["mode"]).trim().to_string();
+    if !seimei_core::permissions::MODES.contains(&m.as_str()) {
+        return Err(text(StatusCode::BAD_REQUEST, "unknown permission mode"));
+    }
+    w.set_mode(&m).await.map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
+    Ok(ok(app.pool.thread_row(&w)))
+}
+
+/// The user compacts the thread's context on demand.
+pub async fn compact(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let w = thread_of(&app, &id)?;
+    let msg = w.compact().await.map_err(conflict)?;
+    Ok(ok(json!({"ok": true, "text": msg})))
+}
+
+/// One side thread's run metrics, for the Thread Details sheet.
+pub async fn metrics(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let _ = thread_of(&app, &id)?;
+    Ok(blocking_json(move || json!({"metrics": app.thread_metrics(&id)})).await)
+}
+
+/// Permanently deletes a side thread and its log.
+pub async fn delete(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let w = thread_of(&app, &id)?;
+    app.pool
+        .delete_thread(&w)
+        .await
+        .map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(ok(json!({"ok": true})))
 }
 
 pub async fn rename(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
@@ -231,49 +348,75 @@ fn gallery_items(app: &super::App) -> Vec<Value> {
             || line.windows(6).any(|w| w == b"\"file\"")
             || line.windows(8).any(|w| w == b"\"images\"")
     };
-    app.events.for_each_line_rev(|line| {
-        if items.len() >= GALLERY {
-            return false;
-        }
-        if !has_media_key(line) {
-            return true;
-        }
-        let Ok(ev) = serde_json::from_slice::<Value>(line) else { return true };
-        let from = match (ev["type"].as_str(), ev["from"].as_str()) {
-            (Some("user"), _) => "you",
-            (_, Some("seimei") | None) => app.brand.as_str(),
-            (_, Some(f)) => f,
-        };
-        let base = json!({"event": ev["id"], "t": ev["t"], "from": from, "caption": ev["caption"]});
-        let mut add = |extra: Value| {
-            let mut item = base.clone();
-            for (k, v) in extra.as_object().into_iter().flatten() {
-                item[k] = v.clone();
+    let mut collect = |log: &seimei_core::events::EventLog, thread: Option<(&str, &str)>, limit: usize| {
+        let mut got = 0usize;
+        log.for_each_line_rev(|line| {
+            if got >= limit {
+                return false;
             }
-            items.push(item);
-        };
-        match ev["type"].as_str() {
-            Some("image") => {
-                let dims = app.files.dims(ev["file"].as_str().unwrap_or(""));
-                add(json!({"type": "image", "file": ev["file"], "size": dims}));
+            if !has_media_key(line) {
+                return true;
             }
-            Some("file") => add(
-                json!({"type": "file", "file": ev["file"], "name": ev["name"], "bytes": ev["size"], "kind": ev["kind"]}),
-            ),
-            Some("user") => {
-                for f in ev["files"].as_array().into_iter().flatten().rev() {
-                    add(
-                        json!({"type": "file", "file": f["id"], "name": f["name"], "bytes": f["size"], "kind": f["kind"]}),
-                    );
+            let Ok(ev) = serde_json::from_slice::<Value>(line) else { return true };
+            let from = match (ev["type"].as_str(), ev["from"].as_str()) {
+                (Some("user"), _) => "you",
+                (_, Some("seimei") | None) => thread.map_or(app.brand.as_str(), |(_, name)| name),
+                (_, Some(f)) => f,
+            };
+            let mut base = json!({"event": ev["id"], "t": ev["t"], "from": from, "caption": ev["caption"]});
+            if let Some((tid, tname)) = thread {
+                base["thread"] = json!(tid);
+                base["thread_name"] = json!(tname);
+            }
+            let mut add = |extra: Value| {
+                let mut item = base.clone();
+                for (k, v) in extra.as_object().into_iter().flatten() {
+                    item[k] = v.clone();
                 }
-                for name in ev["images"].as_array().into_iter().flatten().rev() {
-                    let dims = app.files.dims(name.as_str().unwrap_or(""));
-                    add(json!({"type": "image", "file": name, "size": dims}));
+                items.push(item);
+                got += 1;
+            };
+            match ev["type"].as_str() {
+                Some("image") => {
+                    let dims = app.files.dims(ev["file"].as_str().unwrap_or(""));
+                    add(json!({"type": "image", "file": ev["file"], "size": dims}));
                 }
+                Some("file") => add(json!({
+                    "type": "file",
+                    "file": ev["file"],
+                    "name": ev["name"],
+                    "bytes": ev["size"],
+                    "kind": ev["kind"],
+                })),
+                Some("user") => {
+                    for f in ev["files"].as_array().into_iter().flatten().rev() {
+                        add(json!({
+                            "type": "file",
+                            "file": f["id"],
+                            "name": f["name"],
+                            "bytes": f["size"],
+                            "kind": f["kind"],
+                        }));
+                    }
+                    for name in ev["images"].as_array().into_iter().flatten().rev() {
+                        let dims = app.files.dims(name.as_str().unwrap_or(""));
+                        add(json!({"type": "image", "file": name, "size": dims}));
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            got < limit
+        });
+    };
+    collect(&app.events, None, GALLERY);
+    for w in app.pool.threads() {
+        let rec = w.rec();
+        if app.pool.archive.thread(&rec) {
+            continue;
         }
-        items.len() < GALLERY
-    });
+        collect(&w.log, Some((&w.id, &rec.name)), 100);
+    }
+    items.sort_by(|a, b| b["t"].as_f64().unwrap_or(0.0).total_cmp(&a["t"].as_f64().unwrap_or(0.0)));
+    items.truncate(GALLERY);
     items
 }

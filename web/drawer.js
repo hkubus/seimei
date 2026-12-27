@@ -105,8 +105,8 @@ function recentAgents() {
   if (recentWorkers === S.workers && recentSessions === S.sessions) return recentCache;
   recentWorkers = S.workers;
   recentSessions = S.sessions;
-  // One given to the user (released) is with their sessions now.
-  const items = [...S.workers.filter((w) => w.state !== 'released').map(fromWorker), ...S.sessions.map(fromSession)]
+  // One given to the user (released) is with their sessions now; swarm members live under their swarm.
+  const items = [...S.workers.filter((w) => w.state !== 'released' && !w.swarm_id).map(fromWorker), ...S.sessions.map(fromSession)]
     .filter((x) => !x.archived);
   const rank = { ask: 0, work: 1 };
   recentCache = items.sort((a, b) => (rank[a.state] ?? 2) - (rank[b.state] ?? 2) || b.since - a.since).slice(0, RECENT.agents);

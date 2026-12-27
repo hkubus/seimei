@@ -38,7 +38,7 @@ A webhook watch rule opens `POST /hooks/<id>` to anyone on the internet, and a d
 
 The dispatcher and every shikigami run as the user, with Bash, in the permission mode set in config. The harness's own permissions decide each tool call, and its permission prompts become cards in every mode except bypass.
 
-A side thread can only look things up: web search, web fetch, Read, Grep and Glob, with no MCP servers. Claude Code runs in dontAsk mode and ACP agents enforce the same read-only policy. Every other tool and every denied path is refused without a card.
+A side thread runs with the dispatcher's tools, enabled plugins and permission mode (tunable per thread), while enforcing the same denied paths and raising approval, question and secret cards inside the thread and main chat.
 
 ### Denied paths
 

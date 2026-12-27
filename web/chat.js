@@ -843,14 +843,39 @@ function renderExpiry(card) {
   left.classList.toggle('urgent', tone === 'urgent');
 }
 
+function trackApproval(aid, card) {
+  let set = approvals.get(aid);
+  if (!set) {
+    set = new Set();
+    approvals.set(aid, set);
+  }
+  for (const n of set) if (!n.isConnected) set.delete(n);
+  set.add(card);
+  capMap(approvals, 256, (k) => openApprovals.has(k));
+}
+
+function firstApproval(aid) {
+  const set = approvals.get(aid);
+  if (!set) return null;
+  for (const n of set) if (n.isConnected) return n;
+  return set.values().next().value || null;
+}
+
 let expiryTimer = 0;
 function tickExpiries() {
   let active = 0;
   for (const aid of openApprovals) {
-    const card = approvals.get(aid);
-    if (card?.expires && !card.classList.contains('settled')) {
-      renderExpiry(card);
-      active++;
+    const set = approvals.get(aid);
+    if (!set) continue;
+    for (const card of set) {
+      if (!card.isConnected) {
+        set.delete(card);
+        continue;
+      }
+      if (card.expires && !card.classList.contains('settled')) {
+        renderExpiry(card);
+        active++;
+      }
     }
   }
   if (!active && expiryTimer) {
@@ -863,11 +888,15 @@ function syncExpiryTimer() {
   let hasExpiring = false;
   if (!document.hidden) {
     for (const aid of openApprovals) {
-      const card = approvals.get(aid);
-      if (card?.expires && !card.classList.contains('settled')) {
-        hasExpiring = true;
-        break;
+      const set = approvals.get(aid);
+      if (!set) continue;
+      for (const card of set) {
+        if (card.isConnected && card.expires && !card.classList.contains('settled')) {
+          hasExpiring = true;
+          break;
+        }
       }
+      if (hasExpiring) break;
     }
   }
   if (hasExpiring && !expiryTimer) {
@@ -1020,9 +1049,8 @@ function secretCard(ev) {
     }
   });
   card.expires = ev.expires || 0;
-  approvals.set(ev.aid, card);
-  capMap(approvals, 256, (k) => openApprovals.has(k));
-  if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid));
+  trackApproval(ev.aid, card);
+  if (outcomes.has(ev.aid)) settleCard(card, outcomes.get(ev.aid));
   else {
     openApprovals.add(ev.aid);
     renderExpiry(card);
@@ -1156,9 +1184,8 @@ function approvalCard(ev) {
   card.append(foot);
   // 0 for a shikigami's permission card, which waits.
   card.expires = ev.expires || 0;
-  approvals.set(ev.aid, card);
-  capMap(approvals, 256, (k) => openApprovals.has(k));
-  if (outcomes.has(ev.aid)) settle(outcomes.get(ev.aid));
+  trackApproval(ev.aid, card);
+  if (outcomes.has(ev.aid)) settleCard(card, outcomes.get(ev.aid));
   else {
     openApprovals.add(ev.aid);
     renderExpiry(card);
@@ -1170,12 +1197,8 @@ function approvalCard(ev) {
 const openApprovals = new Set();
 let batching = false;
 
-function settle(done) {
-  outcomes.set(done.aid, done);
-  capMap(outcomes, 512);
-  openApprovals.delete(done.aid);
-  const card = approvals.get(done.aid);
-  if (!card) return;
+function settleCard(card, done) {
+  if (!card || card.classList.contains('settled')) return;
   const outcome = done.outcome;
   card.classList.add('settled', outcome);
   card.classList.remove('open');
@@ -1212,11 +1235,23 @@ function settle(done) {
   if (had) left.focus();
   const body = card.querySelector(':scope > .body');
   if (body) requestAnimationFrame(() => syncClip(card, body));
+}
+
+function settle(done) {
+  outcomes.set(done.aid, done);
+  capMap(outcomes, 512);
+  openApprovals.delete(done.aid);
+  const set = approvals.get(done.aid);
+  if (!set) return;
+  for (const card of set) {
+    if (!card.isConnected) set.delete(card);
+    else settleCard(card, done);
+  }
   syncExpiryTimer();
   if (!batching) render();
 }
 
-export const waitingApprovals = () => [...openApprovals].map((aid) => [aid, approvals.get(aid)]);
+export const waitingApprovals = () => [...openApprovals].map((aid) => [aid, firstApproval(aid)]);
 
 function pic(name, size) {
   const img = el('img', 'pic');
@@ -3105,7 +3140,7 @@ export function addEvent(ev) {
 function spoken(ev) {
   if (ev.type === 'assistant') return `${brand()} replied`;
   if (ev.type === 'approval') return `${whoName(ev.who)} wants to ${ev.target || ev.action}`;
-  if (ev.type === 'approval_done') return approvals.get(ev.aid)?.querySelector('.foot .left')?.textContent || '';
+  if (ev.type === 'approval_done') return firstApproval(ev.aid)?.querySelector('.foot .left')?.textContent || '';
   if (ev.type === 'worker' && ev.event === 'asking') return `${ev.name} asks: ${oneSentence(ev.text || '')}`;
   if (ev.type === 'worker' && ev.event === 'done') return `${ev.name} finished`;
   if (ev.type === 'worker' && ev.event === 'failed') return `${ev.name} failed`;
@@ -3504,6 +3539,12 @@ let slashCommands = [];
 let slashItems = [];
 let slashActive = 0;
 let slashDismissed = null;
+
+export function getCommands() {
+  return slashCommands;
+}
+
+export { richLive, prepare as prepareImage, isAnimatedGif, toBase64, PICTURE, isGifFile, MAX_MODEL_BYTES };
 
 export function setCommands(list) {
   slashCommands = Array.isArray(list)

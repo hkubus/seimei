@@ -235,18 +235,34 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     let last = log(&w).into_iter().rev().find(|e| e["type"] == "assistant").unwrap();
     assert_eq!(last["text"], "found the answer");
 
-    // No MCP servers are attached to a side thread.
+    // Side threads receive the seimei MCP server just like the dispatcher.
     pool.thread_say(&w, "!mcp", None, vec![], false, Map::new()).await.unwrap();
     assert!(idle(&w).await);
     let mcp = log(&w).into_iter().rev().find(|e| e["type"] == "assistant").unwrap();
-    assert_eq!(mcp["text"], "[]");
+    let mcp_text = mcp["text"].as_str().unwrap_or("");
+    assert!(mcp_text.contains("\"name\": \"seimei\""), "{mcp_text}");
 
-    // Commands are denied without a card; reads are allowed except on denied paths.
-    pool.thread_say(&w, "!tool ls", None, vec![], false, Map::new()).await.unwrap();
+    // Commands raise an approval card mirrored into both the thread log and main events; approving lets them run.
+    let before_ev = first.events.last_id();
+    let w_send = w.clone();
+    let pool_send = pool.clone();
+    let send_task = tokio::spawn(async move {
+        pool_send.thread_say(&w_send, "!tool ls", None, vec![], false, Map::new()).await
+    });
+    assert!(
+        until(20, || first.events.after(before_ev).iter().any(|e| e["type"] == "approval")).await,
+        "expected approval card for side thread command"
+    );
+    let card = first.events.after(before_ev).into_iter().find(|e| e["type"] == "approval").unwrap();
+    let aid = card["aid"].as_str().unwrap().to_string();
+    assert!(log(&w).iter().any(|e| e["type"] == "approval" && e["aid"] == json!(aid)));
+    assert!(first.approvals.decide(&aid, true, Some("once".into()), None));
+    send_task.await.unwrap().unwrap();
     assert!(idle(&w).await);
-    assert!(log(&w).iter().any(|e| e["type"] == "system" && e["text"].as_str().unwrap_or("").contains("Blocked Bash")));
-    assert!(first.events.after(0).iter().all(|e| e["type"] != "approval"));
+    assert!(log(&w).iter().any(|e| e["type"] == "approval_done" && e["aid"] == json!(aid)));
 
+    // Reads work outside denied paths, while denied paths are blocked without a card.
+    let before_denied = first.events.last_id();
     pool.thread_say(&w, "!dshcall read_file {\"Path\": \"/etc/hostname\"}", None, vec![], false, Map::new())
         .await
         .unwrap();
@@ -259,6 +275,11 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     assert!(idle(&w).await);
     let read_no = log(&w).into_iter().rev().find(|e| e["type"] == "assistant").unwrap();
     assert!(read_no["text"].as_str().unwrap_or("").starts_with("Did not run it"), "{read_no}");
+    assert!(first.events.after(before_denied).iter().all(|e| e["type"] != "approval"));
+
+    // Permission mode changes persist on the thread record.
+    w.set_mode("acceptEdits").await.unwrap();
+    assert_eq!(pool.thread_row(&w)["mode"], json!("acceptEdits"));
 
     // Quiet summary returns the answer without leaving events in the thread's log.
     let before = log(&w).len();
@@ -267,7 +288,7 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     assert!(idle(&w).await);
     assert_eq!(log(&w).len(), before);
 
-    // Restart keeps the ACP thread record, harness, and model.
+    // Restart keeps the ACP thread record, harness, model, and permission mode.
     pool.close_all().await;
     pool.acp.close_all().await;
     drop(first);
@@ -276,4 +297,12 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     assert_eq!(again.name(), "acp tangent");
     assert_eq!(again.rec().harness.as_deref(), Some("acp:fake"));
     assert_eq!(again.rec().model, "opus");
+    assert_eq!(second.pool.thread_row(&again)["mode"], json!("acceptEdits"));
+
+    // Deleting a thread removes it from the pool and disk.
+    let log_path = state.join("threads").join(format!("{}.jsonl", again.id));
+    assert!(log_path.exists());
+    second.pool.delete_thread(&again).await.unwrap();
+    assert!(second.pool.thread(&again.id).is_none());
+    assert!(!log_path.exists());
 }

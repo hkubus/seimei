@@ -50,10 +50,10 @@ impl Session {
     pub async fn connect(spec: Spec) -> Result<Session, String> {
         let a = spec.agent.clone().expect("an ACP agent");
         let is_dispatcher = matches!(spec.role, Role::Dispatcher { .. });
+        let is_thread = matches!(spec.role, Role::Thread);
         let own_name = match spec.role {
-            Role::Dispatcher { .. } => Some("seimei"),
+            Role::Dispatcher { .. } | Role::Thread => Some("seimei"),
             Role::Worker => Some("shikigami"),
-            Role::Thread => None,
         };
         let mut http = Map::new();
         let mut stdio = Map::new();
@@ -87,14 +87,21 @@ impl Session {
             mcp_http_servers: acp_servers(http),
             load: (!spec.fresh).then(|| spec.session.clone()),
             model: model.clone(),
-            // Codex takes the dispatcher's system prompt as developer instructions, on a resumed thread too.
-            instructions: (a.protocol == "codex" && is_dispatcher).then(|| spec.prompt.clone()),
+            // Codex takes the system prompt as developer instructions, on resumed threads too.
+            instructions: (a.protocol == "codex" && (is_dispatcher || is_thread)).then(|| spec.prompt.clone()),
         };
         let mut own = spec.allowed_tools.clone();
         if let Some(name) = own_name {
             own.insert(0, format!("mcp__{name}"));
         }
-        let side = || -> Arc<dyn acp::Handler> { Arc::new(AcpSide { cb: spec.handler.clone(), own: own.clone() }) };
+        let side = || -> Arc<dyn acp::Handler> {
+            Arc::new(AcpSide {
+                cb: spec.handler.clone(),
+                own: own.clone(),
+                cwd: spec.cwd.clone(),
+                denied: spec.deny.clone(),
+            })
+        };
         let open = async |opts: &acp::Options| match a.protocol.as_str() {
             "codex" => codex::connect(opts.clone(), side()).await,
             _ => spec.acp.connect(opts.clone(), side()).await,
@@ -682,16 +689,22 @@ pub fn acp_thread_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String])
 struct AcpSide {
     cb: Arc<dyn Callbacks>,
     own: Vec<String>,
+    cwd: PathBuf,
+    denied: Vec<String>,
 }
 
 impl acp::Handler for AcpSide {
     fn permission(&self, req: acp::PermissionRequest) -> BoxFuture<acp::Outcome> {
-        let (cb, own) = (self.cb.clone(), self.own.clone());
+        let (cb, own, cwd, denied) = (self.cb.clone(), self.own.clone(), self.cwd.clone(), self.denied.clone());
         Box::pin(async move {
             let pick = |kind: &str| req.options.iter().find(|o| o.kind == kind).map(|o| o.id.clone());
             let reject = pick("reject_once").map_or(acp::Outcome::Cancelled, acp::Outcome::Selected);
             let Some(allow) = pick("allow_once") else { return reject };
             let (tool, input) = shaped(&req.tool);
+            if path_denied(&input, &cwd, &denied) {
+                cb.denied_acp(&tool, "that path is denied");
+                return reject;
+            }
             match cb.check_acp(&tool, &input, &own) {
                 Mode::Allow => return acp::Outcome::Selected(allow),
                 Mode::Deny(why) => {

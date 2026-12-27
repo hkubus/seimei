@@ -29,12 +29,19 @@ pub struct Answer {
 
 type Reply = (bool, Option<String>, Option<String>);
 
+/// Mirror callback invoked when a worker/thread-owned approval card is added or settled.
+pub type CardMirror = Box<dyn Fn(&str, &Value) + Send + Sync>;
+
 /// The open cards: each waits on the user's tap (or a chat message, for seimei's own permission cards).
 pub struct Approvals {
     events: Arc<EventLog>,
     waiting: Mutex<HashMap<String, oneshot::Sender<Reply>>>,
-    /// Open permission cards: id to the shikigami's id, or None for seimei's own.
+    /// Open permission cards: id to the shikigami's or thread's id, or None for seimei's own.
     open: Mutex<HashMap<String, Option<String>>>,
+    /// Owner worker/thread id for every open card, so approval_done mirrors to the same target.
+    owners: Mutex<HashMap<String, String>>,
+    /// Optional mirror hook that copies worker/thread cards into that thread's own event log.
+    pub mirror: std::sync::OnceLock<CardMirror>,
     /// How long hold waits for the user: WAIT, or less in a test.
     pub wait: Mutex<Duration>,
     /// The pool, to tag a card with the swarm its worker belongs to; set by the wiring once both exist.
@@ -47,6 +54,8 @@ impl Approvals {
             events,
             waiting: Mutex::default(),
             open: Mutex::default(),
+            owners: Mutex::default(),
+            mirror: OnceLock::new(),
             wait: Mutex::new(WAIT),
             pool: OnceLock::new(),
         }
@@ -102,8 +111,19 @@ impl Approvals {
     /// The user wrote in the chat while seimei's own permission card was open: that settles it as denied (seimei cannot read the message until its tool call ends).
     /// Like typing during a prompt in the terminal.
     pub fn chat(&self) {
-        let mine: Vec<String> =
-            self.open.lock().unwrap().iter().filter(|(_, w)| w.is_none()).map(|(a, _)| a.clone()).collect();
+        self.chat_for(None);
+    }
+
+    /// Settles open permission/question cards for the given owner (None for dispatcher, Some(id) for a side thread).
+    pub fn chat_for(&self, worker: Option<&str>) {
+        let mine: Vec<String> = self
+            .open
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, w)| w.as_deref() == worker)
+            .map(|(a, _)| a.clone())
+            .collect();
         for aid in mine {
             self.decide(&aid, false, Some("chat".into()), None);
         }
@@ -144,6 +164,9 @@ impl Approvals {
         if what.get("options").is_some() {
             self.open.lock().unwrap().insert(aid.clone(), worker.map(String::from));
         }
+        if let Some(w) = worker {
+            self.owners.lock().unwrap().insert(aid.clone(), w.to_string());
+        }
         let mut ev = json!({"type": "approval", "aid": aid, "who": who, "worker": worker});
         // A card a swarm member raised wears the swarm's tag, so the pages show the [swarm: title] pill.
         if let Some((sid, title)) = self.swarm_of(worker) {
@@ -157,7 +180,10 @@ impl Approvals {
             };
         }
         ev["expires"] = json!(wait.map(|w| now() + w.as_secs_f64()));
-        self.events.add(ev);
+        self.events.add(ev.clone());
+        if let (Some(w), Some(mirror)) = (worker, self.mirror.get()) {
+            mirror(w, &ev);
+        }
         // Ends the card however the wait ends, also when the future is dropped.
         let mut guard = CardEnd { cards: self, aid: aid.clone(), what: &what, answer: None };
         // An answer before the reminder is the answer.
@@ -206,6 +232,7 @@ impl Drop for CardEnd<'_> {
     fn drop(&mut self) {
         self.cards.waiting.lock().unwrap().remove(&self.aid);
         self.cards.open.lock().unwrap().remove(&self.aid);
+        let owner = self.cards.owners.lock().unwrap().remove(&self.aid);
         let (outcome, option, note) = self.answer.take().unwrap_or(("cancelled", None, None));
         let mut ev = json!({"type": "approval_done", "aid": self.aid, "outcome": outcome});
         let label = (self.what["options"].as_array().into_iter().flatten())
@@ -220,6 +247,9 @@ impl Drop for CardEnd<'_> {
         if option.as_deref() == Some("chat") {
             ev["by"] = json!("chat");
         }
-        self.cards.events.add(ev);
+        self.cards.events.add(ev.clone());
+        if let (Some(w), Some(mirror)) = (owner.as_deref(), self.cards.mirror.get()) {
+            mirror(w, &ev);
+        }
     }
 }

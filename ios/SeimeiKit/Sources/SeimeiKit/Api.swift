@@ -68,6 +68,10 @@ public struct Api {
         try await call(path, method: "POST", body: body)
     }
 
+    public func delete(_ path: String) async throws -> [String: Any] {
+        try await call(path, method: "DELETE", body: nil)
+    }
+
     /// Fetches the server's registered slash commands (`GET /api/commands`).
     public func commands() async throws -> [SlashCommand] {
         let request = try buildRequest("api/commands", method: "GET", timeout: 30)

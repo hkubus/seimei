@@ -1,8 +1,8 @@
 // Side threads: their list and archive, and the sheets of a thread's page (details, its model, send to seimei, make it a shikigami).
 // The page itself is the agent page's (agents.js, kind 'thread').
-import { $, S, hooks, brand, el, svg, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, getJSON, snack, ICON } from './util.js';
+import { $, S, hooks, brand, el, svg, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, getJSON, snack, ask, keep, ICON } from './util.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
-import { group, fromThread, postJSON, ARCH, openWorker, setArchived, threadRows, refreshRelativeTimes } from './agents.js';
+import { group, fromThread, postJSON, deleteJSON, ARCH, LOCK, MODE_LABEL, MODE_NOTE, workerMetrics, openWorker, setArchived, threadRows, refreshRelativeTimes, closePage } from './agents.js';
 
 // Two speech bubbles: a side conversation.
 export const THR = 'M4.5 4.5h9A1.5 1.5 0 0 1 15 6v5.5A1.5 1.5 0 0 1 13.5 13H8.5L5 16v-3h-.5A1.5 1.5 0 0 1 3 11.5V6a1.5 1.5 0 0 1 1.5-1.5zM18 8.5h1.5A1.5 1.5 0 0 1 21 10v5.5a1.5 1.5 0 0 1-1.5 1.5H19v3l-3.5-3h-4A1.5 1.5 0 0 1 10 15.5V16';
@@ -112,59 +112,177 @@ document.addEventListener('visibilitychange', () => {
 
 // ---------- a thread's sheets ----------
 
-// Details: its model (tunable), context and start; then Make this a shikigami and Archive.
+// Details: model/effort/permissions (tunable), context, folder, metrics, compact, rename, make shikigami, archive, delete.
 export function threadDetails(r, changed) {
   const titles = el('div', 'dhead');
   titles.append(el('h2', null, r.name), el('div', 'sub', 'Side thread'));
   const parts = [titles];
-  const tunableModel = !r.shikigami && harnessModels(r, 'thread').length > 0;
-  if (tunableModel) {
+  if (r.card) {
+    const w = el('div', 'dwait');
+    w.append(svg(LOCK, 16), el('span', null, `Needs you: ${r.card.replace(/^wants to /, '').split(':')[0]}`));
+    parts.push(w);
+  }
+  const models = harnessModels(r, 'thread');
+  const efforts = harnessEfforts(r, 'thread');
+  const tunable = !r.shikigami;
+  if (tunable) {
     const tunes = el('div', 'tunes m3x-seg');
-    const b = el('button', 'tune-row sl');
-    b.type = 'button';
-    b.append(el('span', 'tk', 'Model'), el('span', 'tv', humanModel(r.model)), svg(ICON.chev, 18));
-    b.addEventListener('click', () => modelSheet(r, changed));
-    tunes.append(b);
+    const tuneRow = (k, v) => {
+      const b = el('button', 'tune-row sl');
+      b.type = 'button';
+      b.append(el('span', 'tk', k), el('span', 'tv', v || 'Default'), svg(ICON.chev, 18));
+      b.addEventListener('click', () => threadChangeSheet(r, changed));
+      tunes.append(b);
+    };
+    if (models.length) tuneRow('Model', humanModel(r.model));
+    if (efforts.length) tuneRow('Effort', r.effort ? humanEffort(r.effort) : 'Default');
+    tuneRow('Permissions', MODE_LABEL[r.mode] || r.mode || 'Ask first');
     parts.push(tunes);
   }
   const facts = el('dl', 'kv');
-  const fact = (k, v) => v && facts.append(el('dt', null, k), el('dd', null, v));
-  if (!tunableModel) fact('Model', humanModel(r.model));
+  const fact = (k, v, cls) => v && facts.append(el('dt', null, k), el('dd', cls, v));
+  fact('Folder', r.cwd && home(r.cwd), 'mono');
+  if (!tunable || !models.length) fact('Model', humanModel(r.model));
+  if (!tunable) {
+    fact('Effort', r.effort && humanEffort(r.effort));
+    fact('Permissions', MODE_LABEL[r.mode] || r.mode);
+  }
   fact('Context', r.context != null && `${r.context}% used`);
   fact('Started', cap(at(r.created).replace(/^at /, 'today at ')));
+  getJSON(`api/threads/${encodeURIComponent(r.id)}/metrics`).then((m) => {
+    if (m?.metrics && facts.isConnected) for (const [k, v] of workerMetrics(m.metrics)) fact(k, v);
+  });
   parts.push(facts);
   const actions = el('div', 'dactions');
   if (!r.shikigami) {
+    const compactBtn = el('button', 'dbtn tonal sl');
+    compactBtn.type = 'button';
+    compactBtn.disabled = r.state === 'running' || r.state === 'starting';
+    compactBtn.append(svg('M4 12h16M8 8l-4 4 4 4M16 8l4 4-4 4', 18), el('span', null, 'Compact context'));
+    compactBtn.addEventListener('click', async () => {
+      compactBtn.disabled = true;
+      const res = await postJSON(`api/threads/${r.id}/compact`, {});
+      compactBtn.disabled = false;
+      if (!res.ok) return snack(res.error || "Couldn't compact");
+      closeSheet();
+      snack(res.text || 'Compacting context now.');
+    });
+    actions.append(compactBtn);
+
+    const renameBtn = el('button', 'dbtn tonal sl');
+    renameBtn.type = 'button';
+    renameBtn.append(svg('M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z', 18), el('span', null, 'Rename'));
+    renameBtn.addEventListener('click', () => renameSheet(r, changed));
+    actions.append(renameBtn);
+
     const make = el('button', 'dbtn sl');
     make.type = 'button';
     make.append(svg(AGENTS, 18), el('span', null, 'Make this a shikigami'));
     make.addEventListener('click', () => shikigamiSheet(r, changed));
     actions.append(make);
   }
-  const arch = el('button', 'dbtn tonal sl');
-  arch.type = 'button';
-  arch.append(svg(ARCH, 18), el('span', null, r.archived ? 'Unarchive' : 'Archive'));
-  arch.addEventListener('click', () => { closeSheet(); setArchived(fromThread(r), !r.archived); });
-  actions.append(arch);
+  const archBtn = el('button', 'dbtn tonal sl');
+  archBtn.type = 'button';
+  archBtn.append(svg(ARCH, 18), el('span', null, r.archived ? 'Unarchive' : 'Archive'));
+  archBtn.addEventListener('click', () => { closeSheet(); setArchived(fromThread(r), !r.archived); });
+  actions.append(archBtn);
+
+  const delBtn = el('button', 'dbtn stop sl');
+  delBtn.type = 'button';
+  delBtn.append(svg('M4 7h16M10 11v6M14 11v6M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13M9 7V4h6v3', 18), el('span', null, 'Delete thread'));
+  delBtn.addEventListener('click', async () => {
+    const ok = await ask({
+      headline: `Delete ${r.name}?`,
+      body: 'Removes this side thread and its log permanently.',
+      confirm: 'Delete',
+    });
+    if (!ok) return;
+    const res = await deleteJSON(`api/threads/${r.id}`);
+    if (!res.ok) return snack(res.error || "Couldn't delete thread");
+    keep.drop(`thread-${r.id}`);
+    S.threads = S.threads.filter((t) => t.id !== r.id);
+    if (S.threadsAll) S.threadsAll = S.threadsAll.filter((t) => t.id !== r.id);
+    closeSheet();
+    if (history.state?.spage) history.back();
+    else closePage();
+    renderThreads();
+    hooks.chrome();
+    snack(`Deleted ${r.name}`);
+  });
+  actions.append(delBtn);
+
   parts.push(actions);
   sheet.body.replaceChildren(...parts);
   showSheet('details');
 }
 
-function modelSheet(r, changed) {
+function renameSheet(r, changed) {
+  const field = el('input', 'sfield');
+  field.type = 'text';
+  field.value = r.name || '';
+  field.setAttribute('aria-label', 'Thread name');
+  const { ok } = sheetForm({
+    view: 'trename',
+    title: 'Rename side thread',
+    parts: [el('p', 'lab', 'Name'), field],
+    okLabel: 'Save',
+    canSubmit: () => !!field.value.trim(),
+    onCancel: () => threadDetails(r, changed),
+    onOk: async ({ fail }) => {
+      const name = field.value.trim();
+      if (!name || name === r.name) return threadDetails(r, changed);
+      const res = await postJSON(`api/threads/${r.id}/rename`, { name });
+      if (!res.ok) return fail(res.error || "Couldn't rename it");
+      const next = { ...r, ...res };
+      changed(next);
+      threadDetails(next, changed);
+    },
+  });
+  field.addEventListener('input', () => { ok.disabled = !field.value.trim(); });
+  field.focus();
+  field.select();
+}
+
+function threadChangeSheet(r, changed) {
   const models = harnessModels(r, 'thread');
-  let model = r.model || models[0] || 'opus';
+  const efforts = harnessEfforts(r, 'thread');
+  const pick = { model: r.model || models[0] || 'opus', effort: r.effort || 'high', mode: r.mode || 'default' };
+  const modes = el('div', 'radios');
+  const shown = ['plan', 'default', 'acceptEdits', 'bypassPermissions'];
+  if (pick.mode && !shown.includes(pick.mode)) shown.splice(3, 0, pick.mode);
+  for (const m of shown) {
+    const b = el('button', `radio sl${pick.mode === m ? ' on' : ''}`);
+    b.type = 'button';
+    const t = el('span', 'rt');
+    t.append(el('b', null, MODE_LABEL[m] || m), el('small', null, MODE_NOTE[m] || ''));
+    b.append(el('span', 'rdot'), t);
+    b.addEventListener('click', () => { pick.mode = m; modes.querySelectorAll('.radio').forEach((x) => x.classList.toggle('on', x === b)); });
+    modes.append(b);
+  }
+  const parts = [];
+  if (efforts.length) parts.push(el('p', 'lab', 'Effort'), sheetSeg(efforts, pick.effort, (v) => { pick.effort = v; }, humanEffort));
+  if (models.length) parts.push(el('p', 'lab', 'Model'), sheetSeg(models, pick.model, (v) => { pick.model = v; }, humanModel));
+  parts.push(el('p', 'hint', 'From its next message. A new model rebuilds the cache once.'), el('p', 'lab', 'Permissions'), modes);
   sheetForm({
     view: 'change',
     title: `Change ${r.name}`,
-    parts: [el('p', 'lab', 'Model'), sheetSeg(models, model, (v) => { model = v; }, humanModel),
-      el('p', 'hint', 'From its next message. A new model rebuilds the cache once.')],
+    parts,
     onCancel: () => threadDetails(r, changed),
     onOk: async ({ fail }) => {
-      if (model === r.model) return threadDetails(r, changed);
-      const res = await postJSON(`api/threads/${r.id}/tune`, { model });
-      if (!res.ok) return fail(res.error || "Couldn't change it");
-      const next = { ...r, ...res };
+      let next = { ...r };
+      const tuneBody = {};
+      if (models.length && pick.model !== r.model) tuneBody.model = pick.model;
+      if (efforts.length && pick.effort !== (r.effort || '')) tuneBody.effort = pick.effort;
+      if (Object.keys(tuneBody).length) {
+        const res = await postJSON(`api/threads/${r.id}/tune`, tuneBody);
+        if (!res.ok) return fail(res.error || "Couldn't change it");
+        next = { ...next, ...res };
+      }
+      if (pick.mode !== (r.mode || 'default')) {
+        const res = await postJSON(`api/threads/${r.id}/mode`, { mode: pick.mode });
+        if (!res.ok) return fail(res.error || "Couldn't change permissions");
+        next = { ...next, ...res };
+      }
       changed(next);
       threadDetails(next, changed);
     },

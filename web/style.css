@@ -1880,12 +1880,14 @@ body:not([data-tab="chat"]) .jump, body[data-lane="k"] .jump, body.spage-open .j
 .sfield:focus { border-color: var(--primary); }
 .sfield.mono { font: 14px/20px var(--mono); }
 textarea.sfield { min-height: 120px; max-height: 40dvh; overflow-y: auto; }
+.sfoot { position: relative; }
 .squote {
   display: flex; align-items: center; gap: 8px; margin: 0 4px 8px; padding: 8px 12px; border-radius: var(--shape-md); background: var(--container); color: var(--text-3);
   font-size: 12px; line-height: 16px;
 }
 .squote span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .squote svg { flex: none; }
+.squote button { flex: none; width: 28px; height: 28px; margin: -6px -4px -6px 0; border: 0; border-radius: 14px; background: none; color: inherit; display: grid; place-items: center; }
 .sbar .back {
   flex: none; width: 48px; height: 48px; border-radius: 24px; border: 0; background: none; display: grid; place-items: center; color: var(--text); position: relative;
   overflow: visible;

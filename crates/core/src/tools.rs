@@ -368,6 +368,18 @@ pub fn share(
     a: &Value,
     from: Value,
 ) -> Value {
+    share_with(|ev| { events.add(ev); }, files, uploads, denied, tool, a, from)
+}
+
+fn share_with(
+    emit: impl FnOnce(Value),
+    files: &Files,
+    uploads: &Uploads,
+    denied: &[String],
+    tool: &str,
+    a: &Value,
+    from: Value,
+) -> Value {
     let caption = chars(&arg(a, "caption"), 300);
     let expanded = std::path::PathBuf::from(crate::paths::expand(&arg(a, "path")));
     if crate::permissions::path_denied(&expanded, denied) {
@@ -403,13 +415,23 @@ pub fn share(
     } else {
         format!("Sent {} to the user.", as_text(&ev["name"]))
     };
-    events.add(ev);
+    emit(ev);
     text(&said, false)
 }
 
 /// show_artifact for whoever calls it: validates kind, size, UTF-8, and denied paths, stores mode 0600, and emits an artifact event.
 pub fn share_artifact(
     events: &EventLog,
+    artifacts: &Artifacts,
+    denied: &[String],
+    a: &Value,
+    from: Value,
+) -> Value {
+    share_artifact_with(|ev| { events.add(ev); }, artifacts, denied, a, from)
+}
+
+fn share_artifact_with(
+    emit: impl FnOnce(Value),
     artifacts: &Artifacts,
     denied: &[String],
     a: &Value,
@@ -465,7 +487,7 @@ pub fn share_artifact(
     for (k, v) in from.as_object().into_iter().flatten() {
         ev[k] = v.clone();
     }
-    events.add(ev);
+    emit(ev);
     text(&format!("Shown artifact \"{title}\" to the user."), false)
 }
 
@@ -705,9 +727,19 @@ fn summon_spec_with(
 impl Tools {
     /// One JSON-RPC message; None for a notification.
     pub async fn handle(self: Arc<Self>, message: Value) -> Option<Value> {
+        self.handle_for(message, None).await
+    }
+
+    /// One JSON-RPC message, optionally scoped to a side thread (media, artifacts, and cards emit into that thread).
+    pub async fn handle_for(self: Arc<Self>, message: Value, thread: Option<Arc<Worker>>) -> Option<Value> {
         let needs_spec = matches!(message["method"].as_str(), Some("initialize" | "tools/list"));
         let spec = if needs_spec { self.spec() } else { Value::Null };
-        serve(&spec, message, |name, args| async move { self.call(&name, &args).await }).await
+        serve(&spec, message, |name, args| {
+            let me = self.clone();
+            let thread = thread.clone();
+            async move { me.call_for(&name, &args, thread).await }
+        })
+        .await
     }
 
     /// One JSON-RPC message restricted to `allowed` tool names; None for a notification.
@@ -725,7 +757,7 @@ impl Tools {
         if let Some(tools) = spec["tools"].as_array_mut() {
             tools.retain(|t| t["name"].as_str().is_some_and(|n| allowed.contains(&n)));
         }
-        serve(&spec, message, |name, args| async move { self.call(&name, &args).await }).await
+        serve(&spec, message, |name, args| async move { self.call_for(&name, &args, None).await }).await
     }
 
     /// The server as the harness sees it: summon offers the plugins' tool groups and config `[agents]`, and the watch tool lists the plugins' triggers too.
@@ -778,11 +810,14 @@ impl Tools {
         spec
     }
 
-    async fn call(self: Arc<Self>, name: &str, a: &Value) -> Value {
+    async fn call_for(self: Arc<Self>, name: &str, a: &Value, thread: Option<Arc<Worker>>) -> Value {
         match name {
             "summon" => self.summon(a).await,
-            "ask" => self.ask(a).await,
-            "secret" => self.secrets.tool(a).await,
+            "ask" => self.ask(a, thread.as_deref()).await,
+            "secret" => match thread.as_deref() {
+                Some(w) => self.secrets.tool_for(a, &w.name(), Some(&w.id)).await,
+                None => self.secrets.tool(a).await,
+            },
             "threads" => self.threads(a).await,
             "swarm" => self.swarm(a).await,
             "message" => {
@@ -923,8 +958,8 @@ impl Tools {
                 .unwrap_or_else(|e| text(&format!("The tool failed: {e}"), true))
             }
             _ => {
-                let (me, name, a) = (self.clone(), name.to_string(), a.clone());
-                tokio::task::spawn_blocking(move || me.blocking(&name, &a))
+                let (me, name, a, thread) = (self.clone(), name.to_string(), a.clone(), thread);
+                tokio::task::spawn_blocking(move || me.blocking_for(&name, &a, thread.as_deref()))
                     .await
                     .unwrap_or_else(|e| text(&format!("The tool failed: {e}"), true))
             }
@@ -1153,9 +1188,13 @@ impl Tools {
     }
 
     /// The question card AskUserQuestion raises, for a harness without one: the user's pick, or why there is none.
-    async fn ask(&self, a: &Value) -> Value {
+    async fn ask(&self, a: &Value, thread: Option<&Worker>) -> Value {
         let input = json!({"questions": [{"question": a["question"], "header": a["header"], "options": a["options"]}]});
-        match crate::permissions::ask(&self.pool.approvals, "seimei", &input).await.permission {
+        let (who, wid) = match thread {
+            Some(w) => (w.name(), Some(w.id.as_str())),
+            None => ("seimei".into(), None),
+        };
+        match crate::permissions::ask_for(&self.pool.approvals, &who, wid, &input).await.permission {
             Permission::Allow { updated_input, .. } => {
                 let answers = updated_input.map(|u| u["answers"].clone()).unwrap_or_default();
                 let picked = answers.as_object().into_iter().flatten().map(|(_, v)| as_text(v)).next();
@@ -1344,6 +1383,10 @@ impl Tools {
 
     /// A tool call that reads or writes files (pricing, images, the board): run off the async threads.
     fn blocking(&self, name: &str, a: &Value) -> Value {
+        self.blocking_for(name, a, None)
+    }
+
+    fn blocking_for(&self, name: &str, a: &Value, thread: Option<&Worker>) -> Value {
         let s = |k: &str| arg(a, k);
         match name {
             "workers" => self.workers(a),
@@ -1399,10 +1442,14 @@ impl Tools {
                 }
                 text(&capped(&head, &lines, &full), false)
             }
-            "show_image" | "send_file" => {
-                share(&self.events, &self.files, &self.uploads, &self.pool.denied(), name, a, json!({}))
-            }
-            "show_artifact" => share_artifact(&self.events, &self.artifacts, &self.pool.denied(), a, json!({})),
+            "show_image" | "send_file" => match thread {
+                Some(w) => share_with(|ev| w.add(ev), &self.files, &self.uploads, &self.pool.denied(), name, a, json!({})),
+                None => share(&self.events, &self.files, &self.uploads, &self.pool.denied(), name, a, json!({})),
+            },
+            "show_artifact" => match thread {
+                Some(w) => share_artifact_with(|ev| w.add(ev), &self.artifacts, &self.pool.denied(), a, json!({})),
+                None => share_artifact(&self.events, &self.artifacts, &self.pool.denied(), a, json!({})),
+            },
             "tasks" => {
                 let (t, error) = self.board.lock().unwrap().tool(a);
                 text(&t, error)

@@ -559,10 +559,17 @@ fun AgentPage(vm: Seimei, pg: Page) {
                     // The name at 22, then the project (text-2, medium) and the state in its colour, at 12
                     Text(if (draft) "New side thread" else a.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (thread) {
-                        val word = if (draft) "New" else if (a.state == "work") "Working" else if (pg.row.str("shikigami").isNotEmpty()) "Shikigami" else "Idle"
-                        Text(listOf(pg.row.str("model"), word).filter { it.isNotEmpty() }.joinToString(" · "), Modifier.padding(top = 2.dp),
+                        val word = when {
+                            draft -> "New"
+                            a.state == "ask" -> "Needs you"
+                            a.state == "work" -> "Working"
+                            pg.row.str("shikigami").isNotEmpty() -> "Shikigami"
+                            else -> "Idle"
+                        }
+                        val sub = listOf(pg.row.str("model"), pg.row.str("effort"), word).filter { it.isNotEmpty() }.joinToString(" · ")
+                        Text(sub, Modifier.padding(top = 2.dp),
                             style = MaterialTheme.typography.labelMedium, maxLines = 1,
-                            color = if (a.state == "work") cs.primary else LocalExtra.current.text3)
+                            color = when (a.state) { "ask" -> PEACH; "work" -> cs.primary; else -> LocalExtra.current.text3 })
                     } else Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (a.project.isNotEmpty() && a.project != a.name) {
                             Text(
@@ -636,7 +643,7 @@ fun AgentPage(vm: Seimei, pg: Page) {
                     .collect { (moving, i, off) -> if (moving) follow = i == 0 && off < 160 }
             }
             val rows = pg.items.asReversed()
-            LaunchedEffect(pg.items.lastOrNull()?.key, pg.sent.size, pg.ask?.str("tool_id"), pg.live?.str("tool_id")) {
+            LaunchedEffect(pg.items.lastOrNull()?.key, pg.sent.size, pg.liveText.isNotEmpty(), pg.ask?.str("tool_id"), pg.live?.str("tool_id")) {
                 if (follow) {
                     list.scrollToItem(0)
                     follow = true
@@ -652,9 +659,10 @@ fun AgentPage(vm: Seimei, pg: Page) {
                     if (pg.kind == "worker" && pg.row.str("state") == "asking" && pg.row.str("question").isNotEmpty()) item("wask") {
                         QuestionCard(vm, pg, JSONObject().put("text", pg.row.str("question")))
                     }
+                    if (pg.liveText.isNotEmpty()) item("live") { Md(pg.liveText, live = true) }
                     items(pg.sent.asReversed(), key = { "p" + it.cid }) { PendingMsg(it, vm) }
                     items(rows, key = { it.key }, contentType = { it::class }) { Row(it, vm, pg.live) { f -> zoom = f } }
-                    if (rows.isEmpty() && pg.sent.isEmpty() && !draft) item("empty") { NotePill("Nothing yet", "") }
+                    if (rows.isEmpty() && pg.sent.isEmpty() && pg.liveText.isEmpty() && !draft) item("empty") { NotePill("Nothing yet", "") }
                 }
                 if (!follow) {
                     Row(

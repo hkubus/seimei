@@ -488,7 +488,12 @@ struct ThreadDetailView: View {
                         }
                     }
 
-                    if isBusy {
+                    if !model.detailLive.isEmpty {
+                        MarkdownView(text: model.detailLive, live: true)
+                            .id("detail-live")
+                    }
+
+                    if isBusy && model.detailLive.isEmpty {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small).tint(t.primary)
                             let doing = thread?.doing ?? ""
@@ -531,17 +536,60 @@ struct ThreadDetailView: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !isReadOnly {
-                    DetailComposer(
-                        placeholder: "Reply in thread",
-                        draft: $draft,
-                        attachedImages: $attachedImages,
-                        attachedFiles: $attachedFiles,
-                        isBusy: isBusy,
-                        onPickPhotos: { pickingPhotos = true },
-                        onPickFile: { pickingFile = true },
-                        onStop: { model.stopDetail(kind: "thread", id: threadId) },
-                        onSend: send
-                    )
+                    let slashMatches = SlashCommand.matching(draft: draft, in: model.slashCommands)
+                    VStack(spacing: 6) {
+                        if !slashMatches.isEmpty {
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 2) {
+                                    ForEach(slashMatches) { cmd in
+                                        Button {
+                                            if cmd.args.isEmpty {
+                                                draft = "/\(cmd.name)"
+                                                send()
+                                            } else {
+                                                draft = "/\(cmd.name) "
+                                            }
+                                        } label: {
+                                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                                Text("/\(cmd.name)")
+                                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                                    .foregroundStyle(t.primary)
+                                                if !cmd.args.isEmpty {
+                                                    Text(cmd.args)
+                                                        .font(.system(size: 12, design: .monospaced))
+                                                        .foregroundStyle(t.text3)
+                                                }
+                                                Spacer(minLength: 4)
+                                                Text(cmd.summary)
+                                                    .font(.system(size: 12))
+                                                    .foregroundStyle(t.text2)
+                                                    .lineLimit(1)
+                                            }
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 9)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(6)
+                            }
+                            .frame(maxHeight: 220)
+                            .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .padding(.horizontal, 12)
+                        }
+                        DetailComposer(
+                            placeholder: "Reply in thread",
+                            draft: $draft,
+                            attachedImages: $attachedImages,
+                            attachedFiles: $attachedFiles,
+                            isBusy: isBusy,
+                            onPickPhotos: { pickingPhotos = true },
+                            onPickFile: { pickingFile = true },
+                            onStop: { model.stopDetail(kind: "thread", id: threadId) },
+                            onSend: send
+                        )
+                    }
                 }
             }
             .onChange(of: model.detailLoadGeneration) { _, _ in
@@ -609,7 +657,7 @@ struct ThreadDetailView: View {
         }
         .sheet(isPresented: $showDetails) {
             if let th = thread {
-                ThreadDetailsSheet(thread: th, model: model)
+                ThreadDetailsSheet(thread: th, model: model, onDeleted: { dismiss() })
             }
         }
         .fullScreenCover(isPresented: Binding(get: { lightboxFile != nil }, set: { if !$0 { lightboxFile = nil } })) {
@@ -655,11 +703,17 @@ struct ThreadDetailView: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(t.text)
                     .lineLimit(1)
-                let sub = isBusy ? ((thread?.doing.isEmpty ?? true) ? "Working\u{2026}" : (thread?.doing ?? "")) : (thread?.model ?? "")
+                let needsYou = !(thread?.card.isEmpty ?? true)
+                let metaParts = [thread?.model ?? "", thread?.effort ?? ""].filter { !$0.isEmpty }
+                let sub = needsYou
+                    ? "Needs you"
+                    : (isBusy
+                        ? ((thread?.doing.isEmpty ?? true) ? "Working\u{2026}" : (thread?.doing ?? ""))
+                        : metaParts.joined(separator: " \u{00B7} "))
                 if !sub.isEmpty {
                     Text(sub)
                         .font(.caption)
-                        .foregroundStyle(isBusy ? t.primary : t.text3)
+                        .foregroundStyle(needsYou ? t.warn : (isBusy ? t.primary : t.text3))
                         .lineLimit(1)
                 }
             }
@@ -989,11 +1043,18 @@ private struct SendThreadSheet: View {
 private struct ThreadDetailsSheet: View {
     let thread: ThreadInfo
     @Bindable var model: Model
+    var onDeleted: () -> Void = {}
     @Environment(\.tokens) private var t
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedModel: String
+    @State private var selectedEffort: String
+    @State private var selectedMode: String
     @State private var showPromote = false
+    @State private var showRename = false
+    @State private var renameText: String
+    @State private var confirmDelete = false
+    @State private var compacting = false
     @State private var shikiName: String
     @State private var shikiCwd = "~"
     @State private var shikiEffort = "high"
@@ -1001,10 +1062,21 @@ private struct ThreadDetailsSheet: View {
     @State private var busy = false
     @State private var error: String?
 
-    init(thread: ThreadInfo, model: Model) {
+    private static let modeOptions: [(id: String, label: String)] = [
+        ("plan", "Plan first"),
+        ("default", "Ask first"),
+        ("acceptEdits", "Allow edits"),
+        ("bypassPermissions", "Bypass"),
+    ]
+
+    init(thread: ThreadInfo, model: Model, onDeleted: @escaping () -> Void = {}) {
         self.thread = thread
         self.model = model
+        self.onDeleted = onDeleted
         _selectedModel = State(initialValue: thread.model.isEmpty ? "opus" : thread.model)
+        _selectedEffort = State(initialValue: thread.effort.isEmpty ? "high" : thread.effort)
+        _selectedMode = State(initialValue: thread.mode.isEmpty ? "default" : thread.mode)
+        _renameText = State(initialValue: thread.name)
         _shikiName = State(initialValue: thread.name)
     }
 
@@ -1014,6 +1086,8 @@ private struct ThreadDetailsSheet: View {
                 VStack(alignment: .leading, spacing: 14) {
                     if showPromote {
                         promoteForm
+                    } else if showRename {
+                        renameForm
                     } else {
                         detailsBody
                     }
@@ -1021,15 +1095,34 @@ private struct ThreadDetailsSheet: View {
                 .padding(20)
             }
             .background(t.container.ignoresSafeArea())
-            .navigationTitle(showPromote ? "Make this a shikigami" : thread.name)
+            .navigationTitle(showPromote ? "Make this a shikigami" : (showRename ? "Rename side thread" : thread.name))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                 }
             }
+            .alert("Delete \(thread.name)?", isPresented: $confirmDelete) {
+                Button("Cancel", role: .cancel) {}
+                Button("Delete", role: .destructive) {
+                    Task {
+                        if let err = await model.threadDelete(id: thread.id) {
+                            error = err
+                        } else {
+                            dismiss()
+                            onDeleted()
+                        }
+                    }
+                }
+            } message: {
+                Text("Removes this side thread and its log permanently.")
+            }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private func modeLabel(_ id: String) -> String {
+        Self.modeOptions.first(where: { $0.id == id })?.label ?? (id.isEmpty ? "Ask first" : id)
     }
 
     @ViewBuilder
@@ -1037,7 +1130,14 @@ private struct ThreadDetailsSheet: View {
         Text("Side thread").font(.caption).foregroundStyle(t.text3)
 
         VStack(spacing: 8) {
+            if !thread.cwd.isEmpty {
+                factRow("Folder", value: thread.cwd)
+            }
             factRow("Model", value: thread.model.isEmpty ? "default" : thread.model)
+            if !thread.effort.isEmpty {
+                factRow("Effort", value: thread.effort)
+            }
+            factRow("Permissions", value: modeLabel(thread.mode))
             if let pct = thread.contextPercent {
                 factRow("Context", value: "\(pct)% used")
             }
@@ -1050,7 +1150,7 @@ private struct ThreadDetailsSheet: View {
 
         if thread.shikigami.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Change model").font(.caption.weight(.semibold)).foregroundStyle(t.text2)
+                Text("Model").font(.caption.weight(.semibold)).foregroundStyle(t.text2)
                 HStack(spacing: 8) {
                     ForEach(["opus", "sonnet", "haiku"], id: \.self) { m in
                         Button {
@@ -1061,7 +1161,7 @@ private struct ThreadDetailsSheet: View {
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(selectedModel == m ? t.onPrimary : t.text2)
                                 .frame(maxWidth: .infinity)
-                                .frame(height: 38)
+                                .frame(height: 36)
                                 .background(selectedModel == m ? t.primary : t.containerHigh, in: Capsule())
                                 .contentShape(Capsule())
                         }
@@ -1069,6 +1169,80 @@ private struct ThreadDetailsSheet: View {
                     }
                 }
             }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Effort").font(.caption.weight(.semibold)).foregroundStyle(t.text2)
+                HStack(spacing: 6) {
+                    ForEach(["low", "medium", "high", "max"], id: \.self) { ef in
+                        Button {
+                            selectedEffort = ef
+                            Task { error = await model.threadTune(id: thread.id, effort: ef) }
+                        } label: {
+                            Text(ef)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(selectedEffort == ef ? t.onPrimary : t.text2)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 34)
+                                .background(selectedEffort == ef ? t.primary : t.containerHigh, in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Permissions").font(.caption.weight(.semibold)).foregroundStyle(t.text2)
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    ForEach(Self.modeOptions, id: \.id) { opt in
+                        Button {
+                            selectedMode = opt.id
+                            Task { error = await model.threadMode(id: thread.id, mode: opt.id) }
+                        } label: {
+                            Text(opt.label)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(selectedMode == opt.id ? t.onPrimary : t.text2)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 36)
+                                .background(selectedMode == opt.id ? t.primary : t.containerHigh, in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Button {
+                compacting = true
+                Task {
+                    error = await model.threadCompact(id: thread.id)
+                    compacting = false
+                    if error == nil { dismiss() }
+                }
+            } label: {
+                Label(compacting ? "Compacting\u{2026}" : "Compact context", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(t.onTonal)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                    .background(t.tonal, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(thread.busy || compacting)
+
+            Button {
+                withAnimation(Motion.snappy) { showRename = true }
+            } label: {
+                Label("Rename", systemImage: "pencil")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(t.onTonal)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                    .background(t.tonal, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
 
             Button {
                 withAnimation(Motion.snappy) { showPromote = true }
@@ -1098,8 +1272,61 @@ private struct ThreadDetailsSheet: View {
         }
         .buttonStyle(.plain)
 
+        Button {
+            confirmDelete = true
+        } label: {
+            Label("Delete thread", systemImage: "trash")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(t.error)
+                .frame(maxWidth: .infinity)
+                .frame(height: 46)
+                .background(t.errorContainer.opacity(0.35), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+
         if let error {
             Text(error).font(.caption).foregroundStyle(t.error)
+        }
+    }
+
+    private var renameForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            TextField("Thread name", text: $renameText)
+                .padding(12).background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12))
+            if let error {
+                Text(error).font(.caption).foregroundStyle(t.error)
+            }
+            HStack {
+                Button { withAnimation(Motion.snappy) { showRename = false } } label: {
+                    Text("Back")
+                        .foregroundStyle(t.text2)
+                        .padding(.horizontal, 8)
+                        .frame(height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                Button {
+                    let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    busy = true
+                    Task {
+                        error = await model.threadRename(id: thread.id, name: trimmed)
+                        busy = false
+                        if error == nil { withAnimation(Motion.snappy) { showRename = false } }
+                    }
+                } label: {
+                    Text("Save")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(t.onPrimary)
+                        .padding(.horizontal, 20).frame(height: 40)
+                        .background(t.primary, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(busy || renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
         }
     }
 

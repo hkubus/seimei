@@ -1,6 +1,7 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
 import { $, S, hooks, brand, el, svg, clock, dayLabel, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, view, snack, ask, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash, scrollToBottom, cancelScrollToBottom } from './util.js';
-import { Renderer, COPY, doing as doingPhrase, elapsed, unobserveClips } from './chat.js';
+import { Renderer, COPY, doing as doingPhrase, elapsed, unobserveClips, richLive, getCommands, prepareImage, isAnimatedGif, toBase64, PICTURE, isGifFile, MAX_MODEL_BYTES } from './chat.js';
+import { createMic, sentDictated } from './mic.js';
 import { unobserveCharts } from './chart.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
 import { current as themeNow } from './theme.js';
@@ -87,6 +88,7 @@ export function setWorkers(ev) {
     const w = S.workers.find((x) => x.id === P.id);
     if (w) {
       P.row = { ...P.row, ...w };
+      if (!ACTIVE.has(w.state)) clearPageLive();
       head();
     }
   }
@@ -141,10 +143,12 @@ export function fromSession(s) {
 
 // A side thread as a row of the lists and the page's header: the agents' idle tile wearing the thread icon.
 export function fromThread(t) {
+  const askCard = !!t.card;
   const work = t.state === 'running' || t.state === 'starting';
-  const line = work ? (t.doing ? workerLine({ doing: t.doing }) : 'Working') : t.shikigami ? 'Became a shikigami' : (t.last || '');
+  const state = askCard ? 'ask' : work ? 'work' : 'idle';
+  const line = askCard ? t.card : work ? (t.doing ? workerLine({ doing: t.doing }) : 'Working') : t.shikigami ? 'Became a shikigami' : (t.last || '');
   return {
-    kind: 'thread', id: t.id, name: t.name, context: t.context, state: work ? 'work' : 'idle', since: t.updated, line,
+    kind: 'thread', id: t.id, name: t.name, context: t.context, state, since: t.updated, line,
     icon: THR, archived: !!t.archived, unread: t.unread || 0, fresh: t.unread > 0, sent: t.sent, find: [t.name, t.last, t.quote],
   };
 }
@@ -542,8 +546,9 @@ function threadHead() {
   const draft = !P.id;
   const x = fromThread({ ...r, id: P.id });
   P.title.textContent = draft ? 'New side thread' : r.name;
-  const word = draft ? 'New' : x.state === 'work' ? 'Working' : r.shikigami ? 'Shikigami' : 'Idle';
-  P.sub.replaceChildren(el('span', x.state, [r.model && humanModel(r.model), word].filter(Boolean).join(', ')));
+  const word = draft ? 'New' : x.state === 'ask' ? 'Needs you' : x.state === 'work' ? 'Working' : r.shikigami ? 'Shikigami' : 'Idle';
+  const parts = [r.model && humanModel(r.model), r.effort && humanEffort(r.effort), word].filter(Boolean);
+  P.sub.replaceChildren(el('span', x.state, parts.join(', ')));
   syncRing(draft ? null : x.context, () => !draft && P && threadDetails(P.row, threadChanged), draft);
   P.hand.textContent = `Send to ${brand()}`;
   P.hand.setAttribute('aria-label', `Send summary to ${brand()}`);
@@ -563,7 +568,7 @@ function threadHead() {
     un.addEventListener('click', () => setArchived(x, false));
     P.banner.replaceChildren(svg(ARCH, 20), el('span', null, 'Archived. A message brings it back.'), un);
   }
-  P.quote.hidden = !draft || !r.quote;
+  syncPageQuote();
   composerState();
 }
 
@@ -571,6 +576,7 @@ function threadHead() {
 function threadChanged(row) {
   if (P?.kind !== 'thread' || !row || row.id !== P.id) return;
   P.row = { ...P.row, ...row };
+  if (!ACTIVE.has(P.row.state)) clearPageLive();
   head();
 }
 
@@ -677,6 +683,13 @@ export async function postJSON(path, body) {
   return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true } : { ok: false, error: j?.error || (r ? `Request failed (HTTP ${r.status}).` : "Can't reach server.") };
 }
 
+export async function deleteJSON(path) {
+  const r = await fetch(path, { method: 'DELETE' }).catch(() => null);
+  if (r?.status === 401) toLogin();
+  const j = await r?.json().catch(() => null);
+  return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true } : { ok: false, error: j?.error || (r ? `Request failed (HTTP ${r.status}).` : "Can't reach server.") };
+}
+
 function note(text, cls = 'error') {
   if (!P) return;
   P.note.textContent = text || '';
@@ -714,16 +727,40 @@ function composerState() {
 
 const MAX_FILE = 50 << 20;
 
-function addFiles(list) {
+async function addFiles(list) {
   const p = P;
   if (!p) return;
   for (const f of list) {
-    if (p.files.length >= 10) break;
+    if (P !== p) return;
+    const pics = p.files.filter((a) => a.kind === 'image').length;
+    const uploads = p.files.length - pics;
+    if (p.kind === 'thread') {
+      const gif = isGifFile(f);
+      if (gif) {
+        try {
+          if (isAnimatedGif(new Uint8Array(await f.arrayBuffer())) && f.size <= MAX_MODEL_BYTES && pics < 6) {
+            p.files.push({ kind: 'image', name: f.name || 'image.gif', data: await toBase64(f), url: URL.createObjectURL(f) });
+            tray();
+            continue;
+          }
+        } catch {}
+      }
+      if ((PICTURE.test(f.type) || gif) && pics < 6) {
+        try {
+          const img = await prepareImage(f);
+          if (P !== p) { URL.revokeObjectURL(img.url); return; }
+          p.files.push({ ...img, name: f.name || 'photo.jpg' });
+          tray();
+          continue;
+        } catch {}
+      }
+    }
+    if (uploads >= 10) break;
     if (f.size > MAX_FILE) {
       note(`${f.name} is larger than 50 MB.`);
       continue;
     }
-    const a = { name: f.name || 'file', id: null, url: (f.type.startsWith('image/') || /\.gif$/i.test(f.name || '')) ? URL.createObjectURL(f) : null };
+    const a = { kind: 'file', name: f.name || 'file', id: null, url: (f.type.startsWith('image/') || /\.gif$/i.test(f.name || '')) ? URL.createObjectURL(f) : null };
     a.upload = fetch(`api/upload?name=${encodeURIComponent(a.name)}`, {
       method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: f,
     }).then(async (r) => {
@@ -831,22 +868,12 @@ async function stopPage() {
   }
 }
 
-async function submit(e) {
-  e.preventDefault();
-  const text = P.input.value.trim();
-  const files = P.files.splice(0);
-  if (!text && !files.length) return;
-  P.input.value = '';
-  savePageDraft(true);
-  autosize();
-  tray();
-  const answering = P.kind === 'session' && P.ask?.answerable;
-  const sent = !answering ? pend(text || files.map((a) => a.name).join(', ')) : null;
-  stick(true);
+async function sendPagePayload(p, { text, files, replyTo, sent, cid }) {
   await Promise.all(files.map((a) => a.upload).filter(Boolean));
-  const ids = files.filter((a) => a.id).map((a) => a.id);
-  const p = P;
-  if (!text && !ids.length) {
+  const ids = files.filter((a) => a.kind !== 'image' && a.id).map((a) => a.id);
+  const imgs = files.filter((a) => a.kind === 'image' && a.data).map((a) => ({ data: a.data }));
+  const answering = p.kind === 'session' && p.ask?.answerable;
+  if (!text && !ids.length && !imgs.length) {
     files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
     if (sent) unpend(sent);
     if (P === p) {
@@ -856,18 +883,31 @@ async function submit(e) {
     return;
   }
   let r;
-  if (p.kind === 'thread' && !p.id) r = await postJSON('api/threads', { text, files: ids, quote: p.row.quote?.id });
-  else if (p.kind === 'thread') r = await postJSON(`api/threads/${p.id}/send`, { text, files: ids });
-  else if (p.kind === 'worker') r = await postJSON(`api/workers/${encodeURIComponent(p.id)}/send`, { text, files: ids });
-  else if (answering) r = await postJSON(`api/sessions/${p.id}/answer`, { tool_id: p.ask.tool_id, text, files: ids });
-  else r = await postJSON(`api/sessions/${p.id}/send`, { text, files: ids });
+  if (p.kind === 'thread' && !p.id) {
+    r = await postJSON('api/threads', { text, files: ids, ...(imgs.length ? { images: imgs } : {}), quote: p.row.quote?.id });
+  } else if (p.kind === 'thread') {
+    r = await postJSON(`api/threads/${p.id}/send`, {
+      text, files: ids, ...(imgs.length ? { images: imgs } : {}), cid,
+      ...(replyTo ? { reply: replyTo.id } : {}),
+    });
+  } else if (p.kind === 'worker') {
+    r = await postJSON(`api/workers/${encodeURIComponent(p.id)}/send`, { text, files: ids });
+  } else if (answering) {
+    r = await postJSON(`api/sessions/${p.id}/answer`, { tool_id: p.ask.tool_id, text, files: ids });
+  } else {
+    r = await postJSON(`api/sessions/${p.id}/send`, { text, files: ids });
+  }
   if (!r.ok) {
+    if (sent && P === p && (p.kind === 'thread' || p.kind === 'worker')) {
+      markPageFailed(sent, p, { text, files, replyTo, cid }, r.error);
+      return;
+    }
     if (sent) unpend(sent);
     if (P === p) {
       if (!P.input.value) P.input.value = text;
       const kept = [];
       for (const a of files) {
-        if (a.id) kept.push(a);
+        if (a.id || a.data) kept.push(a);
         else if (a.url) URL.revokeObjectURL(a.url);
       }
       P.files.unshift(...kept);
@@ -880,10 +920,9 @@ async function submit(e) {
     return;
   }
   files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
+  sentDictated(text);
   if (P !== p) return;
-  // The session held a relayed message for the user's OK: say where to give it.
   note(r.held ? r.note || 'Waiting for confirmation in session.' : null, 'held');
-  // The draft is a thread now: its log so far, and the stream's events for it from here.
   if (r.thread && !P.id) {
     try { localStorage.removeItem(pageDraftKey('thread', null)); } catch {}
     P.id = r.thread.id;
@@ -892,9 +931,8 @@ async function submit(e) {
     const h = await getJSON(`api/threads/${P.id}`);
     if (h && P === p) add(h.events, !!h.reset);
   } else if (P.kind === 'worker' || P.kind === 'thread') {
-    // If the stream is quiet or missed the flash, catch up over HTTP so the sent message never stalls.
     if (!S.online) refreshPage();
-    else if (sent) setTimeout(() => { if (P === p && P.pending.includes(sent)) refreshPage(); }, 800);
+    else if (sent) setTimeout(() => { if (P === p && P.pending.includes(sent) && !sent.classList.contains('failed')) refreshPage(); }, 800);
   }
   if (r.via === 'seimei') snack(r.held ? 'Waiting for confirmation in terminal' : 'Queued in inbox');
   composerState();
@@ -902,9 +940,69 @@ async function submit(e) {
   if (P.kind === 'session') poll(true);
 }
 
+function markPageFailed(node, p, payload, errText) {
+  node.classList.add('failed');
+  node.querySelector('.retry')?.remove();
+  const row = el('div', 'retry');
+  const retryBtn = el('button', 'sl', 'Retry');
+  retryBtn.type = 'button';
+  retryBtn.addEventListener('click', () => {
+    node.classList.remove('failed');
+    row.remove();
+    sendPagePayload(p, { ...payload, sent: node });
+  });
+  const editBtn = el('button', 'sl', 'Edit');
+  editBtn.type = 'button';
+  editBtn.addEventListener('click', () => {
+    unpend(node);
+    if (P !== p) return;
+    P.input.value = payload.text;
+    const kept = payload.files.filter((a) => a.id || a.data);
+    P.files.unshift(...kept);
+    if (payload.replyTo) {
+      P.replyTo = payload.replyTo;
+      syncPageQuote();
+    }
+    tray();
+    autosize();
+    sendState();
+    P.input.focus();
+  });
+  const delBtn = el('button', 'sl', 'Delete');
+  delBtn.type = 'button';
+  delBtn.addEventListener('click', () => {
+    payload.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
+    unpend(node);
+  });
+  row.append(el('span', null, errText || 'Not sent'), retryBtn, editBtn, delBtn);
+  node.append(row);
+  stick();
+}
+
+async function submit(e) {
+  e.preventDefault();
+  closePageSlash();
+  const text = P.input.value.trim();
+  const files = P.files.splice(0);
+  const replyTo = P.replyTo;
+  if (!text && !files.length) return;
+  P.input.value = '';
+  P.replyTo = null;
+  syncPageQuote();
+  savePageDraft(true);
+  autosize();
+  tray();
+  const answering = P.kind === 'session' && P.ask?.answerable;
+  const cid = Math.random().toString(36).slice(2, 10);
+  const sent = !answering ? pend(text || files.map((a) => a.name).join(', '), cid) : null;
+  stick(true);
+  await sendPagePayload(P, { text, files, replyTo, sent, cid });
+}
+
 // A sent message shows dimmed at the end until the transcript has it.
-function pend(text) {
+function pend(text, cid = '') {
   const node = el('div', 'msg user pending', text);
+  if (cid) node.dataset.cid = cid;
   P.pending.push(node);
   P.thread.append(node);
   return node;
@@ -1050,10 +1148,47 @@ function pageMessageText(msg) {
   return clone.textContent.trim();
 }
 
+function syncPageQuote() {
+  if (!P?.quote) return;
+  const draftQuote = P.kind === 'thread' && !P.id && P.row.quote;
+  const active = P.replyTo || (draftQuote ? P.row.quote : null);
+  P.quote.hidden = !active;
+  if (!active) return;
+  const text = (active.text || '').replace(/\s+/g, ' ').trim();
+  const items = [svg('M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11', 16), el('span', null, text)];
+  if (P.replyTo) {
+    const x = el('button', 'sl');
+    x.type = 'button';
+    x.setAttribute('aria-label', 'Cancel reply');
+    x.append(svg('M6 6l12 12M18 6 6 18', 16));
+    x.addEventListener('click', () => {
+      if (!P) return;
+      P.replyTo = null;
+      syncPageQuote();
+    });
+    items.push(x);
+  }
+  P.quote.replaceChildren(...items);
+}
+
 function openPageMsgMenu(msg) {
   const text = pageMessageText(msg);
   if (!text) return;
   const flat = text.replace(/\s+/g, ' ').trim();
+  const opts = [];
+  if (P?.kind === 'thread' && P.id && msg.dataset.id && !P.row.shikigami) {
+    const replyBtn = el('button', 'mopt sl');
+    replyBtn.type = 'button';
+    replyBtn.append(svg('M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11', 22), el('span', null, 'Reply'));
+    replyBtn.addEventListener('click', () => {
+      closeSheet();
+      if (!P) return;
+      P.replyTo = { id: Number(msg.dataset.id), text: flat };
+      syncPageQuote();
+      P.input.focus();
+    });
+    opts.push(replyBtn);
+  }
   const copyBtn = el('button', 'mopt sl');
   copyBtn.type = 'button';
   copyBtn.append(svg(COPY, 22), el('span', null, 'Copy'));
@@ -1061,8 +1196,114 @@ function openPageMsgMenu(msg) {
     closeSheet();
     navigator.clipboard?.writeText(text).then(() => snack('Copied'), () => null);
   });
-  sheet.body.replaceChildren(el('div', 'mwho', flat.length > 90 ? `${flat.slice(0, 90)}\u2026` : flat), copyBtn);
+  opts.push(copyBtn);
+  sheet.body.replaceChildren(el('div', 'mwho', flat.length > 90 ? `${flat.slice(0, 90)}\u2026` : flat), ...opts);
   showSheet('rowmenu');
+}
+
+// ---------- slash menu on #spage (side threads) ----------
+
+function closePageSlash() {
+  if (!P?.slashMenu) return;
+  P.slashMenu.hidden = true;
+  P.slashMenu.replaceChildren();
+  P.slashItems = [];
+  P.slashActive = 0;
+}
+
+function renderPageSlash() {
+  if (!P?.slashMenu) return;
+  if (!P.slashItems.length) return closePageSlash();
+  P.slashMenu.replaceChildren();
+  P.slashItems.forEach((cmd, idx) => {
+    const item = el('button', `slash-item sl${idx === P.slashActive ? ' on' : ''}`);
+    item.type = 'button';
+    item.setAttribute('role', 'option');
+    item.setAttribute('aria-selected', idx === P.slashActive ? 'true' : 'false');
+    const h = el('span', 'slash-head');
+    h.append(el('span', 'slash-name', `/${cmd.name}`));
+    if (cmd.args) h.append(el('span', 'slash-args', cmd.args));
+    item.append(h);
+    if (cmd.summary) item.append(el('span', 'slash-summary', cmd.summary));
+    item.addEventListener('mousedown', (e) => e.preventDefault());
+    item.addEventListener('mouseenter', () => {
+      if (!P || P.slashActive === idx) return;
+      P.slashActive = idx;
+      for (let i = 0; i < P.slashMenu.children.length; i++) {
+        P.slashMenu.children[i].classList.toggle('on', i === P.slashActive);
+        P.slashMenu.children[i].setAttribute('aria-selected', i === P.slashActive ? 'true' : 'false');
+      }
+    });
+    item.addEventListener('click', () => pickPageSlash(cmd, true));
+    P.slashMenu.append(item);
+  });
+  P.slashMenu.hidden = false;
+  P.slashMenu.children[P.slashActive]?.scrollIntoView?.({ block: 'nearest' });
+}
+
+function updatePageSlash() {
+  if (!P?.slashMenu || P.kind !== 'thread' || !P.id) return closePageSlash();
+  const cmds = getCommands();
+  if (!cmds.length) return closePageSlash();
+  const val = P.input.value;
+  if (P.slashDismissed != null && val !== P.slashDismissed) P.slashDismissed = null;
+  if (P.slashDismissed != null || !/^\/[^\s]*$/.test(val)) return closePageSlash();
+  const prefix = val.slice(1).toLowerCase();
+  const prevName = P.slashItems[P.slashActive]?.name;
+  P.slashItems = cmds.filter((c) => c.name.toLowerCase().startsWith(prefix));
+  if (!P.slashItems.length) return closePageSlash();
+  const kept = prevName ? P.slashItems.findIndex((c) => c.name === prevName) : -1;
+  P.slashActive = kept >= 0 ? kept : 0;
+  renderPageSlash();
+}
+
+function pickPageSlash(cmd, runIfNoArgs) {
+  if (!P) return;
+  closePageSlash();
+  P.slashDismissed = null;
+  if (!cmd.args && runIfNoArgs) {
+    P.input.value = `/${cmd.name}`;
+    autosize();
+    sendState();
+    savePageDraft();
+    P.form.requestSubmit();
+    return;
+  }
+  P.input.value = `/${cmd.name}${cmd.args ? ' ' : ''}`;
+  autosize();
+  sendState();
+  savePageDraft();
+  P.input.focus();
+  P.input.setSelectionRange?.(P.input.value.length, P.input.value.length);
+}
+
+// ---------- live token streaming on #spage ----------
+
+function clearPageLive() {
+  if (!P?.live) return;
+  if (P.live.raf) cancelAnimationFrame(P.live.raf);
+  P.live.node?.remove();
+  P.live = { node: null, text: '', frozenAt: 0, frozenNodes: 0, raf: 0 };
+}
+
+export function sheetDelta(ev) {
+  if (!P || (P.kind !== 'thread' && P.kind !== 'worker') || P.id !== ev.worker || !ev.text) return;
+  if (!P.live.node) {
+    P.empty?.remove();
+    P.live.node = el('div', 'msg assistant live');
+    const anchor = P.pending[0] || null;
+    P.thread.insertBefore(P.live.node, anchor);
+  }
+  P.live.text += ev.text;
+  if (!P.live.raf) {
+    const p = P;
+    p.live.raf = requestAnimationFrame(() => {
+      if (P !== p || !p.live.node) return;
+      p.live.raf = 0;
+      richLive(p.live);
+      stick();
+    });
+  }
 }
 
 // ---------- the timeline ----------
@@ -1088,6 +1329,7 @@ const KEEP_PAGE = 400;
 // What a session's timeline holds: a copy of another shape is drawn anew, so bump it when the server shows more of a transcript.
 const SHAPE = 5;
 function resetTimeline() {
+  clearPageLive();
   unobserveCharts(P.thread);
   unobserveClips(P.thread);
   P.thread.replaceChildren();
@@ -1175,11 +1417,14 @@ function add(events, reset = false) {
       }
     }
   }
+  if (fresh.some((ev) => /^(assistant|tool|update|system|approval)$/.test(ev.type))) clearPageLive();
   for (const ev of fresh) {
-    // The sent message arrived: its dimmed copy goes (the oldest, when the transcript's text differs).
+    // The sent message arrived: its dimmed copy goes (matched by cid first, then text).
     if (ev.type === 'user' && P.pending.length) {
-      const i = P.pending.findIndex((n) => n.textContent === ev.text);
-      P.pending.splice(Math.max(i, 0), 1)[0].remove();
+      let i = ev.cid ? P.pending.findIndex((n) => n.dataset.cid === ev.cid) : -1;
+      if (i < 0) i = P.pending.findIndex((n) => !n.classList.contains('failed') && n.textContent === ev.text);
+      if (i < 0) i = P.pending.findIndex((n) => !n.classList.contains('failed'));
+      if (i >= 0) P.pending.splice(i, 1)[0].remove();
     }
   }
   if (!reset && fresh.length && !P.pinned) {
@@ -1190,6 +1435,7 @@ function add(events, reset = false) {
   syncPageOlder();
   if (fresh.length || updated || reset) {
     if (P.kind === 'thread' && fresh.length) seenSoon();
+    if (P.live?.node) P.thread.append(P.live.node);
     P.thread.append(...P.pending);
     const p = P;
     if (p.id != null) keep.later(`${p.kind}-${p.id}`, () => ({ events: p.raw.slice(-KEEP_PAGE), last: p.last, next: p.next, row: p.row, shape: SHAPE }));
@@ -1324,7 +1570,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && P?
 const fmtTok = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`);
 const fmtUsd = (n) => `$${n >= 100 ? Math.round(n).toLocaleString('en-US') : n.toFixed(2)}`;
 
-function workerMetrics(m) {
+export function workerMetrics(m) {
   const t = m.tokens;
   const by = [m.followups_by.seimei && `${m.followups_by.seimei} from ${brand()}`, m.followups_by.user && `${m.followups_by.user} from you`].filter(Boolean);
   const times = m.followups === 1 ? 'Once' : `${m.followups} times`;
@@ -1445,9 +1691,9 @@ function details() {
   showSheet('details');
 }
 
-const LOCK = 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1z';
-const MODE_LABEL = { plan: 'Plan first', default: 'Ask first', acceptEdits: 'Allow edits', auto: 'Auto', dontAsk: 'Allowed only', bypassPermissions: 'Bypass' };
-const MODE_NOTE = { plan: 'Propose a plan first', default: 'Ask before edits and commands', acceptEdits: 'Commands still ask', auto: 'Agent decides', dontAsk: 'Never asks', bypassPermissions: 'Deny rules still apply' };
+export const LOCK = 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1z';
+export const MODE_LABEL = { plan: 'Plan first', default: 'Ask first', acceptEdits: 'Allow edits', auto: 'Auto', dontAsk: 'Allowed only', bypassPermissions: 'Bypass' };
+export const MODE_NOTE = { plan: 'Propose a plan first', default: 'Ask before edits and commands', acceptEdits: 'Commands still ask', auto: 'Agent decides', dontAsk: 'Never asks', bypassPermissions: 'Deny rules still apply' };
 
 // One sheet for effort, model and permissions: only the user changes these here (seimei's tune tool does effort and model).
 function changeSheet(w) {
@@ -1654,7 +1900,46 @@ function build(kind, id, row) {
   file.type = 'file';
   file.multiple = true;
   file.hidden = true;
-  field.append(attach, input);
+  let micInst = null;
+  if (kind === 'thread') {
+    const micLive = el('div', 'live');
+    micLive.hidden = true;
+    const micDrop = el('button', 'attach sl');
+    micDrop.type = 'button';
+    micDrop.hidden = true;
+    micDrop.setAttribute('aria-label', 'Discard recording');
+    micDrop.append(svg('M6 6l12 12M18 6 6 18', 20));
+    const micLevel = el('div', 'level');
+    micLevel.setAttribute('aria-hidden', 'true');
+    micLevel.hidden = true;
+    const micTime = el('span', 'time');
+    micTime.hidden = true;
+    const micBtn = el('button', 'mic sl');
+    micBtn.type = 'button';
+    micBtn.hidden = true;
+    micBtn.setAttribute('aria-label', 'Dictate');
+    const micSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    micSvg.setAttribute('width', '22');
+    micSvg.setAttribute('height', '22');
+    micSvg.setAttribute('viewBox', '0 0 24 24');
+    micSvg.setAttribute('fill', 'none');
+    micSvg.setAttribute('stroke', 'currentColor');
+    micSvg.setAttribute('stroke-width', '1.8');
+    micSvg.setAttribute('stroke-linecap', 'round');
+    micSvg.setAttribute('stroke-linejoin', 'round');
+    micSvg.setAttribute('aria-hidden', 'true');
+    micSvg.innerHTML = '<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"/>';
+    const spin = el('span', 'loader small bare');
+    spin.append(document.createElement('i'));
+    micBtn.append(micSvg, el('span', 'square'), spin);
+    field.append(attach, micLive, micDrop, input, micLevel, micTime, micBtn);
+    micInst = createMic({
+      input, field, attach, mic: micBtn, drop: micDrop, level: micLevel, time: micTime, live: micLive,
+      chat: () => P?.id || 'thread', screen: 'thread', onVoiceNote: (f) => addFiles([f]),
+    });
+  } else {
+    field.append(attach, input);
+  }
   const send = el('button', 'fab sl');
   send.type = 'submit';
   send.setAttribute('aria-label', 'Send');
@@ -1666,11 +1951,14 @@ function build(kind, id, row) {
   stop.hidden = true;
   form.append(field, file, send, stop);
   const foot = el('div', 'sfoot');
-  // A draft thread about a message of seimei's shows which one
+  const slashMenu = el('div', 'slash-menu');
+  slashMenu.setAttribute('role', 'listbox');
+  slashMenu.setAttribute('aria-label', 'Slash commands');
+  slashMenu.hidden = true;
+  // A draft thread about a message of seimei's shows which one; an open thread shows an in-thread reply quote.
   const quote = el('div', 'squote');
   quote.hidden = true;
-  if (row.quote) quote.append(svg('M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11', 16), el('span', null, row.quote.text.replace(/\s+/g, ' ').trim()));
-  foot.append(noteEl, quote, trayEl, form);
+  foot.append(slashMenu, noteEl, quote, trayEl, form);
   const banner = el('div', 'archbar');
   banner.hidden = true;
   const diffbar = el('details', 'diffbar');
@@ -1678,13 +1966,15 @@ function build(kind, id, row) {
   sp.replaceChildren(bar, banner, diffbar, main, jumpBtn, foot);
 
   if (P) {
+    clearPageLive();
+    P.mic?.destroy();
     cancelScrollToBottom(P.main);
     savePageDraft(true);
     clearStopping(P);
     P.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   }
   P?.grow?.disconnect();
-  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, diffbar, diffKey: '', badge, quote, main, thread, older, jump: jumpBtn, foot, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
+  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, diffbar, diffKey: '', badge, quote, main, thread, older, jump: jumpBtn, foot, form, slashMenu, slashItems: [], slashActive: 0, slashDismissed: null, mic: micInst, replyTo: null, live: { node: null, text: '', frozenAt: 0, frozenNodes: 0, raf: 0 }, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
     files: [], next: null, ask: null, askKey: undefined, pinned: true, jumping: false, missed: 0, renderer: new Renderer(thread), byId: new Map(), raw: [], last: 0, firstId: 0, loadedEarlier: false, loadingOlder: false, pending: [],
     stopping: false, stopTimer: 0, draftTimer: 0 };
 
@@ -1751,11 +2041,51 @@ function build(kind, id, row) {
   P.grow.observe(thread);
   attach.addEventListener('click', () => file.click());
   file.addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
-  input.addEventListener('input', () => { autosize(); sendState(); savePageDraft(); });
+  input.addEventListener('input', () => { autosize(); sendState(); savePageDraft(); updatePageSlash(); });
+  input.addEventListener('blur', () => closePageSlash());
   input.addEventListener('paste', (e) => {
     if (pasteFiles(e.clipboardData?.files)) e.preventDefault();
   });
   input.addEventListener('keydown', (e) => {
+    if (P?.slashMenu && !P.slashMenu.hidden && P.slashItems.length && !e.isComposing) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        P.slashActive = (P.slashActive + 1) % P.slashItems.length;
+        renderPageSlash();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        P.slashActive = (P.slashActive - 1 + P.slashItems.length) % P.slashItems.length;
+        renderPageSlash();
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        P.slashDismissed = input.value;
+        closePageSlash();
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        pickPageSlash(P.slashItems[P.slashActive], false);
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        const active = P.slashItems[P.slashActive];
+        const exact = input.value.toLowerCase() === `/${active.name.toLowerCase()}`;
+        if (!exact || active.args.startsWith('<')) {
+          e.preventDefault();
+          pickPageSlash(active, true);
+          return;
+        }
+        closePageSlash();
+        e.preventDefault();
+        form.requestSubmit();
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && finePointer) {
       e.preventDefault();
       form.requestSubmit();
@@ -1928,6 +2258,8 @@ export function closePage() {
   clearTimeout(seenTimer);
   closeSheet(true);
   if (P) {
+    clearPageLive();
+    P.mic?.destroy();
     cancelScrollToBottom(P.main);
     savePageDraft(true);
     clearStopping(P);

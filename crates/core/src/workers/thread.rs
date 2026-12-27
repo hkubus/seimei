@@ -1,11 +1,11 @@
-//! Side threads: small read-only chats for tangents, so they stay out of the dispatcher's context.
+//! Side threads: parallel full-capability chats with their own conversation context, separate from the main chat.
 //!
-//! A thread runs on the shikigami's session machinery with a record of its own kind (threads.json, threads/<id>.jsonl): its own prompt, look-up tools only, no board item and no reports.
+//! A thread runs on the session machinery with its own record and log (threads.json, threads/<id>.jsonl), with the same tools, plugins and permissions as the main thread.
 //! Its answers go to the user, or to the dispatcher when the dispatcher wrote last.
 
 use super::*;
 
-/// The tools a thread has: look-ups only.
+/// Lookup-only tool set kept for the quick lane's read-only helper turns.
 pub const THREAD_TOOLS: [&str; 5] = ["WebSearch", "WebFetch", "Read", "Grep", "Glob"];
 /// A thread archives itself this long after its last activity; its text stays.
 pub const THREAD_AUTO: f64 = 24.0 * 3600.0;
@@ -13,12 +13,15 @@ pub const THREAD_AUTO: f64 = 24.0 * 3600.0;
 const TRANSCRIPT_MAX: usize = 20_000;
 
 const PROMPT: &str = "\
-You are a side thread of seimei, the user's assistant on their {about}: a short chat of its own for a tangent, kept out of seimei's main conversation. Today is {today}.
-You can only look things up: search and fetch the web, and read files on this machine. You cannot run commands, edit files or act. When the user wants something done, say they can send the thread to seimei or make it a shikigami.
-Replies are read on a phone: lead with the answer, keep them short, no wide tables.
+You are a side thread of seimei, the user's assistant on their {about}: a full parallel conversation with its own context, kept separate from seimei's main chat. Today is {today}.
+You have the same tools, plugins, permissions and capabilities as seimei's main thread: you can read and edit files, run commands, use enabled plugins, search memory, show images/files/artifacts, manage tasks and watches, and summon shikigami for long or parallel work.
+Your permission cards, question cards, secret cards, images, files and artifacts appear directly in this thread.
+Shared notes live at {notes} (also searchable with memory_search).
+When you need to ask the user a structured question with options, use {ask}.
+{grants}Replies are read on a phone: lead with the answer, keep them short, no wide tables.
 Start your first reply with a line `title: <a 2-5 word title for this thread>`, in the user's style. seimei names the thread with it and removes the line.
 A message that starts with [seimei] comes from seimei, not the user. Answer it the same way: seimei reads your reply.
-";
+{plugins}";
 const SUMMARY: &str = "[seimei] The user sends this thread to seimei's main chat now. Write a short summary of the whole \
                        thread for seimei: what was asked, what you found, and the answer, in a few sentences. Reply \
                        with the summary only.";
@@ -59,13 +62,28 @@ pub struct NewThread {
     /// What its log shows, when not the text.
     pub shown: Option<String>,
     pub files: Vec<Value>,
+    /// Inline photos: (media_type, base64_data) passed directly to the model.
+    pub images: Vec<(String, String)>,
+    /// Saved photo filenames shown on the user event.
+    pub image_names: Vec<String>,
     pub quote: Option<Quote>,
     pub by_seimei: bool,
+    pub cwd: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
 }
 
 /// A thread's system prompt.
-pub fn prompt(about: &str) -> String {
-    PROMPT.replace("{about}", about).replace("{today}", &crate::util::local_time(now(), "%A %Y-%m-%d"))
+pub fn prompt(about: &str, notes: &str, ask: &str, grants: &str, plugins: &str) -> String {
+    let plugins_block = if plugins.is_empty() { String::new() } else { format!("\n{plugins}\n") };
+    PROMPT
+        .replace("{about}", about)
+        .replace("{today}", &crate::util::local_time(now(), "%A %Y-%m-%d"))
+        .replace("{notes}", notes)
+        .replace("{ask}", ask)
+        .replace("{grants}", grants)
+        .replace("{plugins}", &plugins_block)
         + crate::dispatcher::FORMAT
 }
 
@@ -139,7 +157,6 @@ impl Session {
         if answered {
             self.pool.thread_answered(&self.w, &text);
         }
-        self.go_idle();
     }
 
     /// A turn whose answer only goes back to the caller (a thread's summary of itself).
@@ -197,7 +214,9 @@ impl Pool {
         } else {
             w.log.after(seen).iter().filter(|e| e["type"] == "assistant").count()
         };
-        json!({"id": r.id, "name": r.name, "state": r.state, "model": r.model,
+        let effort = r.effort_next.as_deref().or(r.effort.as_deref()).unwrap_or("");
+        json!({"id": r.id, "name": r.name, "state": r.state, "model": r.model, "effort": effort,
+            "mode": w.mode(), "cwd": r.cwd, "card": r.card,
             "harness": r.harness.as_deref().unwrap_or(harness::KIND), "created": r.created,
             "updated": r.updated, "last": r.summary, "doing": r.doing, "unread": unread,
             "sent": t.map_or(0, |t| t.sent), "shikigami": t.and_then(|t| t.shikigami.as_deref()),
@@ -224,26 +243,40 @@ impl Pool {
 
     /// Starts a thread on its first message.
     pub async fn start_thread(&self, t: NewThread) -> Result<Arc<Worker>, String> {
-        if t.text.trim().is_empty() {
+        if t.text.trim().is_empty() && t.images.is_empty() && t.files.is_empty() {
             return Err("a thread starts with a message".into());
         }
         let at = now();
         let harness = self.thread_harness().map(String::from);
         let model = match harness.as_deref().and_then(|h| self.agent(h).map(|a| (h, a))) {
-            Some((h, a)) => match (self.thread_model.get(), a.model.as_ref()) {
+            Some((h, a)) => match (t.model.as_ref().or(self.thread_model.get()), a.model.as_ref()) {
                 (Some(m), _) if a.models.is_empty() || a.models.iter().any(|x| x == m) => m.clone(),
                 (_, Some(m)) => m.clone(),
                 _ if !a.models.is_empty() => a.models[0].clone(),
                 _ => h.to_string(),
             },
-            None => crate::plan::get().work.clone(),
+            None => t
+                .model
+                .filter(|m| MODELS.contains(&m.as_str()))
+                .unwrap_or_else(|| crate::plan::get().work.clone()),
         };
+        let cwd = t
+            .cwd
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .map(|c| crate::paths::expand(&c))
+            .or_else(|| self.thread_cwd.get().map(|p| p.display().to_string()))
+            .unwrap_or_else(|| home().display().to_string());
+        let mode = t.mode.filter(|m| crate::permissions::MODES.contains(&m.as_str()));
+        let effort = t.effort.filter(|e| EFFORTS.contains(&e.as_str()));
         let rec = Record {
             id: hex(&random_bytes(4)),
             name: thread_name(t.shown.as_deref().unwrap_or(&t.text)),
             task: t.shown.clone().unwrap_or_else(|| t.text.clone()),
-            cwd: home().display().to_string(),
+            cwd,
             model,
+            effort,
+            mode,
             subagents: crate::plan::get().quick.clone(),
             session_id: uuid4(),
             state: "starting".into(),
@@ -265,12 +298,15 @@ impl Pool {
         let mut extra = Map::new();
         let shown = t.shown.clone().unwrap_or_else(|| t.text.clone());
         let mut text = t.text.clone();
+        if !t.image_names.is_empty() {
+            extra.insert("images".into(), json!(t.image_names));
+        }
         if let Some(q) = &t.quote {
             extra.insert("quote".into(), json!(chars(&q.text, 120)));
             extra.insert("quote_id".into(), json!(q.id));
             text = format!("[About this message in seimei's chat: \"{}\"]\n{text}", chars(&q.text, 4000));
         }
-        if let Err(e) = self.thread_say(&w, &text, Some(&shown), t.files, t.by_seimei, extra).await {
+        if let Err(e) = self.thread_say_media(&w, &text, Some(&shown), t.files, t.images, t.by_seimei, extra).await {
             w.add(json!({"type": "system", "level": "error", "text": format!("Couldn't start: {e}")}));
             w.set("idle", |_| {});
             return Err(e);
@@ -285,6 +321,21 @@ impl Pool {
         text: &str,
         shown: Option<&str>,
         files: Vec<Value>,
+        by_seimei: bool,
+        extra: Map<String, Value>,
+    ) -> Result<(), String> {
+        self.thread_say_media(w, text, shown, files, vec![], by_seimei, extra).await
+    }
+
+    /// A message into a thread carrying optional inline photos alongside uploaded files.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn thread_say_media(
+        &self,
+        w: &Arc<Worker>,
+        text: &str,
+        shown: Option<&str>,
+        files: Vec<Value>,
+        images: Vec<(String, String)>,
         by_seimei: bool,
         mut extra: Map<String, Value>,
     ) -> Result<(), String> {
@@ -301,7 +352,7 @@ impl Pool {
         };
         let shown = shown.map(String::from).or_else(|| by_seimei.then(|| text["[seimei] ".len()..].to_string()));
         w.edit(|r| r.thread.as_mut().expect("a thread").seimei_asked = by_seimei);
-        w.send_with(&text, shown.as_deref(), files, extra).await?;
+        w.send_with_images(&text, shown.as_deref(), files, images, extra).await?;
         if !by_seimei {
             self.thread_seen(w, w.log.last_id());
         }
@@ -364,9 +415,21 @@ impl Pool {
         Ok(())
     }
 
-    pub fn set_thread_archived(&self, w: &Worker, on: bool) -> std::io::Result<()> {
+    pub fn set_thread_archived(&self, w: &Arc<Worker>, on: bool) -> std::io::Result<()> {
         self.archive.set(&format!("t:{}", w.id), on)?;
         self.events.flash(self.thread_listing());
+        Ok(())
+    }
+
+    /// Permanently deletes a side thread, closing any live session and removing its log file.
+    pub async fn delete_thread(&self, w: &Arc<Worker>) -> std::io::Result<()> {
+        w.let_go().await;
+        self.plugins.forget(&w.name(), Some(&w.id));
+        self.warm_remove(&w.id);
+        self.threads.lock().unwrap().retain(|t| t.id != w.id);
+        let _ = self.archive.set(&format!("t:{}", w.id), false);
+        let _ = std::fs::remove_file(w.log.path());
+        self.changed_threads();
         Ok(())
     }
 
@@ -390,7 +453,7 @@ impl Pool {
             return Err("Task is required.".into());
         }
         s.task = format!(
-            "{}\n\nThis task grew out of a side thread the user had with a read-only assistant, \"{}\". The thread:\n\n{}",
+            "{}\n\nThis task grew out of a side thread named \"{}\". The thread:\n\n{}",
             s.task.trim(),
             r.name,
             self.thread_transcript(w)

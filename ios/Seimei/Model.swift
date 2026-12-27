@@ -245,6 +245,7 @@ final class Model {
     private(set) var detailKind: String?
     private(set) var detailId: String?
     private(set) var detailItems: [ChatItem] = []
+    private(set) var detailLive: String = ""
     private(set) var detailLoadGeneration = 0
     private(set) var detailPending: [PendingMessage] = []
     private(set) var detailLoading = false
@@ -903,6 +904,7 @@ final class Model {
         detailKind = nil
         detailId = nil
         detailItems = []
+        detailLive = ""
         detailLoadGeneration = 0
         detailPending = []
         detailRawEvents = []
@@ -1245,6 +1247,9 @@ final class Model {
         let list = (obj["list"] as? [[String: Any]]) ?? (obj["threads"] as? [[String: Any]]) ?? []
         let next = list.compactMap(ThreadInfo.init)
         if threads != next { threads = next }
+        if detailKind == "thread", let did = detailId, let th = next.first(where: { $0.id == did }), !th.busy {
+            if !detailLive.isEmpty { detailLive = "" }
+        }
         if let n = (obj["archived"] as? NSNumber)?.intValue {
             let clamped = max(0, n)
             if threadsArchived != clamped { threadsArchived = clamped }
@@ -1378,6 +1383,12 @@ final class Model {
             }
         case "w":
             handleWorkerEvent(ev)
+        case "w_delta":
+            if (detailKind == "thread" || detailKind == "worker"),
+               let openId = detailId, jsonStr(ev, "worker") == openId {
+                let delta = jsonStr(ev, "text")
+                if !delta.isEmpty { detailLive += delta }
+            }
         case "s":
             if detailKind == "session", let pidStr = detailId, jsonStr(ev, "pid") == pidStr || "\(jsonInt64(ev, "pid"))" == pidStr {
                 scheduleSessionRefresh()
@@ -1620,6 +1631,7 @@ final class Model {
         detailKind = kind
         detailId = id
         detailItems = []
+        detailLive = ""
         detailPending = []
         detailRawEvents = []
         detailLastEventId = 0
@@ -1651,6 +1663,7 @@ final class Model {
         detailKind = nil
         detailId = nil
         detailItems = []
+        detailLive = ""
         detailLoadGeneration = 0
         detailPending = []
         detailRawEvents = []
@@ -1955,13 +1968,60 @@ final class Model {
         }
     }
 
-    func threadTune(id: String, model: String) async -> String? {
+    func threadTune(id: String, model: String? = nil, effort: String? = nil) async -> String? {
+        var body: [String: Any] = [:]
+        if let model, !model.isEmpty { body["model"] = model }
+        if let effort, !effort.isEmpty { body["effort"] = effort }
+        guard !body.isEmpty else { return nil }
         do {
-            _ = try await api.post("api/threads/\(Api.escape(id))/tune", ["model": model])
+            _ = try await api.post("api/threads/\(Api.escape(id))/tune", body)
             await refreshDetail(reset: false)
             return nil
         } catch {
-            return "Couldn't change model."
+            return "Couldn't change thread settings."
+        }
+    }
+
+    func threadMode(id: String, mode: String) async -> String? {
+        do {
+            _ = try await api.post("api/threads/\(Api.escape(id))/mode", ["mode": mode])
+            await refreshDetail(reset: false)
+            return nil
+        } catch {
+            return "Couldn't change permissions."
+        }
+    }
+
+    func threadCompact(id: String) async -> String? {
+        do {
+            let res = try await api.post("api/threads/\(Api.escape(id))/compact", [:])
+            let msg = jsonStr(res, "text")
+            showToast(msg.isEmpty ? "Compacting context now." : msg)
+            return nil
+        } catch {
+            return "Couldn't compact context."
+        }
+    }
+
+    func threadRename(id: String, name: String) async -> String? {
+        do {
+            _ = try await api.post("api/threads/\(Api.escape(id))/rename", ["name": name])
+            await refreshDetail(reset: false)
+            return nil
+        } catch {
+            return "Couldn't rename thread."
+        }
+    }
+
+    func threadDelete(id: String) async -> String? {
+        do {
+            _ = try await api.delete("api/threads/\(Api.escape(id))")
+            threads.removeAll { $0.id == id }
+            allThreads?.removeAll { $0.id == id }
+            showToast("Deleted thread")
+            return nil
+        } catch {
+            return "Couldn't delete thread."
         }
     }
 
@@ -2056,6 +2116,7 @@ final class Model {
 
     private func applyDetailEvents(_ evs: [[String: Any]], reset: Bool) {
         if reset {
+            if !detailLive.isEmpty { detailLive = "" }
             detailRawEvents = evs
             detailIndexById = [:]
             detailLastEventId = 0
@@ -2099,6 +2160,12 @@ final class Model {
             }
         }
         guard !fresh.isEmpty || replaced else { return }
+        if fresh.contains(where: {
+            let ty = jsonStr($0, "type")
+            return ty == "assistant" || ty == "tool" || ty == "update" || ty == "system" || ty == "approval"
+        }) && !detailLive.isEmpty {
+            detailLive = ""
+        }
         if outOfOrder {
             detailRawEvents.sort { jsonInt64($0, "id") < jsonInt64($1, "id") }
             detailIndexById = [:]

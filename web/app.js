@@ -1,7 +1,7 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
 import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, snack, say, getJSON, setHello, scrollToBottom } from './util.js';
 import { render, onDelta, clearLive, addEvent, loadHistory, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, mainComposer, setCommands } from './chat.js';
-import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft, activePageComposer } from './agents.js';
+import { setWorkers, setSessions, sheetEvent, sheetDelta, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft, activePageComposer } from './agents.js';
 import { initAutofocus } from './autofocus.js';
 import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
 import { showWatches, showFiles, loadWatches } from './pages.js';
@@ -304,6 +304,8 @@ function handle(ev) {
     setWorkers(ev);
   } else if (ev.type === 'w') {
     sheetEvent(ev);
+  } else if (ev.type === 'w_delta') {
+    sheetDelta(ev);
   } else if (ev.type === 's') {
     sessionEvent(ev);
   } else if (ev.type === 'usage') {

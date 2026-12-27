@@ -139,6 +139,8 @@ class Page(val kind: String, id: String) {
     var ask by mutableStateOf<JSONObject?>(null)
     /** The call that runs now: tool_id, tool, what, since, and its last output lines. */
     var live by mutableStateOf<JSONObject?>(null)
+    /** Live streamed assistant text for an active worker or side thread turn (`w_delta`). */
+    var liveText by mutableStateOf("")
     /** Why the app cannot type into this session, or null. */
     var reach by mutableStateOf<String?>(null)
     /** How a message reaches it: typed into its terminal window, "job" (its background job's reply), "seimei" (relayed by the dispatcher), or null. */
@@ -653,6 +655,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             "workers" -> takeWorkers(ev.optJSONArray("list").objects())
             "sessions" -> takeSessions(ev.optJSONArray("list").objects())
             "w" -> workerEvent(ev)
+            "w_delta" -> workerDelta(ev)
             "threads" -> takeThreads(ev)
             "s" -> pokeSession(ev.optLong("pid").toString())
             "usage" -> usage = ev
@@ -667,7 +670,10 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     private fun takeWorkers(list: List<JSONObject>) {
         workers = list
         page?.takeIf { it.kind == "worker" }?.let { pg ->
-            list.firstOrNull { it.str("id") == pg.id }?.let { pg.row = pg.row.merged(it) }
+            list.firstOrNull { it.str("id") == pg.id }?.let {
+                pg.row = pg.row.merged(it)
+                if (pg.row.str("state") !in setOf("starting", "running", "asking")) pg.liveText = ""
+            }
         }
         onWorkersTaken()
     }
@@ -682,7 +688,10 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         val moved = l.optInt("archived") != threadsArchived
         threadsArchived = l.optInt("archived")
         page?.takeIf { it.kind == "thread" && it.id.isNotEmpty() }?.let { pg ->
-            threads.firstOrNull { it.str("id") == pg.id }?.let { pg.row = pg.row.merged(it) }
+            threads.firstOrNull { it.str("id") == pg.id }?.let {
+                pg.row = pg.row.merged(it)
+                if (pg.row.str("state") !in setOf("starting", "running", "asking")) pg.liveText = ""
+            }
         }
         onThreadsTaken(moved)
     }
@@ -843,6 +852,12 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         }
     }
 
+    private fun workerDelta(ev: JSONObject) {
+        val pg = page?.takeIf { (it.kind == "worker" || it.kind == "thread") && it.id == ev.str("worker") } ?: return
+        val delta = ev.str("text")
+        if (delta.isNotEmpty()) pg.liveText += delta
+    }
+
     private fun workerEvent(ev: JSONObject) {
         val pg = page?.takeIf { (it.kind == "worker" || it.kind == "thread") && it.id == ev.str("worker") } ?: return
         val e = ev.optJSONObject("ev") ?: return
@@ -850,6 +865,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         val id = if (e.opt("id") is Number) e.getLong("id") else null
         // The page loaded the log a moment ago; skip what it already holds.
         if (id != null && id <= prev) return
+        if (e.str("type") in setOf("assistant", "tool", "update", "system", "approval")) pg.liveText = ""
         val gapped = id != null && prev > 0 && id > prev + 1 && pg.gapAt != id
         if (pg.take(listOf(e), reset = false)) { pg.dirty = true; savePage(pg) }
         if (pg.kind == "thread") onThreadViewed(pg)

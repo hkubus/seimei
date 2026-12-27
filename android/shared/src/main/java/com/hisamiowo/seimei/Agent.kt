@@ -135,13 +135,20 @@ fun fromSession(s: JSONObject, seen: JSONObject): Agent {
 
 /** A side thread as a row of the lists and the page's header: the agents' idle tile wearing the thread icon. */
 fun fromThread(t: JSONObject): Agent {
+    val card = t.str("card")
     val work = t.str("state") in setOf("running", "starting")
+    val state = when {
+        card.isNotEmpty() -> "ask"
+        work -> "work"
+        else -> "idle"
+    }
     val line = when {
+        card.isNotEmpty() -> card
         work -> t.optJSONObject("doing")?.let { workerLine(JSONObject().put("doing", it)) }?.ifEmpty { null } ?: "Working"
         t.str("shikigami").isNotEmpty() -> "Became a shikigami"
         else -> t.str("last")
     }
-    return Agent("thread", t.str("id"), t.str("name"), "", t.context(), if (work) "work" else "idle", t.optDouble("updated", 0.0), line,
+    return Agent("thread", t.str("id"), t.str("name"), "", t.context(), state, t.optDouble("updated", 0.0), line,
         fresh = t.optInt("unread") > 0, archived = t.optBoolean("archived"),
         find = listOf(t.str("name"), t.str("last"), t.str("quote")), icon = Icons.thread, sent = t.optInt("sent"))
 }

@@ -165,6 +165,8 @@ pub type OwnSpec = Box<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 pub type ShareTools = Box<dyn Fn(u32, &str, &Value) -> Value + Send + Sync>;
 /// The dispatcher's own MCP server: one JSON-RPC message to its response, None for a notification or when seimei is shutting down.
 pub type SeimeiTools = Box<dyn Fn(Value) -> Fut<'static, Option<Value>> + Send + Sync>;
+/// Scoped seimei MCP server for a side thread (or None for the dispatcher): (message, thread_id).
+pub type SeimeiToolsFor = Box<dyn Fn(Value, Option<String>) -> Fut<'static, Option<Value>> + Send + Sync>;
 
 /// One enabled plugin: its MCP server entry and the text it adds to the prompts.
 pub struct Plugin {
@@ -206,6 +208,8 @@ pub struct Plugins {
     pub own_spec: OnceLock<OwnSpec>,
     /// The dispatcher's own tools, for a harness that cannot serve them in-process; set by the server.
     pub seimei: OnceLock<SeimeiTools>,
+    /// Thread-aware seimei tools callback, used when a side thread calls `/_mcp/seimei` or `plugin seimei`.
+    pub seimei_for: OnceLock<SeimeiToolsFor>,
     /// `seimei mcp` in the user's own sessions; set by the worker pool.
     pub share: OnceLock<ShareTools>,
 }
@@ -309,6 +313,7 @@ impl Plugins {
             own: OnceLock::new(),
             own_spec: OnceLock::new(),
             seimei: OnceLock::new(),
+            seimei_for: OnceLock::new(),
             share: OnceLock::new(),
         };
         let enabled = cfg.get("enabled").and_then(|e| e.as_array()).cloned().unwrap_or_default();
@@ -644,6 +649,16 @@ impl Plugins {
         self.build_own_server(who, worker, None)
     }
 
+    /// The `seimei` own MCP server for a side thread (carries the thread id in its grant while exposing `seimei` tools).
+    pub fn own_seimei_server(&self, who: &str, thread: &str) -> Map<String, Value> {
+        self.build_own_server_named(who, Some(thread), "seimei", self.http_base.get().map(String::as_str))
+    }
+
+    /// The same, always as a stdio MCP server.
+    pub fn own_seimei_stdio_server(&self, who: &str, thread: &str) -> Map<String, Value> {
+        self.build_own_server_named(who, Some(thread), "seimei", None)
+    }
+
     /// Scoped `seimei` MCP server entries (HTTP when available, plus stdio fallback) carrying an allowlist of tool names.
     pub fn scoped_seimei_server(&self, who: &str, allowed: &[String]) -> (Map<String, Value>, Map<String, Value>) {
         let token = self.scoped_token(who, allowed);
@@ -661,6 +676,16 @@ impl Plugins {
 
     fn build_own_server(&self, who: &str, worker: Option<&str>, http_base: Option<&str>) -> Map<String, Value> {
         let own = if worker.is_some() { "shikigami" } else { "seimei" };
+        self.build_own_server_named(who, worker, own, http_base)
+    }
+
+    fn build_own_server_named(
+        &self,
+        who: &str,
+        worker: Option<&str>,
+        own: &str,
+        http_base: Option<&str>,
+    ) -> Map<String, Value> {
         let mut names = (self.tokens.lock().unwrap().values())
             .find(|g| g.who == who && g.worker.as_deref() == worker)
             .map(|g| g.plugins.clone())
@@ -718,10 +743,7 @@ impl Plugins {
             return Ok(None);
         }
         if plugin == "seimei" {
-            if grant.worker.is_some() {
-                return Err(McpError::Forbidden);
-            }
-            if self.seimei.get().is_none() {
+            if self.seimei_for.get().is_none() && self.seimei.get().is_none() {
                 return Err(McpError::NotFound);
             }
         } else if plugin == "shikigami" {
@@ -737,8 +759,7 @@ impl Plugins {
         let approvals = approvals.clone();
         let task = tokio::spawn(async move {
             if plugin_owned == "seimei" {
-                let tools = me.seimei.get()?;
-                return call_seimei_tools(tools, msg, grant.seimei_tools.as_deref()).await;
+                return call_seimei_grant(&me, msg, grant.worker, grant.seimei_tools.as_deref()).await;
             }
             if plugin_owned == "shikigami" {
                 let worker = grant.worker?;
@@ -923,15 +944,15 @@ impl Plugins {
                                 _ = rd.read_u8() => return,
                             }
                         } else {
-                            let tools =
-                                me.seimei.get().filter(|_| g.worker.is_none() && g.plugins.iter().any(|p| p == "seimei"));
-                            let Some(tools) = tools else {
+                            let has_seimei = (me.seimei_for.get().is_some() || me.seimei.get().is_some())
+                                && g.plugins.iter().any(|p| p == "seimei");
+                            if !has_seimei {
                                 let _ = wr.write_all(b"{\"error\": \"this session has no seimei tools\"}\n").await;
                                 return;
-                            };
+                            }
                             // The call went away (cancelled, or its session ended): drop it, cards and all.
                             tokio::select! {
-                                r = call_seimei_tools(tools, req["message"].clone(), g.seimei_tools.as_deref()) => json!({"result": r}),
+                                r = call_seimei_grant(&me, req["message"].clone(), g.worker.clone(), g.seimei_tools.as_deref()) => json!({"result": r}),
                                 _ = rd.read_u8() => return,
                             }
                         }
@@ -990,8 +1011,13 @@ impl Plugins {
     }
 }
 
-/// Forwards a `seimei` MCP JSON-RPC message, enforcing an optional tool allowlist on `tools/list` and `tools/call`.
-async fn call_seimei_tools(tools: &SeimeiTools, msg: Value, allowed: Option<&[String]>) -> Option<Value> {
+/// Forwards a `seimei` MCP JSON-RPC message, honoring a thread target and optional tool allowlist.
+async fn call_seimei_grant(
+    plugins: &Plugins,
+    msg: Value,
+    thread: Option<String>,
+    allowed: Option<&[String]>,
+) -> Option<Value> {
     if let Some(allowed) = allowed
         && msg["method"] == "tools/call"
     {
@@ -1003,7 +1029,13 @@ async fn call_seimei_tools(tools: &SeimeiTools, msg: Value, allowed: Option<&[St
         }
     }
     let is_list = msg["method"] == "tools/list";
-    let mut reply = tools(msg).await?;
+    let mut reply = if let Some(f) = plugins.seimei_for.get() {
+        f(msg, thread).await?
+    } else if thread.is_none() {
+        (plugins.seimei.get()?)(msg).await?
+    } else {
+        return None;
+    };
     if is_list
         && let Some(allowed) = allowed
         && let Some(list) = reply["result"]["tools"].as_array_mut()

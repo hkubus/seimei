@@ -852,8 +852,44 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         errorOf(e)
     }
 
-    suspend fun threadTune(id: String, model: String): String? = try {
-        threadRow(api.post("api/threads/$id/tune", JSONObject().put("model", model)))
+    suspend fun threadTune(id: String, model: String? = null, effort: String? = null): String? = try {
+        val body = JSONObject()
+        if (!model.isNullOrEmpty()) body.put("model", model)
+        if (!effort.isNullOrEmpty()) body.put("effort", effort)
+        threadRow(api.post("api/threads/$id/tune", body))
+        null
+    } catch (e: IOException) {
+        errorOf(e)
+    }
+
+    suspend fun threadMode(id: String, mode: String): String? = try {
+        threadRow(api.post("api/threads/$id/mode", JSONObject().put("mode", mode)))
+        null
+    } catch (e: IOException) {
+        errorOf(e)
+    }
+
+    suspend fun threadCompact(id: String): String? = try {
+        val r = api.post("api/threads/$id/compact")
+        snack = r.str("text").ifEmpty { "Compacting context now." }
+        null
+    } catch (e: IOException) {
+        errorOf(e)
+    }
+
+    suspend fun threadRename(id: String, name: String): String? = try {
+        threadRow(api.post("api/threads/$id/rename", JSONObject().put("name", name)))
+        null
+    } catch (e: IOException) {
+        errorOf(e)
+    }
+
+    suspend fun threadDelete(id: String): String? = try {
+        api.delete("api/threads/$id")
+        threads = threads.filter { it.str("id") != id }
+        allThreads = allThreads?.filter { it.str("id") != id }
+        if (page?.kind == "thread" && page?.id == id) closePage()
+        snack = "Deleted thread"
         null
     } catch (e: IOException) {
         errorOf(e)
