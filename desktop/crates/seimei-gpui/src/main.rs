@@ -233,6 +233,11 @@ fn main() {
         }
     };
 
+    // Overlap device login and initial history fetch with GPUI/Vulkan/font initialization.
+    if !hidden && cfg.server.is_none() {
+        app::prewarm_paired_session(&data_dir);
+    }
+
     let app = gpui_platform::application().with_assets(EmbeddedAssets).with_quit_mode(QuitMode::Explicit);
     app.on_reopen(|_cx| {
         if let Some(host) = GpuiHost::global() {
@@ -261,11 +266,6 @@ fn main() {
             host.start(&rt, session);
         }
 
-        let hotkey_guard = if cfg.freeze_motion { None } else { host_daemon::start_global_hotkey(host.clone()) };
-        if !cfg.freeze_motion {
-            host_daemon::start_tray(host.clone(), rt.clone(), cx);
-        }
-
         let host_quit = host.clone();
         let rt_quit = rt.clone();
         cx.on_app_quit(move |_| {
@@ -280,13 +280,28 @@ fn main() {
             open_main_window(cfg.clone(), &host, &active_window, cx);
         }
 
+        // Start tray and global hotkey after the initial window opens so GTK/X11 grabs do not delay first paint.
+        let mut hotkey_guard =
+            if !open_initially && !cfg.freeze_motion { host_daemon::start_global_hotkey(host.clone()) } else { None };
+        if !open_initially && !cfg.freeze_motion {
+            host_daemon::start_tray(host.clone(), rt.clone(), cx);
+        }
+
         let mut rx = host.subscribe();
         let cfg_loop = cfg.clone();
         let host_loop = host.clone();
+        let rt_loop = rt.clone();
         let slot_loop = active_window.clone();
         cx.spawn(async move |cx| {
             // Keep process-lifetime OS guards alive until quit.
             let _instance_guard = instance_guard;
+            if open_initially && !cfg_loop.freeze_motion {
+                cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                cx.update(|cx| {
+                    hotkey_guard = host_daemon::start_global_hotkey(host_loop.clone());
+                    host_daemon::start_tray(host_loop.clone(), rt_loop.clone(), cx);
+                });
+            }
             let _hotkey_guard = hotkey_guard;
             loop {
                 match rx.recv().await {

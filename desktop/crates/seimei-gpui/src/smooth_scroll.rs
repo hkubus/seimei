@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui::prelude::*;
-use gpui::{App, DispatchPhase, Div, IsZero, ScrollHandle, ScrollWheelEvent, Stateful, Window, canvas, div, point, px};
+use gpui::{
+    App, DispatchPhase, Div, EntityId, IsZero, ScrollHandle, ScrollWheelEvent, Stateful, Window, canvas, div, point, px,
+};
 
 use crate::motion::{ease_out_cubic, is_reduced_motion};
 
@@ -22,11 +24,11 @@ pub const ARTIFACT: &str = "artifact";
 pub const DIFF: &str = "diff";
 pub const SLASH: &str = "slash";
 
-/// Time constant for exponential wheel glide in seconds (~78ms feels crisp at 60-240Hz).
-const WHEEL_TAU_SECS: f32 = 0.078;
+/// Time constant for exponential wheel glide in seconds (~65ms feels crisp and avoids long sub-pixel tails).
+const WHEEL_TAU_SECS: f32 = 0.065;
 /// Scales GPUI's default ~54px line-wheel step up to ~120px per notch (matching browser smooth scroll).
 const WHEEL_MULTIPLIER: f32 = 2.2;
-const SETTLE_EPS_PX: f32 = 0.45;
+const SETTLE_EPS_PX: f32 = 1.5;
 const MIN_DT_SECS: f32 = 0.004;
 const MAX_DT_SECS: f32 = 0.05;
 
@@ -52,6 +54,24 @@ thread_local! {
     static STATIC_HANDLES: RefCell<HashMap<&'static str, ScrollHandle>> = RefCell::new(HashMap::new());
     static TRACKED_HANDLES: RefCell<HashMap<&'static str, ScrollHandle>> = RefCell::new(HashMap::new());
     static PRE_WHEEL_Y: RefCell<HashMap<&'static str, f32>> = RefCell::new(HashMap::new());
+    static PUMP_ENTITY: RefCell<Option<EntityId>> = const { RefCell::new(None) };
+}
+
+/// Registers the isolated scroll-pump view entity so smooth-scroll ticks do not dirty `SeimeiApp`.
+pub fn register_pump(entity_id: EntityId) {
+    PUMP_ENTITY.with(|slot| *slot.borrow_mut() = Some(entity_id));
+}
+
+/// Wakes the registered scroll-pump view entity without invalidating the root app view.
+pub fn wake_pump(cx: &mut App) {
+    if let Some(id) = PUMP_ENTITY.with(|slot| *slot.borrow()) {
+        cx.notify(id);
+    }
+}
+
+/// Returns true while any smooth-scroll animation is active.
+pub fn has_active() -> bool {
+    SCROLL_ANIMS.with(|m| !m.borrow().is_empty())
 }
 
 /// Returns a persistent `ScrollHandle` for scroll containers that do not store one on `SeimeiApp`.
@@ -125,8 +145,6 @@ pub fn on_wheel(key: &'static str, handle: &ScrollHandle, event: &ScrollWheelEve
     if delta_y.abs() < 0.01 {
         return;
     }
-    handle.set_offset(point(off.x, px(cur_y)));
-
     let now = Instant::now();
     let step_y = delta_y * WHEEL_MULTIPLIER;
     let target_y = SCROLL_ANIMS.with(|m| {
@@ -141,14 +159,23 @@ pub fn on_wheel(key: &'static str, handle: &ScrollHandle, event: &ScrollWheelEve
     });
 
     if (target_y - cur_y).abs() < SETTLE_EPS_PX {
+        handle.set_offset(point(off.x, px(target_y.round().clamp(-max_y, 0.0))));
         cancel(key);
         return;
     }
 
+    // Advance the first glide step immediately so the wheel frame itself moves visually with zero 1-frame stall.
+    let (first_y, settled) = step_glide(cur_y, target_y, 1.0 / 60.0);
+    handle.set_offset(point(off.x, px(first_y.clamp(-max_y, 0.0))));
     cx.stop_propagation();
-    SCROLL_ANIMS.with(|m| {
-        m.borrow_mut().insert(key, ScrollAnim::Glide { handle: handle.clone(), target_y, last_t: now });
-    });
+    if settled {
+        cancel(key);
+    } else {
+        SCROLL_ANIMS.with(|m| {
+            m.borrow_mut().insert(key, ScrollAnim::Glide { handle: handle.clone(), target_y, last_t: now });
+        });
+        wake_pump(cx);
+    }
 }
 
 /// Smoothly eases `handle` to a specific Y offset (0 at top, negative downward).
@@ -286,8 +313,15 @@ pub(crate) fn step_glide(cur_y: f32, target_y: f32, dt_secs: f32) -> (f32, bool)
         return (target_y, true);
     }
     let alpha = 1.0 - (-dt_secs / WHEEL_TAU_SECS).exp();
-    let next_y = cur_y + rem * alpha;
-    if (target_y - next_y).abs() < SETTLE_EPS_PX { (target_y, true) } else { (next_y, false) }
+    let mut next_y = (cur_y + rem * alpha).round();
+    if (next_y - cur_y).abs() < 1.0 {
+        next_y = cur_y + rem.signum();
+    }
+    if (target_y - next_y).abs() < SETTLE_EPS_PX || (next_y - target_y).signum() == rem.signum() {
+        (target_y, true)
+    } else {
+        (next_y, false)
+    }
 }
 
 /// Computes cubic ease-out for a programmatic scroll jump; returns `(next_y, settled)`.

@@ -41,6 +41,7 @@ opt-level = 1
 debug = false
 
 [profile.release]
+opt-level = "s"
 strip = true
-lto = "thin"
+lto = "fat"
 codegen-units = 1

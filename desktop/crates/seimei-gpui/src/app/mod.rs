@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, FocusHandle, Focusable, KeyDownEvent, Render, ScrollHandle, Subscription, Task, Window, div,
-    point, px,
+    Context, Entity, FocusHandle, Focusable, KeyDownEvent, Render, ScrollHandle, Subscription, Task, WeakEntity,
+    Window, div, point, px,
 };
 use seimei_client::api::{ApiError, SeimeiClient};
 use seimei_client::auth::AuthMode;
@@ -57,6 +57,144 @@ pub struct LaunchConfig {
     pub window_size: (f32, f32),
 }
 
+type HistoryPrefetchRx = tokio::sync::oneshot::Receiver<Result<(seimei_client::models::HistoryResponse, bool), String>>;
+type MetaPrefetchTuple = (
+    Option<seimei_client::models::AuthMe>,
+    Option<Value>,
+    Option<Vec<seimei_client::models::SwarmInfo>>,
+    Option<Vec<seimei_client::models::WatchItem>>,
+    Option<Value>,
+    Option<seimei_client::models::AsrStatus>,
+    Option<seimei_client::models::VoiceStatus>,
+);
+type MetaPrefetchRx = tokio::sync::oneshot::Receiver<Result<MetaPrefetchTuple, String>>;
+
+struct StartupPrefetch {
+    server: String,
+    brand: Option<String>,
+    session: Arc<Session>,
+    client: SeimeiClient,
+    cached_events: Option<Vec<EventRecord>>,
+    rx: HistoryPrefetchRx,
+    meta_rx: MetaPrefetchRx,
+}
+
+static STARTUP_PREFETCH: std::sync::OnceLock<std::sync::Mutex<Option<StartupPrefetch>>> = std::sync::OnceLock::new();
+
+/// Starts device login, `/api/history`, and secondary metadata on a background thread before GPUI init.
+/// Avoids blocking the main thread on Tokio pool creation or TLS cert loading before first paint.
+pub fn prewarm_paired_session(data_dir: &std::path::Path) {
+    let dir = data_dir.to_path_buf();
+    let _ = std::thread::Builder::new().name("seimei-prewarm".into()).spawn(move || {
+        let Some((pairing, key)) = device::load(&dir) else { return };
+        let server = pairing.server.clone();
+        let brand = pairing.brand.clone();
+        let cached_events = cache::read_cached_chat(&dir).filter(|v| !v.is_empty());
+        let cached_last = cached_events.as_ref().and_then(|v| v.last()).map(|e| e.id).unwrap_or(0);
+        let runtime = AppRuntime::shared(dir.join("media"));
+        let session = Arc::new(Session::new(pairing, key, Box::new(|_, _| {})));
+        let client = SeimeiClient::new(server.clone(), AuthMode::device(session.clone()));
+        let client_req = client.clone();
+        let client_meta = client.clone();
+        let rx = runtime.dispatch(async move {
+            let map_err = |e: ApiError| match e {
+                ApiError::Unpaired => "UNPAIRED".to_string(),
+                ApiError::Unauthorized => "UNAUTHORIZED".to_string(),
+                other => other.to_string(),
+            };
+            let (hist, replace_events) = if cached_last > 0 {
+                let (probe, needs_reload) = client_req.history_drift_check(cached_last).await.map_err(map_err)?;
+                if needs_reload {
+                    (client_req.history(None, 200).await.map_err(map_err)?, true)
+                } else {
+                    (probe, false)
+                }
+            } else {
+                (client_req.history(None, 200).await.map_err(map_err)?, true)
+            };
+            Ok((hist, replace_events))
+        });
+        // Session::token() serializes the single login handshake, then all secondary calls fly concurrently.
+        let meta_rx = runtime.dispatch(async move {
+            let (me, tasks, swarms, watches, usage, asr, voice) = tokio::join!(
+                client_meta.me(),
+                client_meta.tasks(),
+                client_meta.swarms(),
+                client_meta.watches(),
+                client_meta.usage(),
+                client_meta.asr_status(),
+                client_meta.voice_status(),
+            );
+            Ok((me.ok(), tasks.ok(), swarms.ok(), watches.ok(), usage.ok(), asr.ok(), voice.ok()))
+        });
+        if let Ok(mut slot) = STARTUP_PREFETCH.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+            *slot = Some(StartupPrefetch { server, brand, session, client, cached_events, rx, meta_rx });
+        }
+    });
+}
+
+fn take_startup_prefetch() -> Option<StartupPrefetch> {
+    STARTUP_PREFETCH.get()?.lock().ok()?.take()
+}
+
+/// Retained sidebar view so chat scrolling reuses cached sidebar layout and paint output.
+struct RailView {
+    app: WeakEntity<SeimeiApp>,
+}
+
+impl Render for RailView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = self.app.upgrade() else {
+            return div().w(px(280.0)).flex_none().h_full();
+        };
+        app.update(cx, |app, app_cx| drawer::render_rail(app, app_cx))
+    }
+}
+
+/// Retained active-screen view so isolated sidebar badge animations replay cached chat layout and paint output.
+struct ActiveScreenView {
+    app: WeakEntity<SeimeiApp>,
+}
+
+impl Render for ActiveScreenView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = self.app.upgrade() else {
+            return div().flex_1().min_h_0();
+        };
+        app.update(cx, |app, app_cx| views::render_active_screen(app, window, app_cx))
+    }
+}
+
+/// Isolated zero-size view that pumps smooth-scroll frames without dirtying `SeimeiApp` or `RailView`.
+struct ScrollPumpView {
+    app: WeakEntity<SeimeiApp>,
+}
+
+impl Render for ScrollPumpView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scroll_step = crate::smooth_scroll::pump(window);
+        if (scroll_step.chat_changed || scroll_step.traj_changed)
+            && let Some(app) = self.app.upgrade()
+        {
+            app.update(cx, |app, app_cx| {
+                let mut changed = false;
+                if scroll_step.chat_changed {
+                    changed |= app.sync_chat_pin_no_notify(false);
+                }
+                if scroll_step.traj_changed {
+                    changed |= app.sync_chat_pin_no_notify(true);
+                }
+                let prev_scrolled = app.state.scrolled;
+                app.update_scrolled_flag();
+                if changed || app.state.scrolled != prev_scrolled {
+                    app_cx.notify();
+                }
+            });
+        }
+        div().absolute().size_0()
+    }
+}
+
 pub struct SeimeiApp {
     pub runtime: Arc<AppRuntime>,
     pub host: Arc<GpuiHost>,
@@ -83,6 +221,9 @@ pub struct SeimeiApp {
     pub detail_scroll: ScrollHandle,
     pub swarm_scroll: ScrollHandle,
     pub page_scroll: ScrollHandle,
+    rail_view: Entity<RailView>,
+    screen_view: Entity<ActiveScreenView>,
+    scroll_pump_view: Entity<ScrollPumpView>,
 
     pub login_server_input: Entity<TextInput>,
     pub login_password_input: Entity<TextInput>,
@@ -380,6 +521,12 @@ impl SeimeiApp {
 
         let overlay_focus = OverlayFocus::new(cx);
         let initial_w: f32 = window.viewport_size().width.into();
+        let rail_view = cx.new(|_| RailView { app: weak.clone() });
+        let screen_view = cx.new(|_| ActiveScreenView { app: weak.clone() });
+        let scroll_pump_view = cx.new(|cx| {
+            crate::smooth_scroll::register_pump(cx.entity_id());
+            ScrollPumpView { app: weak.clone() }
+        });
 
         let mut app = SeimeiApp {
             runtime,
@@ -406,6 +553,9 @@ impl SeimeiApp {
             detail_scroll: ScrollHandle::new(),
             swarm_scroll: ScrollHandle::new(),
             page_scroll: ScrollHandle::new(),
+            rail_view,
+            screen_view,
+            scroll_pump_view,
             login_server_input,
             login_password_input,
             login_code_input,
@@ -478,6 +628,12 @@ impl SeimeiApp {
                 let client = SeimeiClient::new(server, AuthMode::none());
                 app.attach_client(client, None, window, cx);
             }
+        } else if let Some(pre) = take_startup_prefetch() {
+            if let Some(b) = pre.brand.as_deref() {
+                app.apply_brand(b, window, cx);
+            }
+            app.remember_last_server(&pre.server);
+            app.attach_prefetched_client(pre, cx);
         } else if let Some((pairing, key)) = device::load(&data_dir) {
             let base = pairing.server.clone();
             if let Some(b) = pairing.brand.as_deref() {
@@ -1028,6 +1184,54 @@ impl SeimeiApp {
         cx.notify();
     }
 
+    fn attach_prefetched_client(&mut self, mut pre: StartupPrefetch, cx: &mut Context<Self>) {
+        if let Some(h) = self.stream_abort.take() {
+            h.abort();
+        }
+        self._bootstrap_retry_task = None;
+        let client = pre.client;
+        self.client = Some(client.clone());
+        self.host.start(&self.runtime, pre.session.clone());
+        self.device_session = Some(pre.session);
+        self.state.authenticated = true;
+        self.state.auth_busy = false;
+        self.state.auth_error = None;
+        self.state.connecting = true;
+
+        let mut has_cache = false;
+        if let Some(cached) = pre.cached_events
+            && !cached.is_empty()
+        {
+            self.record_approval_outcomes(&cached);
+            let cached_imgs = collect_event_images(&cached);
+            self.state.last_id = cached.last().map(|e| e.id).unwrap_or(0);
+            self.last_id_atomic.store(self.state.last_id, Ordering::SeqCst);
+            self.state.events = cached;
+            self.state.events_rev = self.state.events_rev.wrapping_add(1);
+            self.prefetch_media(cached_imgs, cx);
+            self.scroll_chat_to_bottom_soon(cx);
+            has_cache = self.state.last_id > 0;
+        }
+        if has_cache {
+            self.start_sse_pump(cx);
+        }
+
+        // If the prefetched history already arrived during GPU/font init, apply it before the very first frame paints.
+        let mut meta_rx = Some(pre.meta_rx);
+        match pre.rx.try_recv() {
+            Ok(res) => self.finish_bootstrap_history(res, client, 0, meta_rx.take(), cx),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                self.spawn_bg(pre.rx, cx, move |app, res, cx| {
+                    app.finish_bootstrap_history(res, client, 0, meta_rx.take(), cx);
+                });
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                self.bootstrap_session_attempt(client, 0, cx);
+            }
+        }
+        cx.notify();
+    }
+
     /// Unified session bootstrap shared by `attach_client` and `load_initial_after_auth`.
     pub(crate) fn bootstrap_session(&mut self, client: SeimeiClient, cx: &mut Context<Self>) {
         self._bootstrap_retry_task = None;
@@ -1037,7 +1241,8 @@ impl SeimeiApp {
     fn bootstrap_session_attempt(&mut self, client: SeimeiClient, attempt: u32, cx: &mut Context<Self>) {
         self.state.connecting = true;
         let cached_last = self.state.last_id;
-        let client_retry = client.clone();
+        let client_done = client.clone();
+        // Critical path: fetch history first so the chat renders in one round-trip without waiting on secondary tabs.
         let rx = self.runtime.dispatch(async move {
             let map_err = |e: ApiError| match e {
                 ApiError::Unpaired => "UNPAIRED".to_string(),
@@ -1050,119 +1255,183 @@ impl SeimeiApp {
             } else {
                 (client.history(None, 200).await.map_err(map_err)?, true)
             };
-            let me = client.me().await.ok();
-            let tasks = client.tasks().await.ok();
-            let swarms = client.swarms().await.ok();
-            let watches = client.watches().await.ok();
-            let usage = client.usage().await.ok();
-            let asr = client.asr_status().await.ok();
-            let voice = client.voice_status().await.ok();
-            Ok((hist, replace_events, me, tasks, swarms, watches, usage, asr, voice))
+            Ok((hist, replace_events))
         });
 
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok((hist, replace_events, me, tasks, swarms, watches, usage, asr, voice)) => {
-                app._bootstrap_retry_task = None;
-                if let Some(m) = &me {
-                    app.state.auth_enabled = m.auth;
-                }
-                if let Some(name) = hist.name.as_deref().or_else(|| me.as_ref().and_then(|m| m.name.as_deref())) {
-                    app.apply_brand_state(name, cx);
+        self.spawn_bg(rx, cx, move |app, res, cx| {
+            app.finish_bootstrap_history(res, client_done, attempt, None, cx);
+        });
+    }
+
+    fn apply_bootstrap_metadata(&mut self, meta: MetaPrefetchTuple, cx: &mut Context<Self>) {
+        if !self.state.authenticated {
+            return;
+        }
+        let (me, tasks, swarms, watches, usage, asr, voice) = meta;
+        if let Some(m) = &me {
+            self.state.auth_enabled = m.auth;
+            if self.state.brand.is_empty()
+                && let Some(name) = m.name.as_deref()
+            {
+                self.apply_brand_state(name, cx);
+            }
+            if self.state.server_theme.is_none()
+                && let Some(server_theme) = m.theme.clone()
+            {
+                self.state.server_theme = Some(server_theme);
+                self.theme_dirty = true;
+            }
+        }
+        if let Some(t) = tasks {
+            self.apply_tasks_snapshot(t, cx);
+        }
+        if let Some(sw) = swarms {
+            self.state.swarms = sw;
+        }
+        if let Some(w) = watches {
+            self.state.watches = w;
+        }
+        if let Some(u) = usage {
+            self.state.usage = Some(u);
+        }
+        if let Some(a) = asr {
+            self.state.asr_enabled = a.enabled;
+        }
+        if let Some(v) = voice {
+            self.state.voice_enabled = v.enabled;
+        }
+    }
+
+    fn finish_bootstrap_history(
+        &mut self,
+        res: Result<(seimei_client::models::HistoryResponse, bool), String>,
+        client: SeimeiClient,
+        attempt: u32,
+        prefetched_meta: Option<MetaPrefetchRx>,
+        cx: &mut Context<Self>,
+    ) {
+        let client_retry = client.clone();
+        let client_meta = client;
+        match res {
+            Ok((hist, replace_events)) => {
+                self._bootstrap_retry_task = None;
+                if let Some(name) = hist.name.as_deref() {
+                    self.apply_brand_state(name, cx);
                 }
                 if !hist.commands.is_empty() {
-                    app.state.commands = hist.commands;
+                    self.state.commands = hist.commands;
                 }
                 if hist.harnesses.is_some() {
-                    app.state.harnesses = hist.harnesses;
+                    self.state.harnesses = hist.harnesses;
                 }
-                if let Some(server_theme) = hist.theme.or_else(|| me.and_then(|m| m.theme)) {
-                    app.state.server_theme = Some(server_theme);
-                    app.theme_dirty = true;
+                if let Some(server_theme) = hist.theme {
+                    self.state.server_theme = Some(server_theme);
+                    self.theme_dirty = true;
                 }
-                if crate::theme::should_fetch_phone_seed(app.effective_preset(), app.state.phone_seed.as_ref()) {
-                    app.fetch_phone_seed(cx);
+                if crate::theme::should_fetch_phone_seed(self.effective_preset(), self.state.phone_seed.as_ref()) {
+                    self.fetch_phone_seed(cx);
                 }
                 if replace_events && !hist.events.is_empty() {
-                    app.record_approval_outcomes(&hist.events);
+                    self.record_approval_outcomes(&hist.events);
                     let imgs = collect_event_images(&hist.events);
-                    app.state.events = hist.events;
-                    app.state.events_rev = app.state.events_rev.wrapping_add(1);
-                    app.state.last_id = hist.last;
-                    app.last_id_atomic.store(hist.last, Ordering::SeqCst);
-                    app.runtime.schedule_chat_cache(app.data_dir.clone(), Arc::from(app.state.events.as_slice()));
-                    app.prefetch_media(imgs, cx);
-                    app.scroll_chat_to_bottom_soon(cx);
+                    self.state.events = hist.events;
+                    self.state.events_rev = self.state.events_rev.wrapping_add(1);
+                    self.state.last_id = hist.last;
+                    self.last_id_atomic.store(hist.last, Ordering::SeqCst);
+                    self.runtime.schedule_chat_cache(self.data_dir.clone(), Arc::from(self.state.events.as_slice()));
+                    self.prefetch_media(imgs, cx);
+                    self.scroll_chat_to_bottom_soon(cx);
                 }
-                app.state.session = hist.state;
-                app.state.workers = hist.workers;
+                self.state.session = hist.state;
+                self.state.workers = hist.workers;
+                if !hist.swarms.is_empty() {
+                    self.state.swarms = hist.swarms;
+                }
                 if !hist.sessions.is_empty() {
-                    if app.prefs.seed_sessions_seen(&hist.sessions) {
-                        app.runtime.write_prefs(app.data_dir.clone(), app.prefs.clone());
+                    if self.prefs.seed_sessions_seen(&hist.sessions) {
+                        self.runtime.write_prefs(self.data_dir.clone(), self.prefs.clone());
                     }
-                    app.state.sessions = hist.sessions;
+                    self.state.sessions = hist.sessions;
                 }
                 if let Some(th) = hist.threads {
-                    app.apply_threads_value(&th);
+                    self.apply_threads_value(&th);
                 }
-                if let Some(t) = tasks {
-                    app.apply_tasks_snapshot(t, cx);
+                self.state.connecting = false;
+                self.state.online = true;
+                self.state.away_since_ms = None;
+                self.state.stream_error = None;
+                if self.state.chat_pinned {
+                    self.scroll_chat_to_bottom_soon(cx);
+                    self.traj_scroll.scroll_to_bottom();
                 }
-                if let Some(sw) = swarms {
-                    app.state.swarms = sw;
+                if self.stream_abort.is_none() {
+                    self.start_sse_pump(cx);
                 }
-                if let Some(w) = watches {
-                    app.state.watches = w;
-                }
-                if let Some(u) = usage {
-                    app.state.usage = Some(u);
-                }
-                if let Some(a) = asr {
-                    app.state.asr_enabled = a.enabled;
-                }
-                if let Some(v) = voice {
-                    app.state.voice_enabled = v.enabled;
-                }
-                app.state.connecting = false;
-                app.state.online = true;
-                app.state.away_since_ms = None;
-                app.state.stream_error = None;
-                if app.state.chat_pinned {
-                    app.scroll_chat_to_bottom_soon(cx);
-                    app.traj_scroll.scroll_to_bottom();
-                }
-                if app.stream_abort.is_none() {
-                    app.start_sse_pump(cx);
-                }
-                app.on_tab_entered(app.state.tab, cx);
-                app.update_presence(None);
-                if let Some(dl) = app.pending_deep_link.take() {
-                    app.open_deep_link(dl, cx);
-                } else if app.pending_open_first_agent {
-                    app.pending_open_first_agent = false;
-                    app.open_priority_first_agent(cx);
+                self.on_tab_entered(self.state.tab, cx);
+                self.update_presence(None);
+                if let Some(dl) = self.pending_deep_link.take() {
+                    self.open_deep_link(dl, cx);
+                } else if self.pending_open_first_agent {
+                    self.pending_open_first_agent = false;
+                    self.open_priority_first_agent(cx);
                 }
                 cx.notify();
+
+                // Secondary metadata runs concurrently in one parallel batch so it never blocks first chat render.
+                if let Some(mut rx) = prefetched_meta {
+                    match rx.try_recv() {
+                        Ok(Ok(meta)) => self.apply_bootstrap_metadata(meta, cx),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                            self.spawn_bg(rx, cx, move |app, res, cx| {
+                                if let Ok(meta) = res {
+                                    app.apply_bootstrap_metadata(meta, cx);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let meta_rx = self.runtime.dispatch(async move {
+                        let (me, tasks, swarms, watches, usage, asr, voice) = tokio::join!(
+                            client_meta.me(),
+                            client_meta.tasks(),
+                            client_meta.swarms(),
+                            client_meta.watches(),
+                            client_meta.usage(),
+                            client_meta.asr_status(),
+                            client_meta.voice_status(),
+                        );
+                        Ok((me.ok(), tasks.ok(), swarms.ok(), watches.ok(), usage.ok(), asr.ok(), voice.ok()))
+                    });
+                    self.spawn_bg(meta_rx, cx, move |app, res, cx| {
+                        if let Ok(meta) = res {
+                            app.apply_bootstrap_metadata(meta, cx);
+                            cx.notify();
+                        }
+                    });
+                }
             }
             Err(e) if e == "UNPAIRED" => {
-                app.handle_auth_loss(Some(ApiError::Unpaired.to_string()), true, cx);
+                self.handle_auth_loss(Some(ApiError::Unpaired.to_string()), true, cx);
             }
             Err(e) if e == "UNAUTHORIZED" || e.contains("Session expired") || e.contains("401") => {
-                app.handle_auth_loss(Some("Sign in to continue.".into()), false, cx);
+                self.handle_auth_loss(Some("Sign in to continue.".into()), false, cx);
             }
             Err(e) => {
-                app.state.connecting = false;
-                app.state.online = false;
-                if app.state.away_since_ms.is_none() {
-                    app.state.away_since_ms = Some(now_ms());
+                self.state.connecting = false;
+                self.state.online = false;
+                if self.state.away_since_ms.is_none() {
+                    self.state.away_since_ms = Some(now_ms());
                 }
                 if attempt == 0 {
-                    app.show_snack(e, None, cx);
+                    self.show_snack(e, None, cx);
                 }
                 // Schedule bounded exponential backoff retry (2s..30s, up to 10 tries).
                 if attempt < 10 {
                     let delay_secs = (2u64 << attempt.min(4)).min(30);
                     let next_attempt = attempt.saturating_add(1);
-                    app._bootstrap_retry_task = Some(cx.spawn(async move |weak, cx| {
+                    self._bootstrap_retry_task = Some(cx.spawn(async move |weak, cx| {
                         cx.background_executor().timer(Duration::from_secs(delay_secs)).await;
                         let _ = weak.update(cx, |app, cx| {
                             if app.state.authenticated && app.client.is_some() && !app.state.online {
@@ -1173,7 +1442,7 @@ impl SeimeiApp {
                 }
                 cx.notify();
             }
-        });
+        }
     }
 
     pub(super) fn start_sse_pump(&mut self, cx: &mut Context<Self>) {
@@ -1841,16 +2110,25 @@ impl SeimeiApp {
             }
         }
     }
+    fn update_scrolled_flag(&mut self) {
+        let chat_near_bottom = if self.state.tab == Tab::Chat && self.state.lane != ChatLane::Tasks {
+            let handle = if self.state.lane == ChatLane::Trajectory { &self.traj_scroll } else { &self.chat_scroll };
+            let max_y: f32 = handle.max_offset().y.into();
+            let cur_y: f32 = (-handle.offset().y).into();
+            self.state.chat_pinned || max_y <= 1.0 || (max_y - cur_y) <= 96.0
+        } else {
+            true
+        };
+        let page_scroll_top_px: f32 = (-self.page_scroll.offset().y).into();
+        self.state.scrolled =
+            header::compute_scrolled(self.state.tab, self.state.lane, chat_near_bottom, page_scroll_top_px);
+    }
 }
 
 impl Render for SeimeiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scroll_step = crate::smooth_scroll::pump(window);
-        if scroll_step.chat_changed {
-            self.sync_chat_pin_no_notify(false);
-        }
-        if scroll_step.traj_changed {
-            self.sync_chat_pin_no_notify(true);
+        if crate::smooth_scroll::has_active() {
+            crate::smooth_scroll::wake_pump(cx);
         }
         if self.theme_dirty {
             self.theme_dirty = false;
@@ -1884,17 +2162,7 @@ impl Render for SeimeiApp {
         self.last_was_rail = is_rail;
 
         // Drive `state.scrolled` (`body.lifted`) from active Chat/Trajectory scroll offset (`P1-C02`).
-        let chat_near_bottom = if self.state.tab == Tab::Chat && self.state.lane != ChatLane::Tasks {
-            let handle = if self.state.lane == ChatLane::Trajectory { &self.traj_scroll } else { &self.chat_scroll };
-            let max_y: f32 = handle.max_offset().y.into();
-            let cur_y: f32 = (-handle.offset().y).into();
-            self.state.chat_pinned || max_y <= 1.0 || (max_y - cur_y) <= 96.0
-        } else {
-            true
-        };
-        let page_scroll_top_px: f32 = (-self.page_scroll.offset().y).into();
-        self.state.scrolled =
-            header::compute_scrolled(self.state.tab, self.state.lane, chat_near_bottom, page_scroll_top_px);
+        self.update_scrolled_flag();
 
         let sheet_z = self.state.sheet.as_ref().map(views::overlay_z_order_for_sheet);
         let overlay_layer = OverlayFocus::layer_for_stack(
@@ -1936,7 +2204,7 @@ impl Render for SeimeiApp {
             .bg(theme.surface)
             .child(header::render_header_responsive(self, viewport, cx))
             .when(self.state.tab == Tab::Chat, |el| el.child(header::render_lane_tabs_responsive(self, viewport, cx)))
-            .child(views::render_active_screen(self, window, cx))
+            .child(self.screen_view.clone())
             .when(voice_call_active && !chat_shows_callbar && self.state.detail.is_none(), |el| {
                 el.child(
                     div()
@@ -1965,10 +2233,11 @@ impl Render for SeimeiApp {
             .size_full()
             .flex()
             .flex_row()
-            .when(is_rail, |el| el.child(drawer::render_rail(self, cx)))
+            .when(is_rail, |el| el.child(self.rail_view.clone()))
             .child(content_pane);
 
-        root = root.child(shell);
+        // Mount scroll pump before the shell so smooth-scroll offsets advance before ActiveScreenView lays out.
+        root = root.child(self.scroll_pump_view.clone()).child(shell);
 
         // Floating right-click context menus mounted at root so window cursor coordinates align regardless of sidebar/header offsets.
         if let Some(detail) = &self.state.detail {

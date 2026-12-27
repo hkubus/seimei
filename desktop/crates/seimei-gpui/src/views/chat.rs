@@ -36,9 +36,77 @@ use timeline::{
     reduce_timeline,
 };
 
+type EventIdPair = (Option<u64>, Option<u64>);
+
 const KEEP_FILE_SECS: f64 = 30.0 * 86400.0;
 const MAX_DOM_ITEMS: usize = 600;
 const TRIM_TARGET_ITEMS: usize = 450;
+const VIRT_MIN_ITEMS: usize = 18;
+const VIRT_ITEM_GAP: f32 = 14.0;
+const VIRT_DEFAULT_ITEM_H: f32 = 96.0;
+const VIRT_OVERSCAN_PX: f32 = 650.0;
+
+#[derive(Default)]
+struct VirtHeightCache {
+    events_rev: u64,
+    width_bucket: u32,
+    heights: Vec<f32>,
+}
+
+impl VirtHeightCache {
+    fn sync(&mut self, events_rev: u64, width_bucket: u32, count: usize) {
+        if self.events_rev != events_rev || self.width_bucket != width_bucket || self.heights.len() != count {
+            self.events_rev = events_rev;
+            self.width_bucket = width_bucket;
+            self.heights.clear();
+            self.heights.resize(count, VIRT_DEFAULT_ITEM_H);
+        }
+    }
+
+    /// Computes `(start_slot, end_slot, top_pad, bot_pad)` for the visible scroll range plus overscan.
+    fn window_for(&self, scroll_y: f32, vp_h: f32, pinned_tail: bool) -> (usize, usize, f32, f32) {
+        let n = self.heights.len();
+        if n <= VIRT_MIN_ITEMS {
+            return (0, n, 0.0, 0.0);
+        }
+        let (start, end) = if vp_h <= 1.0 && pinned_tail {
+            (n.saturating_sub(VIRT_MIN_ITEMS), n)
+        } else {
+            let eff_vp = if vp_h > 1.0 { vp_h } else { 800.0 };
+            let min_y = (scroll_y - VIRT_OVERSCAN_PX).max(0.0);
+            let max_y = scroll_y + eff_vp + VIRT_OVERSCAN_PX;
+            let mut y = 0.0_f32;
+            let mut first = n;
+            let mut last = 0usize;
+            for (i, &h) in self.heights.iter().enumerate() {
+                let top = y;
+                let bot = top + h;
+                if bot >= min_y && top <= max_y {
+                    if first == n {
+                        first = i;
+                    }
+                    last = i + 1;
+                }
+                y = bot + VIRT_ITEM_GAP;
+            }
+            if first >= last {
+                if pinned_tail { (n.saturating_sub(VIRT_MIN_ITEMS), n) } else { (0, VIRT_MIN_ITEMS.min(n)) }
+            } else {
+                (first, last)
+            }
+        };
+
+        let top_pad: f32 =
+            if start > 0 { self.heights[..start].iter().sum::<f32>() + (start as f32) * VIRT_ITEM_GAP } else { 0.0 };
+        let bot_count = n.saturating_sub(end);
+        let bot_pad: f32 = if bot_count > 0 {
+            self.heights[end..].iter().sum::<f32>() + (bot_count as f32) * VIRT_ITEM_GAP
+        } else {
+            0.0
+        };
+        (start, end, top_pad, bot_pad)
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct TimelineCacheKey {
@@ -56,6 +124,8 @@ static TIMELINE_CACHE: OnceLock<Mutex<Option<TimelineCacheEntry>>> = OnceLock::n
 thread_local! {
     static CHAT_ITEM_BOUNDS: RefCell<HashMap<u64, (f32, f32)>> = RefCell::new(HashMap::new());
     static TRAJ_ITEM_BOUNDS: RefCell<HashMap<u64, (f32, f32)>> = RefCell::new(HashMap::new());
+    static CHAT_VIRT: RefCell<VirtHeightCache> = RefCell::new(VirtHeightCache::default());
+    static TRAJ_VIRT: RefCell<VirtHeightCache> = RefCell::new(VirtHeightCache::default());
 }
 
 /// Returns the last prepainted `(top, bottom)` Y span in scroll-content coordinates for `event_id`.
@@ -269,12 +339,36 @@ pub fn render_chat_or_trajectory_with_window(
         } else {
             let flashed = app.active_flash_event_id();
             let newest_id = app.state.last_id;
-            let mut rendered_ids: Vec<(Option<u64>, Option<u64>)> = Vec::with_capacity(visible_indices.len());
-            let mut items_col = div().w_full().flex().flex_col().gap(px(14.0));
-            for idx in visible_indices {
+            let total_vis = visible_indices.len();
+            let vp_bounds = scroll_handle.bounds();
+            let vp_h: f32 = vp_bounds.size.height.into();
+            let vp_w: f32 =
+                window.map(|w| f32::from(w.viewport_size().width)).unwrap_or_else(|| vp_bounds.size.width.into());
+            // The chat column caps at 720px, so resizes above that width keep text wrapping and heights unchanged.
+            let content_w = if vp_w >= crate::app::header::RAIL_BREAKPOINT_PX { vp_w - 280.0 } else { vp_w };
+            let width_bucket = (content_w.clamp(0.0, 720.0) / 32.0).round() as u32;
+            let scroll_y = f32::from(-scroll_handle.offset().y).max(0.0);
+            let virt_slot = if is_traj { &TRAJ_VIRT } else { &CHAT_VIRT };
+            let (win_start, win_end, top_pad, bot_pad) = virt_slot.with(|v| {
+                let mut cache = v.borrow_mut();
+                cache.sync(app.state.events_rev, width_bucket, total_vis);
+                cache.window_for(scroll_y, vp_h, app.state.chat_pinned)
+            });
+
+            let all_item_ids: Vec<EventIdPair> =
+                visible_indices.iter().map(|&idx| timeline_item_event_ids(&reduced.items[idx])).collect();
+            let mut rendered_slots: Vec<(usize, EventIdPair)> = Vec::with_capacity(win_end.saturating_sub(win_start));
+            let mut items_col = div().w_full().flex().flex_col().gap(px(VIRT_ITEM_GAP));
+            if top_pad > 0.0 {
+                items_col = items_col.pt(px(top_pad));
+            }
+            if bot_pad > 0.0 {
+                items_col = items_col.pb(px(bot_pad));
+            }
+            for (slot_idx, &idx) in visible_indices.iter().enumerate().take(win_end).skip(win_start) {
                 let item = &reduced.items[idx];
                 if let Some(el) = render_timeline_item(app, item, is_traj, flashed, newest_id, reduced_motion, cx) {
-                    rendered_ids.push(timeline_item_event_ids(item));
+                    rendered_slots.push((slot_idx, all_item_ids[slot_idx]));
                     items_col = items_col.child(el);
                 }
             }
@@ -282,11 +376,44 @@ pub fn render_chat_or_trajectory_with_window(
             items_col = items_col.on_children_prepainted(move |bounds, _, _| {
                 let vp_top: f32 = bounds_handle.bounds().origin.y.into();
                 let off_y: f32 = bounds_handle.offset().y.into();
+                let virt_slot = if is_traj { &TRAJ_VIRT } else { &CHAT_VIRT };
+                let heights_snap = virt_slot.with(|v| {
+                    let mut cache = v.borrow_mut();
+                    for ((slot_idx, _), b) in rendered_slots.iter().zip(bounds.iter()) {
+                        if let Some(h) = cache.heights.get_mut(*slot_idx) {
+                            let measured = f32::from(b.size.height);
+                            if measured > 0.5 {
+                                *h = measured;
+                            }
+                        }
+                    }
+                    cache.heights.clone()
+                });
+
                 let slot = if is_traj { &TRAJ_ITEM_BOUNDS } else { &CHAT_ITEM_BOUNDS };
                 slot.with(|m| {
                     let mut map = m.borrow_mut();
                     map.clear();
-                    for ((id_a, id_b), b) in rendered_ids.iter().zip(bounds.iter()) {
+                    // Populate estimated bounds for off-screen slots so jump-to-event targets remain reachable.
+                    let mut est_y = 0.0_f32;
+                    for (slot_idx, &(id_a, id_b)) in all_item_ids.iter().enumerate() {
+                        let h = heights_snap.get(slot_idx).copied().unwrap_or(VIRT_DEFAULT_ITEM_H);
+                        let top = est_y;
+                        let bot = top + h;
+                        if let Some(id) = id_a
+                            && id > 0
+                        {
+                            map.insert(id, (top, bot));
+                        }
+                        if let Some(id) = id_b
+                            && id > 0
+                        {
+                            map.insert(id, (top, bot));
+                        }
+                        est_y = bot + VIRT_ITEM_GAP;
+                    }
+                    // Overwrite rendered slots with exact prepainted coordinates.
+                    for ((_, (id_a, id_b)), b) in rendered_slots.iter().zip(bounds.iter()) {
                         let top = f32::from(b.origin.y) - vp_top - off_y;
                         let bot = top + f32::from(b.size.height);
                         if let Some(id) = *id_a
@@ -6587,6 +6714,27 @@ mod timeline {
             let e = ev(json!({"id": 99, "type": "worker", "t": 100.0, "model": "claude-sonnet-4-6", "effort": "high"}));
             let label = super::super::worker_model_label(&e);
             assert_eq!(label, "Sonnet, High");
+        }
+
+        #[test]
+        fn virt_height_cache_windows_long_timelines_with_exact_spacers() {
+            let mut cache = super::super::VirtHeightCache::default();
+            cache.sync(1, 70, 450);
+            for h in &mut cache.heights {
+                *h = 100.0;
+            }
+            // Mid-scroll at y=20000 with 800px viewport should only render the visible slice + overscan.
+            let (start, end, top_pad, bot_pad) = cache.window_for(20_000.0, 800.0, false);
+            assert!(start > 150 && end < 220, "expected narrow slice, got {start}..{end}");
+            assert!(end - start < 25, "expected <25 rendered items, got {}", end - start);
+            assert!((top_pad - (start as f32) * (100.0 + super::super::VIRT_ITEM_GAP)).abs() < 0.1);
+            assert!((bot_pad - ((450 - end) as f32) * (100.0 + super::super::VIRT_ITEM_GAP)).abs() < 0.1);
+
+            // Unmeasured first frame pinned to bottom anchors to the tail.
+            let (tail_start, tail_end, _, tail_bot) = cache.window_for(0.0, 0.0, true);
+            assert_eq!(tail_end, 450);
+            assert_eq!(tail_start, 450 - super::super::VIRT_MIN_ITEMS);
+            assert_eq!(tail_bot, 0.0);
         }
     }
 }

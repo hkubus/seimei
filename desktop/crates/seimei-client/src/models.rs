@@ -629,6 +629,8 @@ pub struct HistoryResponse {
     pub workers: Vec<WorkerInfo>,
     #[serde(default, deserialize_with = "null_default")]
     pub sessions: Vec<UserSessionInfo>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub swarms: Vec<SwarmInfo>,
     #[serde(default)]
     pub threads: Option<Value>,
     #[serde(default)]
