@@ -128,13 +128,20 @@ struct AgentsView: View {
         let archList = archivedItems
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                if active.isEmpty && doneList.isEmpty && archList.isEmpty {
+                if active.isEmpty && doneList.isEmpty && archList.isEmpty && model.swarms.isEmpty {
                     Text("No shikigami or sessions yet")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(t.text3)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 80)
                 } else {
+                    // Swarms first: a swarm is a group of shikigami, so its card sits above the standalone ones.
+                    if !model.swarms.isEmpty {
+                        groupHeader("Swarms", color: t.primary)
+                        ForEach(model.swarms) { s in
+                            swarmCard(s)
+                        }
+                    }
                     if !askList.isEmpty {
                         groupHeader("Needs you", color: t.warn)
                         ForEach(Array(askList.enumerated()), id: \.element.id) { idx, item in
@@ -350,6 +357,96 @@ struct AgentsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(warm ? t.warnContainer : t.container, in: shape)
             .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Swarm cards
+
+    /// The colour a swarm's status wears: working in primary, asking in warn, settled quiet.
+    private func swarmStatusColor(_ s: SwarmInfo) -> Color {
+        if s.hasAsking { return t.warn }
+        if s.status == "running" && s.busyCount > 0 { return t.primary }
+        if s.status == "paused" { return t.warn }
+        return t.text3
+    }
+
+    private func memberStateColor(_ m: SwarmMember) -> Color {
+        switch m.state {
+        case "asking": return t.warn
+        case "starting", "running": return t.primary
+        case "gone": return t.error
+        default: return t.text3
+        }
+    }
+
+    /// A swarm card in the agents list: title, goal, status, member pills, hops and cost.
+    private func swarmCard(_ s: SwarmInfo) -> some View {
+        Button {
+            model.openSwarm(s.id)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(t.primaryContainer)
+                            .frame(width: 38, height: 38)
+                        Image(systemName: "person.3.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(t.onPrimaryContainer)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(s.title)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(t.text)
+                            .lineLimit(1)
+                        Text("\(s.statusText) \u{00B7} \(s.members.count) \(s.members.count == 1 ? "member" : "members")")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(swarmStatusColor(s))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("\(s.hopCount)/\(s.maxHops)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(t.text3)
+                        if s.costUsd > 0 {
+                            Text(String(format: "$%.2f", s.costUsd))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(t.text3)
+                        }
+                    }
+                }
+                if !s.goal.isEmpty {
+                    Text(s.goal)
+                        .font(.system(size: 13))
+                        .foregroundStyle(t.text2)
+                        .lineLimit(2)
+                }
+                if !s.members.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(Array(s.members.prefix(4)), id: \.workerId) { m in
+                            Text("\(m.name) \(m.stateText)")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(memberStateColor(m))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(t.containerHigh, in: Capsule())
+                                .lineLimit(1)
+                        }
+                        if s.members.count > 4 {
+                            Text("+\(s.members.count - 4)")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(t.text3)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(t.container, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
         .buttonStyle(.plain)
     }

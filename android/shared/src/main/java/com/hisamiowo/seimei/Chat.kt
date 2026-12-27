@@ -33,6 +33,8 @@ sealed interface Item {
         val text: String, val model: String, val cwd: String, val effort: String = "",
         /** An "asks" card that something later settled: "Answered", "Done" (the user marked it) or "Closed". */
         val settled: String? = null,
+        /** The swarm this worker belongs to, when the event carries one (workers/mod.rs report()). */
+        val swarmId: String = "", val swarmTitle: String = "",
     ) : Item
     /** A card: Approve/Deny from seimei's own tools and plugins, or (with options) a permission prompt of the agent's.
      * expires is 0 for a shikigami's permission card, which waits. done is the approval_done event once settled.
@@ -42,6 +44,13 @@ sealed interface Item {
         val detail: String, val expires: Double, val outcome: String?,
         val options: List<Opt> = emptyList(), val sub: String = "", val subagent: Boolean = false, val done: Done? = null,
         val secret: Secret? = null,
+        /** The worker this card belongs to, when the event names one; its row carries the swarm it sits in. */
+        val worker: String = "",
+    ) : Item
+    /** A swarm lifecycle or board event (swarm.rs): created, post, paused, stopped, done, closed. */
+    data class Swarm(
+        override val key: String, val event: String, val swarm: String, val title: String,
+        val text: String = "", val from: String = "", val hop: Int = 0,
     ) : Item
     /** w and h: the picture's size from the server (0 when unknown), so its space is kept before it loads.
      * from and worker: the shikigami or session that showed it, empty for seimei's own. */
@@ -394,7 +403,7 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
                 } else if (event in WORKER_CARDS) {
                     if (event == "asking") asks[wid] = this to items.size
                     put(Item.Worker(key, event, ev.str("name"), ev.str("worker"), ev.str("text"), ev.str("model"), ev.str("cwd"),
-                        ev.str("effort")))
+                        ev.str("effort"), swarmId = ev.str("swarm_id"), swarmTitle = ev.str("swarm_title")))
                     lastSaid = "${ev.str("name")} ${ENDED[event] ?: event}"
                 } else {
                     val what = if (event == "stopped") "was stopped" else "was interrupted by a restart"
@@ -418,10 +427,14 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
                         ?: emptyList(),
                     ev.str("sub"), ev.optBoolean("subagent"), outcomes[aid],
                     ev.optJSONObject("secret")?.let { s ->
-                        Secret(s.str("name"), s.str("label"), s.str("reason"), s.optBoolean("multiline"), s.optBoolean("replaces")) }))
+                        Secret(s.str("name"), s.str("label"), s.str("reason"), s.optBoolean("multiline"), s.optBoolean("replaces")) },
+                    ev.str("worker")))
                 card = aid to (doneAt[aid] ?: 0.0)
             }
             "rate_limit" -> put(Item.Note(key, limitText(ev), if (ev.str("status") == "rejected") "error" else "warn"))
+            // A swarm lifecycle or board event (swarm.rs): the card opens the swarm's page.
+            "swarm" -> put(Item.Swarm(key, ev.str("event"), ev.str("swarm"), ev.str("title"),
+                ev.str("text"), ev.str("from"), ev.optInt("hop")))
         }
     }
 

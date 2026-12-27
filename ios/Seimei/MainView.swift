@@ -122,6 +122,8 @@ struct MainView: View {
             WorkerDetailView(workerId: id, model: model)
         case .session(let pid):
             SessionDetailView(pid: pid, model: model)
+        case .swarm(let id):
+            SwarmDetailView(swarmId: id, model: model)
         }
     }
 

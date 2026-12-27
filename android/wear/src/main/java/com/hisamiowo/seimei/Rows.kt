@@ -185,6 +185,7 @@ fun ItemRow(it: Item, vm: Model, lane: String, onFold: (String) -> Unit = {}) {
             }
         }
         is Item.Approval -> ApprovalCard(it, vm)
+        is Item.Swarm -> Chip("Swarm ${it.title.ifEmpty { it.swarm }} ${swarmEventText(it.event, it.from)}", Icons.agents)
         is Item.Shown -> Picture(it.file, it.caption, vm)
         is Item.Sent -> Chip(it.file.name, Icons.doc)
         is Item.Artifact -> Chip(it.artifact.title.ifEmpty { "Artifact" }, Icons.code)

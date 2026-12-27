@@ -96,7 +96,9 @@ data class Step(val title: String, val state: String)
 data class Task(val id: String, val title: String, val project: String, val owner: String, val state: String, val worker: String?,
                 val pos: Int = 0, val steps: List<Step> = emptyList(), val doneAt: Double = 0.0,
                 /** Days a parked item (paused, or of a paused project) went untouched, from STALE_DAYS on; else 0. */
-                val stale: Int = 0) {
+                val stale: Int = 0,
+                /** The swarm this task belongs to, when the server tagged it (tasks.rs tag_current). */
+                val swarmId: String = "", val swarmTitle: String = "") {
     val you get() = owner == "you"
     val mine get() = you && state == "open"
     val stepsDone get() = steps.count { it.state == "completed" }
@@ -132,7 +134,8 @@ fun task(t: JSONObject, held: Set<String> = emptySet(), at: Double = System.curr
     return Task(t.str("id"), t.str("title"), t.str("project"), t.str("owner"), state, t.str("worker").ifEmpty { null }, t.optInt("pos"),
         t.optJSONArray("steps").objects().map { Step(it.str("title"), it.str("state")) },
         t.optDouble("done_at", 0.0).takeIf { !it.isNaN() } ?: 0.0,
-        if (parked && idle >= STALE_DAYS * 86400.0) (idle / 86400).toInt() else 0)
+        if (parked && idle >= STALE_DAYS * 86400.0) (idle / 86400).toInt() else 0,
+        t.str("swarm_id"), t.str("swarm_title"))
 }
 
 /** Each shikigami's next: its first open task in queue order. */
@@ -415,12 +418,23 @@ private fun TaskRow(vm: Seimei, t: Task, shape: Shape, kind: String, parts: List
             val loud = warm && !inset
             val mark = cs.primary.copy(alpha = .3f)
             val at = if (q.isEmpty()) -1 else t.title.lowercase().indexOf(q)
-            Text(buildAnnotatedString {
-                append(t.title)
-                if (at >= 0) addStyle(SpanStyle(background = mark), at, at + q.length)
-            }, fontSize = 16.sp, lineHeight = 24.sp, fontWeight = if (loud) FontWeight.Bold else FontWeight.Medium,
-                color = when { loud -> tk.onWarnContainer; kind == "done" -> x.text3; else -> cs.onSurface },
-                maxLines = if (warm || kind == "ask" || kind == "review") 2 else 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(buildAnnotatedString {
+                    append(t.title)
+                    if (at >= 0) addStyle(SpanStyle(background = mark), at, at + q.length)
+                }, fontSize = 16.sp, lineHeight = 24.sp, fontWeight = if (loud) FontWeight.Bold else FontWeight.Medium,
+                    color = when { loud -> tk.onWarnContainer; kind == "done" -> x.text3; else -> cs.onSurface },
+                    maxLines = if (warm || kind == "ask" || kind == "review") 2 else 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false))
+                // A task of a swarm wears its chip, tapping it opens the swarm.
+                if (t.swarmTitle.isNotEmpty()) {
+                    Spacer(Modifier.width(6.dp))
+                    Text("[swarm: ${t.swarmTitle}]",
+                        Modifier.clip(RoundedCornerShape(8.dp)).background(cs.secondaryContainer)
+                            .clickable { vm.openSwarm(t.swarmId) }.padding(horizontal = 6.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall, color = cs.onSecondaryContainer, maxLines = 1)
+                }
+            }
             Text(buildAnnotatedString {
                 val all = parts + (if (ref && t.id.startsWith("#")) listOf(t.id) else emptyList())
                 all.forEachIndexed { i, p ->

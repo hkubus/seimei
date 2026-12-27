@@ -409,6 +409,7 @@ fun Row(item: Item, vm: Seimei, live: JSONObject? = null, chat: Boolean = false,
         is Item.Note -> NotePill(item.text + if (item.n > 1) "  ×${item.n}" else "", item.level)
         is Item.Activity -> ActivityChip(item, live)
         is Item.Worker -> WorkerCard(item, vm)
+        is Item.Swarm -> SwarmEventCard(item, vm)
         is Item.Approval -> item.secret.let { s -> if (s != null) SecretCard(item, s, vm) else ApprovalCard(item, vm) }
         is Item.Sent -> Column(Modifier.fillMaxWidth()) {
             Sharer(item.from, item.worker, "sent you a file", vm)
@@ -1165,7 +1166,13 @@ fun WorkerCard(w: Item.Worker, vm: Seimei) {
                 Md(w.text, 14, MaterialTheme.colorScheme.onSurface)
             }
         }
-        else -> QuestionCard(w, open) { vm.workerSettle(w.worker) }
+        else -> Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            // A member of a swarm wears its badge above the question card.
+            if (w.swarmTitle.isNotEmpty()) {
+                Row { SwarmBadge(w.swarmTitle) { vm.openSwarm(w.swarmId) } }
+            }
+            QuestionCard(w, open) { vm.workerSettle(w.worker) }
+        }
     }
 }
 
@@ -1373,6 +1380,16 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
     // An answered question keeps only the question and the answer.
     val brief = question && a.outcome != null
     Card(highlight = a.outcome == null, corner = 28.dp, pad = 16.dp) {
+        // A card of a swarm member wears the swarm's badge, looked up from the worker row.
+        if (a.worker.isNotEmpty()) {
+            val w = vm.workers.firstOrNull { it.str("id") == a.worker }
+            val title = w?.str("swarm_title").orEmpty()
+            if (title.isNotEmpty()) {
+                Row(Modifier.padding(bottom = 8.dp)) {
+                    SwarmBadge(title) { vm.openSwarm(w!!.str("swarm_id")) }
+                }
+            }
+        }
         if (!brief) CardHead(if (a.action == "plan") PLAN else if (question) Icons.question else Icons.lock, bg, fg,
             if (question) "$who asked a question" else "$who wants to ${a.target}", sub, big = true)
         val box = Modifier.fillMaxWidth().heightIn(max = if (a.outcome == null) 220.dp else 80.dp)

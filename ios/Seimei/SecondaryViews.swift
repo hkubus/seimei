@@ -384,6 +384,22 @@ struct TasksView: View {
                             in: Capsule()
                         )
                 }
+                // A task of a swarm wears its chip, tapping it opens the swarm.
+                if !task.swarmTitle.isEmpty {
+                    Button { model.openSwarm(task.swarmId) } label: {
+                        Text("[swarm: \(task.swarmTitle)]")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(warm ? t.onWarnContainer : t.text2)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                warm ? t.onWarnContainer.opacity(0.14) : t.containerHigh,
+                                in: Capsule()
+                            )
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
 
             if showBar && !task.steps.isEmpty {

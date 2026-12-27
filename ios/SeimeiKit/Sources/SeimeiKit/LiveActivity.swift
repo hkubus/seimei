@@ -103,7 +103,7 @@ public struct PendingApprovalInfo: Equatable, Hashable, Sendable {
         for item in items {
             guard case .approval(
                 _, let aid, let who, let action, let target, let detail,
-                _, let outcome, _, let sub, _, _, let secret
+                _, let outcome, _, let sub, _, _, let secret, _
             ) = item, outcome == nil else {
                 continue
             }

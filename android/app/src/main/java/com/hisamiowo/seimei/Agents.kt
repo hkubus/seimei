@@ -156,7 +156,8 @@ fun AgentsTab(vm: Seimei) {
             .map(::fromWorker)
     }
     val archived = remember(vm.allWorkers, vm.workers, vm.sessions, vm.seen) { archivedAgents(vm) }
-    if (items.isEmpty() && done.isEmpty() && archived.isEmpty()) {
+    val swarms = remember(vm.swarms) { vm.swarms.map { it.swarm() } }
+    if (items.isEmpty() && done.isEmpty() && archived.isEmpty() && swarms.isEmpty()) {
         Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
             Text("No shikigami or sessions yet", fontWeight = FontWeight.Medium, fontSize = 16.sp)
         }
@@ -166,6 +167,13 @@ fun AgentsTab(vm: Seimei) {
     val list = rememberLazyListState()
     LaunchedEffect(list) { snapshotFlow { list.canScrollBackward }.collect { vm.lifted = it } }
     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
+        // Swarms first: a swarm is a group of shikigami, so its card sits above the standalone ones.
+        if (swarms.isNotEmpty()) {
+            item("h-swarms") { GroupTitle("Swarms", MAUVE) }
+            items(swarms, key = { "swarm-${it.id}" }) { s ->
+                SwarmCard(s) { vm.openSwarm(s.id) }
+            }
+        }
         for ((title, color, list) in groups) {
             if (list.isEmpty()) continue
             item("h-$title") { GroupTitle(title, color) }

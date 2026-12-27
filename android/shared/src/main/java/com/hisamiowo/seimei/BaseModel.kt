@@ -263,6 +263,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     var cost by mutableStateOf<JSONObject?>(null); protected set
     var costRefreshing by mutableStateOf(false); protected set
     var watches by mutableStateOf<List<JSONObject>>(emptyList()); protected set
+    /** The swarms, as the stream's "swarms" snapshot last sent them (swarm.rs snapshot()). */
+    var swarms by mutableStateOf<List<JSONObject>>(emptyList()); protected set
     var gallery by mutableStateOf<List<JSONObject>?>(null); protected set
     var page by mutableStateOf<Page?>(null); protected set
     var seen by mutableStateOf(try { JSONObject(prefs.seen) } catch (_: JSONException) { JSONObject() }); protected set
@@ -324,6 +326,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected open fun onChatEvent(ev: JSONObject) {}
     protected open fun onExtraStreamEvent(type: String, ev: JSONObject) {}
     protected open fun onWorkersTaken() {}
+    protected open fun onSwarmsTaken() {}
     protected open fun onThreadsTaken(moved: Boolean) {}
     protected open fun onThreadViewed(pg: Page) {}
     protected open fun onPageClosed() {}
@@ -651,6 +654,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             "threads" -> takeThreads(ev)
             "s" -> pokeSession(ev.optLong("pid").toString())
             "usage" -> usage = ev
+            "swarms" -> takeSwarms(ev.optJSONArray("list").objects())
             else -> onExtraStreamEvent(type, ev)
         }
         return false
@@ -664,6 +668,11 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             list.firstOrNull { it.str("id") == pg.id }?.let { pg.row = pg.row.merged(it) }
         }
         onWorkersTaken()
+    }
+
+    private fun takeSwarms(list: List<JSONObject>) {
+        swarms = list
+        onSwarmsTaken()
     }
 
     private fun takeThreads(l: JSONObject) {

@@ -36,6 +36,7 @@ enum DetailRoute: Hashable {
     case draftThread(quoteId: Int64, quoteText: String)
     case worker(String)
     case session(Int64)
+    case swarm(String)
 }
 
 /// A pending outgoing message before the server echoes it back on the stream.
@@ -257,6 +258,7 @@ final class Model {
 
     // Secondary screens
     private(set) var workers: [WorkerInfo] = []
+    private(set) var swarms: [SwarmInfo] = []
     private(set) var slashCommands: [SlashCommand] = []
     private(set) var allWorkers: [WorkerInfo]?
     private(set) var sessions: [SessionInfo] = []
@@ -1383,6 +1385,11 @@ final class Model {
             }
         case "usage":
             usageJSON = ev
+        case "swarms":
+            if let list = ev["list"] as? [[String: Any]] {
+                let next = list.compactMap(SwarmInfo.init)
+                if swarms != next { swarms = next }
+            }
         default:
             break
         }
@@ -1516,6 +1523,52 @@ final class Model {
     func openSession(_ pid: Int64) {
         let route = DetailRoute.session(pid)
         if navPath.last != route { navPath.append(route) }
+    }
+
+    func openSwarm(_ id: String) {
+        let route = DetailRoute.swarm(id)
+        if navPath.last != route { navPath.append(route) }
+    }
+
+    // MARK: - Swarms
+
+    /// A post to the swarm's board (swarms.rs post): wakes the @mentioned idle members.
+    func swarmPost(_ id: String, text: String) async {
+        do {
+            _ = try await api.post("api/swarms/\(Api.escape(id))/post", ["text": text])
+        } catch {
+            showToast("Couldn't post to the swarm")
+        }
+    }
+
+    /// Pauses a running swarm (swarms.rs pause). The REST API has no resume: the coordinator resumes on the server.
+    func swarmPause(_ id: String) async {
+        do {
+            _ = try await api.post("api/swarms/\(Api.escape(id))/pause")
+        } catch {
+            showToast("Couldn't pause the swarm")
+        }
+    }
+
+    /// Stops every running member and marks the swarm stopped (swarms.rs stop).
+    func swarmStop(_ id: String) async {
+        do {
+            _ = try await api.post("api/swarms/\(Api.escape(id))/stop")
+        } catch {
+            showToast("Couldn't stop the swarm")
+        }
+    }
+
+    /// Closes the swarm; with removeWorktrees, also drops the members' worktree folders (swarms.rs close).
+    func swarmClose(_ id: String, removeWorktrees: Bool = false) async {
+        do {
+            _ = try await api.post("api/swarms/\(Api.escape(id))/close", ["remove_worktrees": removeWorktrees])
+            if case .swarm(let openId) = navPath.last, openId == id {
+                navPath.removeLast()
+            }
+        } catch {
+            showToast("Couldn't close the swarm")
+        }
     }
 
     func openHit(_ hit: SearchHit) {

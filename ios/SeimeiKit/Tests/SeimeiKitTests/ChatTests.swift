@@ -17,7 +17,7 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(log.waitingApprovals, 0)
         // Day divider + user + assistant + approval card
         XCTAssertEqual(log.items.count, 4)
-        if case .approval(_, let aid, _, _, _, _, _, let outcome, _, _, _, _, _) = log.items[3] {
+        if case .approval(_, let aid, _, _, _, _, _, let outcome, _, _, _, _, _, _) = log.items[3] {
             XCTAssertEqual(aid, "a1")
             XCTAssertEqual(outcome, "approved")
         } else {
@@ -32,7 +32,7 @@ final class ChatTests: XCTestCase {
             "action": "secret", "target": "ask you for a secret",
             "secret": ["name": "ha_token", "label": "Home Assistant token", "reason": "for the plugin", "multiline": false, "replaces": false],
         ])
-        guard case .approval(_, _, _, _, _, _, _, _, _, _, _, _, let secret) = log.items.first else {
+        guard case .approval(_, _, _, _, _, _, _, _, _, _, _, _, let secret, _) = log.items.first else {
             return XCTFail("Expected secret card")
         }
         XCTAssertEqual(secret?.name, "ha_token")

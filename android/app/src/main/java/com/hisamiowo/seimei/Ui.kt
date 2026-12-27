@@ -658,6 +658,13 @@ fun AppScreen(vm: Seimei) {
             fadeOut(ExpressiveMotion.fastEffects())
         else EnterTransition.None togetherWith (slideOutHorizontally(ExpressiveMotion.fastSpatial()) { it / 8 } + fadeOut(ExpressiveMotion.fastEffects()))
     }, contentKey = { it?.let { p -> p.kind + p.id } }, label = "page") { p -> if (p != null) AgentPage(vm, p) }
+    // A swarm page rides the same motion, above the agent page.
+    AnimatedContent(vm.swarmOpen, transitionSpec = {
+        if (still) fadeIn(tween(150)) togetherWith fadeOut(tween(150))
+        else if (targetState != null) (slideInHorizontally(ExpressiveMotion.defaultSpatial()) { it / 8 } + fadeIn(ExpressiveMotion.defaultEffects())) togetherWith
+            fadeOut(ExpressiveMotion.fastEffects())
+        else EnterTransition.None togetherWith (slideOutHorizontally(ExpressiveMotion.fastSpatial()) { it / 8 } + fadeOut(ExpressiveMotion.fastEffects()))
+    }, contentKey = { it }, label = "swarm") { id -> if (id != null) SwarmPage(vm, id) }
     // The one polite live region TalkBack reads: a card that arrives, a reply, a card that settles
     Text(vm.said, Modifier.size(1.dp).alpha(0f).semantics { liveRegion = LiveRegionMode.Polite })
     // Above whatever holds the bottom edge without double-applying nav bar insets.

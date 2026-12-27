@@ -713,6 +713,69 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     fun openSession(pid: Long) = openPage("session", pid.toString())
 
+    // ---------- swarms ----------
+
+    /** The swarm whose page is open, by id; null when no swarm page shows. Its row rides the stream's snapshot. */
+    var swarmOpen by mutableStateOf<String?>(null)
+        private set
+
+    fun openSwarm(id: String) {
+        swarmOpen = id
+        presence()
+    }
+
+    fun closeSwarm() {
+        swarmOpen = null
+        presence()
+    }
+
+    /** A post to the swarm's board (swarms.rs post): wakes the @mentioned idle members. */
+    fun swarmPost(id: String, text: String, done: () -> Unit = {}) {
+        launchIo {
+            try {
+                api.post("api/swarms/$id/post", JSONObject().put("text", text))
+            } catch (e: IOException) {
+                snack = errorOf(e)
+            } finally {
+                done()
+            }
+        }
+    }
+
+    /** Pauses a running swarm (swarms.rs pause). The REST API has no resume: the coordinator resumes on the server. */
+    fun swarmPause(id: String) {
+        launchIo {
+            try {
+                api.post("api/swarms/$id/pause")
+            } catch (e: IOException) {
+                snack = errorOf(e)
+            }
+        }
+    }
+
+    /** Stops every running member and marks the swarm stopped (swarms.rs stop). */
+    fun swarmStop(id: String) {
+        launchIo {
+            try {
+                api.post("api/swarms/$id/stop")
+            } catch (e: IOException) {
+                snack = errorOf(e)
+            }
+        }
+    }
+
+    /** Closes the swarm; with removeWorktrees, also drops the members' worktree folders (swarms.rs close). */
+    fun swarmClose(id: String, removeWorktrees: Boolean) {
+        launchIo {
+            try {
+                api.post("api/swarms/$id/close", JSONObject().put("remove_worktrees", removeWorktrees))
+                if (swarmOpen == id) closeSwarm()
+            } catch (e: IOException) {
+                snack = errorOf(e)
+            }
+        }
+    }
+
     /** A shikigami's run so far, for its details: priced on the server when asked, not with every page load. */
     fun loadMetrics(pg: Page) {
         if (pg.kind == "worker") launchIo { pg.metrics = api.get("api/workers/${pg.id}/metrics").optJSONObject("metrics") }

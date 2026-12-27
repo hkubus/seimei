@@ -405,7 +405,7 @@ struct ChatView: View {
         .onChange(of: bottomSignature) { oldSig, newSig in
             guard !items.isEmpty, !model.loadingOlder else { return }
             let isOpenApproval: Bool = {
-                if case .approval(_, _, _, _, _, _, _, let outcome, _, _, _, _, _) = items.last {
+                if case .approval(_, _, _, _, _, _, _, let outcome, _, _, _, _, _, _) = items.last {
                     return outcome == nil
                 }
                 return false
@@ -1319,17 +1319,20 @@ struct ChatRowView: View {
             noteRow(text: text, level: level, count: count)
         case .activity(_, let steps):
             activityRow(steps: steps)
-        case .worker(_, let event, let name, let wid, let text, let wModel, _, let effort, let settled):
-            workerRow(event: event, name: name, wid: wid, text: text, wModel: wModel, effort: effort, settled: settled)
+        case .worker(_, let event, let name, let wid, let text, let wModel, _, let effort, let settled, let swarmId, let swarmTitle):
+            workerRow(event: event, name: name, wid: wid, text: text, wModel: wModel, effort: effort, settled: settled,
+                swarmId: swarmId, swarmTitle: swarmTitle)
+        case .swarm(_, let event, let swarmId, let title, let text, let from, let hop):
+            swarmEventRow(event: event, swarmId: swarmId, title: title, text: text, from: from, hop: hop)
         case .shown(_, let file, let caption, let w, let h, let from, let worker):
             shownRow(file: file, caption: caption, w: w, h: h, from: from, worker: worker)
         case .sent(_, let file, let caption, let ts, let from, let worker):
             sentRow(file: file, caption: caption, ts: ts, from: from, worker: worker)
-        case .approval(_, let aid, let who, let action, let target, let detail, let expires, let outcome, let options, let sub, let subagent, let done, let secret):
+        case .approval(_, let aid, let who, let action, let target, let detail, let expires, let outcome, let options, let sub, let subagent, let done, let secret, let worker):
             approvalRow(
                 aid: aid, who: who, action: action, target: target, detail: detail,
                 expires: expires, outcome: outcome, options: options, sub: sub, subagent: subagent,
-                done: done, secret: secret
+                done: done, secret: secret, worker: worker
             )
         }
     }
@@ -1810,7 +1813,8 @@ struct ChatRowView: View {
     @ViewBuilder
     private func workerRow(
         event: String, name: String, wid: String, text: String,
-        wModel: String, effort: String, settled: String?
+        wModel: String, effort: String, settled: String?,
+        swarmId: String = "", swarmTitle: String = ""
     ) -> some View {
         switch event {
         case "summoned":
@@ -1860,6 +1864,10 @@ struct ChatRowView: View {
 
         case "asking":
             VStack(alignment: .leading, spacing: 10) {
+                // A member of a swarm wears its badge above the question card.
+                if !swarmTitle.isEmpty {
+                    swarmBadge(title: swarmTitle, swarmId: swarmId)
+                }
                 HStack(spacing: 10) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1961,6 +1969,64 @@ struct ChatRowView: View {
         }
     }
 
+    // MARK: - Swarm cards and badges
+
+    /// The `[swarm: title]` badge a member's question or approval card wears when it sits in a swarm.
+    @ViewBuilder
+    private func swarmBadge(title: String, swarmId: String) -> some View {
+        Button {
+            model.openSwarm(swarmId)
+        } label: {
+            Text("[swarm: \(title)]")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(t.text2)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(t.containerHigh, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// A swarm lifecycle or board event in the chat: one line that opens the swarm's page.
+    private func swarmEventRow(event: String, swarmId: String, title: String, text: String, from: String, hop: Int) -> some View {
+        Button {
+            model.openSwarm(swarmId)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "person.3.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(t.primary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Swarm \(title.isEmpty ? swarmId : title) \(swarmEventText(event: event, from: from))")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(t.text)
+                        .lineLimit(1)
+                    if event == "post" && !text.isEmpty {
+                        Text(text)
+                            .font(.system(size: 12))
+                            .foregroundStyle(t.text3)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                if hop > 0 {
+                    Text("hop \(hop)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(t.text3)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(t.text3)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(t.container, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
     private func shownRow(file: String, caption: String, w: Int, h: Int, from: String, worker: String) -> some View {
         let ratio: CGFloat? = (w > 0 && h > 0) ? CGFloat(w) / CGFloat(h) : nil
         return VStack(alignment: .leading, spacing: 5) {
@@ -2017,7 +2083,7 @@ struct ChatRowView: View {
     private func approvalRow(
         aid: String, who: String, action: String, target: String, detail: String,
         expires: Double, outcome: String?, options: [ApprovalOption], sub: String, subagent: Bool,
-        done: ApprovalDone?, secret: SecretRequest?
+        done: ApprovalDone?, secret: SecretRequest?, worker: String = ""
     ) -> some View {
         let settled = outcome != nil
         let busy = model.decidingAids.contains(aid)
@@ -2035,6 +2101,10 @@ struct ChatRowView: View {
         }()
 
         VStack(alignment: .leading, spacing: 10) {
+            // A card of a swarm member wears the swarm's badge, looked up from the worker row.
+            if !worker.isEmpty, let w = model.workers.first(where: { $0.id == worker }), !w.swarmTitle.isEmpty {
+                swarmBadge(title: w.swarmTitle, swarmId: w.swarmId)
+            }
             // Card header
             HStack(alignment: .center, spacing: 12) {
                 ZStack {

@@ -174,13 +174,19 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
     case activity(key: String, steps: [ActivityStep])
     case worker(
         key: String, event: String, name: String, worker: String,
-        text: String, model: String, cwd: String, effort: String, settled: String?
+        text: String, model: String, cwd: String, effort: String, settled: String?,
+        swarmId: String = "", swarmTitle: String = ""
     )
     case approval(
         key: String, aid: String, who: String, action: String, target: String,
         detail: String, expires: Double, outcome: String?,
         options: [ApprovalOption], sub: String, subagent: Bool,
-        done: ApprovalDone?, secret: SecretRequest?
+        done: ApprovalDone?, secret: SecretRequest?,
+        worker: String = ""
+    )
+    case swarm(
+        key: String, event: String, swarm: String, title: String,
+        text: String, from: String, hop: Int
     )
     case shown(key: String, file: String, caption: String, w: Int, h: Int, from: String, worker: String)
     case sent(key: String, file: FileRef, caption: String, t: Double, from: String, worker: String)
@@ -193,8 +199,9 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
              .trig(let k, _),
              .note(let k, _, _, _, _),
              .activity(let k, _),
-             .worker(let k, _, _, _, _, _, _, _, _),
-             .approval(let k, _, _, _, _, _, _, _, _, _, _, _, _),
+             .worker(let k, _, _, _, _, _, _, _, _, _, _),
+             .approval(let k, _, _, _, _, _, _, _, _, _, _, _, _, _),
+             .swarm(let k, _, _, _, _, _, _),
              .shown(let k, _, _, _, _, _, _),
              .sent(let k, _, _, _, _, _):
             return k
@@ -206,13 +213,13 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
         switch self {
         case .msg(_, let role, let text, _, _, _, _, _, _, _, _, _, _, _, _) where role == "assistant":
             return ReplyTo(id: eventId, text: text, lane: lane)
-        case .worker(_, let event, let name, _, let text, _, _, _, _):
+        case .worker(_, let event, let name, _, let text, _, _, _, _, _, _):
             let verbs = ["done": "finished", "failed": "failed", "asking": "asks"]
             guard let verb = verbs[event] else { return nil }
             let first = text.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
             let clean = first.trimmingCharacters(in: CharacterSet(charactersIn: "#>*- \t"))
             return ReplyTo(id: eventId, text: "\(name) \(verb): \(clean)", lane: lane)
-        case .approval(_, _, let who, _, let target, _, _, _, _, _, _, _, _):
+        case .approval(_, _, let who, _, let target, _, _, _, _, _, _, _, _, _):
             return ReplyTo(id: eventId, text: "\(who) wants to \(target)", lane: lane)
         default:
             return nil
@@ -270,6 +277,9 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
     public let contextCap: String
     public let context: Int?
     public let archived: Bool
+    /// The swarm this worker sits in, when the server tagged it (workers/mod.rs row()).
+    public let swarmId: String
+    public let swarmTitle: String
 
     public var isActive: Bool { activeWorkerStates.contains(state) }
 
@@ -309,6 +319,8 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
         self.contextCap = jsonStr(json, "context_cap")
         self.context = jsonContextPercent(json)
         self.archived = (json["archived"] as? Bool) ?? false
+        self.swarmId = jsonStr(json, "swarm_id")
+        self.swarmTitle = jsonStr(json, "swarm_title")
     }
 
     public func preservingContext(from previous: WorkerInfo?) -> WorkerInfo {
@@ -317,7 +329,8 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
             id: id, name: name, state: state, model: model, effort: effort, harness: harness,
             cwd: cwd, project: project, task: task, summary: summary, question: question,
             doing: doing, created: created, updated: updated, tokens: tokens,
-            contextCap: contextCap, context: prevContext, archived: archived
+            contextCap: contextCap, context: prevContext, archived: archived,
+            swarmId: swarmId, swarmTitle: swarmTitle
         )
     }
 
@@ -325,13 +338,15 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
         id: String, name: String, state: String, model: String, effort: String, harness: String,
         cwd: String, project: String, task: String, summary: String, question: String,
         doing: String, created: Double, updated: Double, tokens: Int64,
-        contextCap: String, context: Int?, archived: Bool
+        contextCap: String, context: Int?, archived: Bool,
+        swarmId: String, swarmTitle: String
     ) {
         self.id = id; self.name = name; self.state = state; self.model = model
         self.effort = effort; self.harness = harness; self.cwd = cwd; self.project = project
         self.task = task; self.summary = summary; self.question = question; self.doing = doing
         self.created = created; self.updated = updated; self.tokens = tokens
         self.contextCap = contextCap; self.context = context; self.archived = archived
+        self.swarmId = swarmId; self.swarmTitle = swarmTitle
     }
 }
 
@@ -560,6 +575,9 @@ public struct TaskItem: Identifiable, Equatable, Sendable {
     public let steps: [TaskStep]
     public let doneAt: Double
     public let stale: Int
+    /// The swarm this task belongs to, when the server tagged it (tasks.rs tag_current).
+    public let swarmId: String
+    public let swarmTitle: String
 
     public var isDone: Bool { state == "done" }
     public var isYou: Bool { owner == "you" }
@@ -601,6 +619,8 @@ public struct TaskItem: Identifiable, Equatable, Sendable {
         let idle = since > 0 ? (now - since) : 0
         let parked = src.isEmpty && st != "done" && (st == "paused" || heldProjects.contains(proj))
         self.stale = (parked && idle >= 3 * 86400.0) ? Int(idle / 86400.0) : 0
+        self.swarmId = jsonStr(json, "swarm_id")
+        self.swarmTitle = jsonStr(json, "swarm_title")
     }
 }
 
@@ -1106,10 +1126,11 @@ public final class ChatLog {
 
     func settleAsk(at index: Int, word: String) {
         guard index < items.count,
-              case .worker(let k, let ev, let name, let w, let txt, let m, let cwd, let eff, _) = items[index] else {
+              case .worker(let k, let ev, let name, let w, let txt, let m, let cwd, let eff, _, let sid, let stitle) = items[index] else {
             return
         }
-        items[index] = .worker(key: k, event: ev, name: name, worker: w, text: txt, model: m, cwd: cwd, effort: eff, settled: word)
+        items[index] = .worker(key: k, event: ev, name: name, worker: w, text: txt, model: m, cwd: cwd, effort: eff, settled: word,
+            swarmId: sid, swarmTitle: stitle)
     }
 
     private func foldText(for state: FoldState) -> String {
@@ -1248,10 +1269,10 @@ public final class ChatLog {
             doneAt[aid] = at
             if card?.0 == aid { card = (aid, at) }
             if let idx = approvals[aid],
-               case .approval(let k, let a, let who, let act, let tgt, let det, let exp, _, let opts, let sub, let suba, _, let sec) = items[idx] {
+               case .approval(let k, let a, let who, let act, let tgt, let det, let exp, _, let opts, let sub, let suba, _, let sec, let w) = items[idx] {
                 items[idx] = .approval(
                     key: k, aid: a, who: who, action: act, target: tgt, detail: det, expires: exp,
-                    outcome: done.outcome, options: opts, sub: sub, subagent: suba, done: done, secret: sec
+                    outcome: done.outcome, options: opts, sub: sub, subagent: suba, done: done, secret: sec, worker: w
                 )
             }
             return
@@ -1649,7 +1670,8 @@ public final class ChatLog {
                 put(.worker(
                     key: key, event: event, name: jsonStr(ev, "name"), worker: wid,
                     text: jsonStr(ev, "text"), model: jsonStr(ev, "model"),
-                    cwd: jsonStr(ev, "cwd"), effort: jsonStr(ev, "effort"), settled: nil
+                    cwd: jsonStr(ev, "cwd"), effort: jsonStr(ev, "effort"), settled: nil,
+                    swarmId: jsonStr(ev, "swarm_id"), swarmTitle: jsonStr(ev, "swarm_title")
                 ))
                 lastSaid = "\(jsonStr(ev, "name")) \(ChatLog.endedVerbs[event] ?? event)"
             } else {
@@ -1691,9 +1713,16 @@ public final class ChatLog {
                 target: jsonStr(ev, "target"), detail: jsonStr(ev, "detail"),
                 expires: jsonDouble(ev, "expires"), outcome: done?.outcome,
                 options: opts, sub: jsonStr(ev, "sub"), subagent: (ev["subagent"] as? Bool) ?? false,
-                done: done, secret: sec
+                done: done, secret: sec, worker: jsonStr(ev, "worker")
             ))
             card = (aid, doneAt[aid] ?? 0.0)
+        case "swarm":
+            // A swarm lifecycle or board event (swarm.rs): the card opens the swarm's page.
+            put(.swarm(
+                key: key, event: jsonStr(ev, "event"), swarm: jsonStr(ev, "swarm"),
+                title: jsonStr(ev, "title"), text: jsonStr(ev, "text"),
+                from: jsonStr(ev, "from"), hop: Int(jsonInt64(ev, "hop"))
+            ))
         case "rate_limit":
             put(.note(
                 key: key, text: limitText(ev),
@@ -2169,13 +2198,13 @@ public final class ChatLog {
                 }
             case .note(_, let text, _, _, _):
                 notes[text] = i
-            case .approval(_, let aid, _, _, _, _, _, _, _, _, _, _, _):
+            case .approval(_, let aid, _, _, _, _, _, _, _, _, _, _, _, _):
                 approvals[aid] = i
             case .msg(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
                 if k.hasPrefix("e"), let evId = Int64(k.dropFirst()) {
                     msgAt[evId] = i
                 }
-            case .worker(_, let ev, _, let wid, _, _, _, _, _):
+            case .worker(_, let ev, _, let wid, _, _, _, _, _, _, _):
                 if ev == "asking", let (owner, _) = asks.open[wid], owner === self {
                     asks.open[wid] = (self, i)
                 }
