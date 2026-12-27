@@ -49,6 +49,27 @@ static TASK: LazyLock<Regex> = LazyLock::new(|| {
 /// seimei's own sessions by session id ("shikigami x", "seimei (you)"), so listings can tell them from the user's.
 pub type Own = HashMap<String, String>;
 
+/// The plugin registry of the running pool, set once at wiring: it knows the agent processes seimei
+/// itself spawned, whose held sessions are seimei's own and never the user's.
+static OWN_PLUGINS: LazyLock<Mutex<Option<std::sync::Weak<crate::plugins::Plugins>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// Wire the pool's plugin registry for [`inside_own_agent`].
+pub fn set_own_plugins(plugins: &Arc<crate::plugins::Plugins>) {
+    *OWN_PLUGINS.lock().unwrap() = Some(Arc::downgrade(plugins));
+}
+
+/// Whether pid is one of seimei's own agent processes or runs under one (a shikigami's vibe-acp and
+/// the child sessions it spawns, say). Their sessions stay out of the user's session lists. Without a
+/// wired registry nothing is excluded.
+pub fn inside_own_agent(pid: i64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let plugins = OWN_PLUGINS.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade);
+    plugins.is_some_and(|p| p.owns_process(pid as u32))
+}
+
 /// A running session.
 #[derive(Clone)]
 pub struct Live {

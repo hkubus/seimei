@@ -69,6 +69,14 @@ pub fn held() -> Vec<Held> {
     })
 }
 
+/// Whether a Vibe process runs inside seimei itself: a shikigami's own agent process (vibe-acp among
+/// them) and the child sessions it spawns. Their leases must not surface as the user's sessions.
+/// Sessions the user asked for are spawned detached (their own cgroup leaf or systemd scope), so they
+/// are never registered as seimei's own agent processes.
+fn inside_seimei(pid: i64) -> bool {
+    sessions::inside_own_agent(pid)
+}
+
 fn doc(path: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
@@ -344,9 +352,14 @@ fn row(h: &Held) -> Option<Live> {
     })
 }
 
-/// The user's sessions open in Vibe, newest activity first; seimei's own are left out.
+/// The user's sessions open in Vibe, newest activity first; seimei's own are left out, including the
+/// sessions its own shikigami processes (vibe-acp) hold.
 pub fn live(own: &Own) -> Vec<Live> {
-    let mut out: Vec<Live> = held().iter().filter(|h| !own.contains_key(&h.sid)).filter_map(row).collect();
+    let mut out: Vec<Live> = held()
+        .iter()
+        .filter(|h| !own.contains_key(&h.sid) && !inside_seimei(h.pid))
+        .filter_map(row)
+        .collect();
     out.sort_by(|a, b| b.active.total_cmp(&a.active));
     out
 }
@@ -354,7 +367,7 @@ pub fn live(own: &Own) -> Vec<Live> {
 /// Minimal rows for peer inbox sockets: skips reading the store manifest, chunks and journal.
 fn inbox_rows(own: &Own) -> Vec<Live> {
     let mut out = vec![];
-    for h in held().into_iter().filter(|h| !own.contains_key(&h.sid)) {
+    for h in held().into_iter().filter(|h| !own.contains_key(&h.sid) && !inside_seimei(h.pid)) {
         let meta = doc(&h.dir.join("meta.json")).unwrap_or_default();
         if !meta["parent_session_id"].is_null() {
             continue;
@@ -572,6 +585,7 @@ impl SessionSource for Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn a_session_without_a_first_prompt_is_idle_and_its_window_is_found_up_the_tree() {
@@ -629,6 +643,41 @@ mod tests {
         assert!(is_vibe(&args(&["/usr/local/bin/vibe"])));
         assert!(!is_vibe(&args(&["vim", "notes", "vibe-check.txt"])));
         assert!(!is_vibe(&args(&["/usr/bin/vibes"])));
+    }
+
+    #[test]
+    fn a_vibe_process_inside_seimei_is_not_the_users_session() {
+        // A process no registry knows is the user's own; once a pool registers its agent processes,
+        // they and their children (a vibe-acp shikigami's child sessions) are seimei's own. The registered
+        // root here is a dedicated child process, never the test binary itself, so no other test's
+        // processes are affected; the registration also self-heals once the root exits (start-time check).
+        assert!(!inside_seimei(i64::from(std::process::id())));
+        let state = std::env::temp_dir().join(format!("seimei-vibe-own-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let plugins = Arc::new(crate::plugins::Plugins::load_at(&toml::Table::new(), &state, "seimei", &[]));
+        crate::sessions::set_own_plugins(&plugins);
+        // The "agent": a shell with a child of its own, standing in for vibe-acp and its child session.
+        let mut agent = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let agent_pid = agent.id();
+        // The session's token exists first (own_server mints it), then root records the pid, as
+        // Session::connect does for a real worker.
+        let _ = plugins.own_server("worker", Some("w1"));
+        plugins.root("worker", Some("w1"), Some(agent_pid));
+        assert!(inside_seimei(i64::from(agent_pid)), "a registered agent process is seimei's own");
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(agent.stdout.take().unwrap()), &mut line).unwrap();
+        let grandchild: i64 = line.trim().parse().unwrap();
+        assert!(inside_seimei(grandchild), "a process under it is seimei's own too");
+        // The test binary itself and init stay the user's: no blanket ancestry exclusion.
+        assert!(!inside_seimei(i64::from(std::process::id())));
+        assert!(!inside_seimei(1));
+        agent.kill().ok();
+        agent.wait().ok();
+        std::fs::remove_dir_all(&state).ok();
     }
 
     #[test]

@@ -154,6 +154,7 @@ fn summon(work: &Path, name: &str, task: &str, swarm: Option<String>) -> Summon 
         can_message: vec![],
         max_peer_turns: None,
         swarm,
+        swarm_member: None,
     }
 }
 
@@ -355,5 +356,95 @@ async fn swarm_member_tools_post_read_and_hop_cap() {
     assert!(s.settled_at.is_some());
     assert!(
         rig.events.after(0).iter().any(|e| e["type"] == "swarm" && e["event"] == "done" && e["swarm"] == json!(id))
+    );
+}
+
+/// A swarm member never reaches the user's chat: its tools/list carries the swarm tools and none of
+/// the user-direct ones, its ask goes to the coordinator on the board, show_image is refused, and its
+/// reports raise no chat cards. The roster entry exists before its first turn ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_member_isolation_from_user_chat() {
+    let rig = rig("isolated");
+    let r = swarm(
+        &rig.tools,
+        json!({"action": "create", "title": "demo", "goal": "g", "cwd": rig.work.display().to_string()}),
+    )
+    .await;
+    assert_eq!(r["isError"], false, "{r}");
+    let id = rig.swarms.all()[0].id.clone();
+
+    // Added through the swarm tool, as the dispatcher does it: the roster entry is registered inside
+    // the summon, before the member's session starts.
+    let r = swarm(
+        &rig.tools,
+        json!({"action": "add", "swarm_id": id, "name": "alpha", "task": "!say working", "harness": "acp:fake"}),
+    )
+    .await;
+    assert_eq!(r["isError"], false, "{r}");
+    let s = rig.swarms.get(&id).unwrap();
+    assert_eq!(s.members.len(), 1, "the roster entry exists right after add: {s:?}");
+    let wa = rig.pool.get(&s.members[0].worker_id).unwrap();
+    assert_eq!(s.members[0].name, "alpha");
+
+    // The member's tools/list over the plugin socket, as its agent fetches it: the swarm tools are
+    // there, the user-direct ones are not.
+    let got = call_tool(&wa, "!tools shikigami").await;
+    let names: Vec<String> = got["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(String::from))
+        .collect();
+    assert!(names.iter().any(|n| n == "swarm_post"), "{names:?}");
+    assert!(names.iter().any(|n| n == "swarm_read"), "{names:?}");
+    for gone in ["ask", "show_image", "send_file", "show_artifact"] {
+        assert!(!names.iter().any(|n| n == gone), "{gone} must be withheld: {names:?}");
+    }
+
+    // Even a call the spec no longer lists is refused or redirected, never emitted to the user's chat.
+    let before = rig.events.after(0).len();
+    let got = call_tool(&wa, "!call shikigami ask {\"question\": \"blue or green?\"}").await;
+    let said = got["content"][0]["text"].as_str().unwrap_or("").to_string();
+    assert!(said.contains("coordinator"), "an ask goes to the coordinator: {said}");
+    // The question landed on the swarm board as a @coordinator post, not as an asking card in chat.
+    let s = rig.swarms.get(&id).unwrap();
+    assert!(s.board.iter().any(|p| p.text.contains("blue or green") && p.mentions.contains(&"coordinator".to_string())), "{:?}", s.board);
+    assert!(wa.state() != "asking", "a member never sits in the asking state for the user");
+    let got = call_tool(&wa, "!call shikigami show_image {\"path\": \"/etc/hostname\"}").await;
+    assert_eq!(got["isError"], true, "show_image is refused for a member: {got}");
+    // No user-facing card or file event reached the chat log from any of that.
+    let fresh: Vec<Value> = rig.events.after(0).into_iter().skip(before).map(|e| (*e).clone()).collect();
+    assert!(
+        !fresh.iter().any(|e| e["type"] == "image" || e["type"] == "file" || e["type"] == "artifact"
+            || (e["type"] == "worker" && e["event"].as_str() == Some("asking"))),
+        "no user-facing events: {fresh:?}"
+    );
+
+    // Its prompt tells it plainly: inside a swarm, never talk to the user, only the board.
+    let prompt = wa.prompt();
+    assert!(prompt.contains("never talk to the user directly"), "{prompt}");
+    assert!(prompt.contains("mcp__shikigami__swarm_post"), "{prompt}");
+
+    // A plain shikigami keeps the user-direct tools and raises chat cards as before.
+    let plain = rig.pool.summon(summon(&rig.work, "plain", "!say hi", None)).await.unwrap();
+    let (_, ok) = turn(&plain, "!say again", "done").await;
+    assert!(ok, "{}", plain.state());
+    let got = call_tool(&plain, "!tools shikigami").await;
+    let names: Vec<String> = got["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(String::from))
+        .collect();
+    assert!(names.iter().any(|n| n == "ask"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "swarm_post"), "{names:?}");
+
+    // When the member finishes, no worker card lands in the chat log; the swarm roll-up carries it.
+    let wac = wa.clone();
+    assert!(until(20, || wac.state() == "done").await, "{}", wa.state());
+    assert!(
+        !rig.events.after(0).iter().any(|e| e["type"] == "worker" && e["worker"] == json!(wa.id)),
+        "a member raises no chat cards: {:?}",
+        rig.events.after(0).iter().filter(|e| e["type"] == "worker").collect::<Vec<_>>()
     );
 }

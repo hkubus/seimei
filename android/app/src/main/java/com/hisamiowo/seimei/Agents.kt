@@ -121,9 +121,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-/** Working agents, and how many things wait on the user. */
+/** Working agents, and how many things wait on the user. Swarm members count on their swarm's card. */
 fun agentCounts(vm: Seimei): Pair<Int, Int> {
-    val all = (vm.workers.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) }).filter { !it.archived }
+    val all = (vm.workers.filter { it.swarmId() == null }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) }).filter { !it.archived }
     return all.count { it.state == "work" } to all.count { it.state == "ask" }
 }
 
@@ -144,14 +144,15 @@ fun AgentsTab(vm: Seimei) {
     if (vm.archOpen) return ArchiveList(vm, now)
     var showAll by remember { mutableStateOf(false) }
     val (items, ask, work, idle) = remember(vm.workers, vm.sessions, vm.seen) {
-        val active = (vm.workers.filter { it.str("state") in ACTIVE }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
+        // Swarm members show inside their swarm card, not as standalone rows.
+        val active = (vm.workers.filter { it.str("state") in ACTIVE && it.swarmId() == null }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
             .filter { !it.archived }
         fun by(st: String) = active.filter { it.state == st }.sortedByDescending { it.since }
         listOf(active, by("ask"), by("work"), by("idle"))
     }
     // One given to the user (released) is with their sessions now.
     val done = remember(vm.allWorkers, vm.workers) {
-        (vm.allWorkers ?: vm.workers).filter { it.str("state") !in ACTIVE && !it.optBoolean("archived") && it.str("state") != "released" }
+        (vm.allWorkers ?: vm.workers).filter { it.str("state") !in ACTIVE && !it.optBoolean("archived") && it.str("state") != "released" && it.swarmId() == null }
             .sortedByDescending { it.optDouble("updated") }
             .map(::fromWorker)
     }
@@ -203,7 +204,7 @@ fun AgentsTab(vm: Seimei) {
 // ---------- the archive: hidden from the list, never stopped or deleted ----------
 
 fun archivedAgents(vm: Seimei): List<Agent> =
-    ((vm.allWorkers ?: vm.workers).filter { it.optBoolean("archived") && it.str("state") !in ACTIVE && it.str("state") != "released" }.map(::fromWorker) +
+    ((vm.allWorkers ?: vm.workers).filter { it.optBoolean("archived") && it.str("state") !in ACTIVE && it.str("state") != "released" && it.swarmId() == null }.map(::fromWorker) +
         vm.sessions.filter { it.optBoolean("archived") }.map { fromSession(it, vm.seen) }).sortedByDescending { it.since }
 
 /** The text a search match shows in, and where the match sits: the line, else the task or project around it. */

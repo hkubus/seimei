@@ -619,7 +619,8 @@ fn upper_first(s: &str) -> String {
 }
 
 /// The shikigami MCP server spec for one worker: `message_peer` is listed only when the worker has allowed peers,
-/// and the swarm tools only when it belongs to a swarm.
+/// and the swarm tools only when it belongs to a swarm. A swarm member never gets the user-direct tools
+/// (ask, show_image, send_file, show_artifact): it talks to the coordinator on the swarm board instead.
 pub fn shikigami_spec(has_peers: bool, in_swarm: bool) -> Value {
     let mut spec = SERVER["shikigami"].clone();
     if let Some(tools) = spec["tools"].as_array_mut() {
@@ -628,6 +629,8 @@ pub fn shikigami_spec(has_peers: bool, in_swarm: bool) -> Value {
         }
         if !in_swarm {
             tools.retain(|t| t["name"] != "swarm_post" && t["name"] != "swarm_read");
+        } else {
+            tools.retain(|t| !matches!(t["name"].as_str(), Some("ask" | "show_image" | "send_file" | "show_artifact")));
         }
     }
     spec
@@ -1049,19 +1052,18 @@ impl Tools {
                         can_message: vec![],
                         max_peer_turns: None,
                         swarm: Some(s.id.clone()),
+                        // The roster entry is registered inside summon, before the session starts, so the
+                        // member's first tools/list and prompt already carry the swarm context.
+                        swarm_member: Some(crate::swarm::SwarmMember {
+                            worker_id: String::new(),
+                            name: name.clone(),
+                            role: role.clone(),
+                            workspace: workspace.clone(),
+                            branch: if workspace == "worktree" { branch.clone() } else { String::new() },
+                        }),
                     };
                     match self.pool.summon(summons).await {
                         Ok(w) => {
-                            let member = crate::swarm::SwarmMember {
-                                worker_id: w.id.clone(),
-                                name: w.name(),
-                                role: role.clone(),
-                                workspace: workspace.clone(),
-                                branch: if workspace == "worktree" { branch } else { String::new() },
-                            };
-                            if let Err(e) = swarms.add_member(&s.id, member) {
-                                return text(&format!("Could not add {name}: {e}"), true);
-                            }
                             // The board item the summon filed carries the swarm too.
                             self.board.lock().unwrap().tag_current(&w.id, &s.id, &s.title);
                             added.push(format!("{} ({})", w.name(), w.id));
@@ -1280,6 +1282,7 @@ impl Tools {
             can_message,
             max_peer_turns,
             swarm: opt("swarm_id"),
+            swarm_member: None,
         };
         let w = match self.pool.summon(s).await {
             Ok(w) => w,
@@ -2588,6 +2591,15 @@ mod tests {
             peers_only["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names_po.contains(&"message_peer"), "{names_po:?}");
         assert!(!names_po.contains(&"swarm_post"), "{names_po:?}");
+
+        // A swarm member gets the swarm tools but none of the user-direct ones: it talks to the
+        // coordinator on the board, never to the user in chat.
+        assert!(!names_with.contains(&"ask"), "{names_with:?}");
+        assert!(!names_with.contains(&"show_image"), "{names_with:?}");
+        assert!(!names_with.contains(&"send_file"), "{names_with:?}");
+        assert!(!names_with.contains(&"show_artifact"), "{names_with:?}");
+        assert!(names_with.contains(&"board"), "{names_with:?}");
+        assert!(names_with.contains(&"after_reboot"), "{names_with:?}");
 
         let spec = summon_spec(&[], &[]);
         let props = &spec["inputSchema"]["properties"];

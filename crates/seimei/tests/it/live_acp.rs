@@ -125,6 +125,7 @@ async fn dsh_shikigami_live() {
             can_message: vec![],
             max_peer_turns: None,
             swarm: None,
+            swarm_member: None,
         })
         .await
         .unwrap();

@@ -735,13 +735,16 @@ impl Worker {
     }
 
     /// The swarm context header: its goal, the member's place in the roster and how to talk on the board.
+    /// Reads the worker's record for the swarm id and the roster for the rest, so it holds from the first
+    /// turn even when the roster write lands after the session started.
     fn swarm_header(&self) -> Option<String> {
         let r = self.rec();
         let sid = r.swarm.as_deref()?;
         let pool = self.pool();
         let swarms = pool.swarms.get()?;
         let s = swarms.get(sid)?;
-        let m = s.members.iter().find(|m| m.worker_id == self.id)?;
+        let m = s.members.iter().find(|m| m.worker_id == self.id);
+        let (name, role) = m.map(|m| (m.name.clone(), m.role.clone())).unwrap_or((r.name.clone(), r.role.clone().unwrap_or_default()));
         let mates: Vec<String> = s
             .members
             .iter()
@@ -754,14 +757,17 @@ impl Worker {
         Some(format!(
             "You are \"{}\" in the swarm \"{}\" (id {}). The swarm's goal: {}\n\
              Your role: {}. Teammates: {}.\n\
-             Talk on the swarm board with mcp__shikigami__swarm_post (mention @name, @all or @coordinator to wake \
-             someone; seimei is the coordinator) and read it with mcp__shikigami__swarm_read. Post your findings \
-             and what you need; end your turn when you are done or waiting.\n",
-            m.name,
+             You are inside a swarm: never talk to the user directly. No chat reports, no questions, no files, \
+             images or artifacts for the user; those tools are withheld from you. Communicate only on the swarm \
+             board: post with mcp__shikigami__swarm_post (mention @name, @all or @coordinator to wake someone; \
+             seimei is the coordinator) and read it with mcp__shikigami__swarm_read. Post your findings and what \
+             you need, using @coordinator when you need seimei or the user; end your turn when you are done or \
+             waiting. Permission cards the user approves still reach you.\n",
+            name,
             s.title,
             s.id,
             s.goal,
-            m.role,
+            role,
             if mates.is_empty() { "none yet".into() } else { mates.join(", ") }
         ))
     }
@@ -1160,6 +1166,35 @@ impl Worker {
         }
         if name == "swarm_post" {
             return self.swarm_post(a).await;
+        }
+        // A swarm member never talks to the user directly: no chat cards, files, images or questions.
+        // Its ask goes to the coordinator on the swarm board instead (defense in depth behind the spec gate).
+        if self.rec().swarm.is_some() {
+            match name {
+                "show_image" | "send_file" | "show_artifact" => {
+                    return crate::tools::text(
+                        "swarm members do not send the user files, images or artifacts; post them on the swarm \
+                         board with swarm_post (@coordinator) instead.",
+                        true,
+                    );
+                }
+                "ask" => {
+                    let q = as_text(&a["question"]).trim().to_string();
+                    if q.is_empty() {
+                        return crate::tools::text("ask needs a question.", true);
+                    }
+                    let posted = self.swarm_post(&json!({"text": format!("@coordinator question: {q}")})).await;
+                    if posted["isError"] == true {
+                        return posted;
+                    }
+                    return crate::tools::text(
+                        "Posted to the coordinator on the swarm board. Their answer arrives as your next message; \
+                         end your turn now.",
+                        false,
+                    );
+                }
+                _ => {}
+            }
         }
         let (w, name, a) = (self.clone(), name.to_string(), a.clone());
         tokio::task::spawn_blocking(move || w.call(&name, &a))
@@ -2877,6 +2912,7 @@ impl Handler for Side {
 }
 
 /// What summon gets: every pick, made for this task.
+#[derive(Default)]
 pub struct Summon {
     pub name: String,
     pub task: String,
@@ -2909,6 +2945,9 @@ pub struct Summon {
     pub max_peer_turns: Option<u32>,
     /// The swarm to join (a swarm id from swarms.json); None for a plain shikigami.
     pub swarm: Option<String>,
+    /// The member's roster entry, registered in the swarm before the session starts so its first
+    /// tools/list and system prompt already carry the swarm context; None outside the swarm tool's add.
+    pub swarm_member: Option<crate::swarm::SwarmMember>,
 }
 
 /// Lines for the dispatcher not sent yet: (key, line, urgent, repeats), oldest first.
@@ -3139,6 +3178,8 @@ impl Pool {
                 saving: Mutex::new(()),
             }
         });
+        // The session listings leave out what seimei's own agent processes hold.
+        crate::sessions::set_own_plugins(&pool.plugins);
         // An ACP agent reaches its own tools through the plugin socket or HTTP MCP.
         let me = Arc::downgrade(&pool);
         let _ = pool.plugins.own.set(Box::new(move |id, tool, args| {
@@ -3742,19 +3783,14 @@ impl Pool {
     }
 
     /// A card in the conversation; the dispatcher hears about it now (a stop: at its next turn).
+    /// A swarm member gets no chat card: its progress shows on the swarm board and its roll-up, and the
+    /// coordinator is woken once when every member has ended (swarm_member_state).
     pub fn report(&self, w: &Worker, event: &str, text: &str) {
-        if w.is_thread() {
+        if w.is_thread() || w.rec().swarm.is_some() {
             return;
         }
         let name = w.name();
-        let mut ev = json!({"type": "worker", "worker": w.id, "name": name, "event": event, "text": chars(text, 4000)});
-        if let Some(sid) = w.rec().swarm.as_deref()
-            && let Some(swarms) = self.swarms.get()
-            && let Some(s) = swarms.get(sid)
-        {
-            ev["swarm_id"] = json!(s.id);
-            ev["swarm_title"] = json!(s.title);
-        }
+        let ev = json!({"type": "worker", "worker": w.id, "name": name, "event": event, "text": chars(text, 4000)});
         self.events.add(ev);
         let line = match event {
             "done" => format_end_wakeup("finished", text, w.log.path()),
@@ -3882,6 +3918,7 @@ impl Pool {
             can_message: vec![],
             max_peer_turns: rec.max_peer_turns,
             swarm: rec.swarm.clone(),
+            swarm_member: None,
         };
         let inherited_peers = (!rec.can_message.is_empty() || !rec.peer_turns.is_empty())
             .then(|| (prev.id.clone(), rec.can_message.clone(), rec.peer_turns.clone()));
@@ -4117,6 +4154,26 @@ impl Pool {
             Ok(w) => w,
             Err(e) => return undo(e).await,
         };
+        // A swarm member joins the roster before its session starts, so its first tools/list and system
+        // prompt already carry the swarm tools and header. A late join (the session already started)
+        // marks the tools stale so the next turn reconnects and re-fetches them.
+        if let (Some(mut member), Some(sid)) = (s.swarm_member.clone(), s.swarm.clone())
+            && let Some(swarms) = self.swarms.get()
+        {
+            member.worker_id = w.id.clone();
+            if member.name.is_empty() {
+                member.name = w.name();
+            }
+            let started = w.rec().started;
+            if let Err(e) = swarms.add_member(&sid, member) {
+                self.workers.lock().unwrap().retain(|x| x.id != w.id);
+                let _ = std::fs::remove_file(self.dir.join(format!("{}.jsonl", w.id)));
+                return undo(e).await;
+            }
+            if started {
+                w.tools_stale.store(true, Ordering::SeqCst);
+            }
+        }
         // Record symmetric reverse links (or rewire them on rotate) under peer_lock before spawning.
         let (touched_peers, newly_linked_peers) = {
             let _guard = self.peer_lock.lock().unwrap();
@@ -4199,6 +4256,7 @@ impl Pool {
                 self.changed_workers();
             }
             // Its card is in the chat already: it shows as failed, not as starting for good.
+            // A swarm member gets no chat card; the swarm tool's add reports the failure to the coordinator.
             self.plugins.forget(&w.name(), Some(&w.id));
             w.set("failed", |r| {
                 r.summary = first_line(&e, 160);
@@ -4206,16 +4264,21 @@ impl Pool {
                     r.worktree = None;
                 }
             });
-            self.events.add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
-                "text": chars(&e, 4000)}));
+            if w.rec().swarm.is_none() {
+                self.events.add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
+                    "text": chars(&e, 4000)}));
+            }
             return Err(e);
         }
         Ok(w)
     }
 
-    /// Its card in the conversation: how it starts out.
+    /// Its card in the conversation: how it starts out. A swarm member gets none: the swarm's row shows it.
     fn summoned(&self, w: &Worker, text: &str) {
         let r = w.rec();
+        if r.swarm.is_some() {
+            return;
+        }
         self.events.add(json!({"type": "worker", "worker": w.id, "name": r.name, "event": "summoned", "text": text,
             "cwd": r.cwd, "model": r.model, "effort": r.effort, "context_cap": r.context_cap,
             "subagents": r.subagents}));
@@ -5394,6 +5457,7 @@ mod tests {
                 can_message: vec!["wb".into()],
                 max_peer_turns: None,
                 swarm: None,
+                swarm_member: None,
             })
             .await
             .err()

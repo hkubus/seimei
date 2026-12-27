@@ -362,7 +362,7 @@ function rowMenu(x) {
 }
 
 function archived() {
-  return [...(all || S.workers).filter((w) => w.archived && !ACTIVE.has(w.state) && w.state !== 'released').map(fromWorker),
+  return [...(all || S.workers).filter((w) => w.archived && !ACTIVE.has(w.state) && w.state !== 'released' && !w.swarm_id).map(fromWorker),
     ...S.sessions.filter((s) => s.archived).map(fromSession)].sort((a, b) => b.since - a.since);
 }
 

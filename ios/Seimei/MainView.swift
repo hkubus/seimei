@@ -601,7 +601,8 @@ struct DrawerSheet: View {
     }
 
     private var recentAgents: [RecentAgent] {
-        let ws = model.workers.filter { !$0.archived && $0.state != "released" }.map(RecentAgent.worker)
+        // Swarm members show inside their swarm card, not as standalone rows.
+        let ws = model.workers.filter { !$0.archived && $0.state != "released" && $0.swarmId.isEmpty }.map(RecentAgent.worker)
         let ss = model.sessions.filter { !$0.archived }.map(RecentAgent.session)
         return Array((ws + ss).sorted {
             if $0.rank != $1.rank { return $0.rank < $1.rank }

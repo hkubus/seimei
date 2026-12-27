@@ -507,6 +507,14 @@ impl Plugins {
         self.tokens.lock().unwrap().keys().cloned().collect()
     }
 
+    /// Whether pid runs as one of seimei's own agent processes or under one: the dispatcher's, a
+    /// shikigami's or a side thread's, each registered by `root` when its session connected. The
+    /// sessions those processes hold (a vibe-acp worker's child sessions among them) are seimei's
+    /// own, not the user's.
+    pub fn owns_process(&self, pid: u32) -> bool {
+        self.tokens.lock().unwrap().values().any(|g| g.root.as_ref().is_some_and(|r| r.holds(pid)))
+    }
+
     #[cfg(test)]
     pub(crate) fn root_holds(&self, who: &str, worker: Option<&str>, pid: u32) -> bool {
         self.tokens

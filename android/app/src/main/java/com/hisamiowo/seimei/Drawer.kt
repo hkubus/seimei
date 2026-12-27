@@ -105,9 +105,9 @@ private const val RECENT_WATCHES = 3
 fun drawerNewsCount(vm: Seimei): Int =
     vm.threads.sumOf { maxOf(0, it.optInt("unread")) } + agentCounts(vm).second + if (!vm.chatInView) vm.unread else 0
 
-/** The agents the user last heard from: what asks and works first, then the newest. */
+/** The agents the user last heard from: what asks and works first, then the newest. Swarm members sit on their swarm's card. */
 private fun recentAgents(vm: Seimei): List<Agent> {
-    val items = (vm.workers.filter { it.str("state") != "released" }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
+    val items = (vm.workers.filter { it.str("state") != "released" && it.swarmId() == null }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
         .filter { !it.archived }
     val rank = mapOf("ask" to 0, "work" to 1)
     return items.sortedWith(compareBy<Agent> { rank[it.state] ?: 2 }.thenByDescending { it.since }).take(RECENT_AGENTS)

@@ -1318,9 +1318,14 @@ fn row(h: &Held) -> Option<Live> {
     Some(live_row(&h.sid, name, st, cached.last_t.unwrap_or(active), active, cwd, rec))
 }
 
-/// The user's sessions open in Antigravity CLI, newest activity first; seimei's own are left out.
+/// The user's sessions open in Antigravity CLI, newest activity first; seimei's own are left out,
+/// including the sessions its own shikigami processes hold (registered agent processes and theirs).
 pub fn live(own: &Own) -> Vec<Live> {
-    let mut out: Vec<Live> = held().iter().filter(|h| !own.contains_key(&h.sid)).filter_map(row).collect();
+    let mut out: Vec<Live> = held()
+        .iter()
+        .filter(|h| !own.contains_key(&h.sid) && !sessions::inside_own_agent(h.pid))
+        .filter_map(row)
+        .collect();
     out.sort_by(|a, b| b.active.total_cmp(&a.active));
     out
 }
@@ -1329,7 +1334,7 @@ pub fn live(own: &Own) -> Vec<Live> {
 fn inbox_rows(own: &Own) -> Vec<Live> {
     held()
         .into_iter()
-        .filter(|h| !own.contains_key(&h.sid))
+        .filter(|h| !own.contains_key(&h.sid) && !sessions::inside_own_agent(h.pid))
         .map(|h| {
             let scr = crate::terminal::screen_of(h.pid);
             let rec = json!({"agy": {"holder": h.pid, "screen": scr, "inbox": sessions::inbox_path(KIND, &h.sid)}});

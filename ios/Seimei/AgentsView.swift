@@ -91,21 +91,22 @@ struct AgentsView: View {
     }
 
     private var activeItems: [AgentListItem] {
-        let ws = model.workers.filter { $0.isActive && !$0.archived }.map(AgentListItem.worker)
+        // Swarm members show inside their swarm card, not as standalone rows.
+        let ws = model.workers.filter { $0.isActive && !$0.archived && $0.swarmId.isEmpty }.map(AgentListItem.worker)
         let ss = model.sessions.filter { !$0.archived }.map(AgentListItem.session)
         return ws + ss
     }
 
     private var finished: [AgentListItem] {
         allWorkersList
-            .filter { !$0.isActive && !$0.archived && $0.state != "released" }
+            .filter { !$0.isActive && !$0.archived && $0.state != "released" && $0.swarmId.isEmpty }
             .sorted { $0.updated > $1.updated }
             .map(AgentListItem.worker)
     }
 
     private var archivedItems: [AgentListItem] {
         let ws = allWorkersList
-            .filter { $0.archived && !$0.isActive && $0.state != "released" }
+            .filter { $0.archived && !$0.isActive && $0.state != "released" && $0.swarmId.isEmpty }
             .map(AgentListItem.worker)
         let ss = model.sessions.filter(\.archived).map(AgentListItem.session)
         return (ws + ss).sorted { $0.updated > $1.updated }

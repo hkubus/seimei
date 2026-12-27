@@ -96,6 +96,7 @@ async fn codex_shikigami() {
         can_message: vec![],
         max_peer_turns: None,
         swarm: None,
+        swarm_member: None,
     };
 
     // 1. Its task is its first turn, with the prompt; the thread id goes on the record.
