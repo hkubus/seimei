@@ -14,7 +14,7 @@ When a task needs real work, it spawns background worker sessions (`shikigami`) 
 You do not have to leave your terminal behind.
 seimei watches the agent sessions you already have open on the machine so you can read their output, send messages into them, adopt a session into the board, or hand a worker back to a terminal window.
 
-Quick tangents can branch off into read-only side threads so they stay out of your main context until you want a summary pulled back.
+Parallel conversations can branch off into side threads with the same tools and permissions as the main chat, keeping separate contexts until you want a summary pulled back.
 
 Everything runs locally as your Linux user, using the agent CLIs and logins you already have installed.
 

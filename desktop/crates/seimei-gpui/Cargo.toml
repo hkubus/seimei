@@ -1,0 +1,42 @@
+[package]
+name = "seimei-gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "seimei-gpui"
+path = "src/main.rs"
+
+[dependencies]
+arboard.workspace = true
+auto-launch = "0.6"
+base64.workspace = true
+cpal = "0.18"
+futures-util.workspace = true
+global-hotkey = "0.8"
+gpui = { package = "gpui-ce", version = "0.3.0" }
+gpui_platform = { package = "gpui_ce_platform", version = "0.3.0" }
+image.workspace = true
+mimalloc = { version = "0.1", default-features = false }
+notify-rust = "4"
+resvg = "0.48"
+seimei-client.workspace = true
+seimei-host.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symphonia = { version = "0.6", features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+tiny-skia = "0.12"
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tray-icon = "0.27"
+url.workspace = true
+usvg = "0.48"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+glib = "0.22"
+gtk = "0.19"
+
+[dev-dependencies]
+gpui = { package = "gpui-ce", version = "0.3.0", features = ["test-support"] }

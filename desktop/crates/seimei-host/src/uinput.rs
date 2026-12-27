@@ -61,8 +61,12 @@ struct Devices {
 }
 
 /// Persistent virtual devices so the compositor only registers them once per run.
-static DEVICES: LazyLock<Mutex<Devices>> =
-    LazyLock::new(|| Mutex::new(Devices { pointer: Device::new(true), keyboard: Device::new(false) }));
+static DEVICES: LazyLock<Mutex<Devices>> = LazyLock::new(|| {
+    Mutex::new(Devices {
+        pointer: Device { file: None, pointer: true },
+        keyboard: Device { file: None, pointer: false },
+    })
+});
 
 struct Device {
     file: Option<File>,
@@ -87,10 +91,6 @@ fn open_error(e: std::io::Error) -> String {
 }
 
 impl Device {
-    fn new(pointer: bool) -> Device {
-        Device { file: None, pointer }
-    }
-
     fn open(&mut self) -> Result<(), String> {
         let f = std::fs::OpenOptions::new()
             .write(true)
@@ -142,19 +142,27 @@ impl Device {
         if self.file.is_none() {
             self.open()?;
         }
-        let mut data = Vec::with_capacity((events.len() + 1) * 24);
-        for &(t, c, v) in events.iter().chain([(EV_SYN, 0, 0)].iter()) {
-            // struct input_event: zero timeval (kernel stamps it), type, code, value.
-            data.extend([0u8; 16]);
-            data.extend(t.to_ne_bytes());
-            data.extend(c.to_ne_bytes());
-            data.extend(v.to_ne_bytes());
+        let total_bytes = (events.len() + 1) * 24;
+        // Avoid heap allocation for the common 1-3 event bursts.
+        let mut stack_buf = [0u8; 96];
+        let mut heap_buf = Vec::new();
+        let slice = if total_bytes <= stack_buf.len() {
+            &mut stack_buf[..total_bytes]
+        } else {
+            heap_buf.resize(total_bytes, 0);
+            heap_buf.as_mut_slice()
+        };
+        for (i, &(t, c, v)) in events.iter().chain([(EV_SYN, 0, 0)].iter()).enumerate() {
+            let off = i * 24;
+            slice[off + 16..off + 18].copy_from_slice(&t.to_ne_bytes());
+            slice[off + 18..off + 20].copy_from_slice(&c.to_ne_bytes());
+            slice[off + 20..off + 24].copy_from_slice(&v.to_ne_bytes());
         }
-        self.file.as_mut().unwrap().write_all(&data).map_err(|e| format!("Input failed: uinput: {e}"))
+        self.file.as_mut().unwrap().write_all(slice).map_err(|e| format!("Input failed: uinput: {e}"))
     }
 
     fn move_to(&mut self, fx: f64, fy: f64) -> Result<(), String> {
-        let at = |f: f64| (f.clamp(0.0, 1.0) * RANGE).round_ties_even() as i32;
+        let at = |f: f64| (f * RANGE).round_ties_even() as i32;
         self.emit(&[(EV_ABS, ABS_X, at(fx)), (EV_ABS, ABS_Y, at(fy))])
     }
 }

@@ -35,6 +35,23 @@ pub fn normalize_brand(raw: Option<&str>) -> String {
     if trimmed.is_empty() { DEFAULT_BRAND.into() } else { trimmed }
 }
 
+/// Human-readable name for this computer when pairing without an explicit label.
+pub fn host_name() -> String {
+    #[cfg(target_os = "macos")]
+    let name = std::process::Command::new("scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").ok();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let name = fs::read_to_string("/proc/sys/kernel/hostname").ok();
+    name.map(|n| n.trim().chars().take(60).collect::<String>())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "computer".into())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pairing {
     pub server: String,
@@ -109,8 +126,12 @@ pub fn sign(key: &SigningKey, nonce: &str) -> String {
     URL_SAFE_NO_PAD.encode(sig.as_bytes())
 }
 
+pub fn load_pairing(dir: &Path) -> Option<Pairing> {
+    serde_json::from_slice(&fs::read(dir.join(PAIRING)).ok()?).ok()
+}
+
 pub fn load(dir: &Path) -> Option<(Pairing, SigningKey)> {
-    let pairing = serde_json::from_slice(&fs::read(dir.join(PAIRING)).ok()?).ok()?;
+    let pairing = load_pairing(dir)?;
     let key = SigningKey::from_pkcs8_pem(&fs::read_to_string(dir.join(KEY)).ok()?).ok()?;
     Some((pairing, key))
 }
@@ -187,10 +208,11 @@ impl Server {
         let res = req.send().await.map_err(|e| Error::Network(chain(&e.without_url())))?;
         let code = res.status().as_u16();
         let text = res.text().await.unwrap_or_default();
+        let parsed = serde_json::from_str::<Value>(&text).ok();
         if (200..300).contains(&code) {
-            return Ok(serde_json::from_str(&text).unwrap_or(Value::Null));
+            return Ok(parsed.unwrap_or(Value::Null));
         }
-        let error = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"].as_str().map(String::from));
+        let error = parsed.and_then(|v| v["error"].as_str().map(String::from));
         Err(Error::Status(code, error.unwrap_or_else(|| text.trim().chars().take(200).collect())))
     }
 
@@ -284,9 +306,11 @@ impl Session {
     /// A POST with the bearer; a refused token gets one more login.
     pub async fn post(&self, path: &str, body: Value) -> Result<Value, Error> {
         let mut last = Error::Status(401, String::new());
-        for _ in 0..2 {
+        let mut body = Some(body);
+        for attempt in 0..2 {
             let token = self.token().await?;
-            match self.server.send(path, Some(&token), Some(body.clone())).await {
+            let payload = if attempt == 0 { body.clone() } else { body.take() };
+            match self.server.send(path, Some(&token), payload).await {
                 Err(Error::Status(401, text)) => {
                     self.refused(&token).await;
                     last = Error::Status(401, text);
@@ -304,7 +328,14 @@ pub async fn connect(url: &str, auth: &str) -> Result<Socket, Error> {
     let value = HeaderValue::from_str(auth).map_err(|e| Error::Network(e.to_string()))?;
     req.headers_mut().insert("authorization", value);
     req.headers_mut().insert("user-agent", HeaderValue::from_static(AGENT));
-    let open = tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async(req)).await;
+    let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    cfg.max_message_size = Some(4 << 20);
+    cfg.max_frame_size = Some(1 << 20);
+    let open = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio_tungstenite::connect_async_with_config(req, Some(cfg), false),
+    )
+    .await;
     match open {
         Err(_) => Err(Error::Network("timed out".into())),
         Ok(Ok((ws, _))) => Ok(ws),
@@ -370,7 +401,7 @@ mod tests {
     /// tests/cases/device-login.json holds a login the server must accept: this app must make exactly that signature.
     #[test]
     fn shared_vector() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/cases/device-login.json");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/cases/device-login.json");
         let case = serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()["login"].clone();
         let key = SigningKey::from_pkcs8_pem(case["pem"].as_str().unwrap()).unwrap();
         assert_eq!(public_key(&key), case["public_key"].as_str().unwrap());
@@ -393,7 +424,8 @@ mod tests {
         assert_eq!(back, pairing);
         assert_eq!(public_key(&back_key), public_key(&key));
         // Older seimei.json files without a brand field still deserialize cleanly.
-        let legacy: Pairing = serde_json::from_str(r#"{"server":"https://h.example","device":"d1","name":"desk"}"#).unwrap();
+        let legacy: Pairing =
+            serde_json::from_str(r#"{"server":"https://h.example","device":"d1","name":"desk"}"#).unwrap();
         assert_eq!(legacy.brand, None);
         assert_eq!(normalize_brand(legacy.brand.as_deref()), "meimei");
         assert_eq!(normalize_brand(Some("  kuro \n")), "kuro");
@@ -415,5 +447,13 @@ mod tests {
         );
         assert_eq!(Error::Status(500, String::new()).to_string(), "The server answered HTTP 500.");
         assert_eq!(Error::Unpaired.to_string(), "This computer was unpaired.");
+    }
+
+    #[test]
+    fn host_name_is_clean() {
+        let name = host_name();
+        assert!(!name.is_empty());
+        assert_eq!(name, name.trim());
+        assert!(name.chars().count() <= 60);
     }
 }

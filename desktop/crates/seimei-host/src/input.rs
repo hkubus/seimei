@@ -10,17 +10,14 @@ use crate::link::STOPPED;
 
 #[cfg(target_os = "linux")]
 fn use_uinput() -> bool {
-    crate::screen::wayland() || crate::screen::niri()
+    static USE_UINPUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USE_UINPUT.get_or_init(|| crate::screen::wayland() || crate::screen::niri())
 }
 
 fn hint(e: impl Display) -> String {
     if cfg!(target_os = "macos") {
         format!(
             "Input failed: {e}. Allow meimei in System Settings > Privacy & Security > Accessibility, then open it again."
-        )
-    } else if crate::screen::wayland() {
-        format!(
-            "Input failed: {e}. On Wayland, input depends on the compositor: it reaches only apps that run on XWayland."
         )
     } else if cfg!(windows) {
         format!("Input failed: {e}. Input does not reach windows of programs that run as administrator.")

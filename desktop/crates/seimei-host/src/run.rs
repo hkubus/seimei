@@ -69,7 +69,7 @@ pub fn run(args: &Value, live: &dyn Fn() -> bool) -> Result<Value, String> {
 fn drain(mut from: impl Read + Send + 'static, done: mpsc::Sender<()>) -> Arc<Mutex<Vec<u8>>> {
     let out = Arc::new(Mutex::new(vec![]));
     let into = out.clone();
-    thread::spawn(move || {
+    let _ = thread::Builder::new().stack_size(64 * 1024).spawn(move || {
         let mut buf = [0u8; 8192];
         while let Ok(n @ 1..) = from.read(&mut buf) {
             let mut d = into.lock().unwrap();
@@ -136,7 +136,7 @@ pub fn exec(
             kill(&mut child);
             break child.wait().map_err(|e| e.to_string())?;
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(150));
     };
     // Something the command left running may hold the pipes open: take what came within 2 s.
     let grace = Instant::now() + Duration::from_secs(2);
@@ -160,9 +160,14 @@ pub fn open(url: &str) -> Result<(), String> {
     } else {
         Command::new("xdg-open")
     };
-    let open = c.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-    let mut child = open.map_err(|e| format!("The browser didn't open: {e}"))?;
-    thread::spawn(move || child.wait());
+    let mut child = c
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("The browser didn't open: {e}"))?;
+    let _ = thread::Builder::new().stack_size(64 * 1024).spawn(move || child.wait());
     Ok(())
 }
 

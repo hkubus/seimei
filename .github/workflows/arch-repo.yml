@@ -1,4 +1,4 @@
-# Builds the meimei-desktop Tauri app as an Arch Linux package and publishes a pacman repository on the gh-pages branch.
+# Builds the meimei-desktop GPUI app as an Arch Linux package and publishes a pacman repository on the gh-pages branch.
 name: arch-repo
 
 on:
@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - "desktop/**"
+      - "web/themes/**"
       - "contrib/arch/**"
       - ".github/workflows/arch-repo.yml"
     tags:
@@ -32,7 +33,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             git rust pkgconf clang \
-            dbus gtk3 libayatana-appindicator libxcb mesa pipewire wayland webkit2gtk-4.1 xdotool
+            dbus fontconfig libxcb libxkbcommon libxkbcommon-x11 mesa pipewire vulkan-icd-loader wayland xdotool
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,7 +44,7 @@ jobs:
         id: ver
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          base=$(grep -m1 '^version = ' desktop/src-tauri/Cargo.toml | cut -d'"' -f2)
+          base=$(grep -m1 '^version = ' desktop/Cargo.toml | cut -d'"' -f2)
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             pkgver="${GITHUB_REF_NAME#v}"
           else
@@ -58,8 +59,9 @@ jobs:
           PKGVER: ${{ steps.ver.outputs.pkgver }}
         run: |
           useradd -m builder
-          mkdir -p /tmp/build/repo/contrib /tmp/out
+          mkdir -p /tmp/build/repo/contrib /tmp/build/repo/web /tmp/out
           cp -a desktop /tmp/build/repo/desktop
+          cp -a web/themes /tmp/build/repo/web/themes
           cp -a contrib/arch /tmp/build/repo/contrib/arch
           cp -a LICENSE /tmp/build/repo/LICENSE
           cp contrib/arch/PKGBUILD /tmp/build/PKGBUILD

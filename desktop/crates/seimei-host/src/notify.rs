@@ -4,29 +4,40 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::json;
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::Desktop;
+use crate::Host;
 use crate::device::{self, Error, Session, Socket};
+
+#[derive(Deserialize)]
+struct PushFrame<'a> {
+    #[serde(default)]
+    cancel: Option<&'a str>,
+    #[serde(default)]
+    title: Option<&'a str>,
+    #[serde(default)]
+    body: Option<&'a str>,
+}
 
 /// The title and body of a push, or None for one that only takes another back or has nothing to show.
 pub fn note(frame: &str, brand: &str) -> Option<(String, String)> {
-    let v: Value = serde_json::from_str(frame).ok()?;
-    let field = |k: &str| v[k].as_str().unwrap_or_default().trim().to_string();
-    if field("cancel") == "1" {
+    let f: PushFrame<'_> = serde_json::from_str(frame).ok()?;
+    if f.cancel.is_some_and(|s| s.trim() == "1") {
         return None;
     }
-    let (title, body) = (field("title"), field("body"));
+    let title = f.title.unwrap_or_default().trim();
+    let body = f.body.unwrap_or_default().trim();
     if title.is_empty() && body.is_empty() {
         return None;
     }
-    Some((if title.is_empty() { brand.into() } else { title }, body))
+    Some((if title.is_empty() { brand.into() } else { title.into() }, body.into()))
 }
 
 /// Keeps the push socket open while the pairing lasts. The server holds pushes while the page is open in the window.
-pub async fn listen(desk: Arc<Desktop>, session: Arc<Session>) {
+pub async fn listen<H: Host>(desk: Arc<H>, session: Arc<Session>) {
     let url = device::ws_url(&session.server.base, "api/push/ws");
     let mut secret: Option<String> = None;
     let mut wait = 1;
@@ -42,7 +53,7 @@ pub async fn listen(desk: Arc<Desktop>, session: Arc<Session>) {
             match device::connect(&url, &format!("Push {} {s}", session.pairing.device)).await {
                 Ok(ws) => {
                     wait = 1;
-                    read(&desk, ws).await;
+                    read(desk.as_ref(), ws).await;
                 }
                 Err(Error::Status(401, _)) => secret = None,
                 Err(e) => eprintln!("seimei: push socket: {e}"),
@@ -54,7 +65,7 @@ pub async fn listen(desk: Arc<Desktop>, session: Arc<Session>) {
 }
 
 /// The server pings every 45 s, so two minutes of silence means the socket is dead.
-async fn read(desk: &Desktop, mut ws: Socket) {
+async fn read<H: Host>(desk: &H, mut ws: Socket) {
     loop {
         match timeout(Duration::from_secs(120), ws.next()).await {
             Ok(Some(Ok(Message::Text(t)))) => {

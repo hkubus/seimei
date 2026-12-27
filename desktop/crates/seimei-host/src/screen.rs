@@ -3,7 +3,6 @@
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::io::Cursor;
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
@@ -22,7 +21,7 @@ use base64::engine::general_purpose::STANDARD;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::{self, FilterType};
-use image::{ExtendedColorType, ImageEncoder, RgbaImage};
+use image::{ExtendedColorType, ImageBuffer, ImageEncoder, RgbImage, RgbaImage};
 use serde_json::{Value, json};
 use xcap::{Monitor, Window};
 
@@ -214,7 +213,7 @@ pub fn pick(screens: &[Screen], id: Option<i64>) -> Result<&Screen, String> {
 
 /// The screens for the about op.
 pub fn about() -> Value {
-    let Ok(screens) = self::screens() else { return json!([]) };
+    let Ok(screens) = screens() else { return json!([]) };
     let mut out = vec![];
     for s in &screens {
         let (width, height) = s.shot_size();
@@ -223,8 +222,17 @@ pub fn about() -> Value {
     json!(out)
 }
 
-fn jpeg(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
-    let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+fn rgba_to_rgb(img: &RgbaImage) -> RgbImage {
+    let (w, h) = img.dimensions();
+    let raw = img.as_raw();
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in raw.chunks_exact(4) {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    ImageBuffer::from_raw(w, h, rgb).expect("rgb dimensions match")
+}
+
+fn jpeg_rgb(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
     let mut out = vec![];
     JpegEncoder::new_with_quality(&mut out, quality)
         .encode(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
@@ -232,23 +240,31 @@ fn jpeg(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn jpeg(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
+    jpeg_rgb(&rgba_to_rgb(img), quality)
+}
+
 fn png(img: &RgbaImage) -> Result<Vec<u8>, String> {
-    let mut out = Cursor::new(vec![]);
+    let mut out = vec![];
     PngEncoder::new(&mut out)
         .write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)
         .map_err(|e| e.to_string())?;
-    Ok(out.into_inner())
+    Ok(out)
 }
 
 /// PNG when it is small enough, else the first JPEG quality that is.
 fn compact(img: &RgbaImage, qualities: &[u8]) -> Result<(Vec<u8>, &'static str), String> {
-    let data = png(img)?;
-    if data.len() <= SMALL {
-        return Ok((data, "image/png"));
+    // Skip full PNG compression when raw RGB is far above the PNG size cap.
+    if (img.width() as usize) * (img.height() as usize) * 3 <= SMALL * 2 {
+        let data = png(img)?;
+        if data.len() <= SMALL {
+            return Ok((data, "image/png"));
+        }
     }
+    let rgb = rgba_to_rgb(img);
     let mut data = vec![];
     for &q in qualities {
-        data = jpeg(img, q)?;
+        data = jpeg_rgb(&rgb, q)?;
         if data.len() <= SMALL {
             break;
         }
@@ -297,8 +313,7 @@ pub fn shot(args: &Value) -> Result<Value, String> {
         let (data, mime) = compact(&part, &[90, 75])?;
         return Ok(result(&data, mime, (w, h), screen.id));
     }
-    let img =
-        if raw.dimensions() == full { raw } else { imageops::resize(&raw, full.0, full.1, FilterType::CatmullRom) };
+    let img = if raw.dimensions() == full { raw } else { imageops::resize(&raw, full.0, full.1, FilterType::Triangle) };
     Ok(result(&jpeg(&img, 80)?, "image/jpeg", full, screen.id))
 }
 
@@ -386,10 +401,15 @@ fn niri_wayland_display(sock: &Path) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn niri_sock() -> Result<PathBuf, String> {
+    niri_socket().ok_or_else(|| "niri socket is not listening".into())
+}
+
+#[cfg(target_os = "linux")]
 fn niri_env() -> Result<Vec<(String, String)>, String> {
-    let sock = niri_socket().ok_or("niri socket is not listening")?;
+    let sock = niri_sock()?;
     let mut env = vec![("NIRI_SOCKET".to_string(), sock.display().to_string())];
-    if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+    if !wayland()
         && let Some(wl) = niri_wayland_display(&sock)
     {
         env.push(("WAYLAND_DISPLAY".into(), wl));
@@ -399,22 +419,19 @@ fn niri_env() -> Result<Vec<(String, String)>, String> {
 
 #[cfg(target_os = "linux")]
 fn niri_ipc(request: &str) -> Result<Value, String> {
-    let sock = niri_socket().ok_or("niri socket is not listening")?;
+    let sock = niri_sock()?;
     let mut s = UnixStream::connect(sock).map_err(|e| format!("niri IPC: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(5))).ok();
     s.set_write_timeout(Some(Duration::from_secs(5))).ok();
     s.write_all(format!("{}\n", json!(request)).as_bytes()).map_err(|e| format!("niri IPC: {e}"))?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).map_err(|e| format!("niri IPC: {e}"))?;
-    let reply: Value = serde_json::from_str(&line).map_err(|e| format!("niri IPC: {e}"))?;
+    let mut reply: Value = serde_json::from_str(&line).map_err(|e| format!("niri IPC: {e}"))?;
     if let Some(e) = reply.get("Err") {
         return Err(e.as_str().map(String::from).unwrap_or_else(|| e.to_string()));
     }
-    let ok = reply["Ok"].clone();
-    Ok(match ok.get(request) {
-        Some(v) if ok.is_object() => v.clone(),
-        _ => ok,
-    })
+    let mut ok = reply["Ok"].take();
+    Ok(if ok.is_object() && ok.get(request).is_some() { ok[request].take() } else { ok })
 }
 
 #[cfg(target_os = "linux")]
@@ -539,8 +556,7 @@ fn niri_shot_file(args: &[&str], env: &[(String, String)]) -> Result<RgbaImage, 
         niri_action(&argv, env)?;
         for _ in 0..60 {
             if path.metadata().is_ok_and(|m| m.len() > 0) && png_complete(&path) {
-                let bytes = std::fs::read(&path).map_err(|e| format!("read screenshot: {e}"))?;
-                return image::load_from_memory(&bytes).map(|img| img.to_rgba8()).map_err(|e| e.to_string());
+                return image::open(&path).map(|img| img.to_rgba8()).map_err(|e| format!("read screenshot: {e}"));
             }
             std::thread::sleep(Duration::from_millis(50));
         }

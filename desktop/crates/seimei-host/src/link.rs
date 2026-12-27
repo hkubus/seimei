@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tauri::AppHandle;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, interval, sleep, sleep_until};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::Host;
 use crate::device::{self, Error, Session, Socket};
-use crate::{Desktop, input, run, screen};
+use crate::{input, run, screen};
 
 /// The ops that act on the computer: the stop key blocks them.
 pub const INPUT: [&str; 8] = ["click", "drag", "scroll", "type", "keys", "clipboard_write", "open_url", "run"];
@@ -95,17 +95,14 @@ pub enum Frame {
 }
 
 pub fn parse(text: &str) -> Frame {
-    let Ok(v) = serde_json::from_str::<Value>(text) else { return Frame::Other };
+    let Ok(mut v) = serde_json::from_str::<Value>(text) else { return Frame::Other };
     if v["event"] == "halt" {
         return Frame::Halt;
     }
-    match (v["id"].as_u64(), v["op"].as_str()) {
-        (Some(id), Some(op)) => {
-            let args = if v["args"].is_object() { v["args"].clone() } else { json!({}) };
-            Frame::Call { id, op: op.into(), args }
-        }
-        _ => Frame::Other,
-    }
+    let Some(id) = v["id"].as_u64() else { return Frame::Other };
+    let Some(op) = v["op"].as_str().map(String::from) else { return Frame::Other };
+    let args = if v["args"].is_object() { v["args"].take() } else { json!({}) };
+    Frame::Call { id, op, args }
 }
 
 pub fn reply(id: u64, r: Result<Value, String>) -> String {
@@ -125,33 +122,47 @@ impl Drop for Open {
     }
 }
 
+/// Main-thread runner callback used on macOS for keyboard layout lookup.
+#[cfg(target_os = "macos")]
+pub type MainThread = Arc<dyn Fn(Box<dyn FnOnce() + Send>) -> Result<(), String> + Send + Sync>;
+
 /// This computer. The clipboard stays open: on Linux what was copied lives only as long as it.
 pub struct Local {
     #[cfg(target_os = "macos")]
-    app: AppHandle,
+    main_thread: Option<MainThread>,
     clipboard: Mutex<Option<arboard::Clipboard>>,
 }
 
+impl Default for Local {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Local {
-    pub fn new(app: AppHandle) -> Local {
-        #[cfg(not(target_os = "macos"))]
-        let _ = app;
+    pub fn new() -> Local {
         Local {
             #[cfg(target_os = "macos")]
-            app,
+            main_thread: None,
             clipboard: Mutex::new(None),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn with_main_thread(main_thread: MainThread) -> Local {
+        Local { main_thread: Some(main_thread), clipboard: Mutex::new(None) }
     }
 
     /// enigo looks up the keyboard layout for a character key, which macOS allows only on the main thread.
     #[cfg(target_os = "macos")]
     fn on_main<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+        let Some(run) = &self.main_thread else {
+            return Ok(f());
+        };
         let (tx, rx) = std::sync::mpsc::channel();
-        self.app
-            .run_on_main_thread(move || {
-                let _ = tx.send(f());
-            })
-            .map_err(|e| e.to_string())?;
+        run(Box::new(move || {
+            let _ = tx.send(f());
+        }))?;
         rx.recv().map_err(|_| "The app is closing.".to_string())
     }
 
@@ -256,10 +267,10 @@ impl Machine for Local {
 }
 
 /// Keeps the control socket open while the pairing lasts.
-pub async fn serve(desk: Arc<Desktop>, session: Arc<Session>) {
+pub async fn serve<H: Host>(desk: Arc<H>, session: Arc<Session>) {
     let url = device::ws_url(&session.server.base, "api/plugins/computer/ws");
-    let host = url::Url::parse(&session.server.base).ok().and_then(|u| u.host_str().map(String::from));
-    let host = host.unwrap_or_default();
+    let host =
+        url::Url::parse(&session.server.base).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
     let mut wait = 1;
     loop {
         desk.set_status(&format!("connecting to {host}"));
@@ -288,14 +299,15 @@ pub async fn serve(desk: Arc<Desktop>, session: Arc<Session>) {
 
 /// One connection: requests run each in their own task, so a long run doesn't hold up a click.
 /// The ops it started end when it does, as their answers can't reach the server.
-async fn talk(desk: &Arc<Desktop>, session: &Session, token: &str, ws: Socket) {
+async fn talk<H: Host>(desk: &Arc<H>, session: &Session, token: &str, ws: Socket) {
     let (mut sink, mut stream) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     desk.linked(tx.clone());
     let open = Arc::new(AtomicBool::new(true));
     let _open = Open(open.clone());
     let busy = Arc::new(AtomicUsize::new(0));
-    let mut heard = Instant::now();
+    let quiet = sleep_until(Instant::now() + QUIET);
+    tokio::pin!(quiet);
     let mut check = interval(MOVE);
     loop {
         tokio::select! {
@@ -305,15 +317,14 @@ async fn talk(desk: &Arc<Desktop>, session: &Session, token: &str, ws: Socket) {
                 }
             }
             msg = stream.next() => {
-                heard = Instant::now();
+                quiet.as_mut().reset(Instant::now() + QUIET);
                 match msg {
                     Some(Ok(Message::Text(t))) => match parse(&t) {
                         Frame::Call { id, op, args } => {
                             busy.fetch_add(1, SeqCst);
                             let (desk, tx, open, busy) = (desk.clone(), tx.clone(), open.clone(), busy.clone());
-                            tokio::spawn(async move {
-                                let work = tokio::task::spawn_blocking(move || desk.answer(&op, &args, &open));
-                                let r = work.await.unwrap_or_else(|e| Err(format!("The op failed: {e}")));
+                            tokio::task::spawn_blocking(move || {
+                                let r = desk.answer(&op, &args, &open);
                                 let _ = tx.send(reply(id, r));
                                 busy.fetch_sub(1, SeqCst);
                             });
@@ -325,7 +336,7 @@ async fn talk(desk: &Arc<Desktop>, session: &Session, token: &str, ws: Socket) {
                     Some(Ok(_)) => {}
                 }
             }
-            _ = sleep_until(heard + QUIET) => break,
+            _ = &mut quiet => break,
             // The server cuts the socket when the login it opened with ends: reconnect with a newer one while idle.
             _ = check.tick() => {
                 if busy.load(SeqCst) == 0 && rx.is_empty() && session.cached().is_some_and(|t| t != token) {
@@ -334,10 +345,7 @@ async fn talk(desk: &Arc<Desktop>, session: &Session, token: &str, ws: Socket) {
             }
         }
     }
-    let mut link = desk.link.lock().unwrap();
-    if link.as_ref().is_some_and(|l| l.same_channel(&tx)) {
-        *link = None;
-    }
+    desk.unlink(&tx);
 }
 
 #[cfg(test)]

@@ -1,15 +1,6 @@
 //! seimei for the desktop: pairs this computer with a seimei server, shows the server's page and lets its agent use this computer.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod device;
-mod input;
-mod link;
-mod notify;
-mod run;
-mod screen;
-#[cfg(target_os = "linux")]
-mod uinput;
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -17,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use p256::ecdsa::SigningKey;
+use seimei_host::device::{self, Error, Pairing, Session};
+use seimei_host::{Host, link, notify, run};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::async_runtime::{self, JoinHandle};
@@ -30,8 +23,6 @@ use tauri_plugin_notification::NotificationExt;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 use url::Url;
-
-use device::{Error, Pairing, Session};
 
 const BLOCK: Duration = Duration::from_secs(60);
 /// Not CmdOrCtrl+Alt+Esc: macOS keeps Cmd+Option+Esc for Force Quit, and KDE and Xfce kill a window with Ctrl+Alt+Esc.
@@ -367,6 +358,43 @@ impl Desktop {
     }
 }
 
+impl Host for Desktop {
+    fn brand(&self) -> String {
+        Desktop::brand(self)
+    }
+
+    fn set_status(&self, text: &str) {
+        Desktop::set_status(self, text);
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        Desktop::notify(self, title, body);
+    }
+
+    fn forget(self: &Arc<Self>, session: &Arc<Session>, note: &str) {
+        Desktop::forget(self, session, note);
+    }
+
+    fn linked(&self, tx: UnboundedSender<String>) {
+        Desktop::linked(self, tx);
+    }
+
+    fn unlink(&self, tx: &UnboundedSender<String>) {
+        let mut link = self.link.lock().unwrap();
+        if link.as_ref().is_some_and(|l| l.same_channel(tx)) {
+            *link = None;
+        }
+    }
+
+    fn answer(&self, op: &str, args: &Value, open: &AtomicBool) -> Result<Value, String> {
+        Desktop::answer(self, op, args, open)
+    }
+
+    fn halt(&self) {
+        Desktop::halt(self);
+    }
+}
+
 /// The page's session cookie, as the server names it for its scheme.
 fn session_cookie(server: &str, token: &str) -> Option<Cookie<'static>> {
     let url = Url::parse(server).ok()?;
@@ -565,7 +593,17 @@ fn setup(app: &mut tauri::App, hidden: bool) -> Result<(), Box<dyn std::error::E
         page: AtomicBool::new(false),
         opened: AtomicU64::new(0),
         focus: watch::channel(true).0,
-        machine: link::Local::new(app.handle().clone()),
+        machine: {
+            #[cfg(target_os = "macos")]
+            {
+                let handle = app.handle().clone();
+                link::Local::with_main_thread(Arc::new(move |f| {
+                    handle.run_on_main_thread(f).map_err(|e| e.to_string())
+                }))
+            }
+            #[cfg(not(target_os = "macos"))]
+            link::Local::new()
+        },
     });
     app.manage(desk.clone());
     let visible = !(hidden && paired.is_some());
