@@ -65,6 +65,7 @@ export const S = {
   workers: [],
   workersTotal: 0,
   sessions: [],
+  swarms: [],
   usage: null,
   // Voice mode is on in the server, and a call runs (voice.js).
   voice: false,

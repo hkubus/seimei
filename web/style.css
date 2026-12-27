@@ -2023,3 +2023,113 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
 .wcard.approval.open .body.cmd, .wcard.approval.settled.open .body.cmd { overflow-x: auto; }
 .wcard.approval > .more { align-self: flex-start; min-height: 40px; padding: 0 8px; margin: -4px 0 0 -8px; border: 0; border-radius: 20px; background: none; color: var(--primary); font: 500 13px var(--sans); cursor: pointer; }
 .wcard.approval > .more[hidden] { display: none; }
+
+/* ---------- swarms (web/swarms.js) ---------- */
+
+/* The host of the swarm cards on the Agents page, above the worker groups. */
+.swarms-host { display: flex; flex-direction: column; gap: 8px; margin-bottom: 4px; }
+
+/* One swarm card: tile, title and goal, status badge, then the roll-up line. */
+.swarm-card {
+  display: flex; flex-direction: column; gap: 8px; width: 100%; padding: 12px 14px; border: 0;
+  border-radius: var(--shape-lg-inc); background: var(--container); color: var(--text);
+  font: var(--type-body-m); text-align: left; cursor: pointer;
+  transition: border-radius var(--spring-fast-ms) var(--spring-fast);
+}
+.swarm-card:active { border-radius: var(--shape-lg); }
+.swarm-card.in-chat { cursor: default; margin: 8px 0; }
+.swarm-top { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
+.swarm-tile {
+  flex: none; display: grid; place-items: center; width: 44px; height: 44px; border-radius: 14px;
+  background: color-mix(in srgb, var(--primary) 18%, transparent); color: var(--primary);
+}
+.swarm-tile[style*="--me"] { border-radius: 0; clip-path: var(--me); }
+.swarm-tile.paused { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+.swarm-tile.done { background: var(--container-high); color: var(--text-3); }
+.swarm-tile.stopped { background: color-mix(in srgb, var(--error) 18%, transparent); color: var(--error); }
+.swarm-titles { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.swarm-titles b { font: var(--type-title-s); overflow-wrap: anywhere; }
+.swarm-goal {
+  font: var(--type-body-m); color: var(--text-2); overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.swarm-badge {
+  flex: none; align-self: flex-start; padding: 2px 10px; border-radius: var(--shape-full);
+  font: var(--type-label-m); text-transform: capitalize;
+  background: var(--container-high); color: var(--text-2);
+}
+.swarm-badge.running { background: var(--primary-container); color: var(--on-primary-container); }
+.swarm-badge.paused { background: var(--warn-container); color: var(--on-warn-container); }
+.swarm-badge.done { background: var(--ok-container); color: var(--on-ok-container); }
+.swarm-badge.stopped { background: var(--error-container); color: var(--on-error-container); }
+.swarm-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font: var(--type-label-l); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.swarm-go {
+  align-self: flex-start; min-height: 40px; padding: 0 16px; border: 0; border-radius: var(--shape-full);
+  background: var(--tonal); color: var(--on-tonal); font: var(--type-label-l); cursor: pointer;
+}
+
+/* The "[swarm: title]" pill on a member's card or row in the chat. */
+.swarm-pill {
+  display: inline-flex; align-items: center; min-height: 24px; padding: 1px 10px; margin-left: 6px;
+  border: 0; border-radius: var(--shape-full); background: var(--primary-container);
+  color: var(--on-primary-container); font: var(--type-label-m); cursor: pointer; vertical-align: middle;
+}
+
+/* The swarm page: roster pills, the board feed, the action row, the composer. */
+.swarm-bar .sub { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.swarm-bar .sub .swarm-goal { -webkit-line-clamp: 1; flex-basis: 100%; }
+.swarm-meta-line { font: var(--type-label-l); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.swarm-main { gap: 20px; }
+.swarm-main h2 { margin: 0; padding: 0 4px; font: var(--type-title-s); color: var(--text-3); }
+.swarm-roster, .swarm-board, .swarm-actions { display: flex; flex-direction: column; gap: 10px; }
+.swarm-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+.swarm-member {
+  display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 14px 6px 10px;
+  border: 0; border-radius: var(--shape-full); background: var(--container); color: var(--text);
+  font: var(--type-label-l); cursor: pointer;
+}
+.swarm-member small { color: var(--text-3); font: var(--type-label-m); }
+.swarm-member .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--text-3); }
+.swarm-member .dot.starting, .swarm-member .dot.running { background: var(--primary); }
+.swarm-member .dot.asking { background: var(--warn); }
+.swarm-member .dot.done, .swarm-member .dot.idle { background: var(--ok); }
+.swarm-member .dot.failed, .swarm-member .dot.gone { background: var(--error); }
+.swarm-feed { display: flex; flex-direction: column; gap: 8px; }
+.swarm-post {
+  display: flex; flex-direction: column; gap: 4px; padding: 10px 14px;
+  border-radius: var(--shape-lg); background: var(--container);
+}
+.swarm-post-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.swarm-post-head b { font: var(--type-label-l); overflow-wrap: anywhere; }
+.swarm-post-head time { flex: none; font: var(--type-label-m); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.swarm-post-body { font: var(--type-body-m); color: var(--text-2); overflow-wrap: anywhere; }
+.swarm-post-body p { margin: 0; }
+.swarm-mention {
+  border-radius: var(--shape-xs); padding: 0 4px; background: var(--primary-container);
+  color: var(--on-primary-container); font-weight: var(--w-emph);
+}
+.swarm-empty { margin: 0; padding: 8px 4px; color: var(--text-3); font: var(--type-body-m); }
+.swarm-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+.swarm-composer .field { border-radius: var(--shape-lg); }
+.swarm-composer .field textarea { border-radius: var(--shape-lg); max-height: 120px; }
+
+/* The compact chip on a task row that belongs to a swarm. */
+.swarm-chip {
+  display: inline-flex; align-items: center; gap: 4px; flex: none; min-height: 22px; padding: 1px 8px;
+  border: 0; border-radius: var(--shape-full); background: var(--primary-container);
+  color: var(--on-primary-container); font: var(--type-label-m); cursor: pointer; vertical-align: middle;
+}
+.swarm-chip svg { flex: none; }
+
+/* A swarm sub-group header inside a project on the Tasks board. */
+.swarm-prow .tl { color: var(--primary); }
+
+/* A swarm row in the trajectory: one compact line that jumps to the swarm page. */
+.swarm-traj span { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.swarm-traj span span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.swarm-traj svg { flex: none; color: var(--primary); }
+
+@media (max-width: 520px) {
+  .swarm-card { padding: 10px 12px; }
+  .swarm-btns .btn { flex: 1; }
+}

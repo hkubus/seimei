@@ -4,6 +4,7 @@
 // The user ticks their own tasks (with Undo); a task with a shikigami opens its page.
 import { $, el, svg, post, keep, snack, clock, plural, wearShape, getJSON, dayLabel, ICON, createArchiveView } from './util.js';
 import { openWorker, openSession, marked } from './agents.js';
+import { swarmTaskChip } from './swarms.js';
 
 let board = keep.read('tasks') || { tasks: [], projects: [], archived: 0 };
 const VIEW = 'seimei.tb.view';
@@ -122,6 +123,8 @@ function sub(parts, t, { ref = false } = {}) {
   });
   wrap.append(s);
   if (isT3(t)) wrap.append(el('span', 'tbadge', 'T3 Code'));
+  const chip = swarmTaskChip(t);
+  if (chip) wrap.append(chip);
   if (ref && t?.id?.startsWith('#')) wrap.append(el('span', 'ref', t.id));
   return wrap;
 }
@@ -311,19 +314,49 @@ function project(p, live, done, next) {
     out.push(f);
     if (shown) for (const t of [...done].reverse()) out.push(row(t, 'done', [...own(t), 'done'], { tile: false, cls: ' in' }));
   }
-  for (const t of [...live].sort((a, b) => (ORDER[a.state] ?? 3) - (ORDER[b.state] ?? 3) || byPos(a, b))) {
-    const o = { tile: false, cls: ' in' };
+  // Tasks that belong to one swarm group under a collapsible sub-head instead of flooding the project flat.
+  const bySwarm = new Map();
+  const plain = [];
+  for (const t of live) {
+    if (!t.swarm_id) { plain.push(t); continue; }
+    if (!bySwarm.has(t.swarm_id)) bySwarm.set(t.swarm_id, { title: t.swarm_title || 'Swarm', tasks: [] });
+    bySwarm.get(t.swarm_id).tasks.push(t);
+  }
+  const drawRow = (t, o) => {
     const days = stale(t);
     if (days) {
       out.push(row(t, t.owner === 'you' ? 'you' : 'open', [...own(t), t.state === 'paused' ? 'paused' : t.state, untouched(days)], o));
-      continue;
+      return;
     }
     if (t.state === 'asks') out.push(row(t, 'ask', [...own(t), 'question'], o));
     else if (t.state === 'review') out.push(row(t, 'review', [...own(t), 'review'], o));
     else if (t.state === 'running') out.push(row(t, 'run', [...own(t), steps(t)?.cur || 'running'], { ...o, run: true }));
     else if (t.owner === 'you') out.push(row(t, 'you', [t.state === 'paused' ? 'paused' : 'your task'], o));
     else out.push(row(t, 'open', [...own(t), next.has(t.id) ? el('span', 'nx', 'next') : t.state === 'paused' ? 'paused' : 'open'], o));
+  };
+  const sorted = (ts) => [...ts].sort((a, b) => (ORDER[a.state] ?? 3) - (ORDER[b.state] ?? 3) || byPos(a, b));
+  for (const [sid, g] of bySwarm) {
+    const key = `${p.name}/${sid}`;
+    const openSwarmGroup = !!opened[key];
+    const gb = el('button', `prow swarm-prow sl${openSwarmGroup ? ' open' : ''}`);
+    gb.type = 'button';
+    gb.setAttribute('aria-expanded', String(openSwarmGroup));
+    const gtx = el('span', 'tx');
+    gtx.append(el('span', 'tl', g.title));
+    if (!openSwarmGroup) gtx.append(el('span', 'ts', plural(g.tasks.length, '1 task', 'tasks')));
+    const gtc = el('span', 'tc');
+    gtc.append(svg(ICON.down, 20));
+    gb.append(gtx, gtc);
+    gb.addEventListener('click', () => {
+      if (openSwarmGroup) delete opened[key];
+      else opened[key] = true;
+      try { localStorage.setItem(OPEN, JSON.stringify(opened)); } catch {}
+      renderTasks();
+    });
+    out.push(gb);
+    if (openSwarmGroup) for (const t of sorted(g.tasks)) drawRow(t, { tile: false, cls: ' in' });
   }
+  for (const t of sorted(plain)) drawRow(t, { tile: false, cls: ' in' });
   return out;
 }
 
