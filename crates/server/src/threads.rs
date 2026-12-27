@@ -193,6 +193,7 @@ pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: 
         role: None,
         can_message: vec![],
         max_peer_turns: None,
+        swarm: None,
     };
     let sw = app.pool.thread_to_shikigami(&w, s).await.map_err(conflict)?;
     Ok(ok(json!({"worker": sw.id, "name": sw.name(), "thread": app.pool.thread_row(&w)})))

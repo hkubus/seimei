@@ -4,6 +4,8 @@
 mod env;
 #[path = "../../../core/tests/it/live.rs"]
 mod live;
+#[path = "../../../core/tests/it/shikigami.rs"]
+mod shikigami;
 
 mod access;
 mod acp_tools;
@@ -29,6 +31,8 @@ mod seimei_tools;
 mod setup;
 mod share;
 mod steer;
+mod swarm_http;
+mod swarms;
 mod threads;
 mod update;
 mod voice;

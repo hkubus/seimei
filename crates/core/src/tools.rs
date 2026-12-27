@@ -26,7 +26,7 @@ use crate::usage::Usage;
 use crate::util::{as_text, chars, flag, now, truthy};
 use crate::watches::{self, DEFAULT_HOURS, NOTE_TRIGGERS, NewRule, TRIGGERS, WAKES, Watches, mins};
 use crate::workers::harness::transcript;
-use crate::workers::{ACTIVE, EFFORTS, MODELS, NewThread, Pool, Quote, Summon, Worker};
+use crate::workers::{ACTIVE, EFFORTS, MODELS, NewThread, Pool, Quote, Summon, Worker, slug};
 
 /// data/tools.json: the dispatcher's server, "shikigami" (ask, board, show_image, send_file, show_artifact, after_reboot, message_peer), and "session" (`seimei mcp`).
 pub(crate) static SERVER: LazyLock<Value> =
@@ -596,13 +596,17 @@ fn upper_first(s: &str) -> String {
     it.next().map(|c| c.to_uppercase().chain(it).collect()).unwrap_or_default()
 }
 
-/// The shikigami MCP server spec for one worker: `message_peer` is listed only when the worker has allowed peers.
-pub fn shikigami_spec(has_peers: bool) -> Value {
+/// The shikigami MCP server spec for one worker: `message_peer` is listed only when the worker has allowed peers,
+/// and the swarm tools only when it belongs to a swarm.
+pub fn shikigami_spec(has_peers: bool, in_swarm: bool) -> Value {
     let mut spec = SERVER["shikigami"].clone();
-    if !has_peers
-        && let Some(tools) = spec["tools"].as_array_mut()
-    {
-        tools.retain(|t| t["name"] != "message_peer");
+    if let Some(tools) = spec["tools"].as_array_mut() {
+        if !has_peers {
+            tools.retain(|t| t["name"] != "message_peer");
+        }
+        if !in_swarm {
+            tools.retain(|t| t["name"] != "swarm_post" && t["name"] != "swarm_read");
+        }
     }
     spec
 }
@@ -780,6 +784,7 @@ impl Tools {
             "ask" => self.ask(a).await,
             "secret" => self.secrets.tool(a).await,
             "threads" => self.threads(a).await,
+            "swarm" => self.swarm(a).await,
             "message" => {
                 let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
                 let tid = arg(a, "task_id");
@@ -926,6 +931,218 @@ impl Tools {
         }
     }
 
+    /// The swarm tool: create, add, status, post, pause, stop and close a swarm of shikigami.
+    async fn swarm(&self, a: &Value) -> Value {
+        let Some(swarms) = self.pool.swarms.get().cloned() else {
+            return text("seimei cannot reach the swarms now", true);
+        };
+        let action = arg(a, "action");
+        match action.as_str() {
+            "create" => {
+                let max_hops = match a.get("max_hops") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                        Some(n) => Some(n),
+                        None => return text("Could not create the swarm: max_hops must be an integer.", true),
+                    },
+                };
+                let timeout_mins = match a.get("timeout_mins") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                        Some(n) => Some(n),
+                        None => return text("Could not create the swarm: timeout_mins must be an integer.", true),
+                    },
+                };
+                match swarms.create(&arg(a, "title"), &arg(a, "goal"), &arg(a, "cwd"), max_hops, timeout_mins) {
+                    Ok(s) => text(
+                        &format!(
+                            "Swarm \"{}\" ({}) created. Add members with action=add; they see the goal and the board.",
+                            s.title, s.id
+                        ),
+                        false,
+                    ),
+                    Err(e) => text(&format!("Could not create the swarm: {e}"), true),
+                }
+            }
+            "add" => {
+                let Some(s) = swarms.find(&arg(a, "swarm_id")) else {
+                    return text(&format!("No swarm \"{}\".", arg(a, "swarm_id")), true);
+                };
+                if s.status == "paused" || s.status == "stopped" {
+                    return text(&format!("Swarm \"{}\" is {}.", s.title, s.status), true);
+                }
+                // One task per member, or a sharded list: <name>-1..N, each on its own task.
+                let mut tasks: Vec<String> = (a["tasks"].as_array().into_iter().flatten()).map(as_text).collect();
+                let one = arg(a, "task");
+                if !one.is_empty() {
+                    tasks.insert(0, one);
+                }
+                if tasks.is_empty() {
+                    return text("add needs task or tasks.", true);
+                }
+                let base = slug(&arg(a, "name"));
+                let workspace = arg(a, "workspace");
+                let workspace = if workspace.is_empty() { "inherit".into() } else { workspace };
+                if workspace != "inherit" && workspace != "worktree" {
+                    return text("workspace is inherit or worktree.", true);
+                }
+                let quiet = a["quiet"].as_bool().unwrap_or(true);
+                let role = arg(a, "role");
+                let mut added: Vec<String> = vec![];
+                for (i, task) in tasks.iter().enumerate() {
+                    let name = if tasks.len() > 1 { format!("{base}-{}", i + 1) } else { base.clone() };
+                    let branch = format!("swarm-{}-{}", &s.id[..s.id.len().min(8)], name);
+                    let summons = Summon {
+                        name: name.clone(),
+                        task: task.clone(),
+                        cwd: if arg(a, "cwd").is_empty() { s.cwd.clone() } else { arg(a, "cwd") },
+                        model: arg(a, "model"),
+                        effort: Some(arg(a, "effort")).filter(|e| !e.is_empty()),
+                        context: if arg(a, "context").is_empty() { "256k".into() } else { arg(a, "context") },
+                        subagents: String::new(),
+                        project: None,
+                        link: None,
+                        tools: (a["tools"].as_array().into_iter().flatten()).map(as_text).collect(),
+                        mode: None,
+                        harness: Some(arg(a, "harness")).filter(|h| !h.is_empty()),
+                        worktree: (workspace == "worktree").then_some(branch.clone()),
+                        quiet,
+                        ephemeral: false,
+                        timeout_mins: s.timeout_mins,
+                        handoff_from: None,
+                        role: Some(role.clone()).filter(|r| !r.is_empty()),
+                        can_message: vec![],
+                        max_peer_turns: None,
+                        swarm: Some(s.id.clone()),
+                    };
+                    match self.pool.summon(summons).await {
+                        Ok(w) => {
+                            let member = crate::swarm::SwarmMember {
+                                worker_id: w.id.clone(),
+                                name: w.name(),
+                                role: role.clone(),
+                                workspace: workspace.clone(),
+                                branch: if workspace == "worktree" { branch } else { String::new() },
+                            };
+                            if let Err(e) = swarms.add_member(&s.id, member) {
+                                return text(&format!("Could not add {name}: {e}"), true);
+                            }
+                            // The board item the summon filed carries the swarm too.
+                            self.board.lock().unwrap().tag_current(&w.id, &s.id, &s.title);
+                            added.push(format!("{} ({})", w.name(), w.id));
+                        }
+                        Err(e) => {
+                            return text(
+                                &format!("Could not summon {name}: {e}. Added so far: {}.", added.join(", ")),
+                                true,
+                            );
+                        }
+                    }
+                }
+                text(&format!("Added to swarm \"{}\": {}.", s.title, added.join(", ")), false)
+            }
+            "status" => {
+                let key = arg(a, "swarm_id");
+                if key.is_empty() {
+                    let rows: Vec<Value> = swarms.all().iter().map(|s| crate::swarm::row(s, &self.pool)).collect();
+                    return text(&json!({"swarms": rows}).to_string(), false);
+                }
+                let Some(s) = swarms.find(&key) else { return text(&format!("No swarm \"{key}\"."), true) };
+                text(&crate::swarm::row(&s, &self.pool).to_string(), false)
+            }
+            "post" => {
+                let Some(s) = swarms.find(&arg(a, "swarm_id")) else {
+                    return text(&format!("No swarm \"{}\".", arg(a, "swarm_id")), true);
+                };
+                let body = arg(a, "text");
+                if body.trim().is_empty() {
+                    return text("post needs text.", true);
+                }
+                let roster: Vec<String> = s.members.iter().map(|m| m.name.clone()).collect();
+                let mut mentions = crate::swarm::parse_mentions(&body, &roster);
+                if let Some(extra) = a["mentions"].as_array() {
+                    for m in extra.iter().map(as_text) {
+                        let m = m.trim().trim_start_matches('@').to_string();
+                        if !m.is_empty() && !mentions.contains(&m) {
+                            mentions.push(m);
+                        }
+                    }
+                }
+                let (swarm, _) = match swarms.post(&s.id, "coordinator", &body, mentions.clone()) {
+                    Ok(got) => got,
+                    Err(e) => return text(&e, true),
+                };
+                // The coordinator's post wakes the mentioned idle members, or all of them on @all.
+                let mut names: Vec<String> = vec![];
+                for m in &mentions {
+                    if m == "all" {
+                        names.extend(swarm.members.iter().map(|m| m.name.clone()));
+                    } else if m != "coordinator" {
+                        names.push(m.clone());
+                    }
+                }
+                names.sort();
+                names.dedup();
+                let mut woken: Vec<String> = vec![];
+                for name in &names {
+                    let Some(m) = swarm.members.iter().find(|m| &m.name == name) else { continue };
+                    let Some(w) = self.pool.get(&m.worker_id) else { continue };
+                    let state = w.state();
+                    if crate::workers::ACTIVE.contains(&state.as_str()) || state == "starting" {
+                        continue;
+                    }
+                    let note = format!(
+                        "[swarm \"{}\"] the coordinator posted: {}\nRead the board with swarm_read and answer if it is for you.",
+                        swarm.title, body
+                    );
+                    if w.send(&note, None, vec![]).await.is_ok() {
+                        woken.push(name.clone());
+                    }
+                }
+                let mut said = format!("Posted to swarm \"{}\".", swarm.title);
+                if !woken.is_empty() {
+                    said += &format!(" Woke {}.", woken.join(", "));
+                }
+                text(&said, false)
+            }
+            "pause" | "stop" => {
+                let Some(s) = swarms.find(&arg(a, "swarm_id")) else {
+                    return text(&format!("No swarm \"{}\".", arg(a, "swarm_id")), true);
+                };
+                if action == "stop" {
+                    for m in &s.members {
+                        if let Some(w) = self.pool.get(&m.worker_id)
+                            && crate::workers::stoppable(&w.state())
+                        {
+                            w.stop().await;
+                        }
+                    }
+                }
+                match swarms.set_status(&s.id, if action == "pause" { "paused" } else { "stopped" }) {
+                    Ok(s) => text(&format!("Swarm \"{}\" is {}.", s.title, s.status), false),
+                    Err(e) => text(&e, true),
+                }
+            }
+            "close" => {
+                let Some(s) = swarms.find(&arg(a, "swarm_id")) else {
+                    return text(&format!("No swarm \"{}\".", arg(a, "swarm_id")), true);
+                };
+                if flag(&a["remove_worktrees"]) {
+                    for m in &s.members {
+                        if let Some(w) = self.pool.get(&m.worker_id) {
+                            let _ = self.pool.remove_worktree(&w, false).await;
+                        }
+                    }
+                }
+                match swarms.remove(&s.id) {
+                    Ok(s) => text(&format!("Swarm \"{}\" closed; its shikigami keep running outside it.", s.title), false),
+                    Err(e) => text(&e, true),
+                }
+            }
+            _ => text("action is create, add, status, post, pause, stop or close.", true),
+        }
+    }
+
     /// The question card AskUserQuestion raises, for a harness without one: the user's pick, or why there is none.
     async fn ask(&self, a: &Value) -> Value {
         let input = json!({"questions": [{"question": a["question"], "header": a["header"], "options": a["options"]}]});
@@ -1014,6 +1231,7 @@ impl Tools {
             role: opt("role"),
             can_message,
             max_peer_turns,
+            swarm: opt("swarm_id"),
         };
         let w = match self.pool.summon(s).await {
             Ok(w) => w,
@@ -2286,8 +2504,8 @@ mod tests {
     }
 
     #[test]
-    fn shikigami_spec_gates_message_peer_and_summon_lists_peer_fields() {
-        let without = shikigami_spec(false);
+    fn shikigami_spec_gates_message_peer_swarm_tools_and_summon_lists_peer_fields() {
+        let without = shikigami_spec(false, false);
         let names_without: Vec<&str> = without["tools"]
             .as_array()
             .unwrap()
@@ -2295,12 +2513,25 @@ mod tests {
             .filter_map(|t| t["name"].as_str())
             .collect();
         assert!(!names_without.contains(&"message_peer"), "{names_without:?}");
+        assert!(!names_without.contains(&"swarm_post"), "{names_without:?}");
+        assert!(!names_without.contains(&"swarm_read"), "{names_without:?}");
         assert!(names_without.contains(&"ask"), "{names_without:?}");
 
-        let with = shikigami_spec(true);
+        let with = shikigami_spec(true, true);
+        let names_with: Vec<&str> =
+            with["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names_with.contains(&"swarm_post"), "{names_with:?}");
+        assert!(names_with.contains(&"swarm_read"), "{names_with:?}");
         let mp = with["tools"].as_array().unwrap().iter().find(|t| t["name"] == "message_peer").unwrap();
         assert_eq!(mp["inputSchema"]["required"], json!(["worker", "text"]));
         assert_eq!(mp["inputSchema"]["properties"]["rotate"]["type"], "boolean");
+
+        // A worker with peers but no swarm gets message_peer and not the swarm tools.
+        let peers_only = shikigami_spec(true, false);
+        let names_po: Vec<&str> =
+            peers_only["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names_po.contains(&"message_peer"), "{names_po:?}");
+        assert!(!names_po.contains(&"swarm_post"), "{names_po:?}");
 
         let spec = summon_spec(&[], &[]);
         let props = &spec["inputSchema"]["properties"];

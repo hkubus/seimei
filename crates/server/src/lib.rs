@@ -56,6 +56,7 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 
 pub(crate) type ApiResult = Result<Response, Response>;
 
+mod swarms;
 mod threads;
 
 /// Resolves once `App::shutdown_streams` fires, dropping the `!Send` watch guard immediately.
@@ -153,6 +154,8 @@ pub struct App {
     pub adopter: Arc<Adopter>,
     /// The dispatcher's watch rules.
     pub watches: Arc<Watches>,
+    /// The swarms of shikigami (docs: the swarm tool).
+    pub swarms: Arc<seimei_core::swarm::Swarms>,
     pub usage: Arc<Usage>,
     pub cost: Arc<Cost>,
     pub worker_events: Arc<WorkerEvents>,
@@ -232,6 +235,10 @@ impl App {
             plugins,
         };
         let pool = Pool::new(state, &shikigami, &disp.about, parts)?;
+        let swarms = seimei_core::swarm::Swarms::open(&state.join("swarms.json"), events.clone());
+        swarms.set_pool(&pool);
+        let _ = pool.swarms.set(swarms.clone());
+        let _ = pool.cost.set(cost.clone());
         if disp.harness.starts_with("acp:") {
             let _ = pool.thread_harness.set(disp.harness.clone());
         }
@@ -343,6 +350,7 @@ impl App {
             watcher,
             adopter,
             watches,
+            swarms,
             usage,
             cost,
             worker_events,
@@ -815,6 +823,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/threads/{id}/rename", post(threads::rename))
         .route("/api/threads/{id}/archive", post(threads::archive))
         .route("/api/threads/{id}/shikigami", post(threads::shikigami))
+        .route("/api/swarms", get(swarms::list))
+        .route("/api/swarms/{id}", get(swarms::get))
+        .route("/api/swarms/{id}/post", post(swarms::post))
+        .route("/api/swarms/{id}/pause", post(swarms::pause))
+        .route("/api/swarms/{id}/stop", post(swarms::stop))
+        .route("/api/swarms/{id}/close", post(swarms::close))
         .route("/api/watches", get(threads::watches))
         .route("/api/watches/{id}/remove", post(threads::watch_remove))
         .route("/hooks/{id}", post(hook))
@@ -1804,6 +1818,7 @@ async fn stream_events(
         app.pool.thread_listing(),
         app.usage.snapshot(),
         app.watcher.snapshot(),
+        app.swarms.snapshot(&app.pool),
     ];
     for snap in snaps {
         if !send(sse(&snap)).await {

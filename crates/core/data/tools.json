@@ -1094,6 +1094,127 @@
     "type": "object"
    },
    "name": "ask"
+  },
+  {
+   "description": "A swarm: a named group of shikigami that share one goal and one message board, with you as coordinator. create starts it; add summons its members (each a normal shikigami that also gets mcp__shikigami__swarm_post and swarm_read); the members post findings and @mention each other on the board, and you get woken when someone posts @coordinator, when the hop budget runs out, or when every member has ended. action: create | add | status | post | pause | stop | close. create: title, goal, cwd, optional max_hops (default 24, cap 100) and timeout_mins (a wall-clock budget each member gets). add: swarm_id, name, task or tasks (a list shards the work: <name>-1..N, one member per task), model, effort, context, optional harness, role, workspace (inherit: the swarm's cwd; worktree: each member gets its own branch and worktree), tools (plugin groups), quiet (default true: member wakeups stay notes). status: swarm_id optional; without it, every swarm with its members' live states, cost and tokens. post: swarm_id, text, optional mentions: posts as coordinator and wakes the @mentioned (or @all) idle members. pause: no new posts, members keep running. stop: stops every running member. close: swarm_id, optional remove_worktrees; removes the swarm, its shikigami keep running outside it.",
+   "inputSchema": {
+    "properties": {
+     "action": {
+      "type": "string",
+      "enum": [
+       "create",
+       "add",
+       "status",
+       "post",
+       "pause",
+       "stop",
+       "close"
+      ],
+      "description": "what to do"
+     },
+     "swarm_id": {
+      "type": "string",
+      "description": "the swarm's id (or exact title)"
+     },
+     "title": {
+      "type": "string",
+      "description": "create: a short name for the swarm"
+     },
+     "goal": {
+      "type": "string",
+      "description": "create: the shared goal every member sees"
+     },
+     "cwd": {
+      "type": "string",
+      "description": "create: the project folder; add: overrides it for this member"
+     },
+     "max_hops": {
+      "type": "integer",
+      "description": "create: board posts before the swarm escalates to you (default 24, cap 100)"
+     },
+     "timeout_mins": {
+      "type": "integer",
+      "description": "create: wall-clock budget in minutes each member gets"
+     },
+     "name": {
+      "type": "string",
+      "description": "add: short lowercase member name; with tasks, the base for <name>-1..N"
+     },
+     "task": {
+      "type": "string",
+      "description": "add: one member's full instructions"
+     },
+     "tasks": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "add: shard the work: one member <name>-1..N per task"
+     },
+     "model": {
+      "type": "string",
+      "description": "add: the members' model (opus, sonnet, haiku, fable)"
+     },
+     "effort": {
+      "type": "string",
+      "description": "add: reasoning effort (low, medium, high, xhigh, max)"
+     },
+     "context": {
+      "type": "string",
+      "description": "add: context size (200k, 256k, 400k, 1m); default 256k"
+     },
+     "harness": {
+      "type": "string",
+      "description": "add: what the members run on; default the configured harness"
+     },
+     "role": {
+      "type": "string",
+      "description": "add: member role, like build or gate"
+     },
+     "workspace": {
+      "type": "string",
+      "enum": [
+       "inherit",
+       "worktree"
+      ],
+      "default": "inherit",
+      "description": "add: inherit the swarm's cwd, or give each member its own worktree on a swarm branch"
+     },
+     "tools": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "add: plugin tool groups to grant the members"
+     },
+     "quiet": {
+      "type": "boolean",
+      "default": true,
+      "description": "add: mute the members' automatic wakeups (default true)"
+     },
+     "text": {
+      "type": "string",
+      "description": "post: the message for the board; @name, @all wake idle members"
+     },
+     "mentions": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "post: extra roster names to wake, beyond the @mentions in the text"
+     },
+     "remove_worktrees": {
+      "type": "boolean",
+      "default": false,
+      "description": "close: also remove the members' worktree folders (branches stay)"
+     }
+    },
+    "required": [
+     "action"
+    ],
+    "type": "object"
+   },
+   "name": "swarm"
   }
  ],
  "shikigami": {
@@ -1262,6 +1383,42 @@
      "type": "object"
     },
     "name": "message_peer"
+   },
+   {
+    "description": "Post to your swarm's board (you are a member of a swarm only when seimei summoned you into one). The post goes to every member and to seimei, the coordinator. @name or @all in the text (or the mentions list) wakes those members when they are idle; @coordinator wakes seimei. Each post spends one hop of the swarm's budget (max_hops): when it runs out, seimei is woken instead of the swarm looping. End your turn after posting when you are done or waiting.",
+    "inputSchema": {
+     "properties": {
+      "text": {
+       "type": "string",
+       "description": "the post; @name, @all, @coordinator wake who they name"
+      },
+      "mentions": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "description": "extra roster names to wake, beyond the @mentions in the text"
+      }
+     },
+     "required": [
+      "text"
+     ],
+     "type": "object"
+    },
+    "name": "swarm_post"
+   },
+   {
+    "description": "Read your swarm: its goal, the roster with each member's live state, and the board posts after since_id (omit it for the whole board). Use it when you wake to a post, before you answer, and to catch up on what teammates found.",
+    "inputSchema": {
+     "properties": {
+      "since_id": {
+       "type": "integer",
+       "description": "only posts with an id above this; omit for all"
+      }
+     },
+     "type": "object"
+    },
+    "name": "swarm_read"
    }
   ]
  },

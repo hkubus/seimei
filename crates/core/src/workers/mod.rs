@@ -357,6 +357,9 @@ pub struct Record {
     /// Optional worker role ("build" or "gate").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// The swarm this worker belongs to (swarms.json); None for a plain shikigami.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<String>,
     /// Worker IDs this shikigami may message directly (symmetric links).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub can_message: Vec<String>,
@@ -565,6 +568,7 @@ impl Worker {
         } else {
             pool.changed_workers();
             pool.board.lock().unwrap().follow_with_note(&self.id, state, auto_note.as_deref());
+            pool.swarm_member_state(self, state);
         }
     }
 
@@ -682,7 +686,42 @@ impl Worker {
                 pool.plugins.prompt(Some(&groups))
             );
         }
+        if let Some(header) = self.swarm_header() {
+            text += &header;
+        }
         text
+    }
+
+    /// The swarm context header: its goal, the member's place in the roster and how to talk on the board.
+    fn swarm_header(&self) -> Option<String> {
+        let r = self.rec();
+        let sid = r.swarm.as_deref()?;
+        let pool = self.pool();
+        let swarms = pool.swarms.get()?;
+        let s = swarms.get(sid)?;
+        let m = s.members.iter().find(|m| m.worker_id == self.id)?;
+        let mates: Vec<String> = s
+            .members
+            .iter()
+            .filter(|o| o.worker_id != self.id)
+            .map(|o| {
+                let state = pool.get(&o.worker_id).map(|w| w.state()).unwrap_or_else(|| "gone".into());
+                format!("{} ({}, {})", o.name, o.role, state)
+            })
+            .collect();
+        Some(format!(
+            "You are \"{}\" in the swarm \"{}\" (id {}). The swarm's goal: {}\n\
+             Your role: {}. Teammates: {}.\n\
+             Talk on the swarm board with mcp__shikigami__swarm_post (mention @name, @all or @coordinator to wake \
+             someone; seimei is the coordinator) and read it with mcp__shikigami__swarm_read. Post your findings \
+             and what you need; end your turn when you are done or waiting.\n",
+            m.name,
+            s.title,
+            s.id,
+            s.goal,
+            m.role,
+            if mates.is_empty() { "none yet".into() } else { mates.join(", ") }
+        ))
     }
 
     fn env(&self) -> Vec<(String, String)> {
@@ -1047,6 +1086,9 @@ impl Worker {
         if name == "message_peer" {
             return self.message_peer(a).await;
         }
+        if name == "swarm_post" {
+            return self.swarm_post(a).await;
+        }
         let (w, name, a) = (self.clone(), name.to_string(), a.clone());
         tokio::task::spawn_blocking(move || w.call(&name, &a))
             .await
@@ -1107,6 +1149,134 @@ impl Worker {
             return Err(format!("not allowed to message {} (link is not symmetric).", target_rec.name));
         }
         Ok(target)
+    }
+
+    /// The swarm this worker belongs to, with its registry; Err says why it has none.
+    fn swarm(&self) -> Result<(Arc<crate::swarm::Swarms>, crate::swarm::Swarm), String> {
+        let pool = self.pool();
+        let Some(sid) = self.rec().swarm.clone() else {
+            return Err("this shikigami belongs to no swarm".into());
+        };
+        let Some(swarms) = pool.swarms.get().cloned() else {
+            return Err("seimei cannot read swarms now".into());
+        };
+        let Some(s) = swarms.get(&sid) else {
+            return Err(format!("no swarm {sid} (it may be closed)"));
+        };
+        Ok((swarms, s))
+    }
+
+    /// swarm_read: the swarm's goal, its roster with live states, and the board posts after `since_id`.
+    fn swarm_read(&self, a: &Value) -> Value {
+        let text = crate::tools::text;
+        let (_, s) = match self.swarm() {
+            Ok(got) => got,
+            Err(e) => return text(&e, true),
+        };
+        let pool = self.pool();
+        let since = a["since_id"].as_u64().unwrap_or(0);
+        let roster: Vec<Value> = s
+            .members
+            .iter()
+            .map(|m| {
+                let state = pool.get(&m.worker_id).map(|w| w.state()).unwrap_or_else(|| "gone".into());
+                json!({"name": m.name, "role": m.role, "state": state, "worker_id": m.worker_id})
+            })
+            .collect();
+        let posts: Vec<Value> = s
+            .board
+            .iter()
+            .filter(|p| p.id > since)
+            .map(|p| json!({"id": p.id, "from": p.from, "text": p.text, "mentions": p.mentions, "ts": p.ts}))
+            .collect();
+        text(
+            &json!({"swarm_id": s.id, "title": s.title, "goal": s.goal, "status": s.status,
+                "hop_count": s.hop_count, "max_hops": s.max_hops, "roster": roster, "posts": posts})
+                .to_string(),
+            false,
+        )
+    }
+
+    /// swarm_post: appends to the board, wakes the mentioned idle members (or the coordinator), and
+    /// escalates to the coordinator when the hop budget runs out instead of looping.
+    async fn swarm_post(self: &Arc<Self>, a: &Value) -> Value {
+        let text = crate::tools::text;
+        if self.is_thread() {
+            return text("side threads cannot post to a swarm.", true);
+        }
+        let (swarms, s) = match self.swarm() {
+            Ok(got) => got,
+            Err(e) => return text(&e, true),
+        };
+        let pool = self.pool();
+        let body = as_text(&a["text"]).trim().to_string();
+        if body.is_empty() {
+            return text("swarm_post needs non-empty text.", true);
+        }
+        let from = s.members.iter().find(|m| m.worker_id == self.id).map(|m| m.name.clone()).unwrap_or_else(|| self.name());
+        let roster: Vec<String> = s.members.iter().map(|m| m.name.clone()).collect();
+        let mut mentions = crate::swarm::parse_mentions(&body, &roster);
+        if let Some(extra) = a["mentions"].as_array() {
+            for m in extra.iter().map(as_text) {
+                let m = m.trim().trim_start_matches('@').to_string();
+                if !m.is_empty() && !mentions.contains(&m) {
+                    mentions.push(m);
+                }
+            }
+        }
+        let (swarm, capped) = match swarms.post(&s.id, &from, &body, mentions.clone()) {
+            Ok(got) => got,
+            Err(e) => return text(&e, true),
+        };
+        // Who this post wakes: @all is every other member, @coordinator is seimei; a running member reads the board itself.
+        let mut wake_names: Vec<String> = vec![];
+        let mut wake_coordinator = capped;
+        for m in &mentions {
+            match m.as_str() {
+                "all" => wake_names.extend(swarm.members.iter().map(|m| m.name.clone())),
+                "coordinator" => wake_coordinator = true,
+                name => wake_names.push(name.to_string()),
+            }
+        }
+        wake_names.retain(|n| *n != from);
+        wake_names.sort();
+        wake_names.dedup();
+        let mut woken: Vec<String> = vec![];
+        for name in &wake_names {
+            let Some(m) = swarm.members.iter().find(|m| &m.name == name) else { continue };
+            let Some(w) = pool.get(&m.worker_id) else { continue };
+            let state = w.state();
+            if crate::workers::ACTIVE.contains(&state.as_str()) || state == "starting" {
+                continue;
+            }
+            let note = format!(
+                "[swarm \"{}\"] {} posted (#{}): {}\nRead the board with swarm_read and answer if the post is for you.",
+                swarm.title, from, swarm.board.last().map(|p| p.id).unwrap_or(0), body
+            );
+            if w.send(&note, None, vec![]).await.is_ok() {
+                woken.push(name.clone());
+            }
+        }
+        if wake_coordinator {
+            let why = if capped {
+                format!("the hop budget is spent ({}/{})", swarm.hop_count, swarm.max_hops)
+            } else {
+                format!("{} posted: {}", from, chars(&body, 500))
+            };
+            pool.notify(
+                &format!("Swarm \"{}\" ({}): {why}.", swarm.title, swarm.id),
+                true,
+                Some(&format!("swarm:{}", swarm.id)),
+            );
+        }
+        let mut said = format!("Posted to swarm \"{}\" (hop {}/{})", swarm.title, swarm.hop_count, swarm.max_hops);
+        if !woken.is_empty() {
+            said += &format!("; woke {}", woken.join(", "));
+        }
+        if capped {
+            said += "; the hop budget is spent, so seimei was notified";
+        }
+        text(&said, false)
     }
 
     async fn message_peer(self: &Arc<Self>, a: &Value) -> Value {
@@ -1313,6 +1483,7 @@ impl Worker {
                     Err(e) => text(&e, true),
                 }
             }
+            "swarm_read" => self.swarm_read(a),
             _ => text(&format!("Tool '{name}' not found"), true),
         }
     }
@@ -2488,7 +2659,7 @@ impl Handler for Side {
                 let error = json!({"code": -32601, "message": format!("Server '{server}' not found")});
                 return Some(json!({"jsonrpc": "2.0", "id": id, "error": error}));
             }
-            let spec = crate::tools::shikigami_spec(!w.rec().can_message.is_empty());
+            let spec = crate::tools::shikigami_spec(!w.rec().can_message.is_empty(), w.rec().swarm.is_some());
             crate::tools::serve(&spec, message, |name, args| {
                 let w = w.clone();
                 async move { w.call_async(&name, &args).await }
@@ -2529,6 +2700,8 @@ pub struct Summon {
     pub can_message: Vec<String>,
     /// Optional cap on total peer-to-peer hops per linked pair (default 6, hard cap 20).
     pub max_peer_turns: Option<u32>,
+    /// The swarm to join (a swarm id from swarms.json); None for a plain shikigami.
+    pub swarm: Option<String>,
 }
 
 /// Lines for the dispatcher not sent yet: (key, line, urgent, repeats), oldest first.
@@ -2693,6 +2866,10 @@ pub struct Pool {
     warm_idle: Mutex<WarmPool>,
     /// Serializes peer hop checks and counter updates across concurrent `message_peer` calls.
     peer_lock: Mutex<()>,
+    /// The pool's cost ledger, set by the wiring once both exist; a swarm's roll-up reads it.
+    pub cost: OnceLock<Arc<Cost>>,
+    /// The swarms these workers may belong to; set by the wiring once both exist.
+    pub swarms: OnceLock<Arc<crate::swarm::Swarms>>,
     /// Held from the snapshot to the rename: a slower save of an older list must not land last.
     saving: Mutex<()>,
 }
@@ -2743,6 +2920,8 @@ impl Pool {
                 hidden: Mutex::new(HashSet::new()),
                 warm_idle: Mutex::new(WarmPool::default()),
                 peer_lock: Mutex::new(()),
+                cost: OnceLock::new(),
+                swarms: OnceLock::new(),
                 saving: Mutex::new(()),
             }
         });
@@ -2759,7 +2938,7 @@ impl Pool {
         let me = Arc::downgrade(&pool);
         let _ = pool.plugins.own_spec.set(Box::new(move |id| {
             let w = me.upgrade()?.get(id)?;
-            Some(crate::tools::shikigami_spec(!w.rec().can_message.is_empty()))
+            Some(crate::tools::shikigami_spec(!w.rec().can_message.is_empty(), w.rec().swarm.is_some()))
         }));
         let me = Arc::downgrade(&pool);
         let _ = pool.plugins.share.set(Box::new(move |pid, tool, args| match me.upgrade() {
@@ -2921,6 +3100,13 @@ impl Pool {
         }
         if !r.peer_turns.is_empty() {
             out["peer_turns"] = json!(r.peer_turns);
+        }
+        if let Some(sid) = r.swarm.as_deref()
+            && let Some(swarms) = self.swarms.get()
+            && let Some(s) = swarms.get(sid)
+        {
+            out["swarm_id"] = json!(s.id);
+            out["swarm_title"] = json!(s.title);
         }
         // What it works on now, from the board: the summon text is only its first task.
         if let Some((id, title)) = self.current(&r.id) {
@@ -3250,6 +3436,41 @@ impl Pool {
         }
     }
 
+    /// A member's state changed: the swarm's roll-up moves, and when every member has ended the coordinator hears it once.
+    fn swarm_member_state(&self, w: &Worker, state: &str) {
+        let Some(swarms) = self.swarms.get() else { return };
+        let Some(sid) = w.rec().swarm.clone() else { return };
+        let Some(s) = swarms.get(&sid) else { return };
+        swarms.changed();
+        if !crate::archive::ENDED.contains(&state) || s.status != "running" {
+            return;
+        }
+        if crate::swarm::all_ended(&s, self) && swarms.mark_settled(&sid, Some(now())) {
+            self.events.add(json!({"type": "swarm", "event": "done", "swarm": s.id, "title": s.title}));
+            self.notify(
+                &format!("Swarm \"{}\" ({}) has finished: every member has ended. Review the board and close it.", s.title, s.id),
+                true,
+                Some(&format!("swarm:{}", s.id)),
+            );
+        }
+    }
+
+    /// The cost and tokens of the sessions of these workers, for a swarm's roll-up.
+    pub fn swarm_cost(&self, members: &[&str]) -> (f64, u64) {
+        let Some(cost) = self.cost.get() else { return (0.0, 0) };
+        cost.refresh();
+        let spend = cost.sessions(0.0, f64::INFINITY);
+        let (mut usd, mut tokens) = (0.0, 0u64);
+        for id in members {
+            let Some(w) = self.get(id) else { continue };
+            if let Some(s) = spend.get(&w.rec().session_id) {
+                usd += s.usd;
+                tokens += s.input + s.output + s.cache_read + s.cache_write;
+            }
+        }
+        (usd, tokens)
+    }
+
     fn flush(&self) {
         self.flushing.store(false, Ordering::SeqCst);
         let batch = std::mem::take(&mut *self.batch.lock().unwrap());
@@ -3284,8 +3505,15 @@ impl Pool {
             return;
         }
         let name = w.name();
-        self.events
-            .add(json!({"type": "worker", "worker": w.id, "name": name, "event": event, "text": chars(text, 4000)}));
+        let mut ev = json!({"type": "worker", "worker": w.id, "name": name, "event": event, "text": chars(text, 4000)});
+        if let Some(sid) = w.rec().swarm.as_deref()
+            && let Some(swarms) = self.swarms.get()
+            && let Some(s) = swarms.get(sid)
+        {
+            ev["swarm_id"] = json!(s.id);
+            ev["swarm_title"] = json!(s.title);
+        }
+        self.events.add(ev);
         let line = match event {
             "done" => format_end_wakeup("finished", text, w.log.path()),
             "failed" => format_end_wakeup("failed", text, w.log.path()),
@@ -3411,6 +3639,7 @@ impl Pool {
             role: rec.role.clone(),
             can_message: vec![],
             max_peer_turns: rec.max_peer_turns,
+            swarm: rec.swarm.clone(),
         };
         let inherited_peers = (!rec.can_message.is_empty() || !rec.peer_turns.is_empty())
             .then(|| (prev.id.clone(), rec.can_message.clone(), rec.peer_turns.clone()));
@@ -3630,6 +3859,7 @@ impl Pool {
             harness: harness.map(String::from),
             tools,
             worktree: tree.clone(),
+            swarm: s.swarm.clone(),
             ..Record::default()
         };
         // Never started: no record and no newly created worktree stay behind.
@@ -4921,6 +5151,7 @@ mod tests {
                 role: None,
                 can_message: vec!["wb".into()],
                 max_peer_turns: None,
+                swarm: None,
             })
             .await
             .err()

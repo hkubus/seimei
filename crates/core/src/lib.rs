@@ -36,6 +36,7 @@ pub mod search;
 pub mod secrets;
 pub mod sessions;
 pub mod style;
+pub mod swarm;
 pub mod t3_code;
 pub mod tasks;
 pub mod terminal;

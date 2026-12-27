@@ -125,6 +125,11 @@ pub struct Task {
     /// When a review-drift reminder was last emitted for this task; cleared when its state changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_reminded: Option<f64>,
+    /// The swarm this task belongs to (swarms.json); None for a plain task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_title: Option<String>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -423,6 +428,8 @@ impl Board {
             note,
             note_manual,
             drift_reminded: None,
+            swarm_id: None,
+            swarm_title: None,
             other: Map::new(),
         };
         self.data.tasks.push(t.clone());
@@ -626,6 +633,16 @@ impl Board {
     /// The task a shikigami works on.
     pub fn current(&self, worker: &str) -> Option<&Task> {
         self.current_index(worker).map(|i| &self.data.tasks[i])
+    }
+
+    /// The task a shikigami works on, to change (its swarm tags, say); saves and flashes after.
+    pub fn tag_current(&mut self, worker: &str, swarm_id: &str, swarm_title: &str) -> bool {
+        let Some(i) = self.current_index(worker) else { return false };
+        self.data.tasks[i].swarm_id = Some(swarm_id.into());
+        self.data.tasks[i].swarm_title = Some(swarm_title.into());
+        self.data.tasks[i].updated = now();
+        self.changed();
+        true
     }
 
     /// A new shikigami's task: the one `link` names, or one of its own.
@@ -945,6 +962,8 @@ impl Board {
                     note: None,
                     note_manual: false,
                     drift_reminded: None,
+                    swarm_id: None,
+                    swarm_title: None,
                     other: Map::new(),
                 });
                 touch(&item.project);

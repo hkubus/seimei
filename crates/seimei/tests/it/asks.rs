@@ -51,6 +51,7 @@ async fn asking(app: &seimei_server::App, name: &str, work: &Path) -> Arc<Worker
         role: None,
         can_message: vec![],
         max_peer_turns: None,
+        swarm: None,
     };
     let w = app.pool.summon(s).await.unwrap();
     let w2 = w.clone();
