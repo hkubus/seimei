@@ -2285,7 +2285,26 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
             );
         }
 
-        let input_entity = per_aid_input.unwrap_or_else(|| app.secret_input.clone());
+        // P0 fix: never fall back to the shared `app.secret_input` — that would
+        // show/submit a secret typed for a different approval card. Render a
+        // disabled placeholder until the per-aid input exists.
+        let Some(input_entity) = per_aid_input else {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_h(px(48.0))
+                    .px(px(12.0))
+                    .py(px(12.0))
+                    .rounded(px(M3Shape::MD))
+                    .bg(t.surface_lowest)
+                    .border_1()
+                    .border_color(t.outline_variant)
+                    .text_size(px(13.0))
+                    .text_color(t.text_3)
+                    .child("Loading secure input..."),
+            );
+            return card;
+        };
         let val_empty = input_entity.read(cx).value().trim().is_empty();
         let revealed = app.state.secret_revealed.contains(&aid);
         let aid_eye = aid.clone();
@@ -2300,7 +2319,30 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
                     .bg(t.surface_lowest)
                     .border_1()
                     .border_color(t.outline_variant)
-                    .child(input_entity.clone()),
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(input_entity.clone())
+                    .child(
+                        div().flex().justify_end().child(
+                            icon_btn(
+                                ElementId::Name(SharedString::from(format!("{prefix}-sec-eye-{}", ev.id))),
+                                if revealed { Icon::EyeOff } else { Icon::Eye },
+                                18.0,
+                                t.text_3,
+                            )
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                let next_rev = !app.state.secret_revealed.remove(&aid_eye);
+                                if next_rev {
+                                    app.state.secret_revealed.insert(aid_eye.clone());
+                                }
+                                if let Some(inp) = app.secret_inputs.get(&aid_eye) {
+                                    inp.update(cx, |i, cx| i.set_masked(!next_rev, cx));
+                                }
+                                cx.notify();
+                            })),
+                        ),
+                    ),
             );
         } else {
             card = card.child(

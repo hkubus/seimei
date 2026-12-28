@@ -680,6 +680,10 @@ fn check_series(s: &JVal, is_bar: bool) -> Result<ChartKind, String> {
         if !is_absent(se.get("name")) && !is_text(se.get("name"), 60, 0) {
             return Err(format!("{which}: name must be text, at most 60 characters"));
         }
+        // P1 re-gate fix 5: reject before allocating or iterating (DoS cap).
+        if data_arr.len() > MAX_POINTS {
+            return Err(format!("{which} has {} values, at most {MAX_POINTS}", data_arr.len()));
+        }
         let mut data = Vec::with_capacity(data_arr.len());
         for v in data_arr {
             if matches!(v, JVal::Null) {
@@ -755,6 +759,11 @@ fn check_scatter(s: &JVal) -> Result<ChartKind, String> {
         if !is_absent(se.get("name")) && !is_text(se.get("name"), 60, 0) {
             return Err(format!("{which}: name must be text, at most 60 characters"));
         }
+        // P1 fix: check total BEFORE allocating to prevent DoS via huge arrays.
+        total += pts_arr.len();
+        if total > MAX_POINTS {
+            return Err(format!("{total} points, at most {MAX_POINTS} in all"));
+        }
         let mut points = Vec::with_capacity(pts_arr.len());
         for p in pts_arr {
             let (Some(x), Some(y)) = (p.get("x").and_then(JVal::as_num), p.get("y").and_then(JVal::as_num)) else {
@@ -769,11 +778,7 @@ fn check_scatter(s: &JVal) -> Result<ChartKind, String> {
             }
             points.push(ScatterPoint { x, y, label: p.get("label").and_then(JVal::as_str).map(String::from) });
         }
-        total += points.len();
         series.push(ScatterSeries { name: se.get("name").and_then(JVal::as_str).map(String::from), points });
-    }
-    if total > MAX_POINTS {
-        return Err(format!("{total} points, at most {MAX_POINTS} in all"));
     }
 
     Ok(ChartKind::Scatter {
@@ -1396,7 +1401,7 @@ pub fn squarify(values: &[f64], w: f64, h: f64) -> Vec<Tile> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     fn load_cases() -> Value {
         let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tests/cases/charts.json"))
@@ -1463,5 +1468,51 @@ mod tests {
             let got = nice_ticks(lo, hi, count);
             assert_eq!(got, expected, "tick case {idx}: lo={lo} hi={hi} count={count}");
         }
+    }
+
+    #[test]
+    fn line_bar_data_dos_cap_rejects_oversized_arrays() {
+        // P1 re-gate fix 5: line/bar series data arrays larger than MAX_POINTS
+        // must be rejected before allocating or iterating.
+        // x is kept small (2 entries) so the pre-existing x cap does NOT fire first;
+        // the error must come from the series.data cap.
+        let big_data: Vec<Value> = (0..=MAX_POINTS).map(|i| json!(i)).collect();
+        let src = json!({
+            "type": "line",
+            "x": ["a", "b"],
+            "series": [{"name": "s", "data": big_data}],
+        });
+        let result = parse_chart(&src.to_string());
+        assert!(result.is_err(), "expected error for {} data points", MAX_POINTS + 1);
+        let err = result.unwrap_err();
+        // Must be the series.data cap, not the x cap.
+        assert!(
+            err.contains("series") && err.contains("at most"),
+            "error should be from series.data cap, not x cap: {err}"
+        );
+        assert!(!err.starts_with("x has"), "error must not be from the x cap: {err}");
+
+        // Also verify scatter points cap still works.
+        let big_points: Vec<Value> = (0..=MAX_POINTS).map(|i| json!({"x": i, "y": i})).collect();
+        let src = json!({
+            "type": "scatter",
+            "series": [{"name": "s", "points": big_points}],
+        });
+        let result = parse_chart(&src.to_string());
+        assert!(result.is_err(), "expected error for {} scatter points", MAX_POINTS + 1);
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("series") || err.contains("points"),
+            "scatter error should mention series or points: {err}"
+        );
+
+        // Verify exactly MAX_POINTS is accepted (with matching x length).
+        let ok_data: Vec<Value> = (0..MAX_POINTS).map(|i| json!(i)).collect();
+        let src = json!({
+            "type": "line",
+            "x": (0..MAX_POINTS).map(|i| json!(i)).collect::<Vec<_>>(),
+            "series": [{"name": "s", "data": ok_data}],
+        });
+        assert!(parse_chart(&src.to_string()).is_ok(), "exactly MAX_POINTS should be accepted");
     }
 }

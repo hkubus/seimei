@@ -94,7 +94,7 @@ pub fn to_pcm16_le(samples: &[f32]) -> Vec<u8> {
 
 pub fn from_pcm16_le(bytes: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
+    for chunk in bytes.as_chunks::<2>().0 {
         let s = i16::from_le_bytes([chunk[0], chunk[1]]);
         out.push(f32::from(s) / 32768.0);
     }

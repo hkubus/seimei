@@ -440,7 +440,7 @@ mod tests {
             let off = u16::from_be_bytes([name[rec + 10], name[rec + 11]]) as usize;
             if name_id == 1 && platform_id == 3 {
                 let raw = name.get(string_offset + off..string_offset + off + len)?;
-                let u16s: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                let u16s: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
                 return String::from_utf16(&u16s).ok();
             }
         }

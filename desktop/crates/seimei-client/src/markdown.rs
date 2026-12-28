@@ -782,7 +782,7 @@ fn format_file_label(label: &str, start: usize, end: usize) -> String {
 
 fn is_local_image(path: &str) -> bool {
     const EXTS: [&str; 5] = [".png", ".jpg", ".jpeg", ".webp", ".gif"];
-    EXTS.iter().any(|ext| path.len() >= ext.len() && path[path.len() - ext.len()..].eq_ignore_ascii_case(ext))
+    EXTS.iter().any(|ext| path.get(path.len().saturating_sub(ext.len())..).is_some_and(|s| s.eq_ignore_ascii_case(ext)))
 }
 
 pub fn percent_decode(s: &str) -> String {
@@ -793,13 +793,15 @@ pub fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(val) = u8::from_str_radix(&s[i + 1..i + 3], 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = bytes[i + 1];
+            let lo = bytes[i + 2];
+            if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() {
+                let val = (hi as char).to_digit(16).unwrap() * 16 + (lo as char).to_digit(16).unwrap();
+                out.push(val as u8);
+                i += 3;
+                continue;
+            }
         }
         out.push(bytes[i]);
         i += 1;
@@ -920,5 +922,38 @@ mod tests {
         assert!(matches!(blocks[0], Block::Heading { level: 1, .. }));
         assert!(matches!(blocks[1], Block::Paragraph(_)));
         assert!(matches!(blocks[2], Block::List { ref items, .. } if items.len() == 2));
+    }
+
+    #[test]
+    fn percent_decode_handles_multibyte_utf8_without_panic() {
+        // "%€x" — '%' followed by a 3-byte UTF-8 char then ASCII: old code sliced
+        // &s[i+1..i+3] on a non-char-boundary and panicked.
+        assert_eq!(percent_decode("%€x"), "%€x");
+        // "%😀" — '%' followed by a 4-byte UTF-8 char.
+        assert_eq!(percent_decode("%😀"), "%😀");
+        // Valid percent-encoding still decodes.
+        assert_eq!(percent_decode("%41%42"), "AB");
+        assert_eq!(percent_decode("a%20b"), "a b");
+        // '%' at end of string.
+        assert_eq!(percent_decode("abc%"), "abc%");
+        assert_eq!(percent_decode("abc%2"), "abc%2");
+        // Invalid hex digits are left as-is.
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%g1"), "%g1");
+    }
+
+    #[test]
+    fn is_local_image_handles_multibyte_utf8_without_panic() {
+        // "a€bc" — old code did path[path.len()-4..] which split the '€' (3 bytes)
+        // and panicked on a non-char-boundary.
+        assert!(!is_local_image("a€bc"));
+        assert!(!is_local_image("€"));
+        assert!(!is_local_image("a€.pngx"));
+        // Normal cases still work.
+        assert!(is_local_image("foo.png"));
+        assert!(is_local_image("foo.PNG"));
+        assert!(is_local_image("bar.jpeg"));
+        assert!(!is_local_image("foo.txt"));
+        assert!(!is_local_image("png"));
     }
 }

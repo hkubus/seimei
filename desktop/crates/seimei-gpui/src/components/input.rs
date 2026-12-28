@@ -879,7 +879,9 @@ impl EntityInputHandler for TextInput {
         let b = self.utf16_to_utf8(range_utf16.end);
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
         adjusted_range.replace(self.utf8_to_utf16(start)..self.utf8_to_utf16(end));
-        Some(self.value[start..end].to_string())
+        // P0 fix: when masked, never return plaintext to the IME — return bullet
+        // characters of matching length instead. This prevents IME/clipboard leaks.
+        Some(text_for_range_masked(&self.value, start, end, self.masked))
     }
 
     fn selected_text_range(
@@ -936,8 +938,13 @@ impl EntityInputHandler for TextInput {
             .unwrap_or_else(|| self.selected_byte_range());
         self.value.replace_range(range.clone(), new_text);
         self.marked_range = if new_text.is_empty() { None } else { Some(range.start..range.start + new_text.len()) };
+        // P1 fix: `new_selected_range_utf16` is relative to `new_text`, not `self.value`.
+        // Convert the UTF-16 offset against `new_text` to get the correct byte offset.
         let raw_cursor = new_selected_range_utf16
-            .map(|r| range.start + self.utf16_to_utf8(r.end).saturating_sub(range.start))
+            .map(|r| {
+                let byte_offset_in_new = utf16_offset_to_byte_offset(new_text, r.end);
+                range.start + byte_offset_in_new
+            })
             .unwrap_or(range.start + new_text.len());
         self.cursor = floor_char_boundary(&self.value, raw_cursor);
         self.selection_anchor = None;
@@ -976,6 +983,19 @@ fn build_input_font(monospace: bool) -> gpui::Font {
     if monospace { mono_font() } else { sans_font() }
 }
 
+/// Converts a UTF-16 offset within `text` to a byte offset.
+/// Used for IME `new_selected_range_utf16` which is relative to the inserted text.
+fn utf16_offset_to_byte_offset(text: &str, offset_utf16: usize) -> usize {
+    let mut utf16 = 0;
+    for (idx, ch) in text.char_indices() {
+        if utf16 >= offset_utf16 {
+            return idx;
+        }
+        utf16 += ch.len_utf16();
+    }
+    text.len()
+}
+
 fn build_display_string(value: &str, placeholder: &str, masked: bool) -> SharedString {
     if value.is_empty() {
         placeholder.to_string().into()
@@ -984,6 +1004,13 @@ fn build_display_string(value: &str, placeholder: &str, masked: bool) -> SharedS
     } else {
         value.to_string().into()
     }
+}
+
+/// Returns the string that should be exposed to the IME for a byte range.
+/// When `masked` is true, returns bullet characters of matching char count
+/// instead of plaintext — prevents IME/clipboard secret leaks (P0 fix).
+fn text_for_range_masked(value: &str, start: usize, end: usize, masked: bool) -> String {
+    if masked { "\u{2022}".repeat(value[start..end].chars().count()) } else { value[start..end].to_string() }
 }
 
 fn visual_line_count(shaped: &ShapedText, display: &str, line_height: f32) -> usize {
@@ -1391,5 +1418,28 @@ mod tests {
         assert_eq!(clamp_scroll_for_caret(0.0, 216.0, 24.0, 168.0, 72.0), 72.0);
         assert_eq!(clamp_scroll_for_caret(72.0, 24.0, 24.0, 168.0, 72.0), 24.0);
         assert_eq!(clamp_scroll_for_caret(48.0, 96.0, 24.0, 168.0, 72.0), 48.0);
+    }
+
+    #[test]
+    fn masked_text_for_range_never_returns_plaintext() {
+        // P0 regression test: when masked, text_for_range must return bullets,
+        // never the actual secret value.
+        let secret = "hunter2SuperSecret!";
+        // Full range, masked.
+        let result = text_for_range_masked(secret, 0, secret.len(), true);
+        assert_eq!(result, "\u{2022}".repeat(secret.chars().count()));
+        assert!(!result.contains("hunter2"));
+        assert!(!result.contains("SuperSecret"));
+        // Partial range, masked.
+        let result = text_for_range_masked(secret, 0, 7, true);
+        assert_eq!(result, "\u{2022}".repeat(7));
+        // Unmasked returns plaintext (normal behavior).
+        let result = text_for_range_masked(secret, 0, 7, false);
+        assert_eq!(result, "hunter2");
+        // Multibyte chars: bullets match char count, not byte count.
+        let multi = "p\u{00e4}ssw\u{00f6}rd";
+        let result = text_for_range_masked(multi, 0, multi.len(), true);
+        assert_eq!(result, "\u{2022}".repeat(multi.chars().count()));
+        assert_eq!(result.chars().count(), multi.chars().count());
     }
 }

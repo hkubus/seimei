@@ -226,7 +226,7 @@ fn rgba_to_rgb(img: &RgbaImage) -> RgbImage {
     let (w, h) = img.dimensions();
     let raw = img.as_raw();
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-    for px in raw.chunks_exact(4) {
+    for px in raw.as_chunks::<4>().0 {
         rgb.extend_from_slice(&px[..3]);
     }
     ImageBuffer::from_raw(w, h, rgb).expect("rgb dimensions match")

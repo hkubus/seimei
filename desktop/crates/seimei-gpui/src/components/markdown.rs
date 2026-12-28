@@ -36,6 +36,16 @@ struct ActiveTextSelection {
 static ACTIVE_SELECTION: OnceLock<Mutex<Option<ActiveTextSelection>>> = OnceLock::new();
 static LOCAL_IMG_PREFETCHED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
+/// Removes a path from the prefetch cache so a failed prefetch can be retried.
+/// P1 fix: called when a media prefetch fails.
+pub(crate) fn remove_from_prefetched(path: &str) {
+    if let Some(set) = LOCAL_IMG_PREFETCHED.get()
+        && let Ok(mut s) = set.lock()
+    {
+        s.remove(path);
+    }
+}
+
 type MdParseCache = HashMap<(u64, usize, bool), Arc<[Block]>>;
 type MathImgEntry = Option<(Arc<RenderImage>, f32, f32)>;
 

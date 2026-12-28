@@ -307,6 +307,9 @@ pub fn rgb_from_argb(argb: u32) -> (u8, u8, u8) {
 
 pub fn argb_from_hex(hex: &str) -> Option<u32> {
     let h = hex.trim().trim_start_matches('#');
+    if !h.is_ascii() {
+        return None;
+    }
     match h.len() {
         3 => {
             let r = u8::from_str_radix(&h[0..1], 16).ok()? * 17;

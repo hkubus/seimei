@@ -1499,7 +1499,7 @@ impl SeimeiApp {
                     .and_then(|a| a["tool_id"].as_str())
                     .filter(|s| !s.is_empty())
                     .map(String::from);
-                let atts: Vec<_> = d.attachments.drain(..).collect();
+                let atts: Vec<_> = std::mem::take(&mut d.attachments);
                 let q = d.quote.take();
                 d.detail_slash_dismissed = false;
                 d.detail_slash_active = 0;
