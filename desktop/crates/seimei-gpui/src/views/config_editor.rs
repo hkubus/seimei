@@ -77,7 +77,13 @@ fn join_shell_args(args: &[String]) -> String {
     args.iter()
         .map(|a| {
             if a.is_empty()
-                || a.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`' | '!' | '#' | '&' | ';' | '|' | '<' | '>' | '(' | ')'))
+                || a.chars().any(|c| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '"' | '\'' | '\\' | '$' | '`' | '!' | '#' | '&' | ';' | '|' | '<' | '>' | '(' | ')'
+                        )
+                })
             {
                 format!("'{}'", a.replace('\\', "\\\\").replace('\'', "\\'"))
             } else {
@@ -102,9 +108,9 @@ fn split_shell_args(s: &str) -> Vec<String> {
             has_content = true;
             if c == '\\' {
                 if let Some(&next) = chars.peek()
-                    && next == '\''
+                    && (next == '\\' || next == '\'')
                 {
-                    cur.push('\'');
+                    cur.push(next);
                     chars.next();
                     continue;
                 }
@@ -174,6 +180,21 @@ fn b_or(v: &Value, key: &str, default: bool) -> bool {
     v.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
 
+/// Merges form-extracted keys over the original object, preserving unknown keys.
+/// Used to keep unsupported/extra config keys (e.g. `models.fable`, `approvals.deny_paths`,
+/// `theme.dark`, `theme.light`) intact across form round-trips.
+fn merge_preserving_extra(original: &Value, form_keys: Value) -> Value {
+    let mut result = original.clone();
+    if let (Value::Object(orig_map), Value::Object(form_map)) = (&mut result, &form_keys) {
+        for (k, v) in form_map {
+            orig_map.insert(k.clone(), v.clone());
+        }
+    } else {
+        result = form_keys;
+    }
+    result
+}
+
 /// Converts the server's `GET /api/config` JSON `config` object into the editable form draft (`makeDraft` in web/config.js).
 pub(crate) fn make_form_draft(cfg: &Value) -> Value {
     let srv = &cfg["server"];
@@ -236,14 +257,14 @@ pub(crate) fn make_form_draft(cfg: &Value) -> Value {
         },
         "host": { "about": s_or(host, "about", "computer") },
         "sessions": { "terminal": s_or(sess, "terminal", "") },
-        "theme": {
+        "theme": merge_preserving_extra(th, json!({
             "preset": s_or(th, "preset", "catppuccin"),
             "mode": s_or(th, "mode", "system"),
             "accent": s_or(th, "accent", ""),
             "primary": s_or(th, "primary", ""),
             "seed": s_or(th, "seed", ""),
             "name": s_or(th, "name", ""),
-        },
+        })),
         "dispatcher": {
             "harness": s_or(disp, "harness", ""),
             "model": s_or(disp, "model", ""),
@@ -251,16 +272,16 @@ pub(crate) fn make_form_draft(cfg: &Value) -> Value {
             "cwd": s_or(disp, "cwd", "~"),
             "compact_window": num_str(disp, "compact_window", "400000"),
         },
-        "models": {
+        "models": merge_preserving_extra(models, json!({
             "work": s_or(models, "work", "opus"),
             "routine": s_or(models, "routine", "sonnet"),
             "quick": s_or(models, "quick", "haiku"),
             "context": s_or(models, "context", "1m"),
-        },
-        "approvals": {
+        })),
+        "approvals": merge_preserving_extra(appr, json!({
             "dispatcher": s_or(appr, "dispatcher", "default"),
             "shikigami": s_or(appr, "shikigami", "default"),
-        },
+        })),
         "workers": { "harness": s_or(workers, "harness", "") },
         "agents": agents,
         "plugins_builtin": plugins_builtin,
@@ -370,14 +391,14 @@ pub(crate) fn draft_to_payload(d: &Value) -> Result<Value, String> {
             },
             "host": { "about": s_or(&d["host"], "about", "computer").trim() },
             "sessions": { "terminal": s_or(&d["sessions"], "terminal", "").trim() },
-            "theme": {
+            "theme": merge_preserving_extra(&d["theme"], json!({
                 "preset": s_or(&d["theme"], "preset", "catppuccin"),
                 "mode": s_or(&d["theme"], "mode", "system"),
                 "accent": s_or(&d["theme"], "accent", "").trim(),
                 "primary": s_or(&d["theme"], "primary", "").trim(),
                 "seed": s_or(&d["theme"], "seed", "").trim(),
                 "name": s_or(&d["theme"], "name", "").trim(),
-            },
+            })),
             "dispatcher": {
                 "harness": s_or(disp, "harness", "").trim(),
                 "model": s_or(disp, "model", "").trim(),
@@ -470,8 +491,7 @@ fn json_obj_to_toml_table(map: &Map<String, Value>) -> toml_edit::Table {
 
 /// Returns true if a JSON object has any non-empty values.
 fn json_obj_has_content(map: &Map<String, Value>) -> bool {
-    map.values()
-        .any(|v| !(v.as_str().is_some_and(str::is_empty) || v.as_array().is_some_and(Vec::is_empty)))
+    map.values().any(|v| !(v.as_str().is_some_and(str::is_empty) || v.as_array().is_some_and(Vec::is_empty)))
 }
 
 /// Converts the validated form draft to Raw TOML using `toml_edit` for correct
@@ -534,9 +554,7 @@ pub(crate) fn draft_to_toml(d: &Value) -> Result<String, String> {
                 sources_table.insert(k, toml_edit::Item::Value(json_to_toml_value(v)));
             }
             // Get or create the asr table and add sources to it.
-            let asr_entry = root
-                .entry("asr")
-                .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+            let asr_entry = root.entry("asr").or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
             if let toml_edit::Item::Table(asr_table) = asr_entry {
                 asr_table.insert("sources", toml_edit::Item::Table(sources_table));
             }
@@ -560,15 +578,17 @@ fn toml_item_to_json(item: &toml_edit::Item) -> Value {
             }
             Value::Object(map)
         }
-        Item::ArrayOfTables(arr) => {
-            Value::Array(arr.iter().map(|t| {
-                let mut map = Map::new();
-                for (k, v) in t.iter() {
-                    map.insert(k.to_string(), toml_item_to_json(v));
-                }
-                Value::Object(map)
-            }).collect())
-        }
+        Item::ArrayOfTables(arr) => Value::Array(
+            arr.iter()
+                .map(|t| {
+                    let mut map = Map::new();
+                    for (k, v) in t.iter() {
+                        map.insert(k.to_string(), toml_item_to_json(v));
+                    }
+                    Value::Object(map)
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -1932,7 +1952,7 @@ mod tests {
 
     #[test]
     fn toml_roundtrip_preserves_supported_server_keys() {
-        // P0-9: form->raw serialization must not delete supported keys like
+        // P0-9 re-gate fix 2: form->raw serialization must not delete supported keys like
         // models.fable, approvals.deny_paths, theme.dark/light, plugin/asr fields.
         let cfg = json!({
             "models": { "work": "opus", "routine": "sonnet", "quick": "haiku", "fable": "fable-1", "context": "1m" },
@@ -1941,16 +1961,42 @@ mod tests {
             "asr": { "mode": "transcribe", "language": "en", "google_model": "latest_long" },
         });
         let draft = make_form_draft(&cfg);
+
+        // Verify extra keys are preserved in the draft itself.
+        assert_eq!(draft["models"]["fable"], "fable-1", "draft must preserve models.fable");
+        assert_eq!(
+            draft["approvals"]["deny_paths"],
+            json!(["/etc", "/root"]),
+            "draft must preserve approvals.deny_paths"
+        );
+        assert_eq!(draft["theme"]["dark"]["primary"], "#88c0d0", "draft must preserve theme.dark.primary");
+        assert_eq!(draft["theme"]["light"]["primary"], "#5e81ac", "draft must preserve theme.light.primary");
+
         let toml_text = draft_to_toml(&draft).expect("draft_to_toml");
         let parsed = toml_to_draft(&toml_text, &cfg);
         let payload = draft_to_payload(&parsed).expect("valid payload");
 
-        // These keys should survive the round-trip.
+        // These keys should survive the full round-trip (form -> toml -> form -> payload).
         assert_eq!(payload["config"]["models"]["work"], "opus");
+        assert_eq!(payload["config"]["models"]["fable"], "fable-1", "payload must preserve models.fable");
         assert_eq!(payload["config"]["approvals"]["dispatcher"], "default");
+        assert_eq!(
+            payload["config"]["approvals"]["deny_paths"],
+            json!(["/etc", "/root"]),
+            "payload must preserve approvals.deny_paths"
+        );
         assert_eq!(payload["config"]["theme"]["preset"], "nord");
+        assert_eq!(
+            payload["config"]["theme"]["dark"]["primary"], "#88c0d0",
+            "payload must preserve theme.dark.primary"
+        );
+        assert_eq!(
+            payload["config"]["theme"]["light"]["primary"], "#5e81ac",
+            "payload must preserve theme.light.primary"
+        );
         assert_eq!(payload["config"]["asr"]["mode"], "transcribe");
         assert_eq!(payload["config"]["asr"]["language"], "en");
+        assert_eq!(payload["config"]["asr"]["google_model"], "latest_long");
     }
 
     #[test]
@@ -1999,6 +2045,15 @@ enabled = ["desktop", "my,plugin", "watch"]
             vec!["--path".into(), "/foo/bar'bass".into()],
             vec!["simple".into(), "args".into(), "here".into()],
             vec!["".into(), "empty".into()],
+            // Backslash round-trip cases (P0 re-gate fix 1):
+            // join_shell_args escapes \ -> \\ inside single quotes,
+            // split_shell_args must un-escape \\ -> \ and \' -> '.
+            vec!["--regex".into(), "\\d+\\w+".into()],
+            vec!["--path".into(), "C:\\temp".into()],
+            vec!["--path".into(), "C:\\temp\\new folder".into()],
+            vec!["back\\slash".into()],
+            vec!["--opt".into(), "a\\b\\c".into(), "plain".into()],
+            vec!["quote\\'backslash\\\\".into()],
         ];
         for args in cases {
             let joined = join_shell_args(&args);

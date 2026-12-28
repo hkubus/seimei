@@ -93,7 +93,6 @@ pub struct SeimeiApp {
     pub swarm_composer_input: Entity<TextInput>,
     pub search_input: Entity<TextInput>,
     pub seed_input: Entity<TextInput>,
-    pub secret_input: Entity<TextInput>,
     pub deny_note_input: Entity<TextInput>,
     pub thread_rename_input: Entity<TextInput>,
     pub summary_input: Entity<TextInput>,
@@ -258,7 +257,6 @@ impl SeimeiApp {
                     let _ = weak_seed.update(cx, |app, cx| app.set_material_seed(v, window, cx));
                 })
         });
-        let secret_input = cx.new(|cx| TextInput::new("Secret value", cx).masked(true).monospace(true));
         let deny_note_input = cx.new(|cx| TextInput::new("Reason (optional)", cx).font_size(14.0, 20.0));
         let weak_rename = weak.clone();
         let thread_rename_input = cx.new(|cx| {
@@ -419,7 +417,6 @@ impl SeimeiApp {
             swarm_composer_input,
             search_input,
             seed_input,
-            secret_input,
             deny_note_input,
             thread_rename_input,
             summary_input,
@@ -591,8 +588,13 @@ impl SeimeiApp {
         self.swarm_composer_input.update(cx, |i, cx| i.clear(cx));
         let sid = id.clone();
         let body_text = text.clone();
+        let auth_gen_at_start = self.auth_gen;
         let rx = self.runtime.dispatch(async move { c.swarm_post(&sid, &body_text).await.map_err(|e| e.to_string()) });
         self.spawn_bg(rx, cx, move |app, res, cx| {
+            // P1 re-gate fix 4: bail if auth generation changed (logout/server switch).
+            if app.auth_gen != auth_gen_at_start {
+                return;
+            }
             app.state.swarm_posting = false;
             match res {
                 Ok(v) => {
@@ -686,19 +688,26 @@ impl SeimeiApp {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| id.clone());
         let sid = id.clone();
+        let auth_gen_at_start = self.auth_gen;
         let rx = self
             .runtime
             .dispatch(async move { c.swarm_close(&sid, remove_worktrees).await.map_err(|e| e.to_string()) });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(_) => {
-                app.state.swarms.retain(|s| s.id != id);
-                if app.state.open_swarm_id.as_deref() == Some(id.as_str()) {
-                    app.close_swarm_detail(cx);
-                }
-                app.show_snack(format!("Swarm \"{title}\" closed"), None, cx);
-                cx.notify();
+        self.spawn_bg(rx, cx, move |app, res, cx| {
+            // P1 re-gate fix 4: bail if auth generation changed (logout/server switch).
+            if app.auth_gen != auth_gen_at_start {
+                return;
             }
-            Err(_) => app.show_snack("Couldn't close the swarm".into(), None, cx),
+            match res {
+                Ok(_) => {
+                    app.state.swarms.retain(|s| s.id != id);
+                    if app.state.open_swarm_id.as_deref() == Some(id.as_str()) {
+                        app.close_swarm_detail(cx);
+                    }
+                    app.show_snack(format!("Swarm \"{title}\" closed"), None, cx);
+                    cx.notify();
+                }
+                Err(_) => app.show_snack("Couldn't close the swarm".into(), None, cx),
+            }
         });
     }
 
@@ -770,7 +779,7 @@ impl SeimeiApp {
         }
     }
 
-    fn all_text_inputs(&self) -> [&Entity<TextInput>; 20] {
+    fn all_text_inputs(&self) -> [&Entity<TextInput>; 19] {
         [
             &self.login_server_input,
             &self.login_password_input,
@@ -781,7 +790,6 @@ impl SeimeiApp {
             &self.swarm_composer_input,
             &self.search_input,
             &self.seed_input,
-            &self.secret_input,
             &self.deny_note_input,
             &self.thread_rename_input,
             &self.summary_input,
@@ -1754,39 +1762,60 @@ impl SeimeiApp {
                 });
             }
             ConfirmAction::PauseSwarm(id) => {
+                let auth_gen_at_start = self.auth_gen;
                 let rx = self.runtime.dispatch(async move { c.swarm_pause(&id).await.map_err(|e| e.to_string()) });
-                self.spawn_bg(rx, cx, |app, res, cx| match res {
-                    Ok(row) => {
-                        if let Some(slot) = app.state.swarms.iter_mut().find(|s| s.id == row.id) {
-                            *slot = row;
-                        }
-                        cx.notify();
+                self.spawn_bg(rx, cx, move |app, res, cx| {
+                    // P1 re-gate fix 4: bail if auth generation changed.
+                    if app.auth_gen != auth_gen_at_start {
+                        return;
                     }
-                    Err(_) => app.show_snack("Couldn't pause the swarm".into(), None, cx),
+                    match res {
+                        Ok(row) => {
+                            if let Some(slot) = app.state.swarms.iter_mut().find(|s| s.id == row.id) {
+                                *slot = row;
+                            }
+                            cx.notify();
+                        }
+                        Err(_) => app.show_snack("Couldn't pause the swarm".into(), None, cx),
+                    }
                 });
             }
             ConfirmAction::ResumeSwarm(id) => {
+                let auth_gen_at_start = self.auth_gen;
                 let rx = self.runtime.dispatch(async move { c.swarm_resume(&id).await.map_err(|e| e.to_string()) });
-                self.spawn_bg(rx, cx, |app, res, cx| match res {
-                    Ok(row) => {
-                        if let Some(slot) = app.state.swarms.iter_mut().find(|s| s.id == row.id) {
-                            *slot = row;
-                        }
-                        cx.notify();
+                self.spawn_bg(rx, cx, move |app, res, cx| {
+                    // P1 re-gate fix 4: bail if auth generation changed.
+                    if app.auth_gen != auth_gen_at_start {
+                        return;
                     }
-                    Err(_) => app.show_snack("Couldn't resume the swarm".into(), None, cx),
+                    match res {
+                        Ok(row) => {
+                            if let Some(slot) = app.state.swarms.iter_mut().find(|s| s.id == row.id) {
+                                *slot = row;
+                            }
+                            cx.notify();
+                        }
+                        Err(_) => app.show_snack("Couldn't resume the swarm".into(), None, cx),
+                    }
                 });
             }
             ConfirmAction::StopSwarm(id) => {
+                let auth_gen_at_start = self.auth_gen;
                 let rx = self.runtime.dispatch(async move { c.swarm_stop(&id).await.map_err(|e| e.to_string()) });
-                self.spawn_bg(rx, cx, |app, res, cx| match res {
-                    Ok(row) => {
-                        if let Some(slot) = app.state.swarms.iter_mut().find(|s| s.id == row.id) {
-                            *slot = row;
-                        }
-                        cx.notify();
+                self.spawn_bg(rx, cx, move |app, res, cx| {
+                    // P1 re-gate fix 4: bail if auth generation changed.
+                    if app.auth_gen != auth_gen_at_start {
+                        return;
                     }
-                    Err(_) => app.show_snack("Couldn't stop the swarm".into(), None, cx),
+                    match res {
+                        Ok(row) => {
+                            if let Some(slot) = app.state.swarms.iter_mut().find(|s| s.id == row.id) {
+                                *slot = row;
+                            }
+                            cx.notify();
+                        }
+                        Err(_) => app.show_snack("Couldn't stop the swarm".into(), None, cx),
+                    }
                 });
             }
             ConfirmAction::CloseSwarm { id, remove_worktrees } => {

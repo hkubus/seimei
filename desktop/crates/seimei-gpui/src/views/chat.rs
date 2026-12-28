@@ -2324,27 +2324,24 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
                     .gap(px(8.0))
                     .child(input_entity.clone())
                     .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .child(
-                                icon_btn(
-                                    ElementId::Name(SharedString::from(format!("{prefix}-sec-eye-{}", ev.id))),
-                                    if revealed { Icon::EyeOff } else { Icon::Eye },
-                                    18.0,
-                                    t.text_3,
-                                )
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    let next_rev = !app.state.secret_revealed.remove(&aid_eye);
-                                    if next_rev {
-                                        app.state.secret_revealed.insert(aid_eye.clone());
-                                    }
-                                    if let Some(inp) = app.secret_inputs.get(&aid_eye) {
-                                        inp.update(cx, |i, cx| i.set_masked(!next_rev, cx));
-                                    }
-                                    cx.notify();
-                                })),
-                            ),
+                        div().flex().justify_end().child(
+                            icon_btn(
+                                ElementId::Name(SharedString::from(format!("{prefix}-sec-eye-{}", ev.id))),
+                                if revealed { Icon::EyeOff } else { Icon::Eye },
+                                18.0,
+                                t.text_3,
+                            )
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                let next_rev = !app.state.secret_revealed.remove(&aid_eye);
+                                if next_rev {
+                                    app.state.secret_revealed.insert(aid_eye.clone());
+                                }
+                                if let Some(inp) = app.secret_inputs.get(&aid_eye) {
+                                    inp.update(cx, |i, cx| i.set_masked(!next_rev, cx));
+                                }
+                                cx.notify();
+                            })),
+                        ),
                     ),
             );
         } else {

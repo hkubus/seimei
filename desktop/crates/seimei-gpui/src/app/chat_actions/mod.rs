@@ -1409,7 +1409,6 @@ impl SeimeiApp {
                             i.set_masked(true, cx);
                         });
                     }
-                    app.secret_input.update(cx, |i, cx| i.clear(cx));
                     app.state.secret_revealed.remove(&aid);
                     app.state.approval_errors.remove(&aid);
                 }

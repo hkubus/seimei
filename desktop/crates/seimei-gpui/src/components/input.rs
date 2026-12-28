@@ -1010,11 +1010,7 @@ fn build_display_string(value: &str, placeholder: &str, masked: bool) -> SharedS
 /// When `masked` is true, returns bullet characters of matching char count
 /// instead of plaintext — prevents IME/clipboard secret leaks (P0 fix).
 fn text_for_range_masked(value: &str, start: usize, end: usize, masked: bool) -> String {
-    if masked {
-        "\u{2022}".repeat(value[start..end].chars().count())
-    } else {
-        value[start..end].to_string()
-    }
+    if masked { "\u{2022}".repeat(value[start..end].chars().count()) } else { value[start..end].to_string() }
 }
 
 fn visual_line_count(shaped: &ShapedText, display: &str, line_height: f32) -> usize {

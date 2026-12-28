@@ -49,10 +49,11 @@ struct ActiveWindow {
 
 /// Normalizes a CLI `--server` URL through `seimei_host::device::normalize()`.
 /// Falls back to stripping whitespace, query, fragment, and trailing slash for LAN `http://` dev overrides.
-/// P1 fix: plain `http://` is only allowed for loopback addresses unless `--allow-insecure-http` is passed.
-fn normalize_cli_server(raw: &str, allow_insecure_http: bool) -> String {
+/// P1 re-gate fix 3: plain `http://` for non-loopback hosts returns `Err` unless
+/// `--allow-insecure-http` is passed. Loopback hosts (127.0.0.1, localhost, ::1) are always allowed.
+fn normalize_cli_server(raw: &str, allow_insecure_http: bool) -> Result<String, String> {
     if let Ok(norm) = device::normalize(raw) {
-        return norm;
+        return Ok(norm);
     }
     let trimmed = raw.trim();
     if let Ok(u) = url::Url::parse(trimmed)
@@ -61,22 +62,20 @@ fn normalize_cli_server(raw: &str, allow_insecure_http: bool) -> String {
         // P1 fix: restrict plain http:// to loopback unless explicitly allowed.
         if u.scheme() == "http" && !allow_insecure_http {
             let host = u.host_str().unwrap_or("");
-            let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
-                || host.starts_with("127.");
+            let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") || host.starts_with("127.");
             if !is_loopback {
-                eprintln!(
-                    "seimei: refusing plain http:// for non-loopback host '{host}'; \
+                return Err(format!(
+                    "refusing plain http:// for non-loopback host '{host}'; \
                      use https:// or pass --allow-insecure-http to override"
-                );
-                return trimmed.trim_end_matches('/').to_string();
+                ));
             }
         }
         let origin = u.origin().ascii_serialization();
         if origin != "null" {
-            return format!("{origin}{}", u.path().trim_end_matches('/'));
+            return Ok(format!("{origin}{}", u.path().trim_end_matches('/')));
         }
     }
-    trimmed.trim_end_matches('/').to_string()
+    Ok(trimmed.trim_end_matches('/').to_string())
 }
 
 fn parse_args() -> CliLaunch {
@@ -95,18 +94,28 @@ fn parse_args() -> CliLaunch {
         match args[i].as_str() {
             "--server" if i + 1 < args.len() => {
                 i += 1;
-                cfg.server = Some(normalize_cli_server(&args[i], allow_insecure_http));
+                match normalize_cli_server(&args[i], allow_insecure_http) {
+                    Ok(s) => cfg.server = Some(s),
+                    Err(e) => {
+                        eprintln!("seimei: {e}");
+                        std::process::exit(2);
+                    }
+                }
             }
             "--allow-insecure-http" => {
                 allow_insecure_http = true;
                 // Re-normalize server if it was already set.
-                if let Some(s) = cfg.server.take() {
-                    cfg.server = Some(normalize_cli_server(&s, true));
+                if let Some(s) = cfg.server.take()
+                    && let Ok(normalized) = normalize_cli_server(&s, true)
+                {
+                    cfg.server = Some(normalized);
                 }
             }
             "--password" if i + 1 < args.len() => {
                 i += 1;
-                eprintln!("seimei: warning: --password is deprecated and insecure (visible in ps); use --password-stdin, --password-file, or SEIMEI_PASSWORD env var");
+                eprintln!(
+                    "seimei: warning: --password is deprecated and insecure (visible in ps); use --password-stdin, --password-file, or SEIMEI_PASSWORD env var"
+                );
                 cfg.password = Some(args[i].clone());
             }
             "--password-stdin" => {
@@ -376,23 +385,26 @@ mod tests {
 
     #[test]
     fn normalizes_cli_server_urls() {
-        assert_eq!(normalize_cli_server("seimei.example.com", false), "https://seimei.example.com");
+        // HTTPS and bare hostnames always work.
+        assert_eq!(normalize_cli_server("seimei.example.com", false).unwrap(), "https://seimei.example.com");
         assert_eq!(
-            normalize_cli_server("  https://seimei.example.com:8443/seimei/#chat  ", false),
+            normalize_cli_server("  https://seimei.example.com:8443/seimei/#chat  ", false).unwrap(),
             "https://seimei.example.com:8443/seimei"
         );
         // Loopback http:// is allowed without the flag.
-        assert_eq!(normalize_cli_server("http://127.0.0.1:8431/", false), "http://127.0.0.1:8431");
-        assert_eq!(normalize_cli_server("http://localhost:8431/", false), "http://localhost:8431");
-        // Non-loopback http:// is refused without --allow-insecure-http (returns trimmed input).
-        assert_eq!(
-            normalize_cli_server("http://192.168.1.10:8431/app/?foo=1#chat", false),
-            "http://192.168.1.10:8431/app/?foo=1#chat"
-        );
+        assert_eq!(normalize_cli_server("http://127.0.0.1:8431/", false).unwrap(), "http://127.0.0.1:8431");
+        assert_eq!(normalize_cli_server("http://localhost:8431/", false).unwrap(), "http://localhost:8431");
+        assert_eq!(normalize_cli_server("http://[::1]:8431/", false).unwrap(), "http://[::1]:8431");
+        assert_eq!(normalize_cli_server("http://127.0.0.2:8431/", false).unwrap(), "http://127.0.0.2:8431");
+        // Non-loopback http:// returns Err without --allow-insecure-http.
+        assert!(normalize_cli_server("http://192.168.1.10:8431/app/?foo=1#chat", false).is_err());
+        assert!(normalize_cli_server("http://example.com:8431/", false).is_err());
+        assert!(normalize_cli_server("http://10.0.0.5/", false).is_err());
         // With --allow-insecure-http, non-loopback http:// is normalized.
         assert_eq!(
-            normalize_cli_server("http://192.168.1.10:8431/app/?foo=1#chat", true),
+            normalize_cli_server("http://192.168.1.10:8431/app/?foo=1#chat", true).unwrap(),
             "http://192.168.1.10:8431/app"
         );
+        assert_eq!(normalize_cli_server("http://example.com:8431/", true).unwrap(), "http://example.com:8431");
     }
 }

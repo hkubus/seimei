@@ -782,9 +782,7 @@ fn format_file_label(label: &str, start: usize, end: usize) -> String {
 
 fn is_local_image(path: &str) -> bool {
     const EXTS: [&str; 5] = [".png", ".jpg", ".jpeg", ".webp", ".gif"];
-    EXTS.iter().any(|ext| {
-        path.get(path.len().saturating_sub(ext.len())..).is_some_and(|s| s.eq_ignore_ascii_case(ext))
-    })
+    EXTS.iter().any(|ext| path.get(path.len().saturating_sub(ext.len())..).is_some_and(|s| s.eq_ignore_ascii_case(ext)))
 }
 
 pub fn percent_decode(s: &str) -> String {
