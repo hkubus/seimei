@@ -58,6 +58,9 @@ const PLOT_CACHE_CAP: usize = 24;
 const CHART_UI_CAP: usize = 128;
 
 static FONT_DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+type ChartSpecCache = HashMap<(u64, usize), Result<Arc<ChartSpec>, String>>;
+
+static CHART_SPEC_CACHE: OnceLock<Mutex<ChartSpecCache>> = OnceLock::new();
 static SVG_CACHE: OnceLock<Mutex<SvgLruCache>> = OnceLock::new();
 static PLOT_CACHE: OnceLock<Mutex<HashMap<u64, CachedPlot>>> = OnceLock::new();
 static FLASH_STATES: OnceLock<Mutex<HashMap<String, ToolFlash>>> = OnceLock::new();
@@ -131,10 +134,10 @@ fn font_db() -> Arc<usvg::fontdb::Database> {
     FONT_DB
         .get_or_init(|| {
             let mut db = usvg::fontdb::Database::new();
-            db.load_font_data(include_bytes!("../../assets/fonts/google-sans-flex-latin.ttf").to_vec());
-            db.load_font_data(include_bytes!("../../assets/fonts/roboto-flex-cyrillic.ttf").to_vec());
-            db.load_font_data(include_bytes!("../../assets/fonts/roboto-mono-latin.ttf").to_vec());
-            db.load_font_data(include_bytes!("../../assets/fonts/roboto-mono-cyrillic.ttf").to_vec());
+            db.load_font_data(crate::assets::FONT_GOOGLE_SANS_LATIN.to_vec());
+            db.load_font_data(crate::assets::FONT_ROBOTO_FLEX_CYR.to_vec());
+            db.load_font_data(crate::assets::FONT_ROBOTO_MONO_LATIN.to_vec());
+            db.load_font_data(crate::assets::FONT_ROBOTO_MONO_CYR.to_vec());
             db.set_sans_serif_family("Google Sans Flex");
             db.set_monospace_family("Roboto Mono");
             Arc::new(db)
@@ -1191,6 +1194,26 @@ fn render_chart_tip_overlay(tip: ChartTooltip, t: &SeimeiTheme) -> Div {
     box_el
 }
 
+fn cached_parse_chart(src: &str) -> Result<Arc<ChartSpec>, String> {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut h);
+    let key = (h.finish(), src.len());
+    let cache = CHART_SPEC_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return hit.clone();
+    }
+    let parsed = parse_chart(src).map(Arc::new);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, parsed.clone());
+    }
+    parsed
+}
+
 /// Renders a ```chart markdown block: valid spec draws the chart, invalid spec shows code + problem note.
 pub fn render_chart_block(
     src: &str,
@@ -1200,7 +1223,7 @@ pub fn render_chart_block(
     t: &SeimeiTheme,
     cx: &mut Context<SeimeiApp>,
 ) -> AnyElement {
-    match parse_chart(src) {
+    match cached_parse_chart(src) {
         Ok(spec) => render_chart_card(&spec, src, key, width, in_modal, t, cx).into_any_element(),
         Err(problem) => div()
             .w_full()

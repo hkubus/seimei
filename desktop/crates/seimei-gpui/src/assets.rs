@@ -4,10 +4,10 @@ use std::borrow::Cow;
 
 use gpui::{App, AssetSource, Hsla, Result, SharedString, Styled, Svg, px, svg};
 
-const FONT_GOOGLE_SANS_LATIN: &[u8] = include_bytes!("../assets/fonts/google-sans-flex-latin.ttf");
-const FONT_ROBOTO_FLEX_CYR: &[u8] = include_bytes!("../assets/fonts/roboto-flex-cyrillic.ttf");
-const FONT_ROBOTO_MONO_LATIN: &[u8] = include_bytes!("../assets/fonts/roboto-mono-latin.ttf");
-const FONT_ROBOTO_MONO_CYR: &[u8] = include_bytes!("../assets/fonts/roboto-mono-cyrillic.ttf");
+pub(crate) const FONT_GOOGLE_SANS_LATIN: &[u8] = include_bytes!("../assets/fonts/google-sans-flex-latin.ttf");
+pub(crate) const FONT_ROBOTO_FLEX_CYR: &[u8] = include_bytes!("../assets/fonts/roboto-flex-cyrillic.ttf");
+pub(crate) const FONT_ROBOTO_MONO_LATIN: &[u8] = include_bytes!("../assets/fonts/roboto-mono-latin.ttf");
+pub(crate) const FONT_ROBOTO_MONO_CYR: &[u8] = include_bytes!("../assets/fonts/roboto-mono-cyrillic.ttf");
 
 const ICON_MARK: &[u8] = include_bytes!("../assets/icons/mark.svg");
 

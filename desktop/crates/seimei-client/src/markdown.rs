@@ -1,6 +1,6 @@
 //! Markdown, inline Pandoc-rule LaTeX math, file:// links, and chart/math fence parser matching web/md.js.
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Inline {
     Text(String),
     Strong(Vec<Inline>),

@@ -998,8 +998,14 @@ impl SeimeiApp {
 
     /// Reads an image from the OS clipboard if present, resizes to <= 1568 px JPEG 0.85, and attaches it.
     pub(crate) fn try_paste_clipboard_image(&mut self, cx: &mut Context<Self>) -> bool {
+        if cx.read_from_clipboard().and_then(|item| item.text()).is_some() {
+            return false;
+        }
         let cur_imgs = self.state.attachments.iter().filter(|a| a.image_b64.is_some()).count();
         let Ok(mut cb) = arboard::Clipboard::new() else { return false };
+        if cb.get_text().is_ok_and(|t| !t.is_empty()) {
+            return false;
+        }
         let Ok(img) = cb.get_image() else { return false };
         if img.width == 0 || img.height == 0 {
             return false;

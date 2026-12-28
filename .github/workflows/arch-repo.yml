@@ -33,7 +33,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             git rust pkgconf clang \
-            dbus fontconfig libxcb libxkbcommon libxkbcommon-x11 mesa pipewire vulkan-icd-loader wayland xdotool
+            alsa-lib dbus fontconfig gtk3 libayatana-appindicator libxcb libxkbcommon libxkbcommon-x11 mesa pipewire vulkan-icd-loader wayland xdotool
 
       - name: Checkout repository
         uses: actions/checkout@v4

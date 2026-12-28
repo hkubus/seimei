@@ -107,7 +107,7 @@ fn parse_bool_like(s: &str) -> Option<bool> {
 
 #[cfg(target_os = "linux")]
 fn detect_platform_reduced_motion() -> bool {
-    // Check GTK settings.ini first (fast, no subprocess).
+    // Check GTK settings.ini and KDE config synchronously (fast, no subprocess).
     if let Some(home) = std::env::var_os("HOME") {
         let base = std::path::PathBuf::from(home);
         for rel in [".config/gtk-4.0/settings.ini", ".config/gtk-3.0/settings.ini"] {
@@ -125,16 +125,20 @@ fn detect_platform_reduced_motion() -> bool {
             return factor <= 0.0;
         }
     }
-    // Fallback to GNOME gsettings when available.
-    if let Ok(out) = std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "enable-animations"])
-        .output()
-        && out.status.success()
-    {
-        let s = String::from_utf8_lossy(&out.stdout);
-        if s.trim() == "false" {
-            return true;
-        }
+    // Probe GNOME gsettings off-thread so startup never blocks on a subprocess.
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_lowercase();
+    if ["gnome", "cinnamon", "mate", "budgie", "unity"].iter().any(|k| desktop.contains(k)) {
+        let _ = std::thread::Builder::new().name("seimei-motion-probe".into()).spawn(|| {
+            if let Ok(out) = std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+                .output()
+                && out.status.success()
+                && String::from_utf8_lossy(&out.stdout).trim() == "false"
+            {
+                REDUCED_MOTION_OVERRIDE.store(true, Ordering::Relaxed);
+                REDUCED_MOTION_INITIALIZED.store(true, Ordering::Relaxed);
+            }
+        });
     }
     false
 }

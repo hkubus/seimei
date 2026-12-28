@@ -4,9 +4,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::TAU;
-use std::time::Instant;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use gpui::{Bounds, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Styled, canvas, div, point, px};
+use gpui::{
+    AnyElement, App, AppContext, Bounds, Context, Element, ElementId, Entity, GlobalElementId, Hsla,
+    InspectorElementId, IntoElement, LayoutId, ParentElement, PathBuilder, Pixels, Render, Styled, Task, Window,
+    canvas, div, point, px,
+};
 
 use crate::assets::{Icon, icon};
 use crate::motion::{
@@ -628,6 +633,141 @@ fn badge_frame(size: f32, canvas_el: impl IntoElement, glyph: Option<(Icon, f32)
     box_el
 }
 
+type PaintFn = Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>;
+
+struct PacedAnimView {
+    paint_fn: Rc<RefCell<PaintFn>>,
+    _ticker: Task<()>,
+}
+
+impl Render for PacedAnimView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let shared = self.paint_fn.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                (shared.borrow())(bounds, window, cx);
+            },
+        )
+        .size_full()
+    }
+}
+
+struct PacedAnimSlotState {
+    entity: Entity<PacedAnimView>,
+    paint_fn: Rc<RefCell<PaintFn>>,
+}
+
+/// Hosts a self-ticking `PacedAnimView` entity so ambient animations repaint in isolation without dirtying `SeimeiApp`.
+struct PacedAnimElement {
+    id: ElementId,
+    active_ms: u64,
+    inactive_ms: u64,
+    paint_fn: PaintFn,
+}
+
+impl IntoElement for PacedAnimElement {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for PacedAnimElement {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, AnyElement) {
+        let active_ms = self.active_ms;
+        let inactive_ms = self.inactive_ms;
+        let paint_fn = self.paint_fn.clone();
+        let entity = window.with_element_state(global_id.unwrap(), |state: Option<PacedAnimSlotState>, window| {
+            if let Some(slot) = state {
+                *slot.paint_fn.borrow_mut() = paint_fn;
+                let entity = slot.entity.clone();
+                (entity, slot)
+            } else {
+                let shared = Rc::new(RefCell::new(paint_fn));
+                let shared_view = shared.clone();
+                let entity = cx.new(|cx| {
+                    let weak = cx.entity().downgrade();
+                    let ticker = window.spawn(cx, async move |cx| {
+                        let mut is_active = true;
+                        loop {
+                            let delay = if is_active { active_ms } else { inactive_ms };
+                            cx.background_executor().timer(Duration::from_millis(delay)).await;
+                            let next = cx
+                                .update(|window, cx| {
+                                    let active = window.is_window_active();
+                                    let alive = weak.update(cx, |_, cx| cx.notify()).is_ok();
+                                    (active, alive)
+                                })
+                                .ok();
+                            match next {
+                                Some((active, true)) => is_active = active,
+                                _ => break,
+                            }
+                        }
+                    });
+                    PacedAnimView { paint_fn: shared_view, _ticker: ticker }
+                });
+                (entity.clone(), PacedAnimSlotState { entity, paint_fn: shared })
+            }
+        });
+        let mut inner = div().size_full().child(entity).into_any_element();
+        let layout_id = inner.request_layout(window, cx);
+        (layout_id, inner)
+    }
+
+    fn prepaint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        inner: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        inner.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        inner: &mut AnyElement,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        inner.paint(window, cx);
+    }
+}
+
+fn paced_anim_canvas(
+    id: impl Into<ElementId>,
+    active_ms: u64,
+    inactive_ms: u64,
+    paint_fn: impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+) -> PacedAnimElement {
+    PacedAnimElement { id: id.into(), active_ms, inactive_ms, paint_fn: Rc::new(paint_fn) }
+}
+
 /// Renders an M3E polygon badge with an optional centered icon and optional working breathing spin.
 #[allow(clippy::too_many_arguments)]
 pub fn shaped_badge(
@@ -642,22 +782,29 @@ pub fn shaped_badge(
 ) -> impl IntoElement {
     let poly = polygon_for(shape_name);
     let frozen = effective_reduced_motion(freeze_motion);
-    let canvas_el = canvas(
-        move |_bounds, _window, _cx| (),
-        move |bounds: Bounds<Pixels>, _, window, _cx| {
-            let (angle, scale) = if spinning && !frozen {
-                // Negative CSS `animation-delay: -phase_ms` advances the cycle forward by `phase_ms`.
+    let canvas_el: AnyElement = if spinning && !frozen {
+        // 9s slow rotation on a small badge moves <0.7px/frame at 15fps; 4fps while unfocused avoids idle GPU burn.
+        paced_anim_canvas(
+            ElementId::Name(gpui::SharedString::from(format!("spin-{shape_name}-{phase_ms}-{}", size as u32))),
+            66,
+            250,
+            move |bounds, window, _cx| {
                 let elapsed_ms = anim_clock_ms().wrapping_add(u64::from(phase_ms));
                 let frac = (elapsed_ms % 9000) as f32 / 9000.0;
-                window.request_animation_frame();
-                (frac * TAU, working_badge_scale(frac))
-            } else {
-                (0.0, 1.0)
-            };
-            paint_polygon(window, bounds, poly, bg, angle, scale);
-        },
-    )
-    .size_full();
+                paint_polygon(window, bounds, poly, bg, frac * TAU, working_badge_scale(frac));
+            },
+        )
+        .into_any_element()
+    } else {
+        canvas(
+            move |_bounds, _window, _cx| (),
+            move |bounds: Bounds<Pixels>, _, window, _cx| {
+                paint_polygon(window, bounds, poly, bg, 0.0, 1.0);
+            },
+        )
+        .size_full()
+        .into_any_element()
+    };
     badge_frame(size, canvas_el, glyph, fg)
 }
 
@@ -719,33 +866,49 @@ pub fn shaped_badge_arrive(
 pub fn morph_loader(size: f32, bg: Hsla, fg: Hsla, freeze_motion: bool) -> impl IntoElement {
     let inner = morph_loader_inner_size(size);
     let frozen = effective_reduced_motion(freeze_motion);
-    let shape_canvas = canvas(
-        move |_bounds, _window, _cx| (),
-        move |bounds: Bounds<Pixels>, _, window, _cx| {
-            if frozen {
+    let shape_canvas: AnyElement = if frozen {
+        canvas(
+            move |_bounds, _window, _cx| (),
+            move |bounds: Bounds<Pixels>, _, window, _cx| {
                 paint_polygon(window, bounds, &LOADER_SHAPES[1], fg, 0.0, 1.0);
-                return;
-            }
-            let t_ms = anim_clock_ms();
-            let cycle = (t_ms % 4900) as f32 / 4900.0;
-            let stage = cycle * 7.0;
-            let idx = (stage.floor() as usize) % 7;
-            let next = (idx + 1) % 7;
-            let local = spring_standard_eval(stage.fract());
-            let angle = cycle * TAU * 2.0;
-            let a = &LOADER_SHAPES[idx];
-            let b = &LOADER_SHAPES[next];
-            let mut pts = [(0.0_f32, 0.0_f32); 48];
-            for i in 0..48 {
-                pts[i] = (a[i].0 + (b[i].0 - a[i].0) * local, a[i].1 + (b[i].1 - a[i].1) * local);
-            }
-            paint_polygon(window, bounds, &pts, fg, angle, 1.0);
-            window.request_animation_frame();
-        },
-    )
-    .size(px(inner));
+            },
+        )
+        .size_full()
+        .into_any_element()
+    } else {
+        paced_anim_canvas(
+            ElementId::Name(gpui::SharedString::from(format!("morph-loader-{}", size as u32))),
+            33,
+            125,
+            move |bounds, window, _cx| {
+                let t_ms = anim_clock_ms();
+                let cycle = (t_ms % 4900) as f32 / 4900.0;
+                let stage = cycle * 7.0;
+                let idx = (stage.floor() as usize) % 7;
+                let next = (idx + 1) % 7;
+                let local = spring_standard_eval(stage.fract());
+                let angle = cycle * TAU * 2.0;
+                let a = &LOADER_SHAPES[idx];
+                let b = &LOADER_SHAPES[next];
+                let mut pts = [(0.0_f32, 0.0_f32); 48];
+                for i in 0..48 {
+                    pts[i] = (a[i].0 + (b[i].0 - a[i].0) * local, a[i].1 + (b[i].1 - a[i].1) * local);
+                }
+                paint_polygon(window, bounds, &pts, fg, angle, 1.0);
+            },
+        )
+        .into_any_element()
+    };
 
-    div().flex_none().size(px(size)).rounded_full().bg(bg).flex().items_center().justify_center().child(shape_canvas)
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded_full()
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().size(px(inner)).child(shape_canvas))
 }
 
 /// Renders the animated wavy progress bar from web/style.css (.tr.k-run .prog).
@@ -756,73 +919,71 @@ pub fn wavy_progress(
     freeze_motion: bool,
 ) -> impl IntoElement {
     let frozen = effective_reduced_motion(freeze_motion);
-    canvas(
-        move |_bounds, _window, _cx| (),
-        move |bounds: Bounds<Pixels>, _, window, _cx| {
-            let w: f32 = bounds.size.width.into();
-            let h: f32 = bounds.size.height.into();
-            if w <= 2.0 || h <= 2.0 {
-                return;
-            }
-            let ox: f32 = bounds.origin.x.into();
-            let oy: f32 = bounds.origin.y.into();
-            let cy = oy + h * 0.5;
-            let now_ms = if frozen { 0 } else { anim_clock_ms() };
-            let phase = if frozen { 0.0 } else { (now_ms % 1200) as f32 / 1200.0 };
+    let paint_wave = move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
+        let w: f32 = bounds.size.width.into();
+        let h: f32 = bounds.size.height.into();
+        if w <= 2.0 || h <= 2.0 {
+            return;
+        }
+        let ox: f32 = bounds.origin.x.into();
+        let oy: f32 = bounds.origin.y.into();
+        let cy = oy + h * 0.5;
+        let now_ms = if frozen { 0 } else { anim_clock_ms() };
+        let phase = if frozen { 0.0 } else { (now_ms % 1200) as f32 / 1200.0 };
 
-            let (wave_start, wave_end) = match fraction {
-                Some(f) if f > 0.0 => (0.0, (w * f.clamp(0.0, 1.0)).max(8.0)),
-                _ => {
-                    let raw = if frozen { 0.25 } else { (now_ms % 1800) as f32 / 1800.0 };
-                    let ind = ease_in_out_cubic(raw);
-                    let seg = w * 0.36;
-                    let start = (ind * (w + seg) - seg).clamp(0.0, w);
-                    let end = (ind * (w + seg)).clamp(0.0, w);
-                    (start, end)
-                }
-            };
+        let (wave_start, wave_end) = match fraction {
+            Some(f) if f > 0.0 => (0.0, (w * f.clamp(0.0, 1.0)).max(8.0)),
+            _ => {
+                let raw = if frozen { 0.25 } else { (now_ms % 1800) as f32 / 1800.0 };
+                let ind = ease_in_out_cubic(raw);
+                let seg = w * 0.36;
+                let start = (ind * (w + seg) - seg).clamp(0.0, w);
+                let end = (ind * (w + seg)).clamp(0.0, w);
+                (start, end)
+            }
+        };
 
-            // Split the flat track around the active wave with 4px gaps so the track never runs behind the wave.
-            let left_end = (wave_start - 4.0).min(w);
-            if left_end > 2.0 {
-                paint_rounded_segment(window, ox, cy, ox + left_end, cy, 4.0, track_color);
-            }
-            let right_start = (wave_end + 4.0).max(0.0);
-            if w - right_start > 2.0 {
-                paint_rounded_segment(window, ox + right_start, cy, ox + w, cy, 4.0, track_color);
-            }
+        // Split the flat track around the active wave with 4px gaps so the track never runs behind the wave.
+        let left_end = (wave_start - 4.0).min(w);
+        if left_end > 2.0 {
+            paint_rounded_segment(window, ox, cy, ox + left_end, cy, 4.0, track_color);
+        }
+        let right_start = (wave_end + 4.0).max(0.0);
+        if w - right_start > 2.0 {
+            paint_rounded_segment(window, ox + right_start, cy, ox + w, cy, 4.0, track_color);
+        }
 
-            // Sine wave active segment (40px wavelength, 3.0px amplitude, 4.0px stroke).
-            if wave_end - wave_start > 2.0 {
-                let mut wb = PathBuilder::stroke(px(4.0));
-                let steps = (((wave_end - wave_start) / 2.5).ceil() as usize).max(8);
-                let mut first_pt = (ox + wave_start, cy);
-                let mut last_pt = (ox + wave_end, cy);
-                for i in 0..=steps {
-                    let x = wave_start + (wave_end - wave_start) * (i as f32 / steps as f32);
-                    let y = cy + ((x / 40.0 - phase) * TAU).sin() * 3.0;
-                    let p = point(px(ox + x), px(y));
-                    if i == 0 {
-                        first_pt = (ox + x, y);
-                        wb.move_to(p);
-                    } else {
-                        last_pt = (ox + x, y);
-                        wb.line_to(p);
-                    }
+        // Sine wave active segment (40px wavelength, 3.0px amplitude, 4.0px stroke).
+        if wave_end - wave_start > 2.0 {
+            let mut wb = PathBuilder::stroke(px(4.0));
+            let steps = (((wave_end - wave_start) / 2.5).ceil() as usize).max(8);
+            let mut first_pt = (ox + wave_start, cy);
+            let mut last_pt = (ox + wave_end, cy);
+            for i in 0..=steps {
+                let x = wave_start + (wave_end - wave_start) * (i as f32 / steps as f32);
+                let y = cy + ((x / 40.0 - phase) * TAU).sin() * 3.0;
+                let p = point(px(ox + x), px(y));
+                if i == 0 {
+                    first_pt = (ox + x, y);
+                    wb.move_to(p);
+                } else {
+                    last_pt = (ox + x, y);
+                    wb.line_to(p);
                 }
-                if let Ok(path) = wb.build() {
-                    window.paint_path(path, active_color);
-                }
-                paint_round_cap(window, first_pt.0, first_pt.1, 2.0, active_color);
-                paint_round_cap(window, last_pt.0, last_pt.1, 2.0, active_color);
             }
-            if !frozen {
-                window.request_animation_frame();
+            if let Ok(path) = wb.build() {
+                window.paint_path(path, active_color);
             }
-        },
-    )
-    .h(px(10.0))
-    .w_full()
+            paint_round_cap(window, first_pt.0, first_pt.1, 2.0, active_color);
+            paint_round_cap(window, last_pt.0, last_pt.1, 2.0, active_color);
+        }
+    };
+    let inner: AnyElement = if frozen {
+        canvas(|_, _, _| (), move |bounds, _, window, cx| paint_wave(bounds, window, cx)).size_full().into_any_element()
+    } else {
+        paced_anim_canvas("wavy-progress", 33, 125, paint_wave).into_any_element()
+    };
+    div().h(px(10.0)).w_full().child(inner)
 }
 
 struct RingAnimState {
@@ -992,31 +1153,28 @@ pub fn animated_chevron(
 /// Three staggered pulsing dots (`.field .live .wait i`) for live dictation waiting states.
 pub fn pulsing_dots(color: Hsla, freeze_motion: bool) -> impl IntoElement {
     let frozen = effective_reduced_motion(freeze_motion);
-    canvas(
-        move |_bounds, _window, _cx| (),
-        move |bounds: Bounds<Pixels>, _, window, _cx| {
-            let ox: f32 = bounds.origin.x.into();
-            let oy: f32 = bounds.origin.y.into();
-            let h: f32 = bounds.size.height.into();
-            let cy = oy + h * 0.5;
-            let now = anim_clock_ms();
-            for i in 0..3_u64 {
-                let alpha = if frozen {
-                    0.8
-                } else {
-                    let frac = (now.wrapping_add(1200 - i * 200) % 1200) as f32 / 1200.0;
-                    pulse_opacity(frac)
-                };
-                paint_round_cap(window, ox + 2.5 + (i as f32) * 9.0, cy, 2.5, color.with_alpha(alpha));
-            }
-            if !frozen {
-                window.request_animation_frame();
-            }
-        },
-    )
-    .w(px(23.0))
-    .h(px(10.0))
-    .flex_none()
+    let paint_dots = move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
+        let ox: f32 = bounds.origin.x.into();
+        let oy: f32 = bounds.origin.y.into();
+        let h: f32 = bounds.size.height.into();
+        let cy = oy + h * 0.5;
+        let now = anim_clock_ms();
+        for i in 0..3_u64 {
+            let alpha = if frozen {
+                0.8
+            } else {
+                let frac = (now.wrapping_add(1200 - i * 200) % 1200) as f32 / 1200.0;
+                pulse_opacity(frac)
+            };
+            paint_round_cap(window, ox + 2.5 + (i as f32) * 9.0, cy, 2.5, color.with_alpha(alpha));
+        }
+    };
+    let inner: AnyElement = if frozen {
+        canvas(|_, _, _| (), move |bounds, _, window, cx| paint_dots(bounds, window, cx)).size_full().into_any_element()
+    } else {
+        paced_anim_canvas("pulsing-dots", 50, 200, paint_dots).into_any_element()
+    };
+    div().w(px(23.0)).h(px(10.0)).flex_none().child(inner)
 }
 
 /// Circular progress ring that smoothly interpolates fill changes over 570ms M3E spring (unless reduced motion).

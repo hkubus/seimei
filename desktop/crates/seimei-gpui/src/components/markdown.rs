@@ -48,10 +48,22 @@ pub(crate) fn remove_from_prefetched(path: &str) {
 
 type MdParseCache = HashMap<(u64, usize, bool), Arc<[Block]>>;
 type MathImgEntry = Option<(Arc<RenderImage>, f32, f32)>;
+type InlineRunsCache = HashMap<(u64, u32, u32, u32), Arc<BuiltInlines>>;
 
 thread_local! {
     static MD_PARSE_CACHE: RefCell<MdParseCache> = RefCell::new(HashMap::new());
     static MATH_IMG_CACHE: RefCell<HashMap<(u64, String), MathImgEntry>> = RefCell::new(HashMap::new());
+    static INLINE_RUNS_CACHE: RefCell<InlineRunsCache> = RefCell::new(HashMap::new());
+}
+
+fn hsla_bits(c: Hsla) -> u32 {
+    let ra = gpui::hsla_to_rgba(c);
+    let mut h = DefaultHasher::new();
+    ra.color.red.to_bits().hash(&mut h);
+    ra.color.green.to_bits().hash(&mut h);
+    ra.color.blue.to_bits().hash(&mut h);
+    ra.alpha.to_bits().hash(&mut h);
+    h.finish() as u32
 }
 
 fn cached_parse_markdown(src: &str, live: bool) -> Arc<[Block]> {
@@ -479,8 +491,16 @@ impl StyleFrame {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct BuiltInlines {
+    text: SharedString,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    font_overrides: Vec<(Range<usize>, SharedString)>,
+    links: Vec<(Range<usize>, LinkAction)>,
+    code_ranges: Vec<Range<usize>>,
+}
+
+struct BuiltInlinesMut {
     text: String,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     font_overrides: Vec<(Range<usize>, SharedString)>,
@@ -488,8 +508,26 @@ struct BuiltInlines {
     code_ranges: Vec<Range<usize>>,
 }
 
+fn cached_build_inline_runs(inlines: &[Inline], base_color: Hsla, t: &SeimeiTheme) -> Arc<BuiltInlines> {
+    let mut h = DefaultHasher::new();
+    inlines.hash(&mut h);
+    let key = (h.finish(), hsla_bits(base_color), hsla_bits(t.primary), hsla_bits(t.text));
+    INLINE_RUNS_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if let Some(hit) = map.get(&key) {
+            return hit.clone();
+        }
+        let built = Arc::new(build_inline_runs(inlines, base_color, t));
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert(key, built.clone());
+        built
+    })
+}
+
 fn build_inline_runs(inlines: &[Inline], base_color: Hsla, t: &SeimeiTheme) -> BuiltInlines {
-    let mut out = BuiltInlines {
+    let mut out = BuiltInlinesMut {
         text: String::new(),
         highlights: Vec::new(),
         font_overrides: Vec::new(),
@@ -497,10 +535,22 @@ fn build_inline_runs(inlines: &[Inline], base_color: Hsla, t: &SeimeiTheme) -> B
         code_ranges: Vec::new(),
     };
     push_inline_runs(inlines, StyleFrame::default(), base_color, t, &mut out);
-    out
+    BuiltInlines {
+        text: SharedString::from(out.text),
+        highlights: out.highlights,
+        font_overrides: out.font_overrides,
+        links: out.links,
+        code_ranges: out.code_ranges,
+    }
 }
 
-fn push_inline_runs(inlines: &[Inline], frame: StyleFrame, base_color: Hsla, t: &SeimeiTheme, out: &mut BuiltInlines) {
+fn push_inline_runs(
+    inlines: &[Inline],
+    frame: StyleFrame,
+    base_color: Hsla,
+    t: &SeimeiTheme,
+    out: &mut BuiltInlinesMut,
+) {
     for item in inlines {
         match item {
             Inline::Text(s) => {
@@ -726,12 +776,14 @@ impl Element for SelectableStyledText {
         let _ = text_layout.paint_foreground(window, cx);
 
         // Set pointer over links, I-beam everywhere else on selectable Markdown text.
-        let mouse_pos = window.mouse_position();
-        let over_link = !self.links.is_empty()
-            && text_layout
+        // Only query pointer position when links exist so static paragraphs do not bust GPUI's view cache on mouse move.
+        let over_link = !self.links.is_empty() && {
+            let mouse_pos = window.mouse_position();
+            text_layout
                 .index_for_position(mouse_pos)
                 .ok()
-                .is_some_and(|ix| self.links.iter().any(|(r, _)| r.contains(&ix)));
+                .is_some_and(|ix| self.links.iter().any(|(r, _)| r.contains(&ix)))
+        };
         window.set_cursor_style(if over_link { CursorStyle::PointingHand } else { CursorStyle::IBeam }, hitbox);
 
         // Clear our selection when the user clicks outside this element (Capture phase runs before target Bubble).
@@ -945,7 +997,7 @@ pub(crate) fn render_styled_segment(
     t: &SeimeiTheme,
     cx: &mut Context<SeimeiApp>,
 ) -> Div {
-    let built = build_inline_runs(segment, color, t);
+    let built = cached_build_inline_runs(segment, color, t);
     let wrap = div()
         .w_full()
         .min_w_0()
@@ -959,13 +1011,13 @@ pub(crate) fn render_styled_segment(
         return wrap;
     }
 
-    let raw_text = SharedString::from(built.text);
+    let raw_text = built.text.clone();
     let mut styled = StyledText::new(raw_text.clone());
     if !built.highlights.is_empty() {
-        styled = styled.with_highlights(built.highlights);
+        styled = styled.with_highlights(built.highlights.clone());
     }
     if !built.font_overrides.is_empty() {
-        styled = styled.with_font_family_overrides(built.font_overrides);
+        styled = styled.with_font_family_overrides(built.font_overrides.clone());
     }
 
     let app_entity = (!built.links.is_empty()).then(|| cx.entity().clone());
@@ -973,8 +1025,8 @@ pub(crate) fn render_styled_segment(
         key: seg_key.to_string(),
         raw_text,
         text: styled,
-        links: built.links,
-        code_ranges: built.code_ranges,
+        links: built.links.clone(),
+        code_ranges: built.code_ranges.clone(),
         code_bg: t.container_high,
         app_entity,
         selection_color: t.primary.with_alpha(0.30),
@@ -1231,5 +1283,14 @@ mod tests {
         assert_eq!(&s[word_range_at(s, 1)], "hello");
         assert_eq!(&s[word_range_at(s, 9)], "world_42");
         assert_eq!(&s[word_range_at(s, 14)], "!");
+    }
+
+    #[test]
+    fn inline_runs_cache_returns_same_arc_for_identical_input() {
+        let t = SeimeiTheme::default();
+        let inlines = parse_inlines("Cached **bold** `code` and $x^2$.");
+        let a = cached_build_inline_runs(&inlines, t.text, &t);
+        let b = cached_build_inline_runs(&inlines, t.text, &t);
+        assert!(Arc::ptr_eq(&a, &b));
     }
 }
