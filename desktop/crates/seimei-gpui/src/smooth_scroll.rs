@@ -130,7 +130,8 @@ pub fn on_wheel(key: &'static str, handle: &ScrollHandle, event: &ScrollWheelEve
     let now = Instant::now();
     let step_y = delta_y * WHEEL_MULTIPLIER;
     let target_y = SCROLL_ANIMS.with(|m| {
-        let base = match m.borrow().get(key) {
+        let map = m.borrow();
+        let base = match map.get(key) {
             Some(ScrollAnim::Glide { target_y, .. }) => {
                 let rem = *target_y - cur_y;
                 if rem.abs() > 0.5 && rem.signum() == step_y.signum() { *target_y } else { cur_y }
@@ -147,8 +148,23 @@ pub fn on_wheel(key: &'static str, handle: &ScrollHandle, event: &ScrollWheelEve
 
     cx.stop_propagation();
     SCROLL_ANIMS.with(|m| {
-        m.borrow_mut().insert(key, ScrollAnim::Glide { handle: handle.clone(), target_y, last_t: now });
+        let mut map = m.borrow_mut();
+        // Preserve last_t when updating an existing glide so that rapid wheel events
+        // don't reset the frame delta. Only set last_t when creating a new glide.
+        match map.get_mut(key) {
+            Some(ScrollAnim::Glide { handle: existing_handle, target_y: existing_target, .. }) => {
+                *existing_handle = handle.clone();
+                *existing_target = target_y;
+            }
+            _ => {
+                map.insert(key, ScrollAnim::Glide { handle: handle.clone(), target_y, last_t: now });
+            }
+        }
     });
+    // Note: do NOT call window.request_animation_frame() here. on_wheel runs during
+    // event dispatch, where current_view() panics (rendered_entity_stack is empty and
+    // draw_phase is None). the built-in scroll listener's cx.notify(current_view)
+    // already schedules the render that calls pump().
 }
 
 /// Smoothly eases `handle` to a specific Y offset (0 at top, negative downward).
@@ -220,6 +236,7 @@ pub fn is_animating_to_bottom(key: &'static str) -> bool {
 }
 
 /// Advances all active smooth scroll animations once per frame and schedules the next VSync frame if needed.
+/// Must only be called from within `render()` (where `current_view()` is valid), not from event handlers.
 pub fn pump(window: &mut Window) -> PumpResult {
     let now = Instant::now();
     let mut result = PumpResult::default();
@@ -328,6 +345,94 @@ mod tests {
     }
 
     #[test]
+    fn step_glide_settles_immediately_when_within_epsilon() {
+        let (next, done) = step_glide(0.0, -0.3, 1.0 / 60.0);
+        assert!(done);
+        assert_eq!(next, -0.3);
+    }
+
+    #[test]
+    fn step_glide_handles_zero_distance() {
+        let (next, done) = step_glide(-100.0, -100.0, 1.0 / 60.0);
+        assert!(done);
+        assert_eq!(next, -100.0);
+    }
+
+    #[test]
+    fn step_glide_positive_direction() {
+        let mut y = -500.0f32;
+        let target = 0.0f32;
+        let mut steps = 0;
+        loop {
+            let (next, done) = step_glide(y, target, 1.0 / 60.0);
+            assert!(next >= y);
+            assert!(next <= target);
+            y = next;
+            steps += 1;
+            if done || steps > 120 {
+                break;
+            }
+        }
+        assert_eq!(y, target);
+        assert!(steps > 5 && steps < 45);
+    }
+
+    #[test]
+    fn step_glide_framerate_independence() {
+        // At different frame rates, the total time to settle should be similar.
+        // 60fps: dt = 16.67ms
+        let mut y_60 = 0.0f32;
+        let target = -200.0f32;
+        let mut t_60 = 0.0f32;
+        loop {
+            let dt = 1.0 / 60.0;
+            let (next, done) = step_glide(y_60, target, dt);
+            y_60 = next;
+            t_60 += dt;
+            if done || t_60 > 2.0 {
+                break;
+            }
+        }
+
+        // 144fps: dt = 6.94ms
+        let mut y_144 = 0.0f32;
+        let mut t_144 = 0.0f32;
+        loop {
+            let dt = 1.0 / 144.0;
+            let (next, done) = step_glide(y_144, target, dt);
+            y_144 = next;
+            t_144 += dt;
+            if done || t_144 > 2.0 {
+                break;
+            }
+        }
+
+        // Both should settle at the target.
+        assert_eq!(y_60, target);
+        assert_eq!(y_144, target);
+        // The time to settle should be within 2x of each other (exponential decay
+        // is framerate-independent in continuous time, but discrete sampling
+        // introduces small differences).
+        assert!((t_60 - t_144).abs() < 0.1);
+    }
+
+    #[test]
+    fn step_glide_large_dt_clamped_behavior() {
+        // A very large dt should still make progress but not overshoot.
+        let (next, _done) = step_glide(0.0, -100.0, 1.0);
+        assert!(next < 0.0);
+        assert!(next >= -100.0);
+    }
+
+    #[test]
+    fn step_glide_tiny_dt_makes_tiny_progress() {
+        let (next, done) = step_glide(0.0, -100.0, 0.0001);
+        assert!(!done);
+        assert!(next < 0.0);
+        assert!(next > -1.0); // Very small progress
+    }
+
+    #[test]
     fn step_ease_to_lands_at_goal_by_duration() {
         let (mid, done_mid) = step_ease_to(0.0, -500.0, 0.12, 0.24);
         assert!(!done_mid);
@@ -336,5 +441,78 @@ mod tests {
         let (end, done_end) = step_ease_to(0.0, -500.0, 0.24, 0.24);
         assert!(done_end);
         assert_eq!(end, -500.0);
+    }
+
+    #[test]
+    fn step_ease_to_settles_immediately_at_goal() {
+        let (next, done) = step_ease_to(-500.0, -500.0, 0.0, 0.24);
+        assert!(done);
+        assert_eq!(next, -500.0);
+    }
+
+    #[test]
+    fn step_ease_to_settles_immediately_within_epsilon() {
+        let (next, done) = step_ease_to(0.0, -0.3, 0.0, 0.24);
+        assert!(done);
+        assert_eq!(next, -0.3);
+    }
+
+    #[test]
+    fn step_ease_to_clamps_elapsed_to_duration() {
+        // Elapsed > duration should clamp to goal.
+        let (next, done) = step_ease_to(0.0, -500.0, 1.0, 0.24);
+        assert!(done);
+        assert_eq!(next, -500.0);
+    }
+
+    #[test]
+    fn step_ease_to_zero_duration() {
+        // Zero duration should be treated as instant.
+        let (next, done) = step_ease_to(0.0, -500.0, 0.001, 0.0);
+        assert!(done);
+        assert_eq!(next, -500.0);
+    }
+
+    #[test]
+    fn step_ease_to_positive_direction() {
+        let (mid, done_mid) = step_ease_to(-500.0, 0.0, 0.12, 0.24);
+        assert!(!done_mid);
+        assert!(mid > -300.0 && mid < 0.0);
+
+        let (end, done_end) = step_ease_to(-500.0, 0.0, 0.24, 0.24);
+        assert!(done_end);
+        assert_eq!(end, 0.0);
+    }
+
+    #[test]
+    fn step_ease_to_monotonic() {
+        let mut prev = 0.0f32;
+        for i in 0..=24 {
+            let t = i as f32 * 0.01;
+            let (next, _) = step_ease_to(0.0, -500.0, t, 0.24);
+            assert!(next <= prev);
+            prev = next;
+        }
+    }
+
+    #[test]
+    fn jump_duration_scales_with_distance() {
+        let short = jump_duration_secs(100.0);
+        let long = jump_duration_secs(5000.0);
+        assert!(short >= 0.22);
+        assert!(long > short);
+        assert!(long <= 0.32); // 0.22 + 0.10 max
+    }
+
+    #[test]
+    fn jump_duration_has_minimum() {
+        let d = jump_duration_secs(0.0);
+        assert_eq!(d, 0.22);
+    }
+
+    #[test]
+    fn jump_duration_has_maximum() {
+        let d = jump_duration_secs(100000.0);
+        assert_eq!(d, 0.32);
     }
 }
