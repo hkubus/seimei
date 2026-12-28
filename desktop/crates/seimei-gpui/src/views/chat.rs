@@ -319,7 +319,8 @@ pub fn render_chat_or_trajectory_with_window(
             app.state.pending_messages.iter().filter(|p| !arrived_cids.contains(p.cid.as_str())).collect()
         };
 
-        let has_chat_swarms = !is_traj && !app.state.swarms.is_empty();
+        let has_chat_swarms = !is_traj
+            && app.state.swarms.iter().any(|s| !crate::views::swarms::is_swarm_settled(&s.status));
         if visible_indices.is_empty() && !has_live_in_lane && pending_visible.is_empty() && !has_chat_swarms {
             if is_traj {
                 thread = thread.child(
@@ -438,8 +439,11 @@ pub fn render_chat_or_trajectory_with_window(
         }
 
         // One live summary card per active swarm in Chat (updated in place from SSE snapshots, matching web/swarms.js).
-        if !is_traj && !app.state.swarms.is_empty() {
-            for s in &app.state.swarms {
+        // Settled swarms (stopped/done/closed) are filtered out: the desktop re-renders the
+        // timeline declaratively each frame, so without this filter a settled card would stay
+        // pinned at the very bottom below all newer messages. They remain on the Agents page.
+        if !is_traj {
+            for s in app.state.swarms.iter().filter(|s| !crate::views::swarms::is_swarm_settled(&s.status)) {
                 thread = thread.child(crate::views::swarms::render_swarm_card(app, s, true, cx));
             }
         }

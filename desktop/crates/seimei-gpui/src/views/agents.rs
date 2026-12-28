@@ -892,6 +892,7 @@ fn render_session_diff_bar(
 }
 
 /// Paired tool call & optional output for `#spage` collapsible Activity blocks (`P1-F07`).
+#[derive(Debug)]
 struct DetailActivityStep {
     is_reasoning: bool,
     name: String,
@@ -901,6 +902,7 @@ struct DetailActivityStep {
     failed: bool,
 }
 
+#[derive(Debug)]
 enum DetailTimelineItem {
     Day(String),
     Event(usize),
@@ -980,11 +982,16 @@ fn build_detail_timeline(events: &[EventRecord], now: f64) -> Vec<DetailTimeline
                 out.push(DetailTimelineItem::Day(day_label(ev.t, now)));
             }
         }
-        if matches!(ev.kind.as_str(), "tool" | "tool_use" | "reasoning") {
+        // `update` and `reasoning` both fold into the collapsible Activity block as
+        // thought steps, matching web/chat.js Renderer.add() which treats them
+        // identically (`ev.type === 'update' || ev.type === 'reasoning'`). Without
+        // `update` here, acp:vibe worker JSONL `{"type":"update","text":...}` blocks
+        // rendered as normal message rows instead of hiding in the dropdown.
+        if matches!(ev.kind.as_str(), "tool" | "tool_use" | "reasoning" | "update") {
             if pending_key.is_empty() {
                 pending_key = format!("act-{}", event_stable_key(ev, idx));
             }
-            if ev.kind == "reasoning" {
+            if ev.kind == "reasoning" || ev.kind == "update" {
                 let txt = ev.text.as_deref().unwrap_or("").trim();
                 if !txt.is_empty() {
                     pending_steps.push(DetailActivityStep {
@@ -2942,6 +2949,62 @@ mod tests {
                 assert_eq!(steps[1].output, "ok 42 passed");
             }
             _ => panic!("expected Activity group"),
+        }
+    }
+
+    #[test]
+    fn build_detail_timeline_folds_update_events_into_activity_thoughts() {
+        // acp:vibe worker JSONL emits {"type":"update","text":...} thinking blocks.
+        // These must fold into the collapsible Activity group, not render as messages.
+        let events = vec![
+            EventRecord::from_value(json!({"id": 1, "t": 100.0, "type": "user", "text": "do the thing"})).unwrap(),
+            EventRecord::from_value(json!({"id": 2, "t": 101.0, "type": "update", "text": "reading files"}))
+                .unwrap(),
+            EventRecord::from_value(json!({"id": 3, "t": 102.0, "type": "update", "text": "planning changes"}))
+                .unwrap(),
+            EventRecord::from_value(
+                json!({"id": 4, "t": 103.0, "type": "tool", "tool_id": "t1", "name": "Bash", "command": "ls"}),
+            )
+            .unwrap(),
+            EventRecord::from_value(json!({"id": 5, "t": 104.0, "type": "update", "text": "   "})).unwrap(),
+            EventRecord::from_value(json!({"id": 6, "t": 105.0, "type": "reasoning", "text": "almost done"})).unwrap(),
+            EventRecord::from_value(json!({"id": 7, "t": 106.0, "type": "assistant", "text": "Done."})).unwrap(),
+        ];
+        let items = build_detail_timeline(&events, 107.0);
+        // Day + User + Activity(4 thought/tool steps) + Assistant = 4 items.
+        // The empty update (id 5) is skipped; update+reasoning+tool all fold together.
+        assert_eq!(items.len(), 4, "items: {items:?}");
+        match &items[2] {
+            DetailTimelineItem::Activity { steps, .. } => {
+                assert_eq!(steps.len(), 4);
+                assert!(steps[0].is_reasoning);
+                assert_eq!(steps[0].summary, "reading files");
+                assert!(steps[1].is_reasoning);
+                assert_eq!(steps[1].summary, "planning changes");
+                assert!(!steps[2].is_reasoning);
+                assert_eq!(steps[2].command, "ls");
+                assert!(steps[3].is_reasoning);
+                assert_eq!(steps[3].summary, "almost done");
+            }
+            other => panic!("expected Activity group, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_detail_timeline_update_only_events_form_own_activity() {
+        // A turn with only update events (no tools) still gets a collapsible group.
+        let events = vec![
+            EventRecord::from_value(json!({"id": 1, "t": 100.0, "type": "update", "text": "thinking..."})).unwrap(),
+            EventRecord::from_value(json!({"id": 2, "t": 101.0, "type": "update", "text": "still thinking"})).unwrap(),
+        ];
+        let items = build_detail_timeline(&events, 102.0);
+        assert_eq!(items.len(), 2); // Day + Activity
+        match &items[1] {
+            DetailTimelineItem::Activity { steps, .. } => {
+                assert_eq!(steps.len(), 2);
+                assert!(steps.iter().all(|s| s.is_reasoning));
+            }
+            other => panic!("expected Activity group, got {other:?}"),
         }
     }
 

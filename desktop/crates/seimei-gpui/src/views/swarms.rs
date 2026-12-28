@@ -18,6 +18,16 @@ fn is_member_busy(state: &str) -> bool {
     matches!(state, "starting" | "running" | "asking")
 }
 
+/// Whether a swarm has reached a terminal state and should no longer pin a live
+/// summary card at the bottom of the Chat timeline. Settled swarms (stopped/done)
+/// remain visible on the Agents page; the web keeps their chat cards at the
+/// chronological position where they first appeared, but the desktop timeline is
+/// re-rendered declaratively each frame, so a settled card would otherwise stay
+/// stuck below all newer messages forever.
+pub(crate) fn is_swarm_settled(status: &str) -> bool {
+    matches!(status, "stopped" | "done" | "closed")
+}
+
 /// Formats compact token counts matching `web/swarms.js`.
 pub(crate) fn fmt_tokens_short(n: u64) -> String {
     if n >= 1_000_000_000 {
@@ -219,11 +229,18 @@ pub(crate) fn render_swarm_card(
                 .gap(px(2.0))
                 .child(
                     M3Type::TITLE_SM
-                        .apply(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text))
+                        .apply(div().w_full().font_weight(FontWeight::SEMIBOLD).text_color(t.text))
                         .child(title.to_string()),
                 )
                 .when(!s.goal.is_empty(), |el| {
-                    el.child(M3Type::BODY_MD.apply(div().text_color(t.text_2).line_clamp(2)).child(s.goal.clone()))
+                    // w_full() constrains the text to the titles column width so it wraps
+                    // instead of clipping at the right edge (web: overflow-wrap: anywhere
+                    // + -webkit-line-clamp: 2; GPUI has no overflow-wrap equivalent).
+                    el.child(
+                        M3Type::BODY_MD
+                            .apply(div().w_full().text_color(t.text_2).line_clamp(2))
+                            .child(s.goal.clone()),
+                    )
                 }),
         )
         .child(render_status_badge(&s.status, t));
@@ -908,5 +925,41 @@ mod tests {
         assert_eq!(fmt_tokens_short(2_500_000), "2.5M");
         assert_eq!(fmt_usd_short(0.42), "$0.42");
         assert_eq!(fmt_usd_short(142.6), "$143");
+    }
+
+    #[test]
+    fn settled_swarm_statuses_are_filtered_from_chat_cards() {
+        // Terminal states must not pin a card at the bottom of the chat timeline.
+        assert!(is_swarm_settled("stopped"));
+        assert!(is_swarm_settled("done"));
+        assert!(is_swarm_settled("closed"));
+        // Active/transient states keep their live card.
+        assert!(!is_swarm_settled("running"));
+        assert!(!is_swarm_settled("starting"));
+        assert!(!is_swarm_settled("asking"));
+        assert!(!is_swarm_settled("paused"));
+        assert!(!is_swarm_settled(""));
+    }
+
+    #[test]
+    fn chat_card_filter_excludes_settled_swarms() {
+        let swarms = |statuses: &[&str]| -> Vec<SwarmInfo> {
+            statuses
+                .iter()
+                .enumerate()
+                .map(|(i, st)| SwarmInfo {
+                    id: format!("sw{}", i),
+                    status: st.to_string(),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let list = swarms(&["running", "stopped", "done", "paused", "closed", "starting"]);
+        let visible: Vec<&SwarmInfo> = list.iter().filter(|s| !is_swarm_settled(&s.status)).collect();
+        let ids: Vec<&str> = visible.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["sw0", "sw3", "sw5"]);
+        // All-settled list yields no chat cards (empty-state check uses the same filter).
+        let all_settled = swarms(&["stopped", "done"]);
+        assert!(!all_settled.iter().any(|s| !is_swarm_settled(&s.status)));
     }
 }
