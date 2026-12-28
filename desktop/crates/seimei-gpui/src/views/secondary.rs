@@ -7,8 +7,8 @@ use std::sync::{Mutex, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{
-    AnimationExt, ClipboardItem, Context, Div, ElementId, Focusable, FontWeight, HighlightStyle, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ScrollHandle, ScrollWheelEvent, SharedString, StyledText, Window, div, point, px,
+    AnimationExt, Context, Div, ElementId, Focusable, FontWeight, HighlightStyle, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ScrollHandle, ScrollWheelEvent, SharedString, StyledText, Window, div, point, px,
 };
 use seimei_client::format::{
     ago, clock_local, day_key, day_label, format_bytes, now_secs, phase_ms, reset_clock_local, when_local,
@@ -1687,7 +1687,7 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                                         )
                                         .child(tonal_pill("dev-copy-host", "Copy", t).h(px(32.0)).on_click(
                                             cx.listener(move |app, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(host_copy.clone()));
+                                                crate::app::chat_actions::write_clipboard_text(host_copy.clone(), cx);
                                                 app.show_snack("Copied".into(), None, cx);
                                             }),
                                         )),
@@ -1729,7 +1729,7 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                                     )
                                     .child(tonal_pill("dev-copy-code", "Copy code", t).h(px(36.0)).on_click(
                                         cx.listener(move |app, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(code_copy.clone()));
+                                            crate::app::chat_actions::write_clipboard_text(code_copy.clone(), cx);
                                             app.show_snack("Copied pairing code".into(), None, cx);
                                         }),
                                     )),
@@ -1855,7 +1855,7 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                         .cursor_pointer()
                         .hover(|s| s.bg(t.container_high))
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(clip_text.clone()));
+                            crate::app::chat_actions::write_clipboard_text(clip_text.clone(), cx);
                             app.show_snack(snack_msg.into(), None, cx);
                         }))
                         .child(
@@ -1903,7 +1903,7 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                         )
                         .child(tonal_pill("watch-cp-url", "Copy URL", t).h(px(34.0)).on_click(cx.listener(
                             move |app, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(u_copy.clone()));
+                                crate::app::chat_actions::write_clipboard_text(u_copy.clone(), cx);
                                 app.show_snack("Copied webhook URL".into(), None, cx);
                             },
                         ))),
@@ -2002,7 +2002,7 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                         .gap(px(8.0))
                         .child(tonal_pill("local-copy", "Copy path", t).h(px(36.0)).on_click(cx.listener(
                             move |app, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(p_copy.clone()));
+                                crate::app::chat_actions::write_clipboard_text(p_copy.clone(), cx);
                                 app.show_snack("Copied path".into(), None, cx);
                             },
                         )))
@@ -2148,7 +2148,7 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                 .when(!loaded, |el| el.opacity(0.45).cursor_default())
                 .when(loaded, |el| {
                     el.on_click(cx.listener(move |app, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(src_copy.clone()));
+                        crate::app::chat_actions::write_clipboard_text(src_copy.clone(), cx);
                         app.show_snack("Copied source".into(), None, cx);
                     }))
                 });

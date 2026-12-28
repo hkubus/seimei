@@ -1,7 +1,7 @@
 //! Root GPUI application entity, Tokio task dispatch, SSE stream pump, and global keybindings.
 
 mod board_usage_actions;
-mod chat_actions;
+pub(crate) mod chat_actions;
 mod detail_actions;
 pub mod drawer;
 pub mod header;

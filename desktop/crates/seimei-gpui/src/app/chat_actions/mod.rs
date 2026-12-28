@@ -162,27 +162,79 @@ pub(crate) struct ClipboardSnapshot {
     pub image: Option<ClipboardImageData>,
 }
 
-/// Reads the OS clipboard for a paste action. Prefers arboard (built with the
-/// `wayland-data-control` feature), which on Wayland can request the `image/png`
-/// target directly even when text targets are also offered. Falls back to GPUI's
-/// `read_from_clipboard()` for image-only clipboards in formats arboard's
-/// image/png-only request misses (e.g. image/jpeg without a PNG target).
-pub(crate) fn read_clipboard_for_paste(cx: &mut Context<SeimeiApp>) -> ClipboardSnapshot {
-    if let Ok(mut cb) = arboard::Clipboard::new() {
-        let text = cb.get_text().ok().filter(|t| !t.trim().is_empty());
-        let image = cb.get_image().ok().and_then(|img| {
-            if img.width == 0 || img.height == 0 {
-                None
-            } else {
-                Some(ClipboardImageData::from_rgba(img.width as u32, img.height as u32, img.bytes.into_owned()))
-            }
-        });
-        if text.is_some() || image.is_some() {
-            return ClipboardSnapshot { has_image: image.is_some(), text, image };
-        }
+/// Timeout for auxiliary `arboard` clipboard reads so a stuck clipboard owner never freezes the UI thread.
+#[cfg(not(test))]
+const ARBOARD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Writes plain text to the OS clipboard.
+/// On Linux Wayland, uses `wl-clipboard-rs` data-control so paste requests are served on a background thread instead of GPUI's main event loop.
+pub(crate) fn write_clipboard_text(text: String, cx: &gpui::App) {
+    #[cfg(all(target_os = "linux", not(test)))]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && write_wayland_data_control_text(&text) {
+        return;
     }
-    // GPUI fallback: on Wayland this prefers text over image, but it still sees
-    // image-only clipboards (screenshot tools) and non-PNG formats.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn write_wayland_data_control_text(text: &str) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wl_clipboard_rs::copy::{ClipboardType, Error as CopyError, MimeType, Options, Source};
+
+    static DATA_CONTROL_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+    if DATA_CONTROL_UNSUPPORTED.load(Ordering::Relaxed) {
+        return false;
+    }
+
+    let mut opts = Options::new();
+    opts.clipboard(ClipboardType::Regular);
+    match opts.copy(Source::Bytes(text.as_bytes().into()), MimeType::Text) {
+        Ok(()) => true,
+        Err(CopyError::MissingProtocol { .. }) => {
+            DATA_CONTROL_UNSUPPORTED.store(true, Ordering::Relaxed);
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// Decides whether `arboard` needs to be probed for `(want_text, want_image)` after GPUI's clipboard read.
+/// Skips `arboard` whenever GPUI already returned an image or real text content.
+pub(crate) fn should_probe_arboard(gpui_has_image: bool, gpui_text: Option<&str>) -> (bool, bool) {
+    let want_image = !gpui_has_image && gpui_text.is_none_or(clipboard_paste::is_image_metadata_text);
+    let want_text = !gpui_has_image && gpui_text.is_none();
+    (want_text, want_image)
+}
+
+#[cfg(not(test))]
+fn read_arboard_with_timeout(want_text: bool, want_image: bool) -> (Option<String>, Option<ClipboardImageData>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().name("seimei-clipboard-read".into()).spawn(move || {
+        let res = if let Ok(mut cb) = arboard::Clipboard::new() {
+            let text = if want_text { cb.get_text().ok().filter(|t| !t.trim().is_empty()) } else { None };
+            let image = if want_image {
+                cb.get_image().ok().and_then(|img| {
+                    if img.width == 0 || img.height == 0 {
+                        None
+                    } else {
+                        Some(ClipboardImageData::from_rgba(img.width as u32, img.height as u32, img.bytes.into_owned()))
+                    }
+                })
+            } else {
+                None
+            };
+            (text, image)
+        } else {
+            (None, None)
+        };
+        let _ = tx.send(res);
+    });
+    rx.recv_timeout(ARBOARD_READ_TIMEOUT).unwrap_or((None, None))
+}
+
+/// Reads the OS clipboard for a paste action without deadlocking GPUI's Wayland event loop.
+/// Reads GPUI's clipboard first so self-owned clipboards resolve in memory, and only probes `arboard` on a helper thread with a bounded timeout when an image target could still win.
+pub(crate) fn read_clipboard_for_paste(cx: &mut Context<SeimeiApp>) -> ClipboardSnapshot {
     let mut text = None;
     let mut image = None;
     if let Some(item) = cx.read_from_clipboard() {
@@ -195,6 +247,22 @@ pub(crate) fn read_clipboard_for_paste(cx: &mut Context<SeimeiApp>) -> Clipboard
             }
         }
     }
+
+    let (need_arboard_text, need_arboard_image) = should_probe_arboard(image.is_some(), text.as_deref());
+
+    #[cfg(not(test))]
+    if need_arboard_image || need_arboard_text {
+        let (extra_text, extra_image) = read_arboard_with_timeout(need_arboard_text, need_arboard_image);
+        if text.is_none() {
+            text = extra_text;
+        }
+        if image.is_none() {
+            image = extra_image;
+        }
+    }
+    #[cfg(test)]
+    let _ = (need_arboard_image, need_arboard_text);
+
     ClipboardSnapshot { has_image: image.is_some(), text, image }
 }
 
@@ -1976,5 +2044,21 @@ mod tests {
         assert_eq!(decoded.dimensions(), (3, 3));
         let out_rgba = decoded.to_rgba8();
         assert_eq!(&out_rgba.as_raw()[0..4], &[1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn should_probe_arboard_skips_real_text_and_existing_images() {
+        // Real text content wins over any accompanying image, so arboard must not be probed.
+        assert_eq!(should_probe_arboard(false, Some("hello world")), (false, false));
+        assert_eq!(should_probe_arboard(false, Some("line 1\nline 2")), (false, false));
+        // An image already decoded from GPUI needs no arboard probe.
+        assert_eq!(should_probe_arboard(true, None), (false, false));
+        assert_eq!(should_probe_arboard(true, Some("https://example.com/a.png")), (false, false));
+        // Image metadata text (URL, file URI, image filename) probes image only, never text.
+        assert_eq!(should_probe_arboard(false, Some("https://example.com/a.png")), (false, true));
+        assert_eq!(should_probe_arboard(false, Some("file:///tmp/pic.png")), (false, true));
+        assert_eq!(should_probe_arboard(false, Some("screenshot.png")), (false, true));
+        // Empty GPUI read probes both text and image.
+        assert_eq!(should_probe_arboard(false, None), (true, true));
     }
 }

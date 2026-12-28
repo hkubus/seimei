@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, ClipboardItem, Context, Div, ElementId, ExternalPaths, Focusable, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Window, div, px,
+    Animation, AnimationExt, AnyElement, Context, Div, ElementId, ExternalPaths, Focusable, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, SharedString, Window, div, px,
 };
 use seimei_client::format::{clock_local, format_bytes, now_ms, now_secs, phase_ms, shape_of};
 use seimei_client::models::{EventRecord, is_quick_stream};
@@ -823,7 +823,7 @@ pub(crate) fn render_message_context_menu(
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.state.chat_context_menu = None;
-                cx.write_to_clipboard(ClipboardItem::new_string(text_copy.clone()));
+                crate::app::chat_actions::write_clipboard_text(text_copy.clone(), cx);
                 app.show_snack("Copied".into(), None, cx);
             }))
             .child(icon(Icon::Copy, 17.0, t.text_2))

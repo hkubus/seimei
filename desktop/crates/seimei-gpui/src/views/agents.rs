@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{
-    AnimationExt, AnyElement, ClipboardItem, Context, Div, ElementId, ExternalPaths, FontWeight, KeyDownEvent,
-    MouseButton, SharedString, div, px,
+    AnimationExt, AnyElement, Context, Div, ElementId, ExternalPaths, FontWeight, KeyDownEvent, MouseButton,
+    SharedString, div, px,
 };
 use seimei_client::cache::UiPrefs;
 use seimei_client::format::{
@@ -1251,7 +1251,7 @@ pub(crate) fn render_detail_context_menu(
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                            crate::app::chat_actions::write_clipboard_text(copy_text.clone(), cx);
                             if let Some(d) = &mut app.state.detail {
                                 d.detail_context_menu = None;
                             }

@@ -38,6 +38,7 @@ usvg = { version = "0.48", default-features = false, features = ["text"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 glib = "0.22"
 gtk = "0.19"
+wl-clipboard-rs = "0.9.5"
 
 [dev-dependencies]
 gpui = { package = "gpui-ce", version = "0.3.0", features = ["test-support"] }

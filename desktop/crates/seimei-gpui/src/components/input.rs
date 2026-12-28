@@ -7,11 +7,11 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, AvailableSpace, Bounds, CaretPosition, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase,
-    ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Hsla, IntoElement,
-    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    Render, ScrollWheelEvent, ShapedText, SharedString, Style, TextBoundary, TextDirection, TextRun, TextSelectionKind,
-    UTF16Selection, UnderlineStyle, Window, point, px, relative, size,
+    App, AvailableSpace, Bounds, CaretPosition, ContentMask, Context, CursorStyle, DispatchPhase, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Hsla, IntoElement, KeyDownEvent, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ScrollWheelEvent,
+    ShapedText, SharedString, Style, TextBoundary, TextDirection, TextRun, TextSelectionKind, UTF16Selection,
+    UnderlineStyle, Window, point, px, relative, size,
 };
 
 use crate::components::{floor_char_boundary, word_range_at};
@@ -514,7 +514,7 @@ impl TextInput {
         if cmd && (key == "c" || key == "x") {
             let range = self.selected_byte_range();
             if !range.is_empty() && !self.masked {
-                cx.write_to_clipboard(ClipboardItem::new_string(self.value[range.clone()].to_string()));
+                crate::app::chat_actions::write_clipboard_text(self.value[range.clone()].to_string(), cx);
                 if key == "x" {
                     self.history.record(&self.value, self.cursor, self.selection_anchor, EditKind::Other, false);
                     self.value.replace_range(range.clone(), "");

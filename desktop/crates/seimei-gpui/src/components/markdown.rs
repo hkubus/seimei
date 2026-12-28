@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Div, Element, ElementId, Entity,
-    FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    RenderImage, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window, div, px,
+    AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Div, Element, ElementId, Entity, FontStyle,
+    FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
+    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, RenderImage,
+    SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window, div, px,
 };
 use seimei_client::markdown::{Block, Inline, parse_markdown};
 use seimei_client::tex::{format_latex, needs_2d_layout, render_latex_svg};
@@ -247,7 +247,7 @@ fn render_code_block(lang: &str, code: &str, key: &str, t: &SeimeiTheme, cx: &mu
         t,
     )
     .on_click(cx.listener(move |_app, _, _, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(code_copy.to_string()));
+        crate::app::chat_actions::write_clipboard_text(code_copy.to_string(), cx);
         charts::trigger_tool_flash(flash_key_click.clone(), "Copied", true, cx);
     }));
 
@@ -822,7 +822,7 @@ impl Element for SelectableStyledText {
                         (a < b).then(|| sel.text[a..b].to_string())
                     });
                     if let Some(txt) = copied {
-                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        crate::app::chat_actions::write_clipboard_text(txt, cx);
                         cx.stop_propagation();
                     }
                 } else if key == "escape"
