@@ -1113,9 +1113,7 @@ impl SeimeiApp {
             return;
         }
         let rx = self.runtime.dispatch(async move {
-            tokio::task::spawn_blocking(move || img.prepare())
-                .await
-                .map_err(|e| e.to_string())?
+            tokio::task::spawn_blocking(move || img.prepare()).await.map_err(|e| e.to_string())?
         });
         self.spawn_bg(rx, cx, |app, res, cx| match res {
             Ok(b64) => {

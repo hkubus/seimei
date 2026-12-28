@@ -2958,8 +2958,7 @@ mod tests {
         // These must fold into the collapsible Activity group, not render as messages.
         let events = vec![
             EventRecord::from_value(json!({"id": 1, "t": 100.0, "type": "user", "text": "do the thing"})).unwrap(),
-            EventRecord::from_value(json!({"id": 2, "t": 101.0, "type": "update", "text": "reading files"}))
-                .unwrap(),
+            EventRecord::from_value(json!({"id": 2, "t": 101.0, "type": "update", "text": "reading files"})).unwrap(),
             EventRecord::from_value(json!({"id": 3, "t": 102.0, "type": "update", "text": "planning changes"}))
                 .unwrap(),
             EventRecord::from_value(

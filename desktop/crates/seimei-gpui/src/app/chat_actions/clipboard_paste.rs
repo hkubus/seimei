@@ -70,9 +70,7 @@ pub fn classify_clipboard_text(text: &str) -> ClipboardTextKind {
         }
         // Bare filename with a known image extension and no spaces.
         let lower = line.to_ascii_lowercase();
-        if !lower.contains(' ')
-            && IMAGE_EXTENSIONS.iter().any(|ext| lower.ends_with(&format!(".{ext}")))
-        {
+        if !lower.contains(' ') && IMAGE_EXTENSIONS.iter().any(|ext| lower.ends_with(&format!(".{ext}"))) {
             return ClipboardTextKind::ImageFilename;
         }
     }
@@ -118,34 +116,16 @@ mod tests {
 
     #[test]
     fn classifies_file_uris() {
-        assert_eq!(
-            classify_clipboard_text("file:///home/user/pic.png"),
-            ClipboardTextKind::FileUri
-        );
-        assert_eq!(
-            classify_clipboard_text("file:///a.png\r\nfile:///b.png"),
-            ClipboardTextKind::FileUri
-        );
-        assert_eq!(
-            classify_clipboard_text("file:///a.png\nfile:///b.png\n"),
-            ClipboardTextKind::FileUri
-        );
+        assert_eq!(classify_clipboard_text("file:///home/user/pic.png"), ClipboardTextKind::FileUri);
+        assert_eq!(classify_clipboard_text("file:///a.png\r\nfile:///b.png"), ClipboardTextKind::FileUri);
+        assert_eq!(classify_clipboard_text("file:///a.png\nfile:///b.png\n"), ClipboardTextKind::FileUri);
     }
 
     #[test]
     fn classifies_web_urls() {
-        assert_eq!(
-            classify_clipboard_text("https://example.com/image.png"),
-            ClipboardTextKind::WebUrl
-        );
-        assert_eq!(
-            classify_clipboard_text("http://example.com/page"),
-            ClipboardTextKind::WebUrl
-        );
-        assert_eq!(
-            classify_clipboard_text("  https://example.com/img.jpg  "),
-            ClipboardTextKind::WebUrl
-        );
+        assert_eq!(classify_clipboard_text("https://example.com/image.png"), ClipboardTextKind::WebUrl);
+        assert_eq!(classify_clipboard_text("http://example.com/page"), ClipboardTextKind::WebUrl);
+        assert_eq!(classify_clipboard_text("  https://example.com/img.jpg  "), ClipboardTextKind::WebUrl);
     }
 
     #[test]
@@ -161,21 +141,12 @@ mod tests {
     fn classifies_real_content() {
         assert_eq!(classify_clipboard_text("hello world"), ClipboardTextKind::Content);
         assert_eq!(classify_clipboard_text("see https://example.com for details"), ClipboardTextKind::Content);
-        assert_eq!(
-            classify_clipboard_text("line one\nline two"),
-            ClipboardTextKind::Content
-        );
+        assert_eq!(classify_clipboard_text("line one\nline two"), ClipboardTextKind::Content);
         assert_eq!(classify_clipboard_text("document.pdf"), ClipboardTextKind::Content);
         assert_eq!(classify_clipboard_text("my vacation photo.png"), ClipboardTextKind::Content);
-        assert_eq!(
-            classify_clipboard_text("https://a.com\nhttps://b.com"),
-            ClipboardTextKind::Content
-        );
+        assert_eq!(classify_clipboard_text("https://a.com\nhttps://b.com"), ClipboardTextKind::Content);
         // A URL plus extra text on the same line is content, not a bare URL.
-        assert_eq!(
-            classify_clipboard_text("check this https://example.com"),
-            ClipboardTextKind::Content
-        );
+        assert_eq!(classify_clipboard_text("check this https://example.com"), ClipboardTextKind::Content);
     }
 
     // --- is_image_metadata_text ---
@@ -220,15 +191,9 @@ mod tests {
         assert_eq!(decide_paste(true, Some("")), PasteDecision::PasteImage);
         assert_eq!(decide_paste(true, Some("  ")), PasteDecision::PasteImage);
         // Browser "copy image": text target is the image URL.
-        assert_eq!(
-            decide_paste(true, Some("https://example.com/photo.jpg")),
-            PasteDecision::PasteImage
-        );
+        assert_eq!(decide_paste(true, Some("https://example.com/photo.jpg")), PasteDecision::PasteImage);
         // File manager copy: text target is a file:// URI.
-        assert_eq!(
-            decide_paste(true, Some("file:///home/user/pic.png")),
-            PasteDecision::PasteImage
-        );
+        assert_eq!(decide_paste(true, Some("file:///home/user/pic.png")), PasteDecision::PasteImage);
         // Bare image filename.
         assert_eq!(decide_paste(true, Some("screenshot.png")), PasteDecision::PasteImage);
     }
@@ -237,14 +202,8 @@ mod tests {
     fn image_with_real_content_text_is_paste_text() {
         // Clipboard manager kept a stale image target when fresh text was copied.
         assert_eq!(decide_paste(true, Some("hello world")), PasteDecision::PasteText);
-        assert_eq!(
-            decide_paste(true, Some("meeting notes for Tuesday")),
-            PasteDecision::PasteText
-        );
+        assert_eq!(decide_paste(true, Some("meeting notes for Tuesday")), PasteDecision::PasteText);
         assert_eq!(decide_paste(true, Some("document.pdf")), PasteDecision::PasteText);
-        assert_eq!(
-            decide_paste(true, Some("line one\nline two")),
-            PasteDecision::PasteText
-        );
+        assert_eq!(decide_paste(true, Some("line one\nline two")), PasteDecision::PasteText);
     }
 }

@@ -2162,10 +2162,8 @@ impl SeimeiApp {
                     }
                     AutofocusAction::Paste => {
                         let snapshot = chat_actions::read_clipboard_for_paste(cx);
-                        match chat_actions::clipboard_paste::decide_paste(
-                            snapshot.has_image,
-                            snapshot.text.as_deref(),
-                        ) {
+                        match chat_actions::clipboard_paste::decide_paste(snapshot.has_image, snapshot.text.as_deref())
+                        {
                             chat_actions::clipboard_paste::PasteDecision::PasteImage => {
                                 if self.state.detail.is_none()
                                     && self.state.open_swarm_id.is_none()

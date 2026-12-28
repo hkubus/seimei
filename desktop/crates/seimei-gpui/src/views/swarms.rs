@@ -237,9 +237,7 @@ pub(crate) fn render_swarm_card(
                     // instead of clipping at the right edge (web: overflow-wrap: anywhere
                     // + -webkit-line-clamp: 2; GPUI has no overflow-wrap equivalent).
                     el.child(
-                        M3Type::BODY_MD
-                            .apply(div().w_full().text_color(t.text_2).line_clamp(2))
-                            .child(s.goal.clone()),
+                        M3Type::BODY_MD.apply(div().w_full().text_color(t.text_2).line_clamp(2)).child(s.goal.clone()),
                     )
                 }),
         )
@@ -947,11 +945,7 @@ mod tests {
             statuses
                 .iter()
                 .enumerate()
-                .map(|(i, st)| SwarmInfo {
-                    id: format!("sw{}", i),
-                    status: st.to_string(),
-                    ..Default::default()
-                })
+                .map(|(i, st)| SwarmInfo { id: format!("sw{}", i), status: st.to_string(), ..Default::default() })
                 .collect()
         };
         let list = swarms(&["running", "stopped", "done", "paused", "closed", "starting"]);

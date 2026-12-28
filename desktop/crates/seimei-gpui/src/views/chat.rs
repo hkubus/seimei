@@ -319,8 +319,8 @@ pub fn render_chat_or_trajectory_with_window(
             app.state.pending_messages.iter().filter(|p| !arrived_cids.contains(p.cid.as_str())).collect()
         };
 
-        let has_chat_swarms = !is_traj
-            && app.state.swarms.iter().any(|s| !crate::views::swarms::is_swarm_settled(&s.status));
+        let has_chat_swarms =
+            !is_traj && app.state.swarms.iter().any(|s| !crate::views::swarms::is_swarm_settled(&s.status));
         if visible_indices.is_empty() && !has_live_in_lane && pending_visible.is_empty() && !has_chat_swarms {
             if is_traj {
                 thread = thread.child(

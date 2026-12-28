@@ -13,9 +13,7 @@ use seimei_client::format::{home_path, now_ms, now_secs};
 use seimei_client::models::{EventRecord, ThreadInfo, UserSessionInfo};
 use serde_json::{Value, json};
 
-use crate::app::chat_actions::media_prep::{
-    MAX_FILE_BYTES, MAX_FILES, MAX_IMAGES, is_image_ext, prepare_image_bytes,
-};
+use crate::app::chat_actions::media_prep::{MAX_FILE_BYTES, MAX_FILES, MAX_IMAGES, is_image_ext, prepare_image_bytes};
 use crate::runtime::await_task;
 use crate::state::{ActiveSheet, ChatLane, DetailKind, DetailPageState, PendingAttachment, QuoteReply, Tab};
 
@@ -2216,10 +2214,7 @@ impl SeimeiApp {
     /// targets are present.
     pub fn paste_detail_clipboard_image(&mut self, cx: &mut Context<Self>) -> bool {
         let snapshot = crate::app::chat_actions::read_clipboard_for_paste(cx);
-        match crate::app::chat_actions::clipboard_paste::decide_paste(
-            snapshot.has_image,
-            snapshot.text.as_deref(),
-        ) {
+        match crate::app::chat_actions::clipboard_paste::decide_paste(snapshot.has_image, snapshot.text.as_deref()) {
             crate::app::chat_actions::clipboard_paste::PasteDecision::PasteImage => {
                 let Some(img) = snapshot.image else { return false };
                 self.attach_detail_clipboard_image(img, cx);
