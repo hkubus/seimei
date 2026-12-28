@@ -1532,7 +1532,11 @@ fn render_needs_row(
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .child(M3Type::TITLE_MD_EMPH.apply(div().text_color(t.on_warn_container).line_clamp(2)).child(title))
+            .child(
+                M3Type::TITLE_MD_EMPH
+                    .apply(div().w_full().text_color(t.on_warn_container).line_clamp(2).text_ellipsis())
+                    .child(title),
+            )
             .child(render_sub_parts(app, &parts, Some(item), false, t.on_warn_container.with_alpha(0.85), true, t, cx)),
     );
 

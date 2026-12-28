@@ -233,11 +233,11 @@ pub(crate) fn render_swarm_card(
                         .child(title.to_string()),
                 )
                 .when(!s.goal.is_empty(), |el| {
-                    // w_full() constrains the text to the titles column width so it wraps
-                    // instead of clipping at the right edge (web: overflow-wrap: anywhere
-                    // + -webkit-line-clamp: 2; GPUI has no overflow-wrap equivalent).
+                    // w_full() constrains wrapping to the column width, and text_ellipsis() truncates line 2 cleanly instead of clipping mid-glyph.
                     el.child(
-                        M3Type::BODY_MD.apply(div().w_full().text_color(t.text_2).line_clamp(2)).child(s.goal.clone()),
+                        M3Type::BODY_MD
+                            .apply(div().w_full().text_color(t.text_2).line_clamp(2).text_ellipsis())
+                            .child(s.goal.clone()),
                     )
                 }),
         )

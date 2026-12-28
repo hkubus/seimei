@@ -67,7 +67,7 @@ pub fn waiting_chat_approvals_count(state: &UiState) -> u32 {
 
 /// Counts Chat news (`unread + waitingApprovals`) when Chat is out of view (`web/app.js:216`).
 pub fn seimei_news_count(state: &UiState) -> u32 {
-    let chat_in_view = state.tab == Tab::Chat && state.detail.is_none();
+    let chat_in_view = state.tab == Tab::Chat && !state.has_open_page();
     if chat_in_view { 0 } else { state.unread.saturating_add(waiting_chat_approvals_count(state)) }
 }
 
@@ -364,6 +364,12 @@ mod tests {
         // A waiting user session also counts toward asking_agents_count_strict.
         s.sessions.push(UserSessionInfo { pid: 42, name: "S".into(), state: "waiting".into(), ..Default::default() });
         assert_eq!(asking_agents_count_strict(&s), 2);
+
+        // Chat covered by a swarm page is out of view and keeps its news count.
+        s.tab = Tab::Chat;
+        assert_eq!(seimei_news_count(&s), 0);
+        s.open_swarm_id = Some("sw1".into());
+        assert_eq!(seimei_news_count(&s), 3);
     }
 
     #[test]

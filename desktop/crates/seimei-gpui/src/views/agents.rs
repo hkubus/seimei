@@ -3,12 +3,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{
-    AnimationExt, AnyElement, Context, Div, ElementId, ExternalPaths, FontWeight, KeyDownEvent, MouseButton,
-    SharedString, div, px,
+    AnimationExt, AnyElement, Context, Div, ElementId, ExternalPaths, FontWeight, HighlightStyle, Hsla, KeyDownEvent,
+    MouseButton, SharedString, StyledText, div, px,
 };
 use seimei_client::cache::UiPrefs;
 use seimei_client::format::{
@@ -241,7 +242,7 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
     let t = &app.theme;
     let now = now_secs();
     let show_arch = app.state.agents_show_archived;
-    let pause_anim = app.freeze_motion || app.state.detail.is_some();
+    let pause_anim = app.freeze_motion || app.state.has_open_page();
 
     let (all_items, archived_count) = collect_agent_rows(
         &app.state.workers,
@@ -498,7 +499,7 @@ fn render_agent_row(
     };
     let proj_color = if is_ask { t.on_warn_container } else { t.text_2 };
     let sub_color = if is_ask {
-        t.on_warn_container.with_alpha(0.85)
+        t.on_warn_container
     } else if item.end == "failed" {
         t.error
     } else if item.state == "work" {
@@ -506,6 +507,7 @@ fn render_agent_row(
     } else {
         t.text_3
     };
+    let sep_color = if is_ask { t.on_warn_container.with_alpha(0.85) } else { t.text_3 };
 
     let wid = item.worker_id.clone();
     let pid = item.session_pid;
@@ -515,43 +517,28 @@ fn render_agent_row(
     let ctx_title = item.name.clone();
     let ctx_archived = item.archived;
 
+    // Render project, separator, and status line in one StyledText so inline alignment, truncation, and 2-line ask clamping stay consistent.
     let sub_line = if !item.project.is_empty() || !item.line.is_empty() {
-        let mut srow = div().w_full().flex().items_baseline().gap(px(0.0)).text_size(px(14.0)).line_height(px(20.0));
-        if !is_ask {
-            srow = srow.overflow_hidden();
+        let (full, runs) = agent_sub_runs(&item.project, &item.line, proj_color, sep_color, sub_color, query, t);
+        let mut srow = div().w_full().text_size(px(14.0)).line_height(px(20.0)).text_color(sub_color);
+        if is_ask {
+            srow = srow.line_clamp(2).text_ellipsis();
+        } else {
+            srow = srow.truncate();
         }
-        if !item.project.is_empty() {
-            srow = srow.child(
-                div().flex_none().font_weight(FontWeight::MEDIUM).text_color(proj_color).child(highlight_query_text(
-                    &item.project,
-                    query,
-                    t,
-                )),
-            );
-            if !item.line.is_empty() {
-                srow = srow.child(div().flex_none().text_color(sub_color).child(" - "));
-            }
-        }
-        if !item.line.is_empty() {
-            let mut ldiv =
-                div().flex_1().min_w_0().text_color(sub_color).child(highlight_query_text(&item.line, query, t));
-            if !is_ask {
-                ldiv = ldiv.truncate();
-            }
-            srow = srow.child(ldiv);
-        }
-        Some(srow)
+        Some(srow.child(StyledText::new(full).with_highlights(runs)))
     } else {
         None
     };
 
+    let pad_y = if is_ask { 12.0 } else { 10.0 };
     let mut row = apply_stateful_group_radii(
         div()
             .id(ElementId::Name(SharedString::from(format!("ag-row-{}", item.key))))
             .w_full()
             .min_h(px(64.0))
-            .pt(px(10.0))
-            .pb(px(10.0))
+            .pt(px(pad_y))
+            .pb(px(pad_y))
             .pl(px(10.0))
             .pr(px(16.0))
             .bg(bg),
@@ -561,7 +548,7 @@ fn render_agent_row(
         inner,
     )
     .flex()
-    .gap(px(12.0))
+    .gap(px(14.0))
     .cursor_pointer()
     .hover(move |s| {
         let s = s.bg(hover_bg);
@@ -647,6 +634,111 @@ fn render_agent_row(
             )
             .when_some(sub_line, |el, s| el.child(s)),
     )
+}
+
+fn normalize_inline_text(s: &str) -> String {
+    if !s.contains(['\n', '\r', '\t']) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = ch == ' ';
+        }
+    }
+    out
+}
+
+fn push_segment_runs(
+    segment: &str,
+    offset: usize,
+    base: HighlightStyle,
+    query: &str,
+    t: &SeimeiTheme,
+    out: &mut Vec<(Range<usize>, HighlightStyle)>,
+) {
+    if segment.is_empty() {
+        return;
+    }
+    let q = query.trim();
+    if q.is_empty() {
+        out.push((offset..offset + segment.len(), base));
+        return;
+    }
+    let hay_lower = segment.to_lowercase();
+    let needle = q.to_lowercase();
+    if hay_lower.len() != segment.len() || needle.is_empty() {
+        out.push((offset..offset + segment.len(), base));
+        return;
+    }
+    let hit_style = HighlightStyle {
+        background_color: Some(t.primary_container),
+        color: Some(t.on_primary_container),
+        font_weight: base.font_weight,
+        ..Default::default()
+    };
+    let mut cursor = 0usize;
+    let mut start = 0usize;
+    while let Some(pos) = hay_lower[start..].find(&needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        if segment.is_char_boundary(abs) && segment.is_char_boundary(end) {
+            if cursor < abs {
+                out.push((offset + cursor..offset + abs, base));
+            }
+            out.push((offset + abs..offset + end, hit_style));
+            cursor = end;
+        }
+        start = end.max(abs + 1);
+        if start >= hay_lower.len() {
+            break;
+        }
+    }
+    if cursor < segment.len() {
+        out.push((offset + cursor..offset + segment.len(), base));
+    }
+}
+
+fn agent_sub_runs(
+    project: &str,
+    line: &str,
+    proj_color: Hsla,
+    sep_color: Hsla,
+    line_color: Hsla,
+    query: &str,
+    t: &SeimeiTheme,
+) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+    let proj_s = normalize_inline_text(project);
+    let line_s = normalize_inline_text(line);
+    let mut full = String::with_capacity(proj_s.len() + line_s.len() + 3);
+    let mut runs = Vec::new();
+
+    if !proj_s.is_empty() {
+        let proj_style =
+            HighlightStyle { color: Some(proj_color), font_weight: Some(FontWeight::MEDIUM), ..Default::default() };
+        push_segment_runs(&proj_s, 0, proj_style, query, t, &mut runs);
+        full.push_str(&proj_s);
+        if !line_s.is_empty() {
+            let sep_start = full.len();
+            full.push_str(" - ");
+            runs.push((sep_start..full.len(), HighlightStyle { color: Some(sep_color), ..Default::default() }));
+        }
+    }
+    if !line_s.is_empty() {
+        let line_start = full.len();
+        let line_style = HighlightStyle { color: Some(line_color), ..Default::default() };
+        push_segment_runs(&line_s, line_start, line_style, query, t, &mut runs);
+        full.push_str(&line_s);
+    }
+
+    (full, runs)
 }
 
 fn agent_tile(item: &AgentRowData, t: &SeimeiTheme, freeze_motion: bool) -> AnyElement {
@@ -3038,5 +3130,29 @@ mod tests {
         let ev = EventRecord::from_value(json!({"id": "t3:0", "type": "assistant", "text": "ok"})).unwrap();
         assert_eq!(ev.id, 0);
         assert_eq!(event_stable_key(&ev, 7), "t3:0");
+    }
+
+    #[test]
+    fn agent_sub_runs_combines_project_separator_and_line_in_order() {
+        let theme = crate::theme::SeimeiTheme::default();
+        let (full, runs) =
+            agent_sub_runs("demo-proj", "line one\nline two", theme.text_2, theme.text_3, theme.text, "line", &theme);
+        assert_eq!(full, "demo-proj - line one line two");
+        // Ranges must be strictly non-overlapping, sorted, and cover valid UTF-8 boundaries.
+        let mut prev_end = 0usize;
+        for (range, _) in &runs {
+            assert!(range.start >= prev_end, "overlapping run: {range:?} after {prev_end}");
+            assert!(range.start < range.end);
+            assert!(full.is_char_boundary(range.start) && full.is_char_boundary(range.end));
+            prev_end = range.end;
+        }
+        assert_eq!(prev_end, full.len());
+        // Project run keeps medium weight; separator sits inline; both "line" hits get highlighted.
+        assert_eq!(runs[0].0, 0..9);
+        assert_eq!(runs[0].1.font_weight, Some(FontWeight::MEDIUM));
+        assert_eq!(&full[runs[1].0.clone()], " - ");
+        let hits: Vec<&str> =
+            runs.iter().filter(|(_, s)| s.background_color.is_some()).map(|(r, _)| &full[r.clone()]).collect();
+        assert_eq!(hits, vec!["line", "line"]);
     }
 }

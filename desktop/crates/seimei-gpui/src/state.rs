@@ -649,6 +649,11 @@ impl Default for UiState {
 }
 
 impl UiState {
+    /// True while a detail page (worker, session, side thread) or swarm page covers the active tab.
+    pub fn has_open_page(&self) -> bool {
+        self.detail.is_some() || self.open_swarm_id.is_some()
+    }
+
     /// Extracts the 5-hour usage utilization and tone (`""`, `"warn"`, `"bad"`) for the drawer ring.
     pub fn drawer_usage_ring(&self) -> Option<(f32, String, &'static str)> {
         let u = self.usage.as_ref()?;

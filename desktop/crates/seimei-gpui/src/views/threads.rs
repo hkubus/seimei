@@ -207,7 +207,7 @@ pub(crate) fn render_row_context_menu(
 }
 
 pub fn render_threads(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoElement {
-    if app.state.detail.is_some() {
+    if app.state.has_open_page() {
         return div();
     }
     let t = &app.theme;

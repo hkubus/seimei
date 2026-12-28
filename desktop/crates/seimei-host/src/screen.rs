@@ -99,6 +99,7 @@ pub fn wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_niri_env(niri_socket: Option<&str>, xdg_desktop: Option<&str>) -> bool {
     if niri_socket.is_some_and(|s| !s.trim().is_empty()) {
         return true;
