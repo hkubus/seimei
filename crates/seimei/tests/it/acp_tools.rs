@@ -170,7 +170,10 @@ async fn acp_own_tools() {
         .find(|l| l["msg"]["method"] == "session/new")
         .unwrap();
     let own = &new["msg"]["params"]["mcpServers"][0];
-    assert_eq!((&own["name"], &own["args"]), (&json!("shikigami"), &json!(["plugin", "shikigami"])));
+    assert_eq!(own["name"], json!("shikigami"));
+    let args = own["args"].as_array().unwrap();
+    assert_eq!(&args[..3], &[json!("plugin"), json!("shikigami"), json!("--scope")]);
+    assert_eq!(args.len(), 4);
     let token = (own["env"].as_array().unwrap().iter()).find(|e| e["name"] == "SEIMEI_TOKEN").unwrap()["value"].clone();
     let mut sock = std::os::unix::net::UnixStream::connect(&socket).unwrap();
     let req = json!({"token": token, "op": "call", "plugin": "shikigami", "tool": "ask", "args": {"question": "x"}});

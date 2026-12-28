@@ -242,12 +242,19 @@ async fn acp_shikigami() {
     let (from, ok) = turn(&w, "!mcp", "done").await;
     assert!(ok);
     let servers: Value = serde_json::from_str(&said(&w, from)[0]).unwrap();
-    let want = json!([
-        {"name": "shikigami", "command": "seimei", "args": ["plugin", "shikigami"], "env": ["SEIMEI_SOCKET", "SEIMEI_STATE", "SEIMEI_TOKEN"]},
+    let arr = servers.as_array().unwrap();
+    assert_eq!(arr.len(), 3, "{servers}");
+    assert_eq!((&arr[0]["name"], &arr[0]["command"]), (&json!("shikigami"), &json!("seimei")));
+    let own_args = arr[0]["args"].as_array().unwrap();
+    assert_eq!(own_args.len(), 4, "{own_args:?}");
+    assert_eq!(&own_args[..3], &[json!("plugin"), json!("shikigami"), json!("--scope")]);
+    assert!(own_args[3].as_str().is_some_and(|s| s.len() == 12 && s.chars().all(|c| c.is_ascii_hexdigit())));
+    assert_eq!(arr[0]["env"], json!(["SEIMEI_SOCKET", "SEIMEI_STATE", "SEIMEI_TOKEN"]));
+    let want_rest = json!([
         {"name": "music", "command": "seimei", "args": ["plugin", "music"], "env": ["SEIMEI_SOCKET", "SEIMEI_STATE", "SEIMEI_TOKEN"]},
         {"name": "acptest-notes", "command": "/bin/true", "args": ["x"], "env": []},
     ]);
-    assert_eq!(servers, want);
+    assert_eq!(Value::Array(arr[1..].to_vec()), want_rest);
 
     // 8. A message sent mid-turn waits for the next turn.
     answers.lock().unwrap().push(true);

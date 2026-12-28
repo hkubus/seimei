@@ -245,13 +245,13 @@ impl Harness for Session {
         Box::pin(async move { self.client.set_permission_mode(&mode).await.map_err(|e| e.to_string()) })
     }
 
-    fn set_effort(&mut self, effort: &str) -> Result<(), String> {
+    fn set_effort(&mut self, effort: &str) -> Fut<'_, Result<(), String>> {
         self.quiet += 1;
-        if let Err(e) = self.client.query(&harness::effort_command(effort)) {
+        let res = self.client.query(&harness::effort_command(effort)).map_err(|e| e.to_string());
+        if res.is_err() {
             self.quiet -= 1;
-            return Err(e.to_string());
         }
-        Ok(())
+        Box::pin(async move { res })
     }
 
     fn close(&mut self) -> Fut<'_, ()> {

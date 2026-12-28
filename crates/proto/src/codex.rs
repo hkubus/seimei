@@ -540,6 +540,7 @@ mod tests {
             mcp_http_servers: vec![http],
             load: None,
             model: None,
+            effort: None,
             instructions: None,
         };
         let cfg = mcp_config(&opts);

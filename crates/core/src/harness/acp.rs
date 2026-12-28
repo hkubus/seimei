@@ -87,6 +87,7 @@ impl Session {
             mcp_http_servers: acp_servers(http),
             load: (!spec.fresh).then(|| spec.session.clone()),
             model: model.clone(),
+            effort: spec.effort.clone(),
             // Codex takes the system prompt as developer instructions, on resumed threads too.
             instructions: (a.protocol == "codex" && (is_dispatcher || is_thread)).then(|| spec.prompt.clone()),
         };
@@ -120,10 +121,7 @@ impl Session {
         client.drain();
         let prompt = (opts.load.is_none() && opts.instructions.is_none()).then_some(spec.prompt);
         let fallback_model = if a.protocol == "codex" { "codex".to_string() } else { agent_name };
-        let model = model
-            .or_else(|| client.session["models"]["currentModelId"].as_str().map(String::from))
-            .or_else(|| client.session["model"].as_str().map(String::from))
-            .unwrap_or(fallback_model);
+        let model = model.or_else(|| client.current_model().map(String::from)).unwrap_or(fallback_model);
         let (agy_checkpoints, agy_context) = if is_agy {
             let sid = client.session_id.clone();
             tokio::task::spawn_blocking(move || {
@@ -428,6 +426,11 @@ impl Harness for Session {
             self.model = model;
             Ok(())
         })
+    }
+
+    fn set_effort(&mut self, effort: &str) -> Fut<'_, Result<(), String>> {
+        let effort = effort.to_string();
+        Box::pin(async move { self.client.set_effort(&effort).await.map_err(|e| e.to_string()) })
     }
 
     fn context_used(&mut self) -> Fut<'_, Result<i64, String>> {
