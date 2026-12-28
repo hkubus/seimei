@@ -43,6 +43,7 @@ use crate::views::{self, DeepLink, TopOverlay};
 
 #[derive(Clone, Debug, Default)]
 pub struct LaunchConfig {
+    pub data_dir: Option<PathBuf>,
     pub server: Option<String>,
     pub password: Option<String>,
     pub initial_route: Option<String>,
@@ -281,7 +282,7 @@ impl Drop for SeimeiApp {
 impl SeimeiApp {
     pub fn new(cfg: LaunchConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let reduced = motion::init_reduced_motion(cfg.freeze_motion);
-        let data_dir = cache::default_data_dir();
+        let data_dir = cfg.data_dir.unwrap_or_else(cache::default_data_dir);
         let runtime = AppRuntime::shared(data_dir.join("media"));
         let host = GpuiHost::new(data_dir.clone(), cfg.freeze_motion);
         let mut prefs = cache::read_prefs(&data_dir);
@@ -2557,8 +2558,13 @@ mod tests {
         let _ = std::fs::create_dir_all(&tmp);
 
         let mut win = cx.open_window(|window, cx| {
-            let mut app = SeimeiApp::new(LaunchConfig { freeze_motion: true, ..Default::default() }, window, cx);
-            app.data_dir = tmp.clone();
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(tmp.clone()), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            );
+            assert!(app.client.is_none(), "offline test must not connect to a paired server");
+            assert!(app.device_session.is_none(), "offline test must not load a real device pairing");
             app.state.authenticated = true;
             app.state.online = true;
             app.state.connecting = false;
@@ -2741,6 +2747,268 @@ mod tests {
         win.draw();
         for k in ["a", "tab", "escape"] {
             win.simulate_keystroke(k);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_motion_stop_turn_and_copy_paste_never_panic() {
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-crashtest-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        let mut win = cx.open_window(|window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(tmp.clone()), freeze_motion: false, ..Default::default() },
+                window,
+                cx,
+            );
+            assert!(app.client.is_none(), "offline test must not connect to a paired server");
+            assert!(app.device_session.is_none(), "offline test must not load a real device pairing");
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            app.state.session.busy = true;
+            app.state.workers.push(seimei_client::models::WorkerInfo {
+                id: "w1".into(),
+                name: "worker-a".into(),
+                state: "running".into(),
+                ..Default::default()
+            });
+            app.state.workers.push(seimei_client::models::WorkerInfo {
+                id: "w2".into(),
+                name: "worker-b".into(),
+                state: "running".into(),
+                ..Default::default()
+            });
+            for i in 1..=30u64 {
+                if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                    "id": i,
+                    "t": 1700000000.0 + i as f64,
+                    "type": if i % 2 == 0 { "assistant" } else { "user" },
+                    "text": format!("Prompt {i}: hello world with `code` and **bold** text.")
+                })) {
+                    app.state.events.push(ev);
+                }
+            }
+            app.state.events_rev = 1;
+            app
+        });
+
+        // Draw several frames while busy (morph_loader + chat-stop-in + spinning drawer badges).
+        for _ in 0..5 {
+            cx.background_executor().advance_clock(Duration::from_millis(40));
+            cx.run_until_parked();
+            win.draw();
+        }
+
+        // Simulate clicking Stop (stop_pending = true -> morph_loader(22.0) inside chat-stop).
+        win.update(|app, _, cx| {
+            app.state.stop_pending = true;
+            cx.notify();
+        });
+        for _ in 0..5 {
+            cx.background_executor().advance_clock(Duration::from_millis(40));
+            cx.run_until_parked();
+            win.draw();
+        }
+
+        // Simulate turn stopping (busy = false, stop_pending = false -> loaders unmount).
+        win.update(|app, _, cx| {
+            app.state.session.busy = false;
+            app.state.stop_pending = false;
+            app.on_chat_state_updated(true, cx);
+            cx.notify();
+        });
+        for _ in 0..5 {
+            cx.background_executor().advance_clock(Duration::from_millis(40));
+            cx.run_until_parked();
+            win.draw();
+        }
+
+        // Simulate busy again + pasting a prompt while busy (switches chat-stop to chat-send).
+        win.update(|app, window, cx| {
+            app.state.session.busy = true;
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                "pasted prompt caf\u{00E9} \u{2014} \u{1F680}\nsecond line\nthird line".into(),
+            ));
+            let fh = app.composer_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            cx.notify();
+        });
+        win.draw();
+        cx.background_executor().advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        win.simulate_keystroke("ctrl-v");
+        win.simulate_keystroke("up");
+        win.simulate_keystroke("down");
+        win.simulate_keystroke("home");
+        win.simulate_keystroke("end");
+        win.draw();
+        cx.background_executor().advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        win.simulate_keystroke("ctrl-a");
+        win.simulate_keystroke("ctrl-c");
+        win.simulate_keystroke("ctrl-v");
+        win.draw();
+
+        // Simulate scrolling with smooth_scroll active.
+        win.simulate_event(ScrollWheelEvent {
+            position: point(px(400.0), px(300.0)),
+            delta: ScrollDelta::Lines(point(0.0, 3.0)),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        for _ in 0..10 {
+            cx.background_executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            win.draw();
+        }
+
+        // Simulate Detail view (Worker + Thread + Session) with busy + stop_pending + copy/paste.
+        for kind in [DetailKind::Worker("w1".into()), DetailKind::Thread("t1".into()), DetailKind::Session(1234)] {
+            win.update(|app, window, cx| {
+                let mut d = DetailPageState::new(
+                    kind,
+                    false,
+                    serde_json::json!({ "name": "agent", "state": "running", "status": "busy" }),
+                );
+                d.events.push(
+                    EventRecord::from_value(serde_json::json!({
+                        "id": 1,
+                        "t": 1700000001.0,
+                        "type": "user",
+                        "text": "do the thing caf\u{00E9} \u{2014} \u{1F680}"
+                    }))
+                    .unwrap(),
+                );
+                d.events.push(
+                    EventRecord::from_value(serde_json::json!({
+                        "id": 2,
+                        "t": 1700000002.0,
+                        "type": "tool",
+                        "tool": "Bash",
+                        "summary": "running tests"
+                    }))
+                    .unwrap(),
+                );
+                d.stop_pending = true;
+                app.state.detail = Some(d);
+                let fh = app.detail_composer_input.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+                cx.notify();
+            });
+            for _ in 0..4 {
+                cx.background_executor().advance_clock(Duration::from_millis(40));
+                cx.run_until_parked();
+                win.draw();
+            }
+            win.simulate_keystroke("ctrl-v");
+            win.simulate_keystroke("ctrl-a");
+            win.simulate_keystroke("ctrl-c");
+            win.simulate_keystroke("ctrl-v");
+            win.update(|app, _, cx| {
+                if let Some(d) = &mut app.state.detail {
+                    d.stop_pending = false;
+                    d.meta["state"] = serde_json::json!("idle");
+                }
+                cx.notify();
+            });
+            for _ in 0..3 {
+                cx.background_executor().advance_clock(Duration::from_millis(40));
+                cx.run_until_parked();
+                win.draw();
+            }
+        }
+
+        // Simulate unfocused Ctrl+V (type-to-focus paste) + right-click context menu.
+        win.update(|app, window, cx| {
+            app.state.detail = None;
+            app.state.session.busy = true;
+            app.composer_input.update(cx, |i, cx| i.clear(cx));
+            app.state.chat_context_menu = Some(crate::state::MessageContextMenu {
+                event_id: 1,
+                text: "copied prompt".into(),
+                x: 200.0,
+                y: 200.0,
+                can_reply: true,
+                can_quote_side: false,
+            });
+            window.focus(&app.root_focus, cx);
+            cx.notify();
+        });
+        win.draw();
+        win.update(|app, _, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("copied prompt".into()));
+            app.state.chat_context_menu = None;
+            cx.notify();
+        });
+        win.draw();
+        win.simulate_keystroke("ctrl-v");
+        cx.background_executor().advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        win.draw();
+
+        // Simulate running activity group + morph_loader(18) + morph_loader(40) + morph_loader(22) simultaneously.
+        win.update(|app, _, cx| {
+            app.state.session.busy = true;
+            app.state.stop_pending = true;
+            app.composer_input.update(cx, |i, cx| i.clear(cx));
+            app.state.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 99,
+                    "t": 1700000099.0,
+                    "type": "tool",
+                    "tool": "Bash",
+                    "summary": "cargo test"
+                }))
+                .unwrap(),
+            );
+            app.state.events_rev += 1;
+            cx.notify();
+        });
+        for _ in 0..6 {
+            cx.background_executor().advance_clock(Duration::from_millis(40));
+            cx.run_until_parked();
+            win.draw();
+        }
+
+        // Simulate real mouse move / click / drag / right-click across retained RailView + ActiveScreenView + PacedAnimView.
+        for step in 0..10 {
+            let x = 100.0 + (step as f32) * 80.0;
+            let y = 100.0 + (step as f32) * 50.0;
+            win.simulate_event(gpui::MouseMoveEvent {
+                position: point(px(x), px(y)),
+                pressed_button: None,
+                modifiers: Default::default(),
+            });
+            cx.background_executor().advance_clock(Duration::from_millis(35));
+            cx.run_until_parked();
+            win.draw();
+            win.simulate_event(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Left,
+                position: point(px(x), px(y)),
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            });
+            win.simulate_event(gpui::MouseMoveEvent {
+                position: point(px(x + 40.0), px(y + 10.0)),
+                pressed_button: Some(gpui::MouseButton::Left),
+                modifiers: Default::default(),
+            });
+            win.simulate_event(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Left,
+                position: point(px(x + 40.0), px(y + 10.0)),
+                modifiers: Default::default(),
+                click_count: 1,
+            });
+            cx.background_executor().advance_clock(Duration::from_millis(35));
+            cx.run_until_parked();
+            win.draw();
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
