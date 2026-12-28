@@ -111,6 +111,10 @@ pub struct SeimeiApp {
     pub thread_seen_task: Option<Task<()>>,
     pub search_debounce_task: Option<Task<()>>,
     last_id_atomic: Arc<AtomicU64>,
+    /// Monotonically increasing generation counter incremented on every
+    /// login/logout/auth-loss. Async completions tag themselves with the
+    /// generation they started in; stale completions are discarded (P0 fix).
+    pub auth_gen: u64,
     stream_abort: Option<tokio::task::JoinHandle<()>>,
     _stream_pump: Option<Task<()>>,
     _bootstrap_retry_task: Option<Task<()>>,
@@ -432,6 +436,7 @@ impl SeimeiApp {
             thread_seen_task: None,
             search_debounce_task: None,
             last_id_atomic: Arc::new(AtomicU64::new(0)),
+            auth_gen: 0,
             stream_abort: None,
             _stream_pump: None,
             _bootstrap_retry_task: None,
@@ -537,20 +542,27 @@ impl SeimeiApp {
             && let Some(c) = self.client.clone()
         {
             let sid = id.clone();
+            let auth_gen_at_start = self.auth_gen;
             let rx = self.runtime.dispatch(async move { c.swarm_get(&sid).await.map_err(|e| e.to_string()) });
-            self.spawn_bg(rx, cx, move |app, res, cx| match res {
-                Ok(row) => {
-                    if let Some(slot) = app.state.swarms.iter_mut().find(|s| s.id == row.id) {
-                        *slot = row;
-                    } else {
-                        app.state.swarms.push(row);
-                    }
-                    cx.notify();
+            self.spawn_bg(rx, cx, move |app, res, cx| {
+                // P0 fix: discard completions from a prior auth generation.
+                if app.auth_gen != auth_gen_at_start {
+                    return;
                 }
-                Err(_) => {
-                    if app.state.open_swarm_id.as_deref() == Some(id.as_str()) {
-                        app.state.open_swarm_id = None;
-                        app.show_snack("That swarm is gone".into(), None, cx);
+                match res {
+                    Ok(row) => {
+                        if let Some(slot) = app.state.swarms.iter_mut().find(|s| s.id == row.id) {
+                            *slot = row;
+                        } else {
+                            app.state.swarms.push(row);
+                        }
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        if app.state.open_swarm_id.as_deref() == Some(id.as_str()) {
+                            app.state.open_swarm_id = None;
+                            app.show_snack("That swarm is gone".into(), None, cx);
+                        }
                     }
                 }
             });
@@ -892,6 +904,10 @@ impl SeimeiApp {
 
     /// Central auth-loss reset invoked on 401/Unpaired, SSE Unauthorized, host unpair, or logout.
     pub(crate) fn handle_auth_loss(&mut self, reason: Option<String>, unpair: bool, cx: &mut Context<Self>) {
+        // P0 fix: bump auth generation so any in-flight async completions from
+        // the previous session/server are discarded when they resolve.
+        self.auth_gen = self.auth_gen.wrapping_add(1);
+
         if let Some(h) = self.stream_abort.take() {
             h.abort();
         }
@@ -956,6 +972,13 @@ impl SeimeiApp {
         self.state.threads.clear();
         self.state.threads_all.clear();
         self.state.threads_archived_count = 0;
+        // P0 fix: clear swarm state on auth loss so it doesn't survive logout
+        // or cross servers.
+        self.state.swarms.clear();
+        self.state.open_swarm_id = None;
+        self.state.swarm_posting = false;
+        self.state.open_swarm_task_groups.clear();
+        self.swarm_composer_input.update(cx, |i, cx| i.clear(cx));
         self.state.tasks = None;
         self.state.watches.clear();
         self.state.gallery.clear();
@@ -995,6 +1018,9 @@ impl SeimeiApp {
             h.abort();
         }
         self._bootstrap_retry_task = None;
+        // P0 fix: bump auth generation on login so completions from any prior
+        // session are discarded.
+        self.auth_gen = self.auth_gen.wrapping_add(1);
         self.client = Some(client.clone());
         if let Some(sess) = &device_session {
             self.host.start(&self.runtime, sess.clone());
@@ -1570,6 +1596,10 @@ impl SeimeiApp {
                             if let Some(path) = v {
                                 map.insert(k, path);
                                 changed = true;
+                            } else {
+                                // P1 fix: remove failed prefetch from LOCAL_IMG_PREFETCHED
+                                // so the image can be retried on next render.
+                                crate::components::markdown::remove_from_prefetched(&k);
                             }
                         }
                     }
@@ -1796,7 +1826,11 @@ impl SeimeiApp {
         }
 
         // Type-to-focus routing (`P1-C01`): printable keys or paste refocus the active composer.
-        if self.state.authenticated && (self.state.tab == Tab::Chat || self.state.detail.is_some()) {
+        // P0 fix: when a swarm detail is open, route to the swarm composer, not the
+        // hidden chat composer.
+        if self.state.authenticated
+            && (self.state.tab == Tab::Chat || self.state.detail.is_some() || self.state.open_swarm_id.is_some())
+        {
             let top = views::topmost_overlay(&self.state, is_rail);
             let has_overlay = !matches!(top, TopOverlay::None | TopOverlay::Detail);
             let evs = self.state.detail.as_ref().map(|d| d.events.as_slice()).unwrap_or(&self.state.events);
@@ -1804,6 +1838,7 @@ impl SeimeiApp {
                 has_overlay,
                 editable_focused: self.is_editable_focused(window, cx),
                 on_tasks: self.state.detail.is_none()
+                    && self.state.open_swarm_id.is_none()
                     && self.state.tab == Tab::Chat
                     && self.state.lane == ChatLane::Tasks,
                 voice_call_active: self.state.voice_call.as_ref().is_some_and(|v| v.active),
@@ -1811,7 +1846,9 @@ impl SeimeiApp {
                 has_open_secret_card: has_open_secret_card(evs, &self.state.approval_outcomes),
             };
             if let Some(action) = should_autofocus_key(ev, &af_ctx) {
-                let target = if self.state.detail.is_some() {
+                let target = if self.state.open_swarm_id.is_some() {
+                    self.swarm_composer_input.clone()
+                } else if self.state.detail.is_some() {
                     self.detail_composer_input.clone()
                 } else {
                     self.composer_input.clone()
@@ -1831,7 +1868,7 @@ impl SeimeiApp {
                             window.defer(cx, move |window, cx| {
                                 target.update(cx, |i, cx| i.insert_text(&text, window, cx));
                             });
-                        } else if self.state.detail.is_none() {
+                        } else if self.state.detail.is_none() && self.state.open_swarm_id.is_none() {
                             let _ = self.try_paste_clipboard_image(cx);
                         }
                     }

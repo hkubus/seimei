@@ -30,6 +30,7 @@ symphonia = { version = "0.6", features = ["aac", "flac", "isomp4", "mkv", "mp3"
 tiny-skia = "0.12"
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+toml_edit.workspace = true
 tray-icon = "0.27"
 url.workspace = true
 usvg = "0.48"

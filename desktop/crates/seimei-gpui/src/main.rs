@@ -49,7 +49,8 @@ struct ActiveWindow {
 
 /// Normalizes a CLI `--server` URL through `seimei_host::device::normalize()`.
 /// Falls back to stripping whitespace, query, fragment, and trailing slash for LAN `http://` dev overrides.
-fn normalize_cli_server(raw: &str) -> String {
+/// P1 fix: plain `http://` is only allowed for loopback addresses unless `--allow-insecure-http` is passed.
+fn normalize_cli_server(raw: &str, allow_insecure_http: bool) -> String {
     if let Ok(norm) = device::normalize(raw) {
         return norm;
     }
@@ -57,6 +58,19 @@ fn normalize_cli_server(raw: &str) -> String {
     if let Ok(u) = url::Url::parse(trimmed)
         && matches!(u.scheme(), "http" | "https")
     {
+        // P1 fix: restrict plain http:// to loopback unless explicitly allowed.
+        if u.scheme() == "http" && !allow_insecure_http {
+            let host = u.host_str().unwrap_or("");
+            let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+                || host.starts_with("127.");
+            if !is_loopback {
+                eprintln!(
+                    "seimei: refusing plain http:// for non-loopback host '{host}'; \
+                     use https:// or pass --allow-insecure-http to override"
+                );
+                return trimmed.trim_end_matches('/').to_string();
+            }
+        }
         let origin = u.origin().ascii_serialization();
         if origin != "null" {
             return format!("{origin}{}", u.path().trim_end_matches('/'));
@@ -68,17 +82,56 @@ fn normalize_cli_server(raw: &str) -> String {
 fn parse_args() -> CliLaunch {
     let mut cfg = LaunchConfig { window_size: (1100.0, 800.0), ..Default::default() };
     let mut hidden = false;
+    let mut allow_insecure_http = false;
+    // P1 fix: read password from env var as a safer alternative to --password.
+    if let Ok(pw) = std::env::var("SEIMEI_PASSWORD")
+        && !pw.is_empty()
+    {
+        cfg.password = Some(pw);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--server" if i + 1 < args.len() => {
                 i += 1;
-                cfg.server = Some(normalize_cli_server(&args[i]));
+                cfg.server = Some(normalize_cli_server(&args[i], allow_insecure_http));
+            }
+            "--allow-insecure-http" => {
+                allow_insecure_http = true;
+                // Re-normalize server if it was already set.
+                if let Some(s) = cfg.server.take() {
+                    cfg.server = Some(normalize_cli_server(&s, true));
+                }
             }
             "--password" if i + 1 < args.len() => {
                 i += 1;
+                eprintln!("seimei: warning: --password is deprecated and insecure (visible in ps); use --password-stdin, --password-file, or SEIMEI_PASSWORD env var");
                 cfg.password = Some(args[i].clone());
+            }
+            "--password-stdin" => {
+                use std::io::Read;
+                let mut buf = String::new();
+                if std::io::stdin().read_to_string(&mut buf).is_ok() {
+                    let pw = buf.trim_end_matches(['\r', '\n']).to_string();
+                    if !pw.is_empty() {
+                        cfg.password = Some(pw);
+                    }
+                }
+            }
+            "--password-file" if i + 1 < args.len() => {
+                i += 1;
+                match std::fs::read_to_string(&args[i]) {
+                    Ok(content) => {
+                        let pw = content.trim_end_matches(['\r', '\n']).to_string();
+                        if !pw.is_empty() {
+                            cfg.password = Some(pw);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("seimei: failed to read password file '{}': {e}", args[i]);
+                    }
+                }
             }
             "--route" if i + 1 < args.len() => {
                 i += 1;
@@ -323,12 +376,23 @@ mod tests {
 
     #[test]
     fn normalizes_cli_server_urls() {
-        assert_eq!(normalize_cli_server("seimei.example.com"), "https://seimei.example.com");
+        assert_eq!(normalize_cli_server("seimei.example.com", false), "https://seimei.example.com");
         assert_eq!(
-            normalize_cli_server("  https://seimei.example.com:8443/seimei/#chat  "),
+            normalize_cli_server("  https://seimei.example.com:8443/seimei/#chat  ", false),
             "https://seimei.example.com:8443/seimei"
         );
-        assert_eq!(normalize_cli_server("http://127.0.0.1:8431/"), "http://127.0.0.1:8431");
-        assert_eq!(normalize_cli_server("http://192.168.1.10:8431/app/?foo=1#chat"), "http://192.168.1.10:8431/app");
+        // Loopback http:// is allowed without the flag.
+        assert_eq!(normalize_cli_server("http://127.0.0.1:8431/", false), "http://127.0.0.1:8431");
+        assert_eq!(normalize_cli_server("http://localhost:8431/", false), "http://localhost:8431");
+        // Non-loopback http:// is refused without --allow-insecure-http (returns trimmed input).
+        assert_eq!(
+            normalize_cli_server("http://192.168.1.10:8431/app/?foo=1#chat", false),
+            "http://192.168.1.10:8431/app/?foo=1#chat"
+        );
+        // With --allow-insecure-http, non-loopback http:// is normalized.
+        assert_eq!(
+            normalize_cli_server("http://192.168.1.10:8431/app/?foo=1#chat", true),
+            "http://192.168.1.10:8431/app"
+        );
     }
 }

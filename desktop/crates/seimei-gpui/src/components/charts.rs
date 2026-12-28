@@ -274,7 +274,7 @@ pub fn rasterize_svg(svg: &str, scale: f32) -> Option<(Arc<RenderImage>, f32, f3
     resvg::render(&tree, tf, &mut pixmap.as_mut());
 
     let mut bytes = pixmap.take();
-    for px_bytes in bytes.chunks_exact_mut(4) {
+    for px_bytes in bytes.as_chunks_mut::<4>().0 {
         swap_rgba_pa_to_bgra(px_bytes);
     }
     let buf = RgbaImage::from_raw(w_px, h_px, bytes)?;
@@ -309,7 +309,7 @@ pub fn copy_svg_as_png_2x_outcome(svg: &str, title: Option<&str>) -> (&'static s
 
     // Unpremultiply RGBA for arboard and PNG encoding.
     let mut rgba = pixmap.take();
-    for p in rgba.chunks_exact_mut(4) {
+    for p in rgba.as_chunks_mut::<4>().0 {
         let a = p[3];
         if a > 0 && a < 255 {
             let af = a as f32 / 255.0;

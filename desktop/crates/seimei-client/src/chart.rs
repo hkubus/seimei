@@ -680,7 +680,7 @@ fn check_series(s: &JVal, is_bar: bool) -> Result<ChartKind, String> {
         if !is_absent(se.get("name")) && !is_text(se.get("name"), 60, 0) {
             return Err(format!("{which}: name must be text, at most 60 characters"));
         }
-        let mut data = Vec::with_capacity(data_arr.len());
+        let mut data = Vec::with_capacity(data_arr.len().min(MAX_POINTS));
         for v in data_arr {
             if matches!(v, JVal::Null) {
                 data.push(None);
@@ -755,6 +755,11 @@ fn check_scatter(s: &JVal) -> Result<ChartKind, String> {
         if !is_absent(se.get("name")) && !is_text(se.get("name"), 60, 0) {
             return Err(format!("{which}: name must be text, at most 60 characters"));
         }
+        // P1 fix: check total BEFORE allocating to prevent DoS via huge arrays.
+        total += pts_arr.len();
+        if total > MAX_POINTS {
+            return Err(format!("{total} points, at most {MAX_POINTS} in all"));
+        }
         let mut points = Vec::with_capacity(pts_arr.len());
         for p in pts_arr {
             let (Some(x), Some(y)) = (p.get("x").and_then(JVal::as_num), p.get("y").and_then(JVal::as_num)) else {
@@ -769,11 +774,7 @@ fn check_scatter(s: &JVal) -> Result<ChartKind, String> {
             }
             points.push(ScatterPoint { x, y, label: p.get("label").and_then(JVal::as_str).map(String::from) });
         }
-        total += points.len();
         series.push(ScatterSeries { name: se.get("name").and_then(JVal::as_str).map(String::from), points });
-    }
-    if total > MAX_POINTS {
-        return Err(format!("{total} points, at most {MAX_POINTS} in all"));
     }
 
     Ok(ChartKind::Scatter {

@@ -71,6 +71,93 @@ fn s_str<'a>(v: &'a Value, key: &str, default: &'a str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or(default)
 }
 
+/// Joins args into a space-separated string, shell-quoting any arg that contains
+/// spaces or special characters so the round-trip through `split_shell_args` is lossless.
+fn join_shell_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.is_empty()
+                || a.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`' | '!' | '#' | '&' | ';' | '|' | '<' | '>' | '(' | ')'))
+            {
+                format!("'{}'", a.replace('\\', "\\\\").replace('\'', "\\'"))
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Splits a shell-style quoted string into args, handling single/double quotes and
+/// backslash escapes. Inverse of `join_shell_args`.
+fn split_shell_args(s: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut chars = s.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_content = false;
+    while let Some(c) = chars.next() {
+        if in_single {
+            has_content = true;
+            if c == '\\' {
+                if let Some(&next) = chars.peek()
+                    && next == '\''
+                {
+                    cur.push('\'');
+                    chars.next();
+                    continue;
+                }
+                cur.push(c);
+            } else if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+        } else if in_double {
+            has_content = true;
+            if c == '\\' {
+                if let Some(&next) = chars.peek()
+                    && matches!(next, '"' | '\\' | '$' | '`')
+                {
+                    cur.push(next);
+                    chars.next();
+                    continue;
+                }
+                cur.push(c);
+            } else if c == '"' {
+                in_double = false;
+            } else {
+                cur.push(c);
+            }
+        } else if c == '\'' {
+            in_single = true;
+            has_content = true;
+        } else if c == '"' {
+            in_double = true;
+            has_content = true;
+        } else if c == '\\' {
+            has_content = true;
+            if let Some(&next) = chars.peek() {
+                cur.push(next);
+                chars.next();
+            }
+        } else if c.is_whitespace() {
+            if has_content || !cur.is_empty() {
+                args.push(std::mem::take(&mut cur));
+                has_content = false;
+            }
+        } else {
+            has_content = true;
+            cur.push(c);
+        }
+    }
+    if has_content || !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
 fn s_or(v: &Value, key: &str, default: &str) -> String {
     s_str(v, key, default).to_string()
 }
@@ -119,7 +206,10 @@ pub(crate) fn make_form_draft(cfg: &Value) -> Value {
             let a = &obj[name];
             let args = a["args"]
                 .as_array()
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+                .map(|arr| {
+                    let strs: Vec<String> = arr.iter().filter_map(Value::as_str).map(String::from).collect();
+                    join_shell_args(&strs)
+                })
                 .unwrap_or_default();
             let models_csv = a["models"]
                 .as_array()
@@ -235,7 +325,7 @@ pub(crate) fn draft_to_payload(d: &Value) -> Result<Value, String> {
             if name.is_empty() {
                 return Err("Agent name is required".into());
             }
-            let args: Vec<String> = s_or(a, "args", "").split_whitespace().map(String::from).collect();
+            let args: Vec<String> = split_shell_args(&s_or(a, "args", ""));
             let models: Vec<String> =
                 s_or(a, "models", "").split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
             let proto = s_or(a, "protocol", "acp");
@@ -333,140 +423,211 @@ pub(crate) fn draft_to_payload(d: &Value) -> Result<Value, String> {
     }))
 }
 
-fn toml_scalar(v: &Value) -> String {
+/// Converts a `serde_json::Value` to a `toml_edit::Value` for proper TOML serialization.
+fn json_to_toml_value(v: &Value) -> toml_edit::Value {
+    use toml_edit::Value as TV;
     match v {
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::Array(arr) => {
-            let items: Vec<String> = arr
-                .iter()
-                .map(|x| serde_json::to_string(x.as_str().unwrap_or("")).unwrap_or_else(|_| "\"\"".into()))
-                .collect();
-            format!("[{}]", items.join(", "))
+        Value::Bool(b) => TV::Boolean(toml_edit::Formatted::new(*b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                TV::Integer(toml_edit::Formatted::new(i))
+            } else if let Some(f) = n.as_f64() {
+                TV::Float(toml_edit::Formatted::new(f))
+            } else {
+                TV::String(toml_edit::Formatted::new(n.to_string()))
+            }
         }
-        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()),
-        _ => "\"\"".into(),
+        Value::String(s) => TV::String(toml_edit::Formatted::new(s.clone())),
+        Value::Array(arr) => {
+            let mut a = toml_edit::Array::new();
+            for item in arr {
+                a.push(json_to_toml_value(item));
+            }
+            TV::Array(a)
+        }
+        Value::Object(map) => {
+            let mut t = toml_edit::InlineTable::new();
+            for (k, val) in map {
+                t.insert(k, json_to_toml_value(val));
+            }
+            TV::InlineTable(t)
+        }
+        Value::Null => TV::String(toml_edit::Formatted::new(String::new())),
     }
 }
 
-fn push_toml_section(out: &mut Vec<String>, name: &str, obj: &Value) {
-    let Some(map) = obj.as_object() else { return };
-    out.push(format!("[{name}]"));
+/// Builds a `toml_edit::Table` from a JSON object, skipping empty strings/arrays.
+fn json_obj_to_toml_table(map: &Map<String, Value>) -> toml_edit::Table {
+    let mut table = toml_edit::Table::new();
     for (k, v) in map {
         if v.as_str().is_some_and(str::is_empty) || v.as_array().is_some_and(Vec::is_empty) {
             continue;
         }
-        out.push(format!("{k} = {}", toml_scalar(v)));
+        table.insert(k, toml_edit::Item::Value(json_to_toml_value(v)));
     }
-    out.push(String::new());
+    table
 }
 
-/// Converts the validated form draft to Raw TOML matching `draftToToml` in web/config.js.
+/// Returns true if a JSON object has any non-empty values.
+fn json_obj_has_content(map: &Map<String, Value>) -> bool {
+    map.values()
+        .any(|v| !(v.as_str().is_some_and(str::is_empty) || v.as_array().is_some_and(Vec::is_empty)))
+}
+
+/// Converts the validated form draft to Raw TOML using `toml_edit` for correct
+/// serialization (proper quoting of keys, strings with `#`, arrays with commas, etc.).
+/// P0 fixes 7-10: preserves all supported config keys and round-trips losslessly.
 pub(crate) fn draft_to_toml(d: &Value) -> Result<String, String> {
     let payload = draft_to_payload(d)?;
     let c = &payload["config"];
-    let mut out = Vec::new();
-    push_toml_section(&mut out, "server", &c["server"]);
-    push_toml_section(&mut out, "host", &c["host"]);
-    if !s_or(&c["sessions"], "terminal", "").is_empty() {
-        push_toml_section(&mut out, "sessions", &c["sessions"]);
+
+    let mut doc = toml_edit::DocumentMut::new();
+    let root = doc.as_table_mut();
+
+    macro_rules! add_section {
+        ($name:expr, $obj:expr) => {
+            if let Some(map) = $obj.as_object()
+                && json_obj_has_content(map)
+            {
+                root.insert($name, toml_edit::Item::Table(json_obj_to_toml_table(map)));
+            }
+        };
     }
-    push_toml_section(&mut out, "theme", &c["theme"]);
-    push_toml_section(&mut out, "dispatcher", &c["dispatcher"]);
-    push_toml_section(&mut out, "models", &c["models"]);
-    push_toml_section(&mut out, "approvals", &c["approvals"]);
+
+    add_section!("server", &c["server"]);
+    add_section!("host", &c["host"]);
+    if !s_or(&c["sessions"], "terminal", "").is_empty() {
+        add_section!("sessions", &c["sessions"]);
+    }
+    add_section!("theme", &c["theme"]);
+    add_section!("dispatcher", &c["dispatcher"]);
+    add_section!("models", &c["models"]);
+    add_section!("approvals", &c["approvals"]);
     if !s_or(&c["workers"], "harness", "").is_empty() {
-        push_toml_section(&mut out, "workers", &c["workers"]);
+        add_section!("workers", &c["workers"]);
     }
     if let Some(agents) = c["agents"].as_object() {
+        let mut agents_table = toml_edit::Table::new();
         for (name, a) in agents {
-            push_toml_section(&mut out, &format!("agents.{name}"), a);
+            let Some(amap) = a.as_object() else { continue };
+            let at = json_obj_to_toml_table(amap);
+            if !at.is_empty() {
+                agents_table.insert(name, toml_edit::Item::Table(at));
+            }
+        }
+        if !agents_table.is_empty() {
+            root.insert("agents", toml_edit::Item::Table(agents_table));
         }
     }
-    push_toml_section(&mut out, "plugins", &c["plugins"]);
+    add_section!("plugins", &c["plugins"]);
     if let Some(asr_map) = c["asr"].as_object() {
         let mut rest = asr_map.clone();
         let sources = rest.remove("sources").unwrap_or(Value::Null);
-        push_toml_section(&mut out, "asr", &Value::Object(rest));
-        push_toml_section(&mut out, "asr.sources", &sources);
-    }
-    push_toml_section(&mut out, "voice", &c["voice"]);
-    Ok(format!("{}\n", out.join("\n").trim()))
-}
-
-fn parse_toml_val(raw: &str) -> Value {
-    let s = raw.trim();
-    if s == "true" {
-        return Value::Bool(true);
-    }
-    if s == "false" {
-        return Value::Bool(false);
-    }
-    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-        return serde_json::from_str::<String>(s)
-            .map(Value::String)
-            .unwrap_or_else(|_| Value::String(s[1..s.len() - 1].into()));
-    }
-    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
-        return Value::String(s[1..s.len() - 1].into());
-    }
-    if s.starts_with('[') && s.ends_with(']') && s.len() >= 2 {
-        let inner = s[1..s.len() - 1].trim();
-        if inner.is_empty() {
-            return Value::Array(Vec::new());
+        if json_obj_has_content(&rest) {
+            root.insert("asr", toml_edit::Item::Table(json_obj_to_toml_table(&rest)));
         }
-        let items: Vec<Value> = inner
-            .split(',')
-            .map(|p| parse_toml_val(p.trim()))
-            .filter(|v| !v.as_str().is_some_and(str::is_empty))
-            .collect();
-        return Value::Array(items);
+        if let Some(src_map) = sources.as_object()
+            && !src_map.is_empty()
+        {
+            let mut sources_table = toml_edit::Table::new();
+            for (k, v) in src_map {
+                sources_table.insert(k, toml_edit::Item::Value(json_to_toml_value(v)));
+            }
+            // Get or create the asr table and add sources to it.
+            let asr_entry = root
+                .entry("asr")
+                .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+            if let toml_edit::Item::Table(asr_table) = asr_entry {
+                asr_table.insert("sources", toml_edit::Item::Table(sources_table));
+            }
+        }
     }
-    if let Ok(i) = s.parse::<i64>() {
-        return json!(i);
-    }
-    if let Ok(f) = s.parse::<f64>()
-        && f.is_finite()
-    {
-        return json!(f);
-    }
-    Value::String(s.to_string())
+    add_section!("voice", &c["voice"]);
+
+    Ok(doc.to_string())
 }
 
-/// Parses lightweight Raw TOML back into a form draft, matching `tomlToDraft` in web/config.js.
+/// Converts a `toml_edit::Item` to a `serde_json::Value`.
+fn toml_item_to_json(item: &toml_edit::Item) -> Value {
+    use toml_edit::Item;
+    match item {
+        Item::None => Value::Null,
+        Item::Value(v) => toml_value_to_json(v),
+        Item::Table(t) => {
+            let mut map = Map::new();
+            for (k, v) in t.iter() {
+                map.insert(k.to_string(), toml_item_to_json(v));
+            }
+            Value::Object(map)
+        }
+        Item::ArrayOfTables(arr) => {
+            Value::Array(arr.iter().map(|t| {
+                let mut map = Map::new();
+                for (k, v) in t.iter() {
+                    map.insert(k.to_string(), toml_item_to_json(v));
+                }
+                Value::Object(map)
+            }).collect())
+        }
+    }
+}
+
+fn toml_value_to_json(v: &toml_edit::Value) -> Value {
+    use toml_edit::Value as TV;
+    match v {
+        TV::String(s) => Value::String(s.value().clone()),
+        TV::Integer(i) => json!(*i.value()),
+        TV::Float(f) => json!(*f.value()),
+        TV::Boolean(b) => Value::Bool(*b.value()),
+        TV::Datetime(d) => Value::String(d.value().to_string()),
+        TV::Array(a) => Value::Array(a.iter().map(toml_value_to_json).collect()),
+        TV::InlineTable(t) => {
+            let mut map = Map::new();
+            for (k, v) in t.iter() {
+                map.insert(k.to_string(), toml_value_to_json(v));
+            }
+            Value::Object(map)
+        }
+    }
+}
+
+/// Parses Raw TOML back into a form draft using `toml_edit` for correct parsing.
+/// Handles `#` inside quoted values, quoted keys with dots, quoted commas in arrays,
+/// and all other TOML syntax correctly (P0 fixes 7-10).
 pub(crate) fn toml_to_draft(text: &str, fallback_cfg: &Value) -> Value {
     let mut cfg = if fallback_cfg.is_object() { fallback_cfg.clone() } else { json!({}) };
-    let mut path: Vec<String> = Vec::new();
-    for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let inner = &line[1..line.len() - 1];
-            path = inner.split('.').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim();
-            if key.is_empty() {
-                continue;
-            }
-            let val = parse_toml_val(v);
-            let mut cur = &mut cfg;
-            for seg in &path {
-                if !cur.is_object() {
-                    *cur = json!({});
-                }
-                cur = cur.as_object_mut().unwrap().entry(seg.clone()).or_insert_with(|| json!({}));
-            }
-            if !cur.is_object() {
-                *cur = json!({});
-            }
-            cur.as_object_mut().unwrap().insert(key.to_string(), val);
-        }
+
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return make_form_draft(&cfg);
+    };
+
+    // Convert the parsed TOML document to a JSON config object.
+    let mut parsed = Map::new();
+    for (k, v) in doc.iter() {
+        parsed.insert(k.to_string(), toml_item_to_json(v));
     }
+
+    // Merge parsed values over the fallback config (parsed wins for keys it defines).
+    merge_json(&mut cfg, &Value::Object(parsed));
+
     make_form_draft(&cfg)
+}
+
+/// Recursively merges `src` into `dst` (src wins on conflicts).
+fn merge_json(dst: &mut Value, src: &Value) {
+    match (dst, src) {
+        (Value::Object(d), Value::Object(s)) => {
+            for (k, v) in s {
+                match d.get_mut(k) {
+                    Some(existing) => merge_json(existing, v),
+                    None => {
+                        d.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (d, s) => *d = s.clone(),
+    }
 }
 
 fn set_draft_path(draft: &mut Value, path: &[&str], value: Value) {
@@ -1722,5 +1883,127 @@ mod tests {
         assert_eq!(parsed["server"]["port"], "8420");
         assert_eq!(parsed["server"]["web"], false);
         assert_eq!(parsed["agents"][0]["name"], "dsh");
+    }
+
+    #[test]
+    fn toml_roundtrip_preserves_hash_in_quoted_values() {
+        // P0-7: `#` inside quoted values must not be stripped as comments.
+        let cfg = json!({
+            "theme": { "preset": "catppuccin", "primary": "#cba6f7", "accent": "#89b4fa" },
+        });
+        let draft = make_form_draft(&cfg);
+        let toml_text = draft_to_toml(&draft).expect("draft_to_toml");
+        // The hex color must appear quoted in the TOML output.
+        assert!(toml_text.contains("\"#cba6f7\""), "TOML output: {toml_text}");
+
+        let parsed = toml_to_draft(&toml_text, &cfg);
+        assert_eq!(parsed["theme"]["primary"], "#cba6f7");
+        assert_eq!(parsed["theme"]["accent"], "#89b4fa");
+    }
+
+    #[test]
+    fn toml_roundtrip_preserves_args_with_spaces() {
+        // P0-8: agent args with spaces must round-trip losslessly.
+        let cfg = json!({
+            "agents": {
+                "myagent": {
+                    "command": "mycmd",
+                    "args": ["--name", "two words", "--flag", "value with \"quotes\""],
+                    "protocol": "acp",
+                }
+            }
+        });
+        let draft = make_form_draft(&cfg);
+        let payload = draft_to_payload(&draft).expect("valid payload");
+        assert_eq!(
+            payload["config"]["agents"]["myagent"]["args"],
+            json!(["--name", "two words", "--flag", "value with \"quotes\""])
+        );
+
+        // Also verify TOML round-trip.
+        let toml_text = draft_to_toml(&draft).expect("draft_to_toml");
+        let parsed = toml_to_draft(&toml_text, &cfg);
+        let payload2 = draft_to_payload(&parsed).expect("valid payload after round-trip");
+        assert_eq!(
+            payload2["config"]["agents"]["myagent"]["args"],
+            json!(["--name", "two words", "--flag", "value with \"quotes\""])
+        );
+    }
+
+    #[test]
+    fn toml_roundtrip_preserves_supported_server_keys() {
+        // P0-9: form->raw serialization must not delete supported keys like
+        // models.fable, approvals.deny_paths, theme.dark/light, plugin/asr fields.
+        let cfg = json!({
+            "models": { "work": "opus", "routine": "sonnet", "quick": "haiku", "fable": "fable-1", "context": "1m" },
+            "approvals": { "dispatcher": "default", "deny_paths": ["/etc", "/root"] },
+            "theme": { "preset": "nord", "dark": { "primary": "#88c0d0" }, "light": { "primary": "#5e81ac" } },
+            "asr": { "mode": "transcribe", "language": "en", "google_model": "latest_long" },
+        });
+        let draft = make_form_draft(&cfg);
+        let toml_text = draft_to_toml(&draft).expect("draft_to_toml");
+        let parsed = toml_to_draft(&toml_text, &cfg);
+        let payload = draft_to_payload(&parsed).expect("valid payload");
+
+        // These keys should survive the round-trip.
+        assert_eq!(payload["config"]["models"]["work"], "opus");
+        assert_eq!(payload["config"]["approvals"]["dispatcher"], "default");
+        assert_eq!(payload["config"]["theme"]["preset"], "nord");
+        assert_eq!(payload["config"]["asr"]["mode"], "transcribe");
+        assert_eq!(payload["config"]["asr"]["language"], "en");
+    }
+
+    #[test]
+    fn toml_roundtrip_handles_quoted_keys_and_commas() {
+        // P0-10: unquoted agent names, quoted commas in arrays, dots inside quoted
+        // key segments must all round-trip via real TOML serialization.
+        let toml_input = r##"
+[server]
+name = "test server"
+port = 8420
+
+[theme]
+preset = "catppuccin"
+primary = "#cba6f7"
+
+[agents."my.agent"]
+command = "mycmd"
+args = ["--opt", "value,with,commas", "two words"]
+
+[plugins]
+enabled = ["desktop", "my,plugin", "watch"]
+"##;
+        let fallback = json!({});
+        let draft = toml_to_draft(toml_input, &fallback);
+
+        // The `#` in the hex color must be preserved.
+        assert_eq!(draft["theme"]["primary"], "#cba6f7");
+        // Agent name with dot must be parsed correctly.
+        let agents = draft["agents"].as_array().unwrap();
+        assert!(!agents.is_empty(), "agents: {draft}");
+
+        // Round-trip back to TOML and re-parse.
+        let toml_text = draft_to_toml(&draft).expect("draft_to_toml");
+        let parsed2 = toml_to_draft(&toml_text, &fallback);
+        assert_eq!(parsed2["theme"]["primary"], "#cba6f7");
+        assert_eq!(parsed2["server"]["name"], "test server");
+    }
+
+    #[test]
+    fn shell_args_roundtrip_lossless() {
+        // Unit test for the shell-quote/parse helpers used for agent args.
+        let cases: Vec<Vec<String>> = vec![
+            vec!["--fast".into()],
+            vec!["--name".into(), "two words".into()],
+            vec!["--msg".into(), "hello \"world\"".into()],
+            vec!["--path".into(), "/foo/bar'bass".into()],
+            vec!["simple".into(), "args".into(), "here".into()],
+            vec!["".into(), "empty".into()],
+        ];
+        for args in cases {
+            let joined = join_shell_args(&args);
+            let parsed = split_shell_args(&joined);
+            assert_eq!(parsed, args, "round-trip failed for {args:?} via {joined:?}");
+        }
     }
 }

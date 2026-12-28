@@ -518,7 +518,8 @@ impl Rgb8 {
 
 pub fn parse_hex(hex: &str) -> Rgb8 {
     let h = hex.trim().trim_start_matches('#');
-    if h.len() >= 6
+    if h.is_ascii()
+        && h.len() >= 6
         && let (Ok(r), Ok(g), Ok(b)) =
             (u8::from_str_radix(&h[0..2], 16), u8::from_str_radix(&h[2..4], 16), u8::from_str_radix(&h[4..6], 16))
     {
@@ -974,5 +975,44 @@ mod tests {
             let light = SeimeiTheme::resolve(preset, false, None, None, None);
             assert_eq!(hsla_hex(light.on_error), "#ffffff", "{preset} light on_error fallback");
         }
+    }
+
+    #[test]
+    fn parse_hex_handles_multibyte_utf8_without_panic() {
+        let fallback = Rgb8(0x1e, 0x1e, 0x2e);
+        // "aééé" — 1 ascii + 3 two-byte chars = 7 bytes; old code sliced &h[0..2]
+        // which split 'é' and panicked on a non-char-boundary.
+        assert_eq!(parse_hex("aééé"), fallback);
+        // "aaaéé" — 3 ascii + 2 two-byte chars = 7 bytes; &h[4..6] splits 'é'.
+        assert_eq!(parse_hex("aaaéé"), fallback);
+        // "éaééé" — leading multi-byte char; &h[0..2] splits 'é'.
+        assert_eq!(parse_hex("éaééé"), fallback);
+        // "#aééé" with hash prefix.
+        assert_eq!(parse_hex("#aééé"), fallback);
+        // Valid hex still parses.
+        assert_eq!(parse_hex("#cba6f7"), Rgb8(0xcb, 0xa6, 0xf7));
+        assert_eq!(parse_hex("cba6f7"), Rgb8(0xcb, 0xa6, 0xf7));
+        assert_eq!(parse_hex("  #ff0000  "), Rgb8(0xff, 0x00, 0x00));
+        // Too short / invalid still fall back.
+        assert_eq!(parse_hex("abc"), fallback);
+        assert_eq!(parse_hex(""), fallback);
+        assert_eq!(parse_hex("zzzzzz"), fallback);
+    }
+
+    #[test]
+    fn argb_from_hex_handles_multibyte_utf8_without_panic() {
+        // All of these panicked before the is_ascii() guard because slicing
+        // &h[0..2] etc. split multi-byte UTF-8 chars.
+        assert_eq!(mcu::argb_from_hex("aééé"), None);
+        assert_eq!(mcu::argb_from_hex("aaaéé"), None);
+        assert_eq!(mcu::argb_from_hex("éaééé"), None);
+        assert_eq!(mcu::argb_from_hex("ééé"), None);
+        assert_eq!(mcu::argb_from_hex("#aééé"), None);
+        // Valid inputs still parse.
+        assert_eq!(mcu::argb_from_hex("#cba6f7"), Some(mcu::argb_from_rgb(0xcb, 0xa6, 0xf7)));
+        assert_eq!(mcu::argb_from_hex("fff"), Some(mcu::argb_from_rgb(0xff, 0xff, 0xff)));
+        assert_eq!(mcu::argb_from_hex("ffcba6f7"), Some(mcu::argb_from_rgb(0xcb, 0xa6, 0xf7)));
+        assert_eq!(mcu::argb_from_hex("zz"), None);
+        assert_eq!(mcu::argb_from_hex(""), None);
     }
 }

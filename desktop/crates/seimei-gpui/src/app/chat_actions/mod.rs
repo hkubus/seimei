@@ -1219,7 +1219,7 @@ impl SeimeiApp {
         let input = cx.new(|cx| {
             let mut ti = TextInput::new(placeholder, cx)
                 .multiline(multiline)
-                .masked(!multiline && !revealed)
+                .masked(!revealed)
                 .monospace(true)
                 .font_size(14.0, 20.0)
                 .on_change(move |_, _, cx| {
@@ -1375,11 +1375,13 @@ impl SeimeiApp {
     }
 
     pub fn submit_secret(&mut self, aid: String, cx: &mut Context<Self>) {
-        let val = self
-            .secret_inputs
-            .get(&aid)
-            .map(|inp| inp.read(cx).value().to_string())
-            .unwrap_or_else(|| self.secret_input.read(cx).value().to_string());
+        // P0 fix: never fall back to the shared `self.secret_input` — that could
+        // submit a secret typed for a different approval card (cross-card confusion).
+        // If the per-aid input doesn't exist yet, refuse (no-op).
+        let Some(input_entity) = self.secret_inputs.get(&aid).cloned() else {
+            return;
+        };
+        let val = input_entity.read(cx).value().to_string();
         if val.trim().is_empty() || !self.state.approval_inflight.insert(aid.clone()) {
             return;
         }
