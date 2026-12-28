@@ -459,10 +459,12 @@ mod tests {
 
     #[test]
     fn step_glide_tiny_dt_makes_tiny_progress() {
+        // Pixel snapping guarantees at least one pixel of progress per frame,
+        // even for a tiny dt, without overshooting the target.
         let (next, done) = step_glide(0.0, -100.0, 0.0001);
         assert!(!done);
         assert!(next < 0.0);
-        assert!(next > -1.0); // Very small progress
+        assert!(next >= -1.0); // at most one pixel of progress
     }
 
     #[test]

@@ -6762,9 +6762,7 @@ mod timeline {
         fn virt_height_cache_windows_long_timelines_with_exact_spacers() {
             let mut cache = super::super::VirtHeightCache::default();
             cache.sync(1, 70, 450);
-            for h in &mut cache.heights {
-                *h = 100.0;
-            }
+            cache.heights.fill(100.0);
             // Mid-scroll at y=20000 with 800px viewport should only render the visible slice + overscan.
             let (start, end, top_pad, bot_pad) = cache.window_for(20_000.0, 800.0, false);
             assert!(start > 150 && end < 220, "expected narrow slice, got {start}..{end}");
