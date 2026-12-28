@@ -9,7 +9,7 @@ import { showSearch } from './search.js';
 import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';
 import { setUsage, renderUsage } from './usage.js';
 import { setTasks, loadTasks, tasksArchOpen, closeTasksArch } from './tasks.js';
-import { setSwarms, swarmEvent, openSwarm, closeSwarm, swarmPageOpen } from './swarms.js';
+import { setSwarms, swarmEvent, openSwarm, closeSwarm, swarmPageOpen, activeSwarmComposer } from './swarms.js';
 import { account } from './account.js';
 import './local.js';
 import './voice.js';
@@ -116,8 +116,10 @@ function thenGo(run) {
   history.back();
 }
 
+const spageOpen = () => pageOpen() || swarmPageOpen();
+
 // Where the drawer's picks go.
-nav.go = (tab) => (pageOpen() ? thenGo(() => go(tab)) : go(tab));
+nav.go = (tab) => (spageOpen() ? thenGo(() => go(tab)) : go(tab));
 nav.thread = openThread;
 nav.agent = openPage;
 nav.threadsArchive = () => {
@@ -125,7 +127,7 @@ nav.threadsArchive = () => {
     go('threads');
     openThreadsArch();
   };
-  if (pageOpen()) thenGo(openArch);
+  if (spageOpen()) thenGo(openArch);
   else openArch();
 };
 // A search hit in the chat: back to the chat, then to the message once the chat has scrolled to where it was.
@@ -136,7 +138,7 @@ nav.chatEvent = (lane, id) => {
   jump();
 };
 // The send sheet's Show: from a thread's page back to the chat.
-hooks.home = () => (pageOpen() ? thenGo(() => go('chat')) : go('chat'));
+hooks.home = () => (spageOpen() ? thenGo(() => go('chat')) : go('chat'));
 $('new-thread').addEventListener('click', () => openDraft());
 
 function openFromHash(hash) {
@@ -172,7 +174,11 @@ window.addEventListener('popstate', () => {
   else if (sheetPop()) {}
   else if (sheetOpen()) closeSheet(true);
   else if (drawerPop()) {}
-  else if (swarmPageOpen()) closeSwarm(true);
+  else if (swarmPageOpen() && !history.state?.spage) {
+    closeSwarm(true);
+    const tab = location.hash.slice(1) || 'chat';
+    if (TABS.includes(tab) && tab !== S.tab) show(tab);
+  } else if (swarmPageOpen()) {}
   // Closing a sheet over the page goes back to the page's own entry: the page stays.
   else if (pageOpen() && !history.state?.spage) {
     closePage();
@@ -212,6 +218,7 @@ initAutofocus({
   hasOverlay: () => tableModalOpen() || viewing() || sheetOpen() || !$('sheet-wrap').hidden || drawerOpen()
     || [...document.querySelectorAll('[aria-modal="true"]')].some((n) => !n.closest('[hidden]')),
   activeComposer: () => {
+    if (swarmPageOpen()) return activeSwarmComposer();
     if (pageOpen()) return activePageComposer();
     if (S.tab !== 'chat' || S.lane === 'k' || S.onCall || document.body.classList.contains('offline')) return null;
     const lane = S.lane === 't' ? $('traj') : $('thread');
@@ -224,7 +231,7 @@ initAutofocus({
 // ---------- header and drawer ----------
 
 // News for the user in seimei's chat while it is out of view: the drawer's seimei count, and the badge on a thread page's back button.
-const chatInView = () => S.tab === 'chat' && !pageOpen() && !document.hidden;
+const chatInView = () => S.tab === 'chat' && !spageOpen() && !document.hidden;
 hooks.seimeiNewsCount = () => (chatInView() ? 0 : (S.unread || 0) + waitingApprovals().length);
 hooks.seimeiNews = () => hooks.seimeiNewsCount() > 0;
 
@@ -498,7 +505,7 @@ const syncHidden = () => document.documentElement.classList.toggle('doc-hidden',
 syncHidden();
 function flushPresence(force = false) {
   if (!S.online) return;
-  const view = document.hidden ? 'hidden' : pageOpen() ? 'page' : S.tab;
+  const view = document.hidden ? 'hidden' : spageOpen() ? 'page' : S.tab;
   const focused = !document.hidden && document.hasFocus();
   const key = `${view}:${focused}`;
   if (!force && key === lastPresence) return;

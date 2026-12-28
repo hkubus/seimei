@@ -1821,6 +1821,8 @@ function taskRow(text, now) {
 }
 
 function build(kind, id, row) {
+  // Swarms share #spage: close any open swarm page before taking ownership.
+  hooks.closeSwarm?.(true, true);
   const bar = el('header', 'sbar');
   const back = el('button', 'back sl');
   back.type = 'button';
@@ -2248,7 +2250,7 @@ export function activePageComposer() {
 export const pageOpen = () => P !== null;
 export const activePage = () => (P ? { kind: P.kind, id: P.id } : null);
 
-export function closePage() {
+export function closePage(swift = false) {
   openGen++;
   clearTimeout(pollTimer);
   pollTimer = 0;
@@ -2280,8 +2282,13 @@ export function closePage() {
     if (opener?.isConnected) opener.focus({ preventScroll: true });
     opener = null;
   };
-  if (sp.hidden) return done();
+  if (swift || sp.hidden) {
+    closing?.cancel();
+    closing = null;
+    return done();
+  }
   const out = leave(sp, 'translateX(100%)');
   closing = out;
   out.onfinish = () => { if (closing === out) done(); };
 }
+hooks.closePage = (swift = false) => { if (P) closePage(swift); };

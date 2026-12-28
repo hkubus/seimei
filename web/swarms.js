@@ -38,6 +38,7 @@ const titleOf = (id) => byId(id)?.title || null;
 // The open swarm page and the generation that discards stale fetches.
 let P = null;
 let openGen = 0;
+let closing = null;
 
 // Chat summary cards by swarm id, so a snapshot updates the card in place instead of adding another.
 const chatCards = new Map();
@@ -149,6 +150,12 @@ export function swarmPill(ev) {
 
 export const swarmPageOpen = () => P !== null;
 
+export function activeSwarmComposer() {
+  const sp = $('spage');
+  if (!P || sp.hidden || closing !== null || !P.input?.isConnected || P.input.disabled) return null;
+  return { el: P.input };
+}
+
 export async function openSwarm(id) {
   const gen = ++openGen;
   let row = byId(id);
@@ -156,6 +163,8 @@ export async function openSwarm(id) {
   if (gen !== openGen) return;
   if (!row) { snack('That swarm is gone'); return; }
   if (P) closeSwarm(true, true);
+  // Worker, session and thread pages share #spage: close any open page before taking ownership.
+  hooks.closePage?.(true);
   build(row);
   shown();
 }
@@ -213,6 +222,8 @@ function build(row) {
 
 function shown() {
   const sp = $('spage');
+  closing?.cancel();
+  closing = null;
   sp.hidden = false;
   enter(sp, 'translateX(100%)');
   P.h1.focus({ preventScroll: true });
@@ -225,21 +236,34 @@ function shown() {
 
 export function closeSwarm(fromHistory = false, swift = false) {
   openGen++;
-  if (!P) return;
+  if (!P) {
+    if (swift && closing) {
+      closing.cancel();
+      closing = null;
+    }
+    return;
+  }
   if (!fromHistory && history.state?.spage) { history.back(); return; }
   const sp = $('spage');
   P = null;
   hooks.chrome();
   const done = () => {
+    closing = null;
     sp.hidden = true;
     sp.replaceChildren();
     document.body.classList.remove('spage-open');
   };
   // A swift close makes room for another page immediately: no slide-out that would wipe it.
-  if (swift || sp.hidden) return done();
+  if (swift || sp.hidden) {
+    closing?.cancel();
+    closing = null;
+    return done();
+  }
   const out = leave(sp, 'translateX(100%)');
-  out.onfinish = done;
+  closing = out;
+  out.onfinish = () => { if (closing === out) done(); };
 }
+hooks.closeSwarm = closeSwarm;
 
 function head() {
   if (!P) return;

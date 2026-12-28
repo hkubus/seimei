@@ -1,6 +1,7 @@
 // The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei, search, side threads, agents, watches, files; usage and settings at its foot.
 import { $, S, hooks, brand, el, svg, fmtPct, short, when, reduced, ICON, syncChildren } from './util.js';
 import { fromWorker, fromSession, tile, pageOpen, activePage } from './agents.js';
+import { swarmPageOpen } from './swarms.js';
 import { THR } from './threads.js';
 import { WATCH_ICON, due, loadWatches } from './pages.js';
 import { tone } from './usage.js';
@@ -148,13 +149,14 @@ export function renderDrawer() {
   const d = ensureUI();
   const tab = S.tab;
   const open = activePage();
+  const hasOpen = Boolean(open) || swarmPageOpen();
   const parts = [];
   const b = brand();
   if (d.seimeiLbl && d.seimeiLbl.textContent !== b) d.seimeiLbl.textContent = b;
-  setOn(d.seimei, tab === 'chat' && !open);
+  setOn(d.seimei, tab === 'chat' && !hasOpen);
   setBadge(d.seimei, S.unread || 0);
-  setOn(d.search, tab === 'search' && !open);
-  setOn(d.hdThreads, tab === 'threads' && !open);
+  setOn(d.search, tab === 'search' && !hasOpen);
+  setOn(d.hdThreads, tab === 'threads' && !hasOpen);
   parts.push(d.seimei, d.search, d.hrs[0], d.hdThreads);
 
   const liveThreads = new Set();
@@ -173,7 +175,7 @@ export function renderDrawer() {
   }
   for (const k of [...threadNodes.keys()]) if (!liveThreads.has(k)) threadNodes.delete(k);
   if (S.threadsArchived) parts.push(d.darch);
-  setOn(d.hdAgents, tab === 'agents' && !open);
+  setOn(d.hdAgents, tab === 'agents' && !hasOpen);
   parts.push(d.hrs[1], d.hdAgents);
 
   const liveAgents = new Set();
@@ -211,7 +213,7 @@ export function renderDrawer() {
     parts.push(rec.el);
   }
   for (const k of [...agentNodes.keys()]) if (!liveAgents.has(k)) agentNodes.delete(k);
-  setOn(d.hdWatches, tab === 'watches' && !open);
+  setOn(d.hdWatches, tab === 'watches' && !hasOpen);
   parts.push(d.hrs[2], d.hdWatches);
 
   const liveWatches = new Set();
@@ -234,7 +236,7 @@ export function renderDrawer() {
   }
   for (const k of [...watchNodes.keys()]) if (!liveWatches.has(k)) watchNodes.delete(k);
   parts.push(d.hrs[3]);
-  setOn(d.files, tab === 'files' && !open);
+  setOn(d.files, tab === 'files' && !hasOpen);
   parts.push(d.files);
   syncChildren(list, parts);
   syncDrawerFade();
@@ -244,7 +246,7 @@ export function renderDrawer() {
   const pctText = w ? fmtPct(w.utilization) : '';
   const label = w?.label || '5-hour window';
   const t = !w ? '' : S.usage.status === 'rejected' ? 'bad' : tone(w.utilization);
-  setOn(d.usage, tab === 'usage' && !open);
+  setOn(d.usage, tab === 'usage' && !hasOpen);
   d.usage.classList.toggle('warn', t === 'warn');
   d.usage.classList.toggle('bad', t === 'bad');
   d.usage.dataset.tone = t;
@@ -254,7 +256,7 @@ export function renderDrawer() {
   if (w && d.uTime.textContent !== pctText) d.uTime.textContent = pctText;
   if (w) d.usage.setAttribute('aria-label', `Usage, ${label} ${pctText} used`);
   else d.usage.removeAttribute('aria-label');
-  setOn(d.settings, tab === 'settings' && !open);
+  setOn(d.settings, tab === 'settings' && !hasOpen);
 }
 
 function syncDrawerFade() {
@@ -285,7 +287,7 @@ function finishClose() {
 }
 
 function openDrawer() {
-  if (isRail() || pageOpen() || sheetOpen()) return;
+  if (isRail() || pageOpen() || swarmPageOpen() || sheetOpen()) return;
   if (backing) {
     // A close's history.back() is still in flight; keep the drawer open and re-push once popstate settles.
     reopen = true;
@@ -442,7 +444,7 @@ document.addEventListener('touchstart', (e) => {
   endSwipe();
   if (isRail() || e.touches.length !== 1) return;
   const open = drawerOpen();
-  if (!open && (pageOpen() || sheetOpen())) return;
+  if (!open && (pageOpen() || swarmPageOpen() || sheetOpen())) return;
   const p = e.touches[0];
   swipe = { x: p.clientX, y: p.clientY, t: e.timeStamp, el: e.target, open, ours: false };
   document.addEventListener('touchmove', onSwipeMove, { passive: false });
