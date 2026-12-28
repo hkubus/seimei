@@ -52,7 +52,6 @@ thread_local! {
     static STATIC_HANDLES: RefCell<HashMap<&'static str, ScrollHandle>> = RefCell::new(HashMap::new());
     static TRACKED_HANDLES: RefCell<HashMap<&'static str, ScrollHandle>> = RefCell::new(HashMap::new());
     static PRE_WHEEL_Y: RefCell<HashMap<&'static str, f32>> = RefCell::new(HashMap::new());
-    static PUMP_SCHEDULED: RefCell<bool> = const { RefCell::new(false) };
 }
 
 /// Returns a persistent `ScrollHandle` for scroll containers that do not store one on `SeimeiApp`.
@@ -162,7 +161,10 @@ pub fn on_wheel(key: &'static str, handle: &ScrollHandle, event: &ScrollWheelEve
             }
         }
     });
-    schedule_pump(window);
+    // Note: do NOT call window.request_animation_frame() here. on_wheel runs during
+    // event dispatch, where current_view() panics (rendered_entity_stack is empty and
+    // draw_phase is None). the built-in scroll listener's cx.notify(current_view)
+    // already schedules the render that calls pump().
 }
 
 /// Smoothly eases `handle` to a specific Y offset (0 at top, negative downward).
@@ -228,32 +230,14 @@ pub fn cancel(key: &'static str) {
     });
 }
 
-/// Schedules a pump on the next animation frame if one is not already pending.
-/// This ensures the animation loop starts even when `on_wheel`/`animate_to` are called
-/// outside of a render pass (e.g. from an event handler).
-fn schedule_pump(window: &mut Window) {
-    let already_scheduled = PUMP_SCHEDULED.with(|s| {
-        let mut s = s.borrow_mut();
-        if *s {
-            true
-        } else {
-            *s = true;
-            false
-        }
-    });
-    if !already_scheduled {
-        window.request_animation_frame();
-    }
-}
-
 /// Returns true while `key` is easing toward the bottom so "Latest" badges do not flicker mid-flight.
 pub fn is_animating_to_bottom(key: &'static str) -> bool {
     SCROLL_ANIMS.with(|m| matches!(m.borrow().get(key), Some(ScrollAnim::EaseTo { target: ScrollTarget::Bottom, .. })))
 }
 
 /// Advances all active smooth scroll animations once per frame and schedules the next VSync frame if needed.
+/// Must only be called from within `render()` (where `current_view()` is valid), not from event handlers.
 pub fn pump(window: &mut Window) -> PumpResult {
-    PUMP_SCHEDULED.with(|s| *s.borrow_mut() = false);
     let now = Instant::now();
     let mut result = PumpResult::default();
     let still_active = SCROLL_ANIMS.with(|m| {
@@ -307,7 +291,7 @@ pub fn pump(window: &mut Window) -> PumpResult {
         !map.is_empty()
     });
     if still_active {
-        schedule_pump(window);
+        window.request_animation_frame();
     }
     result
 }
