@@ -188,9 +188,9 @@ pub trait Harness: Send {
     fn set_mode(&mut self, _mode: &str) -> Fut<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
-    /// Apply an effort change while idle (default harness only).
-    fn set_effort(&mut self, _effort: &str) -> Result<(), String> {
-        Ok(())
+    /// Apply an effort change while idle (default harness or ACP thought_level config option).
+    fn set_effort(&mut self, _effort: &str) -> Fut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
     }
     /// Drop any messages queued behind a running turn and return how many were dropped.
     fn clear_queued(&mut self) -> usize {

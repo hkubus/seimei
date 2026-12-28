@@ -1085,8 +1085,11 @@ impl Worker {
                     .and_then(|m| m.get(&agent_name))
                     .map(|a| a.models.clone())
                     .unwrap_or_default();
-                if models.is_empty() || effort.is_some() {
+                if models.is_empty() {
                     self.default_harness_only("change its effort or model")?;
+                }
+                if effort.is_some_and(|e| !EFFORTS.contains(&e)) {
+                    return Err(format!("effort is one of {}", EFFORTS.join(", ")));
                 }
                 if let Some(m) = model
                     && !models.iter().any(|x| x == m)
@@ -2228,18 +2231,18 @@ impl Session {
             self.w.edit(|r| r.tunes.push(Tune { t: now(), by: by.into(), what }));
             self.pool.changed();
             if self.w.effort_pending() && self.w.state() != "running" {
-                self.apply_effort();
+                self.apply_effort().await;
             }
         }
         Ok(changed)
     }
 
     /// A pending effort change, sent while no turn runs.
-    fn apply_effort(&mut self) {
+    async fn apply_effort(&mut self) {
         let effort = self.w.edit(|r| r.effort_next.take());
         let Some(effort) = effort.filter(|e| !e.is_empty()) else { return };
         if let Some(h) = self.session.as_mut()
-            && let Err(e) = h.set_effort(&effort)
+            && let Err(e) = h.set_effort(&effort).await
         {
             eprintln!("seimei: /effort for {}: {e}", self.w.name());
         }
@@ -2496,7 +2499,7 @@ impl Session {
                 self.streamed = false;
                 self.finish(end).await;
                 if self.w.effort_pending() && self.w.state() != "running" {
-                    self.apply_effort();
+                    self.apply_effort().await;
                 }
             }
         }

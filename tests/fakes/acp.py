@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -289,6 +290,8 @@ def turn(sid: str, text: str, req_id: int) -> str:
         say(sid, json.dumps(r.get("error") or r.get("result")))
     elif cmd == "!mode":
         say(sid, f"mode {sessions[sid]['mode']}")
+    elif cmd == "!config":
+        say(sid, json.dumps({"model": sessions[sid].get("model"), "thinking": sessions[sid].get("thinking")}))
     elif cmd == "!cwd":
         say(sid, sessions[sid]["cwd"])
     elif cmd == "!pwd":
@@ -301,10 +304,25 @@ def turn(sid: str, text: str, req_id: int) -> str:
 
 
 def mcp_call(sid: str, server: str, method: str, params: dict):
-    """One request on one of the session's stdio MCP servers, started as an agent starts it."""
+    """One request on one of the session's MCP servers (HTTP or stdio), started as an agent starts it."""
     m = next((m for m in sessions[sid]["mcp"] if m.get("name") == server), None)
     if m is None:
         return {"error": f"no server {server}"}
+    if "url" in m:
+        headers = {"Content-Type": "application/json", **{h["name"]: h["value"] for h in m.get("headers") or []}}
+
+        def http_rpc(payload: dict):
+            req = urllib.request.Request(m["url"], data=json.dumps(payload).encode(), headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read().decode()
+                return json.loads(raw) if raw else {}
+
+        http_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                             "clientInfo": {"name": "fake-acp", "version": "0.1.0"}}})
+        http_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        r = http_rpc({"jsonrpc": "2.0", "id": 2, "method": method, "params": params})
+        return r.get("result") or r.get("error")
     env = dict(os.environ, **{e["name"]: e["value"] for e in m.get("env") or []})
     p = subprocess.Popen([m["command"], *(m.get("args") or [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          env=env, text=True)
@@ -363,6 +381,18 @@ def prompt(i, p: dict):
         send({"id": i, "result": {"stopReason": stop}})
 
 
+def config_options_for(s: dict) -> list:
+    levels = ["low", "medium", "high"] if s.get("model") == "model-c" else ["low", "high", "max"]
+    return [
+        {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": s["mode"],
+         "options": [{"value": m["id"], "name": m["name"]} for m in MODES]},
+        {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": s["model"],
+         "options": [{"value": m, "name": m} for m in ("model-a", "model-b", "model-c")]},
+        {"id": "thinking", "name": "Thinking", "category": "thought_level", "type": "select",
+         "currentValue": s["thinking"], "options": [{"value": lv, "name": lv.capitalize()} for lv in levels]},
+    ]
+
+
 def handle(msg: dict):
     i, method, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
     if method is None:  # an answer to one of ours
@@ -407,16 +437,35 @@ def handle(msg: dict):
                     os._exit(3)
                 history = json.loads(f.read_text())["history"]
         with state_lock:
-            sessions[sid] = {"cwd": p["cwd"], "mcp": p.get("mcpServers") or [], "mode": "ask", "history": []}
+            sessions[sid] = {"cwd": p["cwd"], "mcp": p.get("mcpServers") or [], "mode": "ask",
+                             "model": "model-a", "thinking": "high", "history": []}
         if os.environ.get("FAKE_ACP_EARLY_MCP"):
             sessions[sid]["early"] = mcp_call(sid, os.environ["FAKE_ACP_EARLY_MCP"], "tools/list", {})
         for kind, text in history:
             say(sid, text, kind)
         res = {"modes": {"currentModeId": "ask", "availableModes": MODES}}
+        if os.environ.get("FAKE_ACP_CONFIG_OPTIONS"):
+            res["configOptions"] = config_options_for(sessions[sid])
         if method == "session/new":
             res["sessionId"] = sid
             save(sid)
         send({"id": i, "result": res})
+    elif method == "session/set_config_option":
+        sid, cid, val = p.get("sessionId"), p.get("configId"), p.get("value")
+        if sid not in sessions:
+            send({"id": i, "error": {"code": -32602, "message": f"unknown session {sid}"}})
+            return
+        s = sessions[sid]
+        if cid == "model" and val in ("model-a", "model-b", "model-c"):
+            s["model"] = val
+        elif cid == "thinking" and val in ("low", "medium", "high", "max"):
+            s["thinking"] = val
+        elif cid == "mode" and val in [m["id"] for m in MODES]:
+            s["mode"] = val
+        else:
+            send({"id": i, "error": {"code": -32602, "message": f"unsupported config option {cid}={val}"}})
+            return
+        send({"id": i, "result": {"configOptions": config_options_for(s)}})
     elif method == "session/close":
         sid = p.get("sessionId")
         cancelled.add(sid)

@@ -141,6 +141,10 @@ fn args() -> Args {
             }
             "--revoke" => a.revoke = it.next(),
             "--model" => a.model = it.next(),
+            // Accepted for stdio MCP toolset cache isolation; the plugin token decides the actual toolset.
+            "--scope" => {
+                let _ = it.next();
+            }
             "plugin" => {
                 a.command = "plugin".into();
                 a.plugin = it.next();

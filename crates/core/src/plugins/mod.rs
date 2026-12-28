@@ -588,12 +588,38 @@ impl Plugins {
         let _ = self.http_base.set(base);
     }
 
-    fn http_entry(&self, base: &str, name: &str, token: &str) -> Map<String, Value> {
+    /// Deterministic short scope tag for a toolset, so MCP clients that cache descriptors by URL or argv keep distinct tool lists apart.
+    fn toolset_scope<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+        let mut sorted: Vec<&str> = names.into_iter().collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let digest = crate::util::sha256_hex(sorted.join("\n").as_bytes());
+        digest[..12].to_string()
+    }
+
+    fn spec_scope(spec: &Value) -> String {
+        let names: Vec<&str> =
+            spec["tools"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str()).collect();
+        Self::toolset_scope(names)
+    }
+
+    fn http_entry(&self, base: &str, name: &str, scope: Option<&str>, token: &str) -> Map<String, Value> {
+        let url = match scope {
+            Some(s) => format!("{base}/_mcp/{name}/{s}"),
+            None => format!("{base}/_mcp/{name}"),
+        };
         Map::from_iter([
             ("type".into(), json!("http")),
-            ("url".into(), json!(format!("{base}/_mcp/{name}"))),
+            ("url".into(), json!(url)),
             ("headers".into(), json!({"Authorization": format!("Bearer {token}")})),
         ])
+    }
+
+    fn stdio_args(name: &str, scope: Option<&str>) -> Value {
+        match scope {
+            Some(s) => json!(["plugin", name, "--scope", s]),
+            None => json!(["plugin", name]),
+        }
     }
 
     /// MCP servers for a session: all plugins (seimei, groups None), or the granted groups (a shikigami).
@@ -628,7 +654,7 @@ impl Plugins {
                 && let Some(base) = http_base
             {
                 let token = cached_token.get_or_insert_with(|| self.token(who, worker, &names));
-                out.insert(p.name.clone(), Value::Object(self.http_entry(base, &p.name, token)));
+                out.insert(p.name.clone(), Value::Object(self.http_entry(base, &p.name, None, token)));
                 continue;
             }
             let mut entry = p.mcp.clone();
@@ -670,13 +696,14 @@ impl Plugins {
     /// Scoped `seimei` MCP server entries (HTTP when available, plus stdio fallback) carrying an allowlist of tool names.
     pub fn scoped_seimei_server(&self, who: &str, allowed: &[String]) -> (Map<String, Value>, Map<String, Value>) {
         let token = self.scoped_token(who, allowed);
+        let scope = Self::toolset_scope(allowed.iter().map(String::as_str));
         let stdio = Map::from_iter([
             ("command".into(), json!(self.exe)),
-            ("args".into(), json!(["plugin", "seimei"])),
+            ("args".into(), Self::stdio_args("seimei", Some(&scope))),
             ("env".into(), self.link_env(token.clone())),
         ]);
         let http = match self.http_base.get() {
-            Some(base) => self.http_entry(base, "seimei", &token),
+            Some(base) => self.http_entry(base, "seimei", Some(&scope), &token),
             None => stdio.clone(),
         };
         (http, stdio)
@@ -701,13 +728,20 @@ impl Plugins {
         names.retain(|n| n != own);
         names.push(own.into());
         let token = self.token(who, worker, &names);
+        // Scope shikigami MCP endpoints by their per-worker toolset so descriptor caches keyed on URL or argv never bleed between standalone, peer-linked and swarm workers.
+        let scope = (own == "shikigami").then(|| {
+            let spec = worker
+                .and_then(|w| self.own_spec.get().and_then(|f| f(w)))
+                .unwrap_or_else(|| crate::tools::shikigami_spec(false, false));
+            Self::spec_scope(&spec)
+        });
         if let Some(base) = http_base {
-            return self.http_entry(base, own, &token);
+            return self.http_entry(base, own, scope.as_deref(), &token);
         }
         let env = self.link_env(token);
         Map::from_iter([
             ("command".into(), json!(self.exe)),
-            ("args".into(), json!(["plugin", own])),
+            ("args".into(), Self::stdio_args(own, scope.as_deref())),
             ("env".into(), env),
         ])
     }
@@ -1608,8 +1642,13 @@ mod tests {
         let disp_tok = disp["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
 
         let (http, stdio) = plugins.scoped_seimei_server("seimei-quick-1", &["threads".into(), "tasks".into()]);
-        assert_eq!(http["url"], "http://127.0.0.1:8417/_mcp/seimei");
-        assert_eq!(stdio["args"], json!(["plugin", "seimei"]));
+        let scope = Plugins::toolset_scope(["threads", "tasks"]);
+        assert_eq!(http["url"], format!("http://127.0.0.1:8417/_mcp/seimei/{scope}"));
+        assert_eq!(stdio["args"], json!(["plugin", "seimei", "--scope", scope]));
+        assert_ne!(http["url"], disp["url"]);
+        let (http_other, stdio_other) = plugins.scoped_seimei_server("seimei-quick-2", &["tasks".into()]);
+        assert_ne!(http_other["url"], http["url"]);
+        assert_ne!(stdio_other["args"], stdio["args"]);
         let tok = http["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
         assert_eq!(stdio["env"]["SEIMEI_TOKEN"], tok);
         assert_ne!(tok, disp_tok);
@@ -1670,6 +1709,45 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(disp_list["result"]["tools"].as_array().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shikigami_mcp_endpoint_scopes_distinct_toolsets() {
+        let dir = std::env::temp_dir().join(format!("seimei-scope-mcp-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plugins = Plugins::load_at(&toml::Table::new(), &dir, "seimei", &[]);
+        plugins.set_http_base("http://127.0.0.1:8417".into());
+        let _ = plugins.own_spec.set(Box::new(|worker| match worker {
+            "w-direct" => Some(crate::tools::shikigami_spec(false, false)),
+            "w-peer" => Some(crate::tools::shikigami_spec(true, false)),
+            "w-swarm-1" | "w-swarm-2" => Some(crate::tools::shikigami_spec(false, true)),
+            "w-swarm-peer" => Some(crate::tools::shikigami_spec(true, true)),
+            _ => None,
+        }));
+
+        let http_url = |name: &str, id: &str| plugins.own_server(name, Some(id))["url"].as_str().unwrap().to_string();
+        let stdio_args = |name: &str, id: &str| plugins.own_stdio_server(name, Some(id))["args"].clone();
+
+        let direct = http_url("direct", "w-direct");
+        let peer = http_url("peer", "w-peer");
+        let swarm1 = http_url("s1", "w-swarm-1");
+        let swarm2 = http_url("s2", "w-swarm-2");
+        let swarm_peer = http_url("sp", "w-swarm-peer");
+
+        // Distinct toolsets get distinct scoped URLs; identical toolsets share one deterministic scope.
+        assert_eq!(swarm1, swarm2);
+        let urls = [&direct, &peer, &swarm1, &swarm_peer];
+        for (i, a) in urls.iter().enumerate() {
+            assert!(a.starts_with("http://127.0.0.1:8417/_mcp/shikigami/"), "{a}");
+            for b in &urls[i + 1..] {
+                assert_ne!(a, b, "distinct toolsets must not share an MCP cache URL");
+            }
+        }
+        assert_eq!(stdio_args("s1", "w-swarm-1"), stdio_args("s2", "w-swarm-2"));
+        assert_ne!(stdio_args("direct", "w-direct"), stdio_args("s1", "w-swarm-1"));
+        assert_ne!(stdio_args("direct", "w-direct"), stdio_args("peer", "w-peer"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

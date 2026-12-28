@@ -421,9 +421,9 @@ mod tests {
             self.models_set.push(model.into());
             Box::pin(async { Ok(()) })
         }
-        fn set_effort(&mut self, effort: &str) -> Result<(), String> {
+        fn set_effort(&mut self, effort: &str) -> crate::harness::Fut<'_, Result<(), String>> {
             self.efforts_set.push(effort.into());
-            Ok(())
+            Box::pin(async { Ok(()) })
         }
         fn context_used(&mut self) -> crate::harness::Fut<'_, Result<i64, String>> {
             let used = self.context.lock().unwrap().unwrap_or(0);
@@ -4380,7 +4380,7 @@ impl Turns {
             parts.push(format!("model to `{m}`"));
         }
         if let Some(e) = effort {
-            h.set_effort(&e)?;
+            h.set_effort(&e).await?;
             *self.d.runtime_effort.lock().unwrap() = Some(e.clone());
             parts.push(format!("effort to `{e}`"));
         }

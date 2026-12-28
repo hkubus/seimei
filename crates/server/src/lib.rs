@@ -873,6 +873,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/voice", get(voice::status))
         .route("/api/voice/ws", get(voice::ws))
         .route("/_mcp/{plugin}", post(mcp_http))
+        .route("/_mcp/{plugin}/{scope}", post(mcp_http_scoped))
         .route("/hooks/{plugin}/{target}", post(plugin_hook));
     if app.auth.is_some() {
         r = r
@@ -935,13 +936,27 @@ async fn mcp_http(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(token) = Auth::bearer(&headers) else {
+    mcp_http_inner(&app, &plugin, &headers, &body).await
+}
+
+/// Scoped Streamable HTTP MCP endpoint: the scope segment separates per-toolset client caches while auth stays on the bearer token.
+async fn mcp_http_scoped(
+    State(app): Shared,
+    UrlPath((plugin, _scope)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    mcp_http_inner(&app, &plugin, &headers, &body).await
+}
+
+async fn mcp_http_inner(app: &App, plugin: &str, headers: &HeaderMap, body: &Bytes) -> Response {
+    let Some(token) = Auth::bearer(headers) else {
         return text(StatusCode::UNAUTHORIZED, "missing bearer token");
     };
-    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+    let Ok(msg) = serde_json::from_slice::<Value>(body) else {
         return bad_request();
     };
-    match app.pool.plugins.handle_http_mcp(&plugin, &token, msg, &app.approvals).await {
+    match app.pool.plugins.handle_http_mcp(plugin, &token, msg, &app.approvals).await {
         Ok(Some(reply)) => ok(reply),
         Ok(None) => StatusCode::ACCEPTED.into_response(),
         Err(seimei_core::plugins::McpError::Unauthorized) => text(StatusCode::UNAUTHORIZED, "invalid session token"),
@@ -3302,6 +3317,71 @@ mod tests {
         assert_eq!(code, 200);
         let v: Value = serde_json::from_str(&body).unwrap();
         assert!(v["result"]["content"].is_array());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_http_scoped_route_separates_swarm_and_direct_toolsets() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let (app, dir) = test_app("mcp-scoped", None, Default::default(), |dir, _, plugins| {
+            plugins.set_http_base(format!("http://127.0.0.1:{port}"));
+            std::fs::write(
+                dir.join("workers.json"),
+                json!([
+                    {"id": "w-direct", "name": "direct", "cwd": "/tmp", "task": "t", "state": "done", "created": 1.0},
+                    {"id": "w-swarm", "name": "member", "cwd": "/tmp", "task": "t", "state": "done", "created": 1.0, "swarm": "sw1"}
+                ])
+                .to_string(),
+            )
+            .unwrap();
+        });
+
+        let direct_entry = app.pool.plugins.own_server("direct", Some("w-direct"));
+        let swarm_entry = app.pool.plugins.own_server("member", Some("w-swarm"));
+        let direct_url = direct_entry["url"].as_str().unwrap().to_string();
+        let swarm_url = swarm_entry["url"].as_str().unwrap().to_string();
+        assert_ne!(direct_url, swarm_url, "swarm and standalone workers must use distinct scoped URLs");
+        let direct_path = direct_url.strip_prefix(&base).unwrap().to_string();
+        let swarm_path = swarm_url.strip_prefix(&base).unwrap().to_string();
+        let direct_tok =
+            direct_entry["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
+        let swarm_tok =
+            swarm_entry["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(app)).await;
+        });
+
+        let host = format!("127.0.0.1:{port}");
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+
+        let (code, _) = post(port, "example.test", &swarm_path, Some(&swarm_tok), req).await;
+        assert_eq!(code, 403);
+        let (code, _) = post(port, &host, &swarm_path, None, req).await;
+        assert_eq!(code, 401);
+
+        let (code, body) = post(port, &host, &swarm_path, Some(&swarm_tok), req).await;
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let swarm_names: Vec<&str> =
+            v["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(swarm_names.contains(&"swarm_post"), "{swarm_names:?}");
+        assert!(swarm_names.contains(&"swarm_read"), "{swarm_names:?}");
+        for forbidden in ["ask", "show_image", "send_file", "show_artifact"] {
+            assert!(!swarm_names.contains(&forbidden), "{forbidden} leaked: {swarm_names:?}");
+        }
+
+        let (code, body) = post(port, &host, &direct_path, Some(&direct_tok), req).await;
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let direct_names: Vec<&str> =
+            v["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(direct_names.contains(&"ask"), "{direct_names:?}");
+        assert!(!direct_names.contains(&"swarm_post"), "{direct_names:?}");
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

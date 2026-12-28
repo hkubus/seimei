@@ -712,6 +712,7 @@ impl QuickLane {
             mcp_http_servers: acp_servers(http),
             load: None,
             model,
+            effort: None,
             instructions: (a.protocol == "codex").then(|| system_prompt.to_string()),
         };
         let handler: Arc<dyn acp::Handler> = Arc::new(QuickAcpHandler {

@@ -112,8 +112,10 @@ pub struct Options {
     pub mcp_http_servers: Vec<McpServer>,
     /// Go on with this session (session/load) instead of a new one.
     pub load: Option<String>,
-    /// Model to switch the session to once opened (session/set_model).
+    /// Model to switch the session to once opened (session/set_model or a model config option).
     pub model: Option<String>,
+    /// Reasoning effort to apply once opened via a session's thought_level config option.
+    pub effort: Option<String>,
     /// Codex's developer instructions for the thread; an ACP agent has no place for them.
     pub instructions: Option<String>,
 }
@@ -870,13 +872,23 @@ async fn open_session(
         init: init.clone(),
         session,
     };
-    if let Some(m) = opts.model.as_deref().filter(|m| !m.is_empty())
-        && client.session["models"].is_object()
-        && client.session["models"]["currentModelId"].as_str() != Some(m)
-        && let Err(e) = client.set_model(m).await
+    if let Some(m) = opts.model.as_deref().filter(|m| !m.is_empty()) {
+        let needs_switch = if client.session["models"].is_object() {
+            client.session["models"]["currentModelId"].as_str() != Some(m)
+        } else if let Some(opt) = config_option(&client.session, "model", "model") {
+            opt["currentValue"].as_str() != Some(m)
+        } else {
+            false
+        };
+        if needs_switch && let Err(e) = client.set_model(m).await {
+            client.close().await;
+            return Err(e);
+        }
+    }
+    if let Some(effort) = opts.effort.as_deref().filter(|e| !e.is_empty())
+        && let Err(e) = client.set_effort(effort).await
     {
-        client.close().await;
-        return Err(e);
+        eprintln!("seimei: {} refused effort {effort}: {e}", opts.program.display());
     }
     Ok(client)
 }
@@ -1037,9 +1049,46 @@ impl Client {
         self.request("session/set_mode", json!({"sessionId": self.session_id, "modeId": mode})).await.map(|_| ())
     }
 
+    /// Current model id reported by the session (legacy models, configOptions, or Codex thread model).
+    pub fn current_model(&self) -> Option<&str> {
+        self.session["models"]["currentModelId"]
+            .as_str()
+            .or_else(|| config_option(&self.session, "model", "model").and_then(|o| o["currentValue"].as_str()))
+            .or_else(|| self.session["model"].as_str())
+    }
+
+    /// Switch an ACP session config option and keep the returned `configOptions` snapshot.
+    pub async fn set_config_option(&mut self, config_id: &str, value: &str) -> Result<(), Error> {
+        let res = self
+            .request(
+                "session/set_config_option",
+                json!({"sessionId": self.session_id, "configId": config_id, "value": value}),
+            )
+            .await?;
+        if res["configOptions"].is_array() {
+            self.session["configOptions"] = res["configOptions"].clone();
+        }
+        Ok(())
+    }
+
     /// Switch an ACP session to one of the models it offered.
-    pub async fn set_model(&self, model: &str) -> Result<(), Error> {
+    pub async fn set_model(&mut self, model: &str) -> Result<(), Error> {
+        if let Some(id) = config_option(&self.session, "model", "model").and_then(|o| o["id"].as_str()).map(String::from)
+        {
+            return self.set_config_option(&id, model).await;
+        }
         self.request("session/set_model", json!({"sessionId": self.session_id, "modelId": model})).await.map(|_| ())
+    }
+
+    /// Switch an ACP session's reasoning effort when it exposes a `thought_level` config option.
+    pub async fn set_effort(&mut self, effort: &str) -> Result<(), Error> {
+        let Some(opt) = config_option(&self.session, "thought_level", "thinking") else { return Ok(()) };
+        let Some(id) = opt["id"].as_str().map(String::from) else { return Ok(()) };
+        let Some(value) = fit_thought_level(opt, effort) else { return Ok(()) };
+        if opt["currentValue"].as_str() == Some(value.as_str()) {
+            return Ok(());
+        }
+        self.set_config_option(&id, &value).await
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, Error> {
@@ -1079,6 +1128,49 @@ impl Client {
 
 pub(crate) fn s(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
+}
+
+/// Finds an ACP v1 session config option by category, falling back to its id.
+fn config_option<'a>(session: &'a Value, category: &str, fallback_id: &str) -> Option<&'a Value> {
+    let opts = session["configOptions"].as_array()?;
+    opts.iter()
+        .find(|o| o["category"].as_str() == Some(category))
+        .or_else(|| opts.iter().find(|o| o["id"].as_str() == Some(fallback_id)))
+}
+
+/// Collects selectable value strings from flat or grouped ACP config option lists.
+fn config_option_values(opt: &Value) -> Vec<&str> {
+    let mut out = vec![];
+    for item in opt["options"].as_array().into_iter().flatten() {
+        if let Some(v) = item["value"].as_str() {
+            out.push(v);
+        } else if let Some(group) = item["options"].as_array() {
+            for sub in group {
+                if let Some(v) = sub["value"].as_str() {
+                    out.push(v);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Maps a requested effort level to a supported option value when the agent advertises a closed list.
+fn fit_thought_level(opt: &Value, effort: &str) -> Option<String> {
+    let values = config_option_values(opt);
+    if values.is_empty() || values.contains(&effort) {
+        return Some(effort.to_string());
+    }
+    let fallbacks: &[&str] = match effort {
+        "xhigh" => &["max", "high"],
+        "max" => &["xhigh", "high"],
+        "high" => &["max", "medium"],
+        "medium" => &["high", "low"],
+        "low" => &["medium", "off"],
+        "off" => &["low"],
+        _ => &[],
+    };
+    fallbacks.iter().find(|c| values.contains(c)).map(|s| (*s).to_string())
 }
 
 /// A content block as text; what is not text says what it was.
@@ -1483,5 +1575,78 @@ mod tests {
         assert_eq!(events(&mut rx_a), [Event::TurnEnd(Ok("end_turn".into()))]);
         answered(&rpc, &router, pb, &json!({"result": {"stopReason": "end_turn"}}));
         assert_eq!(events(&mut rx_b), [Event::TurnEnd(Ok("end_turn".into()))]);
+    }
+
+    #[test]
+    fn fit_thought_level_maps_to_advertised_options() {
+        let opt = json!({
+            "id": "thinking",
+            "category": "thought_level",
+            "currentValue": "high",
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "high", "name": "High"},
+                {"value": "max", "name": "Max"}
+            ]
+        });
+        assert_eq!(fit_thought_level(&opt, "high").as_deref(), Some("high"));
+        assert_eq!(fit_thought_level(&opt, "xhigh").as_deref(), Some("max"));
+        assert_eq!(fit_thought_level(&opt, "medium").as_deref(), Some("high"));
+        assert_eq!(fit_thought_level(&opt, "off").as_deref(), Some("low"));
+        assert_eq!(fit_thought_level(&opt, "unknown"), None);
+
+        let three_tier = json!({
+            "id": "thinking",
+            "category": "thought_level",
+            "options": [
+                {"group": "levels", "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}]}
+            ]
+        });
+        assert_eq!(fit_thought_level(&three_tier, "xhigh").as_deref(), Some("high"));
+        assert_eq!(fit_thought_level(&three_tier, "max").as_deref(), Some("high"));
+        assert_eq!(fit_thought_level(&three_tier, "medium").as_deref(), Some("medium"));
+    }
+
+    #[tokio::test]
+    async fn config_options_switch_model_and_effort_on_open_and_live() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+        let dir = std::env::temp_dir().join(format!("seimei-acp-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = Options {
+            program: root.join("tests/fakes/acp.py"),
+            cwd: dir.clone(),
+            env: vec![
+                ("FAKE_ACP_DIR".into(), dir.display().to_string()),
+                ("FAKE_ACP_CONFIG_OPTIONS".into(), "1".into()),
+            ],
+            model: Some("model-b".into()),
+            effort: Some("xhigh".into()),
+            ..Options::default()
+        };
+        let mut client = Client::connect(opts, Arc::new(Quiet)).await.unwrap();
+        assert_eq!(client.current_model(), Some("model-b"));
+        assert_eq!(
+            config_option(&client.session, "thought_level", "thinking").and_then(|o| o["currentValue"].as_str()),
+            Some("max")
+        );
+
+        // Switching to a model with [low, medium, high] updates configOptions so xhigh fits to high.
+        client.set_model("model-c").await.unwrap();
+        assert_eq!(client.current_model(), Some("model-c"));
+        client.set_effort("xhigh").await.unwrap();
+        assert_eq!(
+            config_option(&client.session, "thought_level", "thinking").and_then(|o| o["currentValue"].as_str()),
+            Some("high")
+        );
+
+        client.set_effort("medium").await.unwrap();
+        assert_eq!(
+            config_option(&client.session, "thought_level", "thinking").and_then(|o| o["currentValue"].as_str()),
+            Some("medium")
+        );
+
+        client.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
