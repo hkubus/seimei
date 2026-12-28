@@ -24,7 +24,7 @@ struct ChatView: View {
     @State private var pingState = OffscreenPingState()
     @State private var visibility = VisibleRowsTracker()
     @State private var settleTask: Task<Void, Never>?
-    @State private var bottomScrollRequest = BottomScrollRequest()
+    @State private var scrollViewHolder = ScrollViewHolder()
     @State private var lightboxFile: String?
     @State private var downloadShareURL: URL?
     @State private var composerHeight: CGFloat = 68
@@ -46,43 +46,45 @@ struct ChatView: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            ZStack(alignment: .bottomTrailing) {
-                messageScroll(proxy: proxy)
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        if lane == "c" || lane == "t" {
-                            ChatComposerView(
-                                model: model,
-                                lane: lane,
-                                pickingPhotos: $pickingPhotos,
-                                pickingFile: $pickingFile
-                            )
-                            .background {
-                                GeometryReader { geo in
-                                    Color.clear
-                                        .onAppear { updateComposerHeight(geo.size.height) }
-                                        .onChange(of: geo.size.height) { _, h in updateComposerHeight(h) }
-                                }
+            messageScroll(proxy: proxy)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if lane == "c" || lane == "t" {
+                        ChatComposerView(
+                            model: model,
+                            lane: lane,
+                            pickingPhotos: $pickingPhotos,
+                            pickingFile: $pickingFile
+                        )
+                        .background {
+                            GeometryReader { geo in
+                                Color.clear
+                                    .onAppear { updateComposerHeight(geo.size.height) }
+                                    .onChange(of: geo.size.height) { _, h in updateComposerHeight(h) }
                             }
                         }
                     }
-
-                if !isPinned && !items.isEmpty {
-                    latestButton(proxy: proxy)
-                        .padding(.trailing, 16)
-                        .padding(.bottom, max(64, composerHeight + 12))
-                        .transition(.scale(scale: 0.85).combined(with: .opacity))
-                        .zIndex(2)
                 }
-            }
-            .overlay(alignment: .top) {
-                if lane == "c" && !pingState.isEmpty {
-                    offscreenPingPill
-                        .padding(.top, 10)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                .overlay(alignment: .bottomTrailing) {
+                    ZStack {
+                        if !isPinned && !items.isEmpty {
+                            latestButton(proxy: proxy)
+                                .transition(.scale(scale: 0.85).combined(with: .opacity))
+                        }
+                    }
+                    .padding(.trailing, 16)
+                    .padding(.bottom, max(64, composerHeight + 12))
+                    .animation(Motion.snappy, value: isPinned)
                 }
-            }
-            .animation(Motion.snappy, value: isPinned)
-            .animation(Motion.snappy, value: pingState)
+                .overlay(alignment: .top) {
+                    ZStack {
+                        if lane == "c" && !pingState.isEmpty {
+                            offscreenPingPill
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+                    }
+                    .padding(.top, 10)
+                    .animation(Motion.snappy, value: pingState)
+                }
         }
         .photosPicker(isPresented: $pickingPhotos, selection: $selectedPhotos, maxSelectionCount: 4, matching: .images)
         .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.data, .item]) { result in
@@ -119,9 +121,34 @@ struct ChatView: View {
     }
 
     private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
-        if #available(iOS 18.0, *) {
-            bottomScrollRequest = BottomScrollRequest(id: bottomScrollRequest.id + 1, animated: animated)
-        } else if animated {
+        if let scrollView = scrollViewHolder.scrollView,
+           scrollView.bounds.height > 0,
+           scrollView.contentSize.height > 0 {
+            let insets = scrollView.adjustedContentInset
+            let minY = -insets.top
+            let maxY = max(minY, scrollView.contentSize.height + insets.bottom - scrollView.bounds.height)
+            let currentY = scrollView.contentOffset.y
+            // Stop active deceleration or top overscroll before jumping so UIKit does not cancel the scroll.
+            if scrollView.isDecelerating || currentY < minY {
+                scrollView.setContentOffset(
+                    CGPoint(x: scrollView.contentOffset.x, y: max(minY, currentY)),
+                    animated: false
+                )
+            }
+            if animated {
+                if Double(maxY - scrollView.contentOffset.y) > BottomPinState.repinThreshold {
+                    scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: maxY), animated: true)
+                    return
+                }
+            } else {
+                if abs(maxY - scrollView.contentOffset.y) > 1 {
+                    scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: maxY), animated: false)
+                }
+                proxy.scrollTo("bottom", anchor: .bottom)
+                return
+            }
+        }
+        if animated {
             withAnimation(Motion.spring) {
                 if let lastId = items.last?.id {
                     proxy.scrollTo(lastId, anchor: .bottom)
@@ -145,12 +172,20 @@ struct ChatView: View {
         guard settle else { return }
         settleTask = runBottomSettle(
             proxy: proxy,
-            delaysMs: animated ? [260, 480, 750] : [30, 90, 220, 450],
+            delaysMs: animated ? [340, 180, 240] : [30, 70, 150, 250],
             isPinned: { pinTracker.state.pinned },
             isInteracting: { pinTracker.state.userInteracting },
             isLoadingOlder: { model.loadingOlder },
             needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold },
-            scrollToBottom: { scrollToBottom(proxy: proxy, animated: false) }
+            scrollToBottom: { scrollToBottom(proxy: proxy, animated: false) },
+            onFinish: {
+                guard pinTracker.state.pinned, !pinTracker.state.userInteracting, !model.loadingOlder,
+                      pinTracker.state.hasGeometry,
+                      pinTracker.state.lastDistance > BottomPinState.reattachThreshold else { return }
+                pinTracker.unpin { pinned in
+                    if isPinned != pinned { isPinned = pinned }
+                }
+            }
         )
     }
 
@@ -306,9 +341,13 @@ struct ChatView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 12)
+            .background(alignment: .topLeading) {
+                ScrollViewIntrospector(holder: scrollViewHolder)
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+            }
         }
         .defaultScrollAnchor(.bottom)
-        .modifier(BottomScrollEdgeAdapter(request: bottomScrollRequest))
         .scrollDismissesKeyboard(.interactively)
         .background(t.surfaceLow)
         .trackBottomScroll(
@@ -2791,53 +2830,83 @@ private struct ScrollBottomMetrics: Equatable {
     let distanceFromBottom: Double
 }
 
-private struct BottomScrollRequest: Equatable {
-    var id: Int = 0
-    var animated: Bool = false
+@MainActor
+private final class ScrollViewHolder {
+    weak var scrollView: UIScrollView?
 }
 
-private struct BottomScrollEdgeAdapter: ViewModifier {
-    let request: BottomScrollRequest
+/// Captures the enclosing UIScrollView so jump-to-bottom can stop momentum and scroll directly.
+private struct ScrollViewIntrospector: UIViewRepresentable {
+    let holder: ScrollViewHolder
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 18.0, *) {
-            content.modifier(BottomScrollEdgeModifier(request: request))
-        } else {
-            content
-        }
-    }
-}
-
-@available(iOS 18.0, *)
-private struct BottomScrollEdgeModifier: ViewModifier {
-    let request: BottomScrollRequest
-    @State private var position = ScrollPosition(edge: .bottom)
-
-    func body(content: Content) -> some View {
-        content
-            .scrollPosition($position)
-            .onChange(of: request.id) { _, _ in
-                if request.animated {
-                    withAnimation(Motion.spring) {
-                        position.scrollTo(edge: .bottom)
-                    }
-                } else {
-                    position.scrollTo(edge: .bottom)
-                }
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.onAttach = { [weak holder] scrollView in
+            if holder?.scrollView !== scrollView {
+                holder?.scrollView = scrollView
             }
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        uiView.onAttach = { [weak holder] scrollView in
+            if holder?.scrollView !== scrollView {
+                holder?.scrollView = scrollView
+            }
+        }
+        uiView.resolveScrollView()
+    }
+
+    final class ProbeView: UIView {
+        var onAttach: (@MainActor (UIScrollView) -> Void)?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isHidden = true
+            isUserInteractionEnabled = false
+        }
+
+        required init?(coder: NSCoder) {
+            nil
+        }
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            resolveScrollView()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            resolveScrollView()
+            DispatchQueue.main.async { [weak self] in
+                self?.resolveScrollView()
+            }
+        }
+
+        func resolveScrollView() {
+            var current = superview
+            while let view = current {
+                if let scrollView = view as? UIScrollView {
+                    onAttach?(scrollView)
+                    return
+                }
+                current = view.superview
+            }
+        }
     }
 }
 
 @MainActor
 func runBottomSettle(
     proxy: ScrollViewProxy,
-    delaysMs: [UInt64] = [30, 90, 220, 450],
+    delaysMs: [UInt64] = [30, 70, 150, 250],
     isPinned: @escaping @MainActor () -> Bool,
     isInteracting: @escaping @MainActor () -> Bool,
     isLoadingOlder: @escaping @MainActor () -> Bool = { false },
     needsTick: @escaping @MainActor () -> Bool,
-    scrollToBottom: (@MainActor () -> Void)? = nil
+    scrollToBottom: (@MainActor () -> Void)? = nil,
+    onFinish: (@MainActor () -> Void)? = nil
 ) -> Task<Void, Never> {
     Task { @MainActor in
         // Re-anchor across initial LazyVStack measurement passes so tall markdown/image rows settle at the real bottom.
@@ -2851,6 +2920,11 @@ func runBottomSettle(
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
+        }
+        if let onFinish {
+            try? await Task.sleep(nanoseconds: 160 * 1_000_000)
+            guard !Task.isCancelled else { return }
+            onFinish()
         }
     }
 }
