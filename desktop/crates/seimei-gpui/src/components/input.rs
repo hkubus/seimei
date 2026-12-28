@@ -247,6 +247,7 @@ impl TextInput {
         self.cursor = self.value.len();
         self.selection_anchor = None;
         self.marked_range = None;
+        self.last_shaped = None;
         self.scroll_y = px(0.0);
         self.ensure_caret_visible = true;
         self.vertical_nav_x = None;
@@ -278,7 +279,14 @@ impl TextInput {
         self.ensure_caret_visible = true;
     }
 
+    fn clamp_byte_range(&self, range: Range<usize>) -> Range<usize> {
+        let a = floor_char_boundary(&self.value, range.start);
+        let b = floor_char_boundary(&self.value, range.end);
+        if a <= b { a..b } else { b..a }
+    }
+
     fn replace_byte_range(&mut self, range: Range<usize>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let range = self.clamp_byte_range(range);
         let cleaned: Cow<'_, str> = if self.multiline || !text.contains(['\r', '\n']) {
             Cow::Borrowed(text)
         } else {
@@ -290,6 +298,7 @@ impl TextInput {
         self.cursor = range.start + cleaned.len();
         self.selection_anchor = None;
         self.marked_range = None;
+        self.last_shaped = None;
         self.reset_nav();
         self.history.finish_edit(EditKind::Insert, self.cursor, coalesce);
         self.emit_change(window, cx);
@@ -303,9 +312,10 @@ impl TextInput {
 
     fn apply_snapshot(&mut self, snap: UndoSnapshot, window: &mut Window, cx: &mut Context<Self>) {
         self.value = snap.value;
-        self.cursor = snap.cursor.min(self.value.len());
-        self.selection_anchor = snap.selection_anchor.map(|a| a.min(self.value.len()));
+        self.cursor = floor_char_boundary(&self.value, snap.cursor);
+        self.selection_anchor = snap.selection_anchor.map(|a| floor_char_boundary(&self.value, a));
         self.marked_range = None;
+        self.last_shaped = None;
         self.reset_nav();
         self.emit_change(window, cx);
         cx.notify();
@@ -324,10 +334,10 @@ impl TextInput {
     }
 
     fn selected_byte_range(&self) -> Range<usize> {
-        let cur = self.cursor.min(self.value.len());
+        let cur = floor_char_boundary(&self.value, self.cursor);
         match self.selection_anchor {
             Some(a) => {
-                let a = a.min(self.value.len());
+                let a = floor_char_boundary(&self.value, a);
                 if a <= cur { a..cur } else { cur..a }
             }
             None => cur..cur,
@@ -343,11 +353,12 @@ impl TextInput {
     }
 
     fn prev_char_boundary(&self, idx: usize) -> usize {
-        self.value[..idx.min(self.value.len())].char_indices().next_back().map(|(i, _)| i).unwrap_or(0)
+        let idx = floor_char_boundary(&self.value, idx);
+        self.value[..idx].char_indices().next_back().map(|(i, _)| i).unwrap_or(0)
     }
 
     fn next_char_boundary(&self, idx: usize) -> usize {
-        let idx = idx.min(self.value.len());
+        let idx = floor_char_boundary(&self.value, idx);
         if idx >= self.value.len() {
             return self.value.len();
         }
@@ -368,7 +379,7 @@ impl TextInput {
     }
 
     fn next_word_boundary(&self, idx: usize) -> usize {
-        let mut i = idx.min(self.value.len());
+        let mut i = floor_char_boundary(&self.value, idx);
         let len = self.value.len();
         while i < len && self.value[i..].chars().next().is_some_and(char::is_whitespace) {
             i = self.next_char_boundary(i);
@@ -380,12 +391,13 @@ impl TextInput {
     }
 
     fn value_to_display_index(&self, byte_idx: usize) -> usize {
+        let idx = floor_char_boundary(&self.value, byte_idx);
         if self.value.is_empty() {
             0
         } else if self.masked {
-            self.value[..byte_idx.min(self.value.len())].chars().count() * '\u{2022}'.len_utf8()
+            self.value[..idx].chars().count() * '\u{2022}'.len_utf8()
         } else {
-            byte_idx.min(self.value.len())
+            idx
         }
     }
 
@@ -508,6 +520,8 @@ impl TextInput {
                     self.value.replace_range(range.clone(), "");
                     self.cursor = range.start;
                     self.selection_anchor = None;
+                    self.marked_range = None;
+                    self.last_shaped = None;
                     self.vertical_nav_x = None;
                     self.logical_nav_col = None;
                     self.ensure_caret_visible = true;
@@ -537,14 +551,18 @@ impl TextInput {
                     self.value.replace_range(range.clone(), "");
                     self.cursor = range.start;
                     self.selection_anchor = None;
+                    self.marked_range = None;
+                    self.last_shaped = None;
                     self.history.finish_edit(EditKind::Delete, self.cursor, false);
                 } else if self.cursor > 0 {
-                    let prev =
-                        if cmd { self.prev_word_boundary(self.cursor) } else { self.prev_char_boundary(self.cursor) };
+                    let cur = floor_char_boundary(&self.value, self.cursor);
+                    let prev = if cmd { self.prev_word_boundary(cur) } else { self.prev_char_boundary(cur) };
                     let coalesce = !cmd;
-                    self.history.record(&self.value, self.cursor, self.selection_anchor, EditKind::Delete, coalesce);
-                    self.value.replace_range(prev..self.cursor, "");
+                    self.history.record(&self.value, cur, self.selection_anchor, EditKind::Delete, coalesce);
+                    self.value.replace_range(prev..cur, "");
                     self.cursor = prev;
+                    self.marked_range = None;
+                    self.last_shaped = None;
                     self.history.finish_edit(EditKind::Delete, self.cursor, coalesce);
                 }
                 self.vertical_nav_x = None;
@@ -561,13 +579,18 @@ impl TextInput {
                     self.value.replace_range(range.clone(), "");
                     self.cursor = range.start;
                     self.selection_anchor = None;
+                    self.marked_range = None;
+                    self.last_shaped = None;
                     self.history.finish_edit(EditKind::Delete, self.cursor, false);
                 } else if self.cursor < self.value.len() {
-                    let next =
-                        if cmd { self.next_word_boundary(self.cursor) } else { self.next_char_boundary(self.cursor) };
+                    let cur = floor_char_boundary(&self.value, self.cursor);
+                    let next = if cmd { self.next_word_boundary(cur) } else { self.next_char_boundary(cur) };
                     let coalesce = !cmd;
-                    self.history.record(&self.value, self.cursor, self.selection_anchor, EditKind::Delete, coalesce);
-                    self.value.replace_range(self.cursor..next, "");
+                    self.history.record(&self.value, cur, self.selection_anchor, EditKind::Delete, coalesce);
+                    self.value.replace_range(cur..next, "");
+                    self.cursor = cur;
+                    self.marked_range = None;
+                    self.last_shaped = None;
                     self.history.finish_edit(EditKind::Delete, self.cursor, coalesce);
                 }
                 self.vertical_nav_x = None;
@@ -857,7 +880,8 @@ impl TextInput {
     }
 
     fn utf8_to_utf16(&self, offset_utf8: usize) -> usize {
-        self.value[..offset_utf8.min(self.value.len())].encode_utf16().count()
+        let idx = floor_char_boundary(&self.value, offset_utf8);
+        self.value[..idx].encode_utf16().count()
     }
 }
 
@@ -895,7 +919,10 @@ impl EntityInputHandler for TextInput {
     }
 
     fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked_range.as_ref().map(|r| self.utf8_to_utf16(r.start)..self.utf8_to_utf16(r.end))
+        self.marked_range.as_ref().map(|r| {
+            let clamped = self.clamp_byte_range(r.clone());
+            self.utf8_to_utf16(clamped.start)..self.utf8_to_utf16(clamped.end)
+        })
     }
 
     fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
@@ -915,7 +942,7 @@ impl EntityInputHandler for TextInput {
                 let b = self.utf16_to_utf8(r.end);
                 if a <= b { a..b } else { b..a }
             })
-            .or_else(|| self.marked_range.clone())
+            .or_else(|| self.marked_range.clone().map(|r| self.clamp_byte_range(r)))
             .unwrap_or_else(|| self.selected_byte_range());
         self.replace_byte_range(range, new_text, window, cx);
     }
@@ -934,10 +961,12 @@ impl EntityInputHandler for TextInput {
                 let b = self.utf16_to_utf8(r.end);
                 if a <= b { a..b } else { b..a }
             })
-            .or_else(|| self.marked_range.clone())
+            .or_else(|| self.marked_range.clone().map(|r| self.clamp_byte_range(r)))
             .unwrap_or_else(|| self.selected_byte_range());
+        let range = self.clamp_byte_range(range);
         self.value.replace_range(range.clone(), new_text);
         self.marked_range = if new_text.is_empty() { None } else { Some(range.start..range.start + new_text.len()) };
+        self.last_shaped = None;
         // P1 fix: `new_selected_range_utf16` is relative to `new_text`, not `self.value`.
         // Convert the UTF-16 offset against `new_text` to get the correct byte offset.
         let raw_cursor = new_selected_range_utf16
@@ -1441,5 +1470,36 @@ mod tests {
         let result = text_for_range_masked(multi, 0, multi.len(), true);
         assert_eq!(result, "\u{2022}".repeat(multi.chars().count()));
         assert_eq!(result.chars().count(), multi.chars().count());
+    }
+
+    #[test]
+    fn ime_marked_range_cleared_and_clamped_across_key_edits() {
+        let mut cx = gpui::TestApp::new();
+        let mut win = cx.open_window(|window, cx| {
+            let ti = TextInput::new("Prompt", cx).multiline(true);
+            let focus = ti.focus_handle(cx);
+            window.focus(&focus, cx);
+            ti
+        });
+        win.draw();
+        win.update(|ti, window, cx| {
+            ti.replace_and_mark_text_in_range(None, "caf\u{00E9} \u{2014} na\u{00EF}ve \u{1F680}", None, window, cx);
+            assert!(ti.marked_range.is_some());
+        });
+        win.draw();
+        // Cut and backspace clear marked_range so a follow-up IME commit or query cannot slice out of bounds.
+        win.simulate_keystroke("ctrl-a");
+        win.simulate_keystroke("ctrl-x");
+        win.update(|ti, window, cx| {
+            assert!(ti.marked_range.is_none());
+            assert_eq!(ti.marked_text_range(window, cx), None);
+            ti.replace_and_mark_text_in_range(None, "caf\u{00E9}", None, window, cx);
+        });
+        win.simulate_keystroke("backspace");
+        win.update(|ti, window, cx| {
+            assert!(ti.marked_range.is_none());
+            ti.replace_text_in_range(None, "ok", window, cx);
+            assert_eq!(ti.value(), "cafok");
+        });
     }
 }

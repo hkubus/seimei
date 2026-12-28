@@ -642,15 +642,15 @@ fn push_inline_runs(
 
 // ---------- SelectableStyledText: drag selection + Ctrl/Cmd+C + clickable inline links ----------
 
-fn selection_range_for(key: &str, max_len: usize) -> Option<Range<usize>> {
+fn selection_range_for(key: &str, text: &str) -> Option<Range<usize>> {
     let slot = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None));
     let g = slot.lock().ok()?;
     let sel = g.as_ref()?;
     if sel.owner != key {
         return None;
     }
-    let a = sel.anchor.min(max_len);
-    let b = sel.focus.min(max_len);
+    let a = floor_char_boundary(text, sel.anchor);
+    let b = floor_char_boundary(text, sel.focus);
     if a == b {
         None
     } else if a < b {
@@ -755,7 +755,7 @@ impl Element for SelectableStyledText {
             }
         }
 
-        let sel_range = selection_range_for(&self.key, self.raw_text.len());
+        let sel_range = selection_range_for(&self.key, &self.raw_text);
         if let Some(ref range) = sel_range {
             let line_h = text_layout.line_height();
             let bounds = text_layout.bounds();

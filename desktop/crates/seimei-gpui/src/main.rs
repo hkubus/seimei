@@ -13,6 +13,7 @@ mod theme;
 mod views;
 
 use std::cell::RefCell;
+use std::io::Write;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -273,10 +274,39 @@ fn configure_font_rasterization_env() {
     }
 }
 
+fn install_panic_log_hook(data_dir: std::path::PathBuf) {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let log_path = data_dir.join("crash.log");
+        let _ = std::fs::create_dir_all(&data_dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            let secs =
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let thread = std::thread::current();
+            let tname = thread.name().unwrap_or("<unnamed>");
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown>".into());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<non-string panic payload>".into()
+            };
+            let bt = std::backtrace::Backtrace::force_capture();
+            let _ = writeln!(f, "=== panic t={secs} thread={tname} at {loc} ===\n{payload}\n{bt}\n");
+        }
+        prev(info);
+    }));
+}
+
 fn main() {
     configure_font_rasterization_env();
     let CliLaunch { cfg, hidden } = parse_args();
     let data_dir = seimei_client::cache::default_data_dir();
+    install_panic_log_hook(data_dir.clone());
 
     // Enforce single-instance per data dir before booting GPUI so a second launch exits immediately.
     let instance_guard = if std::env::var_os("SEIMEI_ALLOW_MULTI").is_some() {
