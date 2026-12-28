@@ -41,25 +41,85 @@ type EventIdPair = (Option<u64>, Option<u64>);
 const KEEP_FILE_SECS: f64 = 30.0 * 86400.0;
 const MAX_DOM_ITEMS: usize = 600;
 const TRIM_TARGET_ITEMS: usize = 450;
-const VIRT_MIN_ITEMS: usize = 18;
+const VIRT_MIN_ITEMS: usize = 48;
 const VIRT_ITEM_GAP: f32 = 14.0;
 const VIRT_DEFAULT_ITEM_H: f32 = 96.0;
 const VIRT_OVERSCAN_PX: f32 = 650.0;
+const VIRT_MAX_MEASURED_ENTRIES: usize = 2000;
+
+fn estimate_text_height(text: &str, content_w: f32) -> f32 {
+    if text.is_empty() {
+        return 48.0;
+    }
+    let chars_per_line = ((content_w - 48.0).max(200.0) / 8.0).max(24.0);
+    let mut lines = 0.0_f32;
+    for raw_line in text.split('\n') {
+        let len = raw_line.chars().count() as f32;
+        lines += (len / chars_per_line).ceil().max(1.0);
+    }
+    (lines * 22.0 + 32.0).clamp(48.0, 960.0)
+}
+
+fn estimate_item_height(item: &TimelineItem, content_w: f32) -> f32 {
+    match item {
+        TimelineItem::DayDivider(_) => 32.0,
+        TimelineItem::SystemNote { .. } | TimelineItem::Trigger { .. } => 40.0,
+        TimelineItem::TrajectoryFold { .. } | TimelineItem::Activity(_) | TimelineItem::Swarm(_) => 48.0,
+        TimelineItem::User { event, .. } => estimate_text_height(event.text.as_deref().unwrap_or(""), content_w * 0.78),
+        TimelineItem::Assistant { event, .. } => estimate_text_height(event.text.as_deref().unwrap_or(""), content_w),
+        TimelineItem::Worker { .. } | TimelineItem::Approval(_) => 140.0,
+        TimelineItem::Image(_) => 240.0,
+        TimelineItem::Artifact(_) | TimelineItem::File(_) => 84.0,
+    }
+}
 
 #[derive(Default)]
 struct VirtHeightCache {
-    events_rev: u64,
     width_bucket: u32,
     heights: Vec<f32>,
+    measured: HashMap<EventIdPair, f32>,
 }
 
 impl VirtHeightCache {
-    fn sync(&mut self, events_rev: u64, width_bucket: u32, count: usize) {
-        if self.events_rev != events_rev || self.width_bucket != width_bucket || self.heights.len() != count {
-            self.events_rev = events_rev;
+    /// Rebuilds the slot height table while preserving previously measured heights across event updates.
+    fn sync_items(&mut self, width_bucket: u32, keys: &[EventIdPair], estimates: &[f32]) {
+        if self.width_bucket != width_bucket {
             self.width_bucket = width_bucket;
-            self.heights.clear();
-            self.heights.resize(count, VIRT_DEFAULT_ITEM_H);
+            self.measured.clear();
+        }
+        if self.measured.len() > VIRT_MAX_MEASURED_ENTRIES {
+            let live: std::collections::HashSet<EventIdPair> = keys.iter().copied().filter(|k| k.0.is_some()).collect();
+            self.measured.retain(|k, _| live.contains(k));
+        }
+        self.heights.clear();
+        self.heights.reserve(keys.len());
+        for (&key, &est) in keys.iter().zip(estimates.iter()) {
+            let h = if key.0.is_some() { self.measured.get(&key).copied().unwrap_or(est) } else { est };
+            self.heights.push(h);
+        }
+    }
+
+    fn record_measured(&mut self, slot_idx: usize, key: EventIdPair, measured: f32) -> f32 {
+        let prev = self.heights.get(slot_idx).copied().unwrap_or(VIRT_DEFAULT_ITEM_H);
+        if measured > 0.5 {
+            if let Some(slot) = self.heights.get_mut(slot_idx) {
+                *slot = measured;
+            }
+            if key.0.is_some() {
+                self.measured.insert(key, measured);
+            }
+            measured - prev
+        } else {
+            0.0
+        }
+    }
+
+    fn slot_top(&self, slot_idx: usize) -> f32 {
+        if slot_idx == 0 {
+            0.0
+        } else {
+            let end = slot_idx.min(self.heights.len());
+            self.heights[..end].iter().sum::<f32>() + (end as f32) * VIRT_ITEM_GAP
         }
     }
 
@@ -340,25 +400,32 @@ pub fn render_chat_or_trajectory_with_window(
         } else {
             let flashed = app.active_flash_event_id();
             let newest_id = app.state.last_id;
-            let total_vis = visible_indices.len();
             let vp_bounds = scroll_handle.bounds();
             let vp_h: f32 = vp_bounds.size.height.into();
             let vp_w: f32 =
                 window.map(|w| f32::from(w.viewport_size().width)).unwrap_or_else(|| vp_bounds.size.width.into());
             // The chat column caps at 720px, so resizes above that width keep text wrapping and heights unchanged.
             let content_w = if vp_w >= crate::app::header::RAIL_BREAKPOINT_PX { vp_w - 280.0 } else { vp_w };
-            let width_bucket = (content_w.clamp(0.0, 720.0) / 32.0).round() as u32;
+            let clamped_w = content_w.clamp(240.0, 720.0);
+            let width_bucket = (clamped_w / 32.0).round() as u32;
             let scroll_y = f32::from(-scroll_handle.offset().y).max(0.0);
-            let virt_slot = if is_traj { &TRAJ_VIRT } else { &CHAT_VIRT };
-            let (win_start, win_end, top_pad, bot_pad) = virt_slot.with(|v| {
-                let mut cache = v.borrow_mut();
-                cache.sync(app.state.events_rev, width_bucket, total_vis);
-                cache.window_for(scroll_y, vp_h, app.state.chat_pinned)
-            });
-
+            let pinned_at_bottom = app.state.chat_pinned;
             let all_item_ids: Vec<EventIdPair> =
                 visible_indices.iter().map(|&idx| timeline_item_event_ids(&reduced.items[idx])).collect();
-            let mut rendered_slots: Vec<(usize, EventIdPair)> = Vec::with_capacity(win_end.saturating_sub(win_start));
+            let all_estimates: Vec<f32> =
+                visible_indices.iter().map(|&idx| estimate_item_height(&reduced.items[idx], clamped_w)).collect();
+
+            let virt_slot = if is_traj { &TRAJ_VIRT } else { &CHAT_VIRT };
+            let (win_start, win_end, top_pad, bot_pad, slot_tops) = virt_slot.with(|v| {
+                let mut cache = v.borrow_mut();
+                cache.sync_items(width_bucket, &all_item_ids, &all_estimates);
+                let (s, e, tp, bp) = cache.window_for(scroll_y, vp_h, pinned_at_bottom);
+                let tops: Vec<f32> = (s..e).map(|si| cache.slot_top(si)).collect();
+                (s, e, tp, bp, tops)
+            });
+
+            let mut rendered_slots: Vec<(usize, EventIdPair, f32)> =
+                Vec::with_capacity(win_end.saturating_sub(win_start));
             let mut items_col = div().w_full().flex().flex_col().gap(px(VIRT_ITEM_GAP));
             if top_pad > 0.0 {
                 items_col = items_col.pt(px(top_pad));
@@ -366,30 +433,43 @@ pub fn render_chat_or_trajectory_with_window(
             if bot_pad > 0.0 {
                 items_col = items_col.pb(px(bot_pad));
             }
-            for (slot_idx, &idx) in visible_indices.iter().enumerate().take(win_end).skip(win_start) {
+            for ((slot_idx, &idx), est_top) in
+                visible_indices.iter().enumerate().take(win_end).skip(win_start).zip(slot_tops)
+            {
                 let item = &reduced.items[idx];
                 if let Some(el) = render_timeline_item(app, item, is_traj, flashed, newest_id, reduced_motion, cx) {
-                    rendered_slots.push((slot_idx, all_item_ids[slot_idx]));
+                    rendered_slots.push((slot_idx, all_item_ids[slot_idx], est_top));
                     items_col = items_col.child(el);
                 }
             }
             let bounds_handle = scroll_handle.clone();
-            items_col = items_col.on_children_prepainted(move |bounds, _, _| {
+            let is_virtualized = win_start > 0 || win_end < all_item_ids.len();
+            items_col = items_col.on_children_prepainted(move |bounds, window, _| {
                 let vp_top: f32 = bounds_handle.bounds().origin.y.into();
-                let off_y: f32 = bounds_handle.offset().y.into();
+                let off = bounds_handle.offset();
+                let off_y: f32 = off.y.into();
+                let cur_scroll_y = (-off_y).max(0.0);
                 let virt_slot = if is_traj { &TRAJ_VIRT } else { &CHAT_VIRT };
-                let heights_snap = virt_slot.with(|v| {
+                let (heights_snap, above_delta) = virt_slot.with(|v| {
                     let mut cache = v.borrow_mut();
-                    for ((slot_idx, _), b) in rendered_slots.iter().zip(bounds.iter()) {
-                        if let Some(h) = cache.heights.get_mut(*slot_idx) {
-                            let measured = f32::from(b.size.height);
-                            if measured > 0.5 {
-                                *h = measured;
-                            }
+                    let mut delta_above = 0.0_f32;
+                    for (&(slot_idx, key, est_top), b) in rendered_slots.iter().zip(bounds.iter()) {
+                        let measured = f32::from(b.size.height);
+                        let dh = cache.record_measured(slot_idx, key, measured);
+                        if is_virtualized && est_top < cur_scroll_y - 1.0 && dh.abs() > 0.5 {
+                            delta_above += dh;
                         }
                     }
-                    cache.heights.clone()
+                    (cache.heights.clone(), delta_above)
                 });
+
+                // Anchor the viewport when newly measured off-screen slots above it change height.
+                if is_virtualized && !pinned_at_bottom && above_delta.abs() > 0.5 {
+                    let shifted_y = (off_y - above_delta).min(0.0);
+                    bounds_handle.set_offset(gpui::point(off.x, px(shifted_y)));
+                    crate::smooth_scroll::shift_offset(scroll_key, -above_delta);
+                    window.request_animation_frame();
+                }
 
                 let slot = if is_traj { &TRAJ_ITEM_BOUNDS } else { &CHAT_ITEM_BOUNDS };
                 slot.with(|m| {
@@ -414,15 +494,15 @@ pub fn render_chat_or_trajectory_with_window(
                         est_y = bot + VIRT_ITEM_GAP;
                     }
                     // Overwrite rendered slots with exact prepainted coordinates.
-                    for ((_, (id_a, id_b)), b) in rendered_slots.iter().zip(bounds.iter()) {
+                    for (&(_, (id_a, id_b), _), b) in rendered_slots.iter().zip(bounds.iter()) {
                         let top = f32::from(b.origin.y) - vp_top - off_y;
                         let bot = top + f32::from(b.size.height);
-                        if let Some(id) = *id_a
+                        if let Some(id) = id_a
                             && id > 0
                         {
                             map.insert(id, (top, bot));
                         }
-                        if let Some(id) = *id_b
+                        if let Some(id) = id_b
                             && id > 0
                         {
                             map.insert(id, (top, bot));
@@ -6765,8 +6845,9 @@ mod timeline {
         #[test]
         fn virt_height_cache_windows_long_timelines_with_exact_spacers() {
             let mut cache = super::super::VirtHeightCache::default();
-            cache.sync(1, 70, 450);
-            cache.heights.fill(100.0);
+            let keys: Vec<super::super::EventIdPair> = (1..=450u64).map(|id| (Some(id), None)).collect();
+            let estimates = vec![100.0; 450];
+            cache.sync_items(70, &keys, &estimates);
             // Mid-scroll at y=20000 with 800px viewport should only render the visible slice + overscan.
             let (start, end, top_pad, bot_pad) = cache.window_for(20_000.0, 800.0, false);
             assert!(start > 150 && end < 220, "expected narrow slice, got {start}..{end}");
@@ -6779,6 +6860,19 @@ mod timeline {
             assert_eq!(tail_end, 450);
             assert_eq!(tail_start, 450 - super::super::VIRT_MIN_ITEMS);
             assert_eq!(tail_bot, 0.0);
+
+            // Measured heights persist when new events are appended at the same width bucket.
+            let dh = cache.record_measured(10, (Some(11), None), 340.0);
+            assert!((dh - 240.0).abs() < 0.01);
+            let mut keys2 = keys.clone();
+            keys2.push((Some(451), None));
+            let mut est2 = estimates.clone();
+            est2.push(100.0);
+            cache.sync_items(70, &keys2, &est2);
+            assert!((cache.heights[10] - 340.0).abs() < 0.01);
+            // Resizing width clears cached heights.
+            cache.sync_items(50, &keys2, &est2);
+            assert!((cache.heights[10] - 100.0).abs() < 0.01);
         }
     }
 }

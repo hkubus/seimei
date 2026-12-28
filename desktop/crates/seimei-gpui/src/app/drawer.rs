@@ -15,7 +15,7 @@ use crate::assets::{Icon, icon};
 use crate::components::widgets::{count_badge, focus_ring_style, is_emergency_stop_key};
 use crate::motion::{drawer_enter_animation, effects_fast, is_reduced_motion, scrim_fade_animation};
 use crate::shapes::{circular_ring_animated, shaped_badge};
-use crate::state::{ChatLane, DetailKind, Tab};
+use crate::state::{ChatLane, DetailKind, Tab, UiState};
 use crate::theme::{AlphaExt, M3Shape, M3Type, SeimeiTheme, state_layer_hover, state_layer_press, tabular_font};
 
 const RECENT_THREADS: usize = 3;
@@ -41,21 +41,25 @@ pub fn maybe_refresh_watches_throttled(app: &mut SeimeiApp, cx: &mut Context<Sei
 pub fn scroll_active_tab_to_rest(app: &mut SeimeiApp, cx: &mut Context<SeimeiApp>) {
     if app.state.tab == Tab::Chat {
         match app.state.lane {
-            ChatLane::Chat => crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::CHAT, &app.chat_scroll),
+            ChatLane::Chat => crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::CHAT, &app.chat_scroll, cx),
             ChatLane::Trajectory => {
-                crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::TRAJ, &app.traj_scroll)
+                crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::TRAJ, &app.traj_scroll, cx)
             }
-            ChatLane::Tasks => crate::smooth_scroll::animate_to_top(crate::smooth_scroll::PAGE, &app.page_scroll),
+            ChatLane::Tasks => crate::smooth_scroll::animate_to_top(crate::smooth_scroll::PAGE, &app.page_scroll, cx),
         }
     } else {
-        crate::smooth_scroll::animate_to_top(crate::smooth_scroll::PAGE, &app.page_scroll);
+        crate::smooth_scroll::animate_to_top(crate::smooth_scroll::PAGE, &app.page_scroll, cx);
     }
     app.state.scrolled = false;
     cx.notify();
 }
 
+fn should_scroll_tab_to_rest(state: &UiState, tab: Tab) -> bool {
+    state.tab == tab && !state.has_open_page()
+}
+
 fn handle_nav_tab_click(app: &mut SeimeiApp, tab: Tab, cx: &mut Context<SeimeiApp>) {
-    if app.state.tab == tab && app.state.detail.is_none() {
+    if should_scroll_tab_to_rest(&app.state, tab) {
         app.state.drawer_open = false;
         scroll_active_tab_to_rest(app, cx);
     } else {
@@ -223,7 +227,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
     let tab = app.state.tab;
     let open = app.state.detail.as_ref().map(|d| &d.kind);
     let open_swarm = app.state.open_swarm_id.as_deref();
-    let has_open_page = open.is_some() || open_swarm.is_some();
+    let has_open_page = app.state.has_open_page();
     let now = now_secs();
 
     let drawer_handle = crate::smooth_scroll::handle_for(crate::smooth_scroll::DRAWER);
@@ -384,7 +388,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
 fn drawer_footer(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
     let t = &app.theme;
     let tab = app.state.tab;
-    let open = app.state.detail.is_some() || app.state.open_swarm_id.is_some();
+    let open = app.state.has_open_page();
 
     let usage_on = tab == Tab::Usage && !open;
     let ring_info = app.state.drawer_usage_ring();
@@ -617,5 +621,18 @@ mod tests {
         assert_eq!(finished_agent_icon(false, "stopped"), Icon::StopSquare);
         assert_eq!(finished_agent_icon(false, "interrupted"), Icon::Interrupted);
         assert_eq!(finished_agent_icon(false, "done"), Icon::Check);
+    }
+
+    #[test]
+    fn nav_click_on_active_tab_navigates_when_swarm_page_is_open() {
+        let mut s = UiState { tab: Tab::Chat, ..Default::default() };
+        assert!(should_scroll_tab_to_rest(&s, Tab::Chat));
+        assert!(!should_scroll_tab_to_rest(&s, Tab::Agents));
+
+        s.open_swarm_id = Some("sw1".into());
+        assert!(!should_scroll_tab_to_rest(&s, Tab::Chat));
+
+        s.tab = Tab::Agents;
+        assert!(!should_scroll_tab_to_rest(&s, Tab::Agents));
     }
 }

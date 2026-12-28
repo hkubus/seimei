@@ -861,7 +861,14 @@ impl TextInput {
         };
         let target = (base + scaled_y).clamp(0.0, max_y);
         if (target - cur_y).abs() >= 0.45 {
-            self.smooth_scroll = Some((target, std::time::Instant::now()));
+            let last_t = match self.smooth_scroll {
+                Some((_, prev_t)) => prev_t,
+                None => {
+                    let now = std::time::Instant::now();
+                    now.checked_sub(std::time::Duration::from_secs_f32(1.0 / 60.0)).unwrap_or(now)
+                }
+            };
+            self.smooth_scroll = Some((target, last_t));
             self.ensure_caret_visible = false;
             cx.notify();
             cx.stop_propagation();

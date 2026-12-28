@@ -915,7 +915,7 @@ impl SeimeiApp {
 
         let already_loaded = self.state.events.iter().any(|e| e.id == target_id);
         if already_loaded {
-            self.expand_trace_and_scroll_to_chat_event(target_id, is_traj);
+            self.expand_trace_and_scroll_to_chat_event(target_id, is_traj, cx);
             self.schedule_chat_flash_clear(target_id, cx);
             cx.notify();
             return;
@@ -974,13 +974,13 @@ impl SeimeiApp {
             }
             app.state.flash_event_id = Some(target_id);
             app.state.flash_until = Some(Instant::now() + Duration::from_millis(1400));
-            app.expand_trace_and_scroll_to_chat_event(target_id, is_traj);
+            app.expand_trace_and_scroll_to_chat_event(target_id, is_traj, cx);
             app.schedule_chat_flash_clear(target_id, cx);
             cx.notify();
         });
     }
 
-    fn expand_trace_and_scroll_to_chat_event(&mut self, target_id: u64, is_traj: bool) {
+    fn expand_trace_and_scroll_to_chat_event(&mut self, target_id: u64, is_traj: bool, cx: &mut Context<Self>) {
         if let Some(ev) = self.state.events.iter().find(|e| e.id == target_id)
             && let Some(tid) = ev.turn_id
         {
@@ -1011,7 +1011,7 @@ impl SeimeiApp {
             };
             let max_y: f32 = handle.max_offset().y.into();
             if max_y > 0.0 {
-                crate::smooth_scroll::animate_to(key, handle, -(max_y * frac));
+                crate::smooth_scroll::animate_to(key, handle, -(max_y * frac), cx);
             }
         }
     }

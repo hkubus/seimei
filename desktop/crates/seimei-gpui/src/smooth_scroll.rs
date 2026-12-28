@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -28,7 +28,8 @@ pub const SLASH: &str = "slash";
 const WHEEL_TAU_SECS: f32 = 0.065;
 /// Scales GPUI's default ~54px line-wheel step up to ~120px per notch (matching browser smooth scroll).
 const WHEEL_MULTIPLIER: f32 = 2.2;
-const SETTLE_EPS_PX: f32 = 1.5;
+const SETTLE_EPS_PX: f32 = 0.75;
+const INITIAL_STEP_SECS: f32 = 1.0 / 60.0;
 const MIN_DT_SECS: f32 = 0.004;
 const MAX_DT_SECS: f32 = 0.05;
 
@@ -47,6 +48,8 @@ enum ScrollAnim {
 pub struct PumpResult {
     pub chat_changed: bool,
     pub traj_changed: bool,
+    pub detail_changed: bool,
+    pub page_changed: bool,
 }
 
 thread_local! {
@@ -133,8 +136,8 @@ pub fn on_wheel(key: &'static str, handle: &ScrollHandle, event: &ScrollWheelEve
 
     let off = handle.offset();
     let jumped_y: f32 = off.y.into();
-    // Use the exact pre-wheel offset captured before GPUI's built-in scroll listener mutated it.
-    let (cur_y, delta_y) = match PRE_WHEEL_Y.with(|p| p.borrow().get(key).copied()) {
+    // Consume the exact pre-wheel offset captured before GPUI's built-in scroll listener mutated it.
+    let (cur_y, delta_y) = match PRE_WHEEL_Y.with(|p| p.borrow_mut().remove(key)) {
         Some(pre_y) => (pre_y.clamp(-max_y, 0.0), jumped_y - pre_y),
         None => {
             let delta = event.delta.pixel_delta(window.line_height());
@@ -156,45 +159,38 @@ pub fn on_wheel(key: &'static str, handle: &ScrollHandle, event: &ScrollWheelEve
             }
             _ => cur_y,
         };
-        (base + step_y).clamp(-max_y, 0.0)
+        (base + step_y).round().clamp(-max_y, 0.0)
     });
 
     if (target_y - cur_y).abs() < SETTLE_EPS_PX {
-        handle.set_offset(point(off.x, px(target_y.round().clamp(-max_y, 0.0))));
+        handle.set_offset(point(off.x, px(target_y)));
         cancel(key);
         return;
     }
 
-    // Advance the first glide step immediately so the wheel frame itself moves visually with zero 1-frame stall.
-    let (first_y, settled) = step_glide(cur_y, target_y, 1.0 / 60.0);
-    handle.set_offset(point(off.x, px(first_y.clamp(-max_y, 0.0))));
+    // Undo GPUI's unsmoothed wheel jump and let the frame pump advance exactly once per frame.
+    // Seeding a new glide with last_t = now - 16.67ms gives immediate motion on the wheel's own frame without double-stepping.
+    handle.set_offset(point(off.x, px(cur_y)));
     cx.stop_propagation();
-    if settled {
-        cancel(key);
-    } else {
-        SCROLL_ANIMS.with(|m| {
-            let mut map = m.borrow_mut();
-            // Preserve last_t when updating an existing glide so that rapid wheel events
-            // don't reset the frame delta. Only set last_t when creating a new glide.
-            match map.get_mut(key) {
-                Some(ScrollAnim::Glide { handle: existing_handle, target_y: existing_target, .. }) => {
-                    *existing_handle = handle.clone();
-                    *existing_target = target_y;
-                }
-                _ => {
-                    map.insert(key, ScrollAnim::Glide { handle: handle.clone(), target_y, last_t: now });
-                }
+    SCROLL_ANIMS.with(|m| {
+        let mut map = m.borrow_mut();
+        match map.get_mut(key) {
+            Some(ScrollAnim::Glide { handle: existing_handle, target_y: existing_target, .. }) => {
+                *existing_handle = handle.clone();
+                *existing_target = target_y;
             }
-        });
-        // wake_pump only notifies the registered pump entity; unlike
-        // window.request_animation_frame() it is safe during event dispatch,
-        // where current_view() panics.
-        wake_pump(cx);
-    }
+            _ => {
+                let seed_t = now.checked_sub(Duration::from_secs_f32(INITIAL_STEP_SECS)).unwrap_or(now);
+                map.insert(key, ScrollAnim::Glide { handle: handle.clone(), target_y, last_t: seed_t });
+            }
+        }
+    });
+    // wake_pump notifies the scroll-pump entity without calling window.request_animation_frame() during event dispatch.
+    wake_pump(cx);
 }
 
 /// Smoothly eases `handle` to a specific Y offset (0 at top, negative downward).
-pub fn animate_to(key: &'static str, handle: &ScrollHandle, target_y: f32) {
+pub fn animate_to(key: &'static str, handle: &ScrollHandle, target_y: f32, cx: &mut App) {
     let max_y = f32::from(handle.max_offset().y).max(0.0);
     let clamped = target_y.clamp(-max_y, 0.0);
     let off = handle.offset();
@@ -217,15 +213,16 @@ pub fn animate_to(key: &'static str, handle: &ScrollHandle, target_y: f32) {
             },
         );
     });
+    wake_pump(cx);
 }
 
 /// Smoothly eases `handle` to the top (`y = 0`).
-pub fn animate_to_top(key: &'static str, handle: &ScrollHandle) {
-    animate_to(key, handle, 0.0);
+pub fn animate_to_top(key: &'static str, handle: &ScrollHandle, cx: &mut App) {
+    animate_to(key, handle, 0.0, cx);
 }
 
 /// Smoothly eases `handle` to the bottom while tracking dynamic height changes.
-pub fn animate_to_bottom(key: &'static str, handle: &ScrollHandle) {
+pub fn animate_to_bottom(key: &'static str, handle: &ScrollHandle, cx: &mut App) {
     let max_y = f32::from(handle.max_offset().y).max(0.0);
     let cur_y: f32 = handle.offset().y.into();
     let goal_y = -max_y;
@@ -246,6 +243,39 @@ pub fn animate_to_bottom(key: &'static str, handle: &ScrollHandle) {
                 duration_s,
             },
         );
+    });
+    wake_pump(cx);
+}
+
+/// Returns the intended Y offset, using the active glide target so upward scrolls unpin immediately.
+pub fn effective_offset_y(key: &'static str, handle: &ScrollHandle) -> f32 {
+    SCROLL_ANIMS.with(|m| match m.borrow().get(key) {
+        Some(ScrollAnim::Glide { target_y, .. }) => *target_y,
+        Some(ScrollAnim::EaseTo { target: ScrollTarget::Offset(y), .. }) => *y,
+        Some(ScrollAnim::EaseTo { target: ScrollTarget::Bottom, .. }) => -f32::from(handle.max_offset().y).max(0.0),
+        None => f32::from(handle.offset().y),
+    })
+}
+
+/// Shifts any active smooth-scroll animation for `key` by `delta_y` when virtualized content above the viewport resizes.
+pub fn shift_offset(key: &'static str, delta_y: f32) {
+    if delta_y.abs() < 0.01 {
+        return;
+    }
+    SCROLL_ANIMS.with(|m| {
+        if let Some(anim) = m.borrow_mut().get_mut(key) {
+            match anim {
+                ScrollAnim::Glide { target_y, .. } => {
+                    *target_y = (*target_y + delta_y).min(0.0);
+                }
+                ScrollAnim::EaseTo { start_y, target, .. } => {
+                    *start_y = (*start_y + delta_y).min(0.0);
+                    if let ScrollTarget::Offset(y) = target {
+                        *y = (*y + delta_y).min(0.0);
+                    }
+                }
+            }
+        }
     });
 }
 
@@ -273,10 +303,12 @@ pub fn pump(window: &mut Window) -> PumpResult {
         }
         let mut finished = Vec::new();
         for (&key, anim) in map.iter_mut() {
-            if key == CHAT {
-                result.chat_changed = true;
-            } else if key == TRAJ {
-                result.traj_changed = true;
+            match key {
+                CHAT => result.chat_changed = true,
+                TRAJ => result.traj_changed = true,
+                DETAIL => result.detail_changed = true,
+                PAGE => result.page_changed = true,
+                _ => {}
             }
             let done = match anim {
                 ScrollAnim::Glide { handle, target_y, last_t } => {
@@ -329,10 +361,7 @@ pub(crate) fn step_glide(cur_y: f32, target_y: f32, dt_secs: f32) -> (f32, bool)
         return (target_y, true);
     }
     let alpha = 1.0 - (-dt_secs / WHEEL_TAU_SECS).exp();
-    let mut next_y = (cur_y + rem * alpha).round();
-    if (next_y - cur_y).abs() < 1.0 {
-        next_y = cur_y + rem.signum();
-    }
+    let next_y = cur_y + rem * alpha;
     if (target_y - next_y).abs() < SETTLE_EPS_PX || (next_y - target_y).signum() == rem.signum() {
         (target_y, true)
     } else {
@@ -459,12 +488,25 @@ mod tests {
 
     #[test]
     fn step_glide_tiny_dt_makes_tiny_progress() {
-        // Pixel snapping guarantees at least one pixel of progress per frame,
-        // even for a tiny dt, without overshooting the target.
         let (next, done) = step_glide(0.0, -100.0, 0.0001);
         assert!(!done);
         assert!(next < 0.0);
-        assert!(next >= -1.0); // at most one pixel of progress
+        assert!(next > -1.0);
+    }
+
+    #[test]
+    fn shift_offset_moves_active_glide_target_in_lockstep() {
+        let h = ScrollHandle::new();
+        SCROLL_ANIMS.with(|m| {
+            m.borrow_mut()
+                .insert(CHAT, ScrollAnim::Glide { handle: h.clone(), target_y: -500.0, last_t: Instant::now() });
+        });
+        assert_eq!(effective_offset_y(CHAT, &h), -500.0);
+        shift_offset(CHAT, -200.0);
+        assert_eq!(effective_offset_y(CHAT, &h), -700.0);
+        shift_offset(CHAT, 900.0);
+        assert_eq!(effective_offset_y(CHAT, &h), 0.0);
+        cancel(CHAT);
     }
 
     #[test]

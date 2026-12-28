@@ -448,7 +448,7 @@ impl SeimeiApp {
             return true;
         }
         let max_h: f32 = self.detail_scroll.max_offset().y.into();
-        let off_y: f32 = self.detail_scroll.offset().y.into();
+        let off_y = crate::smooth_scroll::effective_offset_y(crate::smooth_scroll::DETAIL, &self.detail_scroll);
         let dist = (max_h + off_y).max(0.0);
         dist <= 120.0
     }
@@ -468,7 +468,7 @@ impl SeimeiApp {
             d.pinned = true;
             d.missed = 0;
         }
-        crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::DETAIL, &self.detail_scroll);
+        crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::DETAIL, &self.detail_scroll, cx);
         cx.notify();
     }
 

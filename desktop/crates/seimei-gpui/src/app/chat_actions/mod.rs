@@ -278,7 +278,7 @@ impl SeimeiApp {
             return (true, false);
         }
         let handle = if is_traj { &self.traj_scroll } else { &self.chat_scroll };
-        let off_y: f32 = handle.offset().y.into();
+        let off_y = crate::smooth_scroll::effective_offset_y(key, handle);
         let max_y: f32 = handle.max_offset().y.into();
         let vp_h: f32 = handle.bounds().size.height.into();
         compute_chat_pin_state(off_y, max_y, if vp_h > 0.0 { vp_h } else { 600.0 })
@@ -325,7 +325,7 @@ impl SeimeiApp {
     /// Hook for `app/mod.rs` (`StreamEvent::Stored`): auto-scrolls when pinned, counts missed items, or sets offscreen ping.
     pub(crate) fn on_chat_event_added(&mut self, rec: &EventRecord, replaced_in_place: bool, cx: &mut Context<Self>) {
         let ev_is_traj = rec.is_trajectory();
-        let in_chat_tab = self.state.tab == crate::state::Tab::Chat && self.state.detail.is_none();
+        let in_chat_tab = self.state.tab == crate::state::Tab::Chat && !self.state.has_open_page();
         let viewing_lane = in_chat_tab
             && ((self.state.lane == ChatLane::Trajectory && ev_is_traj)
                 || (self.state.lane == ChatLane::Chat && !ev_is_traj));
@@ -377,7 +377,7 @@ impl SeimeiApp {
 
     /// Hook for `app/mod.rs` (`StreamEvent::Delta`): keeps viewport pinned while streaming.
     pub(crate) fn on_chat_delta_received(&mut self, is_traj_delta: bool) {
-        if self.state.tab != crate::state::Tab::Chat || self.state.detail.is_some() {
+        if self.state.tab != crate::state::Tab::Chat || self.state.has_open_page() {
             return;
         }
         let matches_lane = (self.state.lane == ChatLane::Trajectory && is_traj_delta)
@@ -386,8 +386,8 @@ impl SeimeiApp {
             return;
         }
         let (pinned, _) = self.chat_scroll_metrics(is_traj_delta);
-        if pinned || self.state.chat_pinned {
-            self.state.chat_pinned = true;
+        self.state.chat_pinned = pinned;
+        if pinned {
             if is_traj_delta {
                 self.traj_scroll.scroll_to_bottom();
             } else {
@@ -510,9 +510,9 @@ impl SeimeiApp {
         self.state.chat_missed = 0;
         self.state.offscreen_ping = None;
         if is_traj {
-            crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll);
+            crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll, cx);
         } else {
-            crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::CHAT, &self.chat_scroll);
+            crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::CHAT, &self.chat_scroll, cx);
         }
         cx.notify();
     }
@@ -677,7 +677,7 @@ impl SeimeiApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.state.tab != crate::state::Tab::Chat || self.state.detail.is_some() {
+        if self.state.tab != crate::state::Tab::Chat || self.state.has_open_page() {
             return false;
         }
         if self.state.chat_context_menu.is_some() && ev.keystroke.key.as_str() == "escape" {
@@ -1014,8 +1014,9 @@ impl SeimeiApp {
                 if SCROLL_BOTTOM_GEN.load(Ordering::Relaxed) != scroll_gen {
                     break;
                 }
-                let ok = weak.update(cx, |app, cx| {
-                    if app.state.chat_pinned {
+                let keep_going = weak.update(cx, |app, cx| {
+                    let still_pinned = app.state.chat_pinned && app.chat_scroll_metrics(is_traj).0;
+                    if still_pinned {
                         if is_traj {
                             app.traj_scroll.scroll_to_bottom();
                         } else {
@@ -1023,8 +1024,9 @@ impl SeimeiApp {
                         }
                         cx.notify();
                     }
+                    still_pinned
                 });
-                if ok.is_err() {
+                if !matches!(keep_going, Ok(true)) {
                     break;
                 }
             }
@@ -1309,11 +1311,11 @@ impl SeimeiApp {
                 EventScrollTarget::Bottom => {
                     self.state.chat_pinned = true;
                     self.state.chat_missed = 0;
-                    crate::smooth_scroll::animate_to_bottom(key, scroll);
+                    crate::smooth_scroll::animate_to_bottom(key, scroll, cx);
                 }
                 EventScrollTarget::Offset(target_y) => {
                     self.state.chat_pinned = false;
-                    crate::smooth_scroll::animate_to(key, scroll, target_y);
+                    crate::smooth_scroll::animate_to(key, scroll, target_y, cx);
                 }
             }
         } else {
@@ -1330,11 +1332,11 @@ impl SeimeiApp {
                 if frac >= 0.98 || max_y <= 1.0 {
                     self.state.chat_pinned = true;
                     self.state.chat_missed = 0;
-                    crate::smooth_scroll::animate_to_bottom(key, scroll);
+                    crate::smooth_scroll::animate_to_bottom(key, scroll, cx);
                 } else {
                     let target_y = -(max_y * frac).clamp(0.0, max_y);
                     self.state.chat_pinned = false;
-                    crate::smooth_scroll::animate_to(key, scroll, target_y);
+                    crate::smooth_scroll::animate_to(key, scroll, target_y, cx);
                 }
             } else if event_id > 0 && self.state.chat_has_more {
                 self.load_earlier_chat(is_traj, cx);
@@ -1481,7 +1483,7 @@ impl SeimeiApp {
                 let keep = weak
                     .update(cx, |app, cx| {
                         let active = app.state.session.busy || app.state.session.quick_busy > 0;
-                        if active && app.state.tab == Tab::Chat && app.state.detail.is_none() {
+                        if active && app.state.tab == Tab::Chat && !app.state.has_open_page() {
                             cx.notify();
                         }
                         active

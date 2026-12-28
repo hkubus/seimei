@@ -174,7 +174,10 @@ struct ScrollPumpView {
 impl Render for ScrollPumpView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scroll_step = crate::smooth_scroll::pump(window);
-        if (scroll_step.chat_changed || scroll_step.traj_changed)
+        if (scroll_step.chat_changed
+            || scroll_step.traj_changed
+            || scroll_step.detail_changed
+            || scroll_step.page_changed)
             && let Some(app) = self.app.upgrade()
         {
             app.update(cx, |app, app_cx| {
@@ -184,6 +187,18 @@ impl Render for ScrollPumpView {
                 }
                 if scroll_step.traj_changed {
                     changed |= app.sync_chat_pin_no_notify(true);
+                }
+                if scroll_step.detail_changed {
+                    let near_bottom = app.is_detail_near_bottom();
+                    if let Some(d) = &mut app.state.detail
+                        && (d.pinned != near_bottom || (near_bottom && d.missed > 0))
+                    {
+                        d.pinned = near_bottom;
+                        if near_bottom {
+                            d.missed = 0;
+                        }
+                        changed = true;
+                    }
                 }
                 let prev_scrolled = app.state.scrolled;
                 app.update_scrolled_flag();
@@ -721,6 +736,7 @@ impl SeimeiApp {
                 }
             });
         }
+        self.update_presence(None);
         cx.notify();
     }
 
@@ -728,6 +744,10 @@ impl SeimeiApp {
         crate::smooth_scroll::cancel(crate::smooth_scroll::SWARM);
         self.state.open_swarm_id = None;
         self.state.swarm_posting = false;
+        if self.state.tab == Tab::Chat {
+            self.state.unread = 0;
+        }
+        self.update_presence(None);
         cx.notify();
     }
 
@@ -764,7 +784,7 @@ impl SeimeiApp {
                             app.state.swarms.push(updated);
                         }
                     }
-                    crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::SWARM, &app.swarm_scroll);
+                    crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::SWARM, &app.swarm_scroll, cx);
                 }
                 Err(_) => {
                     app.show_snack("The board refused the post (paused or stopped?)".into(), None, cx);
@@ -1546,7 +1566,7 @@ impl SeimeiApp {
                 }
                 self.state.events_rev = self.state.events_rev.wrapping_add(1);
                 self.on_chat_event_added(&rec, replaced_in_place, cx);
-                if (self.state.tab != Tab::Chat || self.state.detail.is_some())
+                if (self.state.tab != Tab::Chat || self.state.has_open_page())
                     && !rec.is_trajectory()
                     && matches!(rec.kind.as_str(), "assistant" | "approval" | "worker" | "image" | "file" | "artifact")
                 {
@@ -1754,6 +1774,9 @@ impl SeimeiApp {
                 DetailKind::DraftThread { .. } => "threads".into(),
             };
         }
+        if let Some(id) = &self.state.open_swarm_id {
+            return format!("swarm:{id}");
+        }
         self.state.tab.slug().to_string()
     }
 
@@ -1882,7 +1905,7 @@ impl SeimeiApp {
                         }
                     }
                     if changed {
-                        if app.state.tab == Tab::Chat && app.state.detail.is_none() && app.state.chat_pinned {
+                        if app.state.tab == Tab::Chat && !app.state.has_open_page() && app.state.chat_pinned {
                             match app.state.lane {
                                 ChatLane::Chat => app.chat_scroll.scroll_to_bottom(),
                                 ChatLane::Trajectory => app.traj_scroll.scroll_to_bottom(),
@@ -2270,7 +2293,7 @@ impl Render for SeimeiApp {
 
         let voice_call_active = self.state.voice_call.as_ref().is_some_and(|v| v.active);
         let chat_shows_callbar =
-            self.state.tab == Tab::Chat && self.state.lane != ChatLane::Tasks && self.state.detail.is_none();
+            self.state.tab == Tab::Chat && self.state.lane != ChatLane::Tasks && !self.state.has_open_page();
 
         let content_pane = div()
             .relative()
@@ -2283,7 +2306,7 @@ impl Render for SeimeiApp {
             .child(header::render_header_responsive(self, viewport, cx))
             .when(self.state.tab == Tab::Chat, |el| el.child(header::render_lane_tabs_responsive(self, viewport, cx)))
             .child(self.screen_view.clone())
-            .when(voice_call_active && !chat_shows_callbar && self.state.detail.is_none(), |el| {
+            .when(voice_call_active && !chat_shows_callbar && !self.state.has_open_page(), |el| {
                 el.child(
                     div()
                         .flex_none()
@@ -2291,10 +2314,8 @@ impl Render for SeimeiApp {
                         .child(views::chat::render_voice_callbar(self, cx)),
                 )
             })
-            .when(self.state.detail.is_some() || self.state.open_swarm_id.is_some(), |el| {
-                el.child(views::render_detail_overlay(self, window, cx))
-            })
-            .when(voice_call_active && self.state.detail.is_some(), |el| {
+            .when(self.state.has_open_page(), |el| el.child(views::render_detail_overlay(self, window, cx)))
+            .when(voice_call_active && self.state.has_open_page(), |el| {
                 el.child(
                     div()
                         .absolute()
@@ -2406,7 +2427,7 @@ impl Render for SeimeiApp {
 
         if let Some(snack) = self.state.snack.clone() {
             let has_composer =
-                self.state.detail.is_some() || (self.state.tab == Tab::Chat && self.state.lane != ChatLane::Tasks);
+                self.state.has_open_page() || (self.state.tab == Tab::Chat && self.state.lane != ChatLane::Tasks);
             let bottom_px = snackbar_bottom_offset(has_composer, None, voice_call_active);
             root = root.child(snackbar_view_positioned(
                 snack,
@@ -2549,8 +2570,11 @@ mod tests {
     use super::*;
     use crate::state::{ActiveSheet, ConfirmAction, ConfirmDialog, DetailKind, DetailPageState};
 
+    static WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn random_keyboard_inputs_and_scrolling_across_screens_never_panic() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cx = TestApp::new();
         let tmp = std::env::temp_dir().join(format!("seimei-gpui-keytest-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
@@ -2752,6 +2776,7 @@ mod tests {
 
     #[test]
     fn live_motion_stop_turn_and_copy_paste_never_panic() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cx = TestApp::new();
         let tmp = std::env::temp_dir().join(format!("seimei-gpui-crashtest-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
@@ -3008,6 +3033,128 @@ mod tests {
             cx.run_until_parked();
             win.draw();
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn smooth_scroll_does_not_double_step_or_rubber_band_in_virtualized_chat() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-scroll-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: false, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            for i in 1..=70u64 {
+                let body = if i % 2 == 0 {
+                    format!(
+                        "## Section {i}\n\n{}\n\n```rust\n{}\n```",
+                        "Detailed assistant output line. ".repeat(20),
+                        "let x = 42;\n".repeat(10),
+                    )
+                } else {
+                    format!("User message {i}")
+                };
+                if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                    "id": i,
+                    "t": 1700000000.0 + i as f64,
+                    "type": if i % 2 == 0 { "assistant" } else { "user" },
+                    "text": body
+                })) {
+                    app.state.events.push(ev);
+                }
+            }
+            app.state.events_rev = 1;
+            app.chat_scroll.scroll_to_bottom();
+            app
+        });
+
+        win.draw();
+        win.draw();
+        let initial_off_y: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
+        assert!(initial_off_y < -500.0, "expected chat to start scrolled to bottom, got {initial_off_y}");
+
+        // First wheel notch advances one smooth ~1/60s step on the wheel frame without double-stepping.
+        win.simulate_event(ScrollWheelEvent {
+            position: point(px(600.0), px(400.0)),
+            delta: ScrollDelta::Lines(point(0.0, 3.0)),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        let off_after_ev1: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
+        let step1 = off_after_ev1 - initial_off_y;
+        assert!(
+            step1 > 20.0 && step1 < 55.0,
+            "first wheel frame should advance one smooth step without double-stepping: step1={step1}"
+        );
+        // Immediate second wheel notch must not take an extra 1/60s jump before real frame time elapses.
+        win.simulate_event(ScrollWheelEvent {
+            position: point(px(600.0), px(400.0)),
+            delta: ScrollDelta::Lines(point(0.0, 3.0)),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        let off_after_ev2: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
+        let step2 = off_after_ev2 - off_after_ev1;
+        assert!(
+            (0.0..35.0).contains(&step2),
+            "rapid second wheel event must not jump by a full frame step in 0ms: step2={step2}"
+        );
+
+        // Incoming streaming delta during an upward glide must unpin instead of yanking back to bottom.
+        win.update(|app, _, _| {
+            app.on_chat_delta_received(false);
+            assert!(!app.state.chat_pinned, "streaming delta must not re-pin during upward scroll");
+        });
+
+        // Draw frames until the upward glide settles and verify distance from bottom increased cleanly.
+        for _ in 0..25 {
+            std::thread::sleep(Duration::from_millis(16));
+            cx.run_until_parked();
+            win.draw();
+            if !crate::smooth_scroll::has_active() {
+                break;
+            }
+        }
+        let (max_after, off_after) =
+            win.update(|app, _, _| (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y)));
+        assert!(
+            max_after + off_after > 200.0,
+            "expected chat to remain scrolled well above bottom after upward glide, max={max_after} off={off_after}"
+        );
+
+        // Programmatic animate_to_bottom must wake the pump and reach the bottom from idle.
+        win.draw();
+        win.update(|app, _, cx| {
+            crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::CHAT, &app.chat_scroll, cx);
+        });
+        assert!(crate::smooth_scroll::has_active());
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(16));
+            cx.run_until_parked();
+            win.draw();
+            if !crate::smooth_scroll::has_active() {
+                break;
+            }
+        }
+        let (max_end, off_end) =
+            win.update(|app, _, _| (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y)));
+        assert!(
+            (max_end + off_end).abs() <= 2.0,
+            "expected animate_to_bottom to settle at bottom, max={max_end} off={off_end}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
