@@ -2,6 +2,7 @@
 //! offscreen ping, draft persistence, and worker-settle actions on SeimeiApp.
 
 pub mod audio;
+pub mod clipboard_paste;
 pub mod dsp;
 pub mod media_prep;
 
@@ -114,6 +115,87 @@ fn lane_order(lane: ChatLane) -> u64 {
         ChatLane::Trajectory => 1,
         ChatLane::Tasks => 2,
     }
+}
+
+/// An image read from the OS clipboard, normalized to raw RGBA pixels.
+/// Encoded image bytes (from GPUI `ClipboardEntry::Image`) are decoded on read.
+pub(crate) struct ClipboardImageData {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl ClipboardImageData {
+    fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self { width, height, rgba }
+    }
+
+    fn from_encoded(bytes: &[u8]) -> Option<Self> {
+        let img = image::load_from_memory(bytes).ok()?;
+        let rgba = img.to_rgba8();
+        Some(Self { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() })
+    }
+
+    /// Resize to <= 1568 px and encode as JPEG 0.85 base64, matching `media_prep` limits.
+    pub(crate) fn prepare(self) -> Result<String, String> {
+        media_prep::prepare_rgba_image(self.width, self.height, self.rgba)
+    }
+
+    /// Encode the RGBA pixels as PNG bytes (for file-upload attachment paths).
+    pub(crate) fn to_png_bytes(&self) -> Result<Vec<u8>, String> {
+        use image::ImageEncoder as _;
+        let img = image::RgbaImage::from_raw(self.width, self.height, self.rgba.clone())
+            .ok_or_else(|| "Invalid clipboard image buffer".to_string())?;
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(img.as_raw(), self.width, self.height, image::ExtendedColorType::Rgba8)
+            .map_err(|e| format!("PNG encode failed: {e}"))?;
+        Ok(out)
+    }
+}
+
+/// Snapshot of the OS clipboard for paste decisions: whether an image target is
+/// present, the text target (if any), and the decoded image (if any).
+pub(crate) struct ClipboardSnapshot {
+    pub has_image: bool,
+    pub text: Option<String>,
+    pub image: Option<ClipboardImageData>,
+}
+
+/// Reads the OS clipboard for a paste action. Prefers arboard (built with the
+/// `wayland-data-control` feature), which on Wayland can request the `image/png`
+/// target directly even when text targets are also offered. Falls back to GPUI's
+/// `read_from_clipboard()` for image-only clipboards in formats arboard's
+/// image/png-only request misses (e.g. image/jpeg without a PNG target).
+pub(crate) fn read_clipboard_for_paste(cx: &mut Context<SeimeiApp>) -> ClipboardSnapshot {
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        let text = cb.get_text().ok().filter(|t| !t.trim().is_empty());
+        let image = cb.get_image().ok().and_then(|img| {
+            if img.width == 0 || img.height == 0 {
+                None
+            } else {
+                Some(ClipboardImageData::from_rgba(img.width as u32, img.height as u32, img.bytes.into_owned()))
+            }
+        });
+        if text.is_some() || image.is_some() {
+            return ClipboardSnapshot { has_image: image.is_some(), text, image };
+        }
+    }
+    // GPUI fallback: on Wayland this prefers text over image, but it still sees
+    // image-only clipboards (screenshot tools) and non-PNG formats.
+    let mut text = None;
+    let mut image = None;
+    if let Some(item) = cx.read_from_clipboard() {
+        text = item.text().filter(|t| !t.trim().is_empty());
+        for entry in item.entries() {
+            if let gpui::ClipboardEntry::Image(img) = entry
+                && image.is_none()
+            {
+                image = ClipboardImageData::from_encoded(img.bytes());
+            }
+        }
+    }
+    ClipboardSnapshot { has_image: image.is_some(), text, image }
 }
 
 impl SeimeiApp {
@@ -996,27 +1078,42 @@ impl SeimeiApp {
         }
     }
 
-    /// Reads an image from the OS clipboard if present, resizes to <= 1568 px JPEG 0.85, and attaches it.
+    /// Reads the OS clipboard and decides whether to attach an image, defer to text
+    /// insertion, or swallow the paste. Returns true when the paste was handled here
+    /// (image attached or clipboard empty, so the caller should stop propagation);
+    /// false when the focused input should insert the clipboard text itself.
+    ///
+    /// On Linux/Wayland a clipboard offer frequently carries both an image target and
+    /// a text target (browser "copy image" includes the image URL as text/plain, file
+    /// managers include file:// URIs). GPUI's Wayland clipboard reads text before image,
+    /// so `cx.read_from_clipboard()` alone cannot see the image. We read via arboard
+    /// (built with the `wayland-data-control` feature), which requests the `image/png`
+    /// target directly, then apply [`clipboard_paste::decide_paste`] to choose between
+    /// image and text. See the module docs for the precedence heuristic and its tradeoff.
     pub(crate) fn try_paste_clipboard_image(&mut self, cx: &mut Context<Self>) -> bool {
-        if cx.read_from_clipboard().and_then(|item| item.text()).is_some() {
-            return false;
+        let snapshot = read_clipboard_for_paste(cx);
+        match clipboard_paste::decide_paste(snapshot.has_image, snapshot.text.as_deref()) {
+            clipboard_paste::PasteDecision::PasteImage => {
+                let Some(img) = snapshot.image else { return false };
+                self.attach_pasted_clipboard_image(img, cx);
+                true
+            }
+            clipboard_paste::PasteDecision::PasteText => false,
+            clipboard_paste::PasteDecision::Nothing => true,
         }
+    }
+
+    /// Attaches a pasted clipboard image: enforces the max-images limit, resizes to
+    /// <= 1568 px JPEG 0.85 off the main thread, caches a preview, and pushes the
+    /// attachment onto the composer state.
+    pub(crate) fn attach_pasted_clipboard_image(&mut self, img: ClipboardImageData, cx: &mut Context<Self>) {
         let cur_imgs = self.state.attachments.iter().filter(|a| a.image_b64.is_some()).count();
-        let Ok(mut cb) = arboard::Clipboard::new() else { return false };
-        if cb.get_text().is_ok_and(|t| !t.is_empty()) {
-            return false;
-        }
-        let Ok(img) = cb.get_image() else { return false };
-        if img.width == 0 || img.height == 0 {
-            return false;
-        }
         if cur_imgs >= media_prep::MAX_IMAGES {
             self.show_snack(format!("At most {} images per message", media_prep::MAX_IMAGES), None, cx);
-            return true;
+            return;
         }
-        let (w, h, rgba) = (img.width as u32, img.height as u32, img.bytes.into_owned());
         let rx = self.runtime.dispatch(async move {
-            tokio::task::spawn_blocking(move || media_prep::prepare_rgba_image(w, h, rgba))
+            tokio::task::spawn_blocking(move || img.prepare())
                 .await
                 .map_err(|e| e.to_string())?
         });
@@ -1030,7 +1127,6 @@ impl SeimeiApp {
             }
             Err(e) => app.show_snack(e, None, cx),
         });
-        true
     }
 
     // -----------------------------------------------------------------------
@@ -1798,6 +1894,8 @@ impl SeimeiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use image::GenericImageView;
 
     #[test]
     fn chat_pin_state_tracks_bottom_and_jump_threshold() {
@@ -1824,5 +1922,61 @@ mod tests {
     fn sanitize_filename_cleans_unsafe_chars() {
         assert_eq!(sanitize_filename("../foo/bar:baz.txt"), "_foo_bar_baz.txt");
         assert_eq!(sanitize_filename("..."), "download");
+    }
+
+    #[test]
+    fn clipboard_image_data_from_encoded_decodes_png_to_rgba() {
+        // Build a 2x2 red PNG in memory, then decode it via from_encoded.
+        let rgba = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+        let mut png_bytes = Vec::new();
+        {
+            use image::ImageEncoder as _;
+            image::codecs::png::PngEncoder::new(&mut png_bytes)
+                .write_image(rgba.as_raw(), 2, 2, image::ExtendedColorType::Rgba8)
+                .expect("png encode");
+        }
+        let data = ClipboardImageData::from_encoded(&png_bytes).expect("decodes png");
+        assert_eq!(data.width, 2);
+        assert_eq!(data.height, 2);
+        assert_eq!(data.rgba.len(), 2 * 2 * 4);
+        // First pixel is red.
+        assert_eq!(&data.rgba[0..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn clipboard_image_data_from_encoded_rejects_invalid_bytes() {
+        assert!(ClipboardImageData::from_encoded(b"not an image").is_none());
+        assert!(ClipboardImageData::from_encoded(&[]).is_none());
+    }
+
+    #[test]
+    fn clipboard_image_data_prepare_produces_valid_jpeg_base64() {
+        let rgba = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 128, 255, 255]));
+        let data = ClipboardImageData::from_rgba(4, 4, rgba.into_raw());
+        let b64 = data.prepare().expect("prepares jpeg");
+        let raw = base64::engine::general_purpose::STANDARD.decode(&b64).expect("valid b64");
+        let decoded = image::load_from_memory(&raw).expect("valid jpeg");
+        assert_eq!(decoded.dimensions(), (4, 4));
+    }
+
+    #[test]
+    fn clipboard_image_data_prepare_resizes_oversized_to_1568() {
+        let rgba = image::RgbaImage::from_pixel(3000, 1500, image::Rgba([10, 20, 30, 255]));
+        let data = ClipboardImageData::from_rgba(3000, 1500, rgba.into_raw());
+        let b64 = data.prepare().expect("prepares jpeg");
+        let raw = base64::engine::general_purpose::STANDARD.decode(&b64).expect("valid b64");
+        let decoded = image::load_from_memory(&raw).expect("valid jpeg");
+        assert_eq!(decoded.dimensions(), (1568, 784));
+    }
+
+    #[test]
+    fn clipboard_image_data_to_png_bytes_roundtrips() {
+        let rgba = image::RgbaImage::from_pixel(3, 3, image::Rgba([1, 2, 3, 255]));
+        let data = ClipboardImageData::from_rgba(3, 3, rgba.into_raw());
+        let png = data.to_png_bytes().expect("encodes png");
+        let decoded = image::load_from_memory(&png).expect("valid png");
+        assert_eq!(decoded.dimensions(), (3, 3));
+        let out_rgba = decoded.to_rgba8();
+        assert_eq!(&out_rgba.as_raw()[0..4], &[1, 2, 3, 255]);
     }
 }

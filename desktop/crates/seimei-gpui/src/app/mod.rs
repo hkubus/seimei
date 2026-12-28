@@ -2160,14 +2160,27 @@ impl SeimeiApp {
                         });
                     }
                     AutofocusAction::Paste => {
-                        if let Some(item) = cx.read_from_clipboard()
-                            && let Some(text) = item.text()
-                        {
-                            window.defer(cx, move |window, cx| {
-                                target.update(cx, |i, cx| i.insert_text(&text, window, cx));
-                            });
-                        } else if self.state.detail.is_none() && self.state.open_swarm_id.is_none() {
-                            let _ = self.try_paste_clipboard_image(cx);
+                        let snapshot = chat_actions::read_clipboard_for_paste(cx);
+                        match chat_actions::clipboard_paste::decide_paste(
+                            snapshot.has_image,
+                            snapshot.text.as_deref(),
+                        ) {
+                            chat_actions::clipboard_paste::PasteDecision::PasteImage => {
+                                if self.state.detail.is_none()
+                                    && self.state.open_swarm_id.is_none()
+                                    && let Some(img) = snapshot.image
+                                {
+                                    self.attach_pasted_clipboard_image(img, cx);
+                                }
+                            }
+                            chat_actions::clipboard_paste::PasteDecision::PasteText => {
+                                if let Some(text) = snapshot.text {
+                                    window.defer(cx, move |window, cx| {
+                                        target.update(cx, |i, cx| i.insert_text(&text, window, cx));
+                                    });
+                                }
+                            }
+                            chat_actions::clipboard_paste::PasteDecision::Nothing => {}
                         }
                     }
                 }

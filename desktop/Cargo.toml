@@ -17,7 +17,7 @@ rust-version = "1.95"
 seimei-host = { path = "crates/seimei-host" }
 seimei-client = { path = "crates/seimei-client" }
 
-arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
+arboard = { version = "3.7.0", default-features = false, features = ["image-data", "wayland-data-control"] }
 base64 = "0.22.1"
 enigo = "0.5.0"
 futures-util = { version = "0.3.31", default-features = false, features = ["sink", "std"] }

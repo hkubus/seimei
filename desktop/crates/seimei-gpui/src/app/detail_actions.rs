@@ -14,7 +14,7 @@ use seimei_client::models::{EventRecord, ThreadInfo, UserSessionInfo};
 use serde_json::{Value, json};
 
 use crate::app::chat_actions::media_prep::{
-    MAX_FILE_BYTES, MAX_FILES, MAX_IMAGES, is_image_ext, prepare_image_bytes, prepare_rgba_image,
+    MAX_FILE_BYTES, MAX_FILES, MAX_IMAGES, is_image_ext, prepare_image_bytes,
 };
 use crate::runtime::await_task;
 use crate::state::{ActiveSheet, ChatLane, DetailKind, DetailPageState, PendingAttachment, QuoteReply, Tab};
@@ -2207,17 +2207,36 @@ impl SeimeiApp {
     }
 
     /// Pastes an image from the OS clipboard into `#spage` attachments (`P3-F09`).
+    /// Returns true when the paste was handled here (image attached); false when the
+    /// focused input should insert the clipboard text itself.
+    ///
+    /// Uses the same snapshot + decision logic as the chat composer: arboard (with
+    /// Wayland support) reads the `image/png` target directly, and
+    /// [`clipboard_paste::decide_paste`] chooses between image and text when both
+    /// targets are present.
     pub fn paste_detail_clipboard_image(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(item) = cx.read_from_clipboard() else { return false };
-        if item.text().is_some() {
-            return false;
+        let snapshot = crate::app::chat_actions::read_clipboard_for_paste(cx);
+        match crate::app::chat_actions::clipboard_paste::decide_paste(
+            snapshot.has_image,
+            snapshot.text.as_deref(),
+        ) {
+            crate::app::chat_actions::clipboard_paste::PasteDecision::PasteImage => {
+                let Some(img) = snapshot.image else { return false };
+                self.attach_detail_clipboard_image(img, cx);
+                true
+            }
+            crate::app::chat_actions::clipboard_paste::PasteDecision::PasteText => false,
+            crate::app::chat_actions::clipboard_paste::PasteDecision::Nothing => true,
         }
-        let Some(img) = item.entries().iter().find_map(|e| match e {
-            gpui::ClipboardEntry::Image(img) => Some(img.clone()),
-            _ => None,
-        }) else {
-            return false;
-        };
+    }
+
+    /// Attaches a pasted clipboard image to the detail page: threads get a resized
+    /// JPEG base64 attachment; other detail targets get a PNG file upload.
+    fn attach_detail_clipboard_image(
+        &mut self,
+        img: crate::app::chat_actions::ClipboardImageData,
+        cx: &mut Context<Self>,
+    ) {
         let is_thread = matches!(
             self.state.detail.as_ref().map(|d| &d.kind),
             Some(DetailKind::Thread(_) | DetailKind::DraftThread { .. })
@@ -2230,18 +2249,11 @@ impl SeimeiApp {
             .unwrap_or(0);
         if is_thread && cur_imgs >= MAX_IMAGES {
             self.show_snack(format!("Up to {MAX_IMAGES} images per message."), None, cx);
-            return true;
+            return;
         }
-        let bytes = img.bytes().to_vec();
         let name = format!("clipboard-{}.png", now_ms());
         if is_thread {
-            let prepared = prepare_image_bytes(&name, &bytes).or_else(|_| {
-                image::load_from_memory(&bytes).map_err(|e| e.to_string()).and_then(|di| {
-                    let rgba = di.to_rgba8();
-                    prepare_rgba_image(rgba.width(), rgba.height(), rgba.into_raw())
-                })
-            });
-            match prepared {
+            match img.prepare() {
                 Ok(b64) => {
                     if let Some(d) = &mut self.state.detail {
                         d.attachments.push(PendingAttachment { name, upload_id: None, image_b64: Some(b64) });
@@ -2251,6 +2263,13 @@ impl SeimeiApp {
                 Err(e) => self.show_snack(e, None, cx),
             }
         } else if let Some(c) = self.client.clone() {
+            let bytes = match img.to_png_bytes() {
+                Ok(b) => b,
+                Err(e) => {
+                    self.show_snack(e, None, cx);
+                    return;
+                }
+            };
             let rx = self.runtime.dispatch(async move { c.upload_file(&name, bytes).await.map_err(|e| e.to_string()) });
             self.spawn_bg(rx, cx, |app, res, cx| match res {
                 Ok(up) => {
@@ -2266,7 +2285,6 @@ impl SeimeiApp {
                 Err(e) => app.show_snack(e, None, cx),
             });
         }
-        true
     }
 
     pub fn pick_detail_attachments(&mut self, cx: &mut Context<Self>) {
