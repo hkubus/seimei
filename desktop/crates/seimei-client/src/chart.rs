@@ -1474,16 +1474,23 @@ mod tests {
     fn line_bar_data_dos_cap_rejects_oversized_arrays() {
         // P1 re-gate fix 5: line/bar series data arrays larger than MAX_POINTS
         // must be rejected before allocating or iterating.
+        // x is kept small (2 entries) so the pre-existing x cap does NOT fire first;
+        // the error must come from the series.data cap.
         let big_data: Vec<Value> = (0..=MAX_POINTS).map(|i| json!(i)).collect();
         let src = json!({
             "type": "line",
-            "x": (0..big_data.len()).map(|i| json!(i)).collect::<Vec<_>>(),
+            "x": ["a", "b"],
             "series": [{"name": "s", "data": big_data}],
         });
         let result = parse_chart(&src.to_string());
         assert!(result.is_err(), "expected error for {} data points", MAX_POINTS + 1);
         let err = result.unwrap_err();
-        assert!(err.contains("at most"), "error should mention the cap: {err}");
+        // Must be the series.data cap, not the x cap.
+        assert!(
+            err.contains("series") && err.contains("at most"),
+            "error should be from series.data cap, not x cap: {err}"
+        );
+        assert!(!err.starts_with("x has"), "error must not be from the x cap: {err}");
 
         // Also verify scatter points cap still works.
         let big_points: Vec<Value> = (0..=MAX_POINTS).map(|i| json!({"x": i, "y": i})).collect();
@@ -1493,8 +1500,13 @@ mod tests {
         });
         let result = parse_chart(&src.to_string());
         assert!(result.is_err(), "expected error for {} scatter points", MAX_POINTS + 1);
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("series") || err.contains("points"),
+            "scatter error should mention series or points: {err}"
+        );
 
-        // Verify exactly MAX_POINTS is accepted.
+        // Verify exactly MAX_POINTS is accepted (with matching x length).
         let ok_data: Vec<Value> = (0..MAX_POINTS).map(|i| json!(i)).collect();
         let src = json!({
             "type": "line",
