@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Focusable, Window};
+use gpui::{Context, Focusable, Window, point, px};
 use seimei_client::api::{ApiError, SeimeiClient, encode_path_segment};
 use seimei_client::auth::AuthMode;
 use seimei_client::format::now_secs;
@@ -1228,6 +1228,12 @@ impl SeimeiApp {
                         app.state.local_file_resp = Some(resp);
                         if start > 0 {
                             secondary::scroll_local_file_to_line(start);
+                        } else {
+                            // Reset the shared scroll handle when opening a file from the top,
+                            // otherwise the previous file's scroll position leaks through.
+                            crate::smooth_scroll::cancel(crate::smooth_scroll::LOCAL_FILE);
+                            let handle = crate::smooth_scroll::handle_for(crate::smooth_scroll::LOCAL_FILE);
+                            handle.set_offset(point(px(0.0), px(0.0)));
                         }
                         cx.notify();
                     }

@@ -606,7 +606,7 @@ pub fn modal_sheet_with_options(
     let card_inner = if is_bottom {
         let drag_start_down = drag_start_y.clone();
         let drag_start_up = drag_start_y.clone();
-        let scroll_for_drag = opts.scroll_handle.cloned();
+        let scroll_for_drag = Some(modal_handle.clone());
         let on_close_swipe = on_close.clone();
 
         let handle_bar = div()
