@@ -297,7 +297,6 @@ hooks.threadsChanged = () => {
     if (t) setTaskProjectFilter(t.project || null);
   }
 };
-$('new-thread').addEventListener('click', () => openCreateThreadSheet());
 $('thread-settings').addEventListener('click', () => {
   const t = findThread(S.activeThread);
   if (t) threadSettingsSheet(t);

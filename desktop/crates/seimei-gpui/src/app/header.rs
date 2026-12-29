@@ -91,17 +91,10 @@ pub fn asking_agents_count_strict(state: &UiState) -> u32 {
 /// Computes the `#drawer-badge` count and amber attention flag matching `web/app.js`.
 pub fn drawer_news_badge(state: &UiState) -> (u32, bool) {
     let asks = asking_agents_count_strict(state);
-    let viewing_thread = if state.tab == Tab::Chat && !state.has_open_page() {
-        state.active_thread.as_deref()
-    } else {
-        None
-    };
-    let thread_unread: u32 = state
-        .threads
-        .iter()
-        .filter(|t| !t.archived && Some(t.id.as_str()) != viewing_thread)
-        .map(|t| t.unread)
-        .sum();
+    let viewing_thread =
+        if state.tab == Tab::Chat && !state.has_open_page() { state.active_thread.as_deref() } else { None };
+    let thread_unread: u32 =
+        state.threads.iter().filter(|t| !t.archived && Some(t.id.as_str()) != viewing_thread).map(|t| t.unread).sum();
     let thread_cards: u32 = state
         .threads
         .iter()
@@ -257,19 +250,13 @@ pub fn render_header_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mu
     if app.state.tab == Tab::Chat
         && let Some(tid) = app.state.active_thread.clone()
     {
-        inner = inner.child(icon_btn_titled("hdr-thread-settings", Icon::Settings, 22.0, t.text, "Thread settings", t).on_click(
-            cx.listener(move |app, _, _, cx| {
-                app.open_thread_settings_sheet(tid.clone(), cx);
-            }),
-        ));
-    }
-
-    if app.state.tab == Tab::Chat {
-        inner = inner.child(icon_btn_titled("hdr-new-thread", Icon::Plus, 22.0, t.text, "Add project thread", t).on_click(
-            cx.listener(|app, _, _, cx| {
-                app.open_create_thread_sheet(cx);
-            }),
-        ));
+        inner = inner.child(
+            icon_btn_titled("hdr-thread-settings", Icon::Settings, 22.0, t.text, "Thread settings", t).on_click(
+                cx.listener(move |app, _, _, cx| {
+                    app.open_thread_settings_sheet(tid.clone(), cx);
+                }),
+            ),
+        );
     }
 
     let h = if compact_landscape { 48.0 } else { 64.0 };

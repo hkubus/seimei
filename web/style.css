@@ -490,7 +490,6 @@ body.login > main { grid-row: 1; }
 .bar .icon-btn.lead .nbadge { left: auto; right: 2px; top: 4px; box-shadow: 0 0 0 2px var(--surface); }
 body.lifted .bar .icon-btn.lead .nbadge { box-shadow: 0 0 0 2px var(--container); }
 .bar .titles { flex: 1; min-width: 0; padding-left: 4px; }
-body:not([data-tab="chat"]) #new-thread { display: none; }
 body:not([data-tab="chat"]) #talk, body:not([data-tab="chat"]) #thread-settings { display: none; }
 .card .badge { flex: none; width: 40px; height: 40px; border-radius: 50%; background: var(--primary-container); color: var(--on-primary-container); display: grid; place-items: center; }
 .card p { margin: 0; color: var(--text-2); font-size: 14px; }
@@ -2138,6 +2137,15 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
 
 /* ---------- project threads (drawer, tasks filter, agents groups, settings) ---------- */
 
+.dbrand-row { position: relative; }
+.dbrand-row > .ditem { padding-right: 48px; }
+.dbrand-add {
+  position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+  width: 34px; height: 34px; border: 0; border-radius: 17px;
+  background: none; color: var(--text-3); display: grid; place-items: center;
+}
+.dbrand-add:hover { color: var(--text); }
+.dbrand-row.on .dbrand-add { color: var(--on-primary-container); }
 .dthreads-nest {
   display: flex; flex-direction: column; gap: 4px;
   margin: 4px 0 6px 12px; padding-left: 10px;
@@ -2161,13 +2169,6 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
   animation: pulse 1.6s ease-in-out infinite;
 }
 .ditem.dthread.on .tdot { background: var(--on-primary-container); }
-.ditem.dthread-new {
-  min-height: 40px; padding: 8px 14px; gap: 8px; border-radius: 14px;
-  border: 1px solid color-mix(in srgb, var(--outline-variant) 55%, transparent);
-  color: var(--text-2);
-}
-.ditem.dthread-new svg { flex: none; color: var(--text-3); }
-.ditem.dthread-new .lbl { font-size: 13.5px; line-height: 18px; font-weight: 500; }
 .ditem.darch-toggle { min-height: 32px; padding: 4px 10px; font-size: 12px; color: var(--text-3); gap: 6px; }
 .ditem.darch-toggle .chev { flex: none; transition: transform var(--spring-fast-ms) var(--spring-fast); }
 .ditem.darch-toggle.open .chev { transform: rotate(90deg); }

@@ -846,9 +846,6 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
         if (vm.tab == "chat" && vm.activeThreadId != null) IconButton({ vm.threadSettingsId = vm.activeThreadId }, Modifier.size(48.dp)) {
             Icon(Icons.tune, "Thread settings", Modifier.size(22.dp))
         }
-        if (vm.tab == "chat") IconButton({ vm.showCreateThread = true }, Modifier.size(48.dp)) {
-            Icon(Icons.plus, "Add project thread", Modifier.size(22.dp))
-        }
     }
 }
 

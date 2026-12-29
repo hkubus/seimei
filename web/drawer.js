@@ -124,14 +124,18 @@ const watchNodes = new Map();
 
 function ensureUI() {
   if (ui) return ui;
+  const brandRow = el('div', 'dbrand-row');
   const seimei = item(glyph(), brand(), { run: () => nav.thread(null) });
   const seimeiLbl = seimei.querySelector('.lbl');
+  const addThread = el('button', 'dbrand-add sl');
+  addThread.type = 'button';
+  addThread.setAttribute('aria-label', 'New project');
+  addThread.title = 'New project';
+  addThread.append(svg(PLUS, 17));
+  addThread.addEventListener('click', () => pick(() => nav.newThread()));
+  brandRow.append(seimei, addThread);
 
   const threadNest = el('div', 'dthreads-nest');
-  const newThread = el('button', 'ditem sl dthread-new');
-  newThread.type = 'button';
-  newThread.append(svg(PLUS, 15), el('span', 'lbl', 'New project'));
-  newThread.addEventListener('click', () => pick(() => nav.newThread()));
 
   const darch = el('button', 'ditem sl darch-toggle');
   darch.type = 'button';
@@ -160,7 +164,7 @@ function ensureUI() {
   const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
   foot.replaceChildren(usage, settings);
 
-  ui = { seimei, seimeiLbl, threadNest, newThread, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
+  ui = { brandRow, seimei, seimeiLbl, threadNest, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
   return ui;
 }
 
@@ -173,10 +177,12 @@ export function renderDrawer() {
   const parts = [];
   const b = brand();
   if (d.seimeiLbl && d.seimeiLbl.textContent !== b) d.seimeiLbl.textContent = b;
-  setOn(d.seimei, tab === 'chat' && !S.activeThread && !hasOpen);
+  const chatOn = tab === 'chat' && !S.activeThread && !hasOpen;
+  setOn(d.seimei, chatOn);
+  d.brandRow.classList.toggle('on', chatOn);
   const mainCards = hooks.mainPendingCards?.() || 0;
   setBadge(d.seimei, mainCards > 0 ? mainCards : (S.unread || 0), mainCards > 0);
-  parts.push(d.seimei);
+  parts.push(d.brandRow);
 
   // Per-project threads nested directly under the brand row: clean name cards with path tooltip on hover.
   const nestedParts = [];
@@ -224,8 +230,6 @@ export function renderDrawer() {
   }
   for (const k of [...threadNodes.keys()]) if (!liveThreads.has(k)) threadNodes.delete(k);
 
-  nestedParts.push(d.newThread);
-
   const liveArch = new Set();
   if (S.threadsArchived) {
     const archTxt = `Archived (${S.threadsArchived})`;
@@ -262,8 +266,10 @@ export function renderDrawer() {
   }
   for (const k of [...archThreadNodes.keys()]) if (!liveArch.has(k)) archThreadNodes.delete(k);
 
-  syncChildren(d.threadNest, nestedParts);
-  parts.push(d.threadNest);
+  if (nestedParts.length) {
+    syncChildren(d.threadNest, nestedParts);
+    parts.push(d.threadNest);
+  }
 
   setOn(d.search, tab === 'search' && !hasOpen);
   parts.push(d.hrs[0], d.search);
