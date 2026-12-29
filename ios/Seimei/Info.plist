@@ -50,6 +50,8 @@
 	<string>meimei asks for Face ID before its key logs this iPhone in.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>meimei uses the microphone when you dictate a message.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>meimei saves photos to your library when you tap Save.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>meimei uses your photos when you pick one to send.</string>
 	<key>NSSupportsLiveActivities</key>
