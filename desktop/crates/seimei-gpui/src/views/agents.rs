@@ -167,13 +167,7 @@ fn collect_thread_worker_groups(
                 .owner_thread_name
                 .clone()
                 .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    threads
-                        .iter()
-                        .chain(threads_all.iter())
-                        .find(|t| t.id == tid)
-                        .map(|t| t.name.clone())
-                })
+                .or_else(|| threads.iter().chain(threads_all.iter()).find(|t| t.id == tid).map(|t| t.name.clone()))
                 .unwrap_or_else(|| tid.to_string());
             ThreadWorkerGroup {
                 thread_id: tid.to_string(),
@@ -227,8 +221,7 @@ fn collect_agent_rows(
     let live_by_id: HashMap<&str, &WorkerInfo> = workers.iter().map(|w| (w.id.as_str(), w)).collect();
     let hist_workers = if !workers_all.is_empty() { workers_all } else { workers };
 
-    let is_standalone =
-        |w: &WorkerInfo| w.owner_thread.is_none() && !crate::views::swarms::is_swarm_worker(w, swarms);
+    let is_standalone = |w: &WorkerInfo| w.owner_thread.is_none() && !crate::views::swarms::is_swarm_worker(w, swarms);
 
     // Exclude active workers from archived count (`P3-F03`).
     let is_arch_worker =
@@ -439,7 +432,9 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
             }
             content = content.child(host);
         }
-        for (sec_state, title, color) in [("ask", "Needs you", t.warn), ("work", "Working", t.primary), ("idle", "Idle", t.text_3)] {
+        for (sec_state, title, color) in
+            [("ask", "Needs you", t.warn), ("work", "Working", t.primary), ("idle", "Idle", t.text_3)]
+        {
             let group_items: Vec<&AgentRowData> = items.iter().copied().filter(|x| x.state == sec_state).collect();
             if group_items.is_empty() {
                 continue;
@@ -537,7 +532,14 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
                     .child(icon(Icon::Thread, 17.0, hdr_fg))
                     .child(
                         M3Type::TITLE_MD
-                            .apply(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).text_color(hdr_fg).truncate())
+                            .apply(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hdr_fg)
+                                    .truncate(),
+                            )
                             .child(tg.thread_name.clone()),
                     )
                     .child(summary)
@@ -581,11 +583,8 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
                     .child("Finished"),
             );
             let total_in_group = done_items.len();
-            let cap = if !app.state.agents_show_all_finished {
-                FINISHED_CAP.min(total_in_group)
-            } else {
-                total_in_group
-            };
+            let cap =
+                if !app.state.agents_show_all_finished { FINISHED_CAP.min(total_in_group) } else { total_in_group };
             let shown = &done_items[..cap];
             let mut grp = div().flex().flex_col().gap(px(2.0));
             let n = shown.len();

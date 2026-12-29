@@ -1144,9 +1144,8 @@ impl SeimeiApp {
                     && let DetailKind::Worker(id) = &detail.kind
                 {
                     let wid = id.clone();
-                    let rx = self
-                        .runtime
-                        .dispatch(async move { c.worker_metrics(&wid).await.map_err(|e| e.to_string()) });
+                    let rx =
+                        self.runtime.dispatch(async move { c.worker_metrics(&wid).await.map_err(|e| e.to_string()) });
                     self.spawn_bg(rx, cx, move |app, res, cx| {
                         if app.state.sheet_req_gen != req_gen {
                             return;
@@ -1164,9 +1163,8 @@ impl SeimeiApp {
                 self.state.thread_metrics = None;
                 if let Some(c) = self.client.clone() {
                     let tid = thread_id.clone();
-                    let rx = self
-                        .runtime
-                        .dispatch(async move { c.thread_metrics(&tid).await.map_err(|e| e.to_string()) });
+                    let rx =
+                        self.runtime.dispatch(async move { c.thread_metrics(&tid).await.map_err(|e| e.to_string()) });
                     self.spawn_bg(rx, cx, move |app, res, cx| {
                         if app.state.sheet_req_gen != req_gen {
                             return;

@@ -118,9 +118,7 @@ pub fn parse_sse_payload(payload: &str) -> Option<StreamEvent> {
         }
         "t_state" => {
             let thread = v["thread"].as_str().unwrap_or_default().to_string();
-            serde_json::from_value::<DispatcherState>(v)
-                .ok()
-                .map(|state| StreamEvent::ThreadState { thread, state })
+            serde_json::from_value::<DispatcherState>(v).ok().map(|state| StreamEvent::ThreadState { thread, state })
         }
         "s" => Some(StreamEvent::SessionEvent(v)),
         "sessions" => Some(StreamEvent::Sessions(decode_list(&v))),
@@ -307,14 +305,17 @@ mod tests {
         ));
         let state = parse_sse_payload(r#"{"type":"state","connected":true,"busy":true}"#).unwrap();
         assert!(matches!(state, StreamEvent::State(s) if s.connected && s.busy));
-        let wdelta = parse_sse_payload(r#"{"type":"w_delta","worker":"abc","text":"tok","stream":"q:5","lane":"c"}"#).unwrap();
+        let wdelta =
+            parse_sse_payload(r#"{"type":"w_delta","worker":"abc","text":"tok","stream":"q:5","lane":"c"}"#).unwrap();
         assert!(matches!(
             wdelta,
             StreamEvent::WorkerDelta { worker, text, lane, stream, re }
                 if worker == "abc" && text == "tok" && lane.as_deref() == Some("c") && stream == "q:5" && re == Some(5)
         ));
         let tstate = parse_sse_payload(r#"{"type":"t_state","thread":"t1","connected":true,"busy":true}"#).unwrap();
-        assert!(matches!(tstate, StreamEvent::ThreadState { thread, state } if thread == "t1" && state.connected && state.busy));
+        assert!(
+            matches!(tstate, StreamEvent::ThreadState { thread, state } if thread == "t1" && state.connected && state.busy)
+        );
     }
 
     #[test]
