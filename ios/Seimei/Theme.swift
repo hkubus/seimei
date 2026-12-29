@@ -294,7 +294,7 @@ struct SeimeiTheme: Identifiable {
         light: Tokens(
             surface: Color(hex: 0xEFF1F5), surfaceLow: Color(hex: 0xF5F6FA), surfaceLowest: Color(hex: 0xFFFFFF),
             container: Color(hex: 0xE6E9EF), containerHigh: Color(hex: 0xDCE0E8), containerHighest: Color(hex: 0xCCD0DA),
-            primary: Color(hex: 0x8839EF), onPrimary: Color(hex: 0xFFFFFF),
+            primary: Color(hex: 0x7E35DE), onPrimary: Color(hex: 0xFFFFFF),
             primaryContainer: Color(hex: 0xDFD4F4), onPrimaryContainer: Color(hex: 0x4B1F83),
             inversePrimary: Color(hex: 0xC9A6F8), tint: Color(hex: 0xE9E6F5),
             tonal: Color(hex: 0xD6DBF1), onTonal: Color(hex: 0x525B91),
@@ -334,7 +334,7 @@ struct SeimeiTheme: Identifiable {
         light: Tokens(
             surface: Color(hex: 0xFAF4ED), surfaceLow: Color(hex: 0xF4EDE8), surfaceLowest: Color(hex: 0xEFE6DF),
             container: Color(hex: 0xFFFAF3), containerHigh: Color(hex: 0xFAF3EB), containerHighest: Color(hex: 0xE8DFD8),
-            primary: Color(hex: 0x7F6C96), onPrimary: Color(hex: 0xFFFFFF),
+            primary: Color(hex: 0x76658C), onPrimary: Color(hex: 0xFFFFFF),
             primaryContainer: Color(hex: 0xE9E0E2), onPrimaryContainer: Color(hex: 0x4F435D),
             inversePrimary: Color(hex: 0xCDC3D8), tint: Color(hex: 0xF4EDE9),
             tonal: Color(hex: 0xF9E9E3), onTonal: Color(hex: 0x7F5F76),
@@ -367,7 +367,7 @@ struct SeimeiTheme: Identifiable {
             okContainer: Color(hex: 0x424228), onOkContainer: Color(hex: 0xDEE09B),
             errorContainer: Color(hex: 0x4E2E2A), onErrorContainer: Color(hex: 0xFDABA2),
             onWarn: Color(hex: 0x381C06),
-            chart1: Color(hex: 0x3987E5), chart2: Color(hex: 0xD95926), chart3: Color(hex: 0x199E70),
+            chart1: Color(hex: 0x3987E5), chart2: Color(hex: 0xE0703F), chart3: Color(hex: 0x199E70),
             chart4: Color(hex: 0xA87FFB), chart5: Color(hex: 0xE86399), chart6: Color(hex: 0xE5B53B),
             tints: gruvboxDarkTints
         ),
@@ -396,7 +396,7 @@ struct SeimeiTheme: Identifiable {
         dark: Tokens(
             surface: Color(hex: 0x2E3440), surfaceLow: Color(hex: 0x292E39), surfaceLowest: Color(hex: 0x242933),
             container: Color(hex: 0x3B4252), containerHigh: Color(hex: 0x434C5E), containerHighest: Color(hex: 0x4C566A),
-            primary: Color(hex: 0x88C0D0), onPrimary: Color(hex: 0x36444F),
+            primary: Color(hex: 0x8FC4D3), onPrimary: Color(hex: 0x36444F),
             primaryContainer: Color(hex: 0x3C4A57), onPrimaryContainer: Color(hex: 0xD2E7ED),
             inversePrimary: Color(hex: 0x4B6A72), tint: Color(hex: 0x343E4A),
             tonal: Color(hex: 0x475164), onTonal: Color(hex: 0xCDD9E6),
@@ -407,7 +407,7 @@ struct SeimeiTheme: Identifiable {
             okContainer: Color(hex: 0x434D4E), onOkContainer: Color(hex: 0xD5E1CA),
             errorContainer: Color(hex: 0x483C48), onErrorContainer: Color(hex: 0xE2B6BA),
             onWarn: Color(hex: 0x2E1E19),
-            chart1: Color(hex: 0x3987E5), chart2: Color(hex: 0xD95926), chart3: Color(hex: 0x199E70),
+            chart1: Color(hex: 0x63A0EA), chart2: Color(hex: 0xE2845E), chart3: Color(hex: 0x41AF89),
             chart4: Color(hex: 0xA87FFB), chart5: Color(hex: 0xE86399), chart6: Color(hex: 0xE5B53B),
             tints: nordDarkTints
         ),
