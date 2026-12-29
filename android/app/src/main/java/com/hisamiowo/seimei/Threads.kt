@@ -61,97 +61,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-// Project threads: Pinned / Threads / Archived list, settings sheet, and create/edit sheet.
-
-@Composable
-fun ThreadsTab(vm: Seimei) {
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val now by produceState(System.currentTimeMillis(), lifecycle) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                value = System.currentTimeMillis()
-                delay(30_000)
-            }
-        }
-    }
-    if (vm.threadArchOpen) return ThreadArchive(vm, now)
-    val (open, pinned, regular) = remember(vm.threads) {
-        val list = sortedOpenThreads(vm.threads).map(::fromThread)
-        Triple(list, list.filter { it.pinned }, list.filter { !it.pinned })
-    }
-    if (open.isEmpty() && vm.threadsArchived == 0) {
-        Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("No project threads yet", fontWeight = FontWeight.Medium, style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Create a persistent thread for each project or domain.",
-                Modifier.padding(top = 6.dp, bottom = 16.dp),
-                style = MaterialTheme.typography.bodyMedium,
-                color = LocalExtra.current.text3,
-                textAlign = TextAlign.Center,
-            )
-            Button({ vm.showCreateThread = true }) { Text("New project thread") }
-        }
-        return
-    }
-    val list = rememberLazyListState()
-    LaunchedEffect(list) { snapshotFlow { list.canScrollBackward }.collect { vm.lifted = it } }
-    LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
-        for ((title, isPinned, rows) in listOf(Triple("Pinned", true, pinned), Triple("Threads", false, regular))) {
-            if (rows.isEmpty()) continue
-            item("h-$title") { GroupTitle(title, if (isPinned) MAUVE else LocalExtraText3) }
-            itemsIndexed(rows, key = { _, it -> "t-${it.id}" }) { i, a ->
-                val shape = segment(i, rows.size)
-                SwipeToArchive(a, vm, shape) {
-                    AgentRow(a, now, shape = shape, gap = false) { vm.selectThread(a.id) }
-                }
-            }
-        }
-        if (vm.threadsArchived > 0) item("archived") {
-            ArchivedRow(vm.threadsArchived, "${vm.threadsArchived} thread${if (vm.threadsArchived == 1) "" else "s"}") {
-                vm.threadArchOpen = true
-                vm.loadThreads()
-            }
-        }
-    }
-}
-
-@Composable
-private fun ThreadArchive(vm: Seimei, now: Long) {
-    val close = {
-        vm.threadArchOpen = false
-        vm.threadArchQuery = ""
-    }
-    val gesture = predictiveBack(onBack = close)
-    val all = remember(vm.allThreads) { (vm.allThreads ?: emptyList()).filter { it.optBoolean("archived") }.map(::fromThread) }
-    val q = vm.threadArchQuery.trim().lowercase()
-    val hits = remember(all, q) { if (q.isEmpty()) all else all.filter { a -> a.find.any { it.lowercase().contains(q) } } }
-    LazyColumn(Modifier.fillMaxSize().then(gesture), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
-        item("ahead") {
-            Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(close, Modifier.size(48.dp)) { Icon(Icons.back, "Back to threads", Modifier.size(22.dp)) }
-                Text("Archived", Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.Medium)
-                Text(if (q.isEmpty()) "${all.size}" else "${hits.size} of ${all.size}",
-                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"), color = LocalExtra.current.text3,
-                    modifier = Modifier.padding(end = 8.dp))
-            }
-        }
-        item("search") {
-            TextField(vm.threadArchQuery, { vm.threadArchQuery = it }, Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp), singleLine = true,
-                placeholder = { Text("Search") },
-                leadingIcon = { Icon(Icons.search, null, Modifier.size(20.dp)) },
-                trailingIcon = { if (vm.threadArchQuery.isNotEmpty()) IconButton({ vm.threadArchQuery = "" }) { Icon(Icons.close, "Clear search", Modifier.size(18.dp)) } },
-                shape = RoundedCornerShape(24.dp), colors = fieldColors())
-        }
-        if (hits.isEmpty()) item("none") {
-            Text(if (q.isEmpty()) "Nothing archived yet." else "No matches",
-                Modifier.fillMaxWidth().padding(32.dp), color = LocalExtra.current.text3, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
-        }
-        itemsIndexed(hits, key = { _, it -> "ta-${it.id}" }) { i, a ->
-            val shape = segment(i, hits.size)
-            SwipeToArchive(a, vm, shape) { AgentRow(a, now, q, shape = shape, gap = false) { vm.selectThread(a.id) } }
-        }
-    }
-}
+// Project threads: settings sheet, create/edit sheet, and shared helpers.
 
 @Composable
 fun fieldColors() = MaterialTheme.colorScheme.let { cs ->
@@ -330,7 +240,7 @@ fun ThreadSettingsSheet(vm: Seimei, threadId: String, close: () -> Unit) {
 /** Create or edit sheet for a persistent per-project thread. */
 @Composable
 fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
-    LaunchedEffect(Unit) { if (vm.threadsDefaults == null) vm.loadThreads() }
+    LaunchedEffect(Unit) { vm.loadThreads() }
     val cs = MaterialTheme.colorScheme
     val isEdit = editing != null
     val def = vm.threadsDefaults
@@ -371,7 +281,7 @@ fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
         if (mode !in this) add(3, mode)
     }
 
-    Sheet(close, if (editing != null) "Edit ${editing.str("name")}" else "New project thread") {
+    Sheet(close, if (editing != null) "Edit ${editing.str("name")}" else "Add project thread") {
         @Composable
         fun ColumnScope.field(
             label: String,
@@ -391,8 +301,33 @@ fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
             )
         }
 
-        field("Name", name, { name = it; syncProject(cwd, it) }, hint = "e.g. webapp, infra")
-        field("Folder (optional)", cwd, { cwd = it; syncProject(it, name) }, mono = true, hint = "~/project")
+        if (!isEdit) {
+            val available = vm.projectSuggestions.filter { !it.optBoolean("has_thread") }.take(8)
+            if (available.isNotEmpty()) {
+                Label("Projects")
+                Row(Modifier.fillMaxWidth().sideScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (p in available) {
+                        val pname = p.str("name")
+                        val pcwd = p.str("cwd")
+                        Box(
+                            Modifier.clip(CircleShape).background(cs.primaryContainer)
+                                .clickable {
+                                    project = pname
+                                    projectTouched = true
+                                    name = pname
+                                    if (pcwd.isNotEmpty()) cwd = home(pcwd)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(pname, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onPrimaryContainer, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        field("Project", project, { project = it; projectTouched = true }, hint = "e.g. webapp, infra")
+        field("Folder", cwd, { cwd = it; syncProject(it, name) }, mono = true, hint = "~/src/webapp")
         if (vm.recentCwds.isNotEmpty()) {
             Row(Modifier.fillMaxWidth().sideScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (path in vm.recentCwds.take(6)) {
@@ -407,7 +342,7 @@ fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
                 }
             }
         }
-        field("Board project", project, { project = it; projectTouched = true }, hint = "Auto-derived from folder or name")
+        field("Display name (optional)", name, { name = it; syncProject(cwd, it) }, hint = "Defaults to project")
 
         if (harnessKeys.size > 1) {
             Label("Harness")
@@ -454,15 +389,20 @@ fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
         field("Instructions (optional)", instructions, { instructions = it }, hint = "Extra project context or conventions", lines = 3)
         error?.let { Text(it, fontSize = 13.sp, color = cs.error) }
 
+        val hasIdent = project.isNotBlank() || cwd.isNotBlank() || name.isNotBlank()
         val okLabel = if (busy) (if (isEdit) "Saving…" else "Creating…") else (if (isEdit) "Save" else "Create")
-        SheetButtons(okLabel, !busy && name.isNotBlank(), close) {
+        SheetButtons(okLabel, !busy && hasIdent, close) {
             busy = true
             error = null
+            val cleanCwd = cwd.trim()
+            val rawName = name.trim()
+            val cleanProj = project.trim().ifEmpty { deriveProjectKey(cleanCwd, rawName) }
+            val cleanName = rawName.ifEmpty { cleanProj }
             val cleanInstr = instructions.trim()
             val body = JSONObject()
-                .put("name", name.trim())
-                .put("cwd", cwd.trim())
-                .put("project", project.trim())
+                .put("name", cleanName)
+                .put("cwd", cleanCwd)
+                .put("project", cleanProj)
                 .put("mode", mode.ifEmpty { "default" })
                 .put("instructions", if (cleanInstr.isEmpty()) JSONObject.NULL else cleanInstr)
             if (harness.isNotEmpty()) body.put("harness", harness)

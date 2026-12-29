@@ -178,8 +178,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     /** seimei's chat messages that came while the chat was not on screen. */
     var unread by mutableStateOf(0)
 
-    var threadArchOpen by mutableStateOf(false)
-    var threadArchQuery by mutableStateOf("")
+    var drawerArchivedThreadsOpen by mutableStateOf(false)
     var showCreateThread by mutableStateOf(false)
     var threadSettingsId by mutableStateOf<String?>(null)
     var threadMetrics by mutableStateOf<JSONObject?>(null)
@@ -228,7 +227,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     override fun onHistoryLoaded() = shown()
     override fun onExtraStreamEvent(type: String, ev: JSONObject) { if (type == "tasks") takeBoard(ev) }
     override fun onWorkersTaken() { if (tab == "agents") refreshAll() }
-    override fun onThreadsTaken(moved: Boolean) { if (tab == "threads" && (threadArchOpen || moved)) loadThreads() }
+    override fun onThreadsTaken(moved: Boolean) { if (drawerArchivedThreadsOpen && moved) loadThreads() }
     override fun onThreadViewed(pg: Page) = seenThreadSoon(pg.id, pg.last)
     override fun onThreadChatEvent(tid: String, ev: JSONObject) {
         if (ev.str("type") == "approval_done") Push.settled(getApplication(), ev.str("aid"))
@@ -716,10 +715,6 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                 if (page == null && activeThreadId == null) unread = 0
             }
             "agents" -> refreshAll(force = true)
-            "threads" -> {
-                threadArchOpen = false
-                loadThreads()
-            }
             "watches" -> loadWatches()
             "files" -> loadGallery()
             "usage" -> refreshCost()

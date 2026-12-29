@@ -268,6 +268,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     var allThreads by mutableStateOf<List<JSONObject>?>(null); protected set
     var threadsDefaults by mutableStateOf<JSONObject?>(null); protected set
     var recentCwds by mutableStateOf<List<String>>(emptyList()); protected set
+    var projectSuggestions by mutableStateOf<List<JSONObject>>(emptyList()); protected set
     var lastCwd by mutableStateOf(""); protected set
     var usage by mutableStateOf<JSONObject?>(null); protected set
     var cost by mutableStateOf<JSONObject?>(null); protected set
@@ -909,6 +910,9 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         l.optJSONArray("recent_cwds")?.let { a ->
             recentCwds = List(a.length()) { a.optString(it) }.filter { it.isNotEmpty() }
         }
+        l.optJSONArray("projects")?.let { a ->
+            projectSuggestions = a.objects()
+        }
         page?.takeIf { it.kind == "thread" && it.id.isNotEmpty() }?.let { pg ->
             threads.firstOrNull { it.str("id") == pg.id }?.let {
                 pg.row = pg.row.merged(it)
@@ -1205,6 +1209,9 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         r.optJSONObject("defaults")?.let { threadsDefaults = it }
         r.optJSONArray("recent_cwds")?.let { a ->
             recentCwds = List(a.length()) { a.optString(it) }.filter { it.isNotEmpty() }
+        }
+        r.optJSONArray("projects")?.let { a ->
+            projectSuggestions = a.objects()
         }
     }
 

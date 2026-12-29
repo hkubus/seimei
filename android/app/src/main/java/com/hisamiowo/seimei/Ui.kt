@@ -530,8 +530,8 @@ fun status(vm: Seimei): Status = when {
     else -> Status("idle", "")
 }
 
-val TABS = listOf("chat", "search", "threads", "agents", "watches", "files", "usage", "settings")
-val TITLES = mapOf("chat" to "meimei", "search" to "Search", "threads" to "Threads", "agents" to "Agents", "watches" to "Watches",
+val TABS = listOf("chat", "search", "agents", "watches", "files", "usage", "settings")
+val TITLES = mapOf("chat" to "meimei", "search" to "Search", "agents" to "Agents", "watches" to "Watches",
     "files" to "Files", "usage" to "Usage", "settings" to "Settings")
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
@@ -630,7 +630,6 @@ fun AppScreen(vm: Seimei) {
                 when (tab) {
                     "chat" -> Lanes(vm, still)
                     "search" -> SearchTab(vm)
-                    "threads" -> ThreadsTab(vm)
                     "agents" -> AgentsTab(vm)
                     "watches" -> WatchesTab(vm)
                     "files" -> FilesTab(vm)
@@ -847,8 +846,8 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
         if (vm.tab == "chat" && vm.activeThreadId != null) IconButton({ vm.threadSettingsId = vm.activeThreadId }, Modifier.size(48.dp)) {
             Icon(Icons.tune, "Thread settings", Modifier.size(22.dp))
         }
-        if (vm.tab == "chat" || vm.tab == "threads") IconButton({ vm.showCreateThread = true }, Modifier.size(48.dp)) {
-            Icon(Icons.plus, "New project thread", Modifier.size(22.dp))
+        if (vm.tab == "chat") IconButton({ vm.showCreateThread = true }, Modifier.size(48.dp)) {
+            Icon(Icons.plus, "Add project thread", Modifier.size(22.dp))
         }
     }
 }
