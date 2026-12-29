@@ -700,164 +700,253 @@ struct DrawerSheet: View {
 
     // MARK: - Sections
 
+    private func threadInitial(_ name: String, _ project: String) -> String {
+        let pick: (String) -> Character? = { $0.first(where: { $0.isLetter || $0.isNumber }) }
+        if let ch = pick(name) ?? pick(project) {
+            return String(ch).uppercased()
+        }
+        return "P"
+    }
+
+    private func shortThreadCwd(_ cwd: String) -> String {
+        let parts = cwd.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+        if parts.isEmpty { return "" }
+        if parts.count == 1 { return "/\(parts[0])" }
+        if parts.count == 2 && (parts[0] == "home" || parts[0] == "Users") { return "~" }
+        return "\(parts[parts.count - 2])/\(parts[parts.count - 1])"
+    }
+
+    private func threadSubtitle(_ th: ThreadInfo) -> String {
+        let cwdShort = shortThreadCwd(th.cwd)
+        let proj = th.project.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = th.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let differs = !proj.isEmpty && proj.caseInsensitiveCompare(name) != .orderedSame
+        if differs && !cwdShort.isEmpty { return "\(proj) - \(cwdShort)" }
+        if differs { return proj }
+        return cwdShort.isEmpty ? "Project thread" : cwdShort
+    }
+
     @ViewBuilder
     private var brandAndThreadsSection: some View {
         let chatBadge = model.unreadChat
-        HStack(spacing: 4) {
-            drawerItem(
-                label: model.brand,
-                selected: model.destination == .chat && model.activeThreadId == nil && model.navPath.isEmpty,
-                badge: chatBadge > 0 ? (chatBadge > 99 ? "99+" : "\(chatBadge)") : nil
-            ) {
-                ZStack {
-                    Circle().fill(t.primaryContainer).frame(width: 26, height: 26)
-                    SeimanGlyph(size: 16, color: t.onPrimaryContainer)
-                }
-            } action: {
-                withAnimation(Motion.snappy) { model.selectThread(nil) }
-                close()
+        drawerItem(
+            label: model.brand,
+            selected: model.destination == .chat && model.activeThreadId == nil && model.navPath.isEmpty,
+            badge: chatBadge > 0 ? (chatBadge > 99 ? "99+" : "\(chatBadge)") : nil
+        ) {
+            ZStack {
+                Circle().fill(t.primaryContainer).frame(width: 26, height: 26)
+                SeimanGlyph(size: 16, color: t.onPrimaryContainer)
             }
+        } action: {
+            withAnimation(Motion.snappy) { model.selectThread(nil) }
+            close()
+        }
+
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(openThreads) { th in
+                let isSelected = model.destination == .chat && model.activeThreadId == th.id && model.navPath.isEmpty
+                let isAsk = th.pendingCards > 0 || !th.card.isEmpty
+                let isWorking = th.busy || th.state == "running" || th.state == "starting"
+                let hasUnread = th.unreadCount > 0 && !isSelected
+                let badgeText: String? = {
+                    if th.pendingCards > 0 { return th.pendingCards > 99 ? "99+" : "\(th.pendingCards)" }
+                    if hasUnread { return th.unreadCount > 99 ? "99+" : "\(th.unreadCount)" }
+                    return nil
+                }()
+                let subText = isAsk ? "Needs approval" : (isWorking ? "Working..." : threadSubtitle(th))
+                let subColor: Color = {
+                    if isSelected { return isAsk || isWorking ? t.onPrimaryContainer : t.onPrimaryContainer.opacity(0.78) }
+                    if isAsk { return t.warn }
+                    if isWorking { return t.primary }
+                    return t.text3
+                }()
+                let ts = th.updated > 0 ? th.updated : th.created
+                let timeText: String = {
+                    guard badgeText == nil, ts > 0 else { return "" }
+                    return isWorking ? shortAge(ts) : whenText(ts)
+                }()
+                Button {
+                    withAnimation(Motion.snappy) { model.selectThread(th.id) }
+                    close()
+                } label: {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(isAsk ? t.warn : (isWorking || isSelected ? t.primary : t.tonal))
+                                .frame(width: 30, height: 30)
+                            if isAsk {
+                                Image(systemName: "questionmark")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(t.onWarn)
+                            } else if isWorking {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(t.onPrimary)
+                            } else {
+                                Text(threadInitial(th.name, th.project))
+                                    .font(.system(size: 13.5, weight: .bold))
+                                    .foregroundStyle(isSelected ? t.onPrimary : t.onTonal)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 5) {
+                                Text(th.name)
+                                    .font(.system(size: 14, weight: (isSelected || hasUnread || isAsk) ? .semibold : .medium))
+                                    .foregroundStyle(isSelected ? t.onPrimaryContainer : (isAsk ? t.warn : t.text))
+                                    .lineLimit(1)
+                                if th.pinned {
+                                    Image(systemName: "pin.fill")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(isSelected ? t.onPrimaryContainer.opacity(0.8) : t.text3)
+                                }
+                            }
+                            Text(subText)
+                                .font(.system(size: 12, weight: (isAsk || isWorking) ? .medium : .regular))
+                                .foregroundStyle(subColor)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if let badgeText {
+                            Text(badgeText)
+                                .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                .foregroundStyle(isAsk ? t.onWarn : t.onPrimary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(isAsk ? t.warn : t.primary, in: Capsule())
+                        } else if !timeText.isEmpty {
+                            Text(timeText)
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .foregroundStyle(isSelected ? t.onPrimaryContainer.opacity(0.75) : t.text3)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(minHeight: 50)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        isSelected ? t.primaryContainer : t.containerHigh.opacity(0.45),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button {
+                        model.toggleThreadPinned(id: th.id, pinned: !th.pinned)
+                    } label: {
+                        Label(th.pinned ? "Unpin" : "Pin", systemImage: th.pinned ? "pin.slash" : "pin")
+                    }
+                    Button {
+                        close()
+                        model.settingsThreadId = th.id
+                    } label: {
+                        Label("Thread settings", systemImage: "slider.horizontal.3")
+                    }
+                    Button {
+                        model.setThreadArchived(id: th.id, archived: true)
+                    } label: {
+                        Label("Archive", systemImage: "archivebox")
+                    }
+                }
+            }
+
             Button {
                 close()
                 model.showCreateThreadSheet = true
             } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(t.text2)
-                    .frame(width: 34, height: 34)
-                    .contentShape(Circle())
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(t.tonal.opacity(0.8))
+                            .frame(width: 24, height: 24)
+                        Image(systemName: "plus")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(t.onTonal)
+                    }
+                    Text("New project")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(t.text2)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(minHeight: 40)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(t.outlineVariant.opacity(0.55), lineWidth: 1)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Add project thread")
-        }
+            .accessibilityLabel("New project")
 
-        if !openThreads.isEmpty || model.threadsArchived > 0 {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(openThreads) { th in
-                    let isSelected = model.destination == .chat && model.activeThreadId == th.id && model.navPath.isEmpty
-                    let isAsk = th.pendingCards > 0 || !th.card.isEmpty
-                    let badgeText: String? = {
-                        if th.pendingCards > 0 { return th.pendingCards > 99 ? "99+" : "\(th.pendingCards)" }
-                        if th.unreadCount > 0 { return th.unreadCount > 99 ? "99+" : "\(th.unreadCount)" }
-                        return nil
-                    }()
-                    Button {
-                        withAnimation(Motion.snappy) { model.selectThread(th.id) }
-                        close()
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text(th.name)
-                                .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? t.onPrimaryContainer : (isAsk ? t.warn : t.text2))
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            if th.pinned {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(isSelected ? t.onPrimaryContainer : t.text3)
-                            }
-                            if th.busy && !isAsk {
-                                Circle().fill(t.primary).frame(width: 7, height: 7)
-                            }
-                            if let badgeText {
-                                Text(badgeText)
-                                    .font(.system(size: 11, weight: .bold).monospacedDigit())
-                                    .foregroundStyle(isAsk ? t.onWarn : t.onPrimary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(isAsk ? t.warn : t.primary, in: Capsule())
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 36)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(isSelected ? t.primaryContainer : Color.clear, in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        Button {
-                            model.toggleThreadPinned(id: th.id, pinned: !th.pinned)
-                        } label: {
-                            Label(th.pinned ? "Unpin" : "Pin", systemImage: th.pinned ? "pin.slash" : "pin")
-                        }
-                        Button {
-                            close()
-                            model.settingsThreadId = th.id
-                        } label: {
-                            Label("Thread settings", systemImage: "slider.horizontal.3")
-                        }
-                        Button {
-                            model.setThreadArchived(id: th.id, archived: true)
-                        } label: {
-                            Label("Archive", systemImage: "archivebox")
-                        }
-                    }
-                }
-
-                if model.threadsArchived > 0 {
-                    Button {
-                        withAnimation(Motion.snappy) { archivedExpanded.toggle() }
-                        if archivedExpanded {
-                            Task { await model.refreshThreads(includeArchived: true) }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: archivedExpanded ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(t.text3)
-                            Text("Archived (\(model.threadsArchived))")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(t.text3)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 32)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
+            if model.threadsArchived > 0 {
+                Button {
+                    withAnimation(Motion.snappy) { archivedExpanded.toggle() }
                     if archivedExpanded {
-                        let archived = (model.allThreads ?? []).filter(\.archived).sorted { $0.updated > $1.updated }
-                        ForEach(archived) { th in
-                            let isSelected = model.destination == .chat && model.activeThreadId == th.id && model.navPath.isEmpty
+                        Task { await model.refreshThreads(includeArchived: true) }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: archivedExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(t.text3)
+                        Text("Archived (\(model.threadsArchived))")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(t.text3)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 32)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if archivedExpanded {
+                    let archived = (model.allThreads ?? []).filter(\.archived).sorted { $0.updated > $1.updated }
+                    ForEach(archived) { th in
+                        let isSelected = model.destination == .chat && model.activeThreadId == th.id && model.navPath.isEmpty
+                        Button {
+                            withAnimation(Motion.snappy) { model.selectThread(th.id) }
+                            close()
+                        } label: {
+                            Text(th.name)
+                                .font(.system(size: 13))
+                                .foregroundStyle(isSelected ? t.onPrimaryContainer : t.text3)
+                                .lineLimit(1)
+                                .padding(.leading, 22)
+                                .padding(.trailing, 12)
+                                .frame(minHeight: 32)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(isSelected ? t.primaryContainer : Color.clear, in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
                             Button {
-                                withAnimation(Motion.snappy) { model.selectThread(th.id) }
-                                close()
+                                model.setThreadArchived(id: th.id, archived: false)
                             } label: {
-                                Text(th.name)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(isSelected ? t.onPrimaryContainer : t.text3)
-                                    .lineLimit(1)
-                                    .padding(.leading, 22)
-                                    .padding(.trailing, 12)
-                                    .frame(minHeight: 32)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(isSelected ? t.primaryContainer : Color.clear, in: Capsule())
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button {
-                                    model.setThreadArchived(id: th.id, archived: false)
-                                } label: {
-                                    Label("Unarchive", systemImage: "tray.and.arrow.up")
-                                }
+                                Label("Unarchive", systemImage: "tray.and.arrow.up")
                             }
                         }
                     }
                 }
             }
-            .padding(.leading, 10)
-            .overlay(alignment: .leading) {
-                Rectangle()
-                    .fill(t.outlineVariant.opacity(0.55))
-                    .frame(width: 1)
-            }
-            .padding(.leading, 18)
-            .padding(.top, 2)
-            .padding(.bottom, 4)
         }
+        .padding(.leading, 10)
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(t.outlineVariant.opacity(0.75))
+                .frame(width: 2)
+        }
+        .padding(.leading, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
     }
 
     @ViewBuilder

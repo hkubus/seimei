@@ -2138,25 +2138,61 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
 
 /* ---------- project threads (drawer, tasks filter, agents groups, settings) ---------- */
 
-.dbrand-row { display: flex; align-items: center; gap: 4px; }
-.dbrand-row .ditem { flex: 1; min-width: 0; }
-.dhd-add {
-  flex: none; width: 36px; height: 36px; margin-right: 4px; border: 0; border-radius: 18px;
-  background: none; color: var(--text-3); display: grid; place-items: center;
-}
-.dhd-add:hover { color: var(--text); }
 .dthreads-nest {
-  display: flex; flex-direction: column; gap: 1px;
-  margin: 2px 0 4px 18px; padding-left: 10px;
-  border-left: 1px solid color-mix(in srgb, var(--outline-variant) 55%, transparent);
+  display: flex; flex-direction: column; gap: 4px;
+  margin: 4px 0 6px 12px; padding-left: 10px;
+  border-left: 2px solid color-mix(in srgb, var(--outline-variant) 75%, transparent);
 }
-.ditem.dthread { min-height: 36px; padding: 5px 10px; font-size: 13.5px; line-height: 18px; }
-.ditem.dthread .tpin { flex: none; color: var(--text-3); opacity: .8; }
-.ditem.dthread .tdot {
-  flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--primary);
-  animation: pulse 1.6s ease-in-out infinite;
+.ditem.dthread {
+  min-height: 50px; padding: 7px 10px; gap: 10px; border-radius: 14px;
+  background: color-mix(in srgb, var(--container-high) 45%, transparent);
+  color: var(--text);
 }
-.ditem.dthread.asking .lbl { color: var(--warn); }
+.ditem.dthread.on { background: var(--primary-container); color: var(--on-primary-container); }
+.ditem.dthread .tbadge {
+  flex: none; width: 30px; height: 30px; border-radius: 10px;
+  display: grid; place-items: center;
+  background: var(--tonal); color: var(--on-tonal);
+  font: 700 13.5px/1 var(--sans);
+}
+.ditem.dthread.on .tbadge { background: var(--primary); color: var(--on-primary); }
+.ditem.dthread.working .tbadge { background: var(--primary); color: var(--on-primary); animation: pulse 1.6s ease-in-out infinite; }
+.ditem.dthread.asking .tbadge { background: var(--warn); color: var(--on-warn); animation: none; }
+.ditem.dthread .tbody {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; text-align: left;
+}
+.ditem.dthread .ttop { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.ditem.dthread .lbl {
+  flex: 1; min-width: 0; font-size: 14px; line-height: 18px; font-weight: 500;
+  color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ditem.dthread.on .lbl, .ditem.dthread.unread .lbl, .ditem.dthread.asking .lbl { font-weight: 600; }
+.ditem.dthread.on .lbl { color: var(--on-primary-container); }
+.ditem.dthread.asking:not(.on) .lbl { color: var(--warn); }
+.ditem.dthread .tpin { flex: none; color: var(--text-3); opacity: .85; }
+.ditem.dthread.on .tpin { color: var(--on-primary-container); }
+.ditem.dthread .tsub {
+  font-size: 12px; line-height: 15px; color: var(--text-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ditem.dthread.on .tsub { color: color-mix(in srgb, var(--on-primary-container) 78%, transparent); }
+.ditem.dthread.working:not(.on) .tsub { color: var(--primary); font-weight: 500; }
+.ditem.dthread.asking:not(.on) .tsub { color: var(--warn); font-weight: 500; }
+.ditem.dthread .ttime {
+  flex: none; font-size: 12px; line-height: 16px; color: var(--text-3); font-variant-numeric: tabular-nums;
+}
+.ditem.dthread.on .ttime { color: color-mix(in srgb, var(--on-primary-container) 75%, transparent); }
+.ditem.dthread-new {
+  min-height: 40px; padding: 6px 10px; gap: 10px; border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--outline-variant) 55%, transparent);
+  color: var(--text-2);
+}
+.ditem.dthread-new .tbadge-plus {
+  flex: none; width: 24px; height: 24px; border-radius: 7px;
+  display: grid; place-items: center;
+  background: color-mix(in srgb, var(--tonal) 80%, transparent); color: var(--on-tonal);
+}
+.ditem.dthread-new .lbl { font-size: 13px; line-height: 18px; font-weight: 500; }
 .ditem.darch-toggle { min-height: 32px; padding: 4px 10px; font-size: 12px; color: var(--text-3); gap: 6px; }
 .ditem.darch-toggle .chev { flex: none; transition: transform var(--spring-fast-ms) var(--spring-fast); }
 .ditem.darch-toggle.open .chev { transform: rotate(90deg); }
@@ -2168,7 +2204,7 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
   background: var(--primary-container); color: var(--on-primary-container);
   font: 500 12.5px/18px var(--sans);
 }
-html.doc-hidden .ditem.dthread .tdot { animation-play-state: paused; }
+html.doc-hidden .ditem.dthread.working .tbadge { animation-play-state: paused; }
 
 .tbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0; }
 .tbar .tview { margin: 0; }

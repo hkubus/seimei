@@ -17,8 +17,33 @@ const isRail = () => desktop.matches;
 const CLOSE_FALLBACK_MS = 220;
 const FILES = 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 16l4.5-4.5 4 4 2.5-2.5L20 18M15.5 8.5v.01';
 const TUNE = 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4z';
+const QUESTION = 'M9.5 9a2.5 2.5 0 1 1 3.7 2.2c-.8.4-1.2 1-1.2 1.8v.5M12 17.5h.01';
 // How many recent rows Agents/Watches show; project threads nest directly under the brand row.
 const RECENT = { agents: 4, watches: 3 };
+
+function threadInitial(name, project) {
+  const src = `${name || ''} ${project || ''}`;
+  const m = src.match(/[A-Za-z0-9]/);
+  return (m ? m[0] : 'P').toUpperCase();
+}
+
+function shortThreadCwd(cwd) {
+  const parts = String(cwd || '').replace(/\/+$/, '').split('/').filter(Boolean);
+  if (!parts.length) return '';
+  if (parts.length === 1) return `/${parts[0]}`;
+  if (parts.length === 2 && (parts[0] === 'home' || parts[0] === 'Users')) return '~';
+  return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+}
+
+function threadSubtitle(t) {
+  const cwdShort = shortThreadCwd(t.cwd);
+  const proj = String(t.project || '').trim();
+  const name = String(t.name || '').trim();
+  const differs = proj && proj.toLowerCase() !== name.toLowerCase();
+  if (differs && cwdShort) return `${proj} - ${cwdShort}`;
+  if (differs) return proj;
+  return cwdShort || 'Project thread';
+}
 
 // Set by app.js: where a pick goes (a page, a thread, new thread modal, search hit).
 export const nav = { go: () => {}, thread: () => {}, newThread: () => {}, threadEvent: () => {}, agent: () => {}, chatEvent: () => {} };
@@ -124,18 +149,17 @@ const watchNodes = new Map();
 
 function ensureUI() {
   if (ui) return ui;
-  const brandRow = el('div', 'dbrand-row');
   const seimei = item(glyph(), brand(), { run: () => nav.thread(null) });
   const seimeiLbl = seimei.querySelector('.lbl');
-  const addThread = el('button', 'dhd-add sl');
-  addThread.type = 'button';
-  addThread.setAttribute('aria-label', 'Add project thread');
-  addThread.title = 'Add project thread';
-  addThread.append(svg(PLUS, 18));
-  addThread.addEventListener('click', () => pick(() => nav.newThread()));
-  brandRow.append(seimei, addThread);
 
   const threadNest = el('div', 'dthreads-nest');
+  const newThread = el('button', 'ditem sl dthread-new');
+  newThread.type = 'button';
+  const newBadge = el('span', 'tbadge-plus');
+  newBadge.append(svg(PLUS, 14));
+  newThread.append(newBadge, el('span', 'lbl', 'New project'));
+  newThread.addEventListener('click', () => pick(() => nav.newThread()));
+
   const darch = el('button', 'ditem sl darch-toggle');
   darch.type = 'button';
   const darchChev = svg(ICON.chev, 14);
@@ -163,7 +187,7 @@ function ensureUI() {
   const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
   foot.replaceChildren(usage, settings);
 
-  ui = { brandRow, seimei, seimeiLbl, threadNest, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
+  ui = { seimei, seimeiLbl, threadNest, newThread, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
   return ui;
 }
 
@@ -179,47 +203,71 @@ export function renderDrawer() {
   setOn(d.seimei, tab === 'chat' && !S.activeThread && !hasOpen);
   const mainCards = hooks.mainPendingCards?.() || 0;
   setBadge(d.seimei, mainCards > 0 ? mainCards : (S.unread || 0), mainCards > 0);
-  parts.push(d.brandRow);
+  parts.push(d.seimei);
 
-  // Per-project threads nested directly under the brand row (no separate Threads section).
+  // Per-project threads nested directly under the brand row with project badges, subtitles, and "+ New project".
   const nestedParts = [];
   const liveThreads = new Set();
   const openThreads = [...S.threads].filter((t) => !t.archived).sort((a, b) =>
     Number(!!b.pinned) - Number(!!a.pinned) || (b.updated || b.created || 0) - (a.updated || a.created || 0));
   for (const t of openThreads) {
     liveThreads.add(t.id);
+    const isWorking = !!(t.busy || t.state === 'running' || t.state === 'starting');
+    const hasCards = (t.pending_cards || 0) > 0;
+    const isActive = tab === 'chat' && S.activeThread === t.id && !hasOpen;
+    const hasUnread = (t.unread || 0) > 0 && !isActive;
+    const badgeMode = hasCards ? 'ask' : isWorking ? 'work' : 'idle';
+    const initial = threadInitial(t.name, t.project);
+    const badgeKey = `${badgeMode}:${initial}`;
+    const subText = hasCards ? 'Needs approval' : isWorking ? 'Working...' : threadSubtitle(t);
+    const ts = t.updated || t.created || 0;
+    const timeText = (!hasCards && !hasUnread && ts > 0) ? (isWorking ? short(ts) : when(ts)) : '';
+
     let rec = threadNodes.get(t.id);
     if (!rec) {
       const node = el('button', 'ditem sl dthread');
       node.type = 'button';
+      const badge = el('span', 'tbadge');
+      const body = el('span', 'tbody');
+      const top = el('span', 'ttop');
       const lbl = el('span', 'lbl', t.name);
-      const pinEl = svg(PIN, 12);
+      const pinEl = svg(PIN, 11);
       pinEl.classList.add('tpin');
-      pinEl.hidden = !t.pinned;
-      const dotEl = el('i', 'tdot');
-      dotEl.hidden = true;
-      node.append(lbl, pinEl, dotEl);
+      top.append(lbl, pinEl);
+      const sub = el('span', 'tsub', subText);
+      body.append(top, sub);
+      const timeEl = el('time', 'ttime');
+      node.append(badge, body, timeEl);
       node.addEventListener('click', () => pick(() => nav.thread(t.id)));
       node.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         const cur = S.threads.find((x) => x.id === t.id) || t;
         pick(() => threadRowMenu(cur));
       });
-      rec = { el: node, lbl, pinEl, dotEl };
+      rec = { el: node, badge, badgeKey: '', lbl, pinEl, sub, timeEl };
       threadNodes.set(t.id, rec);
+    }
+    if (rec.badgeKey !== badgeKey) {
+      rec.badgeKey = badgeKey;
+      if (badgeMode === 'ask') rec.badge.replaceChildren(svg(QUESTION, 16));
+      else if (badgeMode === 'work') rec.badge.replaceChildren(svg(ICON.spark, 16));
+      else rec.badge.textContent = initial;
     }
     if (rec.lbl.textContent !== t.name) rec.lbl.textContent = t.name;
     rec.pinEl.hidden = !t.pinned;
-    const isWorking = !!(t.busy || t.state === 'running');
-    const hasCards = (t.pending_cards || 0) > 0;
-    rec.dotEl.hidden = !isWorking || hasCards;
+    if (rec.sub.textContent !== subText) rec.sub.textContent = subText;
+    rec.timeEl.hidden = !timeText;
+    if (timeText && rec.timeEl.textContent !== timeText) rec.timeEl.textContent = timeText;
     rec.el.classList.toggle('working', isWorking);
     rec.el.classList.toggle('asking', hasCards);
-    setOn(rec.el, tab === 'chat' && S.activeThread === t.id && !hasOpen);
-    setBadge(rec.el, hasCards ? t.pending_cards : (t.unread || 0), hasCards);
+    rec.el.classList.toggle('unread', hasUnread);
+    setOn(rec.el, isActive);
+    setBadge(rec.el, hasCards ? t.pending_cards : (hasUnread ? t.unread : 0), hasCards);
     nestedParts.push(rec.el);
   }
   for (const k of [...threadNodes.keys()]) if (!liveThreads.has(k)) threadNodes.delete(k);
+
+  nestedParts.push(d.newThread);
 
   const liveArch = new Set();
   if (S.threadsArchived) {
@@ -234,7 +282,7 @@ export function renderDrawer() {
         liveArch.add(t.id);
         let rec = archThreadNodes.get(t.id);
         if (!rec) {
-          const node = el('button', 'ditem sl dthread dthread-arch');
+          const node = el('button', 'ditem sl dthread-arch');
           node.type = 'button';
           const lbl = el('span', 'lbl', t.name);
           node.append(lbl);
@@ -257,10 +305,8 @@ export function renderDrawer() {
   }
   for (const k of [...archThreadNodes.keys()]) if (!liveArch.has(k)) archThreadNodes.delete(k);
 
-  if (nestedParts.length) {
-    syncChildren(d.threadNest, nestedParts);
-    parts.push(d.threadNest);
-  }
+  syncChildren(d.threadNest, nestedParts);
+  parts.push(d.threadNest);
 
   setOn(d.search, tab === 'search' && !hasOpen);
   parts.push(d.hrs[0], d.search);
