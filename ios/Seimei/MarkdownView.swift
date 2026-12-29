@@ -64,7 +64,7 @@ private struct MarkdownBlockView: View {
             headingView(level: level, text: text)
         case .paragraph(let text):
             inlineText(text)
-                .font(.system(size: 16))
+                .font(.callout)
                 .foregroundStyle(t.text)
                 .lineSpacing(3)
                 .lineLimit(nil)
@@ -155,7 +155,7 @@ private struct MarkdownBlockView: View {
                         .fixedSize()
                         .frame(minWidth: ordered ? 20 : 12, alignment: .trailing)
                     inlineText(item)
-                        .font(.system(size: 16))
+                        .font(.callout)
                         .foregroundStyle(t.text)
                         .lineSpacing(3)
                         .lineLimit(nil)
@@ -381,11 +381,13 @@ struct NativeChartView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let title = spec.title, !title.isEmpty {
+            if spec.title?.isEmpty == false || spec.unit?.isEmpty == false {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(t.text)
+                    if let title = spec.title, !title.isEmpty {
+                        Text(title)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(t.text)
+                    }
                     Spacer()
                     if let unit = spec.unit, !unit.isEmpty {
                         Text(unit)
@@ -401,6 +403,8 @@ struct NativeChartView: View {
                     .foregroundStyle(t.text3)
             } else {
                 chartBody
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(chartAccessibilityDescription(spec))
             }
         }
         .padding(14)
@@ -819,21 +823,47 @@ private struct CalendarChartBody: View {
     let days: [ChartSpec.CalendarDay]
     @Environment(\.tokens) private var t
 
+    private static let cell: CGFloat = 11
+    private static let gap: CGFloat = 3
+    private static let labelWidth: CGFloat = 30
+    private static let weekdayLabels = ["Mon", "", "Wed", "", "Fri", "", ""]
+
     var body: some View {
-        let maxV = max(1, days.map(\.value).max() ?? 1)
-        let recent = Array(days.prefix(84).reversed())
-        let cols = Array(repeating: GridItem(.fixed(11), spacing: 3), count: 12)
+        let grid = calendarGrid(days: days)
         HorizontalScrollBox {
-            LazyVGrid(columns: cols, spacing: 3) {
-                ForEach(Array(recent.enumerated()), id: \.offset) { _, d in
-                    let alpha = d.value <= 0 ? 0.12 : (0.25 + 0.75 * min(1, d.value / maxV))
-                    RoundedRectangle(cornerRadius: 2.5)
-                        .fill(d.value <= 0 ? t.containerHigh : t.primary.opacity(alpha))
-                        .frame(width: 11, height: 11)
+            VStack(alignment: .leading, spacing: Self.gap) {
+                // Month names over the week columns, weekday names down the left.
+                HStack(spacing: Self.gap) {
+                    Color.clear.frame(width: Self.labelWidth - Self.gap)
+                    ForEach(Array(grid.monthLabels.enumerated()), id: \.offset) { _, label in
+                        Text(label)
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(t.text3)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(width: Self.cell, alignment: .leading)
+                    }
+                }
+                ForEach(0..<7, id: \.self) { row in
+                    HStack(spacing: Self.gap) {
+                        Text(Self.weekdayLabels[row])
+                            .font(.system(size: 9))
+                            .foregroundStyle(t.text3)
+                            .frame(width: Self.labelWidth - Self.gap, alignment: .leading)
+                        ForEach(Array(grid.weeks.enumerated()), id: \.offset) { _, week in
+                            calendarCell(week[row], grid: grid)
+                        }
+                    }
                 }
             }
             .padding(.vertical, 2)
         }
+    }
+
+    private func calendarCell(_ cell: CalendarGrid.CalendarCell?, grid: CalendarGrid) -> some View {
+        let strength = cell.map { grid.strength($0.value) } ?? 0
+        return RoundedRectangle(cornerRadius: 2.5)
+            .fill(strength > 0 ? t.primary.opacity(0.2 + 0.8 * strength) : t.containerHigh)
+            .frame(width: Self.cell, height: Self.cell)
     }
 }
 

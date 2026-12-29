@@ -130,7 +130,7 @@ struct PairView: View {
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(t.primary)
                         .padding(.horizontal, 8)
-                        .frame(minHeight: 34)
+                        .frame(minHeight: 44)
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -163,7 +163,7 @@ struct PairView: View {
                         .foregroundStyle(t.text3)
                     TextField("ABCD-EFGH", text: Binding(
                         get: { formattedCode },
-                        set: { rawCode = $0.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.uppercased() }
+                        set: { rawCode = String($0.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.uppercased().prefix(8)) }
                     ))
                     .font(.system(size: 22, weight: .medium, design: .monospaced))
                     .kerning(2.5)

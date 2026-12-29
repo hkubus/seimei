@@ -770,23 +770,15 @@ struct WorkerDetailView: View {
         .toolbar(.hidden, for: .navigationBar)
         .photosPicker(isPresented: $pickingPhotos, selection: $selectedPhotos, maxSelectionCount: 4, matching: .images)
         .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.data, .item]) { result in
-            guard case .success(let url) = result else { return }
-            let ok = url.startAccessingSecurityScopedResource()
-            defer { if ok { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? Data(contentsOf: url) {
-                attachedFiles.append((name: url.lastPathComponent, data: data))
-            }
+            importAttachmentFile(result, model: model, count: { attachedFiles.count }, append: { name, data in
+                attachedFiles.append((name: name, data: data))
+            })
         }
         .onChange(of: selectedPhotos) { _, picked in
-            guard !picked.isEmpty else { return }
-            Task {
-                for item in picked {
-                    if let data = try? await item.loadTransferable(type: Data.self) {
-                        attachedImages.append(data)
-                    }
-                }
-                selectedPhotos = []
-            }
+            importPickedPhotos(picked, model: model, count: { attachedImages.count }, append: { data in
+                attachedImages.append(data)
+            })
+            selectedPhotos = []
         }
         .sheet(isPresented: $showDetails) {
             if let w = worker {
@@ -874,7 +866,7 @@ struct WorkerDetailView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(t.onWarn)
                         .padding(.horizontal, 12)
-                        .frame(minHeight: 32)
+                        .frame(minHeight: 44)
                         .background(t.warn, in: Capsule())
                         .contentShape(Capsule())
                 }
@@ -918,6 +910,25 @@ private struct WorkerDetailsSheet: View {
         _selectedEffort = State(initialValue: worker.effort.isEmpty ? "high" : worker.effort)
     }
 
+    /// This worker's harness entry, derived like ThreadFormSheet does from the server's harness list.
+    private var harnessEntry: [String: Any]? {
+        let map = (model.harnessesJSON["list"] as? [String: Any]) ?? model.harnessesJSON
+        return map[worker.harness] as? [String: Any]
+    }
+
+    private var activeModels: [String] {
+        if let models = harnessEntry?["models"] as? [String], !models.isEmpty { return models }
+        return ["opus", "sonnet", "haiku"]
+    }
+
+    private var activeEfforts: [String] {
+        guard let entry = harnessEntry else { return ["low", "medium", "high", "xhigh", "max"] }
+        let supportsEffort = (entry["effort"] as? Bool) ?? (entry["supports_effort"] as? Bool) ?? true
+        guard supportsEffort else { return [] }
+        let raw = (entry["efforts"] as? [String]) ?? []
+        return raw.isEmpty ? ["low", "medium", "high", "xhigh", "max"] : raw
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -953,15 +964,20 @@ private struct WorkerDetailsSheet: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Model & effort").font(.caption.weight(.semibold)).foregroundStyle(t.text2)
                         HStack(spacing: 8) {
-                            ForEach(["opus", "sonnet", "haiku"], id: \.self) { m in
+                            ForEach(activeModels, id: \.self) { m in
                                 Button {
+                                    let previous = selectedModel
                                     selectedModel = m
-                                    Task { error = await model.workerTune(id: worker.id, model: m, effort: selectedEffort) }
+                                    Task {
+                                        let err = await model.workerTune(id: worker.id, model: m, effort: selectedEffort)
+                                        error = err
+                                        if err != nil && selectedModel == m { selectedModel = previous }
+                                    }
                                 } label: {
                                     Text(m)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(selectedModel == m ? t.onPrimary : t.text2)
-                                        .frame(maxWidth: .infinity).frame(height: 38)
+                                        .frame(maxWidth: .infinity).frame(height: 44)
                                         .background(selectedModel == m ? t.primary : t.containerHigh, in: Capsule())
                                         .contentShape(Capsule())
                                 }
@@ -969,15 +985,20 @@ private struct WorkerDetailsSheet: View {
                             }
                         }
                         HStack(spacing: 8) {
-                            ForEach(["low", "medium", "high"], id: \.self) { ef in
+                            ForEach(activeEfforts, id: \.self) { ef in
                                 Button {
+                                    let previous = selectedEffort
                                     selectedEffort = ef
-                                    Task { error = await model.workerTune(id: worker.id, model: selectedModel, effort: ef) }
+                                    Task {
+                                        let err = await model.workerTune(id: worker.id, model: selectedModel, effort: ef)
+                                        error = err
+                                        if err != nil && selectedEffort == ef { selectedEffort = previous }
+                                    }
                                 } label: {
                                     Text(ef)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(selectedEffort == ef ? t.onPrimary : t.text2)
-                                        .frame(maxWidth: .infinity).frame(height: 38)
+                                        .frame(maxWidth: .infinity).frame(height: 44)
                                         .background(selectedEffort == ef ? t.primary : t.containerHigh, in: Capsule())
                                         .contentShape(Capsule())
                                 }
@@ -1177,7 +1198,7 @@ struct SessionDetailView: View {
                         }
                     }
                     Spacer()
-                    ContextRingButton(percent: session?.contextPercent)
+                    ContextRingButton(percent: session?.contextPercent, interactive: false)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
@@ -1243,23 +1264,15 @@ struct SessionDetailView: View {
         .toolbar(.hidden, for: .navigationBar)
         .photosPicker(isPresented: $pickingPhotos, selection: $selectedPhotos, maxSelectionCount: 4, matching: .images)
         .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.data, .item]) { result in
-            guard case .success(let url) = result else { return }
-            let ok = url.startAccessingSecurityScopedResource()
-            defer { if ok { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? Data(contentsOf: url) {
-                attachedFiles.append((name: url.lastPathComponent, data: data))
-            }
+            importAttachmentFile(result, model: model, count: { attachedFiles.count }, append: { name, data in
+                attachedFiles.append((name: name, data: data))
+            })
         }
         .onChange(of: selectedPhotos) { _, picked in
-            guard !picked.isEmpty else { return }
-            Task {
-                for item in picked {
-                    if let data = try? await item.loadTransferable(type: Data.self) {
-                        attachedImages.append(data)
-                    }
-                }
-                selectedPhotos = []
-            }
+            importPickedPhotos(picked, model: model, count: { attachedImages.count }, append: { data in
+                attachedImages.append(data)
+            })
+            selectedPhotos = []
         }
         .fullScreenCover(isPresented: Binding(get: { lightboxFile != nil }, set: { if !$0 { lightboxFile = nil } })) {
             if let file = lightboxFile { ImageLightboxView(file: file, model: model) { lightboxFile = nil } }

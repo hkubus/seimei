@@ -328,6 +328,7 @@ final class Model {
     private(set) var threads: [ThreadInfo] = []
     private(set) var allThreads: [ThreadInfo]?
     private(set) var threadsArchived = 0
+    private(set) var threadsFailed = false
     private(set) var threadsDefaults: [String: Any] = [:]
     private(set) var recentCwds: [String] = []
     private(set) var projectSuggestions: [ProjectSuggestion] = []
@@ -338,6 +339,7 @@ final class Model {
     var tasks: [TaskItem] { taskBoard?.tasks ?? [] }
     private(set) var watches: [WatchRule] = []
     private(set) var gallery: [GalleryItem]?
+    private(set) var galleryFailed = false
     private(set) var secrets: [SecretEntry] = []
     private(set) var auditEntries: [AuditEntry] = []
     private(set) var usageJSON: [String: Any] = [:]
@@ -373,7 +375,7 @@ final class Model {
     @ObservationIgnored private var sendGraceTask: Task<Void, Never>?
     @ObservationIgnored private var sendGraceActive = false
     @ObservationIgnored private var awayGraceTask: Task<Void, Never>?
-    @ObservationIgnored private var seenTask: Task<Void, Never>?
+    @ObservationIgnored private var seenTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var sessionPollTask: Task<Void, Never>?
     @ObservationIgnored private var sessionRefreshTask: Task<Void, Never>?
@@ -2089,8 +2091,8 @@ final class Model {
         detailGen += 1
         sessionPollTask?.cancel()
         sessionPollTask = nil
-        seenTask?.cancel()
-        seenTask = nil
+        seenTasks[id]?.cancel()
+        seenTasks[id] = nil
         detailKind = nil
         detailId = nil
         detailItems = []
@@ -2229,10 +2231,7 @@ final class Model {
     ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !images.isEmpty || !files.isEmpty else { return }
-        if !online {
-            showToast("Offline: couldn't send")
-            return
-        }
+        // No offline early return: the pending bubble keeps the draft and fails into "Not sent. Tap to retry."
         let cid = UUID().uuidString
         let pending = PendingMessage(
             id: cid, text: trimmed, imageData: images,
@@ -2351,6 +2350,7 @@ final class Model {
     func refreshThreads(includeArchived: Bool = false) async {
         let path = includeArchived ? "api/threads?archived=1" : "api/threads"
         if let r = try? await api.get(path) {
+            threadsFailed = false
             if let list = (r["threads"] as? [[String: Any]]) ?? (r["list"] as? [[String: Any]]) {
                 let parsed = list.compactMap(ThreadInfo.init)
                 allThreads = parsed
@@ -2377,6 +2377,8 @@ final class Model {
                     )
                 }
             }
+        } else {
+            threadsFailed = true
         }
     }
 
@@ -2513,10 +2515,11 @@ final class Model {
         }
     }
 
+    /// One pending seen POST per thread: switching threads must not cancel another thread's mark.
     private func scheduleMarkThreadSeen(id: String, last: Int64) {
         guard last > 0 else { return }
-        seenTask?.cancel()
-        seenTask = Task { [weak self] in
+        seenTasks[id]?.cancel()
+        seenTasks[id] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 800_000_000)
             guard let self, !Task.isCancelled else { return }
             _ = try? await self.api.post("api/threads/\(Api.escape(id))/seen", ["last": last])
@@ -2882,7 +2885,7 @@ final class Model {
             do {
                 _ = try await api.post("api/approvals/\(Api.escape(aid))", body)
             } catch ApiError.status(409, _) {
-                // Already settled elsewhere.
+                showToast("Already answered or expired")
             } catch {
                 showToast("Couldn't send your answer")
             }
@@ -2897,7 +2900,7 @@ final class Model {
             _ = try await api.post("api/approvals/\(Api.escape(aid))/secret", ["value": value])
             return nil
         } catch ApiError.status(409, _) {
-            return nil
+            return "Already answered or expired"
         } catch ApiError.status(_, let said) {
             return said.isEmpty ? "Couldn't send the secret." : said
         } catch {
@@ -2967,17 +2970,26 @@ final class Model {
 
     func removeWatch(_ id: String) {
         Task {
-            _ = try? await api.post("api/watches/\(Api.escape(id))/remove")
-            await refreshWatches()
-            showToast("Watch removed")
+            do {
+                _ = try await api.post("api/watches/\(Api.escape(id))/remove")
+                await refreshWatches()
+                showToast("Watch removed")
+            } catch {
+                showToast("Couldn't remove the watch")
+            }
         }
     }
 
     func refreshGallery() async {
-        if let r = try? await api.get("api/gallery"), let list = r["items"] as? [[String: Any]] {
+        do {
+            let r = try await api.get("api/gallery")
+            let list = (r["items"] as? [[String: Any]]) ?? []
             gallery = list.compactMap(GalleryItem.init)
-        } else if gallery == nil {
-            gallery = []
+            galleryFailed = false
+        } catch {
+            // Keep the last good list; FilesView shows a failed state with Retry instead of "No files yet".
+            galleryFailed = true
+            if gallery == nil { gallery = [] }
         }
     }
 

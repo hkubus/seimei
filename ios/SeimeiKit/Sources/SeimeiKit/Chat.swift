@@ -230,6 +230,21 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
 /// Active states for a shikigami worker.
 public let activeWorkerStates: Set<String> = ["running", "starting", "asking"]
 
+public extension ChatItem {
+    /// An approval card still awaiting an answer, or a worker card asking for one.
+    /// These are the jump-to-attention targets, matching web's `.wcard.approval:not(.settled), .wcard.asking`.
+    var isUnsettledAttention: Bool {
+        switch self {
+        case .approval(_, _, _, _, _, _, _, let outcome, _, _, _, _, _, _, _, _):
+            return outcome == nil
+        case .worker(_, let event, _, _, _, _, _, _, _, _, _):
+            return event == "asking"
+        default:
+            return false
+        }
+    }
+}
+
 /// Parses context cap strings like "200k" or "1m" into a token count.
 public func parseContextCap(_ raw: String) -> Int64 {
     let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -2466,6 +2481,11 @@ public func whenText(_ t: Double) -> String {
 /// Uploads expire on the server after 30 days.
 public func expiredUpload(_ t: Double, now: Double = Date().timeIntervalSince1970) -> Bool {
     t > 0 && (now - t) > 30 * 86400.0
+}
+
+/// An approval card past its expiry; `expires` is a unix timestamp, 0 meaning no expiry.
+public func approvalExpired(expires: Double, now: Double = Date().timeIntervalSince1970) -> Bool {
+    expires > 0 && expires <= now
 }
 
 public func dayLabel(_ t: Double) -> String {

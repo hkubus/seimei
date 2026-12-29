@@ -183,6 +183,7 @@ struct SwarmDetailView: View {
                     .padding(.horizontal, 12)
                     .padding(.bottom, 12)
                 }
+                .defaultScrollAnchor(.bottom)
                 .onChange(of: s.board.count) { _, count in
                     if let last = s.board.last {
                         withAnimation(Motion.spring) { proxy.scrollTo(last.id, anchor: .bottom) }
@@ -200,15 +201,17 @@ struct SwarmDetailView: View {
                         .background(t.containerHigh, in: Capsule())
                         .lineLimit(1...4)
                         .onSubmit { send(s) }
+                    let canPost = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !sending
                     Button { send(s) } label: {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(t.onPrimary)
+                            .foregroundStyle(canPost ? t.onPrimary : t.text3)
                             .frame(width: 44, height: 44)
-                            .background(t.primary, in: Circle())
+                            .background(canPost ? t.primary : t.containerHigh.opacity(0.75), in: Circle())
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sending)
+                    .disabled(!canPost)
                     .accessibilityLabel("Post")
                 }
                 .padding(.horizontal, 12)

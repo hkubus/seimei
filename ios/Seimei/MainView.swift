@@ -240,7 +240,7 @@ struct MainView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(t.onPrimaryContainer.opacity(0.8))
-                    .frame(width: 28, height: 28)
+                    .frame(width: 44, height: 44)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -748,7 +748,7 @@ struct DrawerSheet: View {
                 Image(systemName: "plus")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(t.text3)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 44, height: 44)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -844,6 +844,24 @@ struct DrawerSheet: View {
                     .buttonStyle(.plain)
 
                     if archivedExpanded {
+                        if model.allThreads == nil, !model.threadsFailed {
+                            ProgressView()
+                                .tint(t.primary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                        } else if model.allThreads == nil {
+                            Button {
+                                Task { await model.refreshThreads(includeArchived: true) }
+                            } label: {
+                                Text("Couldn't load archived threads. Tap to retry")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(t.text3)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
                         let archived = (model.allThreads ?? []).filter(\.archived).sorted { $0.updated > $1.updated }
                         ForEach(archived) { th in
                             let isSelected = model.destination == .chat && model.activeThreadId == th.id && model.navPath.isEmpty

@@ -189,10 +189,31 @@ struct ChatView: View {
         )
     }
 
+    /// Newest unsettled approval/asking card above the visible rows, matching web's jumpToLatest.
+    /// Returns nil when no such card sits above the viewport, so the button falls back to the bottom.
+    private func attentionJumpKey() -> String? {
+        guard lane == "c" else { return nil }
+        let ordered = items
+        guard let minVisible = ordered.firstIndex(where: { visibility.visibleKeys.contains($0.id) }) else { return nil }
+        for idx in stride(from: ordered.count - 1, through: 0, by: -1) {
+            let item = ordered[idx]
+            guard item.isUnsettledAttention else { continue }
+            if idx < minVisible { return item.id }
+        }
+        return nil
+    }
+
     private func latestButton(proxy: ScrollViewProxy) -> some View {
         Button {
             model.gotoItemKey = nil
-            pinToBottom(proxy: proxy, animated: true, settle: true)
+            if let key = attentionJumpKey() {
+                pinTracker.unpin()
+                if isPinned { isPinned = false }
+                settleTask?.cancel()
+                model.jumpToItem(key)
+            } else {
+                pinToBottom(proxy: proxy, animated: true, settle: true)
+            }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "arrow.down")
@@ -257,6 +278,13 @@ struct ChatView: View {
     }
 
     private func jumpToOffscreenPing() {
+        if let key = attentionJumpKey() {
+            pinTracker.unpin()
+            if isPinned { isPinned = false }
+            settleTask?.cancel()
+            model.jumpToItem(key)
+            return
+        }
         var next = pingState
         guard let target = next.popTarget(orderedIds: items.map(\.id)) else { return }
         withAnimation(Motion.snappy) {
@@ -600,7 +628,7 @@ struct ChatView: View {
                         }
                         if !pending.text.isEmpty {
                             Text(pending.text)
-                                .font(.system(size: 16))
+                                .font(.callout)
                                 .foregroundStyle(pending.failed ? t.onErrorContainer : t.onPrimaryContainer)
                         }
                     }
@@ -660,24 +688,16 @@ struct ChatView: View {
     // MARK: - Attachment Handlers
 
     private func handlePhotoSelection(_ picked: [PhotosPickerItem]) {
-        guard !picked.isEmpty else { return }
-        Task {
-            for item in picked {
-                if let data = try? await item.loadTransferable(type: Data.self) {
-                    model.chatAttachedImages.append(data)
-                }
-            }
-            selectedPhotos = []
-        }
+        importPickedPhotos(picked, model: model, count: { model.chatAttachedImages.count }, append: { data in
+            model.chatAttachedImages.append(data)
+        })
+        selectedPhotos = []
     }
 
     private func handleFileImport(_ result: Result<URL, Error>) {
-        guard case .success(let url) = result else { return }
-        let ok = url.startAccessingSecurityScopedResource()
-        defer { if ok { url.stopAccessingSecurityScopedResource() } }
-        if let data = try? Data(contentsOf: url) {
-            model.chatAttachedFiles.append((name: url.lastPathComponent, data: data))
-        }
+        importAttachmentFile(result, model: model, count: { model.chatAttachedFiles.count }, append: { name, data in
+            model.chatAttachedFiles.append((name: name, data: data))
+        })
     }
 
     private func downloadFile(_ file: FileRef) {
@@ -689,6 +709,72 @@ struct ChatView: View {
                 model.showToast("Couldn't download \(file.name)")
             }
         }
+    }
+}
+
+// MARK: - Attachment Import
+
+/// Caps matching Android's Seimei.kt: 6 images, 10 files, 50 MiB each, checked before bytes load.
+let maxAttachedImages = 6
+let maxAttachedFiles = 10
+let maxAttachmentBytes = 50 * 1024 * 1024
+
+@MainActor
+func importPickedPhotos(
+    _ picked: [PhotosPickerItem], model: Model, count: @escaping () -> Int, append: @escaping (Data) -> Void
+) {
+    guard !picked.isEmpty else { return }
+    Task {
+        for item in picked {
+            guard count() < maxAttachedImages else {
+                model.showToast("At most \(maxAttachedImages) images per message")
+                break
+            }
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else { continue }
+                guard data.count <= maxAttachmentBytes else {
+                    model.showToast("That photo is larger than 50 MB")
+                    continue
+                }
+                append(data)
+            } catch {
+                model.showToast("Couldn't load that photo")
+            }
+        }
+    }
+}
+
+@MainActor
+func importAttachmentFile(
+    _ result: Result<URL, Error>, model: Model, count: () -> Int, append: @escaping (String, Data) -> Void
+) {
+    guard case .success(let url) = result else {
+        model.showToast("Couldn't import that file")
+        return
+    }
+    guard count() < maxAttachedFiles else {
+        model.showToast("At most \(maxAttachedFiles) files per message")
+        return
+    }
+    let ok = url.startAccessingSecurityScopedResource()
+    defer { if ok { url.stopAccessingSecurityScopedResource() } }
+    var size = 0
+    if let values = try? url.resourceValues(forKeys: [.fileSizeKey]) {
+        size = values.fileSize ?? 0
+    }
+    guard size <= maxAttachmentBytes else {
+        model.showToast("\(url.lastPathComponent) is larger than 50 MB")
+        return
+    }
+    do {
+        let data = try Data(contentsOf: url)
+        guard data.count <= maxAttachmentBytes else {
+            model.showToast("\(url.lastPathComponent) is larger than 50 MB")
+            return
+        }
+        append(url.lastPathComponent, data)
+    } catch {
+        model.showToast("Couldn't read \(url.lastPathComponent)")
     }
 }
 
@@ -1220,7 +1306,7 @@ private struct ChatComposerView: View {
 
             TextField(composerPlaceholder, text: $model.chatDraft, axis: .vertical)
                 .lineLimit(1...7)
-                .font(.system(size: 16))
+                .font(.callout)
                 .foregroundStyle(t.text)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -1325,7 +1411,9 @@ struct ChatRowView: View {
     @State private var showNoteField = false
     @State private var noteInput = ""
     @State private var secretInput = ""
+    @State private var secretRevealed = false
     @State private var secretError: String?
+    @State private var now = Date()
 
     private var userBubbleShape: UnevenRoundedRectangle {
         UnevenRoundedRectangle(
@@ -1355,11 +1443,12 @@ struct ChatRowView: View {
         switch item {
         case .day(_, let ts):
             dayRow(ts)
-        case .msg(_, let role, let text, let images, let ts, let files, let anchor, let replyId, let thread, let threadName, let sender, _, let voiced, let trace, let tag):
+        case .msg(let key, let role, let text, let images, let ts, let files, let anchor, let replyId, let thread, let threadName, let sender, _, let voiced, let trace, let tag):
             if role == "user" {
                 userMessageRow(
                     text: text, images: images, ts: ts, files: files, anchor: anchor,
-                    thread: thread, threadName: threadName, sender: sender, voiced: voiced, tag: tag
+                    thread: thread, threadName: threadName, sender: sender, voiced: voiced, tag: tag,
+                    reply: replyTarget(key: key, text: text)
                 )
             } else {
                 assistantMessageRow(
@@ -1401,9 +1490,16 @@ struct ChatRowView: View {
             .padding(.vertical, 6)
     }
 
+    /// Reply target for a row's own event id, so the context menu can quote any message.
+    private func replyTarget(key: String, text: String) -> ReplyTo? {
+        guard key.hasPrefix("e"), let eventId = Int64(key.dropFirst()) else { return nil }
+        return ReplyTo(id: eventId, text: text, lane: lane)
+    }
+
     private func userMessageRow(
         text: String, images: [String], ts: Double, files: [FileRef], anchor: SeimeiKit.Anchor?,
-        thread: String, threadName: String, sender: String, voiced: Bool, tag: MessageTag?
+        thread: String, threadName: String, sender: String, voiced: Bool, tag: MessageTag?,
+        reply: ReplyTo? = nil
     ) -> some View {
         VStack(alignment: .trailing, spacing: 4) {
             if !thread.isEmpty {
@@ -1477,7 +1573,7 @@ struct ChatRowView: View {
                                     .padding(.top, 3)
                             }
                             Text(text)
-                                .font(.system(size: 16))
+                                .font(.callout)
                                 .foregroundStyle(t.onPrimaryContainer)
                                 .textSelection(.enabled)
                         }
@@ -1488,6 +1584,20 @@ struct ChatRowView: View {
                 .background(t.primaryContainer, in: userBubbleShape)
                 .onTapGesture {
                     withAnimation(Motion.snappy) { showTimestamp.toggle() }
+                }
+                .contextMenu {
+                    if let reply {
+                        Button {
+                            withAnimation(Motion.snappy) { model.replyTo = reply }
+                        } label: {
+                            Label("Reply", systemImage: "arrowshape.turn.up.left")
+                        }
+                    }
+                    Button {
+                        UIPasteboard.general.string = text
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                    }
                 }
             }
 
@@ -2135,6 +2245,7 @@ struct ChatRowView: View {
     ) -> some View {
         let settled = outcome != nil
         let busy = model.decidingAids.contains(aid)
+        let expired = !settled && approvalExpired(expires: expires, now: now.timeIntervalSince1970)
         let actor = (who.isEmpty || who == "seimei") ? model.brand : who
         let isQuestion = action == "question"
 
@@ -2213,26 +2324,35 @@ struct ChatRowView: View {
                 }
             }
 
-            // Detail body: plan markdown, edit diff, or monospace detail
+            // Detail body: plan markdown, edit diff, or monospace detail, capped so the actions stay reachable.
             if !detail.isEmpty && secret == nil {
                 if action == "plan" {
-                    MarkdownView(text: detail)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(t.surfaceLow, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    detailScroll {
+                        MarkdownView(text: detail)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(t.surfaceLow, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
                 } else if action == "edit" {
-                    diffBox(detail)
+                    detailScroll { diffBox(detail) }
                 } else if isQuestion {
-                    Text(detail)
-                        .font(.system(size: 15))
-                        .foregroundStyle(t.text)
+                    detailScroll {
+                        Text(detail)
+                            .font(.system(size: 15))
+                            .foregroundStyle(t.text)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
                 } else {
-                    Text(detail)
-                        .font(.system(size: 13, design: .monospaced))
-                        .foregroundStyle(t.text2)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    detailScroll {
+                        Text(detail)
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(t.text2)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .textSelection(.enabled)
+                    }
                 }
             }
 
@@ -2243,9 +2363,9 @@ struct ChatRowView: View {
             if settled {
                 settledBadge(action: action, outcome: outcome ?? "", done: done, secret: secret, expires: expires)
             } else if let secret {
-                secretCardBody(aid: aid, secret: secret, busy: busy)
+                secretCardBody(aid: aid, secret: secret, busy: busy, expired: expired)
             } else {
-                approvalActions(aid: aid, action: action, isQuestion: isQuestion, options: options, busy: busy)
+                approvalActions(aid: aid, action: action, isQuestion: isQuestion, options: options, busy: busy, expired: expired)
             }
         }
         .padding(14)
@@ -2257,6 +2377,23 @@ struct ChatRowView: View {
         )
         .opacity(busy ? 0.65 : 1.0)
         .animation(Motion.snappy, value: settled)
+        .task {
+            // Tick once a second so an open card disables its actions the moment it expires.
+            guard !settled, expires > 0 else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                now = Date()
+            }
+        }
+    }
+
+    /// Approval detail in an internal scroll view capped at 220pt so Allow/Deny stay immediately reachable.
+    private func detailScroll<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        ScrollView {
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxHeight: 220)
     }
 
     private func diffBox(_ raw: String) -> some View {
@@ -2271,6 +2408,7 @@ struct ChatRowView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 6)
                         .background(isAdd ? t.okContainer.opacity(0.4) : (isDel ? t.errorContainer.opacity(0.4) : Color.clear))
+                        .textSelection(.enabled)
                 }
             }
             .padding(.vertical, 6)
@@ -2343,7 +2481,7 @@ struct ChatRowView: View {
     }
 
     @ViewBuilder
-    private func approvalActions(aid: String, action: String, isQuestion: Bool, options: [ApprovalOption], busy: Bool) -> some View {
+    private func approvalActions(aid: String, action: String, isQuestion: Bool, options: [ApprovalOption], busy: Bool, expired: Bool) -> some View {
         let extra = options.filter { $0.kind != "allow" && $0.kind != "once" && $0.kind != "deny" }
         let allowOpt = options.first { $0.kind == "allow" || $0.kind == "once" }
         let denyOpt = options.first { $0.kind == "deny" }
@@ -2384,13 +2522,14 @@ struct ChatRowView: View {
                         .contentShape(shape)
                     }
                     .buttonStyle(.plain)
-                    .disabled(busy || writingDenyNote)
+                    .disabled(busy || expired || writingDenyNote)
                 }
             }
         }
 
         if showNoteField {
-            TextField(isQuestion ? "Write an answer" : "Add a note", text: $noteInput)
+            TextField(isQuestion ? "Write an answer" : "Add a note", text: $noteInput, axis: .vertical)
+                .lineLimit(2...6)
                 .font(.system(size: 14))
                 .foregroundStyle(t.text)
                 .padding(.horizontal, 12)
@@ -2410,6 +2549,7 @@ struct ChatRowView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .disabled(expired)
             .accessibilityLabel(isQuestion ? "Write an answer" : "Add a note")
 
             let denyLabel: String = {
@@ -2430,10 +2570,10 @@ struct ChatRowView: View {
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .disabled(busy)
+            .disabled(busy || expired)
 
             if !isQuestion || showNoteField || !trimmedNote.isEmpty || allowOpt != nil {
-                let allowDisabled = busy || writingDenyNote || (isQuestion && allowOpt == nil && trimmedNote.isEmpty)
+                let allowDisabled = busy || expired || writingDenyNote || (isQuestion && allowOpt == nil && trimmedNote.isEmpty)
                 Button {
                     let chosenOption = isQuestion ? (allowOpt?.id ?? "other") : (allowOpt?.id ?? "once")
                     model.decideApproval(aid: aid, approve: true, option: chosenOption, note: trimmedNote)
@@ -2456,7 +2596,7 @@ struct ChatRowView: View {
     }
 
     @ViewBuilder
-    private func secretCardBody(aid: String, secret: SecretRequest, busy: Bool) -> some View {
+    private func secretCardBody(aid: String, secret: SecretRequest, busy: Bool, expired: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if !secret.label.isEmpty {
                 Text(secret.label)
@@ -2473,18 +2613,20 @@ struct ChatRowView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(t.warn)
             }
-            if secret.multiline {
-                TextEditor(text: $secretInput)
-                    .font(.system(size: 13, design: .monospaced))
-                    .frame(minHeight: 72)
-                    .scrollContentBackground(.hidden)
-                    .padding(8)
-                    .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            } else {
-                SecureField("Secret value", text: $secretInput)
-                    .font(.system(size: 14, design: .monospaced))
-                    .padding(10)
-                    .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            HStack(alignment: .top, spacing: 8) {
+                secretInputField(secret: secret)
+                    .frame(maxWidth: .infinity)
+                Button {
+                    secretRevealed.toggle()
+                } label: {
+                    Image(systemName: secretRevealed ? "eye.slash" : "eye")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(t.text2)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(secretRevealed ? "Hide secret value" : "Reveal secret value")
             }
             if let err = secretError {
                 Text(err).font(.caption).foregroundStyle(t.error)
@@ -2504,7 +2646,7 @@ struct ChatRowView: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(busy)
+                .disabled(busy || expired)
 
                 Button {
                     let val = secretInput
@@ -2527,8 +2669,47 @@ struct ChatRowView: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(busy || secretInput.isEmpty)
+                .disabled(busy || expired || secretInput.isEmpty)
             }
+        }
+    }
+
+    /// Masked by default with a reveal toggle on both paths; a multiline secret shows bullets until revealed.
+    @ViewBuilder
+    private func secretInputField(secret: SecretRequest) -> some View {
+        if secret.multiline {
+            if secretRevealed {
+                TextEditor(text: $secretInput)
+                    .font(.system(size: 13, design: .monospaced))
+                    .frame(minHeight: 72)
+                    .scrollContentBackground(.hidden)
+                    .padding(8)
+                    .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else {
+                Button {
+                    secretRevealed = true
+                } label: {
+                    Text(String(repeating: "\u{2022}", count: max(8, secretInput.count)))
+                        .font(.system(size: 13, design: .monospaced))
+                        .foregroundStyle(t.text3)
+                        .frame(maxWidth: .infinity, minHeight: 72, alignment: .topLeading)
+                        .padding(8)
+                        .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Secret value hidden. Activate to reveal and edit.")
+            }
+        } else if secretRevealed {
+            TextField("Secret value", text: $secretInput)
+                .font(.system(size: 14, design: .monospaced))
+                .padding(10)
+                .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        } else {
+            SecureField("Secret value", text: $secretInput)
+                .font(.system(size: 14, design: .monospaced))
+                .padding(10)
+                .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
     }
 }
@@ -2554,7 +2735,7 @@ private struct ApprovalExpiryView: View {
     }
 
     private static func format(remaining: Int) -> String {
-        if remaining <= 0 { return "Expiring\u{2026}" }
+        if remaining <= 0 { return "Expired" }
         if remaining < 60 { return "\(remaining)s left" }
         if remaining < 3600 {
             return String(format: "%d:%02d left", remaining / 60, remaining % 60)

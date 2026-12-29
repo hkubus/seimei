@@ -609,6 +609,13 @@ struct TasksView: View {
                 .background(t.containerHigh, in: Capsule())
                 .padding(.vertical, 8)
 
+                if hits.isEmpty {
+                    Text(q.isEmpty ? "Nothing done yet" : "No matches")
+                        .font(.system(size: 14))
+                        .foregroundStyle(t.text3)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 32)
+                }
                 ForEach(Array(hits.enumerated()), id: \.element.id) { idx, item in
                     taskCard(
                         item, kind: "done",
@@ -875,7 +882,26 @@ struct FilesView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
-                if let items = model.gallery, items.isEmpty {
+                if model.galleryFailed && (model.gallery?.isEmpty ?? true) {
+                    VStack(spacing: 6) {
+                        Text("Couldn't load files")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(t.text)
+                        Button {
+                            Task { await model.refreshGallery() }
+                        } label: {
+                            Text("Retry")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(t.primary)
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 44)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 80)
+                } else if let items = model.gallery, items.isEmpty {
                     VStack(spacing: 6) {
                         Text("No files yet")
                             .font(.system(size: 16, weight: .medium))
@@ -1088,6 +1114,7 @@ private struct WatchActionsSheet: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
     @Environment(\.dismiss) private var dismiss
+    @State private var confirmRemove = false
 
     var body: some View {
         NavigationStack {
@@ -1116,8 +1143,7 @@ private struct WatchActionsSheet: View {
                 }
 
                 actionRow("trash", "Remove", "\(model.brand) hears that you removed it", destructive: true) {
-                    dismiss()
-                    model.removeWatch(rule.id)
+                    confirmRemove = true
                 }
 
                 Spacer()
@@ -1131,6 +1157,15 @@ private struct WatchActionsSheet: View {
             }
         }
         .presentationDetents([.medium])
+        .alert("Remove this watch?", isPresented: $confirmRemove) {
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) {
+                dismiss()
+                model.removeWatch(rule.id)
+            }
+        } message: {
+            Text("\(model.brand) stops hearing this hook. The rule leaves the list.")
+        }
     }
 
     private func copyValue(_ value: String, sensitive: Bool) {
@@ -2021,7 +2056,7 @@ private struct SecretsSheet: View {
                                             .font(.system(size: 14, weight: .medium))
                                             .foregroundStyle(t.primary)
                                             .padding(.horizontal, 8)
-                                            .frame(minHeight: 36)
+                                            .frame(minHeight: 44)
                                             .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)

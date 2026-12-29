@@ -45,6 +45,7 @@ struct ArchivedSectionRow: View {
 /// Circular context usage ring button for detail page headers.
 struct ContextRingButton: View {
     let percent: Int?
+    var interactive: Bool = true
     @Environment(\.tokens) private var t
 
     var body: some View {
@@ -68,7 +69,7 @@ struct ContextRingButton: View {
             }
         }
         .frame(width: 40, height: 40)
-        .glassSurface(in: Circle(), tint: t.container, interactive: true)
+        .glassSurface(in: Circle(), tint: t.container, interactive: interactive)
         .contentShape(Circle())
     }
 }
@@ -163,7 +164,7 @@ struct DetailComposer: View {
 
                 TextField(placeholder, text: $draft, axis: .vertical)
                     .lineLimit(1...6)
-                    .font(.system(size: 16))
+                    .font(.callout)
                     .foregroundStyle(t.text)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
@@ -666,7 +667,7 @@ struct ThreadFormSheet: View {
             }
             .foregroundStyle(sel ? t.onPrimaryContainer : t.text2)
             .padding(.horizontal, 12)
-            .frame(height: 32)
+            .frame(minHeight: 44)
             .background(sel ? t.primaryContainer : t.containerHigh, in: shape)
             .overlay {
                 if !sel {
