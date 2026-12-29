@@ -57,7 +57,7 @@ def seed():
         "model": "gemini-4-neon-low", "input_tokens": 3000, "cache_read_tokens": 40000 + i * 2000, "output_tokens": 1200}) + "\n" for i in range(6)))
     # Workers
     recs = []
-    def worker(name, st, cwd=f"{HOME}/src/seimei", model="opus", summary="", question=None, age=600, tokens=None, evs=(), wid=None):
+    def worker(name, st, cwd=f"{HOME}/src/seimei", model="opus", summary="", question=None, age=600, tokens=None, evs=(), wid=None, owner_thread=None):
         wid = wid or uuid.uuid4().hex[:8]
         sid = str(uuid.uuid4())
         r = {"id": wid, "name": name, "task": f"Task for {name}: do the thing carefully and report back.\nSecond line of task.",
@@ -65,6 +65,8 @@ def seed():
              "state": st, "created": now - age - 300, "updated": now - age, "summary": summary, "started": bool(tokens)}
         if question:
             r["question"] = question
+        if owner_thread:
+            r["owner_thread"] = owner_thread
         recs.append(r)
         if tokens:
             proj = FAKE / "projects" / cwd.replace("/", "-").replace(".", "-")
@@ -104,6 +106,9 @@ def seed():
     worker("kv-gate-run", "done", cwd=f"{HOME}/src/yah", summary="Report: long-context gate passed; GPU free after 3 min", age=3 * 86400)
     worker("old-render", "failed", cwd=f"{HOME}/wallpaper/shards", summary="Blender crashed at frame 9", age=20 * 3600)
     worker("runner", "done", summary="(will be set running live)", tokens=200000, age=30)
+    # Thread-owned workers under the "seimei" project thread to exercise collapsible Agents grouping.
+    worker("seimei-sync", "done", cwd=f"{HOME}/src/seimei", model="sonnet",
+           summary="Synced event cursor handling across web and mobile clients.", tokens=90000, age=180, owner_thread="p_seimei")
     (state / "workers.json").write_text(json.dumps(recs))
     # Chat history
     ev = []
@@ -139,7 +144,7 @@ def seed():
     asked = len(ev)
     add({"type": "worker", "worker": recs[2]["id"], "name": recs[2]["name"], "event": "asking", "text": recs[2]["question"]}, 60)
     add({"type": "assistant", "text": "It is waiting on you: pick q1 or q2 on the card above.", "lane": "c", "re": asked}, 50)
-    # Side threads: one about a chat message, sent back to the chat; pictures and a file for the Files page; an offer.
+    # Pictures and a file for the Files page.
     files = state / "files"
     files.mkdir()
     pics = []
@@ -149,12 +154,8 @@ def seed():
         pics.append(name)
     add({"type": "user", "text": "also repasting the workstation tonight, the apu hits 95 under load"}, 40)
     add({"type": "assistant", "text": "good timing. that heatsink ships with a kryosheet on the apu, so if it's intact you can reuse it."}, 38)
-    kryo = ev[-1]
     add({"type": "image", "file": pics[0], "w": 1200, "h": 800, "caption": "the apu after the repaste", "from": "app-tester", "worker": recs[0]["id"]}, 36)
     add({"type": "file", "file": "qa-report", "name": "qa-report.md", "size": 4100, "kind": "text", "from": "app-tester", "worker": recs[0]["id"]}, 35)
-    add({"type": "user", "text": "kryosheet: no official pressure spec, it wants firm even contact. reuse it if flat and untorn.",
-         "thread": "t1kryo", "thread_name": "kryosheet pressure", "quote": kryo["text"], "quote_id": kryo["id"], "images": [pics[1]]}, 30)
-    add({"type": "assistant", "text": "got it, the sheet stays. if the apu still hits 95 after, i'll look at the fan curve."}, 28)
     # #224: seimei on its own over the user's sessions, with nothing for the user: the trajectory only, no fold line in the chat.
     quiet = {"lane": "t", "turn": len(ev) + 1, "why": 'session "q-7b" finished a turn'}
     add({"type": "tool", "tool_id": "x3", "name": "mcp__seimei__session_peek", "summary": "q-7b", **quiet}, 25)
@@ -162,7 +163,6 @@ def seed():
     add({"type": "assistant", "text": "q-7b finished a turn; the user's own session, nothing to pass on.", **quiet}, 23)
     add({"type": "user", "text": "also which usb-c dac should i get for the pixel?"}, 20)
     add({"type": "assistant", "text": "quick take: the moondrop dawn pro or the fiio ka17 are the usual picks for sensitive iems."}, 18)
-    add({"type": "offer", "re": ev[-1]["id"], "lane": "c"}, 17)
     # #216: an answered question and an allowed card, with the trajectory note the allowed action left right after it.
     add({"type": "approval", "aid": "qa-q1", "who": "seimei", "action": "question", "target": "ask you", "tool": "AskUserQuestion",
          "detail": "Which one should I order?", "sub": "DAC", "expires": time.time() + 600,
@@ -176,35 +176,31 @@ def seed():
     (state / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in ev))
     (state / "threads").mkdir()
     threads = []
-    def thread(tid, name, rows, age, seen, sent=0, quote=None, model="opus"):
-        r = {"id": tid, "name": name, "task": rows[0]["text"], "cwd": HOME, "model": model, "effort": None, "context_cap": "200k",
-             "subagents": "", "session_id": str(uuid.uuid4()), "state": "idle", "created": now - age - 600, "updated": now - age,
-             "summary": [e["text"] for e in rows if e["type"] == "assistant"][-1].split("\n")[0], "started": True,
-             "thread": {"quote": quote, "by": "", "named": True, "seen": seen, "sent": sent, "shikigami": None, "seimei_asked": False}}
+    def project_thread(tid, name, project, cwd, rows, age, seen, model="opus", pinned=False, archived=False):
+        r = {"id": tid, "name": name, "project": project, "cwd": cwd, "harness": "claude", "model": model,
+             "effort": "high", "mode": "default", "pinned": pinned, "archived": archived,
+             "created": now - age - 600, "updated": now - age, "seen": seen,
+             "summary": [e["text"] for e in rows if e["type"] == "assistant"][-1].split("\n")[0]}
         threads.append(r)
         log = state / "threads" / f"{tid}.jsonl"
         log.write_text("".join(json.dumps({**e, "id": i + 1, "t": now - age - 600 + i * 30}) + "\n" for i, e in enumerate(rows)))
-    answer = ("thermal grizzly doesn't publish a number. what reviews and repair folks agree on:\n\n"
-              "- it wants **firm, even** pressure. it's a graphene sheet, not a paste, so it can't fill gaps\n"
-              "- low pressure mounts are the weak case: thin office laptops, some macbooks\n\n"
-              "a spring-loaded four-screw cooler is the kind of mount it's made for.")
-    thread("t1kryo", "kryosheet pressure", [
-        {"type": "user", "text": "how much pressure does a kryosheet need?", "quote": kryo["text"], "quote_id": kryo["id"]},
-        {"type": "tool", "tool_id": "w1", "name": "WebSearch", "summary": "kryosheet mounting pressure"},
-        {"type": "tool_result", "tool_id": "w1", "error": False, "text": "ok"},
-        {"type": "assistant", "text": answer},
-        {"type": "user", "text": "so reuse it or swap for paste?"},
-        {"type": "assistant", "text": "reuse it if it's flat and not torn. tighten the screws in a cross pattern, a bit at a time."},
-        {"type": "system", "text": "Sent to seimei"}], 120, seen=4, sent=1, quote={"id": kryo["id"], "text": kryo["text"]})
-    thread("t2dac", "fiio ka17 vs moondrop dawn pro", [
-        {"type": "user", "text": "fiio ka17 or moondrop dawn pro for sensitive iems?"},
-        {"type": "assistant", "text": "the dawn pro has the lower noise floor; the ka17 has more power and a desktop mode."}], 60, seen=0, model="sonnet")
-    thread("t3gpu", "used 7900 xtx, fair price?", [
-        {"type": "user", "text": "used 7900 xtx, what's a fair price?"},
-        {"type": "assistant", "text": "around 520 to 600 on the local market, check the hotspot temps before you buy."}], 5 * 3600, seen=2)
-    thread("t4old", "split keyboard switches", [
-        {"type": "user", "text": "which switches for a split keyboard?"},
-        {"type": "assistant", "text": "light linears, 35 to 45 g, if you type a lot."}], 3 * 86400, seen=2)
+        tdir = state / "threads" / tid
+        tdir.mkdir(exist_ok=True)
+        (tdir / "notes.md").write_text(f"# {project} notes\n\n- Working directory: `{cwd}`\n")
+    project_thread("p_seimei", "seimei", "seimei", f"{HOME}/src/seimei", [
+        {"type": "user", "text": "check where task #55 stands and make sure client cursors stay isolated"},
+        {"type": "tool", "tool_id": "pt1", "name": "Read", "summary": "crates/core/src/threads.rs"},
+        {"type": "tool_result", "tool_id": "pt1", "error": False, "text": "ok"},
+        {"type": "assistant", "text": "Task #55 is running on `seimei`, and `seimei-sync` finished checking the client cursor cache across web and mobile.\n\nNext up: verify the Tasks lane project filter and archived thread restore flow."}], 90, seen=4, model="opus", pinned=True)
+    project_thread("p_desktop", "desktop", "desktop", f"{HOME}/src/desktop", [
+        {"type": "user", "text": "prep the ASR internal-mic A/B checklist"},
+        {"type": "assistant", "text": "Checklist is ready in `notes.md`: compare input gain, AEC3 echo suppression, and VAD tail latency on both profiles."}], 60, seen=0, model="sonnet")
+    project_thread("p_discord", "discord tiled", "discord tiled", f"{HOME}/src/discord-tiled", [
+        {"type": "user", "text": "audit which icons are still missing for t4"},
+        {"type": "assistant", "text": "Three toolbar icons left for `t4`: pin, compact, and thread settings. Layout spacing matches the rest of the sheet."}], 1800, seen=2, model="opus")
+    project_thread("p_yah", "yah cleanup", "yah cleanup", f"{HOME}/src/yah", [
+        {"type": "user", "text": "park yah cleanup until after this release"},
+        {"type": "assistant", "text": "Parked and noted in `notes.md`."}], 3 * 86400, seen=2, model="sonnet", archived=True)
     (state / "threads.json").write_text(json.dumps(threads))
     # Watch rules: two timers, a command that still runs, a ping.
     with open(QA / "server.log", "a") as out:

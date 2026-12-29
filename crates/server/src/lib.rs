@@ -36,6 +36,7 @@ use seimei_core::secrets::{Refused, Secrets};
 use seimei_core::sessions::{self, Live, SessionSource, Watcher};
 use seimei_core::tasks::{self, Board};
 use seimei_core::terminal;
+use seimei_core::threads::{self as threads_mod, ThreadDefaults, ThreadManager};
 use seimei_core::tools::Tools;
 use seimei_core::transcripts::brief;
 use seimei_core::uploads::Uploads;
@@ -143,6 +144,8 @@ pub struct App {
     pub artifacts: Arc<Artifacts>,
     pub push: Arc<Push>,
     pub pool: Arc<Pool>,
+    /// Persistent per-project threads.
+    pub threads: Arc<ThreadManager>,
     /// The user's own sessions, for the page and the dispatcher.
     pub watcher: Arc<Watcher>,
     /// Hand off and Take over: sessions moving between the user and the shikigami.
@@ -226,12 +229,7 @@ impl App {
             plugins,
         };
         let pool = Pool::new(state, &shikigami, &disp.about, parts)?;
-        if disp.harness.starts_with("acp:") {
-            let _ = pool.thread_harness.set(disp.harness.clone());
-        }
-        if let Some(m) = &disp.explicit_model {
-            let _ = pool.thread_model.set(m.clone());
-        }
+        let _ = pool.main_harness.set(disp.harness.clone());
         let (files, uploads, artifacts) = (pool.files.clone(), pool.uploads.clone(), pool.artifacts.clone());
         let p = pool.clone();
         let _ = audit.tell.set(Box::new(move |w, line, urgent, key| p.tell(w, line, urgent, key)));
@@ -275,7 +273,6 @@ impl App {
             cost: cost.clone(),
             push: push.clone(),
             ask: disp.on_acp(),
-            offer: Default::default(),
         });
         // A harness that cannot serve the dispatcher's tools in-process reaches them through the plugin socket.
         let weak = Arc::downgrade(&tools);
@@ -283,10 +280,28 @@ impl App {
             let tools = weak.upgrade();
             Box::pin(async move { tools?.handle(msg).await })
         }));
+        let weak_for = Arc::downgrade(&tools);
+        let _ = pool.plugins.seimei_for.set(Box::new(move |msg, worker_id| {
+            let tools = weak_for.upgrade();
+            Box::pin(async move { tools?.handle_for(msg, worker_id).await })
+        }));
         let reader = tools.clone();
         let about = disp.about.clone();
+        let thread_defaults = ThreadDefaults::from_dispatcher(&disp);
         let dispatcher =
-            Dispatcher::new(disp, events.clone(), state, usage.clone(), approvals.clone(), audit.clone(), tools);
+            Dispatcher::new(disp, events.clone(), state, usage.clone(), approvals.clone(), audit.clone(), tools.clone());
+        let threads = ThreadManager::open(threads_mod::Parts {
+            state: state.to_path_buf(),
+            main_events: events.clone(),
+            defaults: thread_defaults,
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit: audit.clone(),
+            tools,
+            push: push.clone(),
+            board: board.clone(),
+            pool: pool.clone(),
+        })?;
         let voice = voice.on.then(|| {
             let p = pool.clone();
             seimei_core::voice::Voice::new(
@@ -305,6 +320,20 @@ impl App {
         let _ = pool.dispatcher.set(dispatcher.clone());
         let d = dispatcher.clone();
         let _ = watches.wake.set(Box::new(move |line| d.wake(line)));
+        let (d_wf, tm_wf) = (dispatcher.clone(), threads.clone());
+        let _ = watches.wake_for.set(Box::new(move |owner, line| {
+            if let Some(tid) = owner
+                && let Some(t) = tm_wf.get(tid)
+            {
+                t.dispatcher.wake(line);
+                return;
+            }
+            d_wf.wake(line);
+        }));
+        let p_tf = pool.clone();
+        let _ = watches.tell_for.set(Box::new(move |owner, line| p_tf.notify_for(owner, line, false, None)));
+        let tm_tn = threads.clone();
+        let _ = watches.thread_name.set(Box::new(move |id| tm_tn.name_of(id)));
         let _ = pool.watches.set(watches.clone());
         let _ = pool.push.set(push.clone());
         let watcher = Arc::new(Watcher::new(events.clone(), pool.clone()));
@@ -328,6 +357,7 @@ impl App {
             artifacts,
             push,
             pool,
+            threads,
             watcher,
             adopter,
             watches,
@@ -374,7 +404,7 @@ impl App {
     }
 
     /// Pictures carry their size, so lazy images keep their space before they load.
-    fn sized<'a>(&self, ev: &'a Value) -> Cow<'a, Value> {
+    pub(crate) fn sized<'a>(&self, ev: &'a Value) -> Cow<'a, Value> {
         let mut ev = Cow::Borrowed(ev);
         if ev["type"] == "image"
             && ev.get("w").is_none()
@@ -397,6 +427,11 @@ impl App {
     /// Metrics for every shikigami (or one), newest first. Blocking: it prices transcripts.
     fn metrics(&self, only: Option<&str>) -> Vec<Value> {
         self.pool.metrics(&self.cost, &self.worker_events, only)
+    }
+
+    /// Metrics for one project thread. Blocking: it prices transcripts.
+    pub(crate) fn thread_metrics(&self, id: &str) -> Option<Value> {
+        self.threads.metrics(&self.cost, id)
     }
 }
 
@@ -692,17 +727,18 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/workers/{id}/archive", post(worker_archive))
         .route("/api/workers/{id}/laptop", post(worker_laptop))
         .route("/api/workers/{id}/release", post(worker_release))
-        .route("/api/threads", get(threads::list).post(threads::start))
-        .route("/api/threads/{id}", get(threads::history))
+        .route("/api/threads", get(threads::list).post(threads::create))
+        .route("/api/threads/{id}", get(threads::history).patch(threads::update).delete(threads::delete))
         .route("/api/threads/{id}/send", post(threads::send))
         .route("/api/threads/{id}/stop", post(threads::stop))
-        .route("/api/threads/{id}/summary", post(threads::summary))
-        .route("/api/threads/{id}/post", post(threads::post))
         .route("/api/threads/{id}/seen", post(threads::seen))
         .route("/api/threads/{id}/tune", post(threads::tune))
+        .route("/api/threads/{id}/mode", post(threads::mode))
+        .route("/api/threads/{id}/compact", post(threads::compact))
+        .route("/api/threads/{id}/new", post(threads::rollover))
+        .route("/api/threads/{id}/metrics", get(threads::metrics))
         .route("/api/threads/{id}/rename", post(threads::rename))
         .route("/api/threads/{id}/archive", post(threads::archive))
-        .route("/api/threads/{id}/shikigami", post(threads::shikigami))
         .route("/api/watches", get(threads::watches))
         .route("/api/watches/{id}/remove", post(threads::watch_remove))
         .route("/api/gallery", get(threads::gallery))
@@ -853,7 +889,14 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         return text(StatusCode::UNAUTHORIZED, "Sign in required.");
     }
     let wants_gzip = accepts_gzip(req.headers());
-    let mutating = matches!(method, Method::POST | Method::PUT);
+    if method == Method::DELETE {
+        let app_call = app.auth.is_some() && Auth::bearer_str(req.headers()).is_some();
+        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
+        if !app_call && !app.origins.contains(origin) {
+            return text(StatusCode::FORBIDDEN, "forbidden");
+        }
+    }
+    let mutating = matches!(method, Method::POST | Method::PUT | Method::PATCH);
     let path_owned = if mutating { Some(path_str.to_string()) } else { None };
     let mut req = req;
     if mutating {
@@ -888,7 +931,7 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
                 HOOK_BODY
             } else if public && !mcp {
                 PUBLIC_BODY
-            } else if path == "/api/send" {
+            } else if path == "/api/send" || (path.starts_with("/api/threads/") && path.ends_with("/send")) {
                 SEND_BODY
             } else if path == "/api/asr" {
                 asr::ASR_BODY
@@ -1298,7 +1341,8 @@ async fn task_tick(State(app): Shared, UrlPath(tid): UrlPath<String>, bytes: Byt
         Ok(t) => {
             let did = if done { "ticked off" } else { "reopened" };
             let line = format!("the user {did} their task {} {} ({}) on the board", t.id, t.title, t.project);
-            app.dispatcher.note(&line, Some(&format!("tick:{}", t.id)));
+            let owner = app.threads.find_by_project(&t.project).map(|th| th.id.clone());
+            app.pool.notify_for(owner.as_deref(), &line, false, Some(&format!("tick:{}", t.id)));
             ok(json!({"ok": true, "task": t}))
         }
         Err(tasks::Error::NotFound(_)) => text(StatusCode::NOT_FOUND, "no such task"),
@@ -1366,7 +1410,7 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     buf.extend_from_slice(b",\"workers\":");
     let _ = serde_json::to_writer(&mut buf, &app.pool.listing()["list"]);
     buf.extend_from_slice(b",\"threads\":");
-    let _ = serde_json::to_writer(&mut buf, &app.pool.thread_listing());
+    let _ = serde_json::to_writer(&mut buf, &app.threads.listing());
     buf.extend_from_slice(b",\"name\":");
     let _ = serde_json::to_writer(&mut buf, &app.brand);
     buf.extend_from_slice(b",\"harnesses\":");
@@ -1392,12 +1436,12 @@ async fn search(State(app): Shared, Query(q): Query<HashMap<String, String>>) ->
     let query = q.get("q").cloned().unwrap_or_default();
     Ok(blocking_json(move || {
         use seimei_core::search::{LogSource, search_logs};
-        let threads = app.pool.threads();
+        let threads = app.threads.list();
         let workers = app.pool.all();
         let mut sources = Vec::with_capacity(1 + threads.len() + workers.len());
         sources.push(LogSource { kind: "chat", id: String::new(), name: String::new(), log: &app.events });
-        for w in &threads {
-            sources.push(LogSource { kind: "thread", id: w.id.clone(), name: w.name(), log: &w.log });
+        for t in &threads {
+            sources.push(LogSource { kind: "thread", id: t.id.clone(), name: t.name(), log: &t.log });
         }
         for w in &workers {
             sources.push(LogSource { kind: "worker", id: w.id.clone(), name: w.name(), log: &w.log });
@@ -1539,7 +1583,7 @@ async fn stream_events(
     let snaps = [
         app.dispatcher.state(),
         app.pool.listing(),
-        app.pool.thread_listing(),
+        app.threads.listing(),
         app.usage.snapshot(),
         app.watcher.snapshot(),
     ];
@@ -1711,10 +1755,10 @@ async fn push_ws(
     })
 }
 
-/// The app tells which view it shows (chat, another tab, an agent's page): replies skip only the chat.
+/// The app tells which view it shows (chat, thread:<id>, another tab, an agent's page): replies skip only the matching view.
 async fn presence(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
     let b = body(&bytes)?;
-    let view = seimei_core::util::chars(&as_text(&b["view"]), 20);
+    let view = seimei_core::util::chars(&as_text(&b["view"]), 40);
     let dev = app.auth.as_ref().and_then(|a| a.device_of(&headers).or_else(|| a.browser_of(&headers)));
     if !view.is_empty() {
         app.push.shows(dev.as_deref(), &view);
@@ -2027,7 +2071,28 @@ async fn workers_all(State(app): Shared) -> Response {
 /// Events a worker's page loads at most at once.
 const PAGE: usize = 400;
 
-/// Loads up to `PAGE` events from a worker or thread log, incrementally after `after` when still in range.
+/// Loads up to `limit` events from an EventLog, before `before` or incrementally after `after` when still in range.
+pub(crate) async fn event_log_page(
+    log: Arc<EventLog>,
+    before: Option<i64>,
+    after: Option<i64>,
+    limit: usize,
+) -> (Vec<Event>, bool) {
+    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match (before, after) {
+        (Some(b), _) => (log.before(Some(b), limit), false),
+        (None, Some(a)) if a <= log.last_id() => (log.after(a), false),
+        _ => (log.before(None, limit), true),
+    })
+    .await
+    .unwrap_or_else(|_| (vec![], true));
+    if before.is_none() && events.len() > limit {
+        events.drain(..events.len() - limit);
+        reset = true;
+    }
+    (events, reset)
+}
+
+/// Loads up to `PAGE` events from a worker log, incrementally after `after` when still in range.
 pub(crate) async fn log_page(w: Arc<workers::Worker>, after: Option<i64>) -> (Vec<Event>, bool) {
     tokio::task::spawn_blocking(move || match after {
         Some(a) if a > 0 => {
@@ -2068,37 +2133,15 @@ async fn worker_history(
 }
 
 /// Photos and attached files per message.
-const MAX_IMAGES: usize = 6;
-const MAX_FILES: usize = 10;
+pub(crate) const MAX_IMAGES: usize = 6;
+pub(crate) const MAX_FILES: usize = 10;
 
-async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
-    let mut b = body(&bytes)?;
-    drop(bytes);
-    let said = as_text(&b["text"]).trim().to_string();
-    let take_list = |b: &mut Value, k: &str| match b[k].take() {
-        Value::Null => Some(vec![]),
-        Value::Array(a) => Some(a),
-        _ => None,
-    };
-    let (Some(mut images), Some(attached)) = (take_list(&mut b, "images"), take_list(&mut b, "files")) else {
-        return Err(text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files")));
-    };
-    if (said.is_empty() && images.is_empty() && attached.is_empty())
-        || images.len() > MAX_IMAGES
-        || attached.len() > MAX_FILES
-    {
-        return Err(text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files")));
-    }
-    let id = |v: &Value| v.as_str().map_or_else(|| v.to_string(), String::from);
-    let ids: Vec<String> = attached.iter().map(id).collect();
-    let uploads = app.uploads.clone();
-    let infos: Option<Vec<Value>> = tokio::task::spawn_blocking(move || {
-        ids.iter().map(|i| uploads.model_info(i)).collect()
-    })
-    .await
-    .ok()
-    .flatten();
-    let Some(mut infos) = infos else { return Err(text(StatusCode::BAD_REQUEST, "unknown file")) };
+/// Validates, decodes, saves, and converts (animated GIF -> MP4) inline base64 images attached to a message.
+pub(crate) async fn decode_images(
+    app: &App,
+    mut images: Vec<Value>,
+    infos: &mut Vec<Value>,
+) -> Result<(Vec<String>, Vec<(String, String)>), Response> {
     // Every image is checked before any is stored, so a refused one leaves none behind.
     let mut decoded: Vec<(Vec<u8>, String)> = Vec::with_capacity(images.len());
     for img in &mut images {
@@ -2126,7 +2169,8 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
                 if anim_gif {
                     let files = app.files.clone();
                     let n = name.clone();
-                    let converted = tokio::task::spawn_blocking(move || files.video(&n)).await.ok().and_then(Result::ok);
+                    let converted =
+                        tokio::task::spawn_blocking(move || files.video(&n)).await.ok().and_then(Result::ok);
                     if let Some(mp4) = converted
                         && let Ok(meta) = std::fs::metadata(&mp4)
                     {
@@ -2156,6 +2200,38 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
             Err(e) => return Err(text(StatusCode::INTERNAL_SERVER_ERROR, &seimei_core::util::chars(&e, 200))),
         }
     }
+    Ok((names, saved))
+}
+
+async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
+    let mut b = body(&bytes)?;
+    drop(bytes);
+    let said = as_text(&b["text"]).trim().to_string();
+    let take_list = |b: &mut Value, k: &str| match b[k].take() {
+        Value::Null => Some(vec![]),
+        Value::Array(a) => Some(a),
+        _ => None,
+    };
+    let (Some(images), Some(attached)) = (take_list(&mut b, "images"), take_list(&mut b, "files")) else {
+        return Err(text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files")));
+    };
+    if (said.is_empty() && images.is_empty() && attached.is_empty())
+        || images.len() > MAX_IMAGES
+        || attached.len() > MAX_FILES
+    {
+        return Err(text(StatusCode::BAD_REQUEST, &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files")));
+    }
+    let id = |v: &Value| v.as_str().map_or_else(|| v.to_string(), String::from);
+    let ids: Vec<String> = attached.iter().map(id).collect();
+    let uploads = app.uploads.clone();
+    let infos: Option<Vec<Value>> = tokio::task::spawn_blocking(move || {
+        ids.iter().map(|i| uploads.model_info(i)).collect()
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(mut infos) = infos else { return Err(text(StatusCode::BAD_REQUEST, "unknown file")) };
+    let (names, saved) = decode_images(&app, images, &mut infos).await?;
     let cid = Some(seimei_core::util::chars(&as_text(&b["cid"]), 40)).filter(|c| !c.is_empty());
     // A reply: the message of seimei's or the card (a report, a question, an approval) this one answers.
     let reply_id = match &b["reply"] {
@@ -2292,6 +2368,7 @@ async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
         return Err(bad_request());
     }
     let asked = w.state() == "asking";
+    let owner = w.rec().owner_thread;
     let mut extra = serde_json::Map::new();
     let cid = as_text(&b["cid"]);
     if !cid.is_empty() {
@@ -2300,9 +2377,9 @@ async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
     if let Err(e) = w.send_with(&said, Some(&shown), chips, extra).await {
         return Err(conflict(e));
     }
-    // The main chat says the user answered or messaged it; an open "asks" card settles on it.
+    // The owning chat says the user answered or messaged it; an open "asks" card settles on it.
     let quote = if shown.is_empty() { "(files)".to_string() } else { seimei_core::util::chars(&shown, 200) };
-    let _ = app.events.add(json!({"type": "worker", "event": "replied", "worker": w.id, "name": w.name(), "asked": asked,
+    let _ = app.pool.events_for(owner.as_deref()).add(json!({"type": "worker", "event": "replied", "worker": w.id, "name": w.name(), "asked": asked,
         "text": quote}));
     let line = format!(
         "the user messaged shikigami {} ({}) directly: {}",
@@ -2310,14 +2387,15 @@ async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
         w.id,
         seimei_core::util::chars(&said, 500)
     );
-    app.dispatcher.note(&line, None);
+    app.pool.notify_for(owner.as_deref(), &line, false, None);
     Ok(ok(json!({"ok": true})))
 }
 
-/// The user marks a shikigami's question done without an answer: its open card in the chat settles, and nothing reaches the shikigami.
+/// The user marks a shikigami's question done without an answer: its open card settles in its owning chat, and nothing reaches the shikigami.
 async fn worker_settle(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
     let w = worker_of(&app, &id)?;
-    let _ = app.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "user"}));
+    let owner = w.rec().owner_thread;
+    let _ = app.pool.events_for(owner.as_deref()).add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "user"}));
     Ok(ok(json!({"ok": true})))
 }
 
@@ -2606,7 +2684,7 @@ async fn session_send(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes: 
         }
     }
     if !typed && let Some(inbox) = harness::inbox(&sess.rec, &sess.address()) {
-        return match harness::relay(&inbox, app.dispatcher.mode(), said.trim()).await {
+        return match harness::relay(&inbox, &app.dispatcher.mode(), said.trim()).await {
             Ok(Delivery::Inbox) => {
                 app.watcher.nudge();
                 Ok(ok(json!({"ok": true, "via": "seimei"})))
@@ -2684,21 +2762,26 @@ async fn session_answer(State(app): Shared, UrlPath(pid): UrlPath<String>, bytes
 /// Open on server: the shikigami's session opens in a terminal there, and stays a shikigami.
 async fn worker_laptop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
     let w = worker_of(&app, &id)?;
+    let owner = w.rec().owner_thread;
     let win = w.hand_over().await.map_err(conflict)?;
-    let _ = app.events.add(json!({"type": "system", "text": format!("{} is open in a terminal on the server", w.name())}));
+    let _ = app
+        .pool
+        .events_for(owner.as_deref())
+        .add(json!({"type": "system", "text": format!("{} is open in a terminal on the server", w.name())}));
     let line = format!(
         "the user opened shikigami {} ({}) on the server: its session now runs in a terminal window there, so message \
          it only after that window is closed.",
         w.name(),
         w.id
     );
-    app.dispatcher.note(&line, None);
+    app.pool.notify_for(owner.as_deref(), &line, false, None);
     Ok(ok(json!({"ok": true, "window": win.map(|w| w["id"].clone())})))
 }
 
 /// Take over: the shikigami becomes one of the user's sessions (their tap is the OK).
 async fn worker_release(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
     let w = worker_of(&app, &id)?;
+    let owner = w.rec().owner_thread;
     if w.state() == "released" {
         return Err(conflict(format!("{} is your session already.", w.name())));
     }
@@ -2706,7 +2789,7 @@ async fn worker_release(State(app): Shared, UrlPath(id): UrlPath<String>) -> Api
     if w.state() != "released" {
         return Err(conflict(said));
     }
-    app.dispatcher.note(&format!("the user took it themselves: {said}"), None);
+    app.pool.notify_for(owner.as_deref(), &format!("the user took it themselves: {said}"), false, None);
     Ok(ok(json!({"ok": true})))
 }
 

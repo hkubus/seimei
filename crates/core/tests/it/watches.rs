@@ -57,6 +57,7 @@ fn watch_cases() {
                 by: s("by"),
                 shikigami: vec![],
                 bundle: false,
+                owner_thread: None,
             };
             match w.add(rule) {
                 Ok(r) => {

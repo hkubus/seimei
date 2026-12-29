@@ -36,6 +36,7 @@ pub mod style;
 pub mod tasks;
 pub mod terminal;
 pub mod theme;
+pub mod threads;
 pub mod tools;
 pub mod transcripts;
 pub mod triggers;

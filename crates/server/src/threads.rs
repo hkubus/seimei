@@ -1,4 +1,4 @@
-//! Side threads, watch rules and the files gallery: the routes behind the navigation drawer's pages.
+//! Project threads, watch rules and the files gallery: routes for persistent threads and drawer pages.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -7,201 +7,437 @@ use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
+use seimei_core::dispatcher;
+use seimei_core::threads::{CreateThread, ProjectThread, UpdateThread};
 use seimei_core::util::{as_text, chars, flag};
-use seimei_core::workers::{EFFORTS, MODELS, NewThread, Quote, Summon, Worker};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
-use crate::{ApiResult, App, body, conflict, log_page, ok, said, text};
+use crate::{
+    ApiResult, App, MAX_FILES, MAX_IMAGES, blocking_json, body, conflict, decode_images, event_log_page, ok, text,
+};
 
 type Shared = State<Arc<App>>;
 
-fn thread_of(app: &App, id: &str) -> Result<Arc<Worker>, Response> {
-    app.pool.thread(id).filter(|w| w.id == id).ok_or_else(|| text(StatusCode::NOT_FOUND, "404: Not Found"))
+fn thread_of(app: &App, id: &str) -> Result<Arc<ProjectThread>, Response> {
+    app.threads.get(id).ok_or_else(|| text(StatusCode::NOT_FOUND, "404: Not Found"))
 }
 
-/// Every thread, open and archived, newest first; and the folder a shikigami made from one starts in.
-pub async fn list(State(app): Shared) -> Response {
-    let rows: Vec<Value> = app.pool.threads().iter().take(500).map(|w| app.pool.thread_row(w)).collect();
-    ok(json!({"threads": rows, "cwd": app.pool.last_cwd()}))
+fn opt_str(b: &Value, k: &str) -> Option<String> {
+    let s = as_text(&b[k]).trim().to_string();
+    (!s.is_empty()).then_some(s)
 }
 
-/// A new thread on the user's first message, from the top bar or from a message in the chat (quote: its event id).
-pub async fn start(State(app): Shared, bytes: Bytes) -> ApiResult {
-    let b = body(&bytes)?;
-    let (said, shown, files) = said(&app, &b).await?;
-    if said.is_empty() {
-        return Err(text(StatusCode::BAD_REQUEST, "a thread starts with a message"));
+fn opt_u32(v: &Value) -> Result<Option<u32>, Response> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|x| u32::try_from(x).ok())
+            .filter(|&x| x >= 1)
+            .map(Some)
+            .ok_or_else(|| text(StatusCode::BAD_REQUEST, "worker_budget must be a positive integer")),
+        Value::String(s) if s.trim().is_empty() => Ok(None),
+        Value::String(s) => s
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&x| x >= 1)
+            .map(Some)
+            .ok_or_else(|| text(StatusCode::BAD_REQUEST, "worker_budget must be a positive integer")),
+        _ => Err(text(StatusCode::BAD_REQUEST, "worker_budget must be a positive integer")),
     }
-    let quote = match b["quote"].as_i64().or_else(|| as_text(&b["quote"]).parse().ok()) {
-        None => None,
-        Some(id) => {
-            let ev = app.events.clone();
-            let Some(ev) = tokio::task::spawn_blocking(move || ev.get(id)).await.ok().flatten() else {
-                return Err(text(StatusCode::BAD_REQUEST, "no such message"));
-            };
-            let quoted = match ev["type"].as_str() {
-                Some("assistant") => as_text(&ev["text"]),
-                _ => seimei_core::dispatcher::quoted(&ev).0,
-            };
-            if quoted.is_empty() {
-                return Err(text(StatusCode::BAD_REQUEST, &format!("not a message of {}'s", app.brand)));
-            }
-            Some(Quote { id, text: quoted })
-        }
-    };
-    let t = NewThread { text: said, shown: Some(shown), files, quote, by_seimei: false };
-    let w = app.pool.start_thread(t).await.map_err(conflict)?;
-    Ok(ok(json!({"thread": app.pool.thread_row(&w)})))
 }
 
-/// A thread's row and its log: the last PAGE events, or those after ?after= (a page's cached copy), as for a shikigami.
+fn norm_project_key(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// Every project thread (open and archived, pinned and newest first), plus defaults, folders, and known projects.
+pub async fn list(State(app): Shared) -> Response {
+    let list = app.threads.list();
+    let rows: Vec<Value> = list.iter().take(500).map(|t| app.threads.row(t)).collect();
+    let mut active_keys: Vec<String> = vec![];
+    let mut active_cwds: Vec<String> = vec![];
+    let mut cwds: Vec<String> = vec![];
+    for t in &list {
+        let c = t.cwd();
+        if !t.archived() {
+            let pk = norm_project_key(&t.project());
+            if !pk.is_empty() && !active_keys.contains(&pk) {
+                active_keys.push(pk);
+            }
+            if !c.is_empty() && !active_cwds.contains(&c) {
+                active_cwds.push(c.clone());
+            }
+        }
+        if !c.is_empty() && !cwds.contains(&c) {
+            cwds.push(c);
+        }
+    }
+    for w in app.pool.newest_first().into_iter().take(20) {
+        let c = w.rec().cwd;
+        if !c.is_empty() && !cwds.contains(&c) {
+            cwds.push(c);
+        }
+    }
+    let def_cwd = app.threads.defaults().cwd.display().to_string();
+    if !def_cwd.is_empty() && !cwds.contains(&def_cwd) {
+        cwds.push(def_cwd.clone());
+    }
+    // Suggest projects from the task board and recent worker folders, deduped by normalized name and folder.
+    let mut seen_keys: Vec<String> = vec![];
+    let mut seen_cwds: Vec<String> = vec![];
+    let mut projects: Vec<Value> = vec![];
+    let mut push_proj = |name: String, cwd: Option<String>| {
+        let clean = name.trim().to_string();
+        let key = norm_project_key(&clean);
+        if key.is_empty() || seen_keys.contains(&key) {
+            return;
+        }
+        if let Some(c) = cwd.as_deref()
+            && !c.is_empty()
+            && seen_cwds.iter().any(|x| x == c)
+        {
+            return;
+        }
+        let has_thread = app.threads.find_by_project(&clean).is_some()
+            || active_keys.contains(&key)
+            || cwd.as_deref().is_some_and(|c| !c.is_empty() && active_cwds.iter().any(|x| x == c));
+        seen_keys.push(key);
+        if let Some(c) = cwd.as_deref()
+            && !c.is_empty()
+        {
+            seen_cwds.push(c.to_string());
+        }
+        projects.push(json!({"name": clean, "cwd": cwd, "has_thread": has_thread}));
+    };
+    let board_projects: Vec<String> = app.board.lock().unwrap().snapshot()["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["name"].as_str().map(String::from))
+        .collect();
+    for pname in board_projects {
+        let pkey = norm_project_key(&pname);
+        let matched_cwd = list
+            .iter()
+            .find(|t| norm_project_key(&t.project()) == pkey)
+            .map(|t| t.cwd())
+            .filter(|c| !c.is_empty())
+            .or_else(|| {
+                cwds.iter()
+                    .find(|c| {
+                        std::path::Path::new(c)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|b| norm_project_key(b) == pkey)
+                    })
+                    .cloned()
+            });
+        push_proj(pname, matched_cwd);
+    }
+    for c in &cwds {
+        if *c == def_cwd {
+            continue;
+        }
+        let derived = seimei_core::threads::derive_project(c, "");
+        if !derived.is_empty() {
+            push_proj(derived, Some(c.clone()));
+        }
+    }
+    ok(json!({
+        "threads": rows,
+        "defaults": app.threads.defaults().json(),
+        "cwd": cwds.first().cloned().unwrap_or(def_cwd),
+        "recent_cwds": cwds,
+        "projects": projects,
+    }))
+}
+
+/// Creates a new project thread immediately ready to chat (no initial message required).
+pub async fn create(State(app): Shared, bytes: Bytes) -> ApiResult {
+    let mut b = body(&bytes)?;
+    let name = opt_str(&b, "name").unwrap_or_default();
+    let project = opt_str(&b, "project");
+    let cwd = opt_str(&b, "cwd");
+    if name.is_empty() && project.is_none() && cwd.is_none() {
+        return Err(text(StatusCode::BAD_REQUEST, "project, cwd, or name is required"));
+    }
+    let worker_budget = if b.get("worker_budget").is_some() { opt_u32(&b["worker_budget"])? } else { None };
+    let req = CreateThread {
+        name,
+        project,
+        cwd,
+        harness: opt_str(&b, "harness"),
+        model: opt_str(&b, "model"),
+        effort: opt_str(&b, "effort"),
+        mode: opt_str(&b, "mode"),
+        instructions: opt_str(&b, "instructions"),
+        goal: opt_str(&b, "goal"),
+        worker_budget,
+        spawned_by: None,
+        pinned: flag(&b["pinned"]),
+    };
+    let t = app.threads.create(req).map_err(|e| {
+        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        text(code, &e)
+    })?;
+    let has_text = !as_text(&b["text"]).trim().is_empty();
+    let has_images = b["images"].as_array().is_some_and(|a| !a.is_empty());
+    let has_files = b["files"].as_array().is_some_and(|a| !a.is_empty());
+    if has_text || has_images || has_files {
+        let _ = send_to_thread(&app, &t, &mut b).await?;
+    }
+    Ok(ok(json!({"thread": app.threads.row(&t)})))
+}
+
+/// A project thread's row, live dispatcher state, and paginated event log (`?before=`, `?after=`, `?limit=`).
 pub async fn history(
     State(app): Shared,
     UrlPath(id): UrlPath<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let w = thread_of(&app, &id)?;
-    let after = q.get("after").and_then(|a| a.parse::<i64>().ok());
-    let (events, reset) = log_page(w.clone(), after).await;
-    let mut row = app.pool.thread_row(&w);
-    let listed = app.pool.thread_listing();
-    let open = listed["list"].as_array().into_iter().flatten().find(|r| r["id"] == json!(w.id));
-    row["context"] = open.map_or(Value::Null, |r| r["context"].clone());
-    let events: Vec<&Value> = events.iter().map(|e| &**e).collect();
-    Ok(ok(json!({"thread": row, "events": events, "reset": reset})))
+    let t = thread_of(&app, &id)?;
+    let parse_id = |k: &str| {
+        q.get(k).filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<i64>().ok())
+    };
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).clamp(1, 1000);
+    let (events, reset) = event_log_page(t.log.clone(), parse_id("before"), parse_id("after"), limit).await;
+    let mut row = app.threads.row(&t);
+    let t_ctx = t.clone();
+    if let Ok(ctx) = tokio::task::spawn_blocking(move || t_ctx.context_pct()).await {
+        row["context"] = json!(ctx);
+    }
+    let events: Vec<Value> = events.iter().map(|e| app.sized(e).into_owned()).collect();
+    Ok(ok(json!({
+        "thread": row,
+        "state": t.dispatcher.state(),
+        "events": events,
+        "last": t.log.last_id(),
+        "reset": reset,
+    })))
 }
 
-/// The user writes in a thread.
+/// Updates a project thread's settings (`PATCH /api/threads/{id}`).
+pub async fn update(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let _ = thread_of(&app, &id)?;
+    let b = body(&bytes)?;
+    let Some(obj) = b.as_object() else {
+        return Err(text(StatusCode::BAD_REQUEST, "expected JSON object"));
+    };
+    let mut patch = UpdateThread::default();
+    if obj.contains_key("name") {
+        patch.name = Some(as_text(&b["name"]));
+    }
+    if obj.contains_key("project") {
+        patch.project = Some(as_text(&b["project"]));
+    }
+    if obj.contains_key("cwd") {
+        patch.cwd = Some(as_text(&b["cwd"]));
+    }
+    if obj.contains_key("harness") {
+        patch.harness = Some(as_text(&b["harness"]));
+    }
+    if obj.contains_key("model") {
+        patch.model = Some(as_text(&b["model"]));
+    }
+    if let Some(v) = obj.get("effort") {
+        let e = as_text(v).trim().to_string();
+        patch.effort = Some((!v.is_null() && !e.is_empty()).then_some(e));
+    }
+    if obj.contains_key("mode") {
+        patch.mode = Some(as_text(&b["mode"]));
+    }
+    if let Some(v) = obj.get("instructions") {
+        let s = as_text(v).trim().to_string();
+        patch.instructions = Some((!v.is_null() && !s.is_empty()).then_some(s));
+    }
+    if let Some(v) = obj.get("goal") {
+        let s = as_text(v).trim().to_string();
+        patch.goal = Some((!v.is_null() && !s.is_empty()).then_some(s));
+    }
+    if let Some(v) = obj.get("worker_budget") {
+        patch.worker_budget = Some(opt_u32(v)?);
+    }
+    if let Some(v) = obj.get("pinned") {
+        patch.pinned = Some(flag(v));
+    }
+    if let Some(v) = obj.get("archived") {
+        patch.archived = Some(flag(v));
+    }
+    let t = app.threads.update(&id, patch).await.map_err(|e| {
+        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        text(code, &e)
+    })?;
+    Ok(ok(json!({"thread": app.threads.row(&t)})))
+}
+
+/// Sends a user message into a project thread.
 pub async fn send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let w = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
-    let (said, shown, files) = said(&app, &b).await?;
-    if said.is_empty() {
-        return Err(text(StatusCode::BAD_REQUEST, "400: Bad Request"));
-    }
-    let mut extra = Map::new();
-    let cid = as_text(&b["cid"]);
-    if !cid.is_empty() {
-        extra.insert("cid".into(), json!(cid));
-    }
-    app.pool.thread_say(&w, &said, Some(&shown), files, false, extra).await.map_err(conflict)?;
-    Ok(ok(json!({"ok": true})))
+    let t = thread_of(&app, &id)?;
+    let mut b = body(&bytes)?;
+    drop(bytes);
+    let resp = send_to_thread(&app, &t, &mut b).await?;
+    Ok(ok(resp))
 }
 
-pub async fn stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
-    let w = thread_of(&app, &id)?;
-    w.stop().await;
-    Ok(ok(json!({"ok": true})))
-}
-
-/// The thread's summary of itself, for the send sheet.
-pub async fn summary(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
-    let w = thread_of(&app, &id)?;
-    let t = app.pool.thread_summary(&w).await.map_err(conflict)?;
-    Ok(ok(json!({"text": t})))
-}
-
-/// Send to seimei: the user's message in the main chat, tagged with the thread, answering the message it came from.
-pub async fn post(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let w = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
+async fn send_to_thread(app: &Arc<App>, t: &Arc<ProjectThread>, b: &mut Value) -> Result<Value, Response> {
     let said = as_text(&b["text"]).trim().to_string();
-    if said.is_empty() {
-        return Err(text(StatusCode::BAD_REQUEST, "400: Bad Request"));
+    let take_list = |b: &mut Value, k: &str| match b[k].take() {
+        Value::Null => Some(vec![]),
+        Value::Array(a) => Some(a),
+        _ => None,
+    };
+    let (Some(images), Some(attached)) = (take_list(b, "images"), take_list(b, "files")) else {
+        return Err(text(
+            StatusCode::BAD_REQUEST,
+            &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files"),
+        ));
+    };
+    if (said.is_empty() && images.is_empty() && attached.is_empty())
+        || images.len() > MAX_IMAGES
+        || attached.len() > MAX_FILES
+    {
+        return Err(text(
+            StatusCode::BAD_REQUEST,
+            &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files"),
+        ));
     }
-    let quote = w.rec().thread.and_then(|t| t.quote);
-    let reply = match quote {
-        Some(q) => {
-            let ev = app.events.clone();
-            tokio::task::spawn_blocking(move || ev.get(q.id)).await.ok().flatten()
+    let id_of = |v: &Value| v.as_str().map_or_else(|| v.to_string(), String::from);
+    let ids: Vec<String> = attached.iter().map(id_of).collect();
+    let uploads = app.uploads.clone();
+    let infos: Option<Vec<Value>> =
+        tokio::task::spawn_blocking(move || ids.iter().map(|i| uploads.model_info(i)).collect()).await.ok().flatten();
+    let Some(mut infos) = infos else { return Err(text(StatusCode::BAD_REQUEST, "unknown file")) };
+    let (names, saved) = decode_images(app, images, &mut infos).await?;
+    let cid = Some(chars(&as_text(&b["cid"]), 40)).filter(|c| !c.is_empty());
+
+    // Unarchive automatically if the user writes to an archived thread.
+    if t.archived() {
+        let _ = app.threads.update(&t.id, UpdateThread { archived: Some(false), ..UpdateThread::default() }).await;
+    }
+
+    let reply_id = match &b["reply"] {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    };
+    let reply = match reply_id {
+        Some(n) => {
+            let log = t.log.clone();
+            tokio::task::spawn_blocking(move || log.get(n))
+                .await
+                .ok()
+                .flatten()
+                .filter(|ev| !dispatcher::quoted(ev).0.is_empty())
         }
         None => None,
     };
-    app.approvals.chat();
-    app.dispatcher.send_from_thread(&said, (&w.id, &w.name()), reply.as_deref());
-    app.pool.thread_sent(&w);
+
+    app.approvals.chat_for(Some(&t.id));
+    let ev = t.dispatcher.send_event(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
+    let id = ev.as_ref().and_then(|e| e["id"].as_i64()).unwrap_or(0);
+    app.threads.touch_activity(&t.id);
+    Ok(json!({
+        "ok": true,
+        "mode": "dispatcher",
+        "id": id,
+        "event": ev.as_ref().map(|e| app.sized(e).into_owned()),
+    }))
+}
+
+pub async fn stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let t = thread_of(&app, &id)?;
+    t.dispatcher.interrupt();
     Ok(ok(json!({"ok": true})))
 }
 
 /// The user saw the thread up to this event of its log.
 pub async fn seen(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let w = thread_of(&app, &id)?;
+    let _ = thread_of(&app, &id)?;
     let b = body(&bytes)?;
-    app.pool.thread_seen(&w, b["last"].as_i64().unwrap_or(0));
+    app.threads.seen(&id, b["last"].as_i64().unwrap_or(0));
     Ok(ok(json!({"ok": true})))
 }
 
-/// The user switches the thread's model.
+/// The user switches the thread's model or effort (thin wrapper over `PATCH /api/threads/{id}`).
 pub async fn tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let w = thread_of(&app, &id)?;
+    let _ = thread_of(&app, &id)?;
     let b = body(&bytes)?;
-    w.tune(None, Some(&as_text(&b["model"])), None, None, None, "the user")
-        .await
-        .map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
-    Ok(ok(app.pool.thread_row(&w)))
+    let model = opt_str(&b, "model");
+    let effort = opt_str(&b, "effort");
+    if model.is_none() && effort.is_none() {
+        return Err(text(StatusCode::BAD_REQUEST, "model or effort"));
+    }
+    let patch = UpdateThread { model, effort: effort.map(Some), ..UpdateThread::default() };
+    let t = app.threads.update(&id, patch).await.map_err(|e| {
+        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        text(code, &e)
+    })?;
+    Ok(ok(app.threads.row(&t)))
+}
+
+/// The user switches the thread's permission mode.
+pub async fn mode(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+    let _ = thread_of(&app, &id)?;
+    let b = body(&bytes)?;
+    let m = as_text(&b["mode"]).trim().to_string();
+    let patch = UpdateThread { mode: Some(m), ..UpdateThread::default() };
+    let t = app.threads.update(&id, patch).await.map_err(|e| {
+        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        text(code, &e)
+    })?;
+    Ok(ok(app.threads.row(&t)))
+}
+
+/// Compacts the thread's context on demand.
+pub async fn compact(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let t = thread_of(&app, &id)?;
+    let msg = t.dispatcher.compact().await.map_err(conflict)?;
+    Ok(ok(json!({"ok": true, "text": msg})))
+}
+
+/// Starts a fresh harness session for this thread with notes and recent messages.
+pub async fn rollover(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let t = thread_of(&app, &id)?;
+    let msg = t.dispatcher.rollover().await.map_err(conflict)?;
+    Ok(ok(json!({"ok": true, "text": msg})))
+}
+
+/// One project thread's run metrics, for the Thread Settings/Details sheet.
+pub async fn metrics(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let _ = thread_of(&app, &id)?;
+    Ok(blocking_json(move || json!({"metrics": app.thread_metrics(&id)})).await)
+}
+
+/// Permanently deletes a project thread and its log, reassigning live owned work to Main.
+pub async fn delete(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let _ = thread_of(&app, &id)?;
+    app.threads.delete(&id).await.map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(ok(json!({"ok": true})))
 }
 
 pub async fn rename(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let w = thread_of(&app, &id)?;
+    let _ = thread_of(&app, &id)?;
     let b = body(&bytes)?;
-    app.pool.rename_thread(&w, &as_text(&b["name"])).map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
-    Ok(ok(app.pool.thread_row(&w)))
+    let patch = UpdateThread { name: Some(as_text(&b["name"])), ..UpdateThread::default() };
+    let t = app.threads.update(&id, patch).await.map_err(|e| {
+        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        text(code, &e)
+    })?;
+    Ok(ok(app.threads.row(&t)))
 }
 
 pub async fn archive(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let w = thread_of(&app, &id)?;
+    let _ = thread_of(&app, &id)?;
     let b = body(&bytes)?;
-    app.pool.set_thread_archived(&w, flag(&b["archived"])).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    Ok(ok(json!({"archived": app.pool.archive.thread(&w.rec())})))
-}
-
-/// Make this a shikigami: the user's summon, with the thread's text as context.
-pub async fn shikigami(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let w = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
-    let pick = |k: &str, from: &[&str], or: &str| {
-        let v = as_text(&b[k]);
-        if from.contains(&v.as_str()) { v } else { or.to_string() }
-    };
-    let contexts = seimei_core::plan::get().contexts();
-    let context = if contexts.contains(&"256k") { "256k" } else { contexts[0] };
-    let rec = w.rec();
-    let name = Some(as_text(&b["name"])).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| rec.name.clone());
-    let harness = rec.harness.clone().or_else(|| app.pool.default_harness().map(String::from));
-    let model = match harness.as_deref().and_then(|h| app.pool.agent(h)) {
-        Some(a) => {
-            let v = as_text(&b["model"]);
-            if !a.models.is_empty() && a.models.iter().any(|m| m == &v) { v } else { String::new() }
-        }
-        None => pick("model", &MODELS, &rec.model),
-    };
-    let s = Summon {
-        name,
-        task: as_text(&b["task"]),
-        cwd: as_text(&b["cwd"]),
-        model,
-        effort: Some(pick("effort", &EFFORTS, "high")),
-        context: context.into(),
-        subagents: String::new(),
-        project: None,
-        link: None,
-        tools: vec![],
-        mode: None,
-        harness: rec.harness,
-        account: None,
-        worktree: None,
-        quiet: false,
-        ephemeral: false,
-        timeout_mins: None,
-        handoff_from: None,
-        role: None,
-        can_message: vec![],
-        max_peer_turns: None,
-        channels: vec![],
-        max_channel_messages: None,
-    };
-    let sw = app.pool.thread_to_shikigami(&w, s).await.map_err(conflict)?;
-    Ok(ok(json!({"worker": sw.id, "name": sw.name(), "thread": app.pool.thread_row(&w)})))
+    let archived = flag(&b["archived"]);
+    let patch = UpdateThread { archived: Some(archived), ..UpdateThread::default() };
+    let t = app.threads.update(&id, patch).await.map_err(|e| {
+        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::INTERNAL_SERVER_ERROR };
+        text(code, &e)
+    })?;
+    Ok(ok(json!({"archived": t.archived(), "thread": app.threads.row(&t)})))
 }
 
 /// The armed watch rules, one row each.
@@ -209,21 +445,23 @@ pub async fn watches(State(app): Shared) -> Response {
     ok(json!({"watches": app.watches.rows()}))
 }
 
-/// The user removes a watch rule; seimei hears it at its next turn.
+/// The user removes a watch rule; its owning thread (or Main) hears it at its next turn.
 pub async fn watch_remove(State(app): Shared, UrlPath(id): UrlPath<String>) -> Response {
+    let owner = app.watches.owner_of(&id);
     let row = app.watches.rows().into_iter().find(|r| r["id"] == json!(id));
     if !app.watches.remove(&id) {
         return text(StatusCode::NOT_FOUND, "404: Not Found");
     }
     let what = row.map(|r| as_text(&r["title"])).unwrap_or_default();
-    app.dispatcher.note(&format!("the user removed the watch rule {id} ({})", chars(&what, 200)), None);
+    let line = format!("the user removed the watch rule {id} ({})", chars(&what, 200));
+    app.pool.notify_for(owner.as_deref(), &line, false, None);
     ok(json!({"ok": true}))
 }
 
 /// Gallery rows this page holds at most.
 const GALLERY: usize = 600;
 
-/// Every picture and file shown or sent in the chat, by seimei, the shikigami, the user's sessions or the user, newest first.
+/// Every picture and file shown or sent across Main and open project threads, newest first.
 pub async fn gallery(State(app): Shared) -> Response {
     let items = tokio::task::spawn_blocking(move || gallery_items(&app)).await.unwrap_or_default();
     ok(json!({"items": items}))
@@ -236,49 +474,75 @@ fn gallery_items(app: &super::App) -> Vec<Value> {
             || line.windows(6).any(|w| w == b"\"file\"")
             || line.windows(8).any(|w| w == b"\"images\"")
     };
-    app.events.for_each_line_rev(|line| {
-        if items.len() >= GALLERY {
-            return false;
-        }
-        if !has_media_key(line) {
-            return true;
-        }
-        let Ok(ev) = serde_json::from_slice::<Value>(line) else { return true };
-        let from = match (ev["type"].as_str(), ev["from"].as_str()) {
-            (Some("user"), _) => "you",
-            (_, Some("seimei") | None) => app.brand.as_str(),
-            (_, Some(f)) => f,
-        };
-        let base = json!({"event": ev["id"], "t": ev["t"], "from": from, "caption": ev["caption"]});
-        let mut add = |extra: Value| {
-            let mut item = base.clone();
-            for (k, v) in extra.as_object().into_iter().flatten() {
-                item[k] = v.clone();
+    let mut collect = |log: &seimei_core::events::EventLog, thread: Option<(&str, &str)>, limit: usize| {
+        let mut got = 0usize;
+        log.for_each_line_rev(|line| {
+            if got >= limit {
+                return false;
             }
-            items.push(item);
-        };
-        match ev["type"].as_str() {
-            Some("image") => {
-                let dims = app.files.dims(ev["file"].as_str().unwrap_or(""));
-                add(json!({"type": "image", "file": ev["file"], "size": dims}));
+            if !has_media_key(line) {
+                return true;
             }
-            Some("file") => add(
-                json!({"type": "file", "file": ev["file"], "name": ev["name"], "bytes": ev["size"], "kind": ev["kind"]}),
-            ),
-            Some("user") => {
-                for f in ev["files"].as_array().into_iter().flatten().rev() {
-                    add(
-                        json!({"type": "file", "file": f["id"], "name": f["name"], "bytes": f["size"], "kind": f["kind"]}),
-                    );
+            let Ok(ev) = serde_json::from_slice::<Value>(line) else { return true };
+            let from = match (ev["type"].as_str(), ev["from"].as_str()) {
+                (Some("user"), _) => "you",
+                (_, Some("seimei") | None) => thread.map_or(app.brand.as_str(), |(_, name)| name),
+                (_, Some(f)) => f,
+            };
+            let mut base = json!({"event": ev["id"], "t": ev["t"], "from": from, "caption": ev["caption"]});
+            if let Some((tid, tname)) = thread {
+                base["thread"] = json!(tid);
+                base["thread_name"] = json!(tname);
+            }
+            let mut add = |extra: Value| {
+                let mut item = base.clone();
+                for (k, v) in extra.as_object().into_iter().flatten() {
+                    item[k] = v.clone();
                 }
-                for name in ev["images"].as_array().into_iter().flatten().rev() {
-                    let dims = app.files.dims(name.as_str().unwrap_or(""));
-                    add(json!({"type": "image", "file": name, "size": dims}));
+                items.push(item);
+                got += 1;
+            };
+            match ev["type"].as_str() {
+                Some("image") => {
+                    let dims = app.files.dims(ev["file"].as_str().unwrap_or(""));
+                    add(json!({"type": "image", "file": ev["file"], "size": dims}));
                 }
+                Some("file") => add(json!({
+                    "type": "file",
+                    "file": ev["file"],
+                    "name": ev["name"],
+                    "bytes": ev["size"],
+                    "kind": ev["kind"],
+                })),
+                Some("user") => {
+                    for f in ev["files"].as_array().into_iter().flatten().rev() {
+                        add(json!({
+                            "type": "file",
+                            "file": f["id"],
+                            "name": f["name"],
+                            "bytes": f["size"],
+                            "kind": f["kind"],
+                        }));
+                    }
+                    for name in ev["images"].as_array().into_iter().flatten().rev() {
+                        let dims = app.files.dims(name.as_str().unwrap_or(""));
+                        add(json!({"type": "image", "file": name, "size": dims}));
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            got < limit
+        });
+    };
+    collect(&app.events, None, GALLERY);
+    for t in app.threads.list() {
+        if t.archived() {
+            continue;
         }
-        items.len() < GALLERY
-    });
+        let name = t.name();
+        collect(&t.log, Some((&t.id, &name)), 100);
+    }
+    items.sort_by(|a, b| b["t"].as_f64().unwrap_or(0.0).total_cmp(&a["t"].as_f64().unwrap_or(0.0)));
+    items.truncate(GALLERY);
     items
 }

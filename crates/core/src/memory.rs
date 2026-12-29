@@ -275,6 +275,29 @@ fn collect_sources(state_dir: &Path, extra_memory_dir: Option<&Path>) -> Vec<(&'
             out.push(("state", notes));
         }
     }
+    // Index non-archived per-thread notes.md files under state so recall covers project notes too.
+    let archived_threads: HashSet<String> = crate::util::read_json(&state_dir.join("threads.json"))
+        .and_then(|v| v.as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter(|t| t["archived"] == true)
+        .filter_map(|t| t["id"].as_str().map(String::from))
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(state_dir.join("threads")) {
+        let mut thread_notes: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_type().is_ok_and(|t| t.is_dir())
+                    && e.file_name().to_str().is_some_and(|id| !archived_threads.contains(id))
+            })
+            .map(|e| e.path().join("notes.md"))
+            .filter(|p| p.is_file())
+            .collect();
+        thread_notes.sort();
+        for p in thread_notes {
+            out.push(("state", p));
+        }
+    }
     collect_md_dir(&state_dir.join("notes-archive"), "archive", &mut out);
     collect_md_dir(&state_dir.join("research"), "research", &mut out);
     if let Some(dir) = extra_memory_dir {

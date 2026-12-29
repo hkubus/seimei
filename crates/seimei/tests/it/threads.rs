@@ -1,21 +1,35 @@
-//! Side threads on the fake agent CLI, wired as the server wires them: a thread from a chat message, its title, unread, its summary, sending it to seimei, archive, the dispatcher's threads tool and offer, a shikigami made from it, and a restart.
+//! Project threads on the fake CLIs: immediate creation without an initial message, settings updates, pinning,
+//! archiving, strict card/worker isolation, project-lead hierarchy (depth <= 2, worker_budget, notify_main),
+//! thread task project defaulting and session rollover, ACP threads, deletion with worker fallback to Main, and restarts.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use seimei_core::workers::{Agent, NewThread, Quote, Summon, Worker};
-use serde_json::{Map, Value, json};
+use seimei_core::threads::{CreateThread, ProjectThread, UpdateThread};
+use seimei_core::workers::{Agent, Summon};
+use serde_json::{Value, json};
 
 use crate::dispatcher::{after, app, app_on, turn, until};
 
-fn log(w: &Worker) -> Vec<Value> {
-    w.log.after(0).iter().map(|e| (**e).clone()).collect()
+fn log(t: &ProjectThread) -> Vec<Value> {
+    t.log.after(0).iter().map(|e| (**e).clone()).collect()
 }
 
-async fn idle(w: &Arc<Worker>) -> bool {
-    let w = w.clone();
-    until(20, move || w.state() == "idle").await
+async fn thread_turn(t: &Arc<ProjectThread>, text: &str) -> Vec<Value> {
+    let from = t.log.last_id();
+    t.dispatcher.send(text, &[], vec![], &[], None, None);
+    let tc = t.clone();
+    assert!(
+        until(20, move || {
+            let evs = tc.log.after(from);
+            !tc.dispatcher.busy() && evs.iter().any(|e| e["type"] == "assistant")
+        })
+        .await,
+        "thread turn timed out: {:?}",
+        t.log.after(from)
+    );
+    t.log.after(from).into_iter().map(|e| (*e).clone()).collect()
 }
 
 #[test]
@@ -46,142 +60,210 @@ fn heard(base: &Path) -> Vec<String> {
 }
 
 async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
-    let first = app(&state, &work);
+    let first = Arc::new(app(&state, &work));
     let task = tokio::spawn(first.dispatcher.clone().run());
-    let pool = first.pool.clone();
+    first.threads.start();
 
-    // A message of seimei's to ask about on the side.
-    let evs = turn(&first, "the z13 ships with a kryosheet").await;
-    let reply = evs.iter().find(|e| e["type"] == "assistant").unwrap().clone();
-    let quote = Quote { id: reply["id"].as_i64().unwrap(), text: reply["text"].as_str().unwrap().into() };
+    // 1. Create a project thread immediately with no initial message; defaults project from folder.
+    let proj_dir = work.join("acme-app");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let t = first
+        .threads
+        .create(CreateThread {
+            name: "Acme".into(),
+            cwd: Some(proj_dir.display().to_string()),
+            pinned: true,
+            ..CreateThread::default()
+        })
+        .unwrap();
+    assert_eq!(t.name(), "Acme");
+    assert_eq!(t.project(), "acme-app");
+    assert_eq!(first.threads.row(&t)["pinned"], true);
+    assert_eq!(first.threads.row(&t)["archived"], false);
+    assert_eq!(first.threads.row(&t)["state"], "idle");
+    assert!(log(&t).is_empty(), "creating a thread does not require an initial message");
 
-    // The user's thread: its first reply names it and loses the title line; the session got the quote as context.
-    let t = NewThread {
-        text: "how much pressure does it need?".into(),
-        quote: Some(quote.clone()),
-        ..NewThread::default()
-    };
-    let w = pool.start_thread(t).await.unwrap();
-    assert!(idle(&w).await);
-    assert_eq!(w.name(), "fake topic");
-    let evs = log(&w);
-    let asked = evs.iter().find(|e| e["type"] == "user").unwrap();
-    assert_eq!((&asked["text"], &asked["quote_id"]), (&json!("how much pressure does it need?"), &json!(quote.id)));
-    let said = evs.iter().find(|e| e["type"] == "assistant").unwrap()["text"].as_str().unwrap().to_string();
-    assert!(said.starts_with("Echo: [About this message in seimei's chat:"), "{said}");
-    assert!(!said.contains("title:"));
-    // Not a shikigami: no worker row, no board item, no report to seimei.
-    assert!(pool.all().is_empty() && pool.listing()["list"].as_array().unwrap().is_empty());
-    assert_eq!(first.board.lock().unwrap().snapshot()["tasks"].as_array().map_or(0, |t| t.len()), 0);
+    // One active thread per project: creating a second thread for acme-app is rejected.
+    let dup =
+        first.threads.create(CreateThread { cwd: Some(proj_dir.display().to_string()), ..CreateThread::default() });
+    assert!(dup.is_err() && dup.err().unwrap().contains("already exists"));
 
-    // Unread until seen.
-    assert_eq!(pool.thread_row(&w)["unread"], 1);
-    assert_eq!(pool.thread_listing()["list"][0]["id"], json!(w.id));
-    pool.thread_seen(&w, w.log.last_id());
-    assert_eq!(pool.thread_row(&w)["unread"], 0);
+    // 2. Chat directly inside the thread: reply stays isolated from Main's events.jsonl and bumps unread until seen.
+    let main_before = first.events.last_id();
+    let evs = thread_turn(&t, "check the router").await;
+    let said = evs.iter().rev().find(|e| e["type"] == "assistant").unwrap()["text"].as_str().unwrap().to_string();
+    assert!(said.contains("check the router"), "{said}");
+    assert!(after(&first, main_before).is_empty(), "thread chat must not write into Main's events.jsonl");
+    assert_eq!(first.threads.row(&t)["unread"], 1);
+    first.threads.seen(&t.id, t.log.last_id());
+    assert_eq!(first.threads.row(&t)["unread"], 0);
 
-    // Its summary comes back without a trace in its log.
-    let before = log(&w).len();
-    assert_eq!(pool.thread_summary(&w).await.unwrap(), "the thread in short: reuse the sheet.");
-    assert!(idle(&w).await);
-    assert_eq!(log(&w).len(), before);
+    // 3. Settings PATCH: rename, archive/unarchive, mode change.
+    first
+        .threads
+        .update(
+            &t.id,
+            UpdateThread {
+                name: Some("Acme Backend".into()),
+                mode: Some("acceptEdits".into()),
+                archived: Some(true),
+                ..UpdateThread::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t.name(), "Acme Backend");
+    assert_eq!(first.threads.row(&t)["mode"], "acceptEdits");
+    assert_eq!(first.threads.row(&t)["archived"], true);
+    assert_eq!(first.threads.listing()["archived"], 1);
+    first.threads.update(&t.id, UpdateThread { archived: Some(false), ..UpdateThread::default() }).await.unwrap();
+    assert_eq!(first.threads.row(&t)["archived"], false);
 
-    // Send: the user's message in the chat, tagged and answering the quoted message; seimei answers it.
-    let from = first.events.last_id();
-    first.dispatcher.send_from_thread("reuse the sheet", (&w.id, &w.name()), first.events.get(quote.id).as_deref());
-    pool.thread_sent(&w);
-    let answered = |evs: &[Value]| evs.iter().any(|e| e["type"] == "assistant");
-    assert!(until(20, || answered(&after(&first, from)) && !first.dispatcher.busy()).await);
-    let sent = after(&first, from).into_iter().find(|e| e["type"] == "user").unwrap();
-    assert_eq!(
-        (&sent["thread"], &sent["thread_name"], &sent["quote_id"]),
-        (&json!(w.id), &json!("fake topic"), &json!(quote.id))
-    );
-    let got = heard(&base);
-    let last = got.last().unwrap();
-    assert!(last.starts_with("[re: ") && last.contains("[from the side thread \"fake topic\""), "{last}");
-    assert_eq!(pool.thread_row(&w)["sent"], 1);
+    // 4. Thread tasks default project to thread.project(), and rollover starts a fresh thread session.
+    let evs =
+        thread_turn(&t, "!call tasks {\"action\": \"add\", \"title\": \"Ship metrics endpoint\", \"owner\": \"user\"}")
+            .await;
+    let task_reply = evs.iter().rev().find(|e| e["type"] == "assistant").unwrap()["text"].as_str().unwrap().to_string();
+    assert!(!task_reply.starts_with("ERROR "), "{task_reply}");
+    let tasks = first.board.lock().unwrap().snapshot()["tasks"].as_array().cloned().unwrap_or_default();
+    assert!(tasks.iter().any(|item| item["title"] == "Ship metrics endpoint" && item["project"] == "acme-app"));
+    let old_sid = t.session_id();
+    t.dispatcher.rollover().await.unwrap();
+    assert_ne!(t.session_id(), old_sid, "rollover should start a fresh thread session");
 
-    // Archive by hand: out of the open list until it is active again.
-    pool.set_thread_archived(&w, true).unwrap();
-    assert_eq!(pool.thread_row(&w)["archived"], true);
-    assert_eq!(pool.thread_listing()["archived"], 1);
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    pool.thread_say(&w, "and the screws?", None, vec![], false, Map::new()).await.unwrap();
-    assert!(idle(&w).await);
-    assert_eq!(pool.thread_row(&w)["archived"], false);
-
-    // The dispatcher's tool: list, then a message from seimei whose answer comes back to it.
+    // 5. Cross-thread tool from Main: list, send (reply wakes Main), and project-lead create with goal + worker_budget.
     let evs = turn(&first, "!call threads {\"action\": \"list\"}").await;
     let listed = evs.iter().rev().find(|e| e["type"] == "assistant").unwrap()["text"].as_str().unwrap().to_string();
-    assert!(listed.contains(&w.id) && listed.contains("\"fake topic\""), "{listed}");
-    let call =
-        format!("!call threads {{\"action\": \"send\", \"thread\": \"{}\", \"text\": \"check the mount\"}}", w.id);
+    assert!(listed.contains(&t.id) && listed.contains("\"Acme Backend\"") && listed.contains("acme-app"), "{listed}");
+
+    let call = format!("!call threads {{\"action\": \"send\", \"thread\": \"{}\", \"text\": \"status check\"}}", t.id);
     turn(&first, &call).await;
-    let from_seimei = |w: &Worker| log(w).iter().any(|e| e["type"] == "user" && e["from"] == "seimei");
-    assert!(from_seimei(&w));
-    assert!(idle(&w).await);
+    assert!(log(&t).iter().any(|e| e["type"] == "user" && e["from"] == "seimei"));
     let back = |base: &Path| {
-        heard(base).iter().any(|h| h.contains("side thread \"fake topic\"") && h.contains("answered your message"))
+        heard(base).iter().any(|h| h.contains("thread \"Acme Backend\"") && h.contains("answered your message"))
     };
     assert!(until(20, || back(&base)).await, "{:?}", heard(&base));
 
-    // seimei starts a thread on a chat message of its own.
-    let call = "!call threads {\"action\": \"start\", \"text\": \"look into it\", \"quote\": \"the z13 ships with a kryosheet\"}";
-    let evs = turn(&first, call).await;
-    let said = evs.iter().rev().find(|e| e["type"] == "assistant").unwrap()["text"].as_str().unwrap().to_string();
-    assert!(said.starts_with("Started the side thread"), "{said}");
-    let mine = pool.threads().into_iter().find(|t| t.id != w.id).unwrap();
-    assert_eq!(pool.thread_row(&mine)["by"], "seimei");
-    assert!(from_seimei(&mine));
-
-    // An offer goes under the turn's reply when the turn ends.
-    let evs = turn(&first, "!call threads {\"action\": \"offer\"}").await;
-    assert!(until(10, || first.events.after(0).iter().any(|e| e["type"] == "offer")).await);
-    let offer = first.events.after(0).iter().rev().find(|e| e["type"] == "offer").unwrap().clone();
-    let reply = evs.iter().rev().find(|e| e["type"] == "assistant").unwrap();
-    assert_eq!(offer["re"], reply["id"]);
-
-    // Make it a shikigami: it summons with the thread as context, and the thread goes read-only.
-    let s = Summon {
-        account: None,
-        name: "repaste-check".into(),
-        task: "compare the temps".into(),
-        cwd: work.display().to_string(),
-        model: "sonnet".into(),
-        effort: Some("high".into()),
-        context: "256k".into(),
-        subagents: String::new(),
-        project: None,
-        link: None,
-        tools: vec![],
-        mode: None,
-        harness: None,
-        worktree: None,
-        quiet: false,
-        ephemeral: false,
-        timeout_mins: None,
-        handoff_from: None,
-        role: None,
-        can_message: vec![],
-        max_peer_turns: None,
-        channels: vec![],
-        max_channel_messages: None,
+    let lead_call = format!(
+        "!call threads {{\"action\": \"create\", \"name\": \"Infra Lead\", \"cwd\": \"{}\", \"goal\": \"upgrade cluster\", \"worker_budget\": 6, \"text\": \"start audit\"}}",
+        work.display()
+    );
+    let evs = turn(&first, &lead_call).await;
+    let lead_reply = evs.iter().rev().find(|e| e["type"] == "assistant").unwrap()["text"].as_str().unwrap().to_string();
+    assert!(lead_reply.contains("Created project thread \"Infra Lead\""), "{lead_reply}");
+    let lead = first.threads.find("Infra Lead").expect("project-lead thread created");
+    assert_eq!(lead.worker_budget(), Some(6));
+    assert_eq!(lead.meta().spawned_by.as_deref(), Some("main"));
+    assert_eq!(lead.meta().goal.as_deref(), Some("upgrade cluster"));
+    let lead_back = |base: &Path| {
+        heard(base).iter().any(|h| h.contains("thread \"Infra Lead\"") && h.contains("answered your message"))
     };
-    let sw = pool.thread_to_shikigami(&w, s).await.unwrap();
-    assert!(sw.rec().task.starts_with("compare the temps") && sw.rec().task.contains("[user] how much pressure"));
-    assert_eq!(pool.thread_row(&w)["shikigami"], json!(sw.id));
-    assert!(pool.thread_say(&w, "more?", None, vec![], false, Map::new()).await.is_err());
+    assert!(until(20, || lead_back(&base)).await, "{:?}", heard(&base));
 
-    // A restart keeps the threads.
+    // 6. Hierarchy depth <= 2: a project thread cannot create nested threads, and notify_main wakes Main cleanly.
+    let nested = thread_turn(&lead, "!call threads {\"action\": \"create\", \"name\": \"Sub\"}").await;
+    let nested_txt =
+        nested.iter().rev().find(|e| e["type"] == "assistant").unwrap()["text"].as_str().unwrap().to_string();
+    assert!(nested_txt.contains("Only Main can create project threads"), "{nested_txt}");
+
+    let _ = thread_turn(
+        &lead,
+        "!call threads {\"action\": \"notify_main\", \"kind\": \"milestone\", \"text\": \"gate pass green\"}",
+    )
+    .await;
+    let milestone = |base: &Path| {
+        heard(base).iter().any(|h| h.contains("thread \"Infra Lead\"") && h.contains("milestone: gate pass green"))
+    };
+    assert!(until(20, || milestone(&base)).await, "{:?}", heard(&base));
+
+    // 7. Strict card & worker isolation: a shikigami owned by a project thread reports ONLY into that thread.
+    let main_id = first.events.last_id();
+    let t_id_before = t.log.last_id();
+    let w = first
+        .pool
+        .summon(Summon {
+            account: None,
+            name: "scoped-worker".into(),
+            task: "!event".into(),
+            cwd: proj_dir.display().to_string(),
+            model: "sonnet".into(),
+            effort: Some("low".into()),
+            context: "256k".into(),
+            subagents: String::new(),
+            project: Some(t.project()),
+            link: None,
+            tools: vec![],
+            mode: None,
+            harness: None,
+            worktree: None,
+            quiet: false,
+            ephemeral: true,
+            timeout_mins: None,
+            handoff_from: None,
+            role: None,
+            can_message: vec![],
+            max_peer_turns: None,
+            channels: vec![],
+            max_channel_messages: None,
+            owner_thread: Some(t.id.clone()),
+        })
+        .await
+        .unwrap();
+    let wc = w.clone();
+    assert!(until(20, move || wc.state() == "done").await, "{}", w.state());
+    assert!(
+        until(15, || t.log.after(t_id_before).iter().any(|e| e["type"] == "worker" && e["event"] == "done")).await,
+        "thread log should receive its owned worker's report card"
+    );
+    assert!(
+        !after(&first, main_id).iter().any(|e| e["type"] == "worker" && e["worker"] == json!(w.id)),
+        "Main events.jsonl must NOT receive a thread-owned worker's report card: {:?}",
+        after(&first, main_id)
+    );
+    assert_eq!(first.pool.info(&w.rec())["owner_thread"], json!(t.id));
+    assert_eq!(first.pool.info(&w.rec())["owner_thread_name"], json!("Acme Backend"));
+
+    // 8. Deleting a thread reassigns its owned workers to Main and cleans up files.
+    let log_path = state.join("threads").join(format!("{}.jsonl", t.id));
+    assert!(log_path.exists());
+    first.threads.delete(&t.id).await.unwrap();
+    assert!(first.threads.get(&t.id).is_none());
+    assert!(!log_path.exists());
+    assert_eq!(w.rec().owner_thread, None, "deleted thread's workers must fall back to Main");
+
+    // 9. Restart preserves remaining threads, project-lead metadata, and session ids.
     task.abort();
-    pool.close_all().await;
+    first.threads.close_all().await;
+    first.pool.close_all().await;
     drop(first);
+
+    // Inject a legacy side-thread entry alongside the real project thread to verify migration auto-archives it.
+    let threads_file = state.join("threads.json");
+    let mut saved: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&threads_file).unwrap()).unwrap();
+    saved.push(json!({
+        "id": "oldside1",
+        "name": "random side question",
+        "cwd": work.display().to_string(),
+        "model": "sonnet",
+        "session_id": "legacy-sid",
+        "state": "idle",
+        "created": 1700000000.0,
+        "updated": 1700000000.0,
+        "summary": "old answer",
+        "started": true,
+        "thread": {"quote": null, "by": "", "named": true, "seen": 0, "sent": 0}
+    }));
+    std::fs::write(&threads_file, serde_json::to_string_pretty(&saved).unwrap()).unwrap();
+
     let second = app(&state, &work);
-    let again = second.pool.thread(&w.id).unwrap();
-    assert_eq!((again.name(), again.state()), ("fake topic".to_string(), "idle".to_string()));
-    assert_eq!(second.pool.threads().len(), 2);
-    assert!(second.pool.all().iter().all(|x| !x.is_thread()));
+    let again = second.threads.get(&lead.id).expect("lead thread survives restart");
+    assert_eq!(again.name(), "Infra Lead");
+    assert_eq!(again.worker_budget(), Some(6));
+    assert_eq!(again.meta().goal.as_deref(), Some("upgrade cluster"));
+    let legacy = second.threads.get("oldside1").expect("legacy side-thread preserved on disk");
+    assert!(legacy.archived(), "legacy side-threads auto-archive during migration");
+    assert_eq!(second.threads.listing()["list"].as_array().unwrap().len(), 1);
+    assert_eq!(second.threads.listing()["archived"], 1);
 }
 
 #[test]
@@ -226,57 +308,101 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     };
 
     let first = make();
-    let pool = first.pool.clone();
+    first.threads.start();
 
-    // Picks the dispatcher's ACP harness and model, strips the leading title line, and renames the thread.
-    let t = NewThread { text: "!say title: acp tangent\\nfound the answer".into(), ..NewThread::default() };
-    let w = pool.start_thread(t).await.unwrap();
-    assert!(idle(&w).await);
-    assert_eq!(w.rec().harness.as_deref(), Some("acp:fake"));
-    assert_eq!(w.rec().model, "opus");
-    assert_eq!(w.name(), "acp tangent");
-    let last = log(&w).into_iter().rev().find(|e| e["type"] == "assistant").unwrap();
-    assert_eq!(last["text"], "found the answer");
-
-    // No MCP servers are attached to a side thread.
-    pool.thread_say(&w, "!mcp", None, vec![], false, Map::new()).await.unwrap();
-    assert!(idle(&w).await);
-    let mcp = log(&w).into_iter().rev().find(|e| e["type"] == "assistant").unwrap();
-    assert_eq!(mcp["text"], "[]");
-
-    // Commands are denied without a card; reads are allowed except on denied paths.
-    pool.thread_say(&w, "!tool ls", None, vec![], false, Map::new()).await.unwrap();
-    assert!(idle(&w).await);
-    assert!(log(&w).iter().any(|e| e["type"] == "system" && e["text"].as_str().unwrap_or("").contains("Blocked Bash")));
-    assert!(first.events.after(0).iter().all(|e| e["type"] != "approval"));
-
-    pool.thread_say(&w, "!dshcall read_file {\"Path\": \"/etc/hostname\"}", None, vec![], false, Map::new())
-        .await
+    // 1. Create an ACP project thread inheriting Main's ACP harness and model.
+    let t = first
+        .threads
+        .create(CreateThread {
+            name: "ACP Project".into(),
+            cwd: Some(work.display().to_string()),
+            ..CreateThread::default()
+        })
         .unwrap();
-    assert!(idle(&w).await);
-    let read_ok = log(&w).into_iter().rev().find(|e| e["type"] == "assistant").unwrap();
+    assert_eq!(t.meta().harness, "acp:fake");
+    let evs = thread_turn(&t, "!say ready on acp").await;
+    let last = evs.iter().rev().find(|e| e["type"] == "assistant").unwrap();
+    assert_eq!(last["text"], "ready on acp");
+
+    // 2. Project threads receive the seimei MCP server just like Main.
+    let evs = thread_turn(&t, "!mcp").await;
+    let mcp_text = evs.iter().rev().find(|e| e["type"] == "assistant").unwrap()["text"].as_str().unwrap_or("");
+    assert!(mcp_text.contains("\"name\": \"seimei\""), "{mcp_text}");
+
+    // 3. Approval cards land ONLY in the thread's log (never Main's events.jsonl) and mirror onto SSE as "w".
+    let main_before = first.events.last_id();
+    let mut sse = first.events.subscribe();
+    let t_before = t.log.last_id();
+    t.dispatcher.send("!tool ls", &[], vec![], &[], None, None);
+    let mut mirrored_aid = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(std::time::Duration::from_millis(200), sse.recv()).await
+            && ev["type"] == "w"
+            && ev["worker"] == json!(t.id)
+            && ev["ev"]["type"] == "approval"
+        {
+            mirrored_aid = ev["ev"]["aid"].as_str().map(String::from);
+            break;
+        }
+    }
+    let aid = mirrored_aid.expect("expected SSE-mirrored approval card for ACP thread command");
+    assert!(
+        t.log
+            .after(t_before)
+            .iter()
+            .any(|e| e["type"] == "approval" && e["aid"] == json!(aid) && e["thread"] == json!(t.id)),
+        "approval card should be stored in the thread log with thread tag"
+    );
+    assert!(
+        !after(&first, main_before).iter().any(|e| e["type"] == "approval"),
+        "thread approval card must NOT leak into Main's events.jsonl"
+    );
+    assert!(first.approvals.decide(&aid, true, Some("once".into()), None));
+    assert!(
+        until(20, || {
+            !t.dispatcher.busy()
+                && t.log.after(t_before).iter().any(|e| e["type"] == "approval_done" && e["aid"] == json!(aid))
+        })
+        .await
+    );
+
+    // 4. Reads work outside denied paths, while denied paths are blocked without opening a card.
+    let evs = thread_turn(&t, "!dshcall read_file {\"Path\": \"/etc/hostname\"}").await;
+    let read_ok = evs.iter().rev().find(|e| e["type"] == "assistant").unwrap();
     assert!(read_ok["text"].as_str().unwrap_or("").starts_with("Ran it"), "{read_ok}");
 
+    let before_denied = t.log.last_id();
     let secret = format!("!dshcall read_file {{\"Path\": \"{}\"}}", denied.display());
-    pool.thread_say(&w, &secret, None, vec![], false, Map::new()).await.unwrap();
-    assert!(idle(&w).await);
-    let read_no = log(&w).into_iter().rev().find(|e| e["type"] == "assistant").unwrap();
+    let evs = thread_turn(&t, &secret).await;
+    let read_no = evs.iter().rev().find(|e| e["type"] == "assistant").unwrap();
     assert!(read_no["text"].as_str().unwrap_or("").starts_with("Did not run it"), "{read_no}");
+    assert!(t.log.after(before_denied).iter().all(|e| e["type"] != "approval"));
 
-    // Quiet summary returns the answer without leaving events in the thread's log.
-    let before = log(&w).len();
-    let summary = pool.thread_summary(&w).await.unwrap();
-    assert!(summary.contains("The user sends this thread"), "{summary}");
-    assert!(idle(&w).await);
-    assert_eq!(log(&w).len(), before);
+    // 5. Permission mode changes persist across restart.
+    first
+        .threads
+        .update(&t.id, UpdateThread { mode: Some("acceptEdits".into()), ..UpdateThread::default() })
+        .await
+        .unwrap();
+    assert_eq!(first.threads.row(&t)["mode"], json!("acceptEdits"));
 
-    // Restart keeps the ACP thread record, harness, and model.
-    pool.close_all().await;
-    pool.acp.close_all().await;
+    first.threads.close_all().await;
+    first.pool.close_all().await;
+    first.pool.acp.close_all().await;
     drop(first);
+
     let second = make();
-    let again = second.pool.thread(&w.id).unwrap();
-    assert_eq!(again.name(), "acp tangent");
-    assert_eq!(again.rec().harness.as_deref(), Some("acp:fake"));
-    assert_eq!(again.rec().model, "opus");
+    let again = second.threads.get(&t.id).unwrap();
+    assert_eq!(again.name(), "ACP Project");
+    assert_eq!(again.meta().harness, "acp:fake");
+    assert_eq!(second.threads.row(&again)["mode"], json!("acceptEdits"));
+
+    // 6. Deleting removes log and per-thread directory.
+    let log_path = state.join("threads").join(format!("{}.jsonl", again.id));
+    let dir_path = state.join("threads").join(&again.id);
+    assert!(log_path.exists() && dir_path.is_dir());
+    second.threads.delete(&again.id).await.unwrap();
+    assert!(second.threads.get(&again.id).is_none());
+    assert!(!log_path.exists() && !dir_path.exists());
 }

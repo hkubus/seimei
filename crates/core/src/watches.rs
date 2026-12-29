@@ -113,6 +113,10 @@ pub fn mins(s: f64) -> String {
 
 /// Where a line for the dispatcher goes.
 pub type Line = Box<dyn Fn(&str) + Send + Sync>;
+/// Where a line for an owning thread (or Main when None) goes.
+pub type ThreadLine = Box<dyn Fn(Option<&str>, &str) + Send + Sync>;
+/// Looks up a project thread's display name by id.
+pub type ThreadName = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// Looks up a shikigami's current state by id, including released or aged-out workers omitted from `listing()`.
 pub type WorkerState = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// Looks up a shikigami's concise final report by id for bundled `shikigami_all_done` rules.
@@ -146,6 +150,8 @@ pub struct NewRule {
     pub shikigami: Vec<(String, String, String)>,
     /// shikigami_all_done: inline concise final reports in the fired wake-up and suppress intermediate end wake-ups.
     pub bundle: bool,
+    /// Owning project thread id; None for watches registered from Main.
+    pub owner_thread: Option<String>,
 }
 
 /// "90s", "30m", "2h", "1d" or "1h30m" in seconds.
@@ -217,6 +223,12 @@ pub struct Watches {
     pub plugins: OnceLock<Arc<Plugins>>,
     /// The dispatcher's wake, for WAKES rules: the line starts a turn. Without it they go to tell.
     pub wake: OnceLock<Line>,
+    /// Thread-aware wake callback: routes WAKES rules to the owning project thread (or Main when None).
+    pub wake_for: OnceLock<ThreadLine>,
+    /// Thread-aware passive note callback: routes non-waking watch notices to the owning project thread.
+    pub tell_for: OnceLock<ThreadLine>,
+    /// Resolves an owning thread id to its display name for the Watches page.
+    pub thread_name: OnceLock<ThreadName>,
     /// What runs a command apart from seimei's service, so a restart of seimei does not end it; empty runs it as is.
     pub detach: OnceLock<Vec<String>>,
     /// Looks up a shikigami's live state by id so `shikigami_all_done` observes released workers and add-time races.
@@ -241,6 +253,9 @@ impl Watches {
             sessions: Mutex::default(),
             plugins: OnceLock::new(),
             wake: OnceLock::new(),
+            wake_for: OnceLock::new(),
+            tell_for: OnceLock::new(),
+            thread_name: OnceLock::new(),
             detach: OnceLock::new(),
             worker_state: OnceLock::new(),
             worker_report: OnceLock::new(),
@@ -338,6 +353,9 @@ impl Watches {
             }
             _ => {}
         }
+        if let Some(tid) = r.owner_thread.as_deref().filter(|s| !s.is_empty()) {
+            rule["owner_thread"] = json!(tid);
+        }
         {
             let mut rules = self.rules.lock().unwrap();
             rules.push(rule.clone());
@@ -369,6 +387,53 @@ impl Watches {
             }
         }
         Ok(rule)
+    }
+
+    fn dispatch_wake(&self, owner: Option<&str>, text: &str) {
+        if let Some(f) = self.wake_for.get() {
+            f(owner, text);
+        } else if let Some(wake) = self.wake.get() {
+            wake(text);
+        } else {
+            self.dispatch_tell(owner, text);
+        }
+    }
+
+    fn dispatch_tell(&self, owner: Option<&str>, text: &str) {
+        if let Some(f) = self.tell_for.get() {
+            f(owner, text);
+        } else {
+            (self.tell)(text);
+        }
+    }
+
+    /// Owning project thread id of a rule, or None for Main.
+    pub fn owner_of(&self, id: &str) -> Option<String> {
+        self.rules
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .and_then(|r| r["owner_thread"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    }
+
+    /// Reassigns watch rules owned by a deleted thread back to Main so active watches still fire.
+    pub fn reassign_owner(&self, deleted_thread: &str) {
+        let mut rules = self.rules.lock().unwrap();
+        let mut changed = false;
+        for r in rules.iter_mut() {
+            if r["owner_thread"].as_str() == Some(deleted_thread) {
+                if let Some(o) = r.as_object_mut() {
+                    o.remove("owner_thread");
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            save_json(&self.path, &*rules);
+        }
     }
 
     /// Whether `worker_id` is covered by an active (or just-fired) bundled `shikigami_all_done` watch.
@@ -578,17 +643,15 @@ impl Watches {
         if !note.is_empty() {
             text += &format!("\nYour note: {note}");
         }
+        let owner = r["owner_thread"].as_str().filter(|s| !s.is_empty());
         if !as_text(&r["title"]).is_empty() {
             let key = r["key"].as_str().filter(|k| !k.is_empty());
             let level = Some(as_text(&r["level"])).filter(|l| !l.is_empty()).unwrap_or("normal".into());
-            let n = self.push.ping(&fill(&r["title"]), &fill(&r["body"]), &level, key, r["reply"] == true);
+            let n = self.push.ping_for(owner, &fill(&r["title"]), &fill(&r["body"]), &level, key, r["reply"] == true);
             text += &format!("\nPinged the user \"{}\" to {n} phone(s).", fill(&r["title"]));
         }
         text += more;
-        match self.wake.get() {
-            Some(wake) => wake(&text),
-            None => (self.tell)(&text),
-        }
+        self.dispatch_wake(owner, &text);
     }
 
     /// Commands that ended: each wakes the dispatcher with its exit code and last lines.
@@ -773,8 +836,17 @@ impl Watches {
                 }
             };
             let running = trigger == "command_exits" && Watches::running(&r);
-            out.push(json!({"id": r["id"], "group": group, "title": head, "sub": sub, "at": at,
-                "every": r["every"], "running": running}));
+            let owner = r["owner_thread"].as_str().filter(|s| !s.is_empty());
+            let owner_name = owner.and_then(|id| self.thread_name.get().and_then(|f| f(id)));
+            let mut row = json!({"id": r["id"], "group": group, "title": head, "sub": sub, "at": at,
+                "every": r["every"], "running": running});
+            if let Some(tid) = owner {
+                row["owner_thread"] = json!(tid);
+                if let Some(name) = owner_name {
+                    row["owner_thread_name"] = json!(name);
+                }
+            }
+            out.push(row);
         }
         out
     }
@@ -899,9 +971,16 @@ impl Watches {
         let detail = chars(detail, 300);
         let fill = |x: &Value| as_text(x).replace("{name}", name).replace("{detail}", &detail);
         for r in hits {
+            let owner = r["owner_thread"].as_str().filter(|s| !s.is_empty());
             let key = r["key"].as_str().filter(|k| !k.is_empty());
-            let n =
-                self.push.ping(&fill(&r["title"]), &fill(&r["body"]), &as_text(&r["level"]), key, r["reply"] == true);
+            let n = self.push.ping_for(
+                owner,
+                &fill(&r["title"]),
+                &fill(&r["body"]),
+                &as_text(&r["level"]),
+                key,
+                r["reply"] == true,
+            );
             let repeat = crate::util::flag(&r["repeat"]);
             {
                 let mut rules = self.rules.lock().unwrap();
@@ -911,11 +990,14 @@ impl Watches {
                 save_json(&self.path, &*rules);
             }
             let done = if repeat { "" } else { "; the rule is done" };
-            (self.tell)(&format!(
-                "watch {} fired ({trigger} {name}): pinged the user \"{}\" to {n} phone(s){done}",
-                as_text(&r["id"]),
-                fill(&r["title"])
-            ));
+            self.dispatch_tell(
+                owner,
+                &format!(
+                    "watch {} fired ({trigger} {name}): pinged the user \"{}\" to {n} phone(s){done}",
+                    as_text(&r["id"]),
+                    fill(&r["title"])
+                ),
+            );
         }
     }
 
@@ -1021,12 +1103,16 @@ impl Watches {
             gone
         };
         for r in gone {
-            (self.tell)(&format!(
-                "watch {} ({} {}) expired without firing",
-                as_text(&r["id"]),
-                as_text(&r["trigger"]),
-                as_text(&r["target"])
-            ));
+            let owner = r["owner_thread"].as_str().filter(|s| !s.is_empty());
+            self.dispatch_tell(
+                owner,
+                &format!(
+                    "watch {} ({} {}) expired without firing",
+                    as_text(&r["id"]),
+                    as_text(&r["trigger"]),
+                    as_text(&r["target"])
+                ),
+            );
         }
     }
 

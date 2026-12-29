@@ -147,6 +147,8 @@ pub type OwnSpec = Box<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 pub type ShareTools = Box<dyn Fn(u32, &str, &Value) -> Value + Send + Sync>;
 /// The dispatcher's own MCP server: one JSON-RPC message to its response, None for a notification or when seimei is shutting down.
 pub type SeimeiTools = Box<dyn Fn(Value) -> Fut<'static, Option<Value>> + Send + Sync>;
+/// Thread-aware `seimei` MCP server callback: receives the JSON-RPC message and optional owning thread id.
+pub type SeimeiToolsFor = Box<dyn Fn(Value, Option<String>) -> Fut<'static, Option<Value>> + Send + Sync>;
 
 /// One enabled plugin: its MCP server entry and the text it adds to the prompts.
 pub struct Plugin {
@@ -188,6 +190,8 @@ pub struct Plugins {
     pub own_spec: OnceLock<OwnSpec>,
     /// The dispatcher's own tools, for a harness that cannot serve them in-process; set by the server.
     pub seimei: OnceLock<SeimeiTools>,
+    /// Thread-aware seimei tools callback, used when a project thread calls `/_mcp/seimei` or `plugin seimei`.
+    pub seimei_for: OnceLock<SeimeiToolsFor>,
     /// `seimei mcp` in the user's own sessions; set by the worker pool.
     pub share: OnceLock<ShareTools>,
 }
@@ -289,6 +293,7 @@ impl Plugins {
             own: OnceLock::new(),
             own_spec: OnceLock::new(),
             seimei: OnceLock::new(),
+            seimei_for: OnceLock::new(),
             share: OnceLock::new(),
         };
         let enabled = cfg.get("enabled").and_then(|e| e.as_array()).cloned().unwrap_or_default();
@@ -590,16 +595,33 @@ impl Plugins {
     /// A session's own tools as an MCP server, for an agent that cannot be served in-process: a shikigami's (ask, board), or the dispatcher's with no worker.
     /// Call after servers(): its token then carries the granted plugins and these.
     pub fn own_server(&self, who: &str, worker: Option<&str>) -> Map<String, Value> {
-        self.build_own_server(who, worker, self.http_base.get().map(String::as_str))
+        let own = if worker.is_some() { "shikigami" } else { "seimei" };
+        self.build_own_server_named(who, worker, own, self.http_base.get().map(String::as_str))
     }
 
     /// The same, always as a stdio MCP server (fallback for harnesses without HTTP MCP).
     pub fn own_stdio_server(&self, who: &str, worker: Option<&str>) -> Map<String, Value> {
-        self.build_own_server(who, worker, None)
+        let own = if worker.is_some() { "shikigami" } else { "seimei" };
+        self.build_own_server_named(who, worker, own, None)
     }
 
-    fn build_own_server(&self, who: &str, worker: Option<&str>, http_base: Option<&str>) -> Map<String, Value> {
-        let own = if worker.is_some() { "shikigami" } else { "seimei" };
+    /// The `seimei` own MCP server for a project thread (carries the thread id in its grant while exposing `seimei` tools).
+    pub fn own_seimei_server(&self, who: &str, thread: &str) -> Map<String, Value> {
+        self.build_own_server_named(who, Some(thread), "seimei", self.http_base.get().map(String::as_str))
+    }
+
+    /// The same, always as a stdio MCP server.
+    pub fn own_seimei_stdio_server(&self, who: &str, thread: &str) -> Map<String, Value> {
+        self.build_own_server_named(who, Some(thread), "seimei", None)
+    }
+
+    fn build_own_server_named(
+        &self,
+        who: &str,
+        worker: Option<&str>,
+        own: &str,
+        http_base: Option<&str>,
+    ) -> Map<String, Value> {
         let mut names = (self.tokens.lock().unwrap().values())
             .find(|g| g.who == who && g.worker.as_deref() == worker)
             .map(|g| g.plugins.clone())
@@ -657,10 +679,7 @@ impl Plugins {
             return Ok(None);
         }
         if plugin == "seimei" {
-            if grant.worker.is_some() {
-                return Err(McpError::Forbidden);
-            }
-            if self.seimei.get().is_none() {
+            if self.seimei_for.get().is_none() && self.seimei.get().is_none() {
                 return Err(McpError::NotFound);
             }
         } else if plugin == "shikigami" {
@@ -676,8 +695,7 @@ impl Plugins {
         let approvals = approvals.clone();
         let task = tokio::spawn(async move {
             if plugin_owned == "seimei" {
-                let tools = me.seimei.get()?;
-                return tools(msg).await;
+                return call_seimei_grant(&me, msg, grant.worker).await;
             }
             if plugin_owned == "shikigami" {
                 let worker = grant.worker?;
@@ -862,15 +880,15 @@ impl Plugins {
                                 _ = rd.read_u8() => return,
                             }
                         } else {
-                            let tools =
-                                me.seimei.get().filter(|_| g.worker.is_none() && g.plugins.iter().any(|p| p == "seimei"));
-                            let Some(tools) = tools else {
+                            let has_seimei = (me.seimei_for.get().is_some() || me.seimei.get().is_some())
+                                && g.plugins.iter().any(|p| p == "seimei");
+                            if !has_seimei {
                                 let _ = wr.write_all(b"{\"error\": \"this session has no seimei tools\"}\n").await;
                                 return;
-                            };
+                            }
                             // The call went away (cancelled, or its session ended): drop it, cards and all.
                             tokio::select! {
-                                r = tools(req["message"].clone()) => json!({"result": r}),
+                                r = call_seimei_grant(&me, req["message"].clone(), g.worker.clone()) => json!({"result": r}),
                                 _ = rd.read_u8() => return,
                             }
                         }
@@ -926,6 +944,17 @@ impl Plugins {
                 let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
             });
         }
+    }
+}
+
+/// Forwards a `seimei` MCP JSON-RPC message, honoring an optional owning project thread id.
+async fn call_seimei_grant(plugins: &Plugins, msg: Value, thread: Option<String>) -> Option<Value> {
+    if let Some(f) = plugins.seimei_for.get() {
+        f(msg, thread).await
+    } else if thread.is_none() {
+        (plugins.seimei.get()?)(msg).await
+    } else {
+        None
     }
 }
 

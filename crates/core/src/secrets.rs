@@ -141,6 +141,11 @@ impl Secrets {
 
     /// The secret tool: list them, or ask with a card and wait for the value, a refusal or the expiry.
     pub async fn tool(&self, a: &Value) -> Value {
+        self.tool_for(a, "seimei", None).await
+    }
+
+    /// Like `tool`, scoped to a caller label and optional owning project thread id.
+    pub async fn tool_for(&self, a: &Value, who: &str, worker: Option<&str>) -> Value {
         if flag(&a["list"]) {
             return self.listing();
         }
@@ -174,7 +179,7 @@ impl Secrets {
         let what = json!({"action": "secret", "target": "ask you for a secret", "detail": detail,
             "secret": {"name": name, "label": label, "reason": reason, "multiline": multiline, "replaces": replaces}});
         let wait = *self.approvals.wait.lock().unwrap();
-        let answer = self.approvals.card_as(aid.clone(), what, "seimei", None, Some(wait), None).await;
+        let answer = self.approvals.card_as(aid.clone(), what, who, worker, Some(wait), None).await;
         let given = self.open.lock().unwrap().remove(&aid).and_then(|o| o.given);
         // What was saved decides: a value that came at the instant the card expired is still saved.
         match (answer.outcome, given) {

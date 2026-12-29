@@ -20,7 +20,6 @@ pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum Role {
     Dispatcher { name: String, checklist: PathBuf, compact_window: i64 },
     Worker,
-    Thread,
 }
 
 /// How a turn ended.
@@ -104,7 +103,7 @@ pub trait Callbacks: seimei_proto::Handler {
     }
 }
 
-/// What a session starts from (dispatcher, shikigami, or side thread).
+/// What a session starts from (dispatcher, project thread, or shikigami).
 pub struct Spec {
     pub role: Role,
     /// Display/log label for stderr warnings (e.g. "dispatcher" or worker name).
@@ -127,7 +126,7 @@ pub struct Spec {
     pub agent: Option<Agent>,
     /// The login account pick for an agent with account_command: "auto" or a name; None leaves it to the helper.
     pub account: Option<String>,
-    /// Shared ACP process pool, shared across the dispatcher, shikigami and side threads.
+    /// Shared ACP process pool, shared across the dispatcher, project threads and shikigami.
     pub acp: Arc<seimei_proto::acp::Pool>,
     /// The plugins' MCP servers (Streamable HTTP or stdio).
     pub mcp_servers: Map<String, Value>,

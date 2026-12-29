@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::{Ev, Fut, Harness, Role, Spec, TurnEnd};
 use crate::dispatcher::result_text;
 use crate::util::as_text;
-use crate::workers::{THREAD_TOOLS, harness};
+use crate::workers::harness;
 
 /// The only skills a shikigami sees (the rest only fill its context).
 const WORKER_SKILLS: [&str; 2] = ["code-review", "simplify"];
@@ -285,20 +285,6 @@ fn options(spec: Spec) -> Options {
             opts.hooks = harness::hooks(&["done", "nudge", "style"]);
             opts.settings = Some(harness::settings(&spec.deny, None));
             opts.extra_args = vec![("name".into(), Some(format!("shikigami {}", spec.label)))];
-        }
-        Role::Thread => {
-            // Only the allowed look-up tools run; anything else is denied without a card.
-            opts.permission_mode = Some("dontAsk".into());
-            opts.allowed_tools = THREAD_TOOLS.map(String::from).to_vec();
-            opts.system_prompt = SystemPrompt::Custom(spec.prompt);
-            opts.skills = Some(vec![]);
-            opts.hooks = harness::hooks(&["done", "style"]);
-            opts.settings = Some(harness::settings(&spec.deny, None));
-            opts.extra_args = vec![
-                ("name".into(), Some(format!("side thread {}", spec.label))),
-                ("tools".into(), Some(THREAD_TOOLS.join(","))),
-                ("strict-mcp-config".into(), None),
-            ];
         }
     }
     opts.env = env;

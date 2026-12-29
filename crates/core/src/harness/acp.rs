@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Callbacks, Ev, Fut, Harness, Role, Spec, TurnEnd};
 use crate::util::sh_quote;
-use crate::workers::{THREAD_TOOLS, first_line};
+use crate::workers::first_line;
 
 /// Idle pause after the last text chunk before checking whether an Antigravity turn has settled while a background task holds `session/prompt` open.
 const AGY_TEXT_IDLE: Duration = Duration::from_millis(1500);
@@ -109,7 +109,6 @@ impl Session {
         let own_name = match spec.role {
             Role::Dispatcher { .. } => Some("seimei"),
             Role::Worker => Some("shikigami"),
-            Role::Thread => None,
         };
         let mut http = Map::new();
         let mut stdio = Map::new();
@@ -163,7 +162,14 @@ impl Session {
         if let Some(name) = own_name {
             own.insert(0, format!("mcp__{name}"));
         }
-        let side = || -> Arc<dyn acp::Handler> { Arc::new(AcpSide { cb: spec.handler.clone(), own: own.clone() }) };
+        let side = || -> Arc<dyn acp::Handler> {
+            Arc::new(AcpSide {
+                cb: spec.handler.clone(),
+                own: own.clone(),
+                cwd: spec.cwd.clone(),
+                denied: spec.deny.clone(),
+            })
+        };
         let open = async |opts: &acp::Options| match a.protocol.as_str() {
             "codex" => codex::connect(opts.clone(), side()).await,
             _ => spec.acp.connect(opts.clone(), side()).await,
@@ -916,32 +922,27 @@ fn path_denied(input: &Value, cwd: &Path, denied: &[String]) -> bool {
     false
 }
 
-/// Side-thread permission check for ACP agents: look-up tools only, denied paths blocked, never a card.
-pub fn acp_thread_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String]) -> Mode {
-    if !THREAD_TOOLS.contains(&tool) {
-        return Mode::Deny("side threads are read-only".into());
-    }
-    if path_denied(input, cwd, denied) {
-        return Mode::Deny("that path is denied".into());
-    }
-    Mode::Allow
-}
-
 /// Bridges an ACP or Codex agent's requests onto seimei's [`Callbacks`]: permissions, process registration, and questions.
 /// Only the once options are ever picked: an agent's always rules would be rules seimei cannot see.
 struct AcpSide {
     cb: Arc<dyn Callbacks>,
     own: Vec<String>,
+    cwd: PathBuf,
+    denied: Vec<String>,
 }
 
 impl acp::Handler for AcpSide {
     fn permission(&self, req: acp::PermissionRequest) -> BoxFuture<acp::Outcome> {
-        let (cb, own) = (self.cb.clone(), self.own.clone());
+        let (cb, own, cwd, denied) = (self.cb.clone(), self.own.clone(), self.cwd.clone(), self.denied.clone());
         Box::pin(async move {
             let pick = |kind: &str| req.options.iter().find(|o| o.kind == kind).map(|o| o.id.clone());
             let reject = pick("reject_once").map_or(acp::Outcome::Cancelled, acp::Outcome::Selected);
             let Some(allow) = pick("allow_once") else { return reject };
             let (tool, input) = shaped(&req.tool);
+            if path_denied(&input, &cwd, &denied) {
+                cb.denied_acp(&tool, "that path is denied");
+                return reject;
+            }
             match cb.check_acp(&tool, &input, &own) {
                 Mode::Allow => return acp::Outcome::Selected(allow),
                 Mode::Deny(why) => {
@@ -1333,26 +1334,6 @@ mod tests {
             ..acp::ToolCall::default()
         };
         assert_eq!(shaped(&search), ("WebSearch".into(), json!({"query": "rust async"})));
-    }
-
-    #[test]
-    fn acp_thread_mode_allows_lookups_and_blocks_writes_and_denied_paths() {
-        let denied = vec!["/srv/auth.json".to_string(), "/srv/signing/".to_string()];
-        let cwd = Path::new("/srv");
-        assert_eq!(acp_thread_mode("Read", &json!({"file_path": "/etc/hostname"}), cwd, &denied), Mode::Allow);
-        assert_eq!(acp_thread_mode("WebSearch", &json!({"query": "rust"}), cwd, &denied), Mode::Allow);
-        assert_eq!(acp_thread_mode("WebFetch", &json!({"url": "https://example.com"}), cwd, &denied), Mode::Allow);
-        assert!(matches!(acp_thread_mode("Bash", &json!({"command": "ls"}), cwd, &denied), Mode::Deny(_)));
-        assert!(matches!(acp_thread_mode("Write", &json!({"file_path": "/tmp/x"}), cwd, &denied), Mode::Deny(_)));
-        assert!(matches!(
-            acp_thread_mode("Read", &json!({"file_path": "/srv/auth.json"}), cwd, &denied),
-            Mode::Deny(_)
-        ));
-        assert!(matches!(acp_thread_mode("Read", &json!({"file_path": "auth.json"}), cwd, &denied), Mode::Deny(_)));
-        assert!(matches!(
-            acp_thread_mode("Grep", &json!({"SearchPath": "/srv/sub/../signing/key.pem"}), cwd, &denied),
-            Mode::Deny(_)
-        ));
     }
 
     #[tokio::test]

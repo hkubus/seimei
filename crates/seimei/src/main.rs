@@ -500,7 +500,7 @@ fn main() {
                 let acp_budget = AGENTS_CLOSE.saturating_sub(sessions_budget);
                 let _ = tokio::time::timeout(
                     sessions_budget,
-                    async { tokio::join!(app.dispatcher.close(), app.pool.close_all()) },
+                    async { tokio::join!(app.dispatcher.close(), app.threads.close_all(), app.pool.close_all()) },
                 )
                 .await;
                 let _ = tokio::time::timeout(acp_budget, app.pool.acp.close_all()).await;
@@ -533,6 +533,7 @@ fn main() {
         let started_at = seimei_core::util::now();
         tokio::spawn(deploy_note(state.clone(), app.dispatcher.clone(), app.watches.clone(), started_at));
         tokio::spawn(app.dispatcher.clone().run());
+        app.threads.start();
         tokio::spawn(app.usage.clone().poll_loop());
         tokio::spawn(app.pool.clone().sweep());
         // Done tasks leave the board a day after they are done, even when nothing else changes it.
@@ -574,11 +575,11 @@ fn main() {
             }
         });
         // USR2 from deploy.sh before it restarts seimei: a session its harness cannot resume hands off first.
-        let d = app.dispatcher.clone();
+        let (d, th) = (app.dispatcher.clone(), app.threads.clone());
         tokio::spawn(async move {
             let mut usr2 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2()).unwrap();
             while usr2.recv().await.is_some() {
-                d.handoff().await;
+                tokio::join!(d.handoff(), th.handoff_all());
             }
         });
         tokio::spawn(push.run());
@@ -593,7 +594,7 @@ fn main() {
             tick.tick().await;
             loop {
                 tick.tick().await;
-                if !trim_app.dispatcher.busy() && trim_app.pool.running() == 0 {
+                if !trim_app.dispatcher.busy() && !trim_app.threads.any_busy() && trim_app.pool.running() == 0 {
                     trim_app.cost.evict_idle();
                     trim_app.usage.evict_idle();
                     trim_app.worker_events.evict_idle();
@@ -610,13 +611,14 @@ fn main() {
                 }
             }
         });
-        let (d, pool, ev, update_brand) = (app.dispatcher.clone(), app.pool.clone(), events.clone(), app.brand.clone());
-        let d2 = d.clone();
+        let (d, th, pool, ev, update_brand) =
+            (app.dispatcher.clone(), app.threads.clone(), app.pool.clone(), events.clone(), app.brand.clone());
+        let (d2, th2) = (d.clone(), th.clone());
         tokio::spawn(update::restart_when_idle(
             state.clone(),
-            move || !d.busy() && pool.running() == 0,
+            move || !d.busy() && !th.any_busy() && pool.running() == 0,
             async move |version: &str| {
-                d2.handoff().await;
+                tokio::join!(d2.handoff(), th2.handoff_all());
                 let text = format!("Restarting on {update_brand} {version}.");
                 let _ = ev.add(serde_json::json!({"type": "system", "text": text}));
                 ev.close();

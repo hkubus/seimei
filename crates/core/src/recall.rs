@@ -210,10 +210,24 @@ pub fn block_at(notes: &Path, events: &[Event], state: &str, today: NaiveDate) -
 /// Like `block_at`, with an optional 1-line post-compaction recall reminder when hooks do not run pre-compact.
 pub fn block_at_for(notes: &Path, events: &[Event], state: &str, today: NaiveDate, agy_hint: bool) -> String {
     let dir = notes.parent().unwrap_or(Path::new("."));
-    let rules_path = dir.join("rules.md");
-    let state_path = dir.join("state.md");
-    let assets_path = dir.join("assets.md");
-    let has_split = rules_path.is_file() || state_path.is_file() || assets_path.is_file();
+    block_with_rules_at_for(dir, notes, events, state, today, agy_hint)
+}
+
+/// Like `block_at_for`, reading shared standing rules from `rules_dir/rules.md` alongside per-thread `notes`.
+pub fn block_with_rules_at_for(
+    rules_dir: &Path,
+    notes: &Path,
+    events: &[Event],
+    state: &str,
+    today: NaiveDate,
+    agy_hint: bool,
+) -> String {
+    let notes_dir = notes.parent().unwrap_or(Path::new("."));
+    let same_dir = notes_dir == rules_dir;
+    let rules_path = rules_dir.join("rules.md");
+    let state_path = notes_dir.join("state.md");
+    let assets_path = notes_dir.join("assets.md");
+    let has_split = rules_path.is_file() || (same_dir && (state_path.is_file() || assets_path.is_file()));
     let notes_text = read_trimmed(notes);
     let mut warnings: Vec<String> = vec![];
     let mut body_parts: Vec<String> = vec![];
@@ -227,8 +241,8 @@ pub fn block_at_for(notes: &Path, events: &[Event], state: &str, today: NaiveDat
         }
     } else {
         let rules_text = if rules_path.is_file() { read_trimmed(&rules_path) } else { String::new() };
-        let state_text = if state_path.is_file() { read_trimmed(&state_path) } else { String::new() };
-        let assets_text = if assets_path.is_file() { read_trimmed(&assets_path) } else { String::new() };
+        let state_text = if same_dir && state_path.is_file() { read_trimmed(&state_path) } else { String::new() };
+        let assets_text = if same_dir && assets_path.is_file() { read_trimmed(&assets_path) } else { String::new() };
         let mut added = false;
         if !rules_text.is_empty() {
             let (sec, warn) = bounded_section(&rules_path, &rules_text, RULES_MAX);
@@ -276,8 +290,9 @@ pub fn block_at_for(notes: &Path, events: &[Event], state: &str, today: NaiveDat
     if !state.is_empty() {
         parts.push(state.into());
     }
-    if !state.contains("## Paused board items")
-        && let Some(paused) = paused_items_from_disk(dir)
+    if same_dir
+        && !state.contains("## Paused board items")
+        && let Some(paused) = paused_items_from_disk(rules_dir)
     {
         parts.push(format!("## Paused board items\n{paused}"));
     }
