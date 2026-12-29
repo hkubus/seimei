@@ -315,6 +315,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         var harness = ""
         var live = ""
         var liveLane = "c"
+        var liveRe = 0L
         val pending = ArrayList<Pending>()
 
         fun rebuildCache() {
@@ -670,6 +671,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             it.harness = harness
             it.live = live
             it.liveLane = liveLane
+            it.liveRe = liveRe
             it.pending.addAll(pending)
         }
         val prev = activeThreadId
@@ -695,6 +697,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         harness = next.harness
         live = next.live
         liveLane = next.liveLane
+        liveRe = next.liveRe
+        deltaRe = 0L
         pending.clear()
         pending.addAll(next.pending)
         activeThreadId = target
@@ -705,7 +709,10 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         cache.connected = ev.optBoolean("connected")
         cache.busy = ev.optBoolean("busy")
         cache.harness = ev.optString("harness")
-        if (!cache.busy) cache.live = ""
+        if (!cache.busy) {
+            cache.live = ""
+            cache.liveRe = 0L
+        }
     }
 
     private fun applyStoredToCache(ev: JSONObject, cache: ConvCache): Boolean {
@@ -713,7 +720,10 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         if (id > 0 && id <= cache.lastId) return false
         if (id > 0) cache.lastId = id
         val type = ev.str("type")
-        if (type == "assistant") cache.live = ""
+        if (type == "assistant") {
+            cache.live = ""
+            cache.liveRe = 0L
+        }
         if (type == "user" && ev.str("cid").isNotEmpty()) cache.pending.removeAll { it.cid == ev.str("cid") }
         cache.events.add(ev)
         if (cache.events.size > policy.maxChatEvents) {
@@ -863,7 +873,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                     onChatReset()
                     rebuild()
                 } else {
-                    mainCache = ConvCache()
+                    val keptPending = ArrayList(mainCache.pending)
+                    mainCache = ConvCache().also { it.pending.addAll(keptPending) }
                     chatSave?.cancel()
                     chatDirty = false
                     viewModelScope.launch(Dispatchers.IO + NonCancellable) { store.drop(Store.CHAT) }
@@ -883,7 +894,10 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                 else {
                     val text = ev.str("text")
                     if (text.isNotEmpty()) {
-                        if (mainCache.live.isEmpty()) mainCache.liveLane = if (ev.str("lane") == "t") "t" else "c"
+                        if (mainCache.live.isEmpty()) {
+                            mainCache.liveLane = if (ev.str("lane") == "t") "t" else "c"
+                            mainCache.liveRe = ev.optLong("re")
+                        }
                         mainCache.live += text
                     }
                 }
@@ -915,7 +929,10 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                     val text = ev.str("text")
                     if (text.isNotEmpty()) {
                         val c = threadCaches[wid]!!
-                        if (c.live.isEmpty()) c.liveLane = if (ev.str("lane") == "t") "t" else "c"
+                        if (c.live.isEmpty()) {
+                            c.liveLane = if (ev.str("lane") == "t") "t" else "c"
+                            c.liveRe = ev.optLong("re")
+                        }
                         c.live += text
                     }
                 } else {

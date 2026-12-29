@@ -874,13 +874,13 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             r.optJSONObject("thread")?.let(::threadRow)
             r.optJSONObject("state")?.let(::setState)
             val evs = r.optJSONArray("events").objects()
-            if (cursor == 0L) {
+            if (cursor == 0L || r.optBoolean("reset")) {
                 events = ArrayList(evs)
                 val maxEv = events.maxOfOrNull { it.optLong("id") } ?: 0L
                 lastId = maxOf(r.optLong("last"), maxEv)
                 firstId = events.firstOrNull()?.optLong("id") ?: 0L
                 hasOlder = firstId > 1
-                val echoed = events.map { it.str("cid") }.toSet()
+                val echoed = events.map { it.str("cid") }.filter { it.isNotEmpty() }.toSet()
                 pending.removeAll { it.cid in echoed }
                 rebuild()
             } else if (evs.isNotEmpty()) {

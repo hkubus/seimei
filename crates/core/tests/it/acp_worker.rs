@@ -289,7 +289,19 @@ async fn acp_shikigami() {
     w.send("!fail", None, vec![]).await.unwrap();
     assert!(until(10, || said(&w2, from) == ["Thinking it over."]).await);
     w.send("and this", None, vec![]).await.unwrap();
-    assert!(until(10, || w2.state() == "failed").await, "{}", w.state());
+    let ev2 = events.clone();
+    assert!(
+        until(10, || {
+            w2.state() == "failed"
+                && ev2
+                    .after(0)
+                    .iter()
+                    .any(|e| e["type"] == "worker" && e["worker"] == w2.id.as_str() && e["event"] == "failed")
+        })
+        .await,
+        "{}",
+        w.state()
+    );
     assert!(note(from));
     let report = events.after(0).iter().rev().find(|e| e["event"] == "failed").map(|e| e["text"].clone()).unwrap();
     assert!(
@@ -413,7 +425,19 @@ async fn acp_shikigami() {
         log(&w)
     );
     w.send("focus on tests", None, vec![]).await.unwrap();
-    assert!(until(20, || w2.state() == "done").await, "{}", w.state());
+    let ev2 = events.clone();
+    assert!(
+        until(20, || {
+            w2.state() == "done"
+                && ev2
+                    .after(0)
+                    .iter()
+                    .any(|e| e["type"] == "worker" && e["worker"] == w2.id.as_str() && e["event"] == "done")
+        })
+        .await,
+        "{}",
+        w.state()
+    );
     assert_eq!(w.rec().result, "Steered: focus on tests");
     let reports: Vec<Arc<Value>> = events
         .after(0)

@@ -252,7 +252,7 @@ fun ChatTab(vm: Seimei, lane: String) {
                     else Row(row, vm, chat = !traj) { zoom = it }
                 }
             }
-            item(key = "live") { Md(vm.live) }
+            item(key = "live") { Md(vm.live, live = true) }
             items(rows.subList(liveSplit, rows.size), key = { it.key }, contentType = { it::class }) { row ->
                 Box(if (row.key == flashing) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)) else Modifier) {
                     val quote = row.quote(if (traj) "t" else "c")

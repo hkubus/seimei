@@ -2715,7 +2715,14 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
                 reply: reply.map(|e| (*e).clone()),
             });
             let id = ev["id"].as_i64().unwrap_or(0);
-            return Ok(ok(json!({"ok": true, "mode": "parallel", "id": id, "event": app.sized(&ev)})));
+            let mode = if ev["parallel"].as_bool().unwrap_or(false) {
+                "parallel"
+            } else if ev["queued"].as_bool().unwrap_or(false) {
+                "queue"
+            } else {
+                "dispatcher"
+            };
+            return Ok(ok(json!({"ok": true, "mode": mode, "id": id, "event": app.sized(&ev)})));
         }
         if mode == "queue" {
             let ev = app.dispatcher.queue(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());

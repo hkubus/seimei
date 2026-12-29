@@ -1128,6 +1128,44 @@ impl Dispatcher {
         id
     }
 
+    /// Appends a user event unless its client id was already accepted, returning `(event, deduped)`.
+    pub(crate) fn add_user_event_dedup(&self, cid: Option<&str>, text: &str, ev: Value) -> (Event, bool) {
+        let cid_key = cid.filter(|c| !c.is_empty());
+        let mut cid_guard = cid_key.map(|_| self.recent_cids.lock().unwrap());
+        if let (Some(c), Some(recent)) = (cid_key, cid_guard.as_deref())
+            && let Some((_, existing_id)) = recent.iter().find(|(seen, _)| seen == c)
+        {
+            let existing_id = *existing_id;
+            drop(cid_guard);
+            let existing = self
+                .events
+                .get(existing_id)
+                .unwrap_or_else(|| Arc::new(json!({"id": existing_id, "type": "user", "text": text, "cid": c})));
+            return (existing, true);
+        }
+        let fallback = ev.clone();
+        let added = self.events.add(ev);
+        // The turn still goes out when the append fails; only its log line and source id are missing.
+        let ev = match added {
+            Ok(ev) => {
+                let id = ev["id"].as_i64().unwrap_or(0);
+                if let (Some(c), Some(recent)) = (cid_key, cid_guard.as_deref_mut()) {
+                    if recent.len() >= 256 {
+                        recent.pop_front();
+                    }
+                    recent.push_back((c.to_string(), id));
+                }
+                ev
+            }
+            Err(e) => {
+                eprintln!("seimei: events: {e}");
+                Arc::new(fallback)
+            }
+        };
+        drop(cid_guard);
+        (ev, false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn post(
         &self,
@@ -1179,38 +1217,11 @@ impl Dispatcher {
                 ev["files"] = json!(shown);
             }
         }
-        let cid_key = cid.filter(|c| !c.is_empty());
-        let mut cid_guard = cid_key.map(|_| self.recent_cids.lock().unwrap());
-        if let (Some(c), Some(recent)) = (cid_key, cid_guard.as_deref())
-            && let Some((_, existing_id)) = recent.iter().find(|(seen, _)| seen == c)
-        {
-            let existing_id = *existing_id;
-            drop(cid_guard);
-            return self
-                .events
-                .get(existing_id)
-                .unwrap_or_else(|| Arc::new(json!({"id": existing_id, "type": "user", "text": text, "cid": c})));
+        let (ev, deduped) = self.add_user_event_dedup(cid, text, ev);
+        if deduped {
+            return ev;
         }
-        let fallback = ev.clone();
-        let added = self.events.add(ev);
-        // The turn still goes out when the append fails; only its log line and source id are missing.
-        let (ev, id) = match added {
-            Ok(ev) => {
-                let id = ev["id"].as_i64().unwrap_or(0);
-                if let (Some(c), Some(recent)) = (cid_key, cid_guard.as_deref_mut()) {
-                    if recent.len() >= 256 {
-                        recent.pop_front();
-                    }
-                    recent.push_back((c.to_string(), id));
-                }
-                (ev, id)
-            }
-            Err(e) => {
-                eprintln!("seimei: events: {e}");
-                (Arc::new(fallback), 0)
-            }
-        };
-        drop(cid_guard);
+        let id = ev["id"].as_i64().unwrap_or(0);
         let mut text = match voice {
             Some(("", false)) => format!("[voice] {text}"),
             Some(("", true)) => format!("[voice call] {text}"),
@@ -2490,9 +2501,6 @@ impl Turns {
         let why = self.session_loop(h, rx).await;
         self.compacting = false;
         self.turn_compacted = false;
-        if self.closing.is_none() && !self.rolling_over {
-            self.requeue_deferred_offline();
-        }
         why
     }
 
@@ -5877,6 +5885,62 @@ mod tests {
         let ev2 = events.after(uid).pop().unwrap();
         assert_eq!(ev2["lane"], "t");
         assert_eq!(ev2["text"], "Filed away.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_disconnect_flashes_connected_false() {
+        struct ClosingHarness;
+        impl crate::harness::Harness for ClosingHarness {
+            fn pid(&self) -> Option<u32> {
+                None
+            }
+            fn session_id(&self) -> String {
+                "s1".into()
+            }
+            fn resumes(&self) -> bool {
+                true
+            }
+            fn send(&mut self, _text: &str, _images: &[(String, String)]) -> Result<(), String> {
+                Ok(())
+            }
+            fn recv(&mut self) -> crate::harness::Fut<'_, Option<super::Ev>> {
+                Box::pin(async { None })
+            }
+            fn interrupt(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn compact(&mut self) -> crate::harness::Fut<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn context_used(&mut self) -> crate::harness::Fut<'_, Result<i64, String>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn close(&mut self) -> crate::harness::Fut<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let (dir, events, mut t) = test_turns("");
+        let mut rx = t.d.rx.lock().unwrap().take().unwrap();
+        let mut sub = events.subscribe();
+
+        t.set(Some(true), Some(false));
+        let online_ev = sub.try_recv().expect("connected=true flash");
+        assert_eq!(online_ev["type"], "state");
+        assert_eq!(online_ev["connected"], true);
+
+        let mut h = ClosingHarness;
+        let why = t.session(&mut h, &mut rx).await;
+        assert_eq!(why, "the agent exited");
+        assert!(t.connected, "session() must leave connected=true for Dispatcher::run() to transition and flash");
+
+        t.set(Some(false), None);
+        t.requeue_deferred_offline();
+        let offline_ev = sub.try_recv().expect("connected=false flash on idle disconnect");
+        assert_eq!(offline_ev["type"], "state");
+        assert_eq!(offline_ev["connected"], false);
+        assert_eq!(offline_ev["busy"], false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

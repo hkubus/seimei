@@ -201,7 +201,7 @@ fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
                     }
                     if (liveSplit >= 0) {
                         items(rows.subList(0, liveSplit), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
-                        item("live") { Md(vm.live) }
+                        item("live") { Md(vm.live, live = true) }
                         items(rows.subList(liveSplit, rows.size), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
                     } else {
                         items(rows, key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }

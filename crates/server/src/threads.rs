@@ -381,8 +381,15 @@ async fn send_to_thread(app: &Arc<App>, t: &Arc<ProjectThread>, b: &mut Value) -
                 reply: reply.map(|e| (*e).clone()),
             });
             let id = ev["id"].as_i64().unwrap_or(0);
+            let mode = if ev["parallel"].as_bool().unwrap_or(false) {
+                "parallel"
+            } else if ev["queued"].as_bool().unwrap_or(false) {
+                "queue"
+            } else {
+                "dispatcher"
+            };
             app.threads.touch_activity(&t.id);
-            return Ok(json!({"ok": true, "mode": "parallel", "id": id, "event": app.sized(&ev)}));
+            return Ok(json!({"ok": true, "mode": mode, "id": id, "event": app.sized(&ev)}));
         }
         if mode == "queue" {
             let ev = t.dispatcher.queue(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());

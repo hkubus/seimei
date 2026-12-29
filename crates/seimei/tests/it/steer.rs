@@ -63,8 +63,17 @@ async fn run(state: PathBuf, work: PathBuf) {
 
     // Its next turn speaks only after 7 s, longer than an idle process is kept.
     w.send("!late", None, vec![]).await.unwrap();
-    let w2 = w.clone();
-    assert!(until(30, move || w2.state() != "running").await, "{}", w.state());
+    assert!(
+        until(30, || {
+            w.state() != "running"
+                && after(&app, 0)
+                    .iter()
+                    .any(|e| e["type"] == "worker" && e["worker"] == w.id.as_str() && e["event"] != "summoned")
+        })
+        .await,
+        "{}",
+        w.state()
+    );
     let r = w.rec();
     assert_eq!((w.state().as_str(), r.result.as_str()), ("done", "Looked at the late message."));
     let reports: Vec<_> = after(&app, 0)

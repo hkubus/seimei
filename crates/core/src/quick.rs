@@ -234,14 +234,10 @@ impl QuickLane {
                 .collect();
             ev["files"] = json!(chips);
         }
-        let fallback = ev.clone();
-        let logged = match self.events.add(ev) {
-            Ok(ev) => ev,
-            Err(e) => {
-                eprintln!("seimei: events: {e}");
-                Arc::new(fallback)
-            }
-        };
+        let (logged, deduped) = self.dispatcher.add_user_event_dedup(req.cid.as_deref(), &req.text, ev);
+        if deduped {
+            return logged;
+        }
         let user_id = logged["id"].as_i64().unwrap_or(0);
         let re_text = chars(&flat_case(&req.text), 300);
 
@@ -1342,6 +1338,76 @@ mod tests {
             ask_acp("mcp__proxmox__status", "status", "other", Some(json!({}))).await,
             acp::Outcome::Selected("reject".into())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quick_lane_dedups_cid_across_dispatcher_and_quick_retries() {
+        let dir = std::env::temp_dir().join(format!("seimei-quick-cid-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (audit, _plugins, tools) = test_tools(&dir);
+        let events = tools.events.clone();
+        let dispatcher = super::Dispatcher::new(
+            crate::dispatcher::Config::new(&toml::Table::new(), "default", "computer", false),
+            events.clone(),
+            &dir,
+            tools.usage.clone(),
+            tools.pool.approvals.clone(),
+            audit.clone(),
+            tools.clone(),
+        );
+        let quick = super::QuickLane::new("test".into(), dispatcher.clone(), events.clone(), tools.pool.clone(), audit);
+
+        // Hold all quick slots so any spawned quick turn parks after incrementing quick_busy without launching an agent.
+        let permits = quick.slots.acquire_many(super::MAX_CONCURRENT as u32).await.unwrap();
+
+        // 1. Idle send via Dispatcher followed by a busy retry routed to QuickLane: must not duplicate or spawn a quick turn.
+        let e1 = dispatcher.send("hello", &[], vec![], &[], Some("cid-retry-1"), None);
+        let e2 = quick.send(super::QuickRequest {
+            text: "hello".into(),
+            names: vec![],
+            images: vec![],
+            files: vec![],
+            cid: Some("cid-retry-1".into()),
+            reply: None,
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(e2["id"], e1["id"]);
+        assert_eq!(events.after(0).iter().filter(|e| e["type"] == "user").count(), 1);
+        assert_eq!(dispatcher.state()["quick_busy"], 0);
+
+        // 2. Quick send retried via QuickLane and later via Dispatcher: must keep one user event and spawn one quick turn.
+        let q1 = quick.send(super::QuickRequest {
+            text: "parallel".into(),
+            names: vec![],
+            images: vec![],
+            files: vec![],
+            cid: Some("cid-retry-2".into()),
+            reply: None,
+        });
+        let q2 = quick.send(super::QuickRequest {
+            text: "parallel".into(),
+            names: vec![],
+            images: vec![],
+            files: vec![],
+            cid: Some("cid-retry-2".into()),
+            reply: None,
+        });
+        let q3 = dispatcher.send("parallel", &[], vec![], &[], Some("cid-retry-2"), None);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(q2["id"], q1["id"]);
+        assert_eq!(q3["id"], q1["id"]);
+        assert_eq!(events.after(0).iter().filter(|e| e["type"] == "user").count(), 2);
+        assert_eq!(dispatcher.state()["quick_busy"], 1);
+
+        quick.slots.close();
+        drop(permits);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(dispatcher.state()["quick_busy"], 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

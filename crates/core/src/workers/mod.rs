@@ -2902,12 +2902,12 @@ impl Session {
                     .map(String::from)
                     .unwrap_or_else(|| format!("Failed: {reason}"));
                 let report = if text.is_empty() { why.clone() } else { format!("{why} It said: {text}") } + &unsent;
-                self.pool.report(&self.w, "failed", &report);
                 self.w.set("failed", |r| r.summary = first_line(&why, 160));
+                self.pool.report(&self.w, "failed", &report);
             } else {
                 let said = crate::util::turn_error(if text.is_empty() { &reason } else { &text }, Some(&agent_cmd));
-                self.pool.report(&self.w, "failed", &(said.clone() + &unsent));
                 self.w.set("failed", |r| r.summary = first_line(&said, 160));
+                self.pool.report(&self.w, "failed", &(said + &unsent));
             }
         } else if trivial && state == "running" && !handed_off {
             // Nothing said: most likely a replayed notification ahead of the user's message, so no report yet.
@@ -2984,24 +2984,24 @@ impl Session {
     /// Stopped: its record and its report.
     fn stopped(&self) {
         let summary = if self.timed_out { "Stopped (time budget reached)." } else { "Stopped." };
-        self.pool.report(&self.w, "stopped", "");
         self.w.set("stopped", |r| {
             r.summary = summary.into();
             r.question = None;
         });
+        self.pool.report(&self.w, "stopped", "");
     }
 
     /// Done: what it said last is its summary, result and report (suppressed into a passive note on peer handoff).
     fn done(&self, text: &str, handed_off: bool) {
+        self.w.set("done", |r| {
+            r.summary = first_line(text, 160);
+            r.result = chars(text, 4000);
+        });
         if handed_off {
             self.pool.report_peer_handoff(&self.w, text);
         } else {
             self.pool.report(&self.w, "done", text);
         }
-        self.w.set("done", |r| {
-            r.summary = first_line(text, 160);
-            r.result = chars(text, 4000);
-        });
     }
 
     fn go_idle(&mut self) {
@@ -6407,6 +6407,78 @@ mod tests {
         let err = pool.summon(mk("w2")).await.err().unwrap();
         assert!(!err.contains("already used by worktree"), "branch lock leaked: {err}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn worker_state_updates_before_report_emits() {
+        let dir = std::env::temp_dir().join(format!("seimei-worker-report-order-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = json!([{
+            "id": "w1",
+            "name": "order-check",
+            "state": "running",
+            "task": "check ordering",
+            "cwd": dir.display().to_string(),
+            "session_id": "s1",
+            "started": true,
+            "created": now(),
+            "updated": now()
+        }]);
+        std::fs::write(dir.join("workers.json"), rec.to_string()).unwrap();
+
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events: events.clone(), board, usage, approvals, audit, terminal: String::new(), plugins };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let w = pool.get("w1").unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::<[String; 4]>::new()));
+        let seen_cb = seen.clone();
+        let w_cb = w.clone();
+        events.set_on_add(move |ev| {
+            if ev["type"] == "worker" {
+                let r = w_cb.rec();
+                seen_cb.lock().unwrap().push([
+                    ev["event"].as_str().unwrap_or("").to_string(),
+                    r.state,
+                    r.summary,
+                    r.result,
+                ]);
+            }
+        });
+
+        let mut session = Session::new(w.clone());
+        session.done("all good", false);
+
+        w.set("running", |r| {
+            r.summary.clear();
+            r.result.clear();
+        });
+        session.stopped();
+
+        w.set("running", |r| {
+            r.summary.clear();
+            r.result.clear();
+        });
+        session
+            .finish(crate::harness::TurnEnd { error: Some("boom".into()), result: None, ..Default::default() })
+            .await;
+
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            vec![
+                ["done".into(), "done".into(), "all good".into(), "all good".into()],
+                ["stopped".into(), "stopped".into(), "Stopped.".into(), String::new()],
+                ["failed".into(), "failed".into(), "Failed: boom".into(), String::new()],
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
