@@ -118,7 +118,7 @@ Notes on the keys:
 - Without `effort`, the dispatcher gets the effort from Claude Code's settings (`effortLevel` and `modelSettings`). `effort` applies to Claude Code only.
 - `context` takes 200k, 256k, 400k or 1m. For a Pro plan, `seimei setup` writes sonnet and 200k.
 - `[sessions] terminal` opens a session the user takes over, as with "Open on server". It is a command line such as `foot -D {cwd} --title {title}`, and the session's command follows it. The default is `$TERMINAL`'s, else the first one installed of kitty, foot, alacritty, ghostty, wezterm, gnome-terminal, konsole and xfce4-terminal.
-- `[approvals]` takes Claude Code's mode names, see [Permission modes](#permission-modes).
+- `[approvals]` takes Claude Code's mode names, see [Permission modes](#permission-modes). Project threads inherit the dispatcher's default harness, model, effort, and permission mode when created and can override each setting per thread.
 - `deny_paths` takes absolute paths or paths under `~`, with a trailing `/` for a folder. seimei's own secrets, which [security.md](security.md) lists, are always denied, and the list adds to them. Claude Code sessions get them all as Read and Edit deny rules.
 - `[plugins.<name>]` tables configure each plugin, see [plugins.md](plugins.md).
 - Without a key in `[asr] google_key_file` or `[asr] key_file` the mic is not shown, see [asr.md](asr.md). `vocab_max` defaults to 100 and accepts up to 1,000 for Google and `keyterms` models.

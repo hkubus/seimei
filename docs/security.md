@@ -21,7 +21,7 @@ POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer to
 
 The dispatcher and every shikigami run as the user, with Bash, in the permission mode set in config. The harness's own permissions decide each tool call, and its permission prompts become cards in every mode except bypass.
 
-A side thread can only look things up: web search, web fetch, Read, Grep and Glob, with no MCP servers. Claude Code runs in dontAsk mode and ACP agents enforce the same read-only policy. Every other tool and every denied path is refused without a card.
+A project thread runs with the dispatcher's tools, enabled plugins, and its own per-thread permission mode, while enforcing the same denied paths. Approval, question, secret, and worker cards raised by a project thread or its owned shikigami appear only inside that thread's log (never in Main's log), while Main retains root override to inspect, steer, stop, or reassign any thread or worker. Project threads enforce a strict depth limit of 2 (Main -> project thread -> shikigami) and cap active workers at the thread's `worker_budget` and the global cap of 12.
 
 ### Denied paths
 
