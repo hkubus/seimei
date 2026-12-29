@@ -252,6 +252,19 @@ impl Session {
         !self.compacting && (self.is_agy || self.client.supports_steer())
     }
 
+    /// True while a permission request or interactive question tool is open on the active turn.
+    fn has_pending_prompt_wait(&self) -> bool {
+        self.client.has_pending_permission()
+            || self.client.inflight_tool_names().iter().any(|name| {
+                let low = name.to_ascii_lowercase();
+                low == "ask"
+                    || low == "askuserquestion"
+                    || low == "secret"
+                    || low.ends_with("__ask")
+                    || low.ends_with("__secret")
+            })
+    }
+
     /// Whether a steer-cancel is safe right now: only when a `self.wait`-style tool (name contains "wait") is in flight. Such tools are designed to be interrupted. Any other state (no tool, or a regular tool mid-call) waits for the natural turn end, matching the previous behavior and avoiding races with in-flight replies.
     fn safe_to_steer_cancel(&self) -> bool {
         let names = self.client.inflight_tool_names();
@@ -650,10 +663,13 @@ impl Harness for Session {
     }
 
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
-        if self.turn && !self.can_steer() {
+        let blocked = self.has_pending_prompt_wait();
+        if self.turn && (!self.can_steer() || blocked) {
             self.waiting.push((text.to_string(), images.to_vec()));
             // Queue the steer and cancel if a self.wait-style tool is in flight so it is delivered without waiting for the whole prompt.
-            self.maybe_steer_cancel();
+            if !blocked {
+                self.maybe_steer_cancel();
+            }
             return Ok(());
         }
         self.start(text, images)

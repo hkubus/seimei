@@ -50,7 +50,7 @@ pub const TRIGGERS: [(&str, &str); 13] = [
     ),
     (
         "time",
-        "wakes you at target (HH:MM, YYYY-MM-DD HH:MM, or a delay like 30m or 2h), and again each every when given; with check (a shell command, approved on a card first), seimei runs it niced on each tick and wakes you only when it exits non-zero or its stdout changes",
+        "wakes you at target (HH:MM, YYYY-MM-DD HH:MM, or a delay like 30m or 2h), and again each every when given; with check (a shell command, approved on a card first), seimei runs it niced on each tick, records the first exit-0 stdout silently as baseline, and wakes you only when it exits non-zero or its stdout changes",
     ),
     (
         "after_reboot",
@@ -1173,7 +1173,9 @@ impl Watches {
                 let res = run_check_with_timeout(&check_cmd, Duration::from_secs(timeout_secs));
                 let prev_hash = r["last_hash"].as_str();
                 let failed = res.exit_code != Some(0);
-                let changed = prev_hash != Some(res.stdout_hash.as_str());
+                // First exit-0 observation establishes baseline silently so recurring watches do not false-alarm on startup.
+                let first_baseline = prev_hash.is_none() && !failed;
+                let changed = prev_hash.is_some() && prev_hash != Some(res.stdout_hash.as_str());
                 if every.is_some() {
                     let mut rules = self.rules.lock().unwrap();
                     let Some(x) = rules.iter_mut().find(|x| x["id"] == r["id"]) else { continue };
@@ -1183,7 +1185,7 @@ impl Watches {
                     x["last_output"] = json!(chars(&res.stdout, CHECK_OUT_CHARS));
                     save_json(&self.path, &*rules);
                 }
-                if !failed && !changed {
+                if first_baseline || (!failed && !changed) {
                     continue;
                 }
                 let cmd = chars(&check_cmd, 200);
@@ -1946,8 +1948,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn prechecked_watch_skips_unchanged_and_wakes_on_change_or_nonzero() {
+    #[tokio::test]
+    async fn prechecked_watch_skips_unchanged_and_wakes_on_change_or_nonzero() {
         let (dir, w, woke) = test_watches("poll");
         let state_file = dir.join("out.txt");
         let code_file = dir.join("code.txt");
@@ -1965,6 +1967,7 @@ mod tests {
                 target: "1m".into(),
                 every: "5m".into(),
                 check: cmd,
+                title: "Status alert".into(),
                 note: "inspect status".into(),
                 ..Default::default()
             })
@@ -1972,14 +1975,9 @@ mod tests {
         let id = r["id"].as_str().unwrap().to_string();
         let due0 = r["due"].as_f64().unwrap();
 
-        // Tick 1: first observation wakes with exit 0 and stdout, and persists state.
+        // Tick 1: first exit-0 observation records baseline silently without waking or firing a title push.
         w.tick_at(due0 + 1.0);
-        let got = std::mem::take(&mut *woke.lock().unwrap());
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert!(got[0].contains(&format!("watch {id} fired:")), "{}", got[0]);
-        assert!(got[0].contains("exited with 0"), "{}", got[0]);
-        assert!(got[0].contains("status: green"), "{}", got[0]);
-        assert!(got[0].contains("Your note: inspect status"), "{}", got[0]);
+        assert!(woke.lock().unwrap().is_empty(), "first exit-0 baseline must not wake or ping");
         let cur = w.rules().into_iter().find(|x| x["id"] == id).unwrap();
         assert_eq!(cur["last_checked"].as_f64(), Some(due0 + 1.0));
         assert_eq!(cur["last_exit"], json!(0));
@@ -2003,9 +2001,11 @@ mod tests {
         w.tick_at(due2 + 3.0);
         let got = std::mem::take(&mut *woke.lock().unwrap());
         assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains(&format!("watch {id} fired:")), "{}", got[0]);
         assert!(got[0].contains("output changed (exit 0)"), "{}", got[0]);
         assert!(got[0].contains("truncated"), "{}", got[0]);
         assert!(got[0].contains("changed ''' "), "{}", got[0]);
+        assert!(got[0].contains("Your note: inspect status"), "{}", got[0]);
         let cur3 = w.rules().into_iter().find(|x| x["id"] == id).unwrap();
         assert_ne!(cur3["last_hash"].as_str(), Some(h1.as_str()));
         assert_eq!(cur3["last_checked"].as_f64(), Some(due2 + 3.0));
@@ -2021,6 +2021,37 @@ mod tests {
         let cur4 = w.rules().into_iter().find(|x| x["id"] == id).unwrap();
         assert_eq!(cur4["last_exit"], json!(2));
         assert_eq!(cur4["last_checked"].as_f64(), Some(due3 + 4.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prechecked_watch_wakes_on_nonzero_first_tick() {
+        let (dir, w, woke) = test_watches("poll-fail-first");
+        let r = w
+            .add(NewRule {
+                trigger: "time".into(),
+                target: "1m".into(),
+                every: "5m".into(),
+                check: "echo 'down'; echo 'err detail' >&2; exit 3".into(),
+                title: "Service down".into(),
+                note: "investigate".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = r["id"].as_str().unwrap().to_string();
+        let due0 = r["due"].as_f64().unwrap();
+
+        // First tick exits non-zero: must still wake/ping immediately.
+        w.tick_at(due0 + 1.0);
+        let got = std::mem::take(&mut *woke.lock().unwrap());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains(&format!("watch {id} fired:")), "{}", got[0]);
+        assert!(got[0].contains("exited with 3"), "{}", got[0]);
+        assert!(got[0].contains("down"), "{}", got[0]);
+        assert!(got[0].contains("err detail"), "{}", got[0]);
+        let cur = w.rules().into_iter().find(|x| x["id"] == id).unwrap();
+        assert_eq!(cur["last_exit"], json!(3));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

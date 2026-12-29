@@ -1474,16 +1474,20 @@ impl Worker {
             }
         }
         if wake_coordinator {
-            let why = if capped {
-                format!("the hop budget is spent ({}/{})", swarm.hop_count, swarm.max_hops)
+            let post_id = swarm.board.last().map(|p| p.id).unwrap_or(0);
+            let (why, key) = if capped {
+                (
+                    format!("the hop budget is spent ({}/{})", swarm.hop_count, swarm.max_hops),
+                    format!("swarm:{}:capped", swarm.id),
+                )
             } else {
-                format!("{} posted: {}", from, chars(&body, 500))
+                (format!("{} posted: {}", from, chars(&body, 500)), format!("swarm:{}:post:{post_id}", swarm.id))
             };
             pool.notify_for(
                 swarm.owner_thread.as_deref(),
                 &format!("Swarm \"{}\" ({}): {why}.", swarm.title, swarm.id),
                 true,
-                Some(&format!("swarm:{}", swarm.id)),
+                Some(&key),
             );
         }
         let mut said = format!("Posted to swarm \"{}\" (hop {}/{})", swarm.title, swarm.hop_count, swarm.max_hops);
@@ -4020,7 +4024,7 @@ impl Pool {
                     s.title, s.id
                 ),
                 true,
-                Some(&format!("swarm:{}", s.id)),
+                Some(&format!("swarm:{}:done", s.id)),
             );
         }
     }
@@ -6480,5 +6484,18 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swarm_coordinator_posts_merge_without_dropping_burst_siblings() {
+        let mut batch = Batch::new();
+        queue(&mut batch, "Swarm \"audit\" (sw1): ux-1 posted: slice 1.", true, Some("swarm:sw1:post:1"));
+        queue(&mut batch, "Swarm \"audit\" (sw1): ux-2 posted: slice 2.", true, Some("swarm:sw1:post:2"));
+        let out = flushed(&batch);
+        assert_eq!(out.len(), 1, "{out:?}");
+        let Out::Wake(text) = &out[0] else { panic!("expected Wake: {out:?}") };
+        assert!(text.contains("Events:\n"), "{text}");
+        assert!(text.contains("- Swarm \"audit\" (sw1): ux-1 posted: slice 1."), "{text}");
+        assert!(text.contains("- Swarm \"audit\" (sw1): ux-2 posted: slice 2."), "{text}");
     }
 }

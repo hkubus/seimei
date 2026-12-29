@@ -180,6 +180,19 @@ fn read_trimmed(path: &Path) -> String {
     std::fs::read(path).map(|b| String::from_utf8_lossy(&b).trim().to_string()).unwrap_or_default()
 }
 
+/// Reads `<rules_dir>/rules.md` trimmed and capped to `RULES_MAX`, returning empty string if missing or empty.
+pub fn read_rules(rules_dir: &Path) -> String {
+    let path = rules_dir.join("rules.md");
+    if !path.is_file() {
+        return String::new();
+    }
+    let text = read_trimmed(&path);
+    if text.is_empty() {
+        return String::new();
+    }
+    clip(&text, RULES_MAX, &format!("clipped at {RULES_MAX} chars; read {} for the rest", path.display()))
+}
+
 fn bounded_section(path: &Path, text: &str, cap: usize) -> (String, Option<String>) {
     let count = text.chars().count();
     if count <= cap {

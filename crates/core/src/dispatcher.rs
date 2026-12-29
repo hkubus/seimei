@@ -59,6 +59,26 @@ const ROLLOVER_RECAP_MAX: usize = 2000;
 
 /// Idle this long after a turn on a project thread: disconnect the subprocess cleanly while preserving its session.
 pub const THREAD_IDLE_DISCONNECT: Duration = Duration::from_secs(300);
+/// Default sliding idle coalesce window for routine agent arrivals (shikigami done, swarm posts).
+const IDLE_COALESCE_WINDOW: Duration = Duration::from_secs(4);
+/// Hard cap from the first buffered arrival in an idle coalesce window.
+const IDLE_COALESCE_MAX: Duration = Duration::from_secs(12);
+
+fn idle_coalesce_window() -> Duration {
+    std::env::var("SEIMEI_COALESCE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(IDLE_COALESCE_WINDOW)
+}
+
+fn idle_coalesce_max() -> Duration {
+    std::env::var("SEIMEI_COALESCE_MAX_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(IDLE_COALESCE_MAX)
+}
 
 fn thread_idle_disconnect() -> Duration {
     std::env::var("SEIMEI_THREAD_IDLE_SECS")
@@ -417,6 +437,91 @@ static NEEDS_USER: LazyLock<Regex> = LazyLock::new(|| {
 static NOISE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^seimei restarted|was interrupted by a restart$|^session ".*" \(pid \d+\) was closed$"#).unwrap()
 });
+static ROUTINE_SHIKIGAMI_DONE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^shikigami \S+ \(\w+\) finished\b").unwrap());
+static ROUTINE_SWARM_POST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^Swarm ".*" \(\w+\): .* posted:"#).unwrap());
+
+/// Splits a delivered `[seimei] ...` event message into individual event item strings, flattening `Events:\n- ...`.
+fn event_items(text: &str) -> Vec<String> {
+    let body = text.trim().strip_prefix("[seimei] ").unwrap_or(text.trim()).trim();
+    if body.is_empty() {
+        return vec![];
+    }
+    if let Some(rest) = body.strip_prefix("Events:\n").or_else(|| body.strip_prefix("Events:\r\n")) {
+        let mut items: Vec<String> = vec![];
+        for line in rest.lines() {
+            if let Some(item) = line.strip_prefix("- ") {
+                items.push(item.to_string());
+            } else if let Some(last) = items.last_mut() {
+                last.push('\n');
+                last.push_str(line);
+            } else if !line.trim().is_empty() {
+                items.push(line.to_string());
+            }
+        }
+        return items;
+    }
+    vec![body.to_string()]
+}
+
+/// True when every event line in `text` is a routine non-urgent agent arrival (shikigami done report or swarm board post).
+/// User messages, worker questions/asks, failed/error/approval wakes, watches, and swarm settled/capped wakes return false.
+fn is_routine_agent_arrival(text: &str) -> bool {
+    let items = event_items(text);
+    if items.is_empty() {
+        return false;
+    }
+    items.iter().all(|item| {
+        let first = item.lines().next().unwrap_or("").trim();
+        ROUTINE_SHIKIGAMI_DONE.is_match(first) || ROUTINE_SWARM_POST.is_match(first)
+    })
+}
+
+/// Merges one or more deferred event wakes into a single `[seimei]` delivery, preserving highest `Class` priority.
+fn merge_deferred_events(items: Vec<Deferred>) -> Option<Deferred> {
+    if items.is_empty() {
+        return None;
+    }
+    if items.len() == 1 {
+        return items.into_iter().next();
+    }
+    let mut lines: Vec<String> = vec![];
+    let mut images: Vec<(String, String)> = vec![];
+    let mut merged_class = Class::Noise;
+    let mut watch_id: Option<String> = None;
+    let mut watch_consistent = true;
+    for d in items {
+        lines.extend(event_items(&d.text));
+        images.extend(d.images);
+        if let Some(Source::Event(_, c, wid)) = d.src {
+            merged_class = merged_class.max(c);
+            match (&watch_id, wid) {
+                (None, Some(w)) if watch_consistent => watch_id = Some(w),
+                (Some(cur), Some(w)) if *cur == w => {}
+                _ => {
+                    watch_consistent = false;
+                    watch_id = None;
+                }
+            }
+        } else {
+            watch_consistent = false;
+            watch_id = None;
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let body = if lines.len() == 1 {
+        lines[0].clone()
+    } else {
+        format!("Events:\n{}", lines.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n"))
+    };
+    let text = format!("[seimei] {body}");
+    let label = why(&body);
+    let src = Source::Event(label, merged_class.max(class(&body)), watch_id);
+    Some(Deferred { text, images, src: Some(src) })
+}
 
 /// The class of the [seimei] lines that start a turn: the user's if one needs them, noise if all are.
 /// Skips quoted lines and fenced peer message blocks so untrusted payloads cannot forge Class::User.
@@ -806,6 +911,10 @@ impl Dispatcher {
         self.cfg.lock().unwrap().clone()
     }
 
+    pub fn global_state(&self) -> &Path {
+        &self.global_state
+    }
+
     pub fn thread_id(&self) -> Option<&str> {
         self.scope.as_ref().map(|s| s.id.as_str())
     }
@@ -989,6 +1098,10 @@ impl Dispatcher {
             let goal = ts.goal.lock().unwrap().clone().unwrap_or_default();
             let budget = *ts.worker_budget.lock().unwrap();
             let mut extra = String::new();
+            let rules_body = crate::recall::read_rules(&self.global_state);
+            if !rules_body.is_empty() {
+                extra.push_str(&format!("\n## Standing rules\n{rules_body}\n"));
+            }
             if !goal.trim().is_empty() {
                 extra.push_str(&format!("\n## Lead goal\n{}\n", goal.trim()));
             }
@@ -2060,6 +2173,17 @@ struct Turns {
     queued: Vec<Deferred>,
     /// Background watches and system events held until the active turn finishes so they never fold into it.
     queued_events: Vec<Deferred>,
+    /// Non-event commands peeked while draining consecutive event wakes from the channel, preserved in order.
+    peeked_cmds: std::collections::VecDeque<Cmd>,
+    /// Routine agent arrivals waiting in the short sliding idle coalesce window.
+    coalesce_events: Vec<Deferred>,
+    /// Sliding deadline for flushing `coalesce_events`.
+    coalesce_due: Option<Instant>,
+    /// Hard cap deadline from the first buffered arrival in `coalesce_events`.
+    coalesce_cap: Option<Instant>,
+    /// Sliding idle coalesce duration and hard cap (injectable in tests).
+    coalesce_window: Duration,
+    coalesce_max: Duration,
     /// Notes for the next message, each "\0key\0text" or plain.
     notes: Vec<String>,
     notes_due: Option<Instant>,
@@ -2177,6 +2301,12 @@ impl Turns {
             after_compact: vec![],
             queued: vec![],
             queued_events: vec![],
+            peeked_cmds: std::collections::VecDeque::new(),
+            coalesce_events: vec![],
+            coalesce_due: None,
+            coalesce_cap: None,
+            coalesce_window: idle_coalesce_window(),
+            coalesce_max: idle_coalesce_max(),
             notes: vec![],
             notes_due: None,
             idle_due: None,
@@ -2238,11 +2368,15 @@ impl Turns {
     fn requeue_deferred_offline(&mut self) {
         self.compacting = false;
         self.connected = false;
+        self.defer_coalesced_to_queued();
         for d in std::mem::take(&mut self.after_compact) {
             self.deliver(d.text, d.images, d.src);
         }
         for d in std::mem::take(&mut self.after_rollover) {
             self.deliver(d.text, d.images, d.src);
+        }
+        while let Some(cmd) = self.peeked_cmds.pop_front() {
+            self.offline(cmd);
         }
     }
 
@@ -2433,13 +2567,77 @@ impl Turns {
         Ok(false)
     }
 
-    /// Pops and sends the next queued background watch or system event as its own isolated turn.
-    fn pop_queued_event(&mut self, h: &mut dyn Harness) -> Result<bool, String> {
+    /// Pops and sends all queued background watches or system events merged into one isolated turn.
+    fn pop_queued_event(&mut self, h: &mut dyn Harness, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Result<bool, String> {
         if self.queued_events.is_empty() {
             return Ok(false);
         }
-        let next = self.queued_events.remove(0);
-        if let Some(c) = self.deliver(next.text, next.images, next.src) {
+        let mut batch = std::mem::take(&mut self.queued_events);
+        self.drain_more_events(&mut batch, rx);
+        let Some(merged) = merge_deferred_events(batch) else {
+            return Ok(false);
+        };
+        if let Some(c) = self.deliver(merged.text, merged.images, merged.src) {
+            send_or_requeue(&mut self.pending, c, h)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Drains consecutive `Cmd::Deliver { src: Some(Source::Event(..)) }` commands from `peeked_cmds` and `rx`,
+    /// stopping at the first non-event command and saving it in `peeked_cmds` to preserve ordering.
+    fn drain_more_events(&mut self, batch: &mut Vec<Deferred>, rx: &mut mpsc::UnboundedReceiver<Cmd>) {
+        loop {
+            if let Some(front) = self.peeked_cmds.front() {
+                if matches!(front, Cmd::Deliver { src: Some(Source::Event(..)), .. }) {
+                    if let Some(Cmd::Deliver { text, images, src }) = self.peeked_cmds.pop_front() {
+                        batch.push(Deferred { text, images, src });
+                    }
+                    continue;
+                }
+                break;
+            }
+            match rx.try_recv() {
+                Ok(Cmd::Deliver { text, images, src: Some(src @ Source::Event(..)) }) => {
+                    batch.push(Deferred { text, images, src: Some(src) });
+                }
+                Ok(other) => {
+                    self.peeked_cmds.push_back(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Moves any routine arrivals waiting in the idle coalesce buffer into `notes` so an incoming user turn starts immediately with them attached.
+    fn fold_coalesced_into_notes(&mut self) {
+        self.coalesce_due = None;
+        self.coalesce_cap = None;
+        for d in self.coalesce_events.drain(..) {
+            for item in event_items(&d.text) {
+                self.notes.push(item);
+            }
+        }
+    }
+
+    /// Moves any buffered coalesce arrivals into `queued_events` before compaction, rollover, or handoff starts.
+    fn defer_coalesced_to_queued(&mut self) {
+        self.coalesce_due = None;
+        self.coalesce_cap = None;
+        self.queued_events.append(&mut self.coalesce_events);
+    }
+
+    /// Flushes `coalesce_events` (plus any extra event batch) as a single merged event turn.
+    fn flush_coalesced_with(&mut self, extra: Vec<Deferred>, h: &mut dyn Harness) -> Result<bool, String> {
+        self.coalesce_due = None;
+        self.coalesce_cap = None;
+        let mut batch = std::mem::take(&mut self.coalesce_events);
+        batch.extend(extra);
+        let Some(merged) = merge_deferred_events(batch) else {
+            return Ok(false);
+        };
+        if let Some(c) = self.deliver(merged.text, merged.images, merged.src) {
             send_or_requeue(&mut self.pending, c, h)?;
             return Ok(true);
         }
@@ -2515,7 +2713,7 @@ impl Turns {
             } else if !self.queued.is_empty() {
                 self.pop_queued(h)
             } else if !self.queued_events.is_empty() {
-                self.pop_queued_event(h)
+                self.pop_queued_event(h, rx)
             } else if self.needs_prompt_rollover() {
                 match self.begin_rollover(h, RolloverReason::PromptChanged, None) {
                     RolloverStep::Ready => return "session rollover".into(),
@@ -2531,11 +2729,15 @@ impl Turns {
         }
         loop {
             let notes_due = self.notes_due;
+            let coalesce_due = self.coalesce_due;
             let idle_due = self.idle_due;
             let idle_disconnect_due = self.idle_disconnect_due;
             let rollover_due = self.rollover.as_ref().map(|r| r.deadline);
+            let has_peeked = !self.peeked_cmds.is_empty();
             tokio::select! {
-                cmd = rx.recv() => match cmd {
+                cmd = async { if has_peeked { None } else { rx.recv().await } } => {
+                    let cmd = if has_peeked { self.peeked_cmds.pop_front() } else { cmd };
+                    match cmd {
                     Some(Cmd::Interrupt) => {
                         self.pending.clear();
                         self.pending_raw_user.clear();
@@ -2543,6 +2745,9 @@ impl Turns {
                         self.after_rollover.clear();
                         self.queued.clear();
                         self.queued_events.clear();
+                        self.coalesce_events.clear();
+                        self.coalesce_due = None;
+                        self.coalesce_cap = None;
                         self.sync_queued(true);
                         if self.rollover.is_some() {
                             if self.connected {
@@ -2575,6 +2780,7 @@ impl Turns {
                         } else if self.handoff.is_some() {
                             Err("handoff is in progress".into())
                         } else {
+                            self.defer_coalesced_to_queued();
                             self.start_compact_checked(h, "Compacting context on request.".into(), "manual")
                                 .await
                                 .map(|()| "Compacting dispatcher context now.".into())
@@ -2594,10 +2800,11 @@ impl Turns {
                             ));
                         } else if self.handoff.is_some() {
                             let _ = done.send(Err("handoff is in progress".into()));
-                        } else if self.begin_rollover(h, RolloverReason::Manual, Some(done))
-                            == RolloverStep::Ready
-                        {
-                            return "session rollover".into();
+                        } else {
+                            self.defer_coalesced_to_queued();
+                            if self.begin_rollover(h, RolloverReason::Manual, Some(done)) == RolloverStep::Ready {
+                                return "session rollover".into();
+                            }
                         }
                     }
                     Some(Cmd::Tune { model, effort, done }) => {
@@ -2627,6 +2834,7 @@ impl Turns {
                         }
                     }
                     Some(Cmd::Handoff(tx)) => {
+                        self.defer_coalesced_to_queued();
                         if let Err(e) = self.ask_handoff(tx, h) {
                             return e;
                         }
@@ -2634,6 +2842,9 @@ impl Turns {
                     Some(Cmd::Close(done)) => {
                         self.rollover = None;
                         self.rolling_over = false;
+                        self.coalesce_events.clear();
+                        self.coalesce_due = None;
+                        self.coalesce_cap = None;
                         self.closing = Some(done);
                         return "seimei is shutting down".into();
                     }
@@ -2642,6 +2853,23 @@ impl Turns {
                         if self.busy || self.compacting || self.rollover.is_some() || self.handoff.is_some() =>
                     {
                         self.queued_events.push(Deferred { text, images, src: Some(src) });
+                    }
+                    // Idle event arrival: drain consecutive queued events and coalesce routine agent arrivals briefly.
+                    Some(Cmd::Deliver { text, images, src: Some(src @ Source::Event(..)) }) => {
+                        let mut batch = vec![Deferred { text, images, src: Some(src) }];
+                        self.drain_more_events(&mut batch, rx);
+                        let all_routine = batch.iter().all(|d| is_routine_agent_arrival(&d.text));
+                        if all_routine
+                            && self.coalesce_window > Duration::ZERO
+                            && self.peeked_cmds.is_empty()
+                        {
+                            self.coalesce_events.extend(batch);
+                            let now = Instant::now();
+                            let cap = *self.coalesce_cap.get_or_insert(now + self.coalesce_max);
+                            self.coalesce_due = Some((now + self.coalesce_window).min(cap));
+                        } else if let Err(e) = self.flush_coalesced_with(batch, h) {
+                            return e;
+                        }
                     }
                     Some(Cmd::Deliver { text, images, src }) if self.rollover.is_some() => {
                         self.after_rollover.push(Deferred { text, images, src });
@@ -2656,6 +2884,9 @@ impl Turns {
                         self.sync_queued(true);
                     }
                     Some(Cmd::Queue { text, images, src }) => {
+                        if !self.coalesce_events.is_empty() {
+                            self.fold_coalesced_into_notes();
+                        }
                         if let Some(c) = self.deliver(text, images, src)
                             && let Err(e) = send_or_requeue(&mut self.pending, c, h)
                         {
@@ -2663,6 +2894,9 @@ impl Turns {
                         }
                     }
                     Some(cmd) => {
+                        if matches!(cmd, Cmd::Deliver { .. }) && !self.coalesce_events.is_empty() {
+                            self.fold_coalesced_into_notes();
+                        }
                         if let Some(c) = self.command(cmd)
                             && let Err(e) = send_or_requeue(&mut self.pending, c, h)
                         {
@@ -2670,7 +2904,8 @@ impl Turns {
                         }
                     }
                     None => return "seimei is shutting down".into(),
-                },
+                }
+                }
                 ev = h.recv() => match ev {
                     None => {
                         if self.rollover.is_some() {
@@ -2747,7 +2982,7 @@ impl Turns {
                                 && !self.compacting
                                 && self.rollover.is_none()
                             {
-                                match self.pop_queued_event(h) {
+                                match self.pop_queued_event(h, rx) {
                                     Ok(sent) => started_next = sent,
                                     Err(e) => return e,
                                 }
@@ -2790,6 +3025,17 @@ impl Turns {
                     let _ = h.interrupt().await;
                     self.finish_rollover(None);
                     return "session rollover".into();
+                }
+                _ = sleep_until(coalesce_due.unwrap_or_else(crate::util::far)),
+                    if coalesce_due.is_some()
+                        && !self.busy
+                        && !self.compacting
+                        && self.rollover.is_none()
+                        && self.handoff.is_none() =>
+                {
+                    if let Err(e) = self.flush_coalesced_with(vec![], h) {
+                        return e;
+                    }
                 }
                 _ = sleep_until(notes_due.unwrap_or_else(crate::util::far)),
                     if notes_due.is_some()
@@ -2836,6 +3082,9 @@ impl Turns {
                 self.after_rollover.clear();
                 self.queued.clear();
                 self.queued_events.clear();
+                self.coalesce_events.clear();
+                self.coalesce_due = None;
+                self.coalesce_cap = None;
                 self.sync_queued(true);
                 self.inputs.clear();
                 if self.busy {
@@ -3068,6 +3317,7 @@ impl Turns {
             && self.after_rollover.is_empty()
             && self.queued.is_empty()
             && self.queued_events.is_empty()
+            && self.coalesce_events.is_empty()
     }
 
     /// Whether the system prompt changed since this session started.
@@ -3521,7 +3771,7 @@ impl Turns {
             user_turn && lanes.contains(&"trajectory:") && !lanes.contains(&"chat:") && !explicit_trajectory_line(raw);
         let (lanes, quote, text) =
             if inline_traj_prose { (vec![], None, raw.to_string()) } else { (lanes, quote, body) };
-        let text = text.trim().to_string();
+        let text = crate::style::guard_reply(&text, &self.d.global_state).trim().to_string();
         // A pure no-op reply on a watch or autonomous turn ("ok" or empty) stays silent instead of bumping chat or unread.
         if self.is_quiet_turn() && is_noop_watch_reply(&text) {
             if !text.is_empty() {
@@ -3603,13 +3853,40 @@ impl Turns {
             self.after_compact.clear();
             self.queued.clear();
             self.queued_events.clear();
+            self.coalesce_events.clear();
+            self.coalesce_due = None;
+            self.coalesce_cap = None;
             self.sync_queued(false);
             self.inputs.clear();
         } else if is_failed && self.events.turn().is_empty() {
             // A turn that failed before its first step leaves its own source unused; drop it so it cannot poison the next turn.
             self.inputs.clear();
         }
-        let meta = self.turn_meta.take();
+        let mut meta = self.turn_meta.take();
+        if !is_failed
+            && self.d.is_thread()
+            && let Some(m) = meta.as_mut()
+            && m.re.is_some()
+            && m.replies.is_empty()
+            && m.tools > 0
+        {
+            let fallback = "No reply was produced after tool calls in this turn.";
+            let mut ev = Map::from_iter([
+                ("type".into(), json!("assistant")),
+                ("text".into(), json!(fallback)),
+                ("lane".into(), json!("c")),
+                ("turn_id".into(), json!(m.id)),
+            ]);
+            if let Some(re) = m.re {
+                ev.insert("re".into(), json!(re));
+            }
+            if let Ok(added) = self.events.add(Value::Object(ev))
+                && let Some(id) = added["id"].as_i64()
+            {
+                m.replies.push(id);
+                self.d.on_chat_reply(fallback);
+            }
+        }
         if !is_failed && let Some(meta) = meta {
             self.emit_turn_done(meta);
         }
@@ -3789,11 +4066,18 @@ impl Turns {
 
     fn delta(&self, text: &str) {
         if !text.is_empty() {
+            let text = if text.contains('\u{2014}')
+                && crate::style::forbids_em_dash(&crate::style::text(&self.d.global_state))
+            {
+                crate::style::replace_em_dashes(text)
+            } else {
+                text.to_string()
+            };
             let turn = self.events.turn();
             let lane = self.block_lane.map(|l| json!(l)).or(turn.get("lane").cloned()).unwrap_or(json!("c"));
             // The message it answers, for a voice call to speak its own replies.
             let re = turn.get("re").cloned().unwrap_or(Value::Null);
-            self.d.flash_delta(text, lane, re, None);
+            self.d.flash_delta(&text, lane, re, None);
         }
     }
 
@@ -4131,7 +4415,78 @@ mod tests {
         });
         let cfg = super::Config::new(&cfg_toml.parse().unwrap(), "default", "test", false);
         let d = super::Dispatcher::new(cfg, events.clone(), &dir, usage, approvals, audit, tools);
-        (dir, events, super::Turns::new(d))
+        let mut t = super::Turns::new(d);
+        t.coalesce_window = std::time::Duration::ZERO;
+        (dir, events, t)
+    }
+
+    fn test_thread_turns(
+        dir: &std::path::Path,
+        thread_id: &str,
+    ) -> (std::sync::Arc<crate::events::EventLog>, super::Turns) {
+        use std::sync::{Arc, Mutex};
+        let tdir = dir.join("threads").join(thread_id);
+        std::fs::create_dir_all(&tdir).unwrap();
+        let main_events = Arc::new(crate::events::EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let events = Arc::new(crate::events::EventLog::open(&tdir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(crate::usage::Usage::new(dir, None));
+        let approvals = Arc::new(crate::approvals::Approvals::new(main_events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), dir, &[]));
+        let parts = crate::workers::Parts {
+            events: main_events.clone(),
+            board: board.clone(),
+            usage: usage.clone(),
+            approvals: approvals.clone(),
+            audit: audit.clone(),
+            terminal: String::new(),
+            plugins,
+        };
+        let pool = crate::workers::Pool::new(dir, "default", "test", parts).unwrap();
+        let push = crate::push::Push::new(
+            main_events.clone(),
+            None,
+            crate::push::Fcm::new(dir.join("fcm.json")),
+            crate::push::WebPush::new(dir.join("vapid.pem"), "http://localhost"),
+            crate::push::Apns::new(dir.join("apns")),
+        );
+        let tools = Arc::new(crate::tools::Tools {
+            line: Default::default(),
+            adopter: crate::adopt::Adopter::new(pool.clone(), approvals.clone(), dir),
+            watches: Arc::new(crate::watches::Watches::new(&dir.join("w.json"), push.clone(), Box::new(|_| {}))),
+            files: pool.files.clone(),
+            uploads: pool.uploads.clone(),
+            artifacts: pool.artifacts.clone(),
+            pool,
+            worker_events: Arc::new(crate::metrics::WorkerEvents::new(main_events.clone())),
+            events: main_events.clone(),
+            board,
+            usage: usage.clone(),
+            cost: Arc::new(crate::cost::Cost::new(dir)),
+            push,
+            secrets: Arc::new(crate::secrets::Secrets::new(dir, main_events.clone(), approvals.clone())),
+            memory: Arc::new(crate::memory::MemoryIndex::new(dir.join("memory"), dir.join("notes.md"))),
+            ask: false,
+        });
+        let cfg = super::Config::new(&toml::Table::new(), "default", "test", false);
+        let scope = Arc::new(super::ThreadScope {
+            id: thread_id.into(),
+            name: Mutex::new("seimei".into()),
+            project: Mutex::new("seimei".into()),
+            instructions: Mutex::new(None),
+            goal: Mutex::new(None),
+            worker_budget: Mutex::new(None),
+            main_events,
+            mode_ceiling: "default".into(),
+            on_change: Box::new(|| {}),
+            on_reply: Box::new(|_| {}),
+            on_connect: Box::new(|| {}),
+        });
+        let d = super::Dispatcher::new_thread(cfg, events.clone(), &tdir, dir, scope, usage, approvals, audit, tools);
+        let mut t = super::Turns::new(d);
+        t.coalesce_window = std::time::Duration::ZERO;
+        (events, t)
     }
 
     #[tokio::test]
@@ -5941,6 +6296,235 @@ mod tests {
         assert_eq!(offline_ev["type"], "state");
         assert_eq!(offline_ev["connected"], false);
         assert_eq!(offline_ev["busy"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn drain_and_merge_queued_events_stops_at_user_and_preserves_order() {
+        let (dir, events, mut t) = test_turns("");
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+
+        let u1 = events.add(serde_json::json!({"type": "user", "text": "hello"})).unwrap()["id"].as_i64().unwrap();
+        let ev1 = "seimei restarted";
+        let ev2 = "shikigami w1 (aa11) finished: all good";
+        let ev3 = "Swarm \"audit\" (sw1): ux-1 posted: done";
+        cmd_tx
+            .send(super::Cmd::Deliver {
+                text: format!("[seimei] {ev1}"),
+                images: vec![],
+                src: Some(super::Source::Event(super::why(ev1), super::Class::Noise, None)),
+            })
+            .unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver {
+                text: format!("[seimei] {ev2}"),
+                images: vec![],
+                src: Some(super::Source::Event(super::why(ev2), super::Class::User, None)),
+            })
+            .unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver {
+                text: format!("[seimei] {ev3}"),
+                images: vec![],
+                src: Some(super::Source::Event(super::why(ev3), super::Class::Other, None)),
+            })
+            .unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "hello".into(), images: vec![], src: Some(super::Source::User(u1)) })
+            .unwrap();
+
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            ev_tx.send(super::Ev::Step).unwrap();
+            ev_tx.send(super::Ev::Reply("Merged report.".into())).unwrap();
+            ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            ev_tx.send(super::Ev::Step).unwrap();
+            ev_tx.send(super::Ev::Reply("Hi user!".into())).unwrap();
+            ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            let _ = cmd_tx.send(super::Cmd::Close(close_tx));
+        });
+
+        let _ = t.session(&mut h, &mut cmd_rx).await;
+        driver.await.unwrap();
+        drop(close_rx);
+
+        // First send merged all 3 consecutive events; second send preserved the user message right after.
+        assert_eq!(h.sent.len(), 2, "{:?}", h.sent);
+        assert!(h.sent[0].contains("[seimei] Events:\n"), "{}", h.sent[0]);
+        assert!(h.sent[0].contains("- seimei restarted"), "{}", h.sent[0]);
+        assert!(h.sent[0].contains("- shikigami w1 (aa11) finished: all good"), "{}", h.sent[0]);
+        assert!(h.sent[0].contains("- Swarm \"audit\" (sw1): ux-1 posted: done"), "{}", h.sent[0]);
+        assert!(h.sent[1].contains("hello"), "{}", h.sent[1]);
+
+        // Merged class took highest priority (Class::User > Noise), so the merged event reply reached chat lane.
+        let replies: Vec<_> = events.after(0).into_iter().filter(|e| e["type"] == "assistant").collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[0]["lane"], "c");
+        assert_eq!(replies[0]["text"], "Merged report.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_coalesce_batches_routine_arrivals_and_flushes_on_urgent_or_user() {
+        let (dir, events, mut t) = test_turns("");
+        t.coalesce_window = std::time::Duration::from_millis(25);
+        t.coalesce_max = std::time::Duration::from_millis(75);
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+
+        let u1 = events.add(serde_json::json!({"type": "user", "text": "ping"})).unwrap()["id"].as_i64().unwrap();
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(async move {
+            // 1. Two sibling routine shikigami completions spaced 10ms apart coalesce into ONE delivery.
+            for line in ["shikigami w1 (aa11) finished: ok 1", "shikigami w2 (bb22) finished: ok 2"] {
+                cmd_tx
+                    .send(super::Cmd::Deliver {
+                        text: format!("[seimei] {line}"),
+                        images: vec![],
+                        src: Some(super::Source::Event(super::why(line), super::class(line), None)),
+                    })
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+            ev_tx.send(super::Ev::Step).unwrap();
+            ev_tx.send(super::Ev::Reply("Both done.".into())).unwrap();
+            ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+            // 2. Routine swarm post buffered, then urgent worker question flushes BOTH immediately.
+            let p1 = "Swarm \"audit\" (sw1): ux-1 posted: slice 1";
+            let ask = "shikigami w3 (cc33) asks: deploy now?";
+            cmd_tx
+                .send(super::Cmd::Deliver {
+                    text: format!("[seimei] {p1}"),
+                    images: vec![],
+                    src: Some(super::Source::Event(super::why(p1), super::class(p1), None)),
+                })
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            cmd_tx
+                .send(super::Cmd::Deliver {
+                    text: format!("[seimei] {ask}"),
+                    images: vec![],
+                    src: Some(super::Source::Event(super::why(ask), super::class(ask), None)),
+                })
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            ev_tx.send(super::Ev::Step).unwrap();
+            ev_tx.send(super::Ev::Reply("Answering w3.".into())).unwrap();
+            ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+            // 3. Routine arrival followed immediately by a user message folds into notes on the user turn without waiting.
+            let p2 = "shikigami w4 (dd44) finished: ok 4";
+            cmd_tx
+                .send(super::Cmd::Deliver {
+                    text: format!("[seimei] {p2}"),
+                    images: vec![],
+                    src: Some(super::Source::Event(super::why(p2), super::class(p2), None)),
+                })
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            cmd_tx
+                .send(super::Cmd::Deliver { text: "ping".into(), images: vec![], src: Some(super::Source::User(u1)) })
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            ev_tx.send(super::Ev::Step).unwrap();
+            ev_tx.send(super::Ev::Reply("pong".into())).unwrap();
+            ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+            let _ = cmd_tx.send(super::Cmd::Close(close_tx));
+        });
+
+        let _ = t.session(&mut h, &mut cmd_rx).await;
+        driver.await.unwrap();
+        drop(close_rx);
+
+        assert_eq!(h.sent.len(), 3, "{:?}", h.sent);
+        assert!(h.sent[0].contains("- shikigami w1 (aa11) finished: ok 1"), "{}", h.sent[0]);
+        assert!(h.sent[0].contains("- shikigami w2 (bb22) finished: ok 2"), "{}", h.sent[0]);
+        assert!(h.sent[1].contains("- Swarm \"audit\" (sw1): ux-1 posted: slice 1"), "{}", h.sent[1]);
+        assert!(h.sent[1].contains("- shikigami w3 (cc33) asks: deploy now?"), "{}", h.sent[1]);
+        assert!(h.sent[2].contains("Since your last turn:"), "{}", h.sent[2]);
+        assert!(h.sent[2].contains("shikigami w4 (dd44) finished: ok 4"), "{}", h.sent[2]);
+        assert!(h.sent[2].contains("ping"), "{}", h.sent[2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_thread_prompt_inlines_global_rules_md() {
+        let dir = std::env::temp_dir().join(format!("seimei-thread-rules-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (_, t) = test_thread_turns(&dir, "t1");
+        assert!(!t.d.prompt().contains("## Standing rules"), "missing rules.md must not emit empty section");
+
+        std::fs::write(dir.join("rules.md"), "- Delegate repo edits to shikigami.\n- Never use banned models.\n")
+            .unwrap();
+        let prompt = t.d.prompt();
+        assert!(prompt.contains("## Standing rules\n"), "{prompt}");
+        assert!(prompt.contains("- Delegate repo edits to shikigami."), "{prompt}");
+        assert!(prompt.contains("- Never use banned models."), "{prompt}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reply_applies_style_em_dash_and_stray_marker_guards() {
+        let (dir, events, mut t) = test_turns("");
+        std::fs::write(dir.join("style.md"), "- No em dashes anywhere.\n").unwrap();
+        let u = events.add(serde_json::json!({"type": "user", "text": "status?"})).unwrap();
+        let uid = u["id"].as_i64().unwrap();
+        let mut turn = serde_json::Map::new();
+        turn.insert("lane".into(), serde_json::json!("c"));
+        turn.insert("re".into(), serde_json::json!(uid));
+        events.set_turn(turn);
+
+        t.reply("chat: all green\u{2014}keep `x\u{2014}y`\nchat: next line\n```\ncode\u{2014}kept\n```");
+        let ev = events.after(uid).pop().unwrap();
+        assert_eq!(ev["lane"], "c");
+        assert_eq!(ev["text"], "all green - keep `x\u{2014}y`\nnext line\n```\ncode\u{2014}kept\n```");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thread_empty_turn_after_tools_emits_fallback_reply() {
+        let dir = std::env::temp_dir().join(format!("seimei-thread-empty-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (events, mut t) = test_thread_turns(&dir, "t-empty");
+        let u = events.add(serde_json::json!({"type": "user", "text": "check status"})).unwrap();
+        let uid = u["id"].as_i64().unwrap();
+        t.inputs.push(super::Source::User(uid));
+        t.step();
+        let _ = t
+            .handle(crate::harness::Ev::Tool {
+                id: "tc1".into(),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": "echo hi"}),
+                display: None,
+                agent: None,
+            })
+            .await;
+        let _ = t
+            .handle(crate::harness::Ev::Result { id: "tc1".into(), text: "Permission denied".into(), error: true })
+            .await;
+        let _ = t.end(None, 0);
+
+        let replies: Vec<_> = events.after(uid).into_iter().filter(|e| e["type"] == "assistant").collect();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["lane"], "c");
+        assert_eq!(replies[0]["re"], uid);
+        assert!(replies[0]["text"].as_str().unwrap().contains("No reply was produced"), "{replies:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

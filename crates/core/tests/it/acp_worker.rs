@@ -252,7 +252,12 @@ async fn acp_shikigami() {
     let own_args = arr[0]["args"].as_array().unwrap();
     assert_eq!(own_args.len(), 4, "{own_args:?}");
     assert_eq!(&own_args[..3], &[json!("plugin"), json!("shikigami"), json!("--scope")]);
-    assert!(own_args[3].as_str().is_some_and(|s| s.len() == 12 && s.chars().all(|c| c.is_ascii_hexdigit())));
+    assert!(own_args[3].as_str().is_some_and(|s| {
+        let Some((id, hash)) = s.rsplit_once('-') else {
+            return false;
+        };
+        id == w.id && hash.len() == 12 && hash.chars().all(|c| c.is_ascii_hexdigit())
+    }));
     assert_eq!(arr[0]["env"], json!(["SEIMEI_SOCKET", "SEIMEI_STATE", "SEIMEI_TOKEN"]));
     let want_rest = json!([
         {"name": "music", "command": "seimei", "args": ["plugin", "music"], "env": ["SEIMEI_SOCKET", "SEIMEI_STATE", "SEIMEI_TOKEN"]},

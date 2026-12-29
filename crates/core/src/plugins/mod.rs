@@ -614,6 +614,33 @@ impl Plugins {
         Self::toolset_scope(names)
     }
 
+    /// Rejects cross-worker or cross-thread token reuse when a scoped endpoint encodes its owner id.
+    fn scope_matches_grant(plugin: &str, scope: &str, grant: &Grant) -> bool {
+        let is_toolset_hash = |s: &str| s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        match plugin {
+            "shikigami" => {
+                if let Some((worker, toolset)) = scope.rsplit_once('-')
+                    && is_toolset_hash(toolset)
+                {
+                    return grant.worker.as_deref() == Some(worker);
+                }
+                true
+            }
+            "seimei" => {
+                if let Some(tid) = scope.strip_suffix("-own") {
+                    return grant.worker.as_deref() == Some(tid);
+                }
+                if let Some((tid, toolset)) = scope.rsplit_once('-')
+                    && is_toolset_hash(toolset)
+                {
+                    return grant.worker.as_deref() == Some(tid);
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
     fn http_entry(&self, base: &str, name: &str, scope: Option<&str>, token: &str) -> Map<String, Value> {
         let url = match scope {
             Some(s) => format!("{base}/_mcp/{name}/{s}"),
@@ -717,7 +744,11 @@ impl Plugins {
         allowed: &[String],
     ) -> (Map<String, Value>, Map<String, Value>) {
         let token = self.scoped_token(who, thread, allowed);
-        let scope = Self::toolset_scope(allowed.iter().map(String::as_str));
+        let toolset = Self::toolset_scope(allowed.iter().map(String::as_str));
+        let scope = match thread {
+            Some(tid) => format!("{tid}-{toolset}"),
+            None => toolset,
+        };
         let stdio = Map::from_iter([
             ("command".into(), json!(self.exe)),
             ("args".into(), Self::stdio_args("seimei", Some(&scope))),
@@ -749,13 +780,21 @@ impl Plugins {
         names.retain(|n| n != own);
         names.push(own.into());
         let token = self.token(who, worker, &names);
-        // Scope shikigami MCP endpoints by their per-worker toolset so descriptor caches keyed on URL or argv never bleed between standalone, peer-linked and swarm workers.
-        let scope = (own == "shikigami").then(|| {
-            let spec = worker
-                .and_then(|w| self.own_spec.get().and_then(|f| f(w)))
-                .unwrap_or_else(|| crate::tools::shikigami_spec(false, false, false));
-            Self::spec_scope(&spec)
-        });
+        // Scope per-worker and per-thread MCP endpoints by id and toolset so multiplexed agents that fingerprint servers without header or env values keep both tool lists and auth headers isolated.
+        let scope = match (own, worker) {
+            ("shikigami", _) => {
+                let spec = worker
+                    .and_then(|w| self.own_spec.get().and_then(|f| f(w)))
+                    .unwrap_or_else(|| crate::tools::shikigami_spec(false, false, false));
+                let toolset = Self::spec_scope(&spec);
+                Some(match worker {
+                    Some(w) => format!("{w}-{toolset}"),
+                    None => toolset,
+                })
+            }
+            ("seimei", Some(tid)) => Some(format!("{tid}-own")),
+            _ => None,
+        };
         if let Some(base) = http_base {
             return self.http_entry(base, own, scope.as_deref(), &token);
         }
@@ -796,8 +835,25 @@ impl Plugins {
         msg: Value,
         approvals: &Arc<Approvals>,
     ) -> Result<Option<Value>, McpError> {
+        self.handle_http_mcp_scoped(plugin, None, token, msg, approvals).await
+    }
+
+    /// Like `handle_http_mcp`, also verifying that a worker- or thread-scoped URL matches the bearer token's owner.
+    pub async fn handle_http_mcp_scoped(
+        self: &Arc<Self>,
+        plugin: &str,
+        scope: Option<&str>,
+        token: &str,
+        msg: Value,
+        approvals: &Arc<Approvals>,
+    ) -> Result<Option<Value>, McpError> {
         let grant = self.tokens.lock().unwrap().get(token).cloned().ok_or(McpError::Unauthorized)?;
         if !grant.plugins.iter().any(|p| p == plugin) {
+            return Err(McpError::Forbidden);
+        }
+        if let Some(scope) = scope
+            && !Self::scope_matches_grant(plugin, scope, &grant)
+        {
             return Err(McpError::Forbidden);
         }
         if msg["method"] == "notifications/cancelled" {
@@ -1773,18 +1829,32 @@ mod tests {
         let swarm2 = http_url("s2", "w-swarm-2");
         let swarm_peer = http_url("sp", "w-swarm-peer");
 
-        // Distinct toolsets get distinct scoped URLs; identical toolsets share one deterministic scope.
-        assert_eq!(swarm1, swarm2);
-        let urls = [&direct, &peer, &swarm1, &swarm_peer];
+        // Every worker gets its own scoped URL and stdio argv so multiplexed clients never cross-attribute tokens between concurrent swarm members.
+        assert_ne!(swarm1, swarm2, "same-swarm workers must not share an MCP endpoint URL");
+        assert!(swarm1.starts_with("http://127.0.0.1:8417/_mcp/shikigami/w-swarm-1-"), "{swarm1}");
+        assert!(swarm2.starts_with("http://127.0.0.1:8417/_mcp/shikigami/w-swarm-2-"), "{swarm2}");
+        assert_eq!(
+            swarm1.rsplit_once('-').unwrap().1,
+            swarm2.rsplit_once('-').unwrap().1,
+            "identical toolsets keep the same toolset hash suffix"
+        );
+        let urls = [&direct, &peer, &swarm1, &swarm2, &swarm_peer];
         for (i, a) in urls.iter().enumerate() {
             assert!(a.starts_with("http://127.0.0.1:8417/_mcp/shikigami/"), "{a}");
             for b in &urls[i + 1..] {
-                assert_ne!(a, b, "distinct toolsets must not share an MCP cache URL");
+                assert_ne!(a, b, "distinct workers or toolsets must not share an MCP URL");
             }
         }
-        assert_eq!(stdio_args("s1", "w-swarm-1"), stdio_args("s2", "w-swarm-2"));
+        assert_ne!(stdio_args("s1", "w-swarm-1"), stdio_args("s2", "w-swarm-2"));
         assert_ne!(stdio_args("direct", "w-direct"), stdio_args("s1", "w-swarm-1"));
         assert_ne!(stdio_args("direct", "w-direct"), stdio_args("peer", "w-peer"));
+
+        // Distinct project threads also get distinct scoped seimei MCP URLs.
+        let t1 = plugins.own_seimei_server("thread-a", "tid-1")["url"].as_str().unwrap().to_string();
+        let t2 = plugins.own_seimei_server("thread-b", "tid-2")["url"].as_str().unwrap().to_string();
+        assert_ne!(t1, t2);
+        assert_eq!(t1, "http://127.0.0.1:8417/_mcp/seimei/tid-1-own");
+        assert_eq!(t2, "http://127.0.0.1:8417/_mcp/seimei/tid-2-own");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

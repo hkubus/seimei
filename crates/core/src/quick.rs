@@ -437,7 +437,8 @@ impl QuickLane {
     }
 
     fn emit_reply(&self, user_id: i64, text: &str, re_text: &str, replies: &mut Vec<i64>) {
-        let trimmed = text.trim();
+        let guarded = crate::style::guard_reply(text, self.dispatcher.global_state());
+        let trimmed = guarded.trim();
         if trimmed.is_empty() {
             return;
         }
@@ -540,6 +541,7 @@ impl QuickLane {
             return Err(e.to_string());
         }
         let mut tools = 0usize;
+        let mut tool_errors = 0usize;
         let mut thoughts = 0usize;
         let mut replies = vec![];
         let mut actions = vec![];
@@ -629,13 +631,17 @@ impl QuickLane {
                     if let UserContent::Blocks(blocks) = u.message.content {
                         for b in blocks {
                             if let ContentBlock::ToolResult { tool_use_id, content, is_error } = b {
+                                let err = is_error.unwrap_or(false);
+                                if err {
+                                    tool_errors += 1;
+                                }
                                 let _ = self.events.add(json!({
                                     "type": "tool_result",
                                     "lane": "c",
                                     "turn_id": user_id,
                                     "quick": true,
                                     "tool_id": tool_use_id,
-                                    "error": is_error.unwrap_or(false),
+                                    "error": err,
                                     "text": result_text(&content),
                                 }));
                             }
@@ -671,6 +677,11 @@ impl QuickLane {
             && replies.is_empty()
         {
             return Ok(QuickOutcome::Handoff(kind, summary));
+        }
+        if replies.is_empty() {
+            let fallback = empty_turn_fallback(tools, tool_errors);
+            last_answer = fallback.to_string();
+            self.emit_reply(user_id, fallback, re_text, &mut replies);
         }
         self.emit_turn_done(user_id, started, tools, thoughts, &replies);
         Ok(if last_answer.is_empty() && actions.is_empty() {
@@ -764,6 +775,7 @@ impl QuickLane {
         }
 
         let mut tools = 0usize;
+        let mut tool_errors = 0usize;
         let mut thoughts = 0usize;
         let mut replies = vec![];
         let mut actions = vec![];
@@ -862,13 +874,17 @@ impl QuickLane {
                 {
                     flush_reply(&mut buf_reply, &mut last_answer, &mut replies, &mut handoff, &mut gate);
                     flush_thought(&mut buf_thought, &mut thoughts);
+                    let err = t.status == "failed";
+                    if err {
+                        tool_errors += 1;
+                    }
                     let _ = self.events.add(json!({
                         "type": "tool_result",
                         "lane": "c",
                         "turn_id": user_id,
                         "quick": true,
                         "tool_id": t.id,
-                        "error": t.status == "failed",
+                        "error": err,
                         "text": t.content.join("\n"),
                     }));
                 }
@@ -893,12 +909,28 @@ impl QuickLane {
         {
             return Ok(QuickOutcome::Handoff(kind, summary));
         }
+        if replies.is_empty() {
+            let fallback = empty_turn_fallback(tools, tool_errors);
+            last_answer = fallback.to_string();
+            self.emit_reply(user_id, fallback, re_text, &mut replies);
+        }
         self.emit_turn_done(user_id, started, tools, thoughts, &replies);
         Ok(if last_answer.is_empty() && actions.is_empty() {
             QuickOutcome::Empty
         } else {
             QuickOutcome::Answered { text: last_answer, actions }
         })
+    }
+}
+
+/// Concise fallback reply when a read-only quick turn finishes with zero assistant text emitted.
+fn empty_turn_fallback(tools: usize, tool_errors: usize) -> &'static str {
+    if tool_errors > 0 {
+        "Could not finish that read-only turn: one or more tool calls were refused or failed and no reply was produced."
+    } else if tools > 0 {
+        "The agent ran tool calls but produced no reply for that turn."
+    } else {
+        "The agent finished the turn without producing a reply."
     }
 }
 
@@ -1409,5 +1441,12 @@ mod tests {
         }
         assert_eq!(dispatcher.state()["quick_busy"], 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_turn_fallback_covers_refusals_and_silent_turns() {
+        assert!(super::empty_turn_fallback(2, 1).contains("refused or failed"));
+        assert!(super::empty_turn_fallback(3, 0).contains("ran tool calls"));
+        assert!(super::empty_turn_fallback(0, 0).contains("without producing a reply"));
     }
 }

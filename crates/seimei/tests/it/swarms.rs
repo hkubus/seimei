@@ -463,6 +463,7 @@ async fn start_http_mcp(plugins: Arc<Plugins>, approvals: Arc<Approvals>) -> (St
         plugins: Arc<Plugins>,
         approvals: Arc<Approvals>,
         plugin: String,
+        scope: Option<String>,
         headers: HeaderMap,
         body: Bytes,
     ) -> axum::response::Response {
@@ -476,7 +477,7 @@ async fn start_http_mcp(plugins: Arc<Plugins>, approvals: Arc<Approvals>) -> (St
         let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
             return (StatusCode::BAD_REQUEST, "bad json").into_response();
         };
-        match plugins.handle_http_mcp(&plugin, token, msg, &approvals).await {
+        match plugins.handle_http_mcp_scoped(&plugin, scope.as_deref(), token, msg, &approvals).await {
             Ok(Some(reply)) => (StatusCode::OK, axum::Json(reply)).into_response(),
             Ok(None) => StatusCode::ACCEPTED.into_response(),
             Err(_) => (StatusCode::FORBIDDEN, "forbidden").into_response(),
@@ -490,16 +491,16 @@ async fn start_http_mcp(plugins: Arc<Plugins>, approvals: Arc<Approvals>) -> (St
                 |State((p, a)): State<(Arc<Plugins>, Arc<Approvals>)>,
                  UrlPath(plugin): UrlPath<String>,
                  h: HeaderMap,
-                 b: Bytes| { serve_one(p, a, plugin, h, b) },
+                 b: Bytes| { serve_one(p, a, plugin, None, h, b) },
             ),
         )
         .route(
             "/_mcp/{plugin}/{scope}",
             post(
                 |State((p, a)): State<(Arc<Plugins>, Arc<Approvals>)>,
-                 UrlPath((plugin, _)): UrlPath<(String, String)>,
+                 UrlPath((plugin, scope)): UrlPath<(String, String)>,
                  h: HeaderMap,
-                 b: Bytes| { serve_one(p, a, plugin, h, b) },
+                 b: Bytes| { serve_one(p, a, plugin, Some(scope), h, b) },
             ),
         )
         .with_state((plugins, approvals));
@@ -640,9 +641,14 @@ async fn swarm_mcp_urls_and_early_tools_list_isolate_caches_from_standalone_work
         .unwrap()
         .to_string();
 
-    // Distinct scoped HTTP URL from standalone worker; shared deterministic URL among swarm peers.
+    // Distinct scoped HTTP URL from standalone worker and between swarm peers, while sharing the swarm toolset hash.
     assert_ne!(m1_url, plain_url, "swarm URL must differ from standalone URL to prevent cache poisoning");
-    assert_eq!(m1_url, m2_url, "identical swarm toolsets share one deterministic scope URL");
+    assert_ne!(m1_url, m2_url, "each swarm member gets its own scope URL so shared MCP clients keep tokens apart");
+    assert_eq!(
+        m1_url.rsplit_once('-').map(|(_, h)| h),
+        m2_url.rsplit_once('-').map(|(_, h)| h),
+        "identical swarm toolsets share the same toolset hash suffix: {m1_url} vs {m2_url}"
+    );
 
     // Early tools/list fetched during session/new returned swarm_post/swarm_read and withheld user-direct tools.
     let m1_early = call_tool(&m1, "!early").await;
@@ -780,5 +786,176 @@ async fn swarm_acp_config_options_propagate_model_effort_and_reasoning_events() 
     let cfg_after = call_tool(&w, "!config").await;
     assert_eq!(cfg_after, json!({"model": "model-b", "thinking": "low"}));
 
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+/// Concurrent swarm members sharing a multiplexed HTTP MCP client that fingerprints servers by
+/// (url, header_names) without header values must each get their own exact `board[].from` name.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_swarm_members_keep_exact_board_from_attribution() {
+    let base_dir = std::env::temp_dir().join(format!("seimei-swarm-from-{}", seimei_core::util::uuid4()));
+    let (state, work, fake) = (base_dir.join("state"), base_dir.join("work"), base_dir.join("fake"));
+    for d in [&state, &work, &fake] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let work = work.canonicalize().unwrap();
+    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
+    let approvals = Arc::new(Approvals::new(events.clone()));
+    let plugins =
+        Arc::new(Plugins::load_at(&toml::Table::new(), &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
+    let (http_base, server) = start_http_mcp(plugins.clone(), approvals.clone()).await;
+    plugins.set_http_base(http_base.clone());
+
+    let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
+    let parts = Parts {
+        events: events.clone(),
+        board: board.clone(),
+        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
+        approvals: approvals.clone(),
+        audit: Arc::new(Audit::new(&state)),
+        terminal: String::new(),
+        plugins: plugins.clone(),
+    };
+    let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
+    let swarms = Swarms::open(&state.join("swarms.json"), events.clone());
+    swarms.set_pool(&pool);
+    let _ = pool.swarms.set(swarms.clone());
+    let agent = Agent {
+        command: root().join("tests/fakes/acp.py").display().to_string(),
+        args: vec![],
+        env: vec![
+            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
+            ("FAKE_ACP_HTTP".into(), "1".into()),
+            ("FAKE_ACP_MUX".into(), "1".into()),
+        ],
+        protocol: "acp".into(),
+        ..Agent::default()
+    };
+    pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
+    let push = Push::new(
+        events.clone(),
+        None,
+        Fcm::new(state.join("fcm.json")),
+        WebPush::new(state.join("vapid.pem"), "http://localhost"),
+        Apns::new(state.join("apns")),
+    );
+    let tools = Arc::new(Tools {
+        line: Default::default(),
+        adopter: seimei_core::adopt::Adopter::new(pool.clone(), approvals.clone(), &state),
+        watches: Arc::new(seimei_core::watches::Watches::new(&state.join("w.json"), push.clone(), Box::new(|_| {}))),
+        files: pool.files.clone(),
+        uploads: pool.uploads.clone(),
+        artifacts: pool.artifacts.clone(),
+        pool: pool.clone(),
+        worker_events: Arc::new(seimei_core::metrics::WorkerEvents::new(events.clone())),
+        events: events.clone(),
+        board: board.clone(),
+        usage: Arc::new(Usage::new(&state, None)),
+        cost: Arc::new(seimei_core::cost::Cost::new(&state)),
+        push,
+        secrets: Arc::new(seimei_core::secrets::Secrets::new(&state, events.clone(), approvals.clone())),
+        memory: Arc::new(seimei_core::memory::MemoryIndex::new(state.join("memory"), state.join("notes.md"))),
+        ask: false,
+    });
+
+    let r = swarm(
+        &tools,
+        json!({"action": "create", "title": "audit", "goal": "check", "cwd": work.display().to_string()}),
+    )
+    .await;
+    assert_eq!(r["isError"], false, "{r}");
+    let sid = swarms.all()[0].id.clone();
+
+    let names = ["ux-1", "ux-2", "ux-3", "ux-4"];
+    for name in names {
+        let r = swarm(
+            &tools,
+            json!({"action": "add", "swarm_id": sid, "name": name, "task": "stand by", "harness": "acp:fake"}),
+        )
+        .await;
+        assert_eq!(r["isError"], false, "{r}");
+    }
+    let members = swarms.get(&sid).unwrap().members;
+    assert_eq!(members.len(), names.len());
+
+    // Simulate a multiplexed client catalog that resolves auth headers by first matching (url, header_names)
+    // fingerprint without header values: every member must still get its own URL and bearer token.
+    let mut catalog: Vec<(String, Vec<String>, String)> = vec![];
+    let mut member_urls: Vec<(String, String, Vec<String>)> = vec![];
+    for m in &members {
+        let entry = plugins.own_server(&m.name, Some(&m.worker_id));
+        let url = entry["url"].as_str().unwrap().to_string();
+        let headers_obj = entry["headers"].as_object().unwrap();
+        let mut header_names: Vec<String> = headers_obj.keys().cloned().collect();
+        header_names.sort();
+        let tok = headers_obj["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
+        catalog.push((url.clone(), header_names.clone(), tok));
+        member_urls.push((m.name.clone(), url, header_names));
+    }
+
+    // Post concurrently from all four members using the catalog lookup + scoped HTTP MCP endpoint.
+    let catalog = Arc::new(catalog);
+    let mut handles = vec![];
+    for (idx, (name, url, header_names)) in member_urls.into_iter().enumerate() {
+        let catalog = catalog.clone();
+        let plugins = plugins.clone();
+        let approvals = approvals.clone();
+        let base = http_base.clone();
+        handles.push(tokio::spawn(async move {
+            let tok = catalog
+                .iter()
+                .find(|(u, h, _)| *u == url && *h == header_names)
+                .map(|(_, _, t)| t.clone())
+                .expect("catalog entry");
+            let scope = url.strip_prefix(&format!("{base}/_mcp/shikigami/")).expect("scoped url").to_string();
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": idx + 1,
+                "method": "tools/call",
+                "params": {"name": "swarm_post", "arguments": {"text": format!("{name} findings")}}
+            });
+            let res = plugins
+                .handle_http_mcp_scoped("shikigami", Some(&scope), &tok, msg, &approvals)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(res["result"]["isError"], false, "{res}");
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    let final_swarm = swarms.get(&sid).unwrap();
+    assert_eq!(final_swarm.board.len(), names.len());
+    for post in &final_swarm.board {
+        assert_eq!(
+            post.text,
+            format!("{} findings", post.from),
+            "post #{} text {:?} was misattributed to {:?}",
+            post.id,
+            post.text,
+            post.from
+        );
+    }
+    let mut senders: Vec<&str> = final_swarm.board.iter().map(|p| p.from.as_str()).collect();
+    senders.sort();
+    assert_eq!(senders, names);
+
+    // Cross-member token against another member's scoped URL must fail with Forbidden.
+    let scope_0 = catalog[0].0.strip_prefix(&format!("{http_base}/_mcp/shikigami/")).unwrap();
+    let wrong_tok = &catalog[1].2;
+    let err = plugins
+        .handle_http_mcp_scoped(
+            "shikigami",
+            Some(scope_0),
+            wrong_tok,
+            json!({"jsonrpc": "2.0", "id": 99, "method": "tools/list"}),
+            &approvals,
+        )
+        .await;
+    assert!(matches!(err, Err(seimei_core::plugins::McpError::Forbidden)), "{err:?}");
+
+    server.abort();
     let _ = std::fs::remove_dir_all(&base_dir);
 }

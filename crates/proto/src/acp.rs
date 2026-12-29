@@ -1184,6 +1184,11 @@ impl Client {
             .collect()
     }
 
+    /// True while this session has an unanswered `session/request_permission` waiting on the handler.
+    pub fn has_pending_permission(&self) -> bool {
+        self.slot.as_ref().is_some_and(|s| !s.inflight.lock().unwrap().is_empty())
+    }
+
     /// Whether the ACP agent supports `session/close`.
     pub fn supports_close(&self) -> bool {
         self.codex.is_none() && self.init["agentCapabilities"]["sessionCapabilities"]["close"].is_object()
@@ -1508,15 +1513,31 @@ async fn read(stdout: ChildStdout, rpc: Arc<Rpc>, router: Arc<Router>, state: Ar
 
 /// The answer to our request `n`: its waiter gets the result, and a prompt's answer ends the turn or marks its prompt superseded.
 fn answered(rpc: &Rpc, router: &Router, n: u64, v: &Value) {
+    let is_err = v.get("error").is_some_and(|e| !e.is_null());
     let (w, active) = {
         let mut pending = rpc.pending.lock().unwrap();
         let Some(w) = pending.remove(&n) else { return };
         let active = match &w {
             Waiter::Prompt(slot) => {
-                let active = slot.active_prompt.compare_exchange(n, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok();
-                // Superseded prompts still open end with the turn: a late answer must not mark a boundary in the next one.
+                let mut active = slot.active_prompt.compare_exchange(n, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok();
                 if active {
-                    pending.retain(|_, o| !matches!(o, Waiter::Prompt(s) if Arc::ptr_eq(s, slot)));
+                    // A rejected mid-turn steer (e.g. while the running prompt waits on a permission or question) must not drop the still-running earlier prompt.
+                    let earlier = is_err
+                        .then(|| {
+                            pending
+                                .iter()
+                                .filter(|(_, o)| matches!(o, Waiter::Prompt(s) if Arc::ptr_eq(s, slot)))
+                                .map(|(k, _)| *k)
+                                .max()
+                        })
+                        .flatten();
+                    if let Some(prev_id) = earlier {
+                        slot.active_prompt.store(prev_id, Ordering::SeqCst);
+                        active = false;
+                    } else {
+                        // Superseded prompts still open end with the turn: a late answer must not mark a boundary in the next one.
+                        pending.retain(|_, o| !matches!(o, Waiter::Prompt(s) if Arc::ptr_eq(s, slot)));
+                    }
                 }
                 active
             }
@@ -1567,7 +1588,8 @@ fn answered(rpc: &Rpc, router: &Router, n: u64, v: &Value) {
                 slot.send_event(Event::Superseded(end));
                 return;
             }
-            // Calls the turn left open (cancelled, or never given a final status) end with it.
+            // Calls and permission requests the turn left open end with it so nothing stays wedged for the next turn.
+            slot.cancel_inflight(rpc);
             slot.calls.lock().unwrap().clear();
             slot.send_event(Event::TurnEnd(end));
         }
@@ -1976,5 +1998,58 @@ for line in sys.stdin:
             ))
         );
         assert_eq!(resolve_config_model(&session, "missing/model"), None);
+    }
+
+    #[tokio::test]
+    async fn rejected_steer_preserves_running_prompt_and_turn_end_clears_inflight_permissions() {
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let rpc = Arc::new(Rpc {
+            out: out_tx,
+            pending: Mutex::default(),
+            inflight: Mutex::default(),
+            next: AtomicU64::new(0),
+        });
+        let router = Router::default();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let slot = Arc::new(SessionSlot {
+            events: Mutex::new(Some(ev_tx)),
+            handler: Arc::new(Quiet),
+            active_prompt: AtomicU64::new(2),
+            inflight: Mutex::default(),
+            calls: Mutex::default(),
+        });
+
+        // Two prompts in flight: prompt #1 running (waiting on a permission), prompt #2 a steer.
+        {
+            let mut p = rpc.pending.lock().unwrap();
+            p.insert(1, Waiter::Prompt(slot.clone()));
+            p.insert(2, Waiter::Prompt(slot.clone()));
+        }
+        let dummy_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        slot.inflight.lock().unwrap().insert(
+            "perm-1".into(),
+            (json!(99), dummy_task.abort_handle(), json!({"outcome": {"outcome": "cancelled"}})),
+        );
+
+        // Agent rejects steer #2 because #1 is waiting for permission: #1 must remain active.
+        answered(
+            &rpc,
+            &router,
+            2,
+            &json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "waiting for a permission or question answer"}}),
+        );
+        assert_eq!(slot.active_prompt.load(Ordering::SeqCst), 1);
+        assert!(rpc.pending.lock().unwrap().contains_key(&1));
+        assert!(matches!(ev_rx.try_recv(), Ok(Event::Superseded(Err(_)))));
+
+        // When prompt #1 finishes, any leftover pending permission request is cancelled and TurnEnd fires.
+        answered(&rpc, &router, 1, &json!({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}));
+        assert_eq!(slot.active_prompt.load(Ordering::SeqCst), 0);
+        assert!(slot.inflight.lock().unwrap().is_empty());
+        assert!(matches!(ev_rx.try_recv(), Ok(Event::TurnEnd(Ok(ref r))) if r == "end_turn"));
+        let cancel_msg = out_rx.try_recv().expect("cancelled response for dangling permission");
+        assert!(cancel_msg.contains("\"id\":99") && cancel_msg.contains("cancelled"), "{cancel_msg}");
     }
 }

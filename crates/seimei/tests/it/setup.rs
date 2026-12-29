@@ -35,7 +35,8 @@ impl Home {
     }
 
     fn run(&self, args: &[&str], stdin: &str) -> Output {
-        let path = format!("{}:/usr/bin:/bin", self.base.join("bin").display());
+        // Keep PATH confined to the temp bin dir so host-installed agent CLIs do not alter setup prompts.
+        let path = self.base.join("bin");
         let mut c = Command::new(env!("CARGO_BIN_EXE_seimei"))
             .args(args)
             .env_clear()

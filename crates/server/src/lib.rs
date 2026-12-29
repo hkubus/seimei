@@ -960,27 +960,27 @@ async fn not_found() -> Response {
 
 /// Streamable HTTP MCP endpoint for built-in plugins: localhost-only, authenticated by the session's bearer token.
 async fn mcp_http(State(app): Shared, UrlPath(plugin): UrlPath<String>, headers: HeaderMap, body: Bytes) -> Response {
-    mcp_http_inner(&app, &plugin, &headers, &body).await
+    mcp_http_inner(&app, &plugin, None, &headers, &body).await
 }
 
-/// Scoped Streamable HTTP MCP endpoint: the scope segment separates per-toolset client caches while auth stays on the bearer token.
+/// Scoped Streamable HTTP MCP endpoint: separates per-worker/per-toolset client caches and enforces owner matching against the bearer token.
 async fn mcp_http_scoped(
     State(app): Shared,
-    UrlPath((plugin, _scope)): UrlPath<(String, String)>,
+    UrlPath((plugin, scope)): UrlPath<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    mcp_http_inner(&app, &plugin, &headers, &body).await
+    mcp_http_inner(&app, &plugin, Some(&scope), &headers, &body).await
 }
 
-async fn mcp_http_inner(app: &App, plugin: &str, headers: &HeaderMap, body: &Bytes) -> Response {
+async fn mcp_http_inner(app: &App, plugin: &str, scope: Option<&str>, headers: &HeaderMap, body: &Bytes) -> Response {
     let Some(token) = Auth::bearer(headers) else {
         return text(StatusCode::UNAUTHORIZED, "missing bearer token");
     };
     let Ok(msg) = serde_json::from_slice::<Value>(body) else {
         return bad_request();
     };
-    match app.pool.plugins.handle_http_mcp(plugin, &token, msg, &app.approvals).await {
+    match app.pool.plugins.handle_http_mcp_scoped(plugin, scope, &token, msg, &app.approvals).await {
         Ok(Some(reply)) => ok(reply),
         Ok(None) => StatusCode::ACCEPTED.into_response(),
         Err(seimei_core::plugins::McpError::Unauthorized) => text(StatusCode::UNAUTHORIZED, "invalid session token"),
@@ -3501,6 +3501,12 @@ mod tests {
             v["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(direct_names.contains(&"ask"), "{direct_names:?}");
         assert!(!direct_names.contains(&"swarm_post"), "{direct_names:?}");
+
+        // Cross-worker token reuse against another worker's scoped URL is rejected.
+        let (code, _) = post(port, &host, &swarm_path, Some(&direct_tok), req).await;
+        assert_eq!(code, 403);
+        let (code, _) = post(port, &host, &direct_path, Some(&swarm_tok), req).await;
+        assert_eq!(code, 403);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
