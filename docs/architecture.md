@@ -43,7 +43,9 @@ seimei tracks three kinds of session: the dispatcher, the shikigami and the user
 - **Shikigami** are worker sessions inside seimei, each with a name, a folder, a model and an effort. Each runs on its own Claude Code process, or on an ACP or Codex agent. Their tools, `mcp__shikigami__*`, let them ask the user, move along the board, and show the user an image or a file. The chat marks those as the shikigami's.
   - A summon with `worktree` (a branch name) gives the shikigami a git worktree of its own, so two writers never share a checkout. seimei makes it in `worktrees/<id>-<name>` in the state folder, from the HEAD of the checkout that holds its folder. A branch that exists is checked out as it is, never reset. The shikigami works in the same subfolder there, and its record keeps the worktree's path, checkout and branch.
   - The dispatcher's archive tool archives a shikigami that ended, as the user's Archive action does. With `remove_worktree` it also runs `git worktree remove` on its worktree, and the branch stays. A worktree with changes not committed stays unless `force`.
-- **Side threads** are full parallel chats with their own context, apart from the dispatcher's. Each runs on the same harness, tools, plugins and permission mode as the dispatcher, streams replies live (`w_delta`), accepts slash commands, inline photos and replies, and mirrors its approval, question, secret and media cards into the thread log. The user starts one from the top bar or from a message of seimei's, tunes its model, effort or permissions, compacts or deletes it, and sends seimei its summary as their own message. The dispatcher lists, reads, starts and messages them, and offers one under a reply. A thread archives itself after a day without activity and keeps its text. It can become a shikigami with its text as context, and is read-only from then on.
+- **Project threads** are persistent per-project conversations alongside the permanent Main dispatcher, each with its own context, folder, board project, harness, model, effort, permission mode, optional instructions, and `threads/<id>/notes.md` alongside shared global `rules.md`, `style.md`, and `memory_search`. Each thread has full Chat, Trajectory, and Tasks parity (with Tasks filtered to the thread's project by default and an All toggle), streams replies live (`w_delta`), supports turn-trace folding, busy-turn `parallel`/`queue`/`steer`, inline photos, files, slash commands, `/new` rollover, `/compact`, pin, rename, archive, and delete, with no automatic expiry; voice calls stay on Main.
+  - Shikigami, swarms, and watch rules created inside a project thread carry `owner_thread`, so their approval, question, secret, worker, swarm, and watch events stay strictly isolated to that thread's log. Live updates ride the main SSE stream as `w`, `w_delta`, and `t_state` frames (and pushes carry `thread`) without writing into Main's `events.jsonl`. Deleting a thread reassigns any live owned shikigami, swarms, and watches back to Main.
+  - Main (`depth = 0`) can optionally spawn a project-lead thread (`depth = 1`) via `threads(action="create")` with a `goal` and `worker_budget` (1 to 12, bounded by the global cap of 12 active workers). Project threads can summon shikigami and swarms (`depth = 2`) and wake Main only on verified milestones or blockers via `threads(action="notify_main")`, while nested thread creation is refused (`depth <= 2`). Main keeps root override across all threads and workers, and the Agents page groups thread-owned shikigami into collapsible per-thread groups.
 - **The user's own sessions** come from Claude Code's registry in `~/.claude/sessions/*.json` and from the transcripts. The page lists them. A session's page shows its transcript, with the prompts queued mid-turn or relayed by seimei. The server looks at each transcript four times a second. After some compactions Claude Code logs turns only in its API request files, so the page reads those as well. When one grows, it tells the clients on the stream, and an open page reads on at once. A background task's end shows as a note. When Claude Code moves a terminal's session to a background job, the job's process is that session's one row. Its messages go there too. The link comes from the parked terminal's record or the job's command line. seimei keeps that link in `moved-sessions.json` once seen, since the terminal may close and a respawned job no longer says. The warm spare kept for the next job is no one's work and is left out. seimei's own sessions are left out by its records. Another seimei's are left out by their names, but only where the SDK drives them. A session in a terminal or a background job is the user's whatever its name. So one handed over lists like any other. Adopting one makes it a shikigami, and stopping, resuming or deleting one takes a card.
 
 **The user's dsh web sessions** list next to them, as kind "dsh". A session counts as running while a `dsh web` process holds its `session.lock`. seimei finds them in that process's open files, and the server's port by its listening socket. seimei reads and messages them through that server's own HTTP API, `POST /api/<namespace>/<method>`, and never touches dsh's session files. The dispatcher's sessions, session_peek, alias and session_message tools reach them.
@@ -130,11 +132,11 @@ A browser turns on notifications in Settings, under Notifications. The page subs
 
 ## Search
 
-Search, in the drawer, finds messages in the chat, side threads and shikigami matching every query word, newest first. It searches spoken and written text (messages, voice turns, reports, notes and captions) and skips tool calls.
+Search, in the drawer, finds messages in Main, project threads and shikigami matching every query word, newest first. It searches spoken and written text (messages, voice turns, reports, notes and captions) and skips tool calls.
 
 `GET /api/search?q=` scans the logs the server already holds in memory, so there is no index to keep in step. A page holds 50 hits, and `before=<t>`, the last hit's time, gives the next. Each hit is `{in, log, name, id, t, type, lane, parts}`, where `in` is `chat`, `thread` or `worker` and `parts` alternate plain and matched text around the first match.
 
-A hit in the chat opens the chat at its message, loading earlier history until it is in. A hit in a side thread or a shikigami opens its page. The web page also scrolls to the message when it is among the 400 the page loads.
+A hit in Main or a project thread switches the Chat view to that conversation and scrolls to the message, loading earlier history until it is in view. A hit in a shikigami opens its agent page.
 
 ## Cards
 
@@ -160,7 +162,7 @@ seimei keeps its config in `~/.config/seimei/` and its state in `~/.local/share/
 | `~/.local/state/seimei/seimei.log` | the OpenRC service's log |
 | `$XDG_RUNTIME_DIR/seimei/browser.sock` | the browser connector's socket |
 
-The state folder holds events, the session id, workers, side threads (`threads.json`, `threads/`), tasks, notes, `auth.json`, uploads and the audit log. `swarms.json` holds the swarms (named groups of shikigami with a shared goal and message board; a member carries its swarm id in its worker record). `watches.json` holds watch rules, `hooks.json` holds webhook secrets, and `boot.json` with `sessions-seen.json` track reboot recovery. `secrets/` holds secrets given on cards (mode 600 in a mode 700 folder). `secrets.json` keeps their labels, times and devices without values. `usage.json` keeps each harness's rate-limit windows under `by_harness`, so one harness never overwrites another's reading. Its top-level `windows`, which the watch reads, belong to the dispatcher's harness. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
+The state folder holds events, the session id, workers, project threads (`threads.json`, `threads/<id>/notes.md`, `threads/<id>.jsonl`), tasks, notes, `auth.json`, uploads and the audit log. `swarms.json` holds the swarms (named groups of shikigami with a shared goal and message board; a member carries its swarm id in its worker record). `watches.json` holds watch rules, `hooks.json` holds webhook secrets, and `boot.json` with `sessions-seen.json` track reboot recovery. `secrets/` holds secrets given on cards (mode 600 in a mode 700 folder). `secrets.json` keeps their labels, times and devices without values. `usage.json` keeps each harness's rate-limit windows under `by_harness`, so one harness never overwrites another's reading. Its top-level `windows`, which the watch reads, belong to the dispatcher's harness. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
 
 ## Themes
 
@@ -174,7 +176,7 @@ Material You has no fixed colors. The app uses Android's wallpaper scheme and se
 
 ## Charts and maths
 
-A reply draws a chart from a fenced `chart` block holding JSON, and maths from LaTeX. Both stay in the reply's text, so the core and the wire protocol don't change. A client that doesn't know them shows the block as code and the maths as its source. `crates/core/src/format.md` teaches both to the dispatcher, the shikigami and the side threads.
+A reply draws a chart from a fenced `chart` block holding JSON, and maths from LaTeX. Both stay in the reply's text, so the core and the wire protocol don't change. A client that doesn't know them shows the block as code and the maths as its source. `crates/core/src/format.md` teaches both to the dispatcher, the shikigami and the project threads.
 
 - The types are `line`, `bar` (upright, horizontal or stacked, with up to 3 dashed reference lines), `scatter`, `range`, `matrix`, `timeline`, `meter`, `calendar`, `treemap` and `compare`. A chart holds at most 3 series of 500 values each, or 500 points in a scatter. Horizontal bars, ranges, meters, and a matrix's or a comparison's rows stop at 40, and a matrix has at most 8 columns; a timeline holds 60 events in 8 lanes, a calendar a year of days and a treemap 60 boxes. Every number is from -1e15 to 1e15, where sums and spans still have their digits, and the JSON nests at most 8 levels.
 - The page checks a block in `web/chart.js` and the app in `Chart.kt`, with the same rules and messages. One that breaks the rules stays a code block with the reason under it, so the agent can fix it. While a reply streams, an unclosed block shows an empty frame, in a list or a quote too.
@@ -219,14 +221,14 @@ The code map lists where each part lives. Paths are relative to the repo root.
 `crates/proto` talks to the agents:
 
 - `client.rs` runs one Claude Code process over stream-json. `options.rs` is its command line and `message.rs` is what it writes.
-- `acp.rs` drives ACP agents. When an agent advertises `session/close`, the sessions in one folder share one process, started in that folder. That holds for the dispatcher, the shikigami and the side threads alike. A session in another folder gets a process of its own. An agent may write every folder its process serves into each session's system prompt, which would void the prompt cache of the others. A process with no session left exits after 5 minutes. `codex.rs` drives `codex app-server` through that client.
+- `acp.rs` drives ACP agents. When an agent advertises `session/close`, the sessions in one folder share one process, started in that folder. That holds for the dispatcher, the shikigami and the project threads alike. A session in another folder gets a process of its own. An agent may write every folder its process serves into each session's system prompt, which would void the prompt cache of the others. A process with no session left exits after 5 minutes. `codex.rs` drives `codex app-server` through that client.
 - `proc.rs` owns the child process for all three.
 
 `crates/core/src` holds the sessions:
 
 - `dispatcher.rs`: the permanent session and the routing of event turns, on the harness `[dispatcher] harness` names. Its prompt is `dispatcher.md`, and `format.md` the charts and maths that all prompts share.
-- `harness/`: the `Harness` trait that dispatcher, shikigami and side-thread turns read as `Ev` events. `harness/claude.rs` is the Claude Code implementation, and `harness/acp.rs` the one for ACP agents and Codex.
-- `workers/`: shikigami, with summon, resume and hand-over. `workers/thread.rs` holds the side threads, which run on the same sessions, and `workers/worktree.rs` a shikigami's own git worktree.
+- `harness/`: the `Harness` trait that dispatcher, shikigami and project-thread turns read as `Ev` events. `harness/claude.rs` is the Claude Code implementation, and `harness/acp.rs` the one for ACP agents and Codex.
+- `workers/`: shikigami, with summon, resume and hand-over. `workers/thread.rs` holds the persistent project threads, per-thread turns, and worker/card scoping, and `workers/worktree.rs` a shikigami's own git worktree.
 - `workers/claude.rs`: the Claude Code adapter. It holds the CLI flags and env, the transcript and session-registry layout, hooks, settings paths, tool names and model prices.
 - `tools.rs`: the dispatcher's MCP tools, with schemas in `data/tools.json`.
 - `sessions.rs`, `transcripts.rs` and `adopt.rs`: the user's own sessions.
@@ -239,7 +241,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 - `plan.rs`: the `[models]` plan.
 - `style.rs`: the user's writing style, from `style.md` in the state folder.
 - `recall.rs`: what survives a compaction.
-- `search.rs`: the history search over the chat, side threads and shikigami.
+- `search.rs`: the history search over Main, project threads and shikigami.
 - `export.rs`: the data export, with its secrets hidden.
 
 `crates/core/src` also holds the checks:
@@ -263,12 +265,12 @@ Dictation, voice and plugins:
 
 The binary, the server and the clients:
 
-- `crates/server/src/lib.rs`: every HTTP route. `threads.rs` has the handlers for side threads, watch rules and the files gallery, and `adb.rs` the watch's adb relay.
+- `crates/server/src/lib.rs`: every HTTP route. `threads.rs` has the handlers for project threads (`GET`/`POST /api/threads`, `GET`/`PATCH`/`DELETE /api/threads/{id}`, `send`, `stop`, `seen`, `compact`, `new`, `metrics`), watch rules and the files gallery, and `adb.rs` the watch's adb relay.
 - `crates/seimei/src`: `main.rs` for startup and the account commands, `lib.rs` for the list of built-in plugins, `setup.rs` and `update.rs`.
-- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer, `theme-boot.js`, `theme.js` and `themepick.js` for themes. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js`, `local.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. `md.js` renders replies, `chart.js` draws their charts and `tex.js` their maths. A side thread's page is the agent page of `agents.js`; `pages.js` holds watches and files, `account.js` the settings.
+- `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer, `theme-boot.js`, `theme.js` and `themepick.js` for themes. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js`, `local.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. `md.js` renders replies, `chart.js` draws their charts and `tex.js` their maths. Project threads share the primary Chat, Trajectory, and Tasks shell of `chat.js` and `tasks.js`, with setup and settings sheets in `threads.js`; `pages.js` holds watches and files, `account.js` the settings.
 - `android/`: `android/app` holds the Compose phone app, and `android/wear` holds the Wear OS watch app. `android/shared` holds the shared API, chat model, theme tokens, `Markdown.kt`, `Chart.kt`, `Tex.kt`, `Dictation.kt`, `Voice.kt`, and native WebRTC AEC3 echo canceller. The phone's `Charts.kt` draws charts.
 - `desktop/`: the desktop workspace. `crates/seimei-host` holds device pairing, computer-plugin control, screen capture and push listeners; `crates/seimei-client` holds the REST/SSE protocol, cache, Markdown/LaTeX math and chart validation; `crates/seimei-gpui` is the native GPUI desktop app matching the web UI; `src-tauri` keeps the Tauri shell on the same `seimei-host` crate.
-- `ios/`: the native iPhone app in SwiftUI. It pairs with a Secure Enclave key, renders chat, trajectory, cards, shikigami, side threads, tasks, search, usage, watches, and settings natively, and takes APNs notifications with actions. `ios/SeimeiKit` is its protocol code, a Swift package with tests that also run on Linux.
+- `ios/`: the native iPhone app in SwiftUI. It pairs with a Secure Enclave key, renders Main and project threads, trajectory, cards, shikigami, tasks, search, usage, watches, and settings natively, and takes APNs notifications with actions. `ios/SeimeiKit` is its protocol code, a Swift package with tests that also run on Linux.
 
 ## Tests
 

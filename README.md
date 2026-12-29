@@ -14,7 +14,7 @@ When a task needs real work, it spawns background worker sessions (`shikigami`) 
 You do not have to leave your terminal behind.
 seimei watches the agent sessions you already have open on the machine so you can read their output, send messages into them, adopt a session into the board, or hand a worker back to a terminal window.
 
-Parallel conversations can branch off into side threads with the same tools and permissions as the main chat, keeping separate contexts until you want a summary pulled back.
+Persistent per-project threads run alongside the main dispatcher, each with its own working folder, model, permission mode, notes, and isolated worker and approval cards. Main can also delegate a project to a project-lead thread with its own worker budget and hear back only on milestones or blockers.
 
 Everything runs locally as your Linux user, using the agent CLIs and logins you already have installed.
 
@@ -43,7 +43,7 @@ Everything runs locally as your Linux user, using the agent CLIs and logins you 
 
 <table>
   <tr>
-    <td align="center" width="33%"><img src="docs/screenshots/chat.png" alt="Mobile chat with side thread and approval card" width="100%"></td>
+    <td align="center" width="33%"><img src="docs/screenshots/chat.png" alt="Mobile chat with project thread and approval card" width="100%"></td>
     <td align="center" width="33%"><img src="docs/screenshots/agents.png" alt="Mobile agents list with shikigami and watched sessions" width="100%"></td>
     <td align="center" width="33%"><img src="docs/screenshots/usage.png" alt="Mobile usage, API-equivalent spend, and prompt-cache telemetry" width="100%"></td>
   </tr>

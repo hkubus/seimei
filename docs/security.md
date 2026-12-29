@@ -38,7 +38,7 @@ A webhook watch rule opens `POST /hooks/<id>` to anyone on the internet, and a d
 
 The dispatcher and every shikigami run as the user, with Bash, in the permission mode set in config. The harness's own permissions decide each tool call, and its permission prompts become cards in every mode except bypass.
 
-A side thread runs with the dispatcher's tools, enabled plugins and permission mode (tunable per thread), while enforcing the same denied paths and raising approval, question and secret cards inside the thread and main chat.
+A project thread runs with the dispatcher's tools, enabled plugins, and its own per-thread permission mode, while enforcing the same denied paths. Approval, question, secret, and worker cards raised by a project thread or its owned shikigami appear only inside that thread's log (never in Main's log), while Main retains root override to inspect, steer, stop, or reassign any thread or worker. Project threads enforce a strict depth limit of 2 (Main -> project thread -> shikigami) and cap active workers at the thread's `worker_budget` and the global cap of 12.
 
 ### Denied paths
 
@@ -135,7 +135,7 @@ The tripwire does not stop an agent that writes the file and then restarts seime
 
 Export data in Settings, on the page and in the app, downloads the history and the lists as one gzipped JSON Lines file with every secret seimei knows shown as `[hidden]`. Any login may take it, and each export leaves a warning in the chat that names the phone or the browser. The app saves it in Downloads/seimei.
 
-- In it: the chat, the side threads and the shikigami with their logs, the board and its archive, the watch rules, `notes.md`, `style.md` and the audit log with its rotated copies. Pictures and files go in by name and size only.
+- In it: Main, the project threads (with their logs and `notes.md`), the shikigami with their logs, the board and its archive, the watch rules, `notes.md`, `style.md` and the audit log with its rotated copies. Pictures and files go in by name and size only.
 - Never in it: `auth.json`, `unlock`, the push keys, `kitty-rc.conf`, `signing/`, `firebase/`, `secrets/`, the config file, the MCP configs and anything under `deny_paths`. Only the files listed in `export.rs` go in, and a symlink or a hard link is skipped.
 - Hidden wherever it shows:
   - Any private key block, from `-----BEGIN ... PRIVATE KEY-----` to its end.
