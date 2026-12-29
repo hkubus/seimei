@@ -122,6 +122,12 @@ public struct ReplyTo: Equatable, Sendable {
     public let id: Int64
     public let text: String
     public let lane: String
+
+    public init(id: Int64, text: String, lane: String) {
+        self.id = id
+        self.text = text
+        self.lane = lane
+    }
 }
 
 /// Subtle lane badge shown on Alongside, Queued, and Steered messages.
