@@ -41,7 +41,7 @@ type MenuLayoutNode = (i32, MenuProps, Vec<OwnedVariant>);
 /// Converts RGBA8 pixels into SNI ARGB32 network-byte-order pixels (`[A, R, G, B]`).
 fn rgba_to_argb_be(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         out.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
     }
     out

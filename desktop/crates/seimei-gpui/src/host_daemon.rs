@@ -624,7 +624,7 @@ fn signal_primary_windows(port_path: &Path) -> bool {
                 && let Ok(port) = port_str.parse::<u16>()
                 && let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port))
             {
-                let _ = write!(stream, "show {nonce}\n");
+                let _ = writeln!(stream, "show {nonce}");
                 let _ = stream.flush();
                 return true;
             }
