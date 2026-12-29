@@ -5,7 +5,7 @@ import { registerHooks } from 'node:module';
 
 registerHooks({
   resolve(spec, ctx, next) {
-    if (spec === './util.js') return { url: 'data:text/javascript,export const el = () => { throw new Error("no page"); };', shortCircuit: true };
+    if (spec === './util.js') return { url: 'data:text/javascript,export const el = () => { throw new Error("no page"); }; export const say = () => {}; export const focusTrap = () => ({ release() {} });', shortCircuit: true };
     return next(spec, ctx);
   },
 });

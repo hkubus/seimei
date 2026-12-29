@@ -352,6 +352,8 @@ export const scrollToBottom = (el, { onDone } = {}) => {
   return () => {};
 };
 export const cancelScrollToBottom = () => {};
+export const copyText = async () => false;
+export const syncChildren = () => {};
 `;
 
 const noopStubs = {
