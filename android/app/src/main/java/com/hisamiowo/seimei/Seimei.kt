@@ -178,6 +178,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     /** seimei's chat messages that came while the chat was not on screen. */
     var unread by mutableStateOf(0)
 
+    var drawerThreadsCollapsed by mutableStateOf(false)
     var drawerArchivedThreadsOpen by mutableStateOf(false)
     var showCreateThread by mutableStateOf(false)
     var threadSettingsId by mutableStateOf<String?>(null)

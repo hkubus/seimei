@@ -116,6 +116,7 @@ function recentAgents() {
 
 // Persistent drawer nodes so SSE ticks patch in place without dropping focus or restarting animations.
 let ui = null;
+let threadsCollapsed = false;
 let archOpenInline = false;
 const threadNodes = new Map();
 const archThreadNodes = new Map();
@@ -125,23 +126,32 @@ const watchNodes = new Map();
 function ensureUI() {
   if (ui) return ui;
   const brandRow = el('div', 'dbrand-row');
-  const seimei = item(glyph(), brand(), { cls: 'dbrand-lead', run: () => nav.thread(null) });
+  const seimei = item(glyph(), brand(), { run: () => nav.thread(null) });
   const seimeiLbl = seimei.querySelector('.lbl');
-  const addThread = el('button', 'dbrand-add sl');
+  const brandCtrls = el('div', 'dbrand-ctrls');
+  const addThread = el('button', 'dbrand-btn sl');
   addThread.type = 'button';
   addThread.setAttribute('aria-label', 'New project');
   addThread.title = 'New project';
-  addThread.append(svg(PLUS, 20));
+  addThread.append(svg(PLUS, 17));
   addThread.addEventListener('click', () => pick(() => nav.newThread()));
-  brandRow.append(seimei, addThread);
+  const toggleTree = el('button', 'dbrand-btn dbrand-toggle sl');
+  toggleTree.type = 'button';
+  toggleTree.setAttribute('aria-label', 'Collapse projects');
+  toggleTree.title = 'Collapse projects';
+  toggleTree.append(svg(ICON.chev, 17));
+  toggleTree.addEventListener('click', () => {
+    threadsCollapsed = !threadsCollapsed;
+    renderDrawer();
+  });
+  brandCtrls.append(addThread, toggleTree);
+  brandRow.append(seimei, brandCtrls);
 
-  const threadGroup = el('div', 'dthreads-group');
-  const threadSeg = el('div', 'dthreads-seg');
-  const archSeg = el('div', 'dthreads-arch-seg');
+  const threadTree = el('div', 'dthreads-tree');
 
   const darch = el('button', 'ditem sl darch-toggle');
   darch.type = 'button';
-  const darchChev = svg(ICON.chev, 16);
+  const darchChev = svg(ICON.chev, 15);
   darchChev.classList.add('chev');
   const darchLbl = el('span', 'lbl', 'Archived');
   darch.append(darchChev, darchLbl);
@@ -166,7 +176,7 @@ function ensureUI() {
   const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
   foot.replaceChildren(usage, settings);
 
-  ui = { brandRow, seimei, seimeiLbl, threadGroup, threadSeg, archSeg, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
+  ui = { brandRow, seimei, seimeiLbl, toggleTree, threadTree, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
   return ui;
 }
 
@@ -179,19 +189,41 @@ export function renderDrawer() {
   const parts = [];
   const b = brand();
   if (d.seimeiLbl && d.seimeiLbl.textContent !== b) d.seimeiLbl.textContent = b;
+
+  const openThreads = [...S.threads].filter((t) => !t.archived).sort((a, b) =>
+    Number(!!b.pinned) - Number(!!a.pinned) || (b.updated || b.created || 0) - (a.updated || a.created || 0));
+  const hasTree = openThreads.length > 0 || !!S.threadsArchived;
+  const collapsed = hasTree && threadsCollapsed;
+
   const chatOn = tab === 'chat' && !S.activeThread && !hasOpen;
   setOn(d.seimei, chatOn);
   d.brandRow.classList.toggle('on', chatOn);
+  d.brandRow.classList.toggle('has-tree', hasTree);
+  d.toggleTree.hidden = !hasTree;
+  d.toggleTree.classList.toggle('open', !collapsed);
+  d.toggleTree.setAttribute('aria-expanded', String(!collapsed));
+  d.toggleTree.title = collapsed ? 'Expand projects' : 'Collapse projects';
+  d.toggleTree.setAttribute('aria-label', d.toggleTree.title);
+
   const mainCards = hooks.mainPendingCards?.() || 0;
-  setBadge(d.seimei, mainCards > 0 ? mainCards : (S.unread || 0), mainCards > 0);
+  let mainBadge = mainCards > 0 ? mainCards : (S.unread || 0);
+  let mainAttn = mainCards > 0;
+  if (collapsed) {
+    const hiddenCards = openThreads.reduce((acc, t) => acc + (t.pending_cards || 0), 0);
+    const hiddenUnread = openThreads.reduce((acc, t) => acc + (S.activeThread === t.id ? 0 : (t.unread || 0)), 0);
+    if (hiddenCards > 0) {
+      mainBadge += hiddenCards;
+      mainAttn = true;
+    } else if (hiddenUnread > 0) {
+      mainBadge += hiddenUnread;
+    }
+  }
+  setBadge(d.seimei, (chatOn && !collapsed) ? 0 : mainBadge, mainAttn);
   parts.push(d.brandRow);
 
-  // M3E Segmented List for per-project threads directly under the brand Split Button.
-  const groupParts = [];
-  const segParts = [];
+  // Collapsible M3 Navigation Rail tree directly under the brand pill.
+  const treeParts = [];
   const liveThreads = new Set();
-  const openThreads = [...S.threads].filter((t) => !t.archived).sort((a, b) =>
-    Number(!!b.pinned) - Number(!!a.pinned) || (b.updated || b.created || 0) - (a.updated || a.created || 0));
   for (const t of openThreads) {
     liveThreads.add(t.id);
     const isWorking = !!(t.busy || t.state === 'running' || t.state === 'starting');
@@ -229,21 +261,16 @@ export function renderDrawer() {
     rec.el.classList.toggle('unread', hasUnread);
     setOn(rec.el, isActive);
     setBadge(rec.el, hasCards ? t.pending_cards : (hasUnread ? t.unread : 0), hasCards);
-    segParts.push(rec.el);
+    treeParts.push(rec.el);
   }
   for (const k of [...threadNodes.keys()]) if (!liveThreads.has(k)) threadNodes.delete(k);
-  if (segParts.length) {
-    syncChildren(d.threadSeg, segParts);
-    groupParts.push(d.threadSeg);
-  }
 
   const liveArch = new Set();
-  const archParts = [];
   if (S.threadsArchived) {
     const archTxt = `Archived (${S.threadsArchived})`;
     if (d.darchLbl.textContent !== archTxt) d.darchLbl.textContent = archTxt;
     d.darch.classList.toggle('open', archOpenInline);
-    groupParts.push(d.darch);
+    treeParts.push(d.darch);
     if (archOpenInline) {
       const archived = (S.threadsAll || []).filter((t) => t.archived)
         .sort((a, b) => (b.updated || b.created || 0) - (a.updated || a.created || 0));
@@ -272,11 +299,7 @@ export function renderDrawer() {
           rec.el.removeAttribute('title');
         }
         setOn(rec.el, tab === 'chat' && S.activeThread === t.id && !hasOpen);
-        archParts.push(rec.el);
-      }
-      if (archParts.length) {
-        syncChildren(d.archSeg, archParts);
-        groupParts.push(d.archSeg);
+        treeParts.push(rec.el);
       }
     }
   } else {
@@ -284,9 +307,9 @@ export function renderDrawer() {
   }
   for (const k of [...archThreadNodes.keys()]) if (!liveArch.has(k)) archThreadNodes.delete(k);
 
-  if (groupParts.length) {
-    syncChildren(d.threadGroup, groupParts);
-    parts.push(d.threadGroup);
+  if (hasTree && !collapsed && treeParts.length) {
+    syncChildren(d.threadTree, treeParts);
+    parts.push(d.threadTree);
   }
 
   setOn(d.search, tab === 'search' && !hasOpen);
