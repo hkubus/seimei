@@ -264,13 +264,12 @@ pub fn render_header_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mu
         ));
     }
 
-    if matches!(app.state.tab, Tab::Chat | Tab::Threads) {
-        inner =
-            inner.child(icon_btn_titled("hdr-new-thread", Icon::Plus, 22.0, t.text, "New project thread", t).on_click(
-                cx.listener(|app, _, _, cx| {
-                    app.open_create_thread_sheet(cx);
-                }),
-            ));
+    if app.state.tab == Tab::Chat {
+        inner = inner.child(icon_btn_titled("hdr-new-thread", Icon::Plus, 22.0, t.text, "Add project thread", t).on_click(
+            cx.listener(|app, _, _, cx| {
+                app.open_create_thread_sheet(cx);
+            }),
+        ));
     }
 
     let h = if compact_landscape { 48.0 } else { 64.0 };

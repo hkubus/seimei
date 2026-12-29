@@ -16,7 +16,6 @@ use serde_json::Value;
 pub enum Tab {
     Chat,
     Search,
-    Threads,
     Agents,
     Watches,
     Files,
@@ -28,7 +27,6 @@ impl Tab {
     pub fn from_slug(s: &str) -> Self {
         match s.trim_start_matches('#') {
             "search" => Tab::Search,
-            "threads" => Tab::Threads,
             "agents" => Tab::Agents,
             "watches" => Tab::Watches,
             "files" => Tab::Files,
@@ -42,7 +40,6 @@ impl Tab {
         match self {
             Tab::Chat => "chat",
             Tab::Search => "search",
-            Tab::Threads => "threads",
             Tab::Agents => "agents",
             Tab::Watches => "watches",
             Tab::Files => "files",
@@ -55,7 +52,6 @@ impl Tab {
         match self {
             Tab::Chat => brand.to_string(),
             Tab::Search => "Search".into(),
-            Tab::Threads => "Threads".into(),
             Tab::Agents => "Agents".into(),
             Tab::Watches => "Watches".into(),
             Tab::Files => "Files".into(),
@@ -95,6 +91,13 @@ pub struct ThreadChatCache {
     pub live_streams: Vec<(String, LiveStream)>,
     pub pending_messages: Vec<PendingMessage>,
     pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProjectSuggestion {
+    pub name: String,
+    pub cwd: Option<String>,
+    pub has_thread: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -415,14 +418,14 @@ pub struct UiState {
     pub threads_last_cwd: Option<String>,
     pub threads_defaults: Option<Value>,
     pub threads_recent_cwds: Vec<String>,
+    pub threads_projects: Vec<ProjectSuggestion>,
+    pub drawer_archived_threads_open: bool,
     pub thread_form: ThreadFormState,
     pub thread_metrics: Option<Value>,
     pub open_agent_thread_groups: HashMap<String, bool>,
     pub agents_show_archived: bool,
     pub agents_show_all_finished: bool,
     pub agents_archive_query: String,
-    pub threads_show_archived: bool,
-    pub threads_archive_query: String,
     pub agent_row_menu: Option<RowContextMenu>,
     pub detail_drafts: HashMap<String, String>,
     pub tasks_view_all: bool,
@@ -589,14 +592,14 @@ impl Default for UiState {
             threads_last_cwd: None,
             threads_defaults: None,
             threads_recent_cwds: Vec::new(),
+            threads_projects: Vec::new(),
+            drawer_archived_threads_open: false,
             thread_form: ThreadFormState::default(),
             thread_metrics: None,
             open_agent_thread_groups: HashMap::new(),
             agents_show_archived: false,
             agents_show_all_finished: false,
             agents_archive_query: String::new(),
-            threads_show_archived: false,
-            threads_archive_query: String::new(),
             agent_row_menu: None,
             detail_drafts: HashMap::new(),
             tasks_view_all: false,

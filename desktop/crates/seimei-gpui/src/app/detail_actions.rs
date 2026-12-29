@@ -398,6 +398,20 @@ impl SeimeiApp {
             self.state.threads_recent_cwds =
                 arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(String::from).collect();
         }
+        if let Some(arr) = v.get("projects").and_then(Value::as_array) {
+            self.state.threads_projects = arr
+                .iter()
+                .filter_map(|p| {
+                    let name = p["name"].as_str()?.trim().to_string();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let cwd = p["cwd"].as_str().filter(|s| !s.is_empty()).map(String::from);
+                    let has_thread = p["has_thread"].as_bool().unwrap_or(false);
+                    Some(crate::state::ProjectSuggestion { name, cwd, has_thread })
+                })
+                .collect();
+        }
     }
 
     pub(crate) fn sync_derived_thread_project(&mut self, cx: &mut Context<Self>) {
@@ -738,9 +752,7 @@ impl SeimeiApp {
 
     /// Opens the setup modal for creating a new persistent per-project thread.
     pub fn open_create_thread_sheet(&mut self, cx: &mut Context<Self>) {
-        if self.state.threads_defaults.is_none() {
-            self.refresh_threads(cx);
-        }
+        self.refresh_threads(cx);
         let def = self.state.threads_defaults.as_ref();
         let cwd = def.and_then(|d| d["cwd"].as_str()).map(home_path).unwrap_or_default();
         let harness = def
@@ -798,21 +810,23 @@ impl SeimeiApp {
         if self.state.thread_form.submitting {
             return;
         }
-        let name = self.thread_name_input.read(cx).value().trim().to_string();
+        let cwd = self.thread_cwd_input.read(cx).value().trim().to_string();
+        let project = self.thread_project_input.read(cx).value().trim().to_string();
+        let raw_name = self.thread_name_input.read(cx).value().trim().to_string();
+        let resolved_proj = if project.is_empty() { derive_project_key(&cwd, &raw_name) } else { project.clone() };
+        let name = if raw_name.is_empty() { resolved_proj.clone() } else { raw_name };
         if name.is_empty() {
-            self.state.thread_form.error = Some("Name is required.".into());
+            self.state.thread_form.error = Some("Project or folder is required.".into());
             cx.notify();
             return;
         }
         let Some(c) = self.client.clone() else { return };
-        let cwd = self.thread_cwd_input.read(cx).value().trim().to_string();
-        let project = self.thread_project_input.read(cx).value().trim().to_string();
         let instructions = self.thread_instructions_input.read(cx).value().trim().to_string();
         let form = self.state.thread_form.clone();
         let mut body = json!({
             "name": name,
             "cwd": cwd,
-            "project": project,
+            "project": resolved_proj,
             "mode": if form.mode.is_empty() { "default" } else { form.mode.as_str() },
             "effort": if form.effort.is_empty() { Value::Null } else { json!(form.effort) },
             "instructions": if instructions.is_empty() { Value::Null } else { json!(instructions) },
@@ -1063,7 +1077,7 @@ impl SeimeiApp {
 
     /// Syncs project filter and remote deletion when SSE pushes an updated `threads` snapshot.
     pub(crate) fn on_threads_sse_updated(&mut self, cx: &mut Context<Self>) {
-        if self.state.tab == Tab::Threads {
+        if self.state.drawer_archived_threads_open {
             self.refresh_threads(cx);
         }
         let Some(active_tid) = self.state.active_thread.clone() else { return };

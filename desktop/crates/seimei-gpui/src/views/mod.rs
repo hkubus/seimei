@@ -203,7 +203,6 @@ pub fn render_active_screen(app: &SeimeiApp, window: &Window, cx: &mut Context<S
             ChatLane::Tasks => tasks::render_tasks(app, cx).into_any_element(),
         },
         Tab::Agents => agents::render_agents_list(app, cx).into_any_element(),
-        Tab::Threads => threads::render_threads(app, cx).into_any_element(),
         Tab::Search => secondary::render_search_with_window(app, window, cx).into_any_element(),
         Tab::Watches => secondary::render_watches(app, cx).into_any_element(),
         Tab::Files => secondary::render_files(app, cx).into_any_element(),
@@ -214,7 +213,6 @@ pub fn render_active_screen(app: &SeimeiApp, window: &Window, cx: &mut Context<S
     let tab_anim_id: &'static str = match app.state.tab {
         Tab::Chat => "tab-enter-chat",
         Tab::Search => "tab-enter-search",
-        Tab::Threads => "tab-enter-threads",
         Tab::Agents => "tab-enter-agents",
         Tab::Watches => "tab-enter-watches",
         Tab::Files => "tab-enter-files",

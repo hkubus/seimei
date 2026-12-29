@@ -1161,7 +1161,7 @@ pub fn render_thread_form_sheet(app: &SeimeiApp, editing_id: Option<&str>, cx: &
         let name = app.state.find_thread(tid).map(|th| th.name.as_str()).filter(|s| !s.is_empty()).unwrap_or("thread");
         format!("Edit {name}")
     } else {
-        "New project thread".into()
+        "Add project thread".into()
     };
 
     let row_probe = json!({
@@ -1172,15 +1172,55 @@ pub fn render_thread_form_sheet(app: &SeimeiApp, editing_id: Option<&str>, cx: &
         harness_options(app.state.harnesses.as_ref(), &row_probe, true, app.state.session.harness.as_deref());
     let harnesses = harness_choices(app.state.harnesses.as_ref());
 
-    let name_non_empty = !app.thread_name_input.read(cx).value().trim().is_empty();
-    let can_submit = name_non_empty && !form.submitting;
+    let has_ident = !app.thread_project_input.read(cx).value().trim().is_empty()
+        || !app.thread_cwd_input.read(cx).value().trim().is_empty()
+        || !app.thread_name_input.read(cx).value().trim().is_empty();
+    let can_submit = has_ident && !form.submitting;
 
     let mut body = div()
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .child(M3Type::TITLE_LG.apply(div().text_color(t.text)).child(title))
-        .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Name"))
+        .child(M3Type::TITLE_LG.apply(div().text_color(t.text)).child(title));
+
+    if !is_edit {
+        let open_projects: Vec<_> = app.state.threads_projects.iter().filter(|p| !p.has_thread).take(8).collect();
+        if !open_projects.is_empty() {
+            let mut chips = div().w_full().flex().flex_wrap().gap(px(6.0));
+            for (i, proj) in open_projects.into_iter().enumerate() {
+                let pname = proj.name.clone();
+                let pcwd = proj.cwd.as_deref().map(home_path);
+                let hover = state_layer_hover(t.on_primary_container, t.primary_container);
+                chips = chips.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!("tf-proj-chip-{i}"))))
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .rounded_full()
+                        .bg(t.primary_container)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.on_primary_container)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.state.thread_form.project_touched = true;
+                            app.thread_project_input.update(cx, |inp, cx| inp.set_value(pname.clone(), cx));
+                            app.thread_name_input.update(cx, |inp, cx| inp.set_value(pname.clone(), cx));
+                            if let Some(c) = &pcwd {
+                                app.thread_cwd_input.update(cx, |inp, cx| inp.set_value(c.clone(), cx));
+                            }
+                            cx.notify();
+                        }))
+                        .child(proj.name.clone()),
+                );
+            }
+            body = body.child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Projects")).child(chips);
+        }
+    }
+
+    body = body
+        .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Project"))
         .child(
             div()
                 .w_full()
@@ -1192,9 +1232,9 @@ pub fn render_thread_form_sheet(app: &SeimeiApp, editing_id: Option<&str>, cx: &
                 .border_color(t.outline_variant)
                 .flex()
                 .items_center()
-                .child(app.thread_name_input.clone()),
+                .child(app.thread_project_input.clone()),
         )
-        .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Folder (optional)"))
+        .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Folder"))
         .child(
             div()
                 .w_full()
@@ -1239,7 +1279,7 @@ pub fn render_thread_form_sheet(app: &SeimeiApp, editing_id: Option<&str>, cx: &
     }
 
     body = body
-        .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Board project"))
+        .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Display name (optional)"))
         .child(
             div()
                 .w_full()
@@ -1251,7 +1291,7 @@ pub fn render_thread_form_sheet(app: &SeimeiApp, editing_id: Option<&str>, cx: &
                 .border_color(t.outline_variant)
                 .flex()
                 .items_center()
-                .child(app.thread_project_input.clone()),
+                .child(app.thread_name_input.clone()),
         );
 
     if harnesses.len() > 1 {

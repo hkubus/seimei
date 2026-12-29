@@ -257,7 +257,6 @@ pub struct SeimeiApp {
     pub thread_instructions_input: Entity<TextInput>,
     pub config_toml_input: Entity<TextInput>,
     pub agents_archive_input: Entity<TextInput>,
-    pub threads_archive_input: Entity<TextInput>,
     pub tasks_archive_input: Entity<TextInput>,
     pub approval_notes: HashMap<String, Entity<TextInput>>,
     pub secret_inputs: HashMap<String, Entity<TextInput>>,
@@ -324,7 +323,6 @@ impl SeimeiApp {
         let weak_seed = weak.clone();
         let weak_config_change = weak.clone();
         let weak_ag_arch = weak.clone();
-        let weak_th_arch = weak.clone();
         let weak_th_name = weak.clone();
         let weak_th_cwd = weak.clone();
         let weak_th_proj = weak.clone();
@@ -412,15 +410,17 @@ impl SeimeiApp {
         });
         let deny_note_input = cx.new(|cx| TextInput::new("Reason (optional)", cx).font_size(14.0, 20.0));
         let thread_name_input = cx.new(|cx| {
-            TextInput::new("e.g. seimei, homelab", cx).font_size(14.0, 20.0).on_change(move |_, _, cx| {
-                let _ = weak_th_name.update(cx, |app, cx| {
-                    app.sync_derived_thread_project(cx);
-                    cx.notify();
-                });
-            })
+            TextInput::new("Optional display name (defaults to project)", cx)
+                .font_size(14.0, 20.0)
+                .on_change(move |_, _, cx| {
+                    let _ = weak_th_name.update(cx, |app, cx| {
+                        app.sync_derived_thread_project(cx);
+                        cx.notify();
+                    });
+                })
         });
         let thread_cwd_input = cx.new(|cx| {
-            TextInput::new("Optional folder, e.g. ~/seimei", cx)
+            TextInput::new("Project folder, e.g. ~/src/webapp", cx)
                 .monospace(true)
                 .font_size(13.0, 19.0)
                 .on_change(move |_, _, cx| {
@@ -431,7 +431,7 @@ impl SeimeiApp {
                 })
         });
         let thread_project_input = cx.new(|cx| {
-            TextInput::new("Derived from folder or name", cx).font_size(14.0, 20.0).on_change(move |v, _, cx| {
+            TextInput::new("Project name, e.g. webapp", cx).font_size(14.0, 20.0).on_change(move |v, _, cx| {
                 let touched = !v.trim().is_empty();
                 let _ = weak_th_proj.update(cx, |app, cx| {
                     app.state.thread_form.project_touched = touched;
@@ -459,15 +459,6 @@ impl SeimeiApp {
                 let q = v.to_string();
                 let _ = weak_ag_arch.update(cx, |app, cx| {
                     app.state.agents_archive_query = q;
-                    cx.notify();
-                });
-            })
-        });
-        let threads_archive_input = cx.new(|cx| {
-            TextInput::new("Filter archived threads", cx).font_size(14.0, 20.0).on_change(move |v, _, cx| {
-                let q = v.to_string();
-                let _ = weak_th_arch.update(cx, |app, cx| {
-                    app.state.threads_archive_query = q;
                     cx.notify();
                 });
             })
@@ -591,7 +582,6 @@ impl SeimeiApp {
             thread_instructions_input,
             config_toml_input,
             agents_archive_input,
-            threads_archive_input,
             tasks_archive_input,
             approval_notes: HashMap::new(),
             secret_inputs: HashMap::new(),
@@ -956,7 +946,7 @@ impl SeimeiApp {
         }
     }
 
-    fn all_text_inputs(&self) -> [&Entity<TextInput>; 18] {
+    fn all_text_inputs(&self) -> [&Entity<TextInput>; 17] {
         [
             &self.login_server_input,
             &self.login_password_input,
@@ -974,7 +964,6 @@ impl SeimeiApp {
             &self.thread_instructions_input,
             &self.config_toml_input,
             &self.agents_archive_input,
-            &self.threads_archive_input,
             &self.tasks_archive_input,
         ]
     }
@@ -1161,6 +1150,8 @@ impl SeimeiApp {
         self.state.thread_caches.clear();
         self.state.threads_defaults = None;
         self.state.threads_recent_cwds.clear();
+        self.state.threads_projects.clear();
+        self.state.drawer_archived_threads_open = false;
         self.state.thread_metrics = None;
         self.state.tasks_project_filter = None;
         self.state.tasks_show_all_projects = true;
@@ -1897,8 +1888,6 @@ impl SeimeiApp {
                     ChatLane::Tasks => {}
                 }
             }
-        } else if tab == Tab::Threads {
-            self.state.threads_show_archived = false;
         } else if tab == Tab::Search && self.search_input.read(cx).value().trim().is_empty() {
             self.pending_search_focus = true;
         }
@@ -1927,7 +1916,6 @@ impl SeimeiApp {
             Tab::Watches => self.refresh_watches(cx),
             Tab::Files => self.refresh_gallery(cx),
             Tab::Usage => self.refresh_usage(cx),
-            Tab::Threads => self.refresh_threads(cx),
             Tab::Agents => self.refresh_workers(cx),
             _ => {}
         }
@@ -2792,10 +2780,8 @@ mod tests {
             win.simulate_keystroke(k);
         }
 
-        // 5. All tabs + archive inputs + overlays (Search, Agents, Threads, Tasks, Usage, Watches, Files, Settings).
-        for tab in
-            [Tab::Chat, Tab::Agents, Tab::Threads, Tab::Usage, Tab::Search, Tab::Watches, Tab::Files, Tab::Settings]
-        {
+        // 5. All tabs + archive inputs + overlays (Search, Agents, Tasks, Usage, Watches, Files, Settings).
+        for tab in [Tab::Chat, Tab::Agents, Tab::Usage, Tab::Search, Tab::Watches, Tab::Files, Tab::Settings] {
             win.update(|app, _, cx| {
                 app.state.authenticated = true;
                 app.state.tab = tab;

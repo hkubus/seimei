@@ -245,11 +245,13 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         &drawer_handle,
     );
 
-    // Brand / Main Chat item.
+    // Brand / Main Chat row with inline "+" action, followed directly by nested per-project threads.
     let chat_on = tab == Tab::Chat && app.state.active_thread.is_none() && !has_open_page;
     let main_cards = main_pending_cards_count(&app.state);
     let main_badge = if main_cards > 0 { main_cards } else { seimei_news_count(&app.state) };
     let mut seimei_btn = drawer_item("nav-chat", chat_on, t)
+        .flex_1()
+        .min_w_0()
         .child(icon(Icon::Mark, 22.0, if chat_on { t.on_primary_container } else { t.text_2 }))
         .child(div().flex_1().truncate().child(app.state.brand.clone()))
         .on_click(cx.listener(|app, _, _, cx| {
@@ -263,39 +265,20 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
     if main_badge > 0 && !chat_on {
         seimei_btn = seimei_btn.child(count_badge(main_badge, main_cards > 0, t));
     }
-    list = list.child(seimei_btn);
-
-    // Search item.
-    let search_on = tab == Tab::Search && !has_open_page;
-    list = list.child(
-        drawer_item("nav-search", search_on, t)
-            .child(icon(Icon::Search, 22.0, if search_on { t.on_primary_container } else { t.text_3 }))
-            .child(div().flex_1().truncate().child("Search"))
-            .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Search, cx))),
-    );
-
-    // Full scrollable Threads list with inline "+" button.
-    let threads_head_row = div()
+    let brand_row = div()
         .w_full()
         .flex()
         .items_center()
         .gap(px(4.0))
+        .child(seimei_btn)
         .child(
-            div().flex_1().min_w_0().child(
-                section_head("nav-threads", "Threads", tab == Tab::Threads && !has_open_page, t).on_click(
-                    cx.listener(|app, _, _, cx| {
-                        app.state.threads_show_archived = false;
-                        handle_nav_tab_click(app, Tab::Threads, cx);
-                    }),
-                ),
-            ),
-        )
-        .child(
-            icon_btn_titled("nav-new-thread", Icon::Plus, 18.0, t.text_3, "New project thread", t)
+            icon_btn_titled("nav-new-thread", Icon::Plus, 18.0, t.text_3, "Add project thread", t)
                 .size(px(36.0))
                 .on_click(cx.listener(|app, _, _, cx| app.open_create_thread_sheet(cx))),
         );
-    list = list.child(divider(t)).child(threads_head_row);
+    list = list.child(brand_row);
+
+    // Per-project threads nested directly under the brand row (no separate Threads section).
     let mut open_threads: Vec<&seimei_client::models::ThreadInfo> =
         app.state.threads.iter().filter(|x| !x.archived).collect();
     open_threads.sort_by(|a, b| {
@@ -305,70 +288,190 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
             tb.total_cmp(&ta)
         })
     });
-    for th in open_threads {
-        let tid = th.id.clone();
-        let active = tab == Tab::Chat && app.state.active_thread.as_deref() == Some(th.id.as_str()) && !has_open_page;
-        let is_working = th.busy || matches!(th.state.as_str(), "running" | "starting");
-        let has_cards = th.pending_cards > 0;
-        let ic_col = if active { t.on_primary_container } else { t.text_3 };
-        let lbl_col = if active {
-            t.on_primary_container
-        } else if has_cards {
-            t.warn
-        } else {
-            t.text_2
-        };
-        let ctx_id = th.id.clone();
-        let ctx_title = th.name.clone();
-        let ctx_pinned = th.pinned;
-        let mut row = drawer_item(ElementId::Name(SharedString::from(format!("nav-thread-{}", th.id))), active, t)
-            .child(icon(Icon::Thread, 20.0, ic_col))
-            .child(div().flex_1().min_w_0().text_color(lbl_col).truncate().child(th.name.clone()))
-            .on_click(cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)))
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    app.state.agent_row_menu = Some(RowContextMenu {
-                        kind: RowMenuKind::Thread(ctx_id.clone()),
-                        title: ctx_title.clone(),
-                        archived: false,
-                        pinned: ctx_pinned,
-                        x: ev.position.x.into(),
-                        y: ev.position.y.into(),
-                    });
-                    cx.notify();
-                }),
+    if !open_threads.is_empty() || app.state.threads_archived_count > 0 {
+        let mut nested = div()
+            .w_full()
+            .ml(px(18.0))
+            .pl(px(10.0))
+            .mt(px(2.0))
+            .mb(px(4.0))
+            .border_l_1()
+            .border_color(t.outline_variant.with_alpha(0.55))
+            .flex()
+            .flex_col()
+            .gap(px(1.0));
+        for th in open_threads {
+            let tid = th.id.clone();
+            let active =
+                tab == Tab::Chat && app.state.active_thread.as_deref() == Some(th.id.as_str()) && !has_open_page;
+            let is_working = th.busy || matches!(th.state.as_str(), "running" | "starting");
+            let has_cards = th.pending_cards > 0;
+            let lbl_col = if active {
+                t.on_primary_container
+            } else if has_cards {
+                t.warn
+            } else {
+                t.text_2
+            };
+            let ctx_id = th.id.clone();
+            let ctx_title = th.name.clone();
+            let ctx_pinned = th.pinned;
+            let base_bg = if active { t.primary_container } else { t.container.with_alpha(0.0) };
+            let hover_bg = if active {
+                state_layer_hover(t.on_primary_container, t.primary_container)
+            } else {
+                state_layer_hover(t.text, t.container)
+            };
+            let press_bg = if active {
+                state_layer_press(t.on_primary_container, t.primary_container)
+            } else {
+                state_layer_press(t.text, t.container)
+            };
+            let mut row = div()
+                .id(ElementId::Name(SharedString::from(format!("nav-thread-{}", th.id))))
+                .w_full()
+                .min_h(px(36.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded_full()
+                .bg(base_bg)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(13.5))
+                .line_height(px(18.0))
+                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(press_bg))
+                .child(div().flex_1().min_w_0().text_color(lbl_col).truncate().child(th.name.clone()))
+                .on_click(cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)))
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        app.state.agent_row_menu = Some(RowContextMenu {
+                            kind: RowMenuKind::Thread(ctx_id.clone()),
+                            title: ctx_title.clone(),
+                            archived: false,
+                            pinned: ctx_pinned,
+                            x: ev.position.x.into(),
+                            y: ev.position.y.into(),
+                        });
+                        cx.notify();
+                    }),
+                );
+            if th.pinned {
+                row = row.child(icon(Icon::Pin, 12.0, if active { t.on_primary_container } else { t.text_3 }));
+            }
+            if is_working && !has_cards {
+                row = row.child(div().flex_none().size(px(7.0)).rounded_full().bg(t.primary));
+            }
+            if has_cards {
+                row = row.child(count_badge(th.pending_cards, true, t));
+            } else if th.unread > 0 && !active {
+                row = row.child(count_badge(th.unread, false, t));
+            }
+            nested = nested.child(row);
+        }
+        if app.state.threads_archived_count > 0 {
+            let open_arch = app.state.drawer_archived_threads_open;
+            let arch_hover = state_layer_hover(t.text, t.container);
+            nested = nested.child(
+                div()
+                    .id("nav-threads-arch")
+                    .w_full()
+                    .min_h(px(32.0))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(t.text_3)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(arch_hover))
+                    .child(icon(if open_arch { Icon::ChevronDown } else { Icon::ChevronRight }, 14.0, t.text_3))
+                    .child(div().flex_1().truncate().child(format!("Archived ({})", app.state.threads_archived_count)))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.state.drawer_archived_threads_open = !app.state.drawer_archived_threads_open;
+                        if app.state.drawer_archived_threads_open {
+                            app.refresh_threads(cx);
+                        }
+                        cx.notify();
+                    })),
             );
-        if th.pinned {
-            row = row.child(icon(Icon::Pin, 13.0, t.text_3));
+            if open_arch {
+                let mut archived_threads: Vec<&seimei_client::models::ThreadInfo> =
+                    app.state.threads_all.iter().filter(|x| x.archived).collect();
+                archived_threads.sort_by(|a, b| {
+                    let ta = if a.updated > 0.0 { a.updated } else { a.created };
+                    let tb = if b.updated > 0.0 { b.updated } else { b.created };
+                    tb.total_cmp(&ta)
+                });
+                for th in archived_threads {
+                    let tid = th.id.clone();
+                    let active = tab == Tab::Chat
+                        && app.state.active_thread.as_deref() == Some(th.id.as_str())
+                        && !has_open_page;
+                    let ctx_id = th.id.clone();
+                    let ctx_title = th.name.clone();
+                    let ctx_pinned = th.pinned;
+                    let base_bg = if active { t.primary_container } else { t.container.with_alpha(0.0) };
+                    let hover_bg = state_layer_hover(t.text, t.container);
+                    nested = nested.child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!("nav-thread-arch-{}", th.id))))
+                            .w_full()
+                            .min_h(px(32.0))
+                            .pl(px(18.0))
+                            .pr(px(10.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(base_bg)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(12.5))
+                            .text_color(if active { t.on_primary_container } else { t.text_3 })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .child(div().flex_1().min_w_0().truncate().child(th.name.clone()))
+                            .on_click(
+                                cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)),
+                            )
+                            .on_mouse_down(
+                                gpui::MouseButton::Right,
+                                cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    app.state.agent_row_menu = Some(RowContextMenu {
+                                        kind: RowMenuKind::Thread(ctx_id.clone()),
+                                        title: ctx_title.clone(),
+                                        archived: true,
+                                        pinned: ctx_pinned,
+                                        x: ev.position.x.into(),
+                                        y: ev.position.y.into(),
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                    );
+                }
+            }
         }
-        if is_working && !has_cards {
-            row = row.child(div().flex_none().size(px(7.0)).rounded_full().bg(t.primary));
-        }
-        if has_cards {
-            row = row.child(count_badge(th.pending_cards, true, t));
-        } else if th.unread > 0 && !active {
-            row = row.child(count_badge(th.unread, false, t));
-        }
-        list = list.child(row);
+        list = list.child(nested);
     }
-    if app.state.threads_archived_count > 0 {
-        list = list.child(
-            drawer_item("nav-threads-arch", false, t)
-                .child(icon(Icon::Archive, 22.0, t.text_3))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_color(t.text_3)
-                        .child(format!("Archived ({})", app.state.threads_archived_count)),
-                )
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.state.threads_show_archived = true;
-                    app.navigate_tab(Tab::Threads, cx);
-                })),
-        );
-    }
+
+    // Search item.
+    list = list.child(divider(t));
+    let search_on = tab == Tab::Search && !has_open_page;
+    list = list.child(
+        drawer_item("nav-search", search_on, t)
+            .child(icon(Icon::Search, 22.0, if search_on { t.on_primary_container } else { t.text_3 }))
+            .child(div().flex_1().truncate().child("Search"))
+            .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Search, cx))),
+    );
 
     // Agents section (top 4 prioritized: ask -> work -> newest; swarm members collapse into their swarm row).
     list = list.child(divider(t)).child(
