@@ -125,21 +125,23 @@ const watchNodes = new Map();
 function ensureUI() {
   if (ui) return ui;
   const brandRow = el('div', 'dbrand-row');
-  const seimei = item(glyph(), brand(), { run: () => nav.thread(null) });
+  const seimei = item(glyph(), brand(), { cls: 'dbrand-lead', run: () => nav.thread(null) });
   const seimeiLbl = seimei.querySelector('.lbl');
   const addThread = el('button', 'dbrand-add sl');
   addThread.type = 'button';
   addThread.setAttribute('aria-label', 'New project');
   addThread.title = 'New project';
-  addThread.append(svg(PLUS, 17));
+  addThread.append(svg(PLUS, 20));
   addThread.addEventListener('click', () => pick(() => nav.newThread()));
   brandRow.append(seimei, addThread);
 
-  const threadNest = el('div', 'dthreads-nest');
+  const threadGroup = el('div', 'dthreads-group');
+  const threadSeg = el('div', 'dthreads-seg');
+  const archSeg = el('div', 'dthreads-arch-seg');
 
   const darch = el('button', 'ditem sl darch-toggle');
   darch.type = 'button';
-  const darchChev = svg(ICON.chev, 14);
+  const darchChev = svg(ICON.chev, 16);
   darchChev.classList.add('chev');
   const darchLbl = el('span', 'lbl', 'Archived');
   darch.append(darchChev, darchLbl);
@@ -164,7 +166,7 @@ function ensureUI() {
   const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
   foot.replaceChildren(usage, settings);
 
-  ui = { brandRow, seimei, seimeiLbl, threadNest, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
+  ui = { brandRow, seimei, seimeiLbl, threadGroup, threadSeg, archSeg, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
   return ui;
 }
 
@@ -184,8 +186,9 @@ export function renderDrawer() {
   setBadge(d.seimei, mainCards > 0 ? mainCards : (S.unread || 0), mainCards > 0);
   parts.push(d.brandRow);
 
-  // Per-project threads nested directly under the brand row: clean name cards with path tooltip on hover.
-  const nestedParts = [];
+  // M3E Segmented List for per-project threads directly under the brand Split Button.
+  const groupParts = [];
+  const segParts = [];
   const liveThreads = new Set();
   const openThreads = [...S.threads].filter((t) => !t.archived).sort((a, b) =>
     Number(!!b.pinned) - Number(!!a.pinned) || (b.updated || b.created || 0) - (a.updated || a.created || 0));
@@ -226,21 +229,27 @@ export function renderDrawer() {
     rec.el.classList.toggle('unread', hasUnread);
     setOn(rec.el, isActive);
     setBadge(rec.el, hasCards ? t.pending_cards : (hasUnread ? t.unread : 0), hasCards);
-    nestedParts.push(rec.el);
+    segParts.push(rec.el);
   }
   for (const k of [...threadNodes.keys()]) if (!liveThreads.has(k)) threadNodes.delete(k);
+  if (segParts.length) {
+    syncChildren(d.threadSeg, segParts);
+    groupParts.push(d.threadSeg);
+  }
 
   const liveArch = new Set();
+  const archParts = [];
   if (S.threadsArchived) {
     const archTxt = `Archived (${S.threadsArchived})`;
     if (d.darchLbl.textContent !== archTxt) d.darchLbl.textContent = archTxt;
     d.darch.classList.toggle('open', archOpenInline);
-    nestedParts.push(d.darch);
+    groupParts.push(d.darch);
     if (archOpenInline) {
       const archived = (S.threadsAll || []).filter((t) => t.archived)
         .sort((a, b) => (b.updated || b.created || 0) - (a.updated || a.created || 0));
       for (const t of archived) {
         liveArch.add(t.id);
+        const cwd = String(t.cwd || '').trim();
         let rec = archThreadNodes.get(t.id);
         if (!rec) {
           const node = el('button', 'ditem sl dthread-arch');
@@ -257,8 +266,17 @@ export function renderDrawer() {
           archThreadNodes.set(t.id, rec);
         }
         if (rec.lbl.textContent !== t.name) rec.lbl.textContent = t.name;
+        if (cwd) {
+          if (rec.el.title !== cwd) rec.el.title = cwd;
+        } else if (rec.el.hasAttribute('title')) {
+          rec.el.removeAttribute('title');
+        }
         setOn(rec.el, tab === 'chat' && S.activeThread === t.id && !hasOpen);
-        nestedParts.push(rec.el);
+        archParts.push(rec.el);
+      }
+      if (archParts.length) {
+        syncChildren(d.archSeg, archParts);
+        groupParts.push(d.archSeg);
       }
     }
   } else {
@@ -266,9 +284,9 @@ export function renderDrawer() {
   }
   for (const k of [...archThreadNodes.keys()]) if (!liveArch.has(k)) archThreadNodes.delete(k);
 
-  if (nestedParts.length) {
-    syncChildren(d.threadNest, nestedParts);
-    parts.push(d.threadNest);
+  if (groupParts.length) {
+    syncChildren(d.threadGroup, groupParts);
+    parts.push(d.threadGroup);
   }
 
   setOn(d.search, tab === 'search' && !hasOpen);

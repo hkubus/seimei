@@ -12,8 +12,10 @@ use seimei_client::format::{now_ms, now_secs, phase_ms, reset_clock_local, shape
 use crate::app::SeimeiApp;
 use crate::app::header::{main_pending_cards_count, seimei_news_count};
 use crate::assets::{Icon, icon};
-use crate::components::widgets::{count_badge, focus_ring_style, is_emergency_stop_key, tooltip_view};
-use crate::motion::{drawer_enter_animation, effects_fast, is_reduced_motion, scrim_fade_animation};
+use crate::components::widgets::{
+    apply_stateful_group_radii, count_badge, focus_ring_style, is_emergency_stop_key, tooltip_view,
+};
+use crate::motion::{drawer_enter_animation, effects_fast, is_reduced_motion, scrim_fade_animation, spatial_fast};
 use crate::shapes::{circular_ring_animated, shaped_badge};
 use crate::state::{ChatLane, DetailKind, RowContextMenu, RowMenuKind, Tab, UiState};
 use crate::theme::{AlphaExt, M3Shape, M3Type, SeimeiTheme, state_layer_hover, state_layer_press, tabular_font};
@@ -77,7 +79,7 @@ pub fn render_rail(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
         .border_color(t.container_high)
         .flex()
         .flex_col()
-        .child(drawer_scroll_with_fade(app, t.surface, cx))
+        .child(drawer_scroll_with_fade(app, t.surface, t.container, cx))
         .child(drawer_footer(app, cx))
 }
 
@@ -102,7 +104,7 @@ pub fn render_modal_drawer_focused(
         .flex()
         .flex_col()
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(drawer_scroll_with_fade(app, t.container, cx))
+        .child(drawer_scroll_with_fade(app, t.container, t.container_high, cx))
         .child(drawer_footer(app, cx));
 
     let animated_panel =
@@ -142,7 +144,12 @@ pub fn render_modal_drawer_focused(
 }
 
 /// Wraps the scrollable drawer body with a 28px bottom fade gradient matching `.dscroll.has-more` (`P2-C06`).
-fn drawer_scroll_with_fade(app: &SeimeiApp, panel_bg: gpui::Hsla, cx: &mut Context<SeimeiApp>) -> Div {
+fn drawer_scroll_with_fade(
+    app: &SeimeiApp,
+    panel_bg: gpui::Hsla,
+    item_surface: gpui::Hsla,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
     let fade =
         linear_gradient(180.0, linear_color_stop(panel_bg.with_alpha(0.0), 0.0), linear_color_stop(panel_bg, 1.0));
     div()
@@ -151,7 +158,7 @@ fn drawer_scroll_with_fade(app: &SeimeiApp, panel_bg: gpui::Hsla, cx: &mut Conte
         .min_h_0()
         .flex()
         .flex_col()
-        .child(drawer_scroll_body(app, cx))
+        .child(drawer_scroll_body(app, item_surface, cx))
         .child(div().absolute().left_0().right_0().bottom_0().h(px(28.0)).bg(fade))
 }
 
@@ -221,13 +228,14 @@ fn trailing_meta(text: String, color: gpui::Hsla) -> Div {
     div().flex_none().font(tabular_font()).text_size(px(12.0)).line_height(px(16.0)).text_color(color).child(text)
 }
 
-fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<Div> {
+fn drawer_scroll_body(app: &SeimeiApp, item_surface: gpui::Hsla, cx: &mut Context<SeimeiApp>) -> Stateful<Div> {
     let t = &app.theme;
     let tab = app.state.tab;
     let open = app.state.detail.as_ref().map(|d| &d.kind);
     let open_swarm = app.state.open_swarm_id.as_deref();
     let has_open_page = app.state.has_open_page();
     let now = now_secs();
+    let reduced = is_reduced_motion();
 
     let drawer_handle = crate::smooth_scroll::handle_for(crate::smooth_scroll::DRAWER);
     let mut list = crate::smooth_scroll::bind(
@@ -245,13 +253,41 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         &drawer_handle,
     );
 
-    // Brand / Main Chat row with trailing "+" action aligned inside the full-width pill.
+    // M3E Split Button for Main Chat + New project (2px gap, 26px outer pill / 4px inner corners, 12px press morph).
     let chat_on = tab == Tab::Chat && app.state.active_thread.is_none() && !has_open_page;
     let main_cards = main_pending_cards_count(&app.state);
     let main_badge = if main_cards > 0 { main_cards } else { seimei_news_count(&app.state) };
-    let mut seimei_btn = drawer_item("nav-chat", chat_on, t)
-        .pr(px(48.0))
-        .child(icon(Icon::Mark, 22.0, if chat_on { t.on_primary_container } else { t.text_2 }))
+    let (split_bg, split_fg) =
+        if chat_on { (t.primary_container, t.on_primary_container) } else { (item_surface, t.text_2) };
+    let split_hover = state_layer_hover(split_fg, split_bg);
+    let split_press = state_layer_press(split_fg, split_bg);
+    let mut seimei_btn = M3Type::LABEL_LG
+        .apply(
+            div()
+                .id("nav-chat")
+                .flex_1()
+                .min_w_0()
+                .min_h(px(52.0))
+                .px(px(16.0))
+                .rounded_tl(px(26.0))
+                .rounded_bl(px(26.0))
+                .rounded_tr(px(M3Shape::XS))
+                .rounded_br(px(M3Shape::XS))
+                .bg(split_bg)
+                .text_color(split_fg)
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .cursor_pointer()
+                .focus_visible(|s| focus_ring_style(s, t))
+                .hover(move |s| s.bg(split_hover))
+                .active(move |s| {
+                    let s = s.bg(split_press);
+                    if reduced { s } else { s.rounded_tr(px(M3Shape::MD)).rounded_br(px(M3Shape::MD)) }
+                }),
+        )
+        .font_weight(if chat_on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+        .child(icon(Icon::Mark, 22.0, split_fg))
         .child(div().flex_1().truncate().child(app.state.brand.clone()))
         .on_click(cx.listener(|app, _, _, cx| {
             if app.state.tab == Tab::Chat && app.state.active_thread.is_none() && !app.state.has_open_page() {
@@ -264,32 +300,37 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
     if main_badge > 0 && !chat_on {
         seimei_btn = seimei_btn.child(count_badge(main_badge, main_cards > 0, t));
     }
-    let add_fg = if chat_on { t.on_primary_container } else { t.text_3 };
-    let add_hover = state_layer_hover(if chat_on { t.on_primary_container } else { t.text }, gpui::transparent_black());
-    let add_press = state_layer_press(if chat_on { t.on_primary_container } else { t.text }, gpui::transparent_black());
+    let seimei_btn =
+        if reduced { seimei_btn } else { seimei_btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast())) };
+
     let add_btn = div()
         .id("nav-new-thread")
-        .size(px(34.0))
-        .rounded_full()
+        .flex_none()
+        .w(px(48.0))
+        .min_h(px(52.0))
+        .rounded_tl(px(M3Shape::XS))
+        .rounded_bl(px(M3Shape::XS))
+        .rounded_tr(px(26.0))
+        .rounded_br(px(26.0))
+        .bg(split_bg)
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .focus_visible(|s| focus_ring_style(s, t))
-        .hover(move |s| s.bg(add_hover))
-        .active(move |s| s.bg(add_press))
+        .hover(move |s| s.bg(split_hover))
+        .active(move |s| {
+            let s = s.bg(split_press);
+            if reduced { s } else { s.rounded_tl(px(M3Shape::MD)).rounded_bl(px(M3Shape::MD)) }
+        })
         .tooltip(tooltip_view("New project", t))
-        .child(icon(Icon::Plus, 17.0, add_fg))
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(icon(Icon::Plus, 20.0, split_fg))
         .on_click(cx.listener(|app, _, _, cx| app.open_create_thread_sheet(cx)));
-    let brand_row = div()
-        .relative()
-        .w_full()
-        .child(seimei_btn)
-        .child(div().absolute().right(px(8.0)).top_0().bottom_0().flex().items_center().child(add_btn));
-    list = list.child(brand_row);
+    let add_btn =
+        if reduced { add_btn } else { add_btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast())) };
+    list = list.child(div().w_full().flex().items_center().gap(px(2.0)).child(seimei_btn).child(add_btn));
 
-    // Per-project threads nested directly under the brand row: clean name cards with path tooltip on hover.
+    // M3E Segmented List for per-project threads (2px gap, 16px outer / 4px inner, Full pill when selected).
     let mut open_threads: Vec<&seimei_client::models::ThreadInfo> =
         app.state.threads.iter().filter(|x| !x.archived).collect();
     open_threads.sort_by(|a, b| {
@@ -300,134 +341,134 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         })
     });
     if !open_threads.is_empty() || app.state.threads_archived_count > 0 {
-        let mut nested = div()
-            .w_full()
-            .pl(px(10.0))
-            .border_l_2()
-            .border_color(t.outline_variant.with_alpha(0.75))
-            .flex()
-            .flex_col()
-            .gap(px(4.0));
-        for th in open_threads {
-            let tid = th.id.clone();
-            let active =
-                tab == Tab::Chat && app.state.active_thread.as_deref() == Some(th.id.as_str()) && !has_open_page;
-            let is_working = th.busy || matches!(th.state.as_str(), "running" | "starting");
-            let has_cards = th.pending_cards > 0;
-            let has_unread = th.unread > 0 && !active;
-            let lbl_col = if active {
-                t.on_primary_container
-            } else if has_cards {
-                t.warn
-            } else {
-                t.text
-            };
-            let ctx_id = th.id.clone();
-            let ctx_title = th.name.clone();
-            let ctx_pinned = th.pinned;
-            let base_bg = if active { t.primary_container } else { t.container_high.with_alpha(0.45) };
-            let hover_bg = if active {
-                state_layer_hover(t.on_primary_container, t.primary_container)
-            } else {
-                state_layer_hover(t.text, base_bg)
-            };
-            let press_bg = if active {
-                state_layer_press(t.on_primary_container, t.primary_container)
-            } else {
-                state_layer_press(t.text, base_bg)
-            };
-            let mut row = div()
-                .id(ElementId::Name(SharedString::from(format!("nav-thread-{}", th.id))))
-                .w_full()
-                .min_h(px(44.0))
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(14.0))
-                .bg(base_bg)
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .cursor_pointer()
-                .focus_visible(|s| focus_ring_style(s, t))
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(press_bg))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(14.0))
-                        .line_height(px(18.0))
-                        .font_weight(if active || has_unread || has_cards {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(lbl_col)
-                        .truncate()
-                        .child(th.name.clone()),
-                )
-                .on_click(cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)))
-                .on_mouse_down(
-                    gpui::MouseButton::Right,
-                    cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        app.state.agent_row_menu = Some(RowContextMenu {
-                            kind: RowMenuKind::Thread(ctx_id.clone()),
-                            title: ctx_title.clone(),
-                            archived: false,
-                            pinned: ctx_pinned,
-                            x: ev.position.x.into(),
-                            y: ev.position.y.into(),
-                        });
-                        cx.notify();
-                    }),
-                );
-            if let Some(cwd) = th.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                row = row.tooltip(tooltip_view(cwd.to_string(), t));
-            }
-            if is_working && !has_cards {
-                row = row.child(div().flex_none().size(px(7.0)).rounded_full().bg(if active {
-                    t.on_primary_container
+        let mut group_wrap = div().w_full().mt(px(8.0)).mb(px(4.0)).flex().flex_col();
+        if !open_threads.is_empty() {
+            let count = open_threads.len();
+            let mut seg = div().w_full().flex().flex_col().gap(px(2.0));
+            for (idx, th) in open_threads.into_iter().enumerate() {
+                let tid = th.id.clone();
+                let active =
+                    tab == Tab::Chat && app.state.active_thread.as_deref() == Some(th.id.as_str()) && !has_open_page;
+                let is_working = th.busy || matches!(th.state.as_str(), "running" | "starting");
+                let has_cards = th.pending_cards > 0;
+                let has_unread = th.unread > 0 && !active;
+                let (base_bg, lbl_col) = if active {
+                    (t.primary_container, t.on_primary_container)
+                } else if has_cards {
+                    (t.warn_container, t.on_warn_container)
                 } else {
-                    t.primary
-                }));
+                    (item_surface, t.text)
+                };
+                let hover_bg = state_layer_hover(lbl_col, base_bg);
+                let press_bg = state_layer_press(lbl_col, base_bg);
+                let press_radius = if active { M3Shape::LG } else { M3Shape::MD };
+                let ctx_id = th.id.clone();
+                let ctx_title = th.name.clone();
+                let ctx_pinned = th.pinned;
+
+                let base_el = div()
+                    .id(ElementId::Name(SharedString::from(format!("nav-thread-{}", th.id))))
+                    .w_full()
+                    .min_h(px(48.0))
+                    .px(px(16.0))
+                    .bg(base_bg);
+                let shaped = if active {
+                    base_el.rounded(px(24.0))
+                } else {
+                    apply_stateful_group_radii(base_el, idx, count, M3Shape::LG, M3Shape::XS)
+                };
+                let mut row = M3Type::LABEL_LG
+                    .apply(
+                        shaped
+                            .text_color(lbl_col)
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .cursor_pointer()
+                            .focus_visible(|s| focus_ring_style(s, t))
+                            .hover(move |s| s.bg(hover_bg))
+                            .active(move |s| {
+                                let s = s.bg(press_bg);
+                                if reduced { s } else { s.rounded(px(press_radius)) }
+                            }),
+                    )
+                    .font_weight(if active || has_unread || has_cards {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(th.name.clone()))
+                    .on_click(cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            app.state.agent_row_menu = Some(RowContextMenu {
+                                kind: RowMenuKind::Thread(ctx_id.clone()),
+                                title: ctx_title.clone(),
+                                archived: false,
+                                pinned: ctx_pinned,
+                                x: ev.position.x.into(),
+                                y: ev.position.y.into(),
+                            });
+                            cx.notify();
+                        }),
+                    );
+                if let Some(cwd) = th.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    row = row.tooltip(tooltip_view(cwd.to_string(), t));
+                }
+                if is_working && !has_cards {
+                    row = row.child(div().flex_none().size(px(8.0)).rounded_full().bg(if active {
+                        t.on_primary_container
+                    } else {
+                        t.primary
+                    }));
+                }
+                if has_cards {
+                    row = row.child(count_badge(th.pending_cards, true, t));
+                } else if has_unread {
+                    row = row.child(count_badge(th.unread, false, t));
+                }
+                let row =
+                    if reduced { row } else { row.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast())) };
+                seg = seg.child(row);
             }
-            if has_cards {
-                row = row.child(count_badge(th.pending_cards, true, t));
-            } else if has_unread {
-                row = row.child(count_badge(th.unread, false, t));
-            }
-            nested = nested.child(row);
+            group_wrap = group_wrap.child(seg);
         }
 
         if app.state.threads_archived_count > 0 {
             let open_arch = app.state.drawer_archived_threads_open;
-            let arch_hover = state_layer_hover(t.text, t.container);
-            nested = nested.child(
-                div()
-                    .id("nav-threads-arch")
-                    .w_full()
-                    .min_h(px(32.0))
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_size(px(12.0))
-                    .text_color(t.text_3)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(arch_hover))
-                    .child(icon(if open_arch { Icon::ChevronDown } else { Icon::ChevronRight }, 14.0, t.text_3))
-                    .child(div().flex_1().truncate().child(format!("Archived ({})", app.state.threads_archived_count)))
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.state.drawer_archived_threads_open = !app.state.drawer_archived_threads_open;
-                        if app.state.drawer_archived_threads_open {
-                            app.refresh_threads(cx);
-                        }
-                        cx.notify();
-                    })),
-            );
+            let arch_hover = state_layer_hover(t.text, gpui::transparent_black());
+            let arch_press = state_layer_press(t.text, gpui::transparent_black());
+            let arch_btn = M3Type::LABEL_MD
+                .apply(
+                    div()
+                        .id("nav-threads-arch")
+                        .w_full()
+                        .mt(px(4.0))
+                        .min_h(px(36.0))
+                        .px(px(16.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_color(t.text_3)
+                        .cursor_pointer()
+                        .focus_visible(|s| focus_ring_style(s, t))
+                        .hover(move |s| s.bg(arch_hover))
+                        .active(move |s| s.bg(arch_press)),
+                )
+                .child(icon(if open_arch { Icon::ChevronDown } else { Icon::ChevronRight }, 16.0, t.text_3))
+                .child(div().flex_1().truncate().child(format!("Archived ({})", app.state.threads_archived_count)))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.state.drawer_archived_threads_open = !app.state.drawer_archived_threads_open;
+                    if app.state.drawer_archived_threads_open {
+                        app.refresh_threads(cx);
+                    }
+                    cx.notify();
+                }));
+            group_wrap = group_wrap.child(arch_btn);
+
             if open_arch {
                 let mut archived_threads: Vec<&seimei_client::models::ThreadInfo> =
                     app.state.threads_all.iter().filter(|x| x.archived).collect();
@@ -436,33 +477,50 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                     let tb = if b.updated > 0.0 { b.updated } else { b.created };
                     tb.total_cmp(&ta)
                 });
-                for th in archived_threads {
-                    let tid = th.id.clone();
-                    let active = tab == Tab::Chat
-                        && app.state.active_thread.as_deref() == Some(th.id.as_str())
-                        && !has_open_page;
-                    let ctx_id = th.id.clone();
-                    let ctx_title = th.name.clone();
-                    let ctx_pinned = th.pinned;
-                    let base_bg = if active { t.primary_container } else { t.container.with_alpha(0.0) };
-                    let hover_bg = state_layer_hover(t.text, t.container);
-                    nested = nested.child(
-                        div()
+                let acount = archived_threads.len();
+                if acount > 0 {
+                    let mut aseg = div().w_full().mt(px(2.0)).flex().flex_col().gap(px(2.0));
+                    for (idx, th) in archived_threads.into_iter().enumerate() {
+                        let tid = th.id.clone();
+                        let active = tab == Tab::Chat
+                            && app.state.active_thread.as_deref() == Some(th.id.as_str())
+                            && !has_open_page;
+                        let ctx_id = th.id.clone();
+                        let ctx_title = th.name.clone();
+                        let ctx_pinned = th.pinned;
+                        let (base_bg, fg) = if active {
+                            (t.primary_container, t.on_primary_container)
+                        } else {
+                            (item_surface, t.text_3)
+                        };
+                        let hover_bg = state_layer_hover(fg, base_bg);
+                        let press_bg = state_layer_press(fg, base_bg);
+                        let base_el = div()
                             .id(ElementId::Name(SharedString::from(format!("nav-thread-arch-{}", th.id))))
                             .w_full()
-                            .min_h(px(32.0))
-                            .pl(px(18.0))
-                            .pr(px(10.0))
-                            .py(px(4.0))
-                            .rounded_full()
-                            .bg(base_bg)
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_size(px(12.5))
-                            .text_color(if active { t.on_primary_container } else { t.text_3 })
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg))
+                            .min_h(px(40.0))
+                            .px(px(16.0))
+                            .bg(base_bg);
+                        let shaped = if active {
+                            base_el.rounded(px(20.0))
+                        } else {
+                            apply_stateful_group_radii(base_el, idx, acount, M3Shape::LG, M3Shape::XS)
+                        };
+                        let mut arow = M3Type::LABEL_MD
+                            .apply(
+                                shaped
+                                    .text_color(fg)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .focus_visible(|s| focus_ring_style(s, t))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .active(move |s| {
+                                        let s = s.bg(press_bg);
+                                        if reduced { s } else { s.rounded(px(M3Shape::MD)) }
+                                    }),
+                            )
                             .child(div().flex_1().min_w_0().truncate().child(th.name.clone()))
                             .on_click(
                                 cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)),
@@ -481,12 +539,22 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                                     });
                                     cx.notify();
                                 }),
-                            ),
-                    );
+                            );
+                        if let Some(cwd) = th.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            arow = arow.tooltip(tooltip_view(cwd.to_string(), t));
+                        }
+                        let arow = if reduced {
+                            arow
+                        } else {
+                            arow.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()))
+                        };
+                        aseg = aseg.child(arow);
+                    }
+                    group_wrap = group_wrap.child(aseg);
                 }
             }
         }
-        list = list.child(div().w_full().pl(px(12.0)).mt(px(4.0)).mb(px(6.0)).child(nested));
+        list = list.child(group_wrap);
     }
 
     // Search item.

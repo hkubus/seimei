@@ -2137,42 +2137,65 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
 
 /* ---------- project threads (drawer, tasks filter, agents groups, settings) ---------- */
 
-.dbrand-row { position: relative; }
-.dbrand-row > .ditem { padding-right: 48px; }
+.drawer { --dcard-bg: var(--container-high); }
+@media (min-width: 1080px) { body:not(.login) .drawer { --dcard-bg: var(--container); } }
+
+.dbrand-row { display: flex; align-items: center; gap: 2px; }
+.dbrand-row > .dbrand-lead {
+  flex: 1; min-width: 0;
+  background: var(--dcard-bg); color: var(--text-2);
+  border-radius: 26px var(--shape-xs) var(--shape-xs) 26px;
+  transition: border-radius var(--spring-fast-ms) var(--spring-fast), background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
+}
+.dbrand-row > .dbrand-lead.on { background: var(--primary-container); color: var(--on-primary-container); font-weight: var(--w-emph); }
+.dbrand-row > .dbrand-lead:active { border-radius: 26px var(--shape-md) var(--shape-md) 26px; }
 .dbrand-add {
-  position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
-  width: 34px; height: 34px; border: 0; border-radius: 17px;
-  background: none; color: var(--text-3); display: grid; place-items: center;
+  flex: none; width: 48px; min-height: 52px; border: 0;
+  border-radius: var(--shape-xs) 26px 26px var(--shape-xs);
+  background: var(--dcard-bg); color: var(--text-2); display: grid; place-items: center;
+  transition: border-radius var(--spring-fast-ms) var(--spring-fast), background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
 }
-.dbrand-add:hover { color: var(--text); }
-.dbrand-row.on .dbrand-add { color: var(--on-primary-container); }
-.dthreads-nest {
-  display: flex; flex-direction: column; gap: 4px;
-  margin: 4px 0 6px 12px; padding-left: 10px;
-  border-left: 2px solid color-mix(in srgb, var(--outline-variant) 75%, transparent);
-}
+.dbrand-row.on .dbrand-add { background: var(--primary-container); color: var(--on-primary-container); }
+.dbrand-add:active { border-radius: var(--shape-md) 26px 26px var(--shape-md); }
+
+.dthreads-group { display: flex; flex-direction: column; margin: 8px 0 4px; }
+.dthreads-seg, .dthreads-arch-seg { display: flex; flex-direction: column; gap: 2px; }
+.dthreads-arch-seg { margin-top: 2px; }
 .ditem.dthread {
-  min-height: 44px; padding: 10px 14px; gap: 8px; border-radius: 14px;
-  background: color-mix(in srgb, var(--container-high) 45%, transparent);
-  color: var(--text);
+  min-height: var(--target); padding: 0 16px; gap: 12px;
+  border-radius: var(--shape-xs); background: var(--dcard-bg); color: var(--text);
+  font: var(--type-label-l);
+  transition: border-radius var(--spring-fast-ms) var(--spring-fast), background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
 }
-.ditem.dthread.on { background: var(--primary-container); color: var(--on-primary-container); }
-.ditem.dthread .lbl {
-  flex: 1; min-width: 0; font-size: 14px; line-height: 18px; font-weight: 500;
-  color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.ditem.dthread.on .lbl, .ditem.dthread.unread .lbl, .ditem.dthread.asking .lbl { font-weight: 600; }
-.ditem.dthread.on .lbl { color: var(--on-primary-container); }
-.ditem.dthread.asking:not(.on) .lbl { color: var(--warn); }
+.dthreads-seg > .dthread:first-child { border-top-left-radius: var(--shape-lg); border-top-right-radius: var(--shape-lg); }
+.dthreads-seg > .dthread:last-child { border-bottom-left-radius: var(--shape-lg); border-bottom-right-radius: var(--shape-lg); }
+.ditem.dthread:active { border-radius: var(--shape-md); }
+.ditem.dthread.on { border-radius: var(--shape-full); background: var(--primary-container); color: var(--on-primary-container); font-weight: var(--w-emph); }
+.ditem.dthread.on:active { border-radius: var(--shape-lg); }
+.ditem.dthread.asking:not(.on) { background: var(--warn-container); color: var(--on-warn-container); font-weight: var(--w-emph); }
+.ditem.dthread.unread .lbl { font-weight: var(--w-emph); }
+.ditem.dthread .lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ditem.dthread .tdot {
-  flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--primary);
+  flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--primary);
   animation: pulse 1.6s ease-in-out infinite;
 }
 .ditem.dthread.on .tdot { background: var(--on-primary-container); }
-.ditem.darch-toggle { min-height: 32px; padding: 4px 10px; font-size: 12px; color: var(--text-3); gap: 6px; }
+
+.ditem.darch-toggle {
+  margin-top: 4px; min-height: 36px; padding: 0 16px; gap: 6px;
+  font: var(--type-label-m); color: var(--text-3);
+}
 .ditem.darch-toggle .chev { flex: none; transition: transform var(--spring-fast-ms) var(--spring-fast); }
 .ditem.darch-toggle.open .chev { transform: rotate(90deg); }
-.ditem.dthread-arch { min-height: 32px; padding: 4px 10px 4px 18px; font-size: 12.5px; color: var(--text-3); }
+.ditem.dthread-arch {
+  min-height: 40px; padding: 0 16px; border-radius: var(--shape-xs);
+  background: var(--dcard-bg); font: var(--type-label-m); color: var(--text-3);
+  transition: border-radius var(--spring-fast-ms) var(--spring-fast), background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
+}
+.dthreads-arch-seg > .dthread-arch:first-child { border-top-left-radius: var(--shape-lg); border-top-right-radius: var(--shape-lg); }
+.dthreads-arch-seg > .dthread-arch:last-child { border-bottom-left-radius: var(--shape-lg); border-bottom-right-radius: var(--shape-lg); }
+.ditem.dthread-arch:active { border-radius: var(--shape-md); }
+.ditem.dthread-arch.on { border-radius: var(--shape-full); background: var(--primary-container); color: var(--on-primary-container); }
 .ditem.dthread-arch .lbl { color: inherit; }
 .proj-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
 .proj-chip {
