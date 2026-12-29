@@ -670,7 +670,7 @@ struct ThreadFormSheet: View {
             .background(sel ? t.primaryContainer : t.containerHigh, in: shape)
             .overlay {
                 if !sel {
-                    shape.stroke(t.outlineVariant, lineWidth: 1)
+                    shape.stroke(t.outline.opacity(0.45), lineWidth: 1)
                 }
             }
         }
