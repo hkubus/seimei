@@ -1,6 +1,6 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
 import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, snack, say, getJSON, setHello, scrollToBottom } from './util.js';
-import { render, onDelta, clearLive, addEvent, loadHistory, resetChatView, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, mainComposer, setCommands } from './chat.js';
+import { render, onDelta, clearLive, addEvent, finishReplay, loadHistory, resetChat, resetChatView, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, mainComposer, setCommands } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sheetDelta, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, activePageComposer } from './agents.js';
 import { initAutofocus } from './autofocus.js';
 import { setThreads, openCreateThreadSheet, threadSettingsSheet, findThread, threadSeen } from './threads.js';
@@ -20,6 +20,7 @@ import { init as initTheme, phone as phoneTheme, applyServerTheme } from './them
 import { initLoader } from './loader.js';
 
 let lastPresence = '';
+let replayingReset = false;
 let commandsLoaded = false;
 let commandsInFlight = false;
 function loadCommands() {
@@ -94,6 +95,7 @@ function show(tab) {
   chrome();
   lift();
   hooks.syncPing?.();
+  if (was && was !== tab && S.online) sendPresence();
 }
 
 // The top bar fills with surface-container once its screen has moved off its rest (M3 app bars on scroll).
@@ -465,18 +467,30 @@ function handle(ev) {
     trackMainApproval(ev);
     saveMainChat();
     if (S.activeThread === null) {
-      addEvent(ev);
-      if (!chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
+      addEvent(ev, replayingReset);
+      if (!replayingReset && !chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
         S.unread = (S.unread || 0) + 1;
       }
       renderSoon();
     } else {
-      if (ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
+      if (!replayingReset && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
         S.unread = (S.unread || 0) + 1;
       }
       chrome();
     }
+  } else if (ev.type === 'reset') {
+    replayingReset = true;
+    mainCache.lastId = 0;
+    mainCache.raw = [];
+    mainCache.openApprovals.clear();
+    if (S.activeThread === null) resetChat();
+    saveMainChat();
+    render();
   } else if (ev.type === 'state') {
+    if (replayingReset) {
+      replayingReset = false;
+      if (S.activeThread === null) finishReplay();
+    }
     mainCache.session = ev;
     if (S.activeThread === null) {
       S.session = ev;
@@ -572,6 +586,7 @@ let ready = false;
 let awayTimer = 0;
 let lastSeen = 0;
 const SILENT = 40000;
+const RESUME_STALE = 20000;
 const GRACE = 8000;
 const HIDE_SSE_MS = 15000;
 const MAX_RETRY_MS = 60000;
@@ -658,6 +673,7 @@ function connect() {
   resetWatchdog();
   es.onopen = () => {
     if (gen !== connGen) return;
+    replayingReset = false;
     retryDelay = 2000;
     // The board's changes while away went by on the stream: refresh now if visible, else when the Tasks lane opens.
     tasksStale = true;
@@ -702,7 +718,7 @@ function connect() {
 
 // Back in front: reconnect quietly, and show the away card only if the server does not answer.
 function resume() {
-  if (S.online && source && Date.now() - lastSeen < SILENT) {
+  if (S.online && source && Date.now() - lastSeen < RESUME_STALE) {
     resetWatchdog();
     return;
   }

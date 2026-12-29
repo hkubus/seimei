@@ -12,6 +12,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.draw.alpha
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -128,7 +129,9 @@ import androidx.compose.animation.core.snap
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.rememberTextMeasurer
 
 // ---------- theme: the picked theme's tokens (Theme.kt) arranged as Material 3 tonal roles, as on the web page ----------
@@ -224,6 +227,41 @@ fun ConnectedButtonGroup(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+        }
+    }
+}
+
+/** Shared expressive empty state with tonal icon container, title, subtitle, and optional CTA. */
+@Composable
+fun EmptyState(icon: ImageVector, title: String, subtitle: String = "", action: Pair<String, () -> Unit>? = null) {
+    val cs = MaterialTheme.colorScheme
+    Column(
+        Modifier.fillMaxSize().padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            Modifier.size(56.dp).clip(RoundedCornerShape(18.dp)).background(cs.surfaceContainerHigh),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, null, Modifier.size(26.dp), tint = LocalExtra.current.text2)
+        }
+        Spacer(Modifier.height(16.dp))
+        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
+        if (subtitle.isNotEmpty()) {
+            Text(
+                subtitle,
+                Modifier.padding(top = 6.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = LocalExtra.current.text3,
+                textAlign = TextAlign.Center,
+            )
+        }
+        if (action != null) {
+            Spacer(Modifier.height(16.dp))
+            FilledTonalButton(action.second, Modifier.heightIn(min = 48.dp)) {
+                Text(action.first)
             }
         }
     }
@@ -619,9 +657,22 @@ fun AppScreen(vm: Seimei) {
     Column(Modifier.fillMaxSize().imePadding()) {
         // Under a page the header can still take a key press: the drawer opens only on the pages themselves
         Header(vm) { if (vm.page == null) drawer.open() }
-        // The page sheet: surface-low under the header, 28 corners on top
+        // Lane tabs sit directly below the header on the same bar fill so the sheet's rounded corners never clip them.
+        if (vm.tab == "chat") LaneTabs(vm)
+        val bar = barColor(vm)
+        val sheetCorner by animateDpAsState(
+            if (vm.lifted && vm.page == null) 0.dp else 28.dp,
+            if (still) snap() else ExpressiveMotion.defaultEffects(),
+            label = "sheetCorner",
+        )
+        // The page sheet: surface-low under the header/tabs, backed by barColor so rounded top corners never expose a darker gap.
         androidx.compose.runtime.CompositionLocalProvider(LocalTabVisible provides (vm.page == null)) {
-        Box(Modifier.weight(1f).clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)).background(MaterialTheme.colorScheme.surfaceContainerLow)) {
+        Box(
+            Modifier.weight(1f)
+                .background(bar)
+                .clip(RoundedCornerShape(topStart = sheetCorner, topEnd = sheetCorner))
+                .background(MaterialTheme.colorScheme.surfaceContainerLow),
+        ) {
             // Top level between nav destinations: expressive effects fade.
             AnimatedContent(vm.tab, transitionSpec = {
                 if (still) EnterTransition.None togetherWith ExitTransition.None
@@ -652,7 +703,7 @@ fun AppScreen(vm: Seimei) {
     }
     // Forward and backward: a page comes in from the right and goes back out to it on expressive motion specs.
     AnimatedContent(vm.page, transitionSpec = {
-        if (still) fadeIn(tween(150)) togetherWith fadeOut(tween(150))
+        if (still) EnterTransition.None togetherWith ExitTransition.None
         else if (targetState != null) (slideInHorizontally(ExpressiveMotion.defaultSpatial()) { it / 8 } + fadeIn(ExpressiveMotion.defaultEffects())) togetherWith
             fadeOut(ExpressiveMotion.fastEffects())
         else EnterTransition.None togetherWith (slideOutHorizontally(ExpressiveMotion.fastSpatial()) { it / 8 } + fadeOut(ExpressiveMotion.fastEffects()))
@@ -711,17 +762,14 @@ fun AppScreen(vm: Seimei) {
 @Composable
 private fun Lanes(vm: Seimei, still: Boolean) {
     val order = "ctk"
-    Column(Modifier.fillMaxSize()) {
-    LaneTabs(vm)
-    AnimatedContent(vm.lane, transitionSpec = {
+    AnimatedContent(vm.lane, Modifier.fillMaxSize(), transitionSpec = {
         val dir = if (order.indexOf(targetState) > order.indexOf(initialState)) 1 else -1
-        if (still) fadeIn(tween(150)) togetherWith fadeOut(tween(150))
+        if (still) EnterTransition.None togetherWith ExitTransition.None
         else slideInHorizontally(ExpressiveMotion.defaultSpatial()) { it * dir } togetherWith
             slideOutHorizontally(ExpressiveMotion.defaultSpatial()) { -it * dir }
     }, label = "lane") { l ->
         if (l == "k") TasksTab(vm)
         else androidx.compose.runtime.key(vm.activeThreadId) { ChatTab(vm, l) }
-    }
     }
 }
 

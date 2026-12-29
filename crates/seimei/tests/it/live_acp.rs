@@ -104,6 +104,7 @@ async fn dsh_shikigami_live() {
                 Then reply with one short sentence saying what you did.";
     let w = pool
         .summon(Summon {
+            account: None,
             name: "dshy".into(),
             task: task.into(),
             cwd: work.display().to_string(),
@@ -127,6 +128,8 @@ async fn dsh_shikigami_live() {
             swarm: None,
             swarm_member: None,
             owner_thread: None,
+            channels: vec![],
+            max_channel_messages: None,
         })
         .await
         .unwrap();

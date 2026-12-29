@@ -335,6 +335,8 @@ export const plural = (n, one, many) => n === 1 ? one : n + ' ' + many;
 export const post = async (path, body) => (globalThis.__postMock ? globalThis.__postMock(path, body) : {});
 export const view = () => {};
 export const snack = () => {};
+export const ask = async () => false;
+export const getJSON = async () => null;
 export const finePointer = true;
 export const toLogin = () => {};
 export const ICON = { close: '', down: '', chev: '' };

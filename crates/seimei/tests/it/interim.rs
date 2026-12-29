@@ -30,6 +30,7 @@ fn updates_and_texts_stay_between_the_tool_calls() {
 async fn run(state: PathBuf, work: PathBuf) {
     let app = app(&state, &work);
     let s = Summon {
+        account: None,
         name: "renamer".into(),
         task: "!updates".into(),
         cwd: work.display().to_string(),
@@ -53,6 +54,8 @@ async fn run(state: PathBuf, work: PathBuf) {
         swarm: None,
         swarm_member: None,
         owner_thread: None,
+        channels: vec![],
+        max_channel_messages: None,
     };
     let w = app.pool.summon(s).await.unwrap();
     let w2 = w.clone();

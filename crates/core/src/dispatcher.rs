@@ -145,6 +145,21 @@ pub fn head(text: &str, last: bool) -> Option<(Vec<&'static str>, Option<String>
     }
 }
 
+/// Whether `raw` starts with `trajectory:` on its own line (required on user turns so lowercase prose cannot hide a reply).
+fn explicit_trajectory_line(raw: &str) -> bool {
+    let mut rest = raw.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("chat:") {
+            rest = after.trim_start();
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("trajectory:") {
+            return after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n");
+        }
+        return false;
+    }
+}
+
 /// Whether a reply asks the user something: a "?" in its last paragraph.
 fn asks(text: &str) -> bool {
     text.trim_end().rsplit("\n\n").next().is_some_and(|p| p.contains('?'))
@@ -241,6 +256,9 @@ fn direct_tool_steer(count: u64) -> Option<String> {
         )
     })
 }
+
+/// Minimum token growth above the post-compaction trough before cap compaction/rollover may trigger again.
+const COMPACT_GROWTH_MIN: i64 = 30_000;
 
 /// Whether an idle turn boundary should trigger context-cap compaction.
 fn should_cap_compact(used: i64, cap: Option<i64>, just_compacted: bool) -> bool {
@@ -663,6 +681,8 @@ pub struct Dispatcher {
     pub drift: OnceLock<Text>,
     /// The open board items and running shikigami, for the block after a compaction; set by the wiring.
     pub recall: OnceLock<Text>,
+    /// Recent client send ids mapped to event ids so ambiguous-response retries do not double-post.
+    recent_cids: std::sync::Mutex<std::collections::VecDeque<(String, i64)>>,
 }
 
 impl crate::workers::Listener for Dispatcher {
@@ -681,6 +701,23 @@ impl crate::workers::Listener for Dispatcher {
 }
 
 impl Dispatcher {
+    fn hydrate_recent_cids(events: &EventLog) -> std::collections::VecDeque<(String, i64)> {
+        // Hydrate recent client ids from the tail of the log so an HTTP retry right after a restart does not double-post.
+        let mut recent_cids = std::collections::VecDeque::new();
+        for ev in events.before(None, 256) {
+            if ev["type"] == "user"
+                && let Some(cid) = ev["cid"].as_str().filter(|c| !c.is_empty())
+                && let Some(id) = ev["id"].as_i64()
+            {
+                if recent_cids.len() >= 256 {
+                    recent_cids.pop_front();
+                }
+                recent_cids.push_back((cid.to_string(), id));
+            }
+        }
+        recent_cids
+    }
+
     pub fn new(
         cfg: Config,
         events: Arc<EventLog>,
@@ -693,6 +730,7 @@ impl Dispatcher {
         let (tx, rx) = mpsc::unbounded_channel();
         let effort = cfg.effort.clone();
         let mode = cfg.mode.clone();
+        let recent_cids = Self::hydrate_recent_cids(&events);
         Arc::new(Dispatcher {
             cfg: std::sync::Mutex::new(cfg),
             events,
@@ -716,6 +754,7 @@ impl Dispatcher {
             rx: std::sync::Mutex::new(Some(rx)),
             drift: OnceLock::new(),
             recall: OnceLock::new(),
+            recent_cids: std::sync::Mutex::new(recent_cids),
         })
     }
 
@@ -735,6 +774,7 @@ impl Dispatcher {
         let (tx, rx) = mpsc::unbounded_channel();
         let effort = cfg.effort.clone();
         let mode = cfg.mode.clone();
+        let recent_cids = Self::hydrate_recent_cids(&events);
         Arc::new(Dispatcher {
             cfg: std::sync::Mutex::new(cfg),
             events,
@@ -758,6 +798,7 @@ impl Dispatcher {
             rx: std::sync::Mutex::new(Some(rx)),
             drift: OnceLock::new(),
             recall: OnceLock::new(),
+            recent_cids: std::sync::Mutex::new(recent_cids),
         })
     }
 
@@ -1020,7 +1061,14 @@ impl Dispatcher {
 
     /// Sends a cross-thread message from Main or another project thread; logged as a user message tagged with `from`.
     pub fn send_peer(&self, from: &str, text: &str) -> Event {
-        let ev = self.events.add(json!({"type": "user", "text": text, "from": from, "lane": "c"}));
+        let raw = json!({"type": "user", "text": text, "from": from, "lane": "c"});
+        let ev = match self.events.add(raw.clone()) {
+            Ok(ev) => ev,
+            Err(e) => {
+                eprintln!("seimei: events: {e}");
+                Arc::new(raw)
+            }
+        };
         let id = ev["id"].as_i64().unwrap_or(0);
         let prompt = format!("[from {from}] {text}");
         let _ = self.tx.send(Cmd::Deliver { text: prompt, images: vec![], src: Some(Source::User(id)) });
@@ -1052,7 +1100,14 @@ impl Dispatcher {
             }]);
         }
         let ev = self.events.add(ev);
-        let id = ev["id"].as_i64().unwrap_or(0);
+        // The turn still goes out when the append fails; only its log line and source id are missing.
+        let id = match &ev {
+            Ok(ev) => ev["id"].as_i64().unwrap_or(0),
+            Err(e) => {
+                eprintln!("seimei: events: {e}");
+                0
+            }
+        };
         let (text, media) = if self.takes_audio() {
             let b64 = base64::engine::general_purpose::STANDARD.encode(wav_bytes);
             let text = if extra.is_empty() { "[voice call]".to_string() } else { format!("[voice call]\n\n{extra}") };
@@ -1122,7 +1177,38 @@ impl Dispatcher {
                 ev["files"] = json!(shown);
             }
         }
-        let ev = self.events.add(ev);
+        let cid_key = cid.filter(|c| !c.is_empty());
+        let mut cid_guard = cid_key.map(|_| self.recent_cids.lock().unwrap());
+        if let (Some(c), Some(recent)) = (cid_key, cid_guard.as_deref())
+            && let Some((_, existing_id)) = recent.iter().find(|(seen, _)| seen == c)
+        {
+            let existing_id = *existing_id;
+            drop(cid_guard);
+            return self
+                .events
+                .get(existing_id)
+                .unwrap_or_else(|| Arc::new(json!({"id": existing_id, "type": "user", "text": text, "cid": c})));
+        }
+        let fallback = ev.clone();
+        let added = self.events.add(ev);
+        // The turn still goes out when the append fails; only its log line and source id are missing.
+        let (ev, id) = match added {
+            Ok(ev) => {
+                let id = ev["id"].as_i64().unwrap_or(0);
+                if let (Some(c), Some(recent)) = (cid_key, cid_guard.as_deref_mut()) {
+                    if recent.len() >= 256 {
+                        recent.pop_front();
+                    }
+                    recent.push_back((c.to_string(), id));
+                }
+                (ev, id)
+            }
+            Err(e) => {
+                eprintln!("seimei: events: {e}");
+                (Arc::new(fallback), 0)
+            }
+        };
+        drop(cid_guard);
         let mut text = match voice {
             Some(("", false)) => format!("[voice] {text}"),
             Some(("", true)) => format!("[voice call] {text}"),
@@ -1172,7 +1258,6 @@ impl Dispatcher {
                 text += &listed.join("\n");
             }
         }
-        let id = ev["id"].as_i64().unwrap_or(0);
         let cmd = if queued {
             Cmd::Queue { text, images, src: Some(Source::User(id)) }
         } else {
@@ -1353,7 +1438,7 @@ impl Dispatcher {
             self.clear_saved_session();
             let _ = std::fs::remove_file(self.state.join("recap.md"));
             let _ = std::fs::write(self.state.join("compacted"), "");
-            self.events.add(json!({
+            let _ = self.events.add(json!({
                 "type": "system",
                 "lane": "t",
                 "quiet": true,
@@ -1559,6 +1644,7 @@ impl Dispatcher {
             session,
             fresh,
             agent,
+            account: None,
             acp: self.tools.pool.acp.clone(),
             mcp_servers,
             mcp_stdio_servers,
@@ -1617,7 +1703,24 @@ impl Dispatcher {
             });
             let before = self.saved_session().map(|(_, id)| id);
             let session = match self.spec(handler) {
-                Ok(spec) => harness::connect(spec).await,
+                Ok(spec) => {
+                    let connect = harness::connect(spec);
+                    tokio::pin!(connect);
+                    loop {
+                        tokio::select! {
+                            res = &mut connect => break res,
+                            cmd = rx.recv() => match cmd {
+                                Some(Cmd::Close(done)) => {
+                                    t.set(Some(false), Some(false));
+                                    let _ = done.send(());
+                                    return;
+                                }
+                                Some(cmd) => t.offline(cmd),
+                                None => return,
+                            },
+                        }
+                    }
+                }
                 Err(e) => Err(e),
             };
             let why = match session {
@@ -1635,7 +1738,8 @@ impl Dispatcher {
                         t.prompt_changed = false;
                         t.session_turns = 0;
                         t.compact_after_used = None;
-                        if !t.pending.is_empty() {
+                        let prepared_len = t.pending.len().saturating_sub(t.pending_raw_user.len());
+                        if prepared_len > 0 && !t.pending[0].text.starts_with("[seimei] After compaction:") {
                             let first = std::mem::take(&mut t.pending[0].text);
                             t.pending[0].text = t.restore(first).0;
                         }
@@ -1643,6 +1747,7 @@ impl Dispatcher {
                         t.direct_tools = 0;
                         t.just_compacted = false;
                         t.compacting = false;
+                        t.fired_triggers.clear();
                         t.complete_rollover(Ok(()));
                     } else {
                         t.rolled(before.as_deref().is_some_and(|b| b != id));
@@ -1675,10 +1780,17 @@ impl Dispatcher {
                         (ts.on_connect)();
                     }
                     if failures > 0 {
-                        self.events.add(json!({"type": "system", "text": "Session is back"}));
+                        let _ = self.events.add(json!({"type": "system", "text": "Session is back"}));
                     }
                     (delay, failures) = (Duration::from_secs(1), 0);
                     let why = t.session(&mut *session, &mut rx).await;
+                    t.route_held(false);
+                    t.compacting = false;
+                    // Mark disconnected before requeueing so deferred delivers stay raw offline without consuming recall state.
+                    t.set(Some(false), None);
+                    if t.closing.is_none() && !t.rolling_over {
+                        t.requeue_deferred_offline();
+                    }
                     self.takes_audio.store(false, Ordering::Relaxed);
                     session.close().await;
                     self.tools.pool.plugins.disconnect(&who, self.thread_id());
@@ -1711,12 +1823,13 @@ impl Dispatcher {
             let log_label = if on_demand { format!("thread {who}") } else { "dispatcher".into() };
             eprintln!("seimei: {log_label} session failed: {why}");
             if on_demand {
-                self.events.add(json!({
+                let _ = self.events.add(json!({
                     "type": "system",
                     "level": "error",
                     "text": format!("Session stopped: {why}"),
                 }));
                 t.pending.clear();
+                t.pending_raw_user.clear();
                 t.queued.clear();
                 t.queued_events.clear();
                 t.sync_queued(false);
@@ -1726,11 +1839,11 @@ impl Dispatcher {
             }
             if failures == 0 {
                 let text = format!("Session stopped ({why}), reconnecting.");
-                self.events.add(json!({"type": "system", "level": "error", "text": text}));
+                let _ = self.events.add(json!({"type": "system", "level": "error", "text": text}));
             }
             failures += 1;
             t.clear_turn();
-            t.set(Some(false), Some(false));
+            t.set(Some(false), Some(!t.pending.is_empty()));
             // Messages that come in meanwhile wait for the next session.
             let until = Instant::now() + delay;
             loop {
@@ -1943,6 +2056,8 @@ struct Turns {
     event_turn_started: Option<f64>,
     /// Messages that came while there was no session.
     pending: Vec<Content>,
+    /// `is_user` flags for raw (unrestored) items sitting at the tail of `pending`.
+    pending_raw_user: std::collections::VecDeque<bool>,
     /// Deliveries that arrived while `compacting` was true.
     after_compact: Vec<Deferred>,
     /// Queued user messages held until the running turn settles, then executed one turn at a time.
@@ -1990,6 +2105,10 @@ struct Turns {
     direct_tools: u64,
     /// Guards against back-to-back cap compaction right after a compaction turn ends.
     just_compacted: bool,
+    /// Hot-reloaded declarative topic triggers from `<state_dir>/triggers.toml`.
+    triggers: crate::triggers::TriggerCache,
+    /// Trigger IDs already appended in the current compaction epoch.
+    fired_triggers: std::collections::HashSet<String>,
 }
 
 /// What the session loop does after a message was handled.
@@ -2058,6 +2177,7 @@ impl Turns {
             turn_meta: None,
             event_turn_started: None,
             pending: vec![],
+            pending_raw_user: std::collections::VecDeque::new(),
             after_compact: vec![],
             queued: vec![],
             queued_events: vec![],
@@ -2083,13 +2203,17 @@ impl Turns {
             style: StyleCadence::new(),
             direct_tools: 0,
             just_compacted: false,
+            triggers: crate::triggers::TriggerCache::new(),
+            fired_triggers: std::collections::HashSet::new(),
         }
     }
 
     /// A session connected: when it is new in place of one that could not be resumed, its first message is seeded with the handoff and the After compaction block.
     fn rolled(&mut self, new: bool) {
-        // A handoff turn the last session did not finish: close its marker and release any waiter.
+        // A handoff or compaction turn the last session did not finish must not wedge or block the next session.
+        self.route_held(false);
         self.cancel_handoff();
+        self.compacting = false;
         let handoff = self.d.state.join("handoff.md");
         if !new {
             let _ = std::fs::remove_file(&handoff);
@@ -2100,9 +2224,10 @@ impl Turns {
         let _ = std::fs::write(self.d.state.join("compacted"), "");
         let from = if handoff.exists() { "its handoff and notes" } else { "its notes" };
         let text = format!("A new session started: the last one could not be resumed, so it goes on from {from}.");
-        self.events.add(json!({"type": "system", "text": text}));
-        // A message that came while it connected is its first.
-        if !self.pending.is_empty() {
+        let _ = self.events.add(json!({"type": "system", "text": text}));
+        // A message that came while it connected is its first; unprepared offline items will restore at send time.
+        let prepared_len = self.pending.len().saturating_sub(self.pending_raw_user.len());
+        if prepared_len > 0 && !self.pending[0].text.starts_with("[seimei] After compaction:") {
             let first = std::mem::take(&mut self.pending[0].text);
             self.pending[0].text = self.restore(first).0;
         }
@@ -2110,6 +2235,34 @@ impl Turns {
         self.direct_tools = 0;
         self.just_compacted = false;
         self.compacting = false;
+        self.fired_triggers.clear();
+    }
+
+    /// Move any delivers held for an interrupted compaction or rollover turn back into the offline queue.
+    fn requeue_deferred_offline(&mut self) {
+        self.compacting = false;
+        self.connected = false;
+        for d in std::mem::take(&mut self.after_compact) {
+            self.deliver(d.text, d.images, d.src);
+        }
+        for d in std::mem::take(&mut self.after_rollover) {
+            self.deliver(d.text, d.images, d.src);
+        }
+    }
+
+    /// Prepare any raw offline items at the tail of `pending` right before sending on a connected session.
+    fn prepare_raw_pending(&mut self) {
+        let raw_n = self.pending_raw_user.len().min(self.pending.len());
+        if raw_n == 0 {
+            return;
+        }
+        let start = self.pending.len() - raw_n;
+        for i in start..self.pending.len() {
+            let is_user = self.pending_raw_user.pop_front().unwrap_or(false);
+            let raw_text = std::mem::take(&mut self.pending[i].text);
+            let has_images = !self.pending[i].images.is_empty();
+            self.pending[i].text = self.prepare_text(raw_text, is_user, has_images, i == start);
+        }
     }
 
     /// Marks a handoff as started once so deploy.sh holds off even if the current turn is silent.
@@ -2117,7 +2270,7 @@ impl Turns {
         if !self.handoff_marked {
             self.handoff_marked = true;
             let text = "Writing a handoff: this harness cannot resume the session after the restart.";
-            self.events.add(json!({"type": "system", "lane": "t", "handoff": "start", "text": text}));
+            let _ = self.events.add(json!({"type": "system", "lane": "t", "handoff": "start", "text": text}));
         }
     }
 
@@ -2126,7 +2279,7 @@ impl Turns {
         (self.handoff, self.handoff_later) = (None, None);
         if std::mem::take(&mut self.handoff_marked) {
             let text = "Handoff interrupted; the next session goes on from the notes.";
-            self.events.add(json!({"type": "system", "lane": "t", "handoff": "done", "text": text}));
+            let _ = self.events.add(json!({"type": "system", "lane": "t", "handoff": "done", "text": text}));
         }
     }
 
@@ -2166,7 +2319,7 @@ impl Turns {
             let _ = std::fs::write(self.d.state.join("handoff.md"), said.trim());
             "Handoff written."
         };
-        self.events.add(json!({"type": "system", "lane": "t", "handoff": "done", "text": text}));
+        let _ = self.events.add(json!({"type": "system", "lane": "t", "handoff": "done", "text": text}));
         let _ = tx.send(());
     }
 
@@ -2262,7 +2415,7 @@ impl Turns {
         if let Some(prev) = replaces {
             done["replaces"] = json!(prev);
         }
-        self.events.add(done);
+        let _ = self.events.add(done);
     }
 
     /// Pops and sends the next queued user message as its own clean turn.
@@ -2353,12 +2506,13 @@ impl Turns {
         self.compacting = false;
         self.turn_compacted = false;
         if self.closing.is_none() && !self.rolling_over {
-            self.defer_to_pending();
+            self.requeue_deferred_offline();
         }
         why
     }
 
     async fn session_loop(&mut self, h: &mut dyn Harness, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> String {
+        self.prepare_raw_pending();
         if let Err(e) = flush_pending(&mut self.pending, h) {
             return e;
         }
@@ -2391,6 +2545,7 @@ impl Turns {
                 cmd = rx.recv() => match cmd {
                     Some(Cmd::Interrupt) => {
                         self.pending.clear();
+                        self.pending_raw_user.clear();
                         self.after_compact.clear();
                         self.after_rollover.clear();
                         self.queued.clear();
@@ -2683,6 +2838,7 @@ impl Turns {
         match cmd {
             Cmd::Interrupt => {
                 self.pending.clear();
+                self.pending_raw_user.clear();
                 self.after_compact.clear();
                 self.after_rollover.clear();
                 self.queued.clear();
@@ -2690,7 +2846,7 @@ impl Turns {
                 self.sync_queued(true);
                 self.inputs.clear();
                 if self.busy {
-                    self.events.add(json!({"type": "system", "text": "Stopped", "lane": "c"}));
+                    let _ = self.events.add(json!({"type": "system", "text": "Stopped", "lane": "c"}));
                     self.clear_turn();
                     self.set(None, Some(false));
                 } else {
@@ -2706,7 +2862,7 @@ impl Turns {
                 self.recap = None;
                 let _ = std::fs::remove_file(self.d.state.join("recap.md"));
                 let _ = std::fs::write(self.d.state.join("compacted"), "");
-                self.events.add(json!({
+                let _ = self.events.add(json!({
                     "type": "system",
                     "lane": "t",
                     "quiet": true,
@@ -2794,12 +2950,9 @@ impl Turns {
         }
     }
 
-    /// What goes to the session with a message: notes first, the board's drift on a new turn, the After compaction block once, the style reminder last.
-    /// Returns the message to write.
-    fn deliver(&mut self, mut text: String, images: Vec<(String, String)>, src: Option<Source>) -> Option<Content> {
-        self.idle_due = None;
-        self.idle_disconnect_due = None;
-        self.stopping = false;
+    /// Applies notes, board drift, post-compaction recall, topic cues, and style right before sending.
+    fn prepare_text(&mut self, mut text: String, is_user: bool, has_images: bool, allow_drift: bool) -> String {
+        let raw_user_text = is_user.then(|| text.clone());
         if !self.notes.is_empty() {
             let notes: Vec<String> =
                 self.notes.drain(..).map(|n| format!("- {}", n.rsplit('\0').next().unwrap_or(""))).collect();
@@ -2811,38 +2964,57 @@ impl Turns {
         }
         self.notes_due = None;
         // A new turn starts with where the task board and the shikigami disagree, if they do.
-        if !self.busy
+        if allow_drift
             && let Some(drift) = self.d.drift.get().and_then(|f| f())
         {
             text = if text.is_empty() { drift } else { format!("{drift}\n\n{text}") };
         }
         let (text_restored, restored) = self.restore(text);
         text = text_restored;
-        let is_user = matches!(src, Some(Source::User(_)));
+        // Append topic cues strictly to the end of the incoming user turn so prefix KV caches stay warm.
+        if let Some(raw) = raw_user_text
+            && let Some(cues) = self.triggers.match_block(&self.d.global_state, &raw, &mut self.fired_triggers)
+        {
+            text = if text.is_empty() { cues } else { format!("{text}\n\n{cues}") };
+        }
         // Emit `[style]` only every 8 user turns and right after compaction, avoiding repeated trailers in checkpoints.
         if self.style.should_emit(is_user, restored) {
             text = crate::style::with(&text, &crate::style::text(&self.d.global_state));
         }
-        if !images.is_empty() && text.is_empty() {
+        if has_images && text.is_empty() {
             text = "(photo)".into();
         }
+        text
+    }
+
+    /// What goes to the session with a message: notes first, the board's drift on a new turn, the After compaction block once, the style reminder last.
+    /// Returns the message to write.
+    fn deliver(&mut self, text: String, images: Vec<(String, String)>, src: Option<Source>) -> Option<Content> {
+        self.idle_due = None;
+        self.idle_disconnect_due = None;
+        self.stopping = false;
+        let is_user = matches!(src, Some(Source::User(_)));
+        // While offline, hold raw text without consuming compacted/handoff files or mutating fired_triggers.
+        if !self.connected {
+            self.set(None, Some(true));
+            if let Some(s) = src {
+                self.inputs.push(s);
+            }
+            self.pending.push(Content { text, images });
+            self.pending_raw_user.push_back(is_user);
+            return None;
+        }
+        let text = self.prepare_text(text, is_user, !images.is_empty(), !self.busy);
         if !self.busy {
             self.direct_tools = 0;
         }
         self.just_compacted = false;
-        self.compacting = false;
         let content = Content { text, images };
         self.set(None, Some(true));
         if let Some(s) = src {
             self.inputs.push(s);
         }
-        // A message sent mid-turn is folded into the running turn at its next step.
-        if self.connected {
-            Some(content)
-        } else {
-            self.pending.push(content);
-            None
-        }
+        Some(content)
     }
 
     /// The first message after a compaction or rollover puts back notes, board state, optional recap, and recent chat messages.
@@ -2853,6 +3025,7 @@ impl Turns {
         let recap_path = self.d.state.join("recap.md");
         if compacted.exists() {
             let _ = std::fs::remove_file(&compacted);
+            self.fired_triggers.clear();
             let recap = self.recap.take().or_else(|| {
                 let s = std::fs::read_to_string(&recap_path).ok()?;
                 let s = s.trim().to_string();
@@ -2860,12 +3033,14 @@ impl Turns {
             });
             let _ = std::fs::remove_file(&recap_path);
             let state = self.d.recall.get().and_then(|f| f()).unwrap_or_default();
-            let back = crate::recall::block_with_rules(
+            let agy_hint = self.d.harness_key() == crate::agy::KIND;
+            let back = crate::recall::block_with_rules_for(
                 &self.d.global_state,
                 &self.d.notes_path(),
                 &self.events.before(None, 3000),
                 &state,
                 recap.as_deref(),
+                agy_hint,
             );
             text = if text.is_empty() { back } else { format!("{back}\n\n{text}") };
             restored = true;
@@ -3003,7 +3178,7 @@ impl Turns {
         self.inputs.clear();
         self.clear_turn();
         self.set(None, Some(false));
-        self.events.add(json!({
+        let _ = self.events.add(json!({
             "type": "system",
             "lane": "t",
             "quiet": true,
@@ -3029,7 +3204,7 @@ impl Turns {
 
     async fn start_compact_checked(&mut self, h: &mut dyn Harness, text: String, label: &str) -> Result<(), String> {
         self.idle_due = None;
-        self.events.add(json!({"type": "system", "lane": "t", "quiet": true, "text": text}));
+        let _ = self.events.add(json!({"type": "system", "lane": "t", "quiet": true, "text": text}));
         self.compacting = true;
         self.set(None, Some(true));
         if let Err(e) = h.compact().await {
@@ -3108,22 +3283,6 @@ impl Turns {
         Ok(sent)
     }
 
-    /// Moves deferred post-compaction messages into `pending` when the session drops unexpectedly.
-    fn defer_to_pending(&mut self) {
-        if self.after_compact.is_empty() && self.after_rollover.is_empty() {
-            return;
-        }
-        let was = self.connected;
-        self.connected = false;
-        for d in std::mem::take(&mut self.after_compact) {
-            self.deliver(d.text, d.images, d.src);
-        }
-        for d in std::mem::take(&mut self.after_rollover) {
-            self.deliver(d.text, d.images, d.src);
-        }
-        self.connected = was;
-    }
-
     /// Rolls over to a fresh session after a clean turn when context reached `compact_window` (or `AGY_COMPACT_WINDOW` on agy).
     fn window_rollover(&mut self, h: &mut dyn Harness) -> RolloverStep {
         let cap = self.agy_compact_cap().unwrap_or(self.d.config().compact_window);
@@ -3143,8 +3302,13 @@ impl Turns {
             }
             return RolloverStep::None;
         }
-        if self.compact_after_used.is_some_and(|prev| used <= prev) {
-            return RolloverStep::None;
+        if let Some(prev) = self.compact_after_used {
+            if used < prev {
+                self.compact_after_used = Some(used);
+            }
+            if used < prev.saturating_add(COMPACT_GROWTH_MIN) {
+                return RolloverStep::None;
+            }
         }
         self.begin_rollover(h, RolloverReason::Window(used), None)
     }
@@ -3173,7 +3337,7 @@ impl Turns {
     /// Emit prompt-cache invalidation notices to the trajectory only so they never pop up in chat.
     fn emit_cache_notices(&self, notices: Vec<String>) {
         for text in notices {
-            self.events.add(json!({"type": "system", "level": "warn", "lane": "t", "quiet": true, "text": text}));
+            let _ = self.events.add(json!({"type": "system", "level": "warn", "lane": "t", "quiet": true, "text": text}));
         }
     }
 
@@ -3198,8 +3362,9 @@ impl Turns {
             Ev::Update(text) => {
                 if !self.compacting {
                     self.route_held(false);
-                    let added = self.events.add(json!({"type": "update", "text": text}));
-                    if let Some(m) = self.ensure_chat_meta(&added) {
+                    if let Ok(added) = self.events.add(json!({"type": "update", "text": text}))
+                        && let Some(m) = self.ensure_chat_meta(&added)
+                    {
                         m.thoughts += 1;
                         self.sync_progress(false);
                     }
@@ -3214,7 +3379,7 @@ impl Turns {
                             r.said.push('\n');
                         }
                         r.said.push_str(body);
-                        self.events.add(json!({"type": "assistant", "text": body, "lane": "t"}));
+                        let _ = self.events.add(json!({"type": "assistant", "text": body, "lane": "t"}));
                     }
                     return After::Nothing;
                 }
@@ -3246,8 +3411,8 @@ impl Turns {
                     if let Some(cmd) = crate::transcripts::full_command(&input, &summary) {
                         ev["command"] = json!(cmd);
                     }
-                    let added = self.events.add(ev);
-                    if !matches!(name.as_str(), "mcp__seimei__summon" | "AskUserQuestion")
+                    if let Ok(added) = self.events.add(ev)
+                        && !matches!(name.as_str(), "mcp__seimei__summon" | "AskUserQuestion")
                         && let Some(m) = self.ensure_chat_meta(&added)
                     {
                         m.tools += 1;
@@ -3273,7 +3438,7 @@ impl Turns {
                 }
             }
             Ev::Result { id, text, error } => {
-                self.events.add(json!({"type": "tool_result", "tool_id": id, "error": error, "text": text}));
+                let _ = self.events.add(json!({"type": "tool_result", "tool_id": id, "error": error, "text": text}));
             }
             Ev::Plan(_) | Ev::TaskStarted { .. } => {}
             Ev::TaskEnded { .. } => self.own = Some("a background task ended".into()),
@@ -3282,8 +3447,10 @@ impl Turns {
                 self.turn_compacted = true;
                 let _ = std::fs::write(self.d.state.join("compacted"), "");
                 self.style.on_compacted();
+                self.fired_triggers.clear();
                 self.just_compacted = true;
-                self.events.add(json!({"type": "system", "lane": "t", "quiet": true, "text": "Context compacted."}));
+                let _ =
+                    self.events.add(json!({"type": "system", "lane": "t", "quiet": true, "text": "Context compacted."}));
             }
             Ev::Usage(session, usage) => {
                 let (u, key, who) = (self.d.usage.clone(), self.d.harness_key(), self.d.who_label());
@@ -3307,8 +3474,16 @@ impl Turns {
                     self.set(None, Some(false));
                     return After::RolloverDone { failed: end.error.is_some() };
                 }
+                if end.continuing {
+                    // A queued follow-up turn is already starting on the harness; stay busy and hold handoff_later.
+                    self.route_held(self.class != Class::Noise);
+                    self.direct_tools = 0;
+                    self.class = Class::Noise;
+                    self.events.set_turn(Map::new());
+                    return After::Nothing;
+                }
                 self.handed_off();
-                return self.end(end.error);
+                return self.end(end.error, end.dropped);
             }
         }
         After::Nothing
@@ -3327,11 +3502,12 @@ impl Turns {
             // Hold the start of a reply until it shows whether it is marked.
             h.push_str(&text);
             let Some(got) = head(h, false) else { return };
+            let raw = h.clone();
             // Hold a short potential no-op on a watch or autonomous turn until it proves substantive.
             if self.is_quiet_turn() && could_be_noop_watch_reply(&got.2) {
                 return;
             }
-            text = self.release(got);
+            text = self.release(&raw, got);
         }
         self.delta(&text);
     }
@@ -3345,14 +3521,20 @@ impl Turns {
             self.block_lane = None;
             return;
         }
-        let text = self.release(got);
+        let text = self.release(&h, got);
         self.delta(&text);
     }
 
     /// A whole reply: its markers decide where it goes.
     fn reply(&mut self, text: &str) {
-        let (lanes, quote, text) = head(text.trim(), true).expect("a final head");
+        let raw = text.trim();
+        let (lanes, quote, body) = head(raw, true).expect("a final head");
         let turn = self.events.turn();
+        let user_turn = turn.get("lane").is_none_or(|l| l != "t");
+        // On a direct user turn, require `trajectory:` on its own line so lowercase prose cannot hide a reply.
+        let inline_traj_prose =
+            user_turn && lanes.contains(&"trajectory:") && !lanes.contains(&"chat:") && !explicit_trajectory_line(raw);
+        let (lanes, quote, text) = if inline_traj_prose { (vec![], None, raw.to_string()) } else { (lanes, quote, body) };
         let text = text.trim().to_string();
         // A pure no-op reply on a watch or autonomous turn ("ok" or empty) stays silent instead of bumping chat or unread.
         if self.is_quiet_turn() && is_noop_watch_reply(&text) {
@@ -3410,7 +3592,8 @@ impl Turns {
             if going_to_chat {
                 self.d.on_chat_reply(&text);
             }
-            if let Some(id) = added["id"].as_i64()
+            if let Ok(added) = added
+                && let Some(id) = added["id"].as_i64()
                 && let Some(m) = self.ensure_chat_meta(&added)
             {
                 m.replies.push(id);
@@ -3422,7 +3605,7 @@ impl Turns {
         }
     }
 
-    fn end(&mut self, failed: Option<String>) -> After {
+    fn end(&mut self, failed: Option<String>, dropped: usize) -> After {
         let turn_watch_id = self.events.turn().get("watch_id").and_then(Value::as_str).map(String::from);
         // The held reply ended the turn: it is what the turn has to say, so it goes to the chat, unless only noise started the turn.
         self.route_held(self.class != Class::Noise);
@@ -3430,6 +3613,7 @@ impl Turns {
         let is_failed = cancelled || failed.is_some();
         if cancelled {
             self.pending.clear();
+            self.pending_raw_user.clear();
             self.after_compact.clear();
             self.queued.clear();
             self.queued_events.clear();
@@ -3449,7 +3633,7 @@ impl Turns {
         if let Some(why) = failed {
             let lane = self.events.turn().get("lane").cloned().unwrap_or(json!("c"));
             if cancelled {
-                self.events.add(json!({"type": "system", "text": "Stopped", "lane": lane}));
+                let _ = self.events.add(json!({"type": "system", "text": "Stopped", "lane": lane}));
             } else {
                 let cfg = self.d.config();
                 let cmd = if cfg.on_acp() {
@@ -3461,8 +3645,15 @@ impl Turns {
                     Some(crate::workers::harness::KIND)
                 };
                 let text = format!("Turn failed: {}", crate::util::turn_error(&why, cmd));
-                self.events.add(json!({"type": "system", "level": "error", "text": text, "lane": lane}));
+                let _ = self.events.add(json!({"type": "system", "level": "error", "text": text, "lane": lane}));
             }
+        }
+        if dropped > 0 {
+            let text = match dropped {
+                1 => "The message sent during the turn did not go.".to_string(),
+                n => format!("The {n} messages sent during the turn did not go."),
+            };
+            let _ = self.events.add(json!({"type": "system", "level": "error", "text": text, "lane": "c"}));
         }
         let was_compacting = self.compacting;
         self.clear_turn();
@@ -3584,6 +3775,7 @@ impl Turns {
             self.d.on_chat_reply(txt);
         }
         if chat
+            && let Ok(added) = added
             && let Some(id) = added["id"].as_i64()
             && let Some(m) = self.ensure_chat_meta(&added)
         {
@@ -3592,13 +3784,17 @@ impl Turns {
     }
 
     /// A streaming reply's start is known: act on its lane markers and return the text to show.
-    fn release(&mut self, got: (Vec<&'static str>, Option<String>, String)) -> String {
+    fn release(&mut self, raw: &str, got: (Vec<&'static str>, Option<String>, String)) -> String {
         let (lanes, quote, text) = got;
         self.head = None;
+        let user_turn = self.events.turn().get("lane").is_none_or(|l| l != "t");
+        if user_turn && lanes.contains(&"trajectory:") && !lanes.contains(&"chat:") && !explicit_trajectory_line(raw) {
+            return raw.to_string();
+        }
         for m in &lanes {
             if *m == "chat:" {
                 self.events.to_chat();
-            } else if self.events.turn().get("lane").is_none_or(|l| l != "t") {
+            } else if user_turn {
                 self.block_lane = Some("t");
             }
         }
@@ -3666,7 +3862,7 @@ impl Turns {
             for (k, v) in now.as_object().into_iter().flatten() {
                 ev[k] = v.clone();
             }
-            self.events.add(ev);
+            let _ = self.events.add(ev);
         }
     }
 }
@@ -4013,7 +4209,7 @@ mod tests {
         });
 
         // Turn below threshold must not trigger rollover.
-        let u1 = events.add(json!({"type": "user", "text": "t1", "lane": "c"}))["id"].as_i64().unwrap();
+        let u1 = events.add(json!({"type": "user", "text": "t1", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver { text: "t1".into(), images: vec![], src: Some(super::Source::User(u1)) })
             .unwrap();
@@ -4024,7 +4220,7 @@ mod tests {
 
         // Failed turn above threshold must not trigger rollover.
         *ctx.lock().unwrap() = Some(220_000);
-        let u2 = events.add(json!({"type": "user", "text": "fail", "lane": "c"}))["id"].as_i64().unwrap();
+        let u2 = events.add(json!({"type": "user", "text": "fail", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver { text: "fail".into(), images: vec![], src: Some(super::Source::User(u2)) })
             .unwrap();
@@ -4038,7 +4234,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
         // Clean turn reaching compact_window runs trajectory-only flush turn and rolls over.
-        let u3 = events.add(json!({"type": "user", "text": "t3", "lane": "c"}))["id"].as_i64().unwrap();
+        let u3 = events.add(json!({"type": "user", "text": "t3", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver { text: "t3".into(), images: vec![], src: Some(super::Source::User(u3)) })
             .unwrap();
@@ -4202,7 +4398,7 @@ mod tests {
         });
 
         // Turn 1 ends above window and starts rollover flush turn.
-        let u1 = events.add(json!({"type": "user", "text": "first question", "lane": "c"}))["id"].as_i64().unwrap();
+        let u1 = events.add(json!({"type": "user", "text": "first question", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver {
                 text: "first question".into(),
@@ -4216,7 +4412,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
         // User message arriving mid-flush is held for the fresh session.
-        let u2 = events.add(json!({"type": "user", "text": "queued during rollover", "lane": "c"}))["id"]
+        let u2 = events.add(json!({"type": "user", "text": "queued during rollover", "lane": "c"})).unwrap()["id"]
             .as_i64()
             .unwrap();
         cmd_tx
@@ -4498,7 +4694,7 @@ mod tests {
             h.sent
         });
 
-        let u1 = events.add(json!({"type": "user", "text": "deploy app", "lane": "c"}))["id"].as_i64().unwrap();
+        let u1 = events.add(json!({"type": "user", "text": "deploy app", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver { text: "deploy app".into(), images: vec![], src: Some(super::Source::User(u1)) })
             .unwrap();
@@ -4522,7 +4718,7 @@ mod tests {
 
         // Auto-steer delivers existing user_id without adding a duplicate user event.
         let u2 =
-            events.add(json!({"type": "user", "text": "also reset stuck rows", "lane": "c", "parallel": true}))["id"]
+            events.add(json!({"type": "user", "text": "also reset stuck rows", "lane": "c", "parallel": true})).unwrap()["id"]
                 .as_i64()
                 .unwrap();
         cmd_tx
@@ -4765,7 +4961,7 @@ mod tests {
         fire_watch(&cmd_tx, &ev_tx, &wid, false, Some("Build step 2/3.")).await;
 
         // Regular user turn replying "ok" is NOT suppressed.
-        let u_id = events.add(json!({"type": "user", "text": "confirm?", "lane": "c"}))["id"].as_i64().unwrap();
+        let u_id = events.add(json!({"type": "user", "text": "confirm?", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver { text: "confirm?".into(), images: vec![], src: Some(super::Source::User(u_id)) })
             .unwrap();
@@ -4808,7 +5004,7 @@ mod tests {
         });
 
         // 1. Multi-step user turn (interim R1a -> tool -> final R1b) replaces R1a in place.
-        let u1 = events.add(json!({"type": "user", "text": "do x", "lane": "c"}))["id"].as_i64().unwrap();
+        let u1 = events.add(json!({"type": "user", "text": "do x", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver { text: "do x".into(), images: vec![], src: Some(super::Source::User(u1)) })
             .unwrap();
@@ -5015,7 +5211,7 @@ mod tests {
             let _ = t.session(&mut h, &mut cmd_rx).await;
         });
 
-        let u1 = events.add(json!({"type": "user", "text": "check status", "lane": "c"}))["id"].as_i64().unwrap();
+        let u1 = events.add(json!({"type": "user", "text": "check status", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver {
                 text: "check status".into(),
@@ -5026,9 +5222,9 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         ev_tx.send(super::Ev::Step).unwrap();
         ev_tx.send(super::Ev::Reply("Checking...".into())).unwrap();
-        ev_tx.send(super::Ev::Reply("trajectory: intermediate note 1".into())).unwrap();
+        ev_tx.send(super::Ev::Reply("trajectory:\nintermediate note 1".into())).unwrap();
         ev_tx.send(super::Ev::Reply("Still checking...".into())).unwrap();
-        ev_tx.send(super::Ev::Reply("trajectory: intermediate note 2".into())).unwrap();
+        ev_tx.send(super::Ev::Reply("trajectory:\nintermediate note 2".into())).unwrap();
         ev_tx.send(super::Ev::Reply("All clear.".into())).unwrap();
         ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -5091,7 +5287,7 @@ mod tests {
         });
 
         // 1. User turn runs, invokes a tool, and emits its real reply (before Ev::End).
-        let u1 = events.add(json!({"type": "user", "text": "take down GPU", "lane": "c"}))["id"].as_i64().unwrap();
+        let u1 = events.add(json!({"type": "user", "text": "take down GPU", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver {
                 text: "take down GPU".into(),
@@ -5163,7 +5359,7 @@ mod tests {
         }
 
         // 5. Second user turn where a watch fires mid-turn and emits a real alert: separate turns, no overwrite.
-        let u2 = events.add(json!({"type": "user", "text": "status?", "lane": "c"}))["id"].as_i64().unwrap();
+        let u2 = events.add(json!({"type": "user", "text": "status?", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver { text: "status?".into(), images: vec![], src: Some(super::Source::User(u2)) })
             .unwrap();
@@ -5402,7 +5598,7 @@ mod tests {
     #[tokio::test]
     async fn offline_user_and_watch_deliver_in_isolated_turns_on_reconnect() {
         let (dir, events, mut t) = test_turns("");
-        let u1 = events.add(json!({"type": "user", "text": "hello offline", "lane": "c"}))["id"].as_i64().unwrap();
+        let u1 = events.add(json!({"type": "user", "text": "hello offline", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         let wtext = "watch w55555 fired: ping";
 
         t.offline(super::Cmd::Deliver {
@@ -5543,5 +5739,166 @@ mod tests {
              - shikigami dev (ab12) finished: done"
         );
         assert_eq!(class(&mixed), Class::User);
+    }
+
+    #[test]
+    fn deliver_appends_topic_cues_with_epoch_cooldown() {
+        let (dir, _events, mut t) = test_turns("");
+        std::fs::write(
+            dir.join("triggers.toml"),
+            "[[trigger]]\nid = \"eval\"\nkeywords = [\"model-ab\"]\ntext = \"use the real eval suite\"\n",
+        )
+        .unwrap();
+        t.set(Some(true), Some(false));
+        let first = t.deliver("run model-ab check".into(), vec![], Some(super::Source::User(1))).unwrap();
+        assert!(first.text.contains("use the real eval suite"), "{}", first.text);
+        let second = t.deliver("another model-ab check".into(), vec![], Some(super::Source::User(2))).unwrap();
+        assert!(!second.text.contains("use the real eval suite"), "{}", second.text);
+        std::fs::write(dir.join("compacted"), "").unwrap();
+        let after_compact = t.deliver("model-ab after compact".into(), vec![], Some(super::Source::User(3))).unwrap();
+        assert!(after_compact.text.contains("use the real eval suite"), "{}", after_compact.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dropped_and_held_events_are_not_silently_lost_and_interleaved_reply_keeps_its_re() {
+        use serde_json::json;
+        let (dir, events, mut t) = test_turns("");
+        t.set(Some(true), Some(false));
+
+        let u1 = events.add(json!({"type": "user", "text": "turn N"})).unwrap()["id"].as_i64().unwrap();
+        t.deliver("turn N".into(), vec![], Some(super::Source::User(u1)));
+        let _ = t.handle(super::Ev::Step).await;
+        let _ = t
+            .handle(super::Ev::Tool {
+                id: "t1".into(),
+                name: "Bash".into(),
+                input: json!({"command": "echo hi"}),
+                display: None,
+                agent: None,
+            })
+            .await;
+        let u2 = events.add(json!({"type": "user", "text": "turn N+1"})).unwrap()["id"].as_i64().unwrap();
+        t.deliver("turn N+1".into(), vec![], Some(super::Source::User(u2)));
+        let _ = t.handle(super::Ev::Reply("turn N reply".into())).await;
+        let _ = t.handle(super::Ev::Step).await;
+        let _ = t.handle(super::Ev::Reply("turn N+1 reply".into())).await;
+
+        let logged = events.after(0);
+        let r1 = logged.iter().find(|e| e["text"] == "turn N reply").unwrap();
+        let r2 = logged.iter().find(|e| e["text"] == "turn N+1 reply").unwrap();
+        assert_eq!(r1["re"], u1);
+        assert!(r1.get("re_pin").is_none());
+        assert_eq!(r2["re"], u2);
+
+        let _ = t
+            .handle(super::Ev::End(crate::harness::TurnEnd {
+                error: Some("backend error".into()),
+                dropped: 2,
+                ..crate::harness::TurnEnd::default()
+            }))
+            .await;
+        assert!(events.after(0).iter().any(|e| {
+            e["type"] == "system"
+                && e["level"] == "error"
+                && e["lane"] == "c"
+                && e["text"] == "The 2 messages sent during the turn did not go."
+        }));
+
+        t.deliver("event".into(), vec![], Some(super::Source::Event("job finished".into(), super::Class::Other, None)));
+        let _ = t.handle(super::Ev::Step).await;
+        let _ = t.handle(super::Ev::Reply("held event reply".into())).await;
+        assert!(t.held.is_some());
+        t.rolled(false);
+        assert!(t.held.is_none());
+        assert!(events.after(0).iter().any(|e| e["type"] == "assistant" && e["text"] == "held event reply"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interrupted_compaction_resets_and_cid_deduplicates_retries() {
+        let (dir, events, mut t) = test_turns("");
+        let d = t.d.clone();
+        let mut rx = d.rx.lock().unwrap().take().unwrap();
+
+        // Duplicate send with the same cid must not append a second user event or queue a second delivery.
+        d.send("retry me", &[], vec![], &[], Some("cid-dup-1"), None);
+        d.send("retry me", &[], vec![], &[], Some("cid-dup-1"), None);
+        let user_evs: Vec<_> = events.after(0).into_iter().filter(|e| e["type"] == "user").collect();
+        assert_eq!(user_evs.len(), 1);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+
+        // Interrupted compaction must clear compacting on same-id reconnect and preserve recall files on teardown.
+        t.set(Some(true), Some(true));
+        t.compacting = true;
+        std::fs::write(dir.join("compacted"), "").unwrap();
+        t.after_compact.push(super::Deferred {
+            text: "queued during compact".into(),
+            images: vec![],
+            src: Some(super::Source::User(1)),
+        });
+        t.requeue_deferred_offline();
+        assert!(!t.compacting);
+        assert!(dir.join("compacted").exists(), "teardown requeue must keep compacted file intact");
+        assert_eq!(t.pending.len(), 1);
+        assert_eq!(t.pending_raw_user.len(), 1);
+
+        // TurnEnd { continuing: true } must keep busy=true and not return After::Idle.
+        t.set(Some(true), Some(true));
+        let after = t.handle(super::Ev::End(crate::harness::TurnEnd { continuing: true, ..Default::default() })).await;
+        assert!(matches!(after, super::After::Nothing));
+        assert!(t.busy);
+
+        // Same-id reconnect (`rolled(false)`) clears compacting even if teardown wasn't called first.
+        t.compacting = true;
+        t.rolled(false);
+        assert!(!t.compacting);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_cids_hydrates_from_event_log_on_restart() {
+        let (dir, events, t1) = test_turns("");
+        let d1 = t1.d.clone();
+        d1.send("first send", &[], vec![], &[], Some("cid-restart-1"), None);
+        assert_eq!(events.after(0).iter().filter(|e| e["type"] == "user").count(), 1);
+        let d2 = super::Dispatcher::new(
+            super::Config::new(&toml::Table::new(), "default", "computer", false),
+            events.clone(),
+            &dir,
+            d1.usage.clone(),
+            d1.approvals.clone(),
+            d1.audit.clone(),
+            d1.tools.clone(),
+        );
+        d2.send("first send", &[], vec![], &[], Some("cid-restart-1"), None);
+        assert_eq!(events.after(0).iter().filter(|e| e["type"] == "user").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_turn_trajectory_requires_its_own_line() {
+        let (dir, events, mut t) = test_turns("");
+        let u = events.add(serde_json::json!({"type": "user", "text": "status?"})).unwrap();
+        let uid = u["id"].as_i64().unwrap();
+        let mut turn = serde_json::Map::new();
+        turn.insert("lane".into(), serde_json::json!("c"));
+        turn.insert("re".into(), serde_json::json!(uid));
+        events.set_turn(turn.clone());
+
+        // Lowercase prose starting with "trajectory: " stays visible in chat with its full text intact.
+        t.reply("trajectory: looks clean and green");
+        let ev1 = events.after(uid).pop().unwrap();
+        assert_eq!(ev1["lane"], "c");
+        assert_eq!(ev1["text"], "trajectory: looks clean and green");
+
+        // Explicit own-line "trajectory:\n..." on a user turn still routes to lane "t".
+        events.set_turn(turn);
+        t.reply("trajectory:\nFiled away.");
+        let ev2 = events.after(uid).pop().unwrap();
+        assert_eq!(ev2["lane"], "t");
+        assert_eq!(ev2["text"], "Filed away.");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

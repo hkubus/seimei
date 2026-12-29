@@ -29,6 +29,7 @@ fn a_message_into_a_running_turn_is_answered() {
 async fn run(state: PathBuf, work: PathBuf) {
     let app = app(&state, &work);
     let s = Summon {
+        account: None,
         name: "builder".into(),
         task: "!work".into(),
         cwd: work.display().to_string(),
@@ -52,6 +53,8 @@ async fn run(state: PathBuf, work: PathBuf) {
         swarm: None,
         swarm_member: None,
         owner_thread: None,
+        channels: vec![],
+        max_channel_messages: None,
     };
     let w = app.pool.summon(s).await.unwrap();
     let log = state.join(format!("workers/{}.jsonl", w.id));

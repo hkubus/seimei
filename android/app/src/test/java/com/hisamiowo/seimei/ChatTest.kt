@@ -230,6 +230,42 @@ class ChatTest {
         val w = JSONObject().put("id", "w1").put("name", "dot").put("state", "running")
             .put("doing", JSONObject().put("name", "Edit").put("summary", "router.cpp"))
         assertEquals("Editing a file: router.cpp", fromWorker(w).line)
+
+        // Raw untitled harness fallback names become readable and do not light up as fresh when idle and empty.
+        val rawIdle = JSONObject().put("pid", 99).put("name", "vibe ea16d9e9").put("kind", "vibe")
+            .put("status", "idle").put("since", now).put("active", now).put("session_id", "ea16d9e9")
+        val formatted = fromSession(rawIdle, seen)
+        assertEquals("Untitled Vibe", formatted.name)
+        assertEquals("Idle in terminal", formatted.line)
+        assertEquals(false, formatted.fresh)
+        assertEquals(true, formatted.untitled)
+
+        val rawProj = JSONObject().put("pid", 100).put("name", "vibe 7e4d594f").put("kind", "vibe")
+            .put("project", "orchard").put("status", "idle").put("since", now).put("active", now).put("line", "Ready")
+        val withProj = fromSession(rawProj, seen)
+        assertEquals("orchard (Vibe)", withProj.name)
+        assertEquals(false, withProj.untitled)
+    }
+
+    @Test fun peerMessageStripsPrefixAndCarriesSender() {
+        val c = Chat(utc)
+        c.add(ev("user", kv = arrayOf(
+            "text" to "[from peer gate (w2), hop 1/6]\nCheck the schema.",
+            "from_worker" to "w2",
+            "from_name" to "gate",
+            "peer_hop" to 1,
+            "peer_cap" to 6,
+        )))
+        val hop = c.items.filterIsInstance<Item.Hop>().single()
+        assertEquals("gate", hop.from)
+        assertEquals("peer", hop.to)
+        assertEquals(false, hop.isChannel)
+        assertEquals(1, hop.hop)
+        assertEquals(6, hop.cap)
+        assertEquals("Check the schema.", hop.text)
+        assertEquals("messaged a peer", phrase("mcp__shikigami__message_peer", 1))
+        assertEquals("sent 2 peer messages", phrase("mcp__shikigami__message_peer", 2))
+        assertEquals("messaging a peer", doingPhrase("mcp__shikigami__message_peer"))
     }
 
     @Test fun projectTintsMatchTheWebPage() {
@@ -352,6 +388,56 @@ class ChatTest {
         assertEquals("e7", a[0].goto)
     }
 
+    @Test fun dayKeysStayUniqueOnBackwardClockJump() {
+        val c = Chat(utc)
+        val day2 = 1_800_000_000.0 + 86_400
+        val day1 = 1_800_000_000.0
+        c.add(ev("user", day2, "text" to "before reboot"))
+        c.add(ev("user", day1, "text" to "pre-ntp clock"))
+        c.add(ev("user", day2 + 60, "text" to "after ntp sync"))
+        val days = c.items.filterIsInstance<Item.Day>()
+        assertEquals(3, days.size)
+        assertEquals(3, days.map { it.key }.toSet().size)
+    }
+
+    @Test fun liveInsertIndexHoistsAboveNewerUserAndPending() {
+        val c = Chat(utc)
+        val u1 = ev("user", kv = arrayOf("text" to "first"))
+        val u1Id = u1.getLong("id")
+        c.add(u1)
+        assertEquals(-1, c.liveInsertIndex(u1Id, hasPending = false))
+        assertEquals(0, c.liveInsertIndex(u1Id, hasPending = true))
+
+        val u2 = ev("user", kv = arrayOf("text" to "second"))
+        val u2Id = u2.getLong("id")
+        c.add(u2)
+        // Reversed list has [User 2, User 1, Day]; split=1 puts live above User 2 and below User 1.
+        assertEquals(1, c.liveInsertIndex(u1Id, hasPending = false))
+
+        // Once User 2 has an answer, late deltas for User 1 no longer hoist past User 2.
+        c.add(ev("assistant", kv = arrayOf("text" to "reply 2", "re" to u2Id)))
+        assertEquals(-1, c.liveInsertIndex(u1Id, hasPending = false))
+    }
+
+    @Test fun missedSinceCountsHoistedRepliesAndIgnoresOlderPrepends() {
+        val c = Chat(utc)
+        val u1 = ev("user", kv = arrayOf("text" to "first"))
+        val u1Id = u1.getLong("id")
+        c.add(u1)
+        val u2 = ev("user", kv = arrayOf("text" to "second"))
+        c.add(u2)
+        val leftMax = maxEventId(c.items.asReversed())
+        assertEquals(u2.getLong("id"), leftMax)
+
+        // A late reply to u1 hoists above u2, so rows[0] stays u2, yet missedSince still counts it.
+        c.add(ev("assistant", kv = arrayOf("text" to "late reply 1", "re" to u1Id)))
+        assertEquals(1, missedSince(c.items.asReversed(), leftMax))
+
+        // Older history prepended with smaller ids must not inflate missed count.
+        val withOlder = listOf(Item.Msg("e0", "user", "old", emptyList(), 0.0)) + c.items
+        assertEquals(1, missedSince(withOlder.asReversed(), leftMax))
+    }
+
     @Test fun headerNamesActiveHarness() {
         assertEquals("on codex", harnessLabel("acp:codex"))
         assertEquals("on agy", harnessLabel("acp:agy"))
@@ -386,6 +472,83 @@ class ChatTest {
         detail.add(ev("system", kv = arrayOf("level" to "warn", "text" to "cache invalidated: 40k -> 0 cached (41k uncached, 30 s gap)")))
         detail.add(ev("system", kv = arrayOf("level" to "error", "text" to "Turn failed: boom")))
         assertEquals(listOf("Turn failed: boom"), detail.items.filterIsInstance<Item.Note>().map { it.text })
+    }
+
+    @Test fun lateReplyHoistsBeforeNextUserMessageWithoutBogusQuote() {
+        val c = Chat(utc)
+        c.add(ev("user", kv = arrayOf("text" to "turn N question")))
+        val u1 = id
+        c.add(ev("tool", kv = arrayOf("name" to "Bash", "tool_id" to "t1", "summary" to "ls")))
+        c.add(ev("user", kv = arrayOf("text" to "how much sniping did it take")))
+        val u2 = id
+        c.add(ev("assistant", kv = arrayOf("text" to "turn N answer", "lane" to "c", "re" to u1)))
+        val a1 = id
+        c.add(ev("tool_result", kv = arrayOf("tool_id" to "t1", "text" to "ok", "error" to false)))
+        c.add(ev("tool", kv = arrayOf("name" to "Bash", "tool_id" to "t2", "summary" to "pwd")))
+        c.add(ev("offer", kv = arrayOf("re" to a1, "lane" to "c")))
+
+        val rows = c.items.filter { it !is Item.Day }
+        assertEquals(5, rows.size)
+        assertEquals("turn N question", (rows[0] as Item.Msg).text)
+        val act1 = rows[1] as Item.Activity
+        assertEquals(false, act1.calls[0].running)
+        val reply = rows[2] as Item.Msg
+        assertEquals("turn N answer", reply.text)
+        assertNull(reply.anchor)
+        assertEquals(true, reply.offer)
+        assertEquals("how much sniping did it take", (rows[3] as Item.Msg).text)
+        assertEquals("t2", (rows[4] as Item.Activity).calls[0].id)
+
+        // Explicit re_pin stays at the tail with its quote chip.
+        c.add(ev("assistant", kv = arrayOf("text" to "turn N+1 answer", "lane" to "c", "re" to u2)))
+        c.add(ev("assistant", kv = arrayOf("text" to "late unpinned after answered", "lane" to "c", "re" to u1)))
+        c.add(ev("assistant", kv = arrayOf("text" to "pinned back", "lane" to "c", "re" to u1, "re_pin" to true)))
+        val tail = c.items.filterIsInstance<Item.Msg>().takeLast(3)
+        assertEquals(listOf("turn N+1 answer", "late unpinned after answered", "pinned back"), tail.map { it.text })
+        assertEquals("e$u1", tail[2].anchor?.goto)
+    }
+
+    @Test fun peerAndChannelHopsRenderAndFold() {
+        val c = Chat(utc)
+        val t = Chat(utc, lane = "t")
+        val peer = ev("peer_message", kv = arrayOf(
+            "lane" to "t", "from_worker" to "wa", "from_name" to "builder",
+            "to_worker" to "wb", "to_name" to "gate", "hop" to 1, "cap" to 6, "rotated" to true,
+            "channel" to "swarm-a", "text" to "ready for review",
+        ))
+        val chan = ev("channel_message", kv = arrayOf(
+            "lane" to "t", "channel" to "swarm-a", "from_worker" to "wa", "from_name" to "builder",
+            "recipients" to org.json.JSONArray(listOf("gate", "scout")), "hop" to 2, "cap" to 20,
+            "text" to "status update",
+        ))
+        t.add(peer)
+        c.fold(peer)
+        t.add(chan)
+        c.fold(chan)
+        val hops = t.items.filterIsInstance<Item.Hop>()
+        assertEquals(2, hops.size)
+        assertEquals("builder", hops[0].from)
+        assertEquals("gate", hops[0].to)
+        assertEquals(false, hops[0].isChannel)
+        assertEquals(true, hops[0].rotated)
+        assertEquals("swarm-a", hops[0].channel)
+        assertEquals("builder", hops[1].from)
+        assertEquals("#swarm-a", hops[1].to)
+        assertEquals(true, hops[1].isChannel)
+        assertEquals(listOf("gate", "scout"), hops[1].recipients)
+        val fold = c.items.filterIsInstance<Item.Fold>().single()
+        assertTrue(fold.text, fold.text.contains("builder → gate"))
+
+        // Worker-local incoming peer/channel user event strips header and renders as Hop.
+        val w = Chat(utc)
+        w.add(ev("user", kv = arrayOf(
+            "from_worker" to "wa", "from_name" to "builder", "channel" to "swarm-a",
+            "peer_hop" to 1, "peer_cap" to 20,
+            "text" to "[from #swarm-a - builder (wa), msg 1/20]\nhello team",
+        )))
+        val whop = w.items.filterIsInstance<Item.Hop>().single()
+        assertEquals("#swarm-a", whop.to)
+        assertEquals("hello team", whop.text)
     }
 
 }

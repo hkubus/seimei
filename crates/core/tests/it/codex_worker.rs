@@ -87,6 +87,7 @@ async fn codex_shikigami() {
         tools: vec!["music".into()],
         mode: None,
         harness: Some("acp:codex".into()),
+        account: None,
         worktree: None,
         quiet: false,
         ephemeral: false,
@@ -98,6 +99,8 @@ async fn codex_shikigami() {
         swarm: None,
         swarm_member: None,
         owner_thread: None,
+        channels: vec![],
+        max_channel_messages: None,
     };
 
     // 1. Its task is its first turn, with the prompt; the thread id goes on the record.

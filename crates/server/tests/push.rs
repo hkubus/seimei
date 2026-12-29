@@ -170,7 +170,7 @@ async fn rules_who_gets_what_when() {
     // Phone A has the app open, B does not.
     let open_a = p.opened(Some(&a), Box::new(|| true));
     settle().await;
-    events.add(json!({"type": "approval", "aid": "a1", "who": "seimei", "action": "command", "target": "run a command",
+    let _ = events.add(json!({"type": "approval", "aid": "a1", "who": "seimei", "action": "command", "target": "run a command",
                       "detail": "claude stop x"}));
     settle().await;
     let out = took(&f);
@@ -180,7 +180,7 @@ async fn rules_who_gets_what_when() {
     assert_eq!((&out[0].1["title"], &out[0].1["body"]), (&json!("meimei wants to run a command"), &json!("claude stop x")));
     assert_eq!((&out[0].1["tag"], &out[0].1["aid"]), (&json!("approval:a1"), &json!("a1")), "one notification per card");
     assert!(out.iter().all(|(_, x)| x.as_object().unwrap().values().all(Value::is_string)), "all values are strings");
-    events.add(json!({"type": "approval", "aid": "a2", "who": "lapdog", "action": "edit",
+    let _ = events.add(json!({"type": "approval", "aid": "a2", "who": "lapdog", "action": "edit",
                       "target": "edit ~/Development/Projects/seimei/web/chat.js", "detail": "a diff"}));
     settle().await;
     let out = took(&f);
@@ -190,7 +190,7 @@ async fn rules_who_gets_what_when() {
     // A title past 40 characters truncates cleanly; the full target leads the body.
     assert_eq!(n["title"], "lapdog wants to edit ~/Development/Proj…");
     assert_eq!(n["body"], "edit ~/Development/Projects/seimei/web/chat.js\na diff");
-    events.add(json!({"type": "approval", "aid": "a3", "who": "seimei", "action": "computer",
+    let _ = events.add(json!({"type": "approval", "aid": "a3", "who": "seimei", "action": "computer",
                       "target": "run a command on desk", "detail": "rm -r build"}));
     settle().await;
     let out = took(&f);
@@ -199,15 +199,15 @@ async fn rules_who_gets_what_when() {
         (&json!("meimei wants to run a command on desk"), &json!("rm -r build")),
         "the title keeps the machine when within 40 characters"
     );
-    events.add(json!({"type": "approval_done", "aid": "a3", "outcome": "denied"}));
+    let _ = events.add(json!({"type": "approval_done", "aid": "a3", "outcome": "denied"}));
     settle().await;
     took(&f);
-    events.add(json!({"type": "approval_done", "aid": "a1", "outcome": "approved"}));
+    let _ = events.add(json!({"type": "approval_done", "aid": "a1", "outcome": "approved"}));
     settle().await;
     let out = took(&f);
     assert_eq!(out.len(), 1);
     assert_eq!((&out[0].1["tag"], &out[0].1["cancel"]), (&json!("approval:a1"), &json!("1")), "a settled card withdraws only its own");
-    events.add(json!({"type": "approval_done", "aid": "a2", "outcome": "denied"}));
+    let _ = events.add(json!({"type": "approval_done", "aid": "a2", "outcome": "denied"}));
     settle().await;
     let out = took(&f);
     assert_eq!(out.len(), 1);
@@ -215,8 +215,8 @@ async fn rules_who_gets_what_when() {
 
     // Finished turns never push on their own.
     p.closed(Some(&a), open_a);
-    events.add(json!({"type": "user", "text": "hi"}));
-    let reply = events.add(json!({"type": "assistant", "text": "done: the build is green"}));
+    let _ = events.add(json!({"type": "user", "text": "hi"}));
+    let reply = events.add(json!({"type": "assistant", "text": "done: the build is green"})).unwrap();
     settle().await;
     assert!(took(&f).is_empty(), "a finished turn pushes nothing");
 
@@ -336,7 +336,7 @@ async fn fcm_signs_its_token_request_and_sends_data_messages() {
 async fn web_push_sends_what_the_phone_can_read() {
     let (f, addr) = fake().await;
     let d = dir("webpush");
-    let wp = WebPush::new(d.join("vapid.pem"), "https://seimei.example");
+    let wp = WebPush::new(d.join("vapid.pem"), "https://seimei.example").allow_loopback();
     let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
     let phone = openssl::ec::EcKey::generate(&group).unwrap();
     let secret = b"0123456789abcdef";
@@ -430,7 +430,7 @@ async fn a_browser_gets_pushes_while_its_page_is_away() {
         events.clone(),
         Some(auth.clone()),
         Fcm::new(d.join("none.json")),
-        WebPush::new(d.join("vapid.pem"), "x"),
+        WebPush::new(d.join("vapid.pem"), "x").allow_loopback(),
         Apns::new(d.join("apns")),
     );
     tokio::spawn(p.clone().run());
@@ -442,11 +442,11 @@ async fn a_browser_gets_pushes_while_its_page_is_away() {
 
     // On screen: nothing. Hidden: it is away and gets the card.
     let open = p.opened(Some(&b), Box::new(|| true));
-    events.add(card("a1"));
+    let _ = events.add(card("a1"));
     settle().await;
     assert!(f.up.lock().unwrap().is_empty(), "the page on screen gets no push");
     p.shows(Some(&b), "hidden");
-    events.add(card("a2"));
+    let _ = events.add(card("a2"));
     settle().await;
     let sent = std::mem::take(&mut *f.up.lock().unwrap());
     assert_eq!(sent.len(), 1, "a hidden page is away");
@@ -455,7 +455,7 @@ async fn a_browser_gets_pushes_while_its_page_is_away() {
 
     // A settled card takes its notification back on phones, never on a browser (it would show an empty one).
     p.closed(Some(&b), open);
-    events.add(json!({"type": "approval_done", "aid": "a2", "decision": "allow"}));
+    let _ = events.add(json!({"type": "approval_done", "aid": "a2", "decision": "allow"}));
     settle().await;
     assert!(f.up.lock().unwrap().is_empty(), "no take-back to a browser");
 
@@ -635,7 +635,7 @@ async fn apns_drops_only_tokens_apple_no_longer_takes() {
     assert!(p.can_send(&json!({"apns": "ef01"})));
     tokio::spawn(p.clone().run());
     settle().await;
-    events
+    let _ = events
         .add(json!({"type": "approval", "aid": "a1", "who": "seimei", "action": "command", "target": "run a command",
                       "detail": "ls"}));
     settle().await;
@@ -643,7 +643,7 @@ async fn apns_drops_only_tokens_apple_no_longer_takes() {
     assert_eq!((path.as_str(), h[0].as_str()), ("/apns/prod/3/device/ef01", "alert"));
     assert_eq!((&body["aid"], &body["aps"]["category"]), (&json!("a1"), &json!("approval")));
     f.apns_answers.lock().unwrap().insert("ef01".into(), (410, "Unregistered"));
-    events.add(json!({"type": "approval_done", "aid": "a1", "outcome": "approved"}));
+    let _ = events.add(json!({"type": "approval_done", "aid": "a1", "outcome": "approved"}));
     settle().await;
     let (_, h, _) = took_apns(&f, &HEADERS);
     assert_eq!(h[..2], ["background", "5"]);
@@ -674,7 +674,7 @@ async fn watch_pings_and_unfocused_desktop_windows_deliver_notifications() {
     let _open = p.opened(Some(&desk), Box::new(|| true));
     assert!(p.is_open(&desk));
     assert_eq!(p.ping("seimei replied", "in chat", "normal", None, true), 0);
-    events.add(json!({"type": "approval", "aid": "a1", "who": "seimei", "action": "command",
+    let _ = events.add(json!({"type": "approval", "aid": "a1", "who": "seimei", "action": "command",
                       "target": "run a command", "detail": "ls"}));
     settle().await;
     assert!(ws_rx.try_recv().is_err(), "focused desktop suppresses chat reply and approval pushes");
@@ -703,7 +703,7 @@ async fn watch_pings_and_unfocused_desktop_windows_deliver_notifications() {
     assert_eq!(p.presence()[0]["open"], json!(false));
     assert!(p.presence()[0]["left"].is_f64(), "unfocus records when the user left");
 
-    events.add(json!({"type": "approval", "aid": "a2", "who": "seimei", "action": "command",
+    let _ = events.add(json!({"type": "approval", "aid": "a2", "who": "seimei", "action": "command",
                       "target": "run a command", "detail": "cargo test"}));
     settle().await;
     let frame: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
@@ -761,7 +761,7 @@ async fn custom_brand_flows_into_push_titles_bundles_and_approvals() {
     assert_eq!(frame["title"], "2 from kuro");
 
     // Approval from internal speaker "seimei" displays the configured brand.
-    events.add(json!({"type": "approval", "aid": "a9", "who": "seimei", "action": "command",
+    let _ = events.add(json!({"type": "approval", "aid": "a9", "who": "seimei", "action": "command",
                       "target": "run a command", "detail": "ls"}));
     settle().await;
     let frame: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
@@ -860,7 +860,7 @@ async fn push_delivers_to_ntfy_with_presence_and_non_blocking_errors() {
     settle().await;
 
     // With no native push device registered and app closed, ntfy receives approvals, questions, pings and counts as 1.
-    events.add(json!({"type": "approval", "aid": "a1", "who": "seimei", "action": "command",
+    let _ = events.add(json!({"type": "approval", "aid": "a1", "who": "seimei", "action": "command",
                       "target": "run a command", "detail": "git status"}));
     settle().await;
     let got = took_ntfy(&f);
@@ -871,12 +871,12 @@ async fn push_delivers_to_ntfy_with_presence_and_non_blocking_errors() {
     assert_eq!(got[0].2, "git status");
 
     // Settled card cancel does NOT send a noisy notification to ntfy.
-    events.add(json!({"type": "approval_done", "aid": "a1", "outcome": "approved"}));
+    let _ = events.add(json!({"type": "approval_done", "aid": "a1", "outcome": "approved"}));
     settle().await;
     assert!(took_ntfy(&f).is_empty(), "cancel take-backs never go to ntfy");
 
     // Question card -> priority 4, question tag.
-    events.add(json!({"type": "approval", "aid": "q1", "who": "seimei", "action": "question",
+    let _ = events.add(json!({"type": "approval", "aid": "q1", "who": "seimei", "action": "question",
                       "detail": "Deploy to staging?"}));
     settle().await;
     let got = took_ntfy(&f);

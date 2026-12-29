@@ -424,7 +424,8 @@ impl Adopter {
         }
         let win = w.release().await?;
         let owner = w.rec().owner_thread.clone();
-        self.pool
+        let _ = self
+            .pool
             .events_for(owner.as_deref())
             .add(json!({"type": "system", "text": format!("You took over {name}.")}));
         let place =

@@ -120,24 +120,39 @@ function tint(project) {
   return tints[h % tints.length];
 }
 
+const RAW_SESSION_NAME = /^(?:(vibe|dsh) [0-9a-f]{6,}|pid \d+)$/i;
+
+function sessionDisplayName(raw, project, kind) {
+  const s = (raw || '').trim();
+  if (!RAW_SESSION_NAME.test(s)) return { name: raw, rawFallback: false };
+  const base = (kind || s.split(' ')[0] || 'session').trim().toLowerCase();
+  const label = base.charAt(0).toUpperCase() + base.slice(1);
+  return { name: project ? `${project} (${label})` : `Untitled ${label}`, rawFallback: true };
+}
+
 export function fromWorker(w) {
   const state = w.state === 'asking' ? 'ask' : ACTIVE.has(w.state) ? 'work' : 'done';
   return {
     kind: 'worker', id: w.id, name: w.name, project: w.project, context: w.context, state, since: w.updated,
     line: state === 'ask' ? (w.question || '') : state === 'work' ? workerLine(w) : (w.summary || stateText(w)),
-    bad: w.state === 'failed', end: w.state, archived: !!w.archived, quiet: !!w.quiet, find: [w.name, w.task, w.summary, w.now && `${w.now.id} ${w.now.title}`],
+    bad: w.state === 'failed', end: w.state, archived: !!w.archived, quiet: !!w.quiet, peers: w.can_message || [],
+    find: [w.name, w.task, w.summary, w.now && `${w.now.id} ${w.now.title}`],
   };
 }
 
 export function fromSession(s) {
   const asking = s.question || s.status === 'waiting';
   const state = asking ? 'ask' : s.status === 'busy' ? 'work' : 'idle';
+  const { name, rawFallback } = sessionDisplayName(s.name, s.project, s.kind);
+  const rawLine = s.question ? (s.ask || '') : asking ? (s.waiting_text || 'Waiting on the server')
+    : state === 'work' ? sessionLine(s.doing) : (s.line || '');
+  const untitled = rawFallback && state === 'idle' && !rawLine;
   return {
-    kind: 'session', id: s.pid, name: s.name, project: s.project, context: s.context, state, since: s.since,
-    line: s.question ? (s.ask || '') : asking ? (s.waiting_text || 'Waiting on the server')
-      : state === 'work' ? sessionLine(s.doing) : (s.line || ''),
-    fresh: state === 'idle' && s.active > (seen[s.session_id] || 0) + 1,
-    archived: !!s.archived, find: [s.name, s.project, s.line],
+    kind: 'session', id: s.pid, name, project: s.project, context: s.context, state, since: s.since,
+    line: untitled ? 'Idle in terminal' : rawLine,
+    fresh: state === 'idle' && !untitled && s.active > (seen[s.session_id] || 0) + 1,
+    untitled,
+    archived: !!s.archived, find: [name, s.name, s.project, rawLine],
   };
 }
 
@@ -858,20 +873,31 @@ async function stopPage() {
 
 async function sendPagePayload(p, { text, files, sent, cid }) {
   await Promise.all(files.map((a) => a.upload).filter(Boolean));
-  const ids = files.filter((a) => a.kind !== 'image' && a.id).map((a) => a.id);
+  const failedUpload = files.some((a) => !a.id);
+  const ids = files.filter((a) => a.id).map((a) => a.id);
   const answering = p.kind === 'session' && p.ask?.answerable;
-  if (!text && !ids.length) {
-    files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
+  if (failedUpload || (!text && !ids.length)) {
     if (sent) unpend(sent);
     if (P === p) {
+      if (!P.input.value && text) P.input.value = text;
+      const kept = [];
+      for (const a of files) {
+        if (a.id) kept.push(a);
+        else if (a.url) URL.revokeObjectURL(a.url);
+      }
+      P.files.unshift(...kept);
+      tray();
+      autosize();
       note("Couldn't upload the attached file");
       composerState();
+    } else {
+      files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
     }
     return;
   }
   let r;
   if (p.kind === 'worker') {
-    r = await postJSON(`api/workers/${encodeURIComponent(p.id)}/send`, { text, files: ids });
+    r = await postJSON(`api/workers/${encodeURIComponent(p.id)}/send`, { text, files: ids, cid });
   } else if (answering) {
     r = await postJSON(`api/sessions/${p.id}/answer`, { tool_id: p.ask.tool_id, text, files: ids });
   } else {
@@ -959,14 +985,15 @@ async function submit(e) {
   tray();
   const answering = P.kind === 'session' && P.ask?.answerable;
   const cid = Math.random().toString(36).slice(2, 10);
-  const sent = !answering ? pend(text || files.map((a) => a.name).join(', '), cid) : null;
+  const sent = !answering ? pend(text || files.map((a) => a.name).join(', '), !text && files.length > 0, cid) : null;
   stick(true);
   await sendPagePayload(P, { text, files, sent, cid });
 }
 
 // A sent message shows dimmed at the end until the transcript has it.
-function pend(text, cid = '') {
+function pend(text, filesOnly = false, cid = null) {
   const node = el('div', 'msg user pending', text);
+  if (filesOnly) node.dataset.files = '1';
   if (cid) node.dataset.cid = cid;
   P.pending.push(node);
   P.thread.append(node);
@@ -1269,12 +1296,15 @@ function add(events, reset = false) {
     }
   }
   if (fresh.some((ev) => /^(assistant|tool|update|system|approval)$/.test(ev.type))) clearPageLive();
-  for (const ev of fresh) {
-    // The sent message arrived: its dimmed copy goes (matched by cid first, then text).
-    if (ev.type === 'user' && P.pending.length) {
+  for (const ev of (reset ? P.raw : fresh)) {
+    // Remove a pending bubble when a matching user echo arrives (by cid, or by exact non-peer text/files), including after a reset catch-up.
+    if (ev.type === 'user' && !ev.from_worker && P.pending.length) {
       let i = ev.cid ? P.pending.findIndex((n) => n.dataset.cid === ev.cid) : -1;
-      if (i < 0) i = P.pending.findIndex((n) => !n.classList.contains('failed') && n.textContent === ev.text);
-      if (i < 0) i = P.pending.findIndex((n) => !n.classList.contains('failed'));
+      if (i < 0) {
+        i = ev.text
+          ? P.pending.findIndex((n) => !n.classList.contains('failed') && n.textContent === ev.text)
+          : (ev.files?.length ? P.pending.findIndex((n) => !n.classList.contains('failed') && n.dataset.files === '1') : -1);
+      }
       if (i >= 0) P.pending.splice(i, 1)[0].remove();
     }
   }
@@ -1394,6 +1424,10 @@ export function sessionEvent(ev) {
 }
 
 export function sheetEvent(ev) {
+  if (openingPage && openingPage.id === ev.worker) {
+    if (ev.ev) openingPage.events.push(ev.ev);
+    return;
+  }
   if (P?.kind !== 'worker' || P.id !== ev.worker) return;
   const id = ev.ev?.id;
   const prev = P.last;
@@ -1504,6 +1538,8 @@ function details() {
   }
   fact('Compacts at', r.context_cap);
   fact('Subagents', r.subagents);
+  fact('Channels', r.channels?.length && r.channels.map((c) => `#${c}`).join(', '), 'mono');
+  fact('Linked peers', r.can_message?.length && `${r.can_message.length} linked`);
   fact('Context', r.context != null && `${r.context}% used`);
   fact(P.kind === 'worker' ? 'Started' : 'Last active', cap(atTime(P.kind === 'worker' ? r.created : r.active).replace(/^at /, 'today at ')));
   // What its run took (crates/core/src/metrics.rs): fetched when the sheet opens, since pricing it takes the server a moment.
@@ -1832,6 +1868,13 @@ function build(kind, id, row) {
   }, { passive: true });
   P.grow = new ResizeObserver(() => stick());
   P.grow.observe(thread);
+  thread.addEventListener('click', (e) => {
+    const peer = e.target.closest('[data-worker]');
+    if (peer?.dataset.worker) {
+      e.preventDefault();
+      openWorker(peer.dataset.worker);
+    }
+  });
   attach.addEventListener('click', () => file.click());
   file.addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
   input.addEventListener('input', () => { autosize(); sendState(); savePageDraft(); });
@@ -1849,6 +1892,7 @@ function build(kind, id, row) {
 }
 
 let openGen = 0;
+let openingPage = null;
 
 export async function openPage(kind, id) {
   const gen = ++openGen;
@@ -1862,12 +1906,18 @@ export async function openPage(kind, id) {
   const kept = kind === 'session' && copy?.shape !== SHAPE ? null : copy;
   const listedNow = () => (kind === 'worker' ? S.workers.find((x) => x.id === id)
     : S.sessions.find((x) => String(x.pid) === String(id)));
+  const prevList = kind === 'worker' ? S.workers : kind === 'thread' ? S.threads : null;
   const live = listedNow();
   if (kept?.events) {
+    openingPage = null;
     build(kind, id, { ...kept.row, ...live });
     P.next = kept.next ?? null;
     add(kept.events);
     shown(reopen);
+  } else if (kind === 'worker' || kind === 'thread') {
+    openingPage = { kind, id, events: [] };
+  } else {
+    openingPage = null;
   }
   const p = P;
   const path = kind === 'worker'
@@ -1876,6 +1926,8 @@ export async function openPage(kind, id) {
   let gone = false;
   let r = await getJSON(path, () => { gone = true; });
   if (gen !== openGen) return;
+  const buffered = openingPage && openingPage.kind === kind && openingPage.id === id ? openingPage.events : [];
+  openingPage = null;
   // A pid given to another session, or a transcript that shrank: load it fresh from the server.
   const sidChanged = r && kind === 'session' && kept?.next != null && kept.row?.session_id && r.session.session_id !== kept.row.session_id;
   const shrunk = r && kind === 'session' && kept?.next != null && typeof r.next === 'number' && r.next < kept.next;
@@ -1892,12 +1944,19 @@ export async function openPage(kind, id) {
     return snack(kept ? 'Offline: this is the last copy' : "Couldn't reach the server");
   }
   // Drawn anew when there was no copy; an existing page resets in place so any draft stays intact.
+  const curList = kind === 'worker' ? S.workers : kind === 'thread' ? S.threads : null;
   const freshLive = listedNow();
   const rec = r.worker;
-  if (!kept) build(kind, id, kind !== 'session' ? { ...freshLive, ...rec } : { ...freshLive, ...r.session, reach: r.reach, via: r.via });
-  else P.row = kind !== 'session' ? { ...P.row, ...freshLive, ...rec } : { ...P.row, ...freshLive, ...r.session, reach: r.reach, via: r.via };
-  if (kind !== 'session') add(r.events, !!r.reset);
-  else {
+  const sseNewer = prevList && curList !== prevList && freshLive;
+  const mergedRow = kind !== 'session'
+    ? (sseNewer ? { ...rec, ...freshLive } : { ...freshLive, ...rec })
+    : { ...freshLive, ...r.session, reach: r.reach, via: r.via };
+  if (!kept) build(kind, id, mergedRow);
+  else P.row = { ...P.row, ...mergedRow };
+  if (kind !== 'session') {
+    add(r.events, !!r.reset);
+    if (buffered.length) add(buffered, false);
+  } else {
     // A poll still on its way read from the old offset.
     pollRun++;
     pollBackoff = 4000;
@@ -1957,9 +2016,15 @@ export async function refreshPage(after = null) {
   if (!P) return;
   const p = P;
   if (!p.id) return;
+  const prevList = S.workers;
   const r = await getJSON(`api/workers/${encodeURIComponent(p.id)}?after=${after ?? p.last}`);
   if (!r || P !== p) return;
-  p.row = { ...p.row, ...S.workers.find((x) => x.id === p.id), ...r.worker };
+  const curList = S.workers;
+  const liveRow = curList.find((x) => x.id === p.id);
+  const rec = r.worker;
+  p.row = curList !== prevList && liveRow
+    ? { ...p.row, ...rec, ...liveRow }
+    : { ...p.row, ...liveRow, ...rec };
   add(r.events, !!r.reset);
   head();
   stick();
@@ -1991,6 +2056,7 @@ export const activePage = () => (P ? { kind: P.kind, id: P.id } : null);
 
 export function closePage(swift = false) {
   openGen++;
+  openingPage = null;
   clearTimeout(pollTimer);
   pollTimer = 0;
   pollRun++;

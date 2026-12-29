@@ -147,7 +147,7 @@ impl Swarms {
 
     fn emit_for(&self, owner: Option<&str>, ev: Value) {
         let log = self.pool().map(|p| p.events_for(owner)).unwrap_or_else(|| self.events.clone());
-        log.add(ev);
+        let _ = log.add(ev);
     }
 
     pub fn create(

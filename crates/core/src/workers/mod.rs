@@ -51,6 +51,8 @@ const PROMPT: &str = "\
 You are `{name}`, a worker summoned by seimei, the user's dispatcher on their {about}.
 Nobody watches your terminal: work on the task on your own until it is done.
 Your final message is shown to the user on their phone as your report: start it with a one-line summary, keep it short.
+Lead with (a) primary metric delta vs baseline (or honest failure/regression), (b) live physics/throughput sanity (`MB/s`, `tracks/s`, stray procs = 0), and (c) anything skipped or lossy.
+Never bury bad news, regressions, or skipped checks under hygiene trivia.
 Before reporting done, run the checks that prove it (tests, build, a command, a screenshot) and list them with their result in the report. If you could not verify, say so in the first line.
 End your report with a 1-line `not exercised:` field listing every runtime path, target or edge case you did not test directly (or `not exercised: none`).
 Verify claims, root causes, prices and papers against primary sources (code, telemetry, binaries, docs), never search snippets or file mtimes; mark anything unchecked as unverified.
@@ -89,6 +91,14 @@ pub const ACTIVE: [&str; 2] = ["running", "asking"];
 pub const DEFAULT_MAX_PEER_TURNS: u32 = 6;
 /// Hard ceiling for `max_peer_turns` so linked workers cannot loop indefinitely.
 pub const HARD_MAX_PEER_TURNS: u32 = 20;
+/// Default cap on total broadcasts per shared channel before escalating to the dispatcher.
+pub const DEFAULT_MAX_CHANNEL_MESSAGES: u32 = 20;
+/// Hard ceiling for `max_channel_messages` so group channels cannot storm indefinitely.
+pub const HARD_MAX_CHANNEL_MESSAGES: u32 = 50;
+/// Default minimum seconds between consecutive broadcasts by the same sender to the same channel.
+const DEFAULT_CHANNEL_COOLDOWN_SECS: f64 = 2.0;
+/// Window in seconds during which an identical broadcast from the same sender to the same channel is dropped.
+const CHANNEL_DEDUPE_SECS: f64 = 60.0;
 
 /// Whether a worker or side thread in `state` can be stopped.
 pub fn stoppable(state: &str) -> bool {
@@ -163,6 +173,9 @@ pub struct Agent {
     pub model: Option<String>,
     /// Selectable model ids for summon and tune on this agent.
     pub models: Vec<String>,
+    /// A helper that names the login account a new process runs as (config key account_command):
+    /// run as `<cmd> env --account <auto|name> --json`, it answers the env to inject and the vars to drop.
+    pub account_command: Option<String>,
 }
 
 /// The [agents] table: each entry with a command.
@@ -179,9 +192,19 @@ pub fn agents_from(cfg: Option<&toml::Table>) -> BTreeMap<String, Agent> {
         let protocol = a.get("protocol").and_then(|p| p.as_str()).unwrap_or("acp").to_string();
         let model = a.get("model").and_then(|m| m.as_str()).filter(|m| !m.is_empty()).map(String::from);
         let models = strs(a.get("models"));
+        let account_command =
+            a.get("account_command").and_then(|c| c.as_str()).filter(|c| !c.is_empty()).map(expand);
         out.insert(
             name.clone(),
-            Agent { command: expand(command), args: strs(a.get("args")), env, protocol, model, models },
+            Agent {
+                command: expand(command),
+                args: strs(a.get("args")),
+                env,
+                protocol,
+                model,
+                models,
+                account_command,
+            },
         );
     }
     out
@@ -286,6 +309,8 @@ enum Cmd {
         effort: Option<String>,
         model: Option<String>,
         quiet: Option<bool>,
+        channels: Option<Vec<String>>,
+        max_channel_messages: Option<u32>,
         by: String,
         done: oneshot::Sender<Result<Vec<String>, String>>,
     },
@@ -370,6 +395,15 @@ pub struct Record {
     /// Peer-to-peer hops sent by this worker, keyed by linked peer worker ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_turns: BTreeMap<String, u32>,
+    /// Shared group channels this shikigami belongs to (normalized slugs without leading '#').
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<String>,
+    /// Optional cap on total broadcasts per shared channel (default 20, hard cap 50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_channel_messages: Option<u32>,
+    /// Broadcast messages sent by this worker, keyed by normalized channel name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub channel_turns: BTreeMap<String, u32>,
     /// Number of context compactions observed on this worker.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub compactions: u64,
@@ -378,6 +412,10 @@ pub struct Record {
     pub last_context: Option<i64>,
     /// "acp:<agent>"; None for the default harness.
     pub harness: Option<String>,
+    /// The login account pick for an agent with account_command: "auto" or a name; None leaves it to the helper's default.
+    /// Once a session connected, the account it resolved to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     /// The plugin groups summon granted.
     pub tools: Vec<String>,
     pub tunes: Vec<Tune>,
@@ -455,11 +493,16 @@ pub struct Worker {
     /// Its own tool calls (not its subagents'): every style::EVERY of them hears the user's style again.
     calls: AtomicU64,
     /// Set when `message_peer` succeeds in the running turn so turn-end suppresses the normal dispatcher wakeup.
-    peer_handed_off: AtomicBool,
+    /// Monotonic generation incremented on each incoming `Session::send`; pairs with `handoff_gen`.
+    send_gen: AtomicU64,
+    /// Set to `send_gen` when this turn handed off via `message_peer`; suppresses `worker/done` only if no newer send arrived.
+    handoff_gen: AtomicU64,
     /// Set when a retroactive peer link adds `message_peer` so the next idle turn reconnects for a fresh `tools/list`.
     tools_stale: AtomicBool,
     /// Serializes worktree removal against concurrent follow-up sends.
     worktree_lock: tokio::sync::RwLock<()>,
+    /// Serializes a worker event's append and its flash, so clients see rising ids.
+    flash_lock: Mutex<()>,
 }
 
 impl Worker {
@@ -474,10 +517,30 @@ impl Worker {
             asked,
             cards: Mutex::new(BTreeMap::new()),
             calls,
-            peer_handed_off: AtomicBool::new(false),
+            send_gen: AtomicU64::new(1),
+            handoff_gen: AtomicU64::new(0),
             tools_stale: AtomicBool::new(false),
             worktree_lock: tokio::sync::RwLock::new(()),
+            flash_lock: Mutex::new(()),
         })
+    }
+
+    fn mark_handed_off(&self, turn_gen: u64) {
+        if self.send_gen.load(Ordering::SeqCst) == turn_gen {
+            self.handoff_gen.store(turn_gen, Ordering::SeqCst);
+        }
+    }
+
+    fn is_handed_off(&self) -> bool {
+        self.handoff_gen.load(Ordering::SeqCst) == self.send_gen.load(Ordering::SeqCst)
+    }
+
+    fn take_handed_off(&self) -> bool {
+        self.handoff_gen.swap(0, Ordering::SeqCst) == self.send_gen.load(Ordering::SeqCst)
+    }
+
+    fn clear_handed_off(&self) {
+        self.handoff_gen.store(0, Ordering::SeqCst);
     }
 
     fn pool(&self) -> Arc<Pool> {
@@ -571,14 +634,14 @@ impl Worker {
     }
 
     pub(crate) fn add(&self, ev: Value) {
-        self.add_event(ev);
-    }
-
-    /// Appends an event to this worker log and notifies live subscribers.
-    pub fn add_event(&self, ev: Value) -> crate::events::Event {
-        let ev = self.log.add(ev);
-        self.pool().events.flash(json!({"type": "w", "worker": self.id, "ev": &*ev}));
-        ev
+        // Add and flash under one lock: two producers racing here would flash a higher id before a lower one.
+        // A client that drops late lower ids would miss the event until a refresh.
+        let _guard = self.flash_lock.lock().unwrap();
+        // A failed append publishes nothing: no flash of an event the log does not have.
+        match self.log.add(ev) {
+            Ok(ev) => self.pool().events.flash(json!({"type": "w", "worker": self.id, "ev": &*ev})),
+            Err(e) => eprintln!("seimei: worker {} log: {e}", self.name()),
+        }
     }
 
     /// The latest step, for the Agents page; the next listing write carries it to disk.
@@ -677,6 +740,38 @@ impl Worker {
                 "Linked peers (mcp__shikigami__message_peer): {}. Use message_peer to hand off directly without \
                  waking seimei; end your turn after handing off. End your turn without calling it to report to seimei.\n",
                 peers.join(", ")
+            );
+        }
+        if !r.channels.is_empty() {
+            let all_recs: Vec<Record> = pool.all().into_iter().map(|w| w.rec()).collect();
+            let ch_desc: Vec<String> = r
+                .channels
+                .iter()
+                .map(|ch| {
+                    let members: Vec<String> = all_recs
+                        .iter()
+                        .filter(|o| {
+                            o.id != self.id
+                                && !pool.archive.worker(o)
+                                && o.state != "released"
+                                && o.channels.contains(ch)
+                        })
+                        .map(|o| format!("{} ({})", o.name, o.id))
+                        .collect();
+                    let cap = channel_cap(all_recs.iter().filter(|o| !pool.archive.worker(o) && o.state != "released"), ch);
+                    if members.is_empty() {
+                        format!("#{ch} (max {cap} msgs)")
+                    } else {
+                        format!("#{ch} [members: {}; max {cap} msgs]", members.join(", "))
+                    }
+                })
+                .collect();
+            text += &format!(
+                "Group channels (mcp__shikigami__broadcast_channel or mcp__shikigami__message_peer): {}. Broadcast \
+                 to everyone else in a channel with broadcast_channel (or message_peer worker=\"#<channel>\"), or \
+                 message any member directly with message_peer; end your turn after handing off so seimei stays quiet \
+                 until final completion, ask, error or hitting a cap.\n",
+                ch_desc.join(", ")
             );
         }
         let groups = self.granted();
@@ -786,6 +881,7 @@ impl Worker {
             session: r.session_id,
             fresh: !r.started,
             agent,
+            account: r.account.clone(),
             acp: pool.acp.clone(),
             mcp_servers,
             mcp_stdio_servers,
@@ -816,7 +912,7 @@ impl Worker {
     }
 
     /// send, with more fields for its user event in the log.
-    async fn send_with(
+    pub async fn send_with(
         self: &Arc<Self>,
         text: &str,
         shown: Option<&str>,
@@ -834,6 +930,20 @@ impl Worker {
         images: Vec<(String, String)>,
         extra: Map<String, Value>,
     ) -> Result<(), String> {
+        let wt = self.worktree_lock.read().await;
+        self.send_locked(text, shown, files, images, extra, &wt).await
+    }
+
+    /// Sends while the caller already holds `self.worktree_lock.read()`.
+    async fn send_locked(
+        self: &Arc<Self>,
+        text: &str,
+        shown: Option<&str>,
+        files: Vec<Value>,
+        images: Vec<(String, String)>,
+        extra: Map<String, Value>,
+        _wt: &tokio::sync::RwLockReadGuard<'_, ()>,
+    ) -> Result<(), String> {
         if self.state() == "released" {
             return Err(format!(
                 "{} is now your own session. Message it there, or tap Hand off to return it.",
@@ -843,7 +953,6 @@ impl Worker {
         if self.open_on_server().await {
             return Err(format!("{} is open on the server; message it there, or close that window first", self.name()));
         }
-        let _wt = self.worktree_lock.read().await;
         self.log.set_cache(crate::events::CACHE);
         let (done, rx) = oneshot::channel();
         self.cmd(Cmd::Send { text: text.into(), shown: shown.map(String::from), files, images, extra, done });
@@ -1011,10 +1120,21 @@ impl Worker {
         effort: Option<&str>,
         model: Option<&str>,
         quiet: Option<bool>,
+        channels: Option<Vec<String>>,
+        max_channel_messages: Option<u32>,
         by: &str,
     ) -> Result<Vec<String>, String> {
         if self.state() == "released" {
             return Err(format!("{} is now your own session.", self.name()));
+        }
+        let channels = match channels {
+            Some(raw) => Some(normalize_channels(&raw)?),
+            None => None,
+        };
+        if let Some(cap) = max_channel_messages
+            && !(1..=HARD_MAX_CHANNEL_MESSAGES).contains(&cap)
+        {
+            return Err(format!("max_channel_messages must be between 1 and {HARD_MAX_CHANNEL_MESSAGES}"));
         }
         if effort.is_some() || model.is_some() {
             if let Some(agent_name) = self.agent() {
@@ -1047,7 +1167,7 @@ impl Worker {
         }
         let (done, rx) = oneshot::channel();
         let (effort, model) = (effort.map(String::from), model.map(String::from));
-        self.cmd(Cmd::Tune { effort, model, quiet, by: by.into(), done });
+        self.cmd(Cmd::Tune { effort, model, quiet, channels, max_channel_messages, by: by.into(), done });
         rx.await.unwrap_or_else(|_| Err("its session ended".into()))
     }
 
@@ -1102,10 +1222,13 @@ impl Worker {
         harness::after_tool_context(&nudge)
     }
 
-    /// Its own tools, supporting async `message_peer` without starving the blocking thread pool.
+    /// Its own tools, supporting async peer and channel messaging without starving the blocking thread pool.
     async fn call_async(self: &Arc<Self>, name: &str, a: &Value) -> Value {
         if name == "message_peer" {
             return self.message_peer(a).await;
+        }
+        if name == "broadcast_channel" {
+            return self.broadcast_channel(a).await;
         }
         if name == "swarm_post" {
             return self.swarm_post(a).await;
@@ -1156,29 +1279,61 @@ impl Worker {
         }
     }
 
-    /// Resolves a linked peer target by id or name, enforcing allowlist, archive state, and link symmetry.
-    fn find_peer(&self, key: &str) -> Result<Arc<Worker>, String> {
+    /// Resolves a linked or same-channel peer target by id or name, enforcing allowlist, archive state, and symmetry.
+    fn find_peer(&self, key: &str) -> Result<(Arc<Worker>, Option<String>), String> {
         let key = key.trim();
         if key.is_empty() {
             return Err("message_peer needs a peer worker id or name.".into());
         }
         let pool = self.pool();
-        let allowed = self.rec().can_message;
-        if allowed.is_empty() {
+        let my_rec = self.rec();
+        if my_rec.can_message.is_empty() && my_rec.channels.is_empty() {
             return Err(format!("not allowed to message {key} (no linked peers in can_message allowlist)."));
         }
-        let target = if allowed.iter().any(|id| id == key) {
-            pool.get(key)
+        let mut candidates: Vec<Arc<Worker>> = vec![];
+        for id in &my_rec.can_message {
+            if let Some(w) = pool.get(id)
+                && !candidates.iter().any(|x| x.id == w.id)
+            {
+                candidates.push(w);
+            }
+        }
+        if !my_rec.channels.is_empty() {
+            for w in pool.all() {
+                if w.id == self.id || candidates.iter().any(|x| x.id == w.id) {
+                    continue;
+                }
+                let wr = w.rec();
+                if !pool.archive.worker(&wr) && wr.state != "released" && shared_channel(&my_rec, &wr).is_some() {
+                    candidates.push(w);
+                }
+            }
+        }
+        let target = if let Some(exact) = candidates.iter().find(|w| w.id == key) {
+            Some(exact.clone())
         } else {
-            let mut named: Vec<Arc<Worker>> =
-                allowed.iter().filter_map(|id| pool.get(id)).filter(|w| w.name() == key).collect();
+            let mut named: Vec<Arc<Worker>> = candidates.into_iter().filter(|w| w.name() == key).collect();
             named.sort_by(|a, b| a.rec().created.total_cmp(&b.rec().created));
             named.pop()
         };
         let Some(target) = target else {
             return match pool.find(key) {
                 Some(w) if w.id == self.id => Err("cannot message yourself with message_peer.".into()),
-                Some(_) => Err(format!("not allowed to message {key} (not in can_message allowlist).")),
+                Some(w) => {
+                    let wr = w.rec();
+                    if shared_channel(&my_rec, &wr).is_some() {
+                        if pool.archive.worker(&wr) {
+                            return Err(format!("{} is archived and cannot receive peer messages.", wr.name));
+                        }
+                        if wr.state == "released" {
+                            return Err(format!(
+                                "{} is released to the user and cannot receive peer messages.",
+                                wr.name
+                            ));
+                        }
+                    }
+                    Err(format!("not allowed to message {key} (not in can_message allowlist or shared channel)."))
+                }
                 None => Err(format!("no linked peer shikigami \"{key}\".")),
             };
         };
@@ -1192,10 +1347,13 @@ impl Worker {
         if target_rec.state == "released" {
             return Err(format!("{} is released to the user and cannot receive peer messages.", target_rec.name));
         }
-        if !target_rec.can_message.iter().any(|id| id == &self.id) {
+        let sym = my_rec.can_message.iter().any(|id| id == &target.id)
+            && target_rec.can_message.iter().any(|id| id == &self.id);
+        let shared = shared_channel(&my_rec, &target_rec);
+        if !sym && shared.is_none() {
             return Err(format!("not allowed to message {} (link is not symmetric).", target_rec.name));
         }
-        Ok(target)
+        Ok((target, if sym { None } else { shared }))
     }
 
     /// The swarm this worker belongs to, with its registry; Err says why it has none.
@@ -1339,76 +1497,48 @@ impl Worker {
 
     async fn message_peer(self: &Arc<Self>, a: &Value) -> Value {
         let text = crate::tools::text;
-        let target_key = as_text(&a["worker"]).trim().to_string();
+        let target_key = {
+            let w = as_text(&a["worker"]).trim().to_string();
+            if w.is_empty() { as_text(&a["target"]).trim().to_string() } else { w }
+        };
         let msg_text = as_text(&a["text"]).trim().to_string();
         if msg_text.is_empty() {
             return text("message_peer needs non-empty text.", true);
         }
         let rotate = a["rotate"].as_bool().unwrap_or(false);
-        let target = match self.find_peer(&target_key) {
+        if target_key.starts_with('#') {
+            if rotate {
+                return text("rotate=true is only supported for a single peer, not a #channel broadcast.", true);
+            }
+            return self.broadcast_channel_inner(&target_key, &msg_text).await;
+        }
+        let (target, via_channel) = match self.find_peer(&target_key) {
             Ok(t) => t,
             Err(e) => return text(&e, true),
         };
         let pool = self.pool();
         let sender_name = self.name();
         let (target_name_before, target_id_before) = (target.name(), target.id.clone());
-        // Reserve the pair hop under peer_lock so concurrent calls cannot bypass max_peer_turns.
-        let (hop, cap) = {
-            let _guard = pool.peer_lock.lock().unwrap();
-            let a_rec = self.rec();
-            let b_rec = target.rec();
-            if pool.archive.worker(&b_rec) {
-                return text(&format!("{target_name_before} is archived and cannot receive peer messages."), true);
-            }
-            if !a_rec.can_message.iter().any(|id| id == &target_id_before)
-                || !b_rec.can_message.iter().any(|id| id == &self.id)
-            {
-                return text(&format!("not allowed to message {target_name_before} (link is not symmetric)."), true);
-            }
-            let cap = peer_cap(&a_rec, &b_rec);
-            let sent_ab = a_rec.peer_turns.get(&target_id_before).copied().unwrap_or(0);
-            let sent_ba = b_rec.peer_turns.get(&self.id).copied().unwrap_or(0);
-            let used = sent_ab.saturating_add(sent_ba);
-            if used >= cap {
-                let notice = format!(
-                    "hit max_peer_turns ({used}/{cap}) messaging {target_name_before} ({target_id_before}) - escalating to seimei"
-                );
-                self.add(json!({"type": "system", "level": "warn", "text": notice}));
-                let owner = self.rec().owner_thread.clone();
-                pool.events_for(owner.as_deref())
-                    .add(json!({"type": "system", "level": "warn", "text": format!("{sender_name} {notice}")}));
-                let wake_line = format!("shikigami {sender_name} ({}) {notice}", self.id);
-                // Always wake the owning dispatcher on circuit-breaker escalation, even for quiet workers.
-                pool.notify_for(
-                    owner.as_deref(),
-                    &wake_line,
-                    true,
-                    Some(&format!("peer_cap:{}:{}", self.id, target_id_before)),
-                );
-                return text(
-                    &format!(
-                        "Peer turn limit reached ({used}/{cap} with {target_name_before}); escalated to seimei. End your turn now."
-                    ),
-                    true,
-                );
-            }
-            self.edit(|r| {
-                let count = r.peer_turns.entry(target_id_before.clone()).or_insert(0);
-                *count = count.saturating_add(1);
-            });
-            (used + 1, cap)
-        };
-        let header = format!(
-            "[peer {sender_name} ({}), hop {hop}/{cap} - reply with mcp__shikigami__message_peer or end your turn to report to seimei]",
-            self.id
-        );
-        let body = format!("{header}\n\n{msg_text}");
+        let turn_gen = self.send_gen.load(Ordering::SeqCst);
         let delivered = if rotate {
-            // Peer rotate replaces an ended/asking peer 1-for-1; bypass MAX_RUNNING since workers cannot pass confirmed=true.
-            pool.rotate(&target, body, None, usize::MAX, true)
-                .await
-                .map(|fresh| (fresh.name(), fresh.id.clone()))
+            // Peer rotate reserves the hop under target.worktree_lock.write() + peer_lock so concurrent rotates cannot leak hops.
+            match pool.rotate_from_peer(&target, self, &msg_text).await {
+                Ok((fresh, hop, cap)) => Ok((fresh.name(), fresh.id.clone(), hop, cap)),
+                Err(PeerRotateErr::Escalated(msg)) => return text(&msg, true),
+                Err(PeerRotateErr::Failed(e)) => Err(e),
+            }
         } else {
+            // Hold target.worktree_lock.read() across archive/symmetry checks and send so rotate cannot archive target mid-flight.
+            let target_wt = target.worktree_lock.read().await;
+            let (hop, cap) = match self.reserve_peer_hop(&pool, &target) {
+                Ok(v) => v,
+                Err(msg) => return text(&msg, true),
+            };
+            let header = format!(
+                "[peer {sender_name} ({}), hop {hop}/{cap} - reply with mcp__shikigami__message_peer or end your turn to report to seimei]",
+                self.id
+            );
+            let body = format!("{header}\n\n{msg_text}");
             let asked = target.state() == "asking";
             let shown = format!("[from peer {sender_name} ({}), hop {hop}/{cap}]\n{msg_text}", self.id);
             let mut extra = Map::new();
@@ -1416,10 +1546,13 @@ impl Worker {
             extra.insert("from_name".into(), json!(sender_name));
             extra.insert("peer_hop".into(), json!(hop));
             extra.insert("peer_cap".into(), json!(cap));
-            target.send_with(&body, Some(&shown), vec![], extra).await.map(|()| {
+            if let Some(ch) = &via_channel {
+                extra.insert("channel".into(), json!(ch));
+            }
+            let res = target.send_locked(&body, Some(&shown), vec![], vec![], extra, &target_wt).await.map(|()| {
                 if asked {
                     let owner = target.rec().owner_thread.clone();
-                    pool.events_for(owner.as_deref()).add(json!({
+                    let _ = pool.events_for(owner.as_deref()).add(json!({
                         "type": "worker",
                         "event": "settled",
                         "worker": target.id,
@@ -1427,25 +1560,39 @@ impl Worker {
                         "by": sender_name,
                     }));
                 }
-                (target.name(), target.id.clone())
-            })
+                (target.name(), target.id.clone(), hop, cap)
+            });
+            drop(target_wt);
+            if res.is_err() {
+                {
+                    let _guard = pool.peer_lock.lock().unwrap();
+                    self.edit(|r| dec_peer_turn(&mut r.peer_turns, &target_id_before));
+                }
+                pool.changed_workers();
+            }
+            res
         };
         match delivered {
-            Ok((target_name, target_id)) => {
-                self.peer_handed_off.store(true, Ordering::SeqCst);
+            Ok((target_name, target_id, hop, cap)) => {
+                self.mark_handed_off(turn_gen);
                 let suffix = if rotate { " (rotated)" } else { "" };
-                self.add(json!({
-                    "type": "system",
-                    "text": format!("Sent peer message to {target_name} ({target_id}), hop {hop}/{cap}{suffix}"),
-                }));
+                let mut ev = json!({
+                    "type": "peer_message",
+                    "from_worker": self.id,
+                    "from_name": sender_name,
+                    "to_worker": target_id,
+                    "to_name": target_name,
+                    "hop": hop,
+                    "cap": cap,
+                    "rotated": rotate,
+                    "text": chars(&msg_text, 4000),
+                });
+                if let Some(ch) = &via_channel {
+                    ev["channel"] = json!(ch);
+                }
+                self.add(ev.clone());
                 let owner = self.rec().owner_thread.clone();
-                pool.events_for(owner.as_deref()).add(json!({
-                    "type": "system",
-                    "text": format!(
-                        "peer {sender_name} -> {target_name}{suffix} (hop {hop}/{cap}): {}",
-                        first_line(&msg_text, 120)
-                    ),
-                }));
+                let _ = pool.events_for(owner.as_deref()).add(ev);
                 // Passive note only: intermediate peer hops must not wake the dispatcher.
                 pool.tell(
                     &self.id,
@@ -1461,15 +1608,234 @@ impl Worker {
                     false,
                 )
             }
-            Err(e) => {
-                {
-                    let _guard = pool.peer_lock.lock().unwrap();
-                    self.edit(|r| dec_peer_turn(&mut r.peer_turns, &target_id_before));
+            Err(e) => text(&format!("Could not message peer {target_name_before}: {e}"), true),
+        }
+    }
+
+    async fn broadcast_channel(self: &Arc<Self>, a: &Value) -> Value {
+        let ch = as_text(&a["channel"]).trim().to_string();
+        let msg = as_text(&a["text"]).trim().to_string();
+        self.broadcast_channel_inner(&ch, &msg).await
+    }
+
+    async fn broadcast_channel_inner(self: &Arc<Self>, raw_channel: &str, msg_text: &str) -> Value {
+        let text = crate::tools::text;
+        let turn_gen = self.send_gen.load(Ordering::SeqCst);
+        if msg_text.is_empty() {
+            return text("broadcast_channel needs non-empty text.", true);
+        }
+        let channel = match normalize_channel(raw_channel) {
+            Ok(c) => c,
+            Err(e) => return text(&e, true),
+        };
+        let pool = self.pool();
+        let sender_name = self.name();
+        let (msg_num, cap, recipients, prev_last) = {
+            let mut state = pool.peer_lock.lock().unwrap();
+            let my_rec = self.rec();
+            if !my_rec.channels.contains(&channel) {
+                return text(&format!("not a member of channel #{channel}."), true);
+            }
+            let all = pool.all();
+            let all_recs: Vec<(Arc<Worker>, Record)> = all.into_iter().map(|w| {
+                let r = w.rec();
+                (w, r)
+            }).collect();
+            let recipients: Vec<Arc<Worker>> = all_recs
+                .iter()
+                .filter(|(w, r)| {
+                    w.id != self.id
+                        && !pool.archive.worker(r)
+                        && r.state != "released"
+                        && r.channels.contains(&channel)
+                })
+                .map(|(w, _)| w.clone())
+                .collect();
+            if recipients.is_empty() {
+                return text(&format!("no other active workers in channel #{channel}."), true);
+            }
+            let at = now();
+            let last_key = (channel.clone(), self.id.clone());
+            if let Some((last_at, last_text)) = state.channel_last.get(&last_key) {
+                let dt = at - *last_at;
+                if last_text == msg_text && dt < CHANNEL_DEDUPE_SECS {
+                    return text(
+                        &format!("Duplicate broadcast to #{channel} suppressed (already sent recently)."),
+                        true,
+                    );
                 }
-                pool.changed_workers();
-                text(&format!("Could not message peer {target_name_before}: {e}"), true)
+                if state.channel_cooldown_secs > 0.0 && dt < state.channel_cooldown_secs {
+                    return text(
+                        &format!(
+                            "Cooldown active on #{channel}; wait briefly before broadcasting again."
+                        ),
+                        true,
+                    );
+                }
+            }
+            let active_recs = all_recs
+                .iter()
+                .map(|(_, r)| r)
+                .filter(|r| !pool.archive.worker(r) && r.state != "released");
+            let cap = channel_cap(active_recs, &channel);
+            let used: u32 = all_recs
+                .iter()
+                .map(|(_, r)| r.channel_turns.get(&channel).copied().unwrap_or(0))
+                .fold(0u32, u32::saturating_add);
+            if used >= cap {
+                let notice = format!(
+                    "hit max_channel_messages ({used}/{cap}) in #{channel} - escalating to seimei"
+                );
+                self.add(json!({"type": "system", "level": "warn", "text": notice}));
+                let owner = self.rec().owner_thread.clone();
+                let _ = pool.events_for(owner.as_deref()).add(json!({"type": "system", "level": "warn", "text": format!("{sender_name} {notice}")}));
+                let wake_line = format!("shikigami {sender_name} ({}) {notice}", self.id);
+                // Always wake the dispatcher on circuit-breaker escalation, even for quiet workers.
+                pool.notify_for(owner.as_deref(), &wake_line, true, Some(&format!("channel_cap:{channel}")));
+                return text(
+                    &format!(
+                        "Channel #{channel} message limit reached ({used}/{cap}); escalated to seimei. End your turn now."
+                    ),
+                    true,
+                );
+            }
+            self.edit(|r| {
+                let count = r.channel_turns.entry(channel.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+            });
+            let prev = state.channel_last.insert(last_key, (at, msg_text.to_string()));
+            (used + 1, cap, recipients, prev)
+        };
+
+        let header = format!(
+            "[channel #{channel} from {sender_name} ({}), msg {msg_num}/{cap} - reply with mcp__shikigami__broadcast_channel or mcp__shikigami__message_peer, or end your turn to report to seimei]",
+            self.id
+        );
+        let body = format!("{header}\n\n{msg_text}");
+        let shown = format!("[from #{channel} - {sender_name} ({}), msg {msg_num}/{cap}]\n{msg_text}", self.id);
+        let mut delivered: Vec<(String, String)> = vec![];
+        let mut failed: Vec<(String, String)> = vec![];
+        for target in recipients {
+            let asked = target.state() == "asking";
+            let mut extra = Map::new();
+            extra.insert("from_worker".into(), json!(self.id));
+            extra.insert("from_name".into(), json!(sender_name));
+            extra.insert("channel".into(), json!(channel));
+            extra.insert("peer_hop".into(), json!(msg_num));
+            extra.insert("peer_cap".into(), json!(cap));
+            match target.send_with(&body, Some(&shown), vec![], extra).await {
+                Ok(()) => {
+                    if asked {
+                        let owner = target.rec().owner_thread.clone();
+                        let _ = pool.events_for(owner.as_deref()).add(json!({
+                            "type": "worker",
+                            "event": "settled",
+                            "worker": target.id,
+                            "name": target.name(),
+                            "by": sender_name,
+                        }));
+                    }
+                    delivered.push((target.id.clone(), target.name()));
+                }
+                Err(e) => failed.push((target.name(), e)),
             }
         }
+        if delivered.is_empty() {
+            {
+                let mut state = pool.peer_lock.lock().unwrap();
+                self.edit(|r| dec_peer_turn(&mut r.channel_turns, &channel));
+                let key = (channel.clone(), self.id.clone());
+                match prev_last {
+                    Some(prev) => {
+                        state.channel_last.insert(key, prev);
+                    }
+                    None => {
+                        state.channel_last.remove(&key);
+                    }
+                }
+            }
+            pool.changed_workers();
+            let errs: Vec<String> = failed.into_iter().map(|(n, e)| format!("{n}: {e}")).collect();
+            return text(&format!("Could not broadcast to #{channel}: {}", errs.join("; ")), true);
+        }
+        self.mark_handed_off(turn_gen);
+        let recipient_names: Vec<String> = delivered.iter().map(|(_, n)| n.clone()).collect();
+        let recipient_ids: Vec<String> = delivered.iter().map(|(id, _)| id.clone()).collect();
+        let ev = json!({
+            "type": "channel_message",
+            "channel": channel,
+            "from_worker": self.id,
+            "from_name": sender_name,
+            "recipients": recipient_names,
+            "recipient_ids": recipient_ids,
+            "hop": msg_num,
+            "cap": cap,
+            "text": chars(msg_text, 4000),
+        });
+        self.add(ev.clone());
+        let owner = self.rec().owner_thread.clone();
+        let _ = pool.events_for(owner.as_deref()).add(ev);
+        // Passive note only: intermediate channel broadcasts must not wake the dispatcher.
+        pool.tell(
+            &self.id,
+            &format!("broadcast to #{channel} ({}), msg {msg_num}/{cap}", recipient_names.join(", ")),
+            false,
+            Some(&format!("channel:{channel}:{}", self.id)),
+        );
+        pool.changed_workers();
+        let fail_note = if failed.is_empty() {
+            String::new()
+        } else {
+            let errs: Vec<String> = failed.into_iter().map(|(n, e)| format!("{n}: {e}")).collect();
+            format!(" Failed: {}.", errs.join("; "))
+        };
+        text(
+            &format!(
+                "Broadcast to #{channel} ({}), msg {msg_num}/{cap}.{fail_note} End your turn now without extra report text if waiting for replies.",
+                recipient_names.join(", ")
+            ),
+            false,
+        )
+    }
+
+    /// Validates archive status, symmetric peer link (or shared channel), and max_peer_turns under peer_lock, reserving one hop on success.
+    fn reserve_peer_hop(&self, pool: &Pool, target: &Worker) -> Result<(u32, u32), String> {
+        let sender_name = self.name();
+        let target_name = target.name();
+        let target_id = target.id.clone();
+        let _guard = pool.peer_lock.lock().unwrap();
+        let a_rec = self.rec();
+        let b_rec = target.rec();
+        if pool.archive.worker(&b_rec) {
+            return Err(format!("{target_name} is archived and cannot receive peer messages."));
+        }
+        let sym = a_rec.can_message.iter().any(|id| id == &target_id)
+            && b_rec.can_message.iter().any(|id| id == &self.id);
+        if !sym && shared_channel(&a_rec, &b_rec).is_none() {
+            return Err(format!("not allowed to message {target_name} (link is not symmetric)."));
+        }
+        let cap = peer_cap(&a_rec, &b_rec);
+        let sent_ab = a_rec.peer_turns.get(&target_id).copied().unwrap_or(0);
+        let sent_ba = b_rec.peer_turns.get(&self.id).copied().unwrap_or(0);
+        let used = sent_ab.saturating_add(sent_ba);
+        if used >= cap {
+            let notice =
+                format!("hit max_peer_turns ({used}/{cap}) messaging {target_name} ({target_id}) - escalating to seimei");
+            self.add(json!({"type": "system", "level": "warn", "text": notice}));
+            let owner = self.rec().owner_thread.clone();
+            let _ = pool.events_for(owner.as_deref()).add(json!({"type": "system", "level": "warn", "text": format!("{sender_name} {notice}")}));
+            let wake_line = format!("shikigami {sender_name} ({}) {notice}", self.id);
+            // Always wake the dispatcher on circuit-breaker escalation, even for quiet workers.
+            pool.notify_for(owner.as_deref(), &wake_line, true, Some(&format!("peer_cap:{}:{}", self.id, target_id)));
+            return Err(format!(
+                "Peer turn limit reached ({used}/{cap} with {target_name}); escalated to seimei. End your turn now."
+            ));
+        }
+        self.edit(|r| {
+            let count = r.peer_turns.entry(target_id).or_insert(0);
+            *count = count.saturating_add(1);
+        });
+        Ok((used + 1, cap))
     }
 
     /// Its own tools: ask, board, show_image, send_file, show_artifact, after_reboot.
@@ -1920,8 +2286,8 @@ impl Session {
                 self.stop().await;
                 let _ = done.send(());
             }
-            Cmd::Tune { effort, model, quiet, by, done } => {
-                let _ = done.send(self.tune(effort, model, quiet, &by).await);
+            Cmd::Tune { effort, model, quiet, channels, max_channel_messages, by, done } => {
+                let _ = done.send(self.tune(effort, model, quiet, channels, max_channel_messages, &by).await);
             }
             Cmd::SetMode { mode, done } => {
                 let _ = done.send(self.set_mode(&mode).await);
@@ -2032,8 +2398,9 @@ impl Session {
             self.close().await;
         }
         self.write_prompt_with(&styled, &images).await?;
-        // Always clear peer_handed_off on every incoming message so a mid-turn reply cannot suppress the final report.
-        self.w.peer_handed_off.store(false, Ordering::SeqCst);
+        // Advance send_gen on every incoming message so an in-flight message_peer from the prior turn cannot suppress this report.
+        self.w.send_gen.fetch_add(1, Ordering::SeqCst);
+        self.w.clear_handed_off();
         self.stopping = false;
         self.stop_due = None;
         self.grace = None;
@@ -2060,6 +2427,13 @@ impl Session {
         let h = crate::harness::connect(self.w.spec()?).await?;
         self.w.tools_stale.store(false, Ordering::SeqCst);
         let r = self.w.rec();
+        // The account a pool helper picked stays on the record, so a reconnect resumes on the same login instead of picking a different one.
+        if let Some(account) = h.account()
+            && r.account.as_deref() != Some(account.as_str())
+        {
+            self.w.edit(|r| r.account = Some(account));
+            self.pool.changed();
+        }
         // Its plugins run under this process: their session token is good only from there.
         self.pool.plugins.root(&r.name, Some(&self.w.id), h.pid());
         let sid = h.session_id();
@@ -2123,9 +2497,13 @@ impl Session {
         effort: Option<String>,
         model: Option<String>,
         quiet: Option<bool>,
+        channels: Option<Vec<String>>,
+        max_channel_messages: Option<u32>,
         by: &str,
     ) -> Result<Vec<String>, String> {
         let r = self.w.rec();
+        let had_peers_before = !r.can_message.is_empty() || !r.channels.is_empty();
+        let had_channels_before = !r.channels.is_empty();
         let mut changed = vec![];
         if let Some(m) = model.filter(|m| r.model != *m) {
             if let Some(h) = self.session.as_mut() {
@@ -2145,7 +2523,31 @@ impl Session {
             changed.push(if q { "wakeups muted".into() } else { "wakeups unmuted".into() });
             self.w.edit(|r| r.quiet = q);
         }
+        if let Some(chs) = channels.filter(|c| r.channels != *c) {
+            if chs.is_empty() {
+                changed.push("channels cleared".into());
+            } else {
+                let labels: Vec<String> = chs.iter().map(|c| format!("#{c}")).collect();
+                changed.push(format!("channels {}", labels.join(", ")));
+            }
+            self.w.edit(|r| r.channels = chs);
+        }
+        if let Some(cap) = max_channel_messages.filter(|c| r.max_channel_messages != Some(*c)) {
+            changed.push(format!("max_channel_messages {cap}"));
+            self.w.edit(|r| r.max_channel_messages = Some(cap));
+        }
         if !changed.is_empty() {
+            let after = self.w.rec();
+            let has_peers_now = !after.can_message.is_empty() || !after.channels.is_empty();
+            let has_channels_now = !after.channels.is_empty();
+            if had_peers_before != has_peers_now || had_channels_before != has_channels_now {
+                self.w.tools_stale.store(true, Ordering::SeqCst);
+                if !self.turn && !ACTIVE.contains(&self.w.state().as_str()) && self.shells.is_empty() {
+                    self.pool.warm_remove(&self.w.id);
+                    self.idle = None;
+                    self.close().await;
+                }
+            }
             let what = changed.join(", ");
             self.w.add(json!({"type": "system", "text": format!("{}, by {}", capitalize(&what), if by == "the user" { "you" } else { by })}));
             self.w.edit(|r| r.tunes.push(Tune { t: now(), by: by.into(), what }));
@@ -2427,7 +2829,9 @@ impl Session {
             }
             self.record_context(&cap).await;
             let mut started_followup = false;
-            while let Some(d) = self.deferred_sends.pop_front() {
+            // Drain into a local queue first so a reconnect inside self.send() does not abort subsequent deferred sends.
+            let mut queued = std::mem::take(&mut self.deferred_sends);
+            while let Some(d) = queued.pop_front() {
                 let res = self.send(&d.text, d.shown, d.files, d.images, d.extra).await;
                 if res.is_ok() {
                     started_followup = true;
@@ -2458,7 +2862,7 @@ impl Session {
             .unwrap_or_else(|| harness::KIND.into());
         let said = end.result.as_deref().unwrap_or("").trim().to_string();
         if end.continuing {
-            self.w.peer_handed_off.store(false, Ordering::SeqCst);
+            self.w.clear_handed_off();
             self.last_text.clear();
             self.message.clear();
             self.turn_text = false;
@@ -2473,21 +2877,21 @@ impl Session {
         }
         let text = if said.is_empty() { self.last_text.trim().to_string() } else { said };
         let state = self.w.state();
-        let handed_off = self.w.peer_handed_off.load(Ordering::SeqCst);
+        let handed_off = self.w.is_handed_off();
         if (state == "asking" && !stopped) || (trivial && matches!(state.as_str(), "done" | "failed" | "stopped")) {
-            self.w.peer_handed_off.store(false, Ordering::SeqCst);
+            self.w.clear_handed_off();
         } else if stopped {
-            self.w.peer_handed_off.store(false, Ordering::SeqCst);
+            self.w.clear_handed_off();
             self.stopped();
         } else if !self.tasks.is_empty() && end.error.is_none() {
-            // Background subagents report back with a new turn; keep peer_handed_off until the turn finalizes.
+            // Background subagents report back with a new turn; keep handoff_gen until the turn finalizes.
             let n = self.tasks.len();
             let doing = format!("Waiting for {n} subagent{}", if n > 1 { "s" } else { "" });
             self.w.set("running", |r| r.doing = json!({"text": doing}));
             self.turn = false;
             return;
         } else if !self.shells.is_empty() && end.error.is_none() {
-            // Its background commands still run: keep peer_handed_off until the turn finalizes.
+            // Its background commands still run: keep handoff_gen until the turn finalizes.
             let n = self.shells.len();
             let doing = format!("Waiting for {n} background command{}", if n > 1 { "s" } else { "" });
             self.w.set("running", |r| r.doing = json!({"text": doing}));
@@ -2495,18 +2899,18 @@ impl Session {
             self.turn = false;
             return;
         } else if let Some(reason) = end.error {
-            self.w.peer_handed_off.store(false, Ordering::SeqCst);
+            self.w.clear_handed_off();
             if end.result.is_none() {
                 let why = crate::harness::acp::stop_reason(&reason)
                     .map(String::from)
                     .unwrap_or_else(|| format!("Failed: {reason}"));
-                self.w.set("failed", |r| r.summary = first_line(&why, 160));
-                let report = if text.is_empty() { why } else { format!("{why} It said: {text}") } + &unsent;
+                let report = if text.is_empty() { why.clone() } else { format!("{why} It said: {text}") } + &unsent;
                 self.pool.report(&self.w, "failed", &report);
+                self.w.set("failed", |r| r.summary = first_line(&why, 160));
             } else {
                 let said = crate::util::turn_error(if text.is_empty() { &reason } else { &text }, Some(&agent_cmd));
+                self.pool.report(&self.w, "failed", &(said.clone() + &unsent));
                 self.w.set("failed", |r| r.summary = first_line(&said, 160));
-                self.pool.report(&self.w, "failed", &(said + &unsent));
             }
         } else if trivial && state == "running" && !handed_off {
             // Nothing said: most likely a replayed notification ahead of the user's message, so no report yet.
@@ -2514,7 +2918,7 @@ impl Session {
             self.turn = false;
             return;
         } else {
-            let handed_off = self.w.peer_handed_off.swap(false, Ordering::SeqCst);
+            let handed_off = self.w.take_handed_off();
             self.done(&text, handed_off);
         }
         self.record_context(&r.context_cap).await;
@@ -2577,7 +2981,7 @@ impl Session {
         }
         if self.w.state() == "running" && self.tasks.is_empty() {
             let text = self.last_text.trim().to_string();
-            let handed_off = self.w.peer_handed_off.swap(false, Ordering::SeqCst);
+            let handed_off = self.w.take_handed_off();
             self.done(&text, handed_off);
             self.go_idle();
         }
@@ -2586,24 +2990,24 @@ impl Session {
     /// Stopped: its record and its report.
     fn stopped(&self) {
         let summary = if self.timed_out { "Stopped (time budget reached)." } else { "Stopped." };
+        self.pool.report(&self.w, "stopped", "");
         self.w.set("stopped", |r| {
             r.summary = summary.into();
             r.question = None;
         });
-        self.pool.report(&self.w, "stopped", "");
     }
 
     /// Done: what it said last is its summary, result and report (suppressed into a passive note on peer handoff).
     fn done(&self, text: &str, handed_off: bool) {
-        self.w.set("done", |r| {
-            r.summary = first_line(text, 160);
-            r.result = chars(text, 4000);
-        });
         if handed_off {
             self.pool.report_peer_handoff(&self.w, text);
         } else {
             self.pool.report(&self.w, "done", text);
         }
+        self.w.set("done", |r| {
+            r.summary = first_line(text, 160);
+            r.result = chars(text, 4000);
+        });
     }
 
     fn go_idle(&mut self) {
@@ -2731,7 +3135,12 @@ impl Handler for Side {
                 let error = json!({"code": -32601, "message": format!("Server '{server}' not found")});
                 return Some(json!({"jsonrpc": "2.0", "id": id, "error": error}));
             }
-            let spec = crate::tools::shikigami_spec(!w.rec().can_message.is_empty(), w.rec().swarm.is_some());
+            let r = w.rec();
+            let spec = crate::tools::shikigami_spec(
+                !r.can_message.is_empty() || !r.channels.is_empty(),
+                !r.channels.is_empty(),
+                r.swarm.is_some(),
+            );
             crate::tools::serve(&spec, message, |name, args| {
                 let w = w.clone();
                 async move { w.call_async(&name, &args).await }
@@ -2739,6 +3148,12 @@ impl Handler for Side {
             .await
         })
     }
+}
+
+/// Error returned by `Pool::rotate_from_peer`, distinguishing circuit-breaker escalation from launch failure.
+enum PeerRotateErr {
+    Escalated(String),
+    Failed(String),
 }
 
 /// What summon gets: every pick, made for this task.
@@ -2757,6 +3172,8 @@ pub struct Summon {
     pub mode: Option<String>,
     /// The default harness (None) or acp:<agent>, an agent from config [agents].
     pub harness: Option<String>,
+    /// The login account pick for an agent with account_command: "auto" or a name.
+    pub account: Option<String>,
     /// A branch: it works in a git worktree of its own on it, made from cwd's checkout.
     pub worktree: Option<String>,
     /// When true, its events do not wake the dispatcher.
@@ -2780,6 +3197,30 @@ pub struct Summon {
     pub swarm_member: Option<crate::swarm::SwarmMember>,
     /// Owning project thread id; None when summoned from Main.
     pub owner_thread: Option<String>,
+    /// Optional shared group channels this worker joins on summon.
+    pub channels: Vec<String>,
+    /// Optional cap on total broadcasts per shared channel (default 20, hard cap 50).
+    pub max_channel_messages: Option<u32>,
+}
+
+struct PeerState {
+    /// Per `(channel, sender_id)` last broadcast timestamp and text for cooldown and dedupe.
+    channel_last: BTreeMap<(String, String), (f64, String)>,
+    /// Minimum seconds between broadcasts by the same sender to the same channel.
+    channel_cooldown_secs: f64,
+}
+
+impl Default for PeerState {
+    fn default() -> Self {
+        Self { channel_last: BTreeMap::new(), channel_cooldown_secs: DEFAULT_CHANNEL_COOLDOWN_SECS }
+    }
+}
+
+struct InheritedComms {
+    prev_id: String,
+    can_message: Vec<String>,
+    peer_turns: BTreeMap<String, u32>,
+    channel_turns: BTreeMap<String, u32>,
 }
 
 /// Lines for the dispatcher not sent yet: (key, line, urgent, repeats), oldest first.
@@ -2945,8 +3386,8 @@ pub struct Pool {
     hidden: Mutex<HashSet<String>>,
     /// Warm LRU pool of finished Antigravity worker ids kept connected for up to `WARM_IDLE_DISCONNECT`.
     warm_idle: Mutex<WarmPool>,
-    /// Serializes peer hop checks and counter updates across concurrent `message_peer` calls.
-    peer_lock: Mutex<()>,
+    /// Serializes peer/channel hop checks, cooldown/dedupe state, and counter updates across concurrent calls.
+    peer_lock: Mutex<PeerState>,
     /// The pool's cost ledger, set by the wiring once both exist; a swarm's roll-up reads it.
     pub cost: OnceLock<Arc<Cost>>,
     /// The swarms these workers may belong to; set by the wiring once both exist.
@@ -2997,7 +3438,7 @@ impl Pool {
                 flushing: AtomicBool::new(false),
                 hidden: Mutex::new(HashSet::new()),
                 warm_idle: Mutex::new(WarmPool::default()),
-                peer_lock: Mutex::new(()),
+                peer_lock: Mutex::new(PeerState::default()),
                 cost: OnceLock::new(),
                 swarms: OnceLock::new(),
                 saving: Mutex::new(()),
@@ -3018,7 +3459,12 @@ impl Pool {
         let me = Arc::downgrade(&pool);
         let _ = pool.plugins.own_spec.set(Box::new(move |id| {
             let w = me.upgrade()?.get(id)?;
-            Some(crate::tools::shikigami_spec(!w.rec().can_message.is_empty(), w.rec().swarm.is_some()))
+            let r = w.rec();
+            Some(crate::tools::shikigami_spec(
+                !r.can_message.is_empty() || !r.channels.is_empty(),
+                !r.channels.is_empty(),
+                r.swarm.is_some(),
+            ))
         }));
         let me = Arc::downgrade(&pool);
         let _ = pool.plugins.share.set(Box::new(move |pid, tool, args| match me.upgrade() {
@@ -3244,6 +3690,13 @@ impl Pool {
         }
         if !r.peer_turns.is_empty() {
             out["peer_turns"] = json!(r.peer_turns);
+        }
+        if !r.channels.is_empty() {
+            out["channels"] = json!(r.channels);
+            out["max_channel_messages"] = json!(r.max_channel_messages.unwrap_or(DEFAULT_MAX_CHANNEL_MESSAGES));
+        }
+        if !r.channel_turns.is_empty() {
+            out["channel_turns"] = json!(r.channel_turns);
         }
         if let Some(sid) = r.swarm.as_deref()
             && let Some(swarms) = self.swarms.get()
@@ -3568,7 +4021,7 @@ impl Pool {
         }
         if crate::swarm::all_ended(&s, self) && swarms.mark_settled(&sid, Some(now())) {
             let owner = s.owner_thread.as_deref();
-            self.events_for(owner).add(json!({"type": "swarm", "event": "done", "swarm": s.id, "title": s.title}));
+            let _ = self.events_for(owner).add(json!({"type": "swarm", "event": "done", "swarm": s.id, "title": s.title}));
             self.notify_for(
                 owner,
                 &format!("Swarm \"{}\" ({}) has finished: every member has ended. Review the board and close it.", s.title, s.id),
@@ -3642,7 +4095,7 @@ impl Pool {
         }
         let name = rec.name;
         let ev = json!({"type": "worker", "worker": w.id, "name": name, "event": event, "text": chars(text, 4000)});
-        self.events_for(rec.owner_thread.as_deref()).add(ev);
+        let _ = self.events_for(rec.owner_thread.as_deref()).add(ev);
         let line = match event {
             "done" => format_end_wakeup("finished", text, w.log.path()),
             "failed" => format_end_wakeup("failed", text, w.log.path()),
@@ -3714,18 +4167,94 @@ impl Pool {
         check_state(&prev.state())?;
         check_archived()?;
         let _wt_lock = prev.worktree_lock.write().await;
+        self.rotate_locked(prev, task, tid.as_deref(), max_running, confirmed, "seimei", &_wt_lock).await
+    }
+
+    /// Rotates `prev` on behalf of `sender` (`message_peer(..., rotate=true)`), reserving the hop under `prev.worktree_lock`.
+    async fn rotate_from_peer(
+        &self,
+        prev: &Arc<Worker>,
+        sender: &Worker,
+        msg_text: &str,
+    ) -> Result<(Arc<Worker>, u32, u32), PeerRotateErr> {
+        let check_state = |st: &str| {
+            if st == "running" || st == "starting" {
+                Err(format!(
+                    "{} is still {st}; wait for its turn to end (or stop it) before rotating",
+                    prev.name()
+                ))
+            } else if st == "released" {
+                Err(format!("{} is your own session; hand it back before rotating", prev.name()))
+            } else {
+                Ok(())
+            }
+        };
+        check_state(&prev.state()).map_err(PeerRotateErr::Failed)?;
+        let wt_lock = prev.worktree_lock.write().await;
+        check_state(&prev.state()).map_err(PeerRotateErr::Failed)?;
+        let (hop, cap) = sender.reserve_peer_hop(self, prev).map_err(PeerRotateErr::Escalated)?;
+        let sender_name = sender.name();
+        let header = format!(
+            "[peer {sender_name} ({}), hop {hop}/{cap} - reply with mcp__shikigami__message_peer or end your turn to report to seimei]",
+            sender.id
+        );
+        let body = format!("{header}\n\n{msg_text}");
+        // Peer rotate replaces an ended/asking peer 1-for-1; bypass MAX_RUNNING since workers cannot pass confirmed=true.
+        match self.rotate_locked(prev, body, None, usize::MAX, true, &sender_name, &wt_lock).await {
+            Ok(fresh) => Ok((fresh, hop, cap)),
+            Err(e) => {
+                {
+                    let _guard = self.peer_lock.lock().unwrap();
+                    sender.edit(|r| dec_peer_turn(&mut r.peer_turns, &prev.id));
+                }
+                self.changed_workers();
+                Err(PeerRotateErr::Failed(e))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rotate_locked(
+        &self,
+        prev: &Arc<Worker>,
+        task: String,
+        tid: Option<&str>,
+        max_running: usize,
+        confirmed: bool,
+        settled_by: &str,
+        _wt_lock: &tokio::sync::RwLockWriteGuard<'_, ()>,
+    ) -> Result<Arc<Worker>, String> {
+        let check_state = |st: &str| {
+            if st == "running" || st == "starting" {
+                Err(format!(
+                    "{} is still {st}; wait for its turn to end (or stop it) before rotating",
+                    prev.name()
+                ))
+            } else if st == "released" {
+                Err(format!("{} is your own session; hand it back before rotating", prev.name()))
+            } else {
+                Ok(())
+            }
+        };
+        let check_archived = || {
+            if self.archive.worker(&prev.rec()) {
+                Err(format!("{} is archived", prev.name()))
+            } else {
+                Ok(())
+            }
+        };
         let state = prev.state();
         check_state(&state)?;
         check_archived()?;
         if state == "asking" {
             prev.stop().await;
             let owner = prev.rec().owner_thread.clone();
-            self.events_for(owner.as_deref()).add(json!({
+            let _ = self.events_for(owner.as_deref()).add(json!({
                 "type": "worker",
                 "event": "settled",
                 "worker": prev.id,
                 "name": prev.name(),
-                "by": "seimei",
+                "by": settled_by,
             }));
         }
         let running = self.running();
@@ -3736,7 +4265,10 @@ impl Pool {
             ));
         }
         prev.close().await;
-        let rec = prev.rec();
+        let rec = {
+            let _guard = self.peer_lock.lock().unwrap();
+            prev.rec()
+        };
         let active_wt = rec.worktree.clone().filter(|t| !t.removed);
         let link = tid
             .map(|t| t.trim().to_string())
@@ -3755,6 +4287,7 @@ impl Pool {
             tools: rec.tools.clone(),
             mode: rec.mode.clone(),
             harness: rec.harness.clone(),
+            account: rec.account.clone(),
             worktree: None,
             quiet: rec.quiet,
             ephemeral: rec.ephemeral && link.is_none(),
@@ -3766,21 +4299,54 @@ impl Pool {
             swarm: rec.swarm.clone(),
             swarm_member: None,
             owner_thread: rec.owner_thread.clone(),
+            channels: rec.channels.clone(),
+            max_channel_messages: rec.max_channel_messages,
         };
-        let inherited_peers = (!rec.can_message.is_empty() || !rec.peer_turns.is_empty())
-            .then(|| (prev.id.clone(), rec.can_message.clone(), rec.peer_turns.clone()));
-        let fresh = self.summon_inner(s, active_wt.clone(), inherited_peers).await?;
+        let inherited = (!rec.can_message.is_empty()
+            || !rec.peer_turns.is_empty()
+            || !rec.channel_turns.is_empty())
+        .then(|| InheritedComms {
+            prev_id: prev.id.clone(),
+            can_message: rec.can_message.clone(),
+            peer_turns: rec.peer_turns.clone(),
+            channel_turns: rec.channel_turns.clone(),
+        });
+        let fresh = self.summon_inner(s, active_wt.clone(), inherited).await?;
         let cleared_peers = {
             let _guard = self.peer_lock.lock().unwrap();
-            let had_peers = !prev.rec().can_message.is_empty() || !prev.rec().peer_turns.is_empty();
-            if had_peers {
+            let prev_rec = prev.rec();
+            let had_comms = !prev_rec.can_message.is_empty()
+                || !prev_rec.peer_turns.is_empty()
+                || !prev_rec.channels.is_empty()
+                || !prev_rec.channel_turns.is_empty();
+            // Rewire any peer linked to `prev` while `summon_inner` was running so no asymmetric link remains.
+            for peer_id in &prev_rec.can_message {
+                if peer_id == &fresh.id {
+                    continue;
+                }
+                if let Some(peer) = self.get(peer_id) {
+                    peer.edit(|r| {
+                        rewire_peer_list(&mut r.can_message, &prev.id, &fresh.id);
+                        rewire_peer_turns(&mut r.peer_turns, &prev.id, &fresh.id);
+                    });
+                }
+                fresh.edit(|r| {
+                    if !r.can_message.contains(peer_id) {
+                        r.can_message.push(peer_id.clone());
+                    }
+                });
+            }
+            if had_comms {
                 prev.edit(|r| {
                     r.can_message.clear();
                     r.peer_turns.clear();
+                    r.channels.clear();
+                    r.channel_turns.clear();
                 });
             }
-            had_peers
+            had_comms
         };
+        let transferred_wt = active_wt.is_some();
         if let Some(wt) = active_wt {
             // Transfer worktree ownership to `fresh` so `remove_worktree(prev)` can never delete an active checkout.
             prev.edit(|r| {
@@ -3788,7 +4354,7 @@ impl Pool {
                 r.cwd = wt.repo;
             });
         }
-        if cleared_peers {
+        if cleared_peers || transferred_wt {
             self.changed_workers();
         }
         let _ = self.set_archived(prev, true);
@@ -3799,7 +4365,7 @@ impl Pool {
         &self,
         s: Summon,
         existing_wt: Option<Worktree>,
-        inherited_peers: Option<(String, Vec<String>, BTreeMap<String, u32>)>,
+        inherited_comms: Option<InheritedComms>,
     ) -> Result<Arc<Worker>, String> {
         let name = slug(&s.name);
         if let Some(m) = s.mode.as_deref().filter(|m| !crate::permissions::within(m, &self.mode)) {
@@ -3912,8 +4478,14 @@ impl Pool {
             Some(n) if (1..=HARD_MAX_PEER_TURNS).contains(&n) => Some(n),
             Some(_) => return Err(format!("max_peer_turns must be between 1 and {HARD_MAX_PEER_TURNS}")),
         };
-        let (replacing_peer_id, peer_ids, peer_turns) = match inherited_peers {
-            Some((prev_id, peers, turns)) => (Some(prev_id), peers, turns),
+        let channels = normalize_channels(&s.channels)?;
+        let max_channel_messages = match s.max_channel_messages {
+            None => None,
+            Some(n) if (1..=HARD_MAX_CHANNEL_MESSAGES).contains(&n) => Some(n),
+            Some(_) => return Err(format!("max_channel_messages must be between 1 and {HARD_MAX_CHANNEL_MESSAGES}")),
+        };
+        let (replacing_peer_id, peer_ids, peer_turns, channel_turns) = match inherited_comms {
+            Some(c) => (Some(c.prev_id), c.can_message, c.peer_turns, c.channel_turns),
             None => {
                 let mut ids: Vec<String> = vec![];
                 for key in &s.can_message {
@@ -3935,7 +4507,7 @@ impl Pool {
                         ids.push(peer.id.clone());
                     }
                 }
-                (None, ids, BTreeMap::new())
+                (None, ids, BTreeMap::new(), BTreeMap::new())
             }
         };
         let id = hex(&random_bytes(4));
@@ -3979,7 +4551,11 @@ impl Pool {
             can_message: peer_ids.clone(),
             max_peer_turns,
             peer_turns,
+            channels,
+            max_channel_messages,
+            channel_turns,
             harness: harness.map(String::from),
+            account: s.account.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(String::from),
             tools,
             worktree: tree.clone(),
             swarm: s.swarm.clone(),
@@ -4054,16 +4630,22 @@ impl Pool {
             let _guard = self.peer_lock.lock().unwrap();
             for peer_id in &peer_ids {
                 if let Some(peer) = self.get(peer_id) {
-                    peer.edit(|r| match replacing_peer_id.as_deref() {
-                        Some(old_id) => {
-                            rewire_peer_list(&mut r.can_message, &w.id, old_id);
-                            rewire_peer_turns(&mut r.peer_turns, &w.id, old_id);
+                    let now_empty = peer.edit(|r| {
+                        match replacing_peer_id.as_deref() {
+                            Some(old_id) => {
+                                rewire_peer_list(&mut r.can_message, &w.id, old_id);
+                                rewire_peer_turns(&mut r.peer_turns, &w.id, old_id);
+                            }
+                            None => {
+                                r.can_message.retain(|id| id != &w.id);
+                                r.peer_turns.remove(&w.id);
+                            }
                         }
-                        None => {
-                            r.can_message.retain(|id| id != &w.id);
-                            r.peer_turns.remove(&w.id);
-                        }
+                        r.can_message.is_empty()
                     });
+                    if now_empty && replacing_peer_id.is_none() {
+                        peer.tools_stale.store(false, Ordering::SeqCst);
+                    }
                 }
             }
             if clear_new {
@@ -4076,13 +4658,6 @@ impl Pool {
         if touched_peers {
             self.changed_workers();
         }
-        // Evict idle sessions on retroactively linked peers so their next turn re-fetches tools/list with message_peer.
-        for peer in &newly_linked_peers {
-            self.warm_remove(&peer.id);
-            if !ACTIVE.contains(&peer.state().as_str()) {
-                peer.evict_idle().await;
-            }
-        }
         if !s.ephemeral
             && let Err(e) = self.file(&w, &board_title, s.project.as_deref(), s.link.as_deref())
         {
@@ -4094,24 +4669,43 @@ impl Pool {
             }
             return undo(e).await;
         }
+        // Evict idle sessions on retroactively linked peers after filing succeeds so their next turn fetches message_peer.
+        for peer in &newly_linked_peers {
+            self.warm_remove(&peer.id);
+            if !ACTIVE.contains(&peer.state().as_str()) {
+                peer.evict_idle().await;
+            }
+        }
         self.summoned(&w, &task_prompt);
         if let Err(e) = w.send(&task_prompt, None, vec![]).await {
             rollback_peers(true);
             if touched_peers {
                 self.changed_workers();
             }
+            // Remove a newly created worktree when initial launch fails so retries on the same branch are not blocked.
+            if created_new_wt
+                && let Some(wt) = &tree
+            {
+                w.close().await;
+                let _ = worktree::remove(wt, true).await;
+            }
             // Its card is in the chat already: it shows as failed, not as starting for good.
             // A swarm member gets no chat card; the swarm tool's add reports the failure to the coordinator.
             self.plugins.forget(&w.name(), Some(&w.id));
             w.set("failed", |r| {
                 r.summary = first_line(&e, 160);
-                if !created_new_wt {
+                if created_new_wt
+                    && let Some(wt) = &tree
+                {
+                    r.worktree = Some(Worktree { removed: true, ..wt.clone() });
+                    r.cwd = wt.repo.clone();
+                } else if !created_new_wt {
                     r.worktree = None;
                 }
             });
             if w.rec().swarm.is_none() {
                 let owner = w.rec().owner_thread.clone();
-                self.events_for(owner.as_deref()).add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
+                let _ = self.events_for(owner.as_deref()).add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
                     "text": chars(&e, 4000)}));
             }
             return Err(e);
@@ -4125,7 +4719,7 @@ impl Pool {
         if r.swarm.is_some() {
             return;
         }
-        self.events_for(r.owner_thread.as_deref()).add(json!({"type": "worker", "worker": w.id, "name": r.name, "event": "summoned", "text": text,
+        let _ = self.events_for(r.owner_thread.as_deref()).add(json!({"type": "worker", "worker": w.id, "name": r.name, "event": "summoned", "text": text,
             "cwd": r.cwd, "model": r.model, "effort": r.effort, "context_cap": r.context_cap,
             "subagents": r.subagents}));
     }
@@ -4372,7 +4966,7 @@ impl Pool {
         }
         if !names.is_empty() {
             let names = names.join(", ");
-            self.events.add(json!({"type": "system", "text": format!("Resumed after the restart: {names}")}));
+            let _ = self.events.add(json!({"type": "system", "text": format!("Resumed after the restart: {names}")}));
             self.notify(
                 &format!("seimei restarted; resumed shikigami {names} (told to check their state first)"),
                 false,
@@ -4479,6 +5073,56 @@ pub fn peer_cap(a: &Record, b: &Record) -> u32 {
         (None, None) => DEFAULT_MAX_PEER_TURNS,
     }
     .clamp(1, HARD_MAX_PEER_TURNS)
+}
+
+/// Normalizes a shared channel name (strips optional leading '#', lowercases, validates `[a-z0-9][a-z0-9_-]{0,47}`).
+pub fn normalize_channel(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().strip_prefix('#').unwrap_or(raw.trim()).trim();
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return Err("channel name must be 1-48 chars of a-z, 0-9, '-' or '_'.".into());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let mut chars = lowered.chars();
+    let valid_start = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if !valid_start || !valid_rest {
+        return Err(format!(
+            "invalid channel name \"{trimmed}\" (use 1-48 ASCII chars: a-z, 0-9, '-' or '_', starting with letter/digit)."
+        ));
+    }
+    Ok(lowered)
+}
+
+/// Normalizes and deduplicates a list of shared channel names, preserving order.
+pub fn normalize_channels(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = vec![];
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ch = normalize_channel(trimmed)?;
+        if !out.contains(&ch) {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+/// First shared channel name between two workers, if any.
+fn shared_channel(a: &Record, b: &Record) -> Option<String> {
+    a.channels.iter().find(|c| b.channels.contains(c)).cloned()
+}
+
+/// Effective message cap for a shared channel: minimum explicit cap among active members, defaulting to 20 and capped at 50.
+pub fn channel_cap<'a>(members: impl IntoIterator<Item = &'a Record>, channel: &str) -> u32 {
+    members
+        .into_iter()
+        .filter(|r| r.channels.iter().any(|c| c == channel))
+        .filter_map(|r| r.max_channel_messages)
+        .min()
+        .unwrap_or(DEFAULT_MAX_CHANNEL_MESSAGES)
+        .clamp(1, HARD_MAX_CHANNEL_MESSAGES)
 }
 
 /// A card opened (Some) or settled (None) among a worker's open ones: what its record shows now, when that changed. The newest open card is shown.
@@ -4673,7 +5317,7 @@ mod tests {
         assert_eq!(logged, vec!["done", "failed", "asking"]);
 
         // Toggling quiet off on a running worker restores wakeups even when effort and model are omitted.
-        let changed = w.tune(None, None, Some(false), "seimei").await.unwrap();
+        let changed = w.tune(None, None, Some(false), None, None, "seimei").await.unwrap();
         assert_eq!(changed, vec!["wakeups unmuted".to_string()]);
         assert!(!w.rec().quiet);
         assert_eq!(pool.info(&w.rec())["quiet"], false);
@@ -4684,7 +5328,7 @@ mod tests {
 
         // Toggling quiet on a finished worker works and survives a pool reload.
         w.set("done", |_| {});
-        let changed = w.tune(None, None, Some(true), "the user").await.unwrap();
+        let changed = w.tune(None, None, Some(true), None, None, "the user").await.unwrap();
         assert_eq!(changed, vec!["wakeups muted".to_string()]);
         assert!(w.rec().quiet);
         let (reloaded, _) = make_pool();
@@ -5217,7 +5861,7 @@ mod tests {
         let tripped = wa.call_async("message_peer", &json!({"worker": "gate", "text": "round 3"})).await;
         assert_eq!(tripped["isError"], true);
         assert!(tripped["content"][0]["text"].as_str().unwrap().contains("limit reached (2/2"), "{tripped}");
-        assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
+        assert!(!wa.is_handed_off());
         let outs = flushed(pool.batches.lock().unwrap().entry(None).or_default());
         assert!(
             outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("max_peer_turns"))),
@@ -5267,6 +5911,7 @@ mod tests {
                 tools: vec![],
                 mode: None,
                 harness: None,
+                account: None,
                 worktree: None,
                 quiet: false,
                 ephemeral: true,
@@ -5278,6 +5923,8 @@ mod tests {
                 swarm: None,
                 swarm_member: None,
                 owner_thread: None,
+                channels: vec![],
+                max_channel_messages: None,
             })
             .await
             .err()
@@ -5300,9 +5947,10 @@ mod tests {
         let outs = flushed(pool.batches.lock().unwrap().entry(None).or_default());
         assert!(outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("finished: all done"))), "{outs:?}");
 
-        // Silent peer handoff bypasses TRIVIAL_GRACE and clears peer_handed_off only on finalization.
+        // Silent peer handoff bypasses TRIVIAL_GRACE and clears handoff_gen only on finalization.
         wa.set("running", |_| {});
-        wa.peer_handed_off.store(true, Ordering::SeqCst);
+        let g = wa.send_gen.load(Ordering::SeqCst);
+        wa.mark_handed_off(g);
         let mut sess = Session::new(wa.clone());
         sess.turn = true;
         sess.turn_text = false;
@@ -5310,25 +5958,481 @@ mod tests {
         sess.finish(TurnEnd { result: Some("".into()), error: None, continuing: false, dropped: 0 }).await;
         assert_eq!(wa.state(), "done");
         assert!(sess.grace.is_none(), "silent handoff must bypass TRIVIAL_GRACE");
-        assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
+        assert!(!wa.is_handed_off());
         let outs = flushed(pool.batches.lock().unwrap().entry(None).or_default());
         assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "silent handoff must stay quiet: {outs:?}");
 
-        // end.continuing clears stale peer_handed_off so a following turn reports normally.
+        // A stale in-flight message_peer completing after a newer send_gen cannot suppress the new turn's final report.
         wa.set("running", |_| {});
-        wa.peer_handed_off.store(true, Ordering::SeqCst);
-        sess.finish(TurnEnd { result: None, error: None, continuing: true, dropped: 0 }).await;
-        assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
+        let old_gen = wa.send_gen.load(Ordering::SeqCst);
+        wa.send_gen.fetch_add(1, Ordering::SeqCst);
+        wa.mark_handed_off(old_gen);
+        assert!(!wa.is_handed_off(), "stale handoff_gen must not suppress a newer turn");
 
-        // Tasks/shells early return preserves peer_handed_off until the turn finalizes.
+        // end.continuing clears stale handoff_gen so a following turn reports normally.
         wa.set("running", |_| {});
-        wa.peer_handed_off.store(true, Ordering::SeqCst);
+        let g = wa.send_gen.load(Ordering::SeqCst);
+        wa.mark_handed_off(g);
+        sess.finish(TurnEnd { result: None, error: None, continuing: true, dropped: 0 }).await;
+        assert!(!wa.is_handed_off());
+
+        // Tasks/shells early return preserves handoff_gen until the turn finalizes.
+        wa.set("running", |_| {});
+        let g = wa.send_gen.load(Ordering::SeqCst);
+        wa.mark_handed_off(g);
         sess.tasks.insert("t1".into(), "bg".into());
         sess.finish(TurnEnd { result: Some("".into()), error: None, continuing: false, dropped: 0 }).await;
-        assert!(wa.peer_handed_off.load(Ordering::SeqCst), "subagent wait must preserve peer_handed_off");
+        assert!(wa.is_handed_off(), "subagent wait must preserve handoff_gen");
         sess.tasks.clear();
         sess.finish(TurnEnd { result: Some("done".into()), error: None, continuing: false, dropped: 0 }).await;
-        assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
+        assert!(!wa.is_handed_off());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn channel_normalization_and_cap_rules() {
+        assert_eq!(normalize_channel(" #Swarm-Alpha_1 ").unwrap(), "swarm-alpha_1");
+        assert_eq!(normalize_channel("team_b").unwrap(), "team_b");
+        assert!(normalize_channel("").is_err());
+        assert!(normalize_channel("#").is_err());
+        assert!(normalize_channel("-bad").is_err());
+        assert!(normalize_channel("bad space").is_err());
+        assert!(normalize_channel(&"a".repeat(49)).is_err());
+
+        let deduped = normalize_channels(&["#Team-A".into(), "team-a".into(), "  ".into(), "Team-B".into()]).unwrap();
+        assert_eq!(deduped, vec!["team-a".to_string(), "team-b".to_string()]);
+
+        let a = Record { channels: vec!["team-a".into()], max_channel_messages: Some(12), ..Record::default() };
+        let b = Record { channels: vec!["team-a".into()], max_channel_messages: Some(8), ..Record::default() };
+        let c = Record { channels: vec!["other".into()], max_channel_messages: Some(2), ..Record::default() };
+        assert_eq!(channel_cap([&a, &b, &c], "team-a"), 8);
+        assert_eq!(channel_cap([&c], "team-a"), DEFAULT_MAX_CHANNEL_MESSAGES);
+        let high = Record { channels: vec!["team-a".into()], max_channel_messages: Some(999), ..Record::default() };
+        assert_eq!(channel_cap([&high], "team-a"), HARD_MAX_CHANNEL_MESSAGES);
+    }
+
+    #[tokio::test]
+    async fn group_channels_tune_antistorm_dedupe_cooldown_and_escalation() {
+        let dir = std::env::temp_dir().join(format!("seimei-channel-unit-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recs = json!([
+            {
+                "id": "wa",
+                "name": "builder",
+                "state": "done",
+                "task": "build it",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "context_cap": "256k",
+                "session_id": "sa",
+                "started": true,
+                "channels": ["swarm-a"],
+                "max_channel_messages": 3,
+                "quiet": true,
+                "created": now(),
+                "updated": now()
+            },
+            {
+                "id": "wb",
+                "name": "gate",
+                "state": "done",
+                "task": "check it",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "context_cap": "256k",
+                "session_id": "sb",
+                "started": true,
+                "channels": ["swarm-a"],
+                "created": now(),
+                "updated": now()
+            },
+            {
+                "id": "wc",
+                "name": "scout",
+                "state": "done",
+                "task": "scout it",
+                "cwd": dir.display().to_string(),
+                "model": "sonnet",
+                "context_cap": "256k",
+                "session_id": "sc",
+                "started": true,
+                "quiet": true,
+                "created": now(),
+                "updated": now()
+            }
+        ]);
+        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        plugins.set_http_base("http://127.0.0.1:8417".into());
+        let parts = Parts {
+            events: events.clone(),
+            board,
+            usage,
+            approvals: approvals.clone(),
+            audit,
+            terminal: "xterm".into(),
+            plugins: plugins.clone(),
+        };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let wa = pool.get("wa").unwrap();
+        let wb = pool.get("wb").unwrap();
+        let wc = pool.get("wc").unwrap();
+
+        // Empty channel fields are omitted from serialized records.
+        let wc_json = serde_json::to_value(wc.rec()).unwrap();
+        assert!(wc_json.get("channels").is_none());
+        assert!(wc_json.get("max_channel_messages").is_none());
+        assert!(wc_json.get("channel_turns").is_none());
+
+        // HTTP MCP tools/list exposes both message_peer and broadcast_channel for channel members, neither for outsider.
+        let tools_for = |name: &str, id: &str| {
+            let plugins = plugins.clone();
+            let approvals = approvals.clone();
+            let name = name.to_string();
+            let id = id.to_string();
+            async move {
+                let tok = plugins.own_server(&name, Some(&id))["headers"]["Authorization"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("Bearer ")
+                    .unwrap()
+                    .to_string();
+                let list = plugins
+                    .handle_http_mcp("shikigami", &tok, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), &approvals)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                list["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|t| t["name"].as_str().map(String::from))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let names_a = tools_for("builder", "wa").await;
+        let names_c = tools_for("scout", "wc").await;
+        assert!(names_a.iter().any(|n| n == "message_peer"), "{names_a:?}");
+        assert!(names_a.iter().any(|n| n == "broadcast_channel"), "{names_a:?}");
+        assert!(!names_c.iter().any(|n| n == "message_peer"), "{names_c:?}");
+        assert!(!names_c.iter().any(|n| n == "broadcast_channel"), "{names_c:?}");
+
+        // Prompt lists group channels and active members.
+        assert!(wa.prompt().contains("Group channels (mcp__shikigami__broadcast_channel"));
+        assert!(wa.prompt().contains("#swarm-a [members: gate (wb); max 3 msgs]"));
+        assert!(!wc.prompt().contains("Group channels"));
+
+        // Non-member cannot broadcast or message channel members directly.
+        let not_mem = wc.call_async("broadcast_channel", &json!({"channel": "swarm-a", "text": "hi"})).await;
+        assert_eq!(not_mem["isError"], true);
+        assert!(not_mem["content"][0]["text"].as_str().unwrap().contains("not a member"), "{not_mem}");
+
+        // rotate=true is rejected on #channel broadcasts via message_peer.
+        let bad_rot = wa.call_async("message_peer", &json!({"worker": "#swarm-a", "text": "hi", "rotate": true})).await;
+        assert_eq!(bad_rot["isError"], true);
+        assert!(bad_rot["content"][0]["text"].as_str().unwrap().contains("rotate=true"), "{bad_rot}");
+
+        // Joining via tune enables channel tools and allows direct find_peer without pairwise can_message.
+        let changed = wc
+            .tune(None, None, None, Some(vec!["#Swarm-A".into()]), None, "seimei")
+            .await
+            .unwrap();
+        assert!(changed.iter().any(|c| c == "channels #swarm-a"), "{changed:?}");
+        assert_eq!(wc.rec().channels, vec!["swarm-a".to_string()]);
+        assert!(wc.tools_stale.load(Ordering::SeqCst));
+        let names_c2 = tools_for("scout", "wc").await;
+        assert!(names_c2.iter().any(|n| n == "message_peer"), "{names_c2:?}");
+        assert!(names_c2.iter().any(|n| n == "broadcast_channel"), "{names_c2:?}");
+        let (peer, via) = wa.find_peer("scout").unwrap();
+        assert_eq!(peer.id, "wc");
+        assert_eq!(via.as_deref(), Some("swarm-a"));
+
+        // Anti-storm dedupe and per-sender cooldown reject without consuming budget or waking dispatcher.
+        {
+            let mut st = pool.peer_lock.lock().unwrap();
+            st.channel_last.insert(("swarm-a".into(), "wa".into()), (now(), "sync now".into()));
+        }
+        pool.batches.lock().unwrap().entry(None).or_default().clear();
+        let dup = wa.call_async("broadcast_channel", &json!({"channel": "swarm-a", "text": "sync now"})).await;
+        assert_eq!(dup["isError"], true);
+        assert!(dup["content"][0]["text"].as_str().unwrap().contains("Duplicate broadcast"), "{dup}");
+        let cool = wa.call_async("broadcast_channel", &json!({"channel": "swarm-a", "text": "another update"})).await;
+        assert_eq!(cool["isError"], true);
+        assert!(cool["content"][0]["text"].as_str().unwrap().contains("Cooldown active"), "{cool}");
+        assert!(wa.rec().channel_turns.is_empty());
+        assert!(flushed(pool.batches.lock().unwrap().entry(None).or_default()).is_empty());
+
+        // Shared channel budget cap rejects at max_channel_messages and urgently wakes dispatcher even for quiet workers.
+        wa.edit(|r| {
+            r.channel_turns.insert("swarm-a".into(), 2);
+        });
+        wb.edit(|r| {
+            r.channel_turns.insert("swarm-a".into(), 1);
+        });
+        pool.batches.lock().unwrap().entry(None).or_default().clear();
+        let capped = wc.call_async("broadcast_channel", &json!({"channel": "swarm-a", "text": "over budget"})).await;
+        assert_eq!(capped["isError"], true);
+        assert!(capped["content"][0]["text"].as_str().unwrap().contains("limit reached (3/3)"), "{capped}");
+        assert!(!wc.is_handed_off());
+        let outs = flushed(pool.batches.lock().unwrap().entry(None).or_default());
+        assert!(
+            outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("max_channel_messages"))),
+            "expected urgent escalation wake on channel cap: {outs:?}"
+        );
+
+        // Leaving all channels via tune removes broadcast_channel and message_peer from tools/list.
+        let left = wc.tune(None, None, None, Some(vec![]), None, "seimei").await.unwrap();
+        assert!(left.iter().any(|c| c == "channels cleared"), "{left:?}");
+        assert!(wc.rec().channels.is_empty());
+        let names_c3 = tools_for("scout", "wc").await;
+        assert!(!names_c3.iter().any(|n| n == "broadcast_channel"), "{names_c3:?}");
+        assert!(!names_c3.iter().any(|n| n == "message_peer"), "{names_c3:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn summon_preserves_explicit_account_and_rotate_carries_it() {
+        let dir = std::env::temp_dir().join(format!("seimei-acct-summon-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts {
+            events,
+            board,
+            usage,
+            approvals,
+            audit,
+            terminal: "xterm".into(),
+            plugins,
+        };
+        let pool = Pool::new(&dir, "bypassPermissions", "test", parts).unwrap();
+        let args_log = dir.join("helper-args.log");
+        let helper = dir.join("account-helper.sh");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho 'stop-after-account' >&2\nexit 1\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _ = pool.agents.set(BTreeMap::from([(
+            "mock".into(),
+            Agent {
+                command: "mock-agent".into(),
+                args: vec![],
+                env: vec![],
+                protocol: "acp".into(),
+                model: Some("m1".into()),
+                models: vec!["m1".into()],
+                account_command: Some(helper.display().to_string()),
+            },
+        )]));
+
+        // Link a real board task to verify task_id never drops or overrides explicit account.
+        let task_id = pool
+            .board
+            .lock()
+            .unwrap()
+            .add(crate::tasks::NewTask {
+                title: "#815 Account test",
+                project: "test",
+                owner: "seimei",
+                state: "open",
+                worker: None,
+                numbered: true,
+                tid: Some("#815"),
+                note: None,
+            })
+            .unwrap()
+            .id;
+        let err = pool
+            .summon(Summon {
+                name: "acct-worker".into(),
+                task: "test explicit account".into(),
+                cwd: dir.display().to_string(),
+                model: "m1".into(),
+                effort: None,
+                context: "256k".into(),
+                subagents: String::new(),
+                project: None,
+                link: Some(task_id),
+                tools: vec![],
+                mode: None,
+                harness: Some("acp:mock".into()),
+                account: Some(" acct3 ".into()),
+                worktree: None,
+                quiet: false,
+                ephemeral: false,
+                timeout_mins: None,
+                handoff_from: None,
+                role: None,
+                can_message: vec![],
+                max_peer_turns: None,
+                swarm: None,
+                swarm_member: None,
+                owner_thread: None,
+                channels: vec![],
+                max_channel_messages: None,
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("stop-after-account"), "{err}");
+
+        let w = pool.find("acct-worker").unwrap();
+        assert_eq!(w.rec().account.as_deref(), Some("acct3"));
+        assert_eq!(w.spec().unwrap().account.as_deref(), Some("acct3"));
+
+        // Rotating carries the resolved account onto the replacement worker.
+        let rot_err = pool.rotate(&w, "continue".into(), None, 5, false).await.err().unwrap();
+        assert!(rot_err.contains("stop-after-account"), "{rot_err}");
+
+        // Blank account normalizes to None and invokes the helper with --account auto.
+        let blank_err = pool
+            .summon(Summon {
+                name: "acct-blank".into(),
+                task: "test blank account".into(),
+                cwd: dir.display().to_string(),
+                model: "m1".into(),
+                effort: None,
+                context: "256k".into(),
+                subagents: String::new(),
+                project: None,
+                link: None,
+                tools: vec![],
+                mode: None,
+                harness: Some("acp:mock".into()),
+                account: Some("  ".into()),
+                worktree: None,
+                quiet: false,
+                ephemeral: true,
+                timeout_mins: None,
+                handoff_from: None,
+                role: None,
+                can_message: vec![],
+                max_peer_turns: None,
+                swarm: None,
+                swarm_member: None,
+                owner_thread: None,
+                channels: vec![],
+                max_channel_messages: None,
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(blank_err.contains("stop-after-account"), "{blank_err}");
+        let blank = pool.find("acct-blank").unwrap();
+        assert_eq!(blank.rec().account, None);
+        assert_eq!(blank.spec().unwrap().account, None);
+
+        let lines: Vec<String> = std::fs::read_to_string(&args_log).unwrap().lines().map(String::from).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "env --account acct3 --json",
+                "env --account acct3 --json",
+                "env --account auto --json",
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_summon_removes_newly_created_worktree_and_allows_retry() {
+        let dir = std::env::temp_dir().join(format!("seimei-wt-fail-{}", uuid4()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events, board, usage, approvals, audit, terminal: String::new(), plugins };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let mut agents = BTreeMap::new();
+        agents.insert(
+            "broken".into(),
+            Agent {
+                command: "/nonexistent/seimei-missing-agent-bin".into(),
+                args: vec![],
+                env: vec![],
+                protocol: "acp".into(),
+                model: None,
+                models: vec![],
+                account_command: None,
+            },
+        );
+        let _ = pool.agents.set(agents);
+
+        let mk = |name: &str| Summon {
+            name: name.into(),
+            task: "do work".into(),
+            cwd: repo.display().to_string(),
+            model: "m1".into(),
+            effort: None,
+            context: "256k".into(),
+            subagents: String::new(),
+            project: None,
+            link: None,
+            tools: vec![],
+            mode: None,
+            harness: Some("acp:broken".into()),
+            account: None,
+            worktree: Some("feat-retry".into()),
+            quiet: false,
+            ephemeral: true,
+            timeout_mins: None,
+            handoff_from: None,
+            role: None,
+            can_message: vec![],
+            max_peer_turns: None,
+            swarm: None,
+            swarm_member: None,
+            owner_thread: None,
+            channels: vec![],
+            max_channel_messages: None,
+        };
+
+        assert!(pool.summon(mk("w1")).await.is_err());
+        let failed = pool.find("w1").expect("failed worker record");
+        let wt = failed.rec().worktree.expect("worktree recorded");
+        assert!(wt.removed, "failed summon must mark newly created worktree as removed");
+        assert!(!Path::new(&wt.path).exists(), "worktree dir must be removed on disk: {}", wt.path);
+        assert_eq!(failed.rec().cwd, repo.display().to_string());
+
+        // Retrying the same branch must not fail with 'already used by worktree'.
+        let err = pool.summon(mk("w2")).await.err().unwrap();
+        assert!(!err.contains("already used by worktree"), "branch lock leaked: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

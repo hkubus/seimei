@@ -18,7 +18,8 @@ sealed interface Item {
     data class Msg(override val key: String, val role: String, val text: String, val images: List<String>, val t: Double,
                    val files: List<FileRef> = emptyList(), val anchor: Anchor? = null, val reply: Long = 0,
                    val thread: String = "", val threadName: String = "", val sender: String = "", val offer: Boolean = false,
-                   val voiced: Boolean = false, val local: List<LocalRef> = emptyList()) : Item
+                   val voiced: Boolean = false, val local: List<LocalRef> = emptyList(),
+                   val fromWorker: String = "", val fromName: String = "", val peerHop: Int = 0, val peerCap: Int = 0) : Item
     /** A run of trajectory events, as one line in the chat; goto is the key of the first one. */
     data class Fold(override val key: String, val text: String, val goto: String) : Item
     /** What started a dispatcher turn in the trajectory: "after app-tester finished". */
@@ -65,6 +66,13 @@ sealed interface Item {
     /** An interactive HTML or SVG artifact shown as a collapsed preview card. */
     data class Artifact(override val key: String, val artifact: ArtifactRef, val t: Double = 0.0,
         val from: String = "", val worker: String = "") : Item
+    /** A peer-to-peer or shared-channel message hop between shikigami. */
+    data class Hop(
+        override val key: String, val from: String, val to: String, val text: String,
+        val channel: String = "", val isChannel: Boolean = false,
+        val recipients: List<String> = emptyList(), val hop: Int = 0, val cap: Int = 0,
+        val rotated: Boolean = false,
+    ) : Item
 }
 
 /** One choice on a permission card: kind once, rule, dir, mode or deny; a rule option carries its rule and where. */
@@ -154,6 +162,16 @@ fun JSONObject.str(k: String) = optString(k, "").let { if (it == "null") "" else
 
 fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else List(length()) { getJSONObject(it) }
 
+/** Numeric event id encoded in an item key (`"e123"` -> `123L`), or `0L` for synthetic/string keys. */
+fun eventIdOf(item: Item): Long =
+    if (item.key.startsWith("e")) item.key.substring(1).toLongOrNull() ?: 0L else 0L
+
+/** Highest numeric event id present in [rows], or `0L` if none. */
+fun maxEventId(rows: List<Item>): Long = rows.maxOfOrNull(::eventIdOf) ?: 0L
+
+/** Count of persisted rows with numeric id strictly greater than [sinceId] (includes hoisted replies, ignores older history prepends). */
+fun missedSince(rows: List<Item>, sinceId: Long): Int = rows.count { eventIdOf(it) > sinceId }
+
 class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: String = "c", private val asks: Asks = Asks()) {
     val items = ArrayList<Item>()
     /** Texts of messages by event id, for anchors and "Reply in chat". */
@@ -164,6 +182,10 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
     private val notesSeen = ArrayList<String>()
     private var lastUser = 0L
     private var between = false
+    // Recent user message anchors so a late reply from an earlier turn renders before the next user message.
+    private class UserMark(val id: Long, val startIdx: Int, val prevUser: Long, var prevBetween: Boolean)
+    private val users = ArrayList<UserMark>()
+    private var maxAnsweredRe = 0L
     // Trajectory: the dispatcher turn being drawn.
     private var turn = 0L
     private var from = 0L
@@ -192,6 +214,37 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         lastSaid = null
         card = null
         return items.size - 1
+    }
+
+    private fun hoistTarget(re: Long): UserMark? {
+        if (lane != "c" || re <= 0L) return null
+        val u = users.firstOrNull { it.id > re } ?: return null
+        return if (maxAnsweredRe < u.id && u.startIdx in 0..items.size) u else null
+    }
+
+    /** Placement of the streaming live bubble in a reversed list (`items.asReversed()`): -1 for bottom, 0 for above pending, or k > 0 for hoisted right above the target user row. */
+    fun liveInsertIndex(re: Long, hasPending: Boolean): Int {
+        if (lane != "c" || re <= 0L) return -1
+        val u = hoistTarget(re)
+        if (u != null) return items.size - u.startIdx
+        return if (hasPending && lastUser == re) 0 else -1
+    }
+
+    private fun insertAt(idx: Int, item: Item): Int {
+        items.add(idx, item)
+        if (fold >= idx) fold++
+        if (activity >= idx) activity++
+        for (k in tools.keys.toList()) tools[k]?.let { if (it >= idx) tools[k] = it + 1 }
+        for (k in notes.keys.toList()) notes[k]?.let { if (it >= idx) notes[k] = it + 1 }
+        for (k in approvals.keys.toList()) approvals[k]?.let { if (it >= idx) approvals[k] = it + 1 }
+        for (k in msgAt.keys.toList()) msgAt[k]?.let { if (it >= idx) msgAt[k] = it + 1 }
+        for (k in asks.keys.toList()) asks[k]?.let { (owner, i) ->
+            if (owner === this && i >= idx) asks[k] = owner to (i + 1)
+        }
+        val shifted = users.map { u -> if (u.startIdx >= idx) UserMark(u.id, u.startIdx + 1, u.prevUser, u.prevBetween) else u }
+        users.clear()
+        users.addAll(shifted)
+        return idx
     }
 
     private fun trig(key: String, why: String) {
@@ -227,7 +280,7 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             val d = dayOf(t, zone)
             if (d != day) {
                 day = d
-                put(Item.Day("d$d", t))
+                put(Item.Day("d$d-${seq++}", t))
             }
         }
     }
@@ -256,6 +309,8 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         card?.let { (_, done) -> if (done > 0 && ev.optDouble("t", 0.0) - done <= AFTER_CARD) return }
         val label = when (type) {
             "worker" -> "${ev.str("name")} ${ENDED[ev.str("event")] ?: ev.str("event")}"
+            "peer_message" -> "${ev.str("from_name").ifEmpty { ev.str("from_worker") }} → ${ev.str("to_name").ifEmpty { ev.str("to_worker") }}"
+            "channel_message" -> "${ev.str("from_name").ifEmpty { ev.str("from_worker") }} → #${ev.str("channel")}"
             "system" -> noteText(ev).removeSuffix(".")
             "rate_limit" -> limitText(ev)
             // A reply of the user's turn that seimei marked trajectory:.
@@ -298,8 +353,11 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             msgAt[ev.optLong("re")]?.let { i -> (items[i] as? Item.Msg)?.let { items[i] = it.copy(offer = true) } }
             return
         }
-        if (type != "tool_result") fold = -1
-        daily(t)
+        val id = ev.optLong("id")
+        val re = ev.optLong("re")
+        val hoist = if (type == "assistant" && !ev.optBoolean("re_pin") && re > 0L) hoistTarget(re) else null
+        if (type != "tool_result" && hoist == null) fold = -1
+        if (hoist == null) daily(t)
         // Each dispatcher turn in the trajectory opens with what started it.
         val turnId = ev.optLong("turn")
         if (lane == "t" && turnId > 0 && turnId != turn && type != "tool_result") {
@@ -309,11 +367,11 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         } else if (lane == "t" && turnId == 0L) turn = 0
         // The part of an event turn that came to the chat (a picture, a reply for the user) says what started it.
         val fromId = ev.optLong("from")
-        if (lane == "c" && fromId > 0 && fromId != from && type != "tool_result") {
+        if (lane == "c" && hoist == null && fromId > 0 && fromId != from && type != "tool_result") {
             from = fromId
             activity = -1
             trig("from$key", ev.str("why"))
-        } else if (lane == "c" && fromId == 0L) from = 0
+        } else if (lane == "c" && hoist == null && fromId == 0L) from = 0
         // The summoned card already says it; a question shows as its own card (as on the web).
         if (type == "tool" && ev.str("name") in setOf("mcp__seimei__summon", "AskUserQuestion", "mcp__seimei__ask")) return
         if (type == "tool") {
@@ -352,18 +410,29 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             }
             return
         }
-        activity = -1
-        val id = ev.optLong("id")
+        if (hoist == null) activity = -1
         // A voice call flows into the chat like typed messages, with a wave: no card, no summary.
         if (type == "voice_end" || type == "voice_summary") return
         // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
         if (type == "voice") return add(JSONObject(ev.toString()).put("type", if (ev.str("who") == "user") "user" else "assistant").put("voice", true))
+        if (type == "user" && ev.str("from_worker").isNotEmpty()) {
+            val ch = ev.str("channel")
+            val isChan = ch.isNotEmpty()
+            val from = ev.str("from_name").ifEmpty { ev.str("from_worker") }
+            val body = PEER_HDR_RE.replaceFirst(ev.str("text"), "")
+            put(Item.Hop(key, from, if (isChan) "#$ch" else "peer", body, channel = ch, isChannel = isChan,
+                hop = ev.optInt("peer_hop"), cap = ev.optInt("peer_cap")))
+            return
+        }
         if (type == "user" || type == "assistant") {
             if (id > 0) said[id] = ev.str("text")
-            val re = ev.optLong("re")
             val anchor = when {
                 type == "user" && ev.str("quote").isNotEmpty() ->
                     Anchor(anchorText(ev.str("quote")), "e${ev.optLong("quote_id")}", ev.str("quote_lane").ifEmpty { "t" })
+                hoist != null ->
+                    if ((re != hoist.prevUser || hoist.prevBetween) && (said.containsKey(re) || ev.str("re_text").isNotEmpty()))
+                        Anchor(anchorText(said[re] ?: ev.str("re_text")), "e$re", "c")
+                    else null
                 // A reply far from what it answers says which message that was.
                 // re_pin: seimei named the message (re:), so the chip shows even right after it.
                 type == "assistant" && re > 0 && (ev.optBoolean("re_pin") || re != lastUser || between)
@@ -371,21 +440,40 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
                     Anchor(anchorText(said[re] ?: ev.str("re_text")), "e$re", "c")
                 else -> null
             }
+            val userStart = if (type == "user") items.size else -1
             if (type == "user") {
+                if (lane == "c" && id > 0L) {
+                    users.add(UserMark(id, userStart, lastUser, between))
+                    if (users.size > 64) users.removeAt(0)
+                }
                 lastUser = id
                 between = false
-            } else if (anchor != null) between = false
+            } else if (hoist != null) {
+                if (re > maxAnsweredRe) maxAnsweredRe = re
+                hoist.prevBetween = false
+            } else {
+                if (re > maxAnsweredRe) maxAnsweredRe = re
+                if (anchor != null) between = false
+            }
             if (type == "user" && ev.optBoolean("voice")) spoken.add(id)
             val voiced = ev.optBoolean("voice") || (type == "assistant" && re in spoken)
             val imgs = ev.optJSONArray("images")
             val files = ev.optJSONArray("files")
             val local = ev.optJSONArray("attachments").objects().map { it.localRef() }
-            val at = put(Item.Msg(key, type, ev.str("text"), List(imgs?.length() ?: 0) { imgs!!.getString(it) }, t,
+            val fromWorker = ev.str("from_worker")
+            val fromName = ev.str("from_name")
+            val peerHop = ev.optInt("peer_hop")
+            val peerCap = ev.optInt("peer_cap")
+            val rawText = ev.str("text")
+            val bodyText = if (fromWorker.isNotEmpty()) PEER_PREFIX.replaceFirst(rawText, "") else rawText
+            val msg = Item.Msg(key, type, bodyText, List(imgs?.length() ?: 0) { imgs!!.getString(it) }, t,
                 List(files?.length() ?: 0) { files!!.getJSONObject(it).fileRef() }, anchor,
                 if (lane == "t" && type == "assistant") id else 0,
                 thread = ev.str("thread"), threadName = ev.str("thread_name"),
                 // "from" is a number on seimei's events (the turn's trigger), a name on a thread's
-                sender = (ev.opt("from") as? String).orEmpty(), voiced = voiced, local = local))
+                sender = (ev.opt("from") as? String).orEmpty(), voiced = voiced, local = local,
+                fromWorker = fromWorker, fromName = fromName, peerHop = peerHop, peerCap = peerCap)
+            val at = if (hoist != null) insertAt(hoist.startIdx, msg) else put(msg)
             if (id > 0) msgAt[id] = at
             return
         }
@@ -393,6 +481,33 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         if (ev.str("lane") != "c") between = true
         when (type) {
             "system" -> note(noteText(ev), ev.str("level"), t, key)
+            "peer_message" -> put(Item.Hop(
+                key,
+                ev.str("from_name").ifEmpty { ev.str("from_worker") },
+                ev.str("to_name").ifEmpty { ev.str("to_worker") },
+                ev.str("text"),
+                channel = ev.str("channel"),
+                isChannel = false,
+                hop = ev.optInt("hop"),
+                cap = ev.optInt("cap"),
+                rotated = ev.optBoolean("rotated"),
+            ))
+            "channel_message" -> {
+                val ch = ev.str("channel")
+                val arr = ev.optJSONArray("recipients")
+                val recs = if (arr != null) List(arr.length()) { arr.optString(it) }.filter { it.isNotEmpty() } else emptyList()
+                put(Item.Hop(
+                    key,
+                    ev.str("from_name").ifEmpty { ev.str("from_worker") },
+                    "#$ch",
+                    ev.str("text"),
+                    channel = ch,
+                    isChannel = true,
+                    recipients = recs,
+                    hop = ev.optInt("hop"),
+                    cap = ev.optInt("cap"),
+                ))
+            }
             "worker" -> {
                 val event = ev.str("event")
                 val wid = ev.str("worker")
@@ -445,6 +560,8 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
 
     companion object {
         val WORKER_CARDS = setOf("summoned", "done", "failed", "asking")
+        private val PEER_PREFIX = Regex("^\\[from (?:peer|#)[^\\]]+\\]\\s*\\n?")
+        private val PEER_HDR_RE = Regex("^\\[from (?:peer|#)[^\\]]*\\]\\n?")
     }
 }
 
@@ -509,6 +626,8 @@ private fun phraseOf(name: String, n: Int): String = when {
     name == "mcp__seimei__session_peek" -> if (n == 1) "checked a session" else "checked sessions $n times"
     name == "mcp__seimei__screenshot" -> if (n == 1) "took a screenshot" else "took $n screenshots"
     name == "mcp__seimei__message" -> if (n == 1) "messaged a shikigami" else "sent $n shikigami messages"
+    name == "mcp__shikigami__message_peer" -> if (n == 1) "messaged a peer" else "sent $n peer messages"
+    name == "mcp__shikigami__broadcast_channel" -> if (n == 1) "broadcast to a channel" else "sent $n channel broadcasts"
     name == "mcp__seimei__stop" -> "stopped a shikigami"
     name == "mcp__seimei__archive" -> if (n == 1) "archived a shikigami" else "archived $n shikigami"
     name == "mcp__seimei__show_image" -> if (n == 1) "showed you an image" else "showed you $n images"
@@ -536,6 +655,8 @@ fun doingPhrase(name: String): String = when {
     name == "WebSearch" -> "searching the web"
     name == "WebFetch" -> "opening a page"
     name in setOf("Agent", "Task") -> "running a subagent"
+    name == "mcp__shikigami__message_peer" -> "messaging a peer"
+    name == "mcp__shikigami__broadcast_channel" -> "broadcasting to a channel"
     else -> "using " + if (name.startsWith("mcp__")) name.split("__").last().replace('_', ' ') else name
 }
 

@@ -234,7 +234,14 @@ impl QuickLane {
                 .collect();
             ev["files"] = json!(chips);
         }
-        let logged = self.events.add(ev);
+        let fallback = ev.clone();
+        let logged = match self.events.add(ev) {
+            Ok(ev) => ev,
+            Err(e) => {
+                eprintln!("seimei: events: {e}");
+                Arc::new(fallback)
+            }
+        };
         let user_id = logged["id"].as_i64().unwrap_or(0);
         let re_text = chars(&flat_case(&req.text), 300);
 
@@ -302,7 +309,7 @@ impl QuickLane {
                         ("queue", t)
                     }
                 };
-                self.events.add(json!({
+                let _ = self.events.add(json!({
                     "type": "system",
                     "level": "handoff",
                     "lane": "c",
@@ -317,7 +324,7 @@ impl QuickLane {
             }
             Ok(QuickOutcome::Empty) => {}
             Err(why) => {
-                self.events.add(json!({
+                let _ = self.events.add(json!({
                     "type": "system",
                     "level": "error",
                     "lane": "c",
@@ -450,8 +457,9 @@ impl QuickLane {
         if !re_text.is_empty() {
             ev["re_text"] = json!(re_text);
         }
-        let added = self.events.add(ev);
-        if let Some(id) = added["id"].as_i64() {
+        if let Ok(added) = self.events.add(ev)
+            && let Some(id) = added["id"].as_i64()
+        {
             replies.push(id);
         }
     }
@@ -464,7 +472,7 @@ impl QuickLane {
             return;
         }
         let duration = ((now() - started).max(0.0) * 10.0).round() / 10.0;
-        self.events.add(json!({
+        let _ = self.events.add(json!({
             "type": "turn_done",
             "lane": "c",
             "turn_id": user_id,
@@ -591,7 +599,7 @@ impl QuickLane {
                                     if let Some(cmd) = crate::transcripts::full_command(&input, &summary) {
                                         ev["command"] = json!(cmd);
                                     }
-                                    self.events.add(ev);
+                                    let _ = self.events.add(ev);
                                 }
                             }
                             ContentBlock::Text { text } if agent.is_none() && !text.trim().is_empty() => {
@@ -609,7 +617,7 @@ impl QuickLane {
                                 if agent.is_none() && !thinking.trim().is_empty() =>
                             {
                                 thoughts += 1;
-                                self.events.add(json!({
+                                let _ = self.events.add(json!({
                                     "type": "update",
                                     "lane": "c",
                                     "turn_id": user_id,
@@ -625,7 +633,7 @@ impl QuickLane {
                     if let UserContent::Blocks(blocks) = u.message.content {
                         for b in blocks {
                             if let ContentBlock::ToolResult { tool_use_id, content, is_error } = b {
-                                self.events.add(json!({
+                                let _ = self.events.add(json!({
                                     "type": "tool_result",
                                     "lane": "c",
                                     "turn_id": user_id,
@@ -775,7 +783,7 @@ impl QuickLane {
             let trimmed = t.trim();
             if !trimmed.is_empty() {
                 *count += 1;
-                self.events.add(json!({
+                let _ = self.events.add(json!({
                     "type": "update",
                     "lane": "c",
                     "turn_id": user_id,
@@ -851,14 +859,14 @@ impl QuickLane {
                     if let Some(cmd) = crate::transcripts::full_command(&input, &summary) {
                         ev["command"] = json!(cmd);
                     }
-                    self.events.add(ev);
+                    let _ = self.events.add(ev);
                 }
                 acp::Event::Update(acp::Update::ToolCallUpdate(t))
                     if matches!(t.status.as_str(), "completed" | "failed") =>
                 {
                     flush_reply(&mut buf_reply, &mut last_answer, &mut replies, &mut handoff, &mut gate);
                     flush_thought(&mut buf_thought, &mut thoughts);
-                    self.events.add(json!({
+                    let _ = self.events.add(json!({
                         "type": "tool_result",
                         "lane": "c",
                         "turn_id": user_id,

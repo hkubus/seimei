@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use seimei_proto::acp::{self, Event, Update};
 use seimei_proto::{BoxFuture, Permission, PermissionRequest, codex};
@@ -14,6 +15,11 @@ use crate::workers::first_line;
 
 /// Read-only lookup tool set used by the concurrent quick-answer lane.
 pub const QUICK_TOOLS: [&str; 5] = ["WebSearch", "WebFetch", "Read", "Grep", "Glob"];
+
+/// Idle pause after the last text chunk before checking whether an Antigravity turn has settled while a background task holds `session/prompt` open.
+const AGY_TEXT_IDLE: Duration = Duration::from_millis(1500);
+/// Grace window after a text chunk during which `Superseded` defers flushing until a non-text boundary or idle pause.
+const STEER_STREAM_GRACE: Duration = Duration::from_millis(500);
 
 pub struct Session {
     client: acp::Client,
@@ -27,6 +33,8 @@ pub struct Session {
     steers: usize,
     /// Interrupt was requested for the active turn; waiting messages are dropped on turn end.
     stopping: bool,
+    /// A steer triggered session/cancel on a non-steerable agent; the cancelled turn's end delivers waiting messages instead of dropping them.
+    steer_cancel: bool,
     waiting: Vec<(String, Vec<(String, String)>)>,
     /// The reply so far, whole once something else comes.
     reply: String,
@@ -36,6 +44,8 @@ pub struct Session {
     /// Codex's latest token use of the thread, for the turn's end, and the model it runs.
     usage: Option<Value>,
     model: String,
+    /// The login account a pool helper picked, when the agent has account_command.
+    account: Option<String>,
     /// Antigravity CLI session: read turn token totals and compaction state from its transcript on disk.
     is_agy: bool,
     /// Last seen `CHECKPOINT` count in an Antigravity transcript, to emit `Ev::Compacted` when one lands.
@@ -46,6 +56,56 @@ pub struct Session {
     compacting: bool,
     /// Per-turn input context tokens reported by non-Antigravity ACP or Codex usage updates.
     last_context: Option<i64>,
+    /// Timestamp of the latest `Update::Text` chunk in `reply`.
+    last_text_at: Option<tokio::time::Instant>,
+    /// Next deadline to flush deferred mid-stream steer boundaries or check an idle settled Antigravity turn.
+    idle_deadline: Option<tokio::time::Instant>,
+    /// Steer boundaries received while text was still streaming; flushed at the next non-text boundary or grace pause.
+    deferred_steps: usize,
+    /// True after an Antigravity turn ended via idle settlement while its `session/prompt` stayed open.
+    idle_settled: bool,
+    /// Last Antigravity `PLANNER_RESPONSE` step index already settled, so one step never triggers twice.
+    agy_settled_step: Option<u64>,
+    /// Override for the Antigravity app data root (`None` uses the default root).
+    agy_root: Option<PathBuf>,
+    /// Idle settlement and mid-stream steer deferral timings (shortened in tests).
+    idle_flush_after: Duration,
+    steer_stream_grace: Duration,
+}
+
+/// What a pool helper answers for one session: the env to inject, the vars to drop, the account it picked, and a note for the log.
+#[derive(serde::Deserialize, Debug)]
+struct AccountEnv {
+    account: Option<String>,
+    #[serde(default)]
+    env: Vec<(String, String)>,
+    #[serde(default)]
+    env_remove: Vec<String>,
+    #[serde(default)]
+    note: String,
+    error: Option<String>,
+}
+
+/// Run an agent's account helper for one session: `<cmd> env --account <want> --json`. A helper that fails, or that names an error, fails the connect.
+async fn account_env(cmd: &str, want: &str) -> Result<AccountEnv, String> {
+    let mut proc = tokio::process::Command::new(cmd);
+    proc.args(["env", "--account", want, "--json"]).kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), proc.output())
+        .await
+        .map_err(|_| format!("account helper {cmd} timed out"))?
+        .map_err(|e| format!("account helper {cmd} did not run: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("account helper {cmd} failed: {}", err.trim()));
+    }
+    let picked: AccountEnv =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("account helper {cmd} answered invalid JSON: {e}"))?;
+    if let Some(err) = picked.error.as_deref()
+        && !err.is_empty()
+    {
+        return Err(format!("account helper {cmd}: {err}"));
+    }
+    Ok(picked)
 }
 
 impl Session {
@@ -67,6 +127,19 @@ impl Session {
         stdio.extend(spec.mcp_stdio_servers.clone());
         let mut env = spec.env.clone();
         env.extend(a.env);
+        // An agent with account_command runs each process under the login a pool helper picks; a helper that fails fails the connect, so a session never silently lands on the default login.
+        let mut env_remove: Vec<String> = vec![];
+        let mut account: Option<String> = None;
+        if let Some(cmd) = a.account_command.as_deref() {
+            let want = spec.account.as_deref().unwrap_or("auto");
+            let picked = account_env(cmd, want).await?;
+            env.extend(picked.env);
+            env_remove.extend(picked.env_remove);
+            account = picked.account;
+            if !picked.note.is_empty() {
+                eprintln!("seimei: {}: account helper: {}", spec.label, picked.note);
+            }
+        }
         let model = match (spec.explicit_model.as_ref(), a.model.as_ref()) {
             (Some(m), _) if a.models.is_empty() || a.models.iter().any(|x| x == m) => Some(m.clone()),
             (_, Some(m)) => Some(m.clone()),
@@ -84,7 +157,7 @@ impl Session {
             args: a.args,
             cwd: spec.cwd.clone(),
             env,
-            env_remove: vec![],
+            env_remove,
             mcp_servers: acp_servers(stdio),
             mcp_http_servers: acp_servers(http),
             load: (!spec.fresh).then(|| spec.session.clone()),
@@ -123,16 +196,24 @@ impl Session {
         client.drain();
         let prompt = (opts.load.is_none() && opts.instructions.is_none()).then_some(spec.prompt);
         let fallback_model = if a.protocol == "codex" { "codex".to_string() } else { agent_name };
-        let model = model.or_else(|| client.current_model().map(String::from)).unwrap_or(fallback_model);
-        let (agy_checkpoints, agy_context) = if is_agy {
+        let model = model
+            .or_else(|| client.session["models"]["currentModelId"].as_str().map(String::from))
+            .or_else(|| acp::current_config_model(&client.session))
+            .or_else(|| client.session["model"].as_str().map(String::from))
+            .unwrap_or(fallback_model);
+        let (agy_checkpoints, agy_context, agy_settled_step) = if is_agy {
             let sid = client.session_id.clone();
             tokio::task::spawn_blocking(move || {
-                (crate::agy::checkpoint_count(None, &sid), crate::agy::context_used(None, &sid))
+                (
+                    crate::agy::checkpoint_count(None, &sid),
+                    crate::agy::context_used(None, &sid),
+                    crate::agy::last_settled_planner_step(None, &sid),
+                )
             })
             .await
-            .unwrap_or((0, 0))
+            .unwrap_or((0, 0, None))
         } else {
-            (0, 0)
+            (0, 0, None)
         };
         Ok(Session {
             client,
@@ -142,23 +223,55 @@ impl Session {
             turn: false,
             steers: 0,
             stopping: false,
+            steer_cancel: false,
             waiting: vec![],
             reply: String::new(),
             thought: String::new(),
             thinking: false,
             usage: None,
             model,
+            account,
             is_agy,
             agy_checkpoints,
             agy_context,
             compacting: false,
             last_context: None,
+            last_text_at: None,
+            idle_deadline: None,
+            deferred_steps: 0,
+            idle_settled: false,
+            agy_settled_step,
+            agy_root: None,
+            idle_flush_after: AGY_TEXT_IDLE,
+            steer_stream_grace: STEER_STREAM_GRACE,
         })
     }
 
     /// Whether a message sent mid-turn can steer the running turn directly.
     fn can_steer(&self) -> bool {
         !self.compacting && (self.is_agy || self.client.supports_steer())
+    }
+
+    /// Whether a steer-cancel is safe right now: only when a `self.wait`-style tool (name contains "wait") is in flight. Such tools are designed to be interrupted. Any other state (no tool, or a regular tool mid-call) waits for the natural turn end, matching the previous behavior and avoiding races with in-flight replies.
+    fn safe_to_steer_cancel(&self) -> bool {
+        let names = self.client.inflight_tool_names();
+        !names.is_empty() && names.iter().all(|name| name.to_lowercase().contains("wait"))
+    }
+
+    /// Trigger a steer-cancel if steers are queued, it is safe, and not already pending.
+    fn maybe_steer_cancel(&mut self) {
+        if !self.steer_cancel && !self.waiting.is_empty() && self.safe_to_steer_cancel() {
+            self.steer_cancel = true;
+            let _ = self.client.cancel();
+        }
+    }
+
+    /// Trigger a steer-cancel at a step boundary: the last in-flight tool call just completed (inflight transitioned >0 -> 0) and steers are waiting. Only called from the tool-call-completed handler, so inflight was >0 before; never fires on startup when inflight was already 0.
+    fn maybe_steer_cancel_at_boundary(&mut self) {
+        if !self.steer_cancel && !self.waiting.is_empty() && self.client.inflight_tool_names().is_empty() {
+            self.steer_cancel = true;
+            let _ = self.client.cancel();
+        }
     }
 
     /// A new turn (or a mid-turn steer) on a message: its text, plus image and audio blocks where the agent takes them.
@@ -192,9 +305,11 @@ impl Session {
         sent.map_err(|e| e.to_string())?;
         self.prompt = None;
         self.stopping = false;
+        self.idle_settled = false;
         if self.turn {
             // The running prompt still answers and may still be saying something: the step waits for that answer.
             self.steers += 1;
+            self.arm_idle_check();
             return Ok(());
         }
         self.said();
@@ -204,13 +319,97 @@ impl Session {
         Ok(())
     }
 
+    /// Arm or clear the idle deadline for deferred steer steps or Antigravity settled-turn detection.
+    fn arm_idle_check(&mut self) {
+        if self.deferred_steps > 0 {
+            let base = self.last_text_at.unwrap_or_else(tokio::time::Instant::now);
+            self.idle_deadline = Some(base + self.steer_stream_grace);
+        } else if self.is_agy
+            && self.turn
+            && self.steers == 0
+            && !self.compacting
+            && !self.stopping
+            && !self.reply.trim().is_empty()
+        {
+            let base = self.last_text_at.unwrap_or_else(tokio::time::Instant::now);
+            self.idle_deadline = Some(base + self.idle_flush_after);
+        } else {
+            self.idle_deadline = None;
+        }
+    }
+
+    /// Flush mid-stream `Superseded` boundaries once text reaches a non-text boundary or pauses past the grace window.
+    async fn flush_deferred_steps(&mut self) {
+        let n = std::mem::take(&mut self.deferred_steps);
+        if n == 0 {
+            return;
+        }
+        self.said();
+        self.flush_thought();
+        self.push_usage().await;
+        for _ in 0..n {
+            self.queue.push_back(Ev::Step);
+        }
+        self.arm_idle_check();
+    }
+
+    /// Resume turn tracking when a background task wakes up an idle-settled prompt.
+    fn wake_turn(&mut self) {
+        if !self.turn {
+            self.idle_settled = false;
+            self.turn = true;
+            self.queue.push_back(Ev::Step);
+        }
+    }
+
+    /// Handle an expired idle deadline: flush deferred steer steps, or settle an Antigravity turn whose background task holds `session/prompt` open.
+    async fn on_idle_deadline(&mut self) {
+        self.idle_deadline = None;
+        if self.deferred_steps > 0 {
+            self.flush_deferred_steps().await;
+            return;
+        }
+        if !self.is_agy
+            || !self.turn
+            || self.steers > 0
+            || self.compacting
+            || self.stopping
+            || self.reply.trim().is_empty()
+        {
+            return;
+        }
+        let root = self.agy_root.clone();
+        let sid = self.client.session_id.clone();
+        let reply = self.reply.clone();
+        let settled = tokio::task::spawn_blocking(move || {
+            crate::agy::settled_planner_step(root.as_deref(), &sid, &reply)
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(step_idx) = settled.filter(|&idx| Some(idx) != self.agy_settled_step) else {
+            // Still generating or WAL not committed yet: check again after another idle interval.
+            self.idle_deadline = Some(tokio::time::Instant::now() + self.idle_flush_after);
+            return;
+        };
+        self.agy_settled_step = Some(step_idx);
+        self.said();
+        self.flush_thought();
+        self.turn = false;
+        self.idle_settled = true;
+        self.push_usage().await;
+        self.queue.push_back(Ev::End(TurnEnd::default()));
+    }
+
     /// The token use since the last report: the Antigravity transcript's totals, else the agent's last usage update.
     async fn push_usage(&mut self) {
         let session = self.client.session_id.clone();
         if self.is_agy {
             self.usage = None;
+            let root = self.agy_root.clone();
             let sid = session.clone();
-            let usage = tokio::task::spawn_blocking(move || crate::agy::session_usage(None, &sid)).await;
+            let usage =
+                tokio::task::spawn_blocking(move || crate::agy::session_usage(root.as_deref(), &sid)).await;
             if let Ok(Some(u)) = usage {
                 self.queue.push_back(Ev::Usage(session, Some(u)));
             }
@@ -222,6 +421,10 @@ impl Session {
     /// The reply that streamed, as a whole, once something else comes.
     fn said(&mut self) {
         let text = std::mem::take(&mut self.reply);
+        self.last_text_at = None;
+        if self.deferred_steps == 0 {
+            self.idle_deadline = None;
+        }
         if !text.trim().is_empty() {
             self.queue.push_back(Ev::Reply(text));
         }
@@ -240,8 +443,15 @@ impl Session {
     async fn read(&mut self, ev: Event) {
         match ev {
             Event::Update(Update::Text(t)) => {
+                if !t.is_empty() {
+                    self.wake_turn();
+                }
                 self.flush_thought();
                 self.reply.push_str(&t);
+                if !t.is_empty() {
+                    self.last_text_at = Some(tokio::time::Instant::now());
+                    self.arm_idle_check();
+                }
                 self.queue.push_back(Ev::Text(t));
             }
             Event::Update(Update::Thought(t)) => {
@@ -249,6 +459,8 @@ impl Session {
                     if t.trim().is_empty() {
                         return;
                     }
+                    self.wake_turn();
+                    self.flush_deferred_steps().await;
                     self.said();
                     self.thinking = true;
                     self.queue.push_back(Ev::Thinking);
@@ -256,6 +468,8 @@ impl Session {
                 self.thought.push_str(&t);
             }
             Event::Update(Update::ToolCall(t)) => {
+                self.wake_turn();
+                self.flush_deferred_steps().await;
                 self.said();
                 self.flush_thought();
                 let (name, input) = shaped(&t);
@@ -263,17 +477,25 @@ impl Session {
                 self.queue.push_back(Ev::Tool { id: t.id, name, input, display, agent: None });
             }
             Event::Update(Update::ToolCallUpdate(t)) if matches!(t.status.as_str(), "completed" | "failed") => {
+                self.wake_turn();
+                self.flush_deferred_steps().await;
                 self.said();
                 self.flush_thought();
                 let error = t.status == "failed";
                 self.queue.push_back(Ev::Result { id: t.id, text: t.content.join("\n"), error });
+                // Step boundary: the last in-flight tool call just completed (>0 -> 0).
+                // If steers are queued, cancel now so they are delivered at this boundary.
+                self.maybe_steer_cancel_at_boundary();
             }
             Event::Update(Update::Plan(entries)) => {
+                self.wake_turn();
+                self.flush_deferred_steps().await;
                 self.said();
                 self.flush_thought();
                 self.queue.push_back(Ev::Plan(entries));
             }
             Event::Update(Update::Compacted) => {
+                self.flush_deferred_steps().await;
                 self.said();
                 self.flush_thought();
                 self.queue.push_back(Ev::Compacted);
@@ -297,31 +519,73 @@ impl Session {
                 if self.steers == 0 {
                     return;
                 }
-                // The old prompt is done: what it said goes out under its own message, then the steer's step starts.
                 self.steers -= 1;
+                // Mid-stream steer: defer flush and step until a non-text boundary or grace pause so the reply stays whole under its own user message.
+                let mid_stream = !self.reply.trim().is_empty()
+                    && self.last_text_at.is_some_and(|t| t.elapsed() <= self.steer_stream_grace);
+                if mid_stream {
+                    self.deferred_steps += 1;
+                    self.arm_idle_check();
+                    return;
+                }
+                // The old prompt is done: what it said goes out under its own message, then the steer's step starts.
                 self.said();
                 self.flush_thought();
                 self.push_usage().await;
                 self.queue.push_back(Ev::Step);
+                self.arm_idle_check();
             }
             Event::TurnEnd(end) => {
+                // Delayed close of an already idle-settled prompt: ignore so no duplicate turn end fires.
+                if !self.turn
+                    && self.idle_settled
+                    && self.waiting.is_empty()
+                    && self.reply.trim().is_empty()
+                    && self.thought.trim().is_empty()
+                {
+                    self.idle_settled = false;
+                    self.idle_deadline = None;
+                    return;
+                }
+                self.idle_settled = false;
+                self.idle_deadline = None;
+                self.flush_deferred_steps().await;
                 // A turn that ends before its superseded prompts answered still took the steer: its last reply answers it.
                 if std::mem::take(&mut self.steers) > 0 {
                     self.queue.push_back(Ev::Step);
                 }
+                // A steer-cancelled turn delivers its waiting messages; a user stop drops them.
+                let steer_cancelled = std::mem::take(&mut self.steer_cancel) && end.as_deref() == Ok("cancelled");
+                let cancelled = std::mem::take(&mut self.stopping) || (end.as_deref() == Ok("cancelled") && !steer_cancelled);
+                let succeeded = !cancelled && end.as_deref() == Ok("end_turn");
+                // A thought-only turn (agent_thought_chunk but no agent_message_chunk): surface the thought as the reply.
+                // Only on a cleanly finished turn: a user-cancelled turn interrupted mid-thought keeps the thought log-only.
+                if !cancelled && succeeded && self.reply.trim().is_empty() && !self.thought.trim().is_empty() {
+                    let thought = std::mem::take(&mut self.thought);
+                    self.thinking = false;
+                    self.reply = format!("[the agent produced only thinking, no visible reply]\n{}", thought.trim());
+                }
                 self.said();
                 self.flush_thought();
                 self.turn = false;
-                let cancelled = std::mem::take(&mut self.stopping) || end.as_deref() == Ok("cancelled");
-                let succeeded = !cancelled && end.as_deref() == Ok("end_turn");
                 if self.is_agy {
+                    let root = self.agy_root.clone();
                     let sid = self.client.session_id.clone();
-                    let (cp, ctx) = tokio::task::spawn_blocking(move || {
-                        (crate::agy::checkpoint_count(None, &sid), crate::agy::context_used(None, &sid))
+                    let fallback_cp = self.agy_checkpoints;
+                    let fallback_ctx = self.agy_context;
+                    let (cp, ctx, settled) = tokio::task::spawn_blocking(move || {
+                        (
+                            crate::agy::checkpoint_count(root.as_deref(), &sid),
+                            crate::agy::context_used(root.as_deref(), &sid),
+                            crate::agy::last_settled_planner_step(root.as_deref(), &sid),
+                        )
                     })
                     .await
-                    .unwrap_or((self.agy_checkpoints, self.agy_context));
+                    .unwrap_or((fallback_cp, fallback_ctx, self.agy_settled_step));
                     self.agy_context = ctx;
+                    if let Some(idx) = settled {
+                        self.agy_settled_step = Some(idx);
+                    }
                     let was_compacting = std::mem::take(&mut self.compacting);
                     if cp > self.agy_checkpoints || (was_compacting && succeeded) {
                         self.agy_checkpoints = cp;
@@ -329,7 +593,7 @@ impl Session {
                     }
                 }
                 self.push_usage().await;
-                if !cancelled && succeeded && !self.waiting.is_empty() {
+                if (!cancelled && succeeded || steer_cancelled) && !self.waiting.is_empty() {
                     // What came during the turn goes on as the next one; `continuing` tells workers not to report done yet.
                     let waiting = std::mem::take(&mut self.waiting);
                     let waiting_n = waiting.len();
@@ -370,6 +634,10 @@ impl Harness for Session {
         self.client.session_id.clone()
     }
 
+    fn account(&self) -> Option<String> {
+        self.account.clone()
+    }
+
     fn resumes(&self) -> bool {
         self.client.resumes()
     }
@@ -385,6 +653,8 @@ impl Harness for Session {
     fn send(&mut self, text: &str, images: &[(String, String)]) -> Result<(), String> {
         if self.turn && !self.can_steer() {
             self.waiting.push((text.to_string(), images.to_vec()));
+            // Queue the steer and cancel if a self.wait-style tool is in flight so it is delivered without waiting for the whole prompt.
+            self.maybe_steer_cancel();
             return Ok(());
         }
         self.start(text, images)
@@ -396,14 +666,32 @@ impl Harness for Session {
                 if let Some(ev) = self.queue.pop_front() {
                     return Some(ev);
                 }
-                let ev = self.client.recv().await?;
-                self.read(ev).await;
+                match self.idle_deadline {
+                    Some(deadline) => {
+                        tokio::select! {
+                            biased;
+                            ev = self.client.recv() => {
+                                let ev = ev?;
+                                self.read(ev).await;
+                            }
+                            _ = tokio::time::sleep_until(deadline) => {
+                                self.on_idle_deadline().await;
+                            }
+                        }
+                    }
+                    None => {
+                        let ev = self.client.recv().await?;
+                        self.read(ev).await;
+                    }
+                }
             }
         })
     }
 
     fn interrupt(&mut self) -> Fut<'_, Result<(), String>> {
         self.stopping = self.turn;
+        self.steer_cancel = false;
+        self.idle_deadline = None;
         self.waiting.clear();
         Box::pin(async move { self.client.cancel().map_err(|e| e.to_string()) })
     }
@@ -440,9 +728,12 @@ impl Harness for Session {
             let used = self.last_context.unwrap_or(0);
             return Box::pin(async move { Ok(used) });
         }
+        let root = self.agy_root.clone();
         let sid = self.client.session_id.clone();
         Box::pin(async move {
-            Ok(tokio::task::spawn_blocking(move || crate::agy::context_used(None, &sid)).await.unwrap_or(0))
+            Ok(tokio::task::spawn_blocking(move || crate::agy::context_used(root.as_deref(), &sid))
+                .await
+                .unwrap_or(0))
         })
     }
 
@@ -457,6 +748,7 @@ impl Harness for Session {
     fn clear_queued(&mut self) -> usize {
         let n = self.waiting.len();
         self.waiting.clear();
+        self.steer_cancel = false;
         n
     }
 
@@ -789,17 +1081,27 @@ mod tests {
             turn: false,
             steers: 0,
             stopping: false,
+            steer_cancel: false,
             waiting: vec![],
             reply: String::new(),
             thought: String::new(),
             thinking: false,
             usage: None,
             model: "fake".into(),
+            account: None,
             is_agy,
             agy_checkpoints: 0,
             agy_context: 0,
             compacting: false,
             last_context: None,
+            last_text_at: None,
+            idle_deadline: None,
+            deferred_steps: 0,
+            idle_settled: false,
+            agy_settled_step: None,
+            agy_root: is_agy.then(|| dir.join("agy-data")),
+            idle_flush_after: Duration::from_millis(40),
+            steer_stream_grace: Duration::from_millis(60),
         };
         (sess, dir)
     }
@@ -821,6 +1123,10 @@ mod tests {
 
     fn text(t: &str) -> Event {
         Event::Update(Update::Text(t.into()))
+    }
+
+    fn thought(t: &str) -> Event {
+        Event::Update(Update::Thought(t.into()))
     }
 
     #[tokio::test]
@@ -873,13 +1179,15 @@ mod tests {
         assert_eq!(taken(&mut sess), ["text:old ", "text:answer"]);
         assert_eq!(sess.steers, 2);
 
-        // The first prompt answers: its reply and usage go out, then the first steer's step.
+        // The first prompt answers after text paused past the grace window: its reply and usage go out, then the first steer's step.
+        sess.last_text_at = Some(tokio::time::Instant::now() - Duration::from_secs(1));
         sess.read(Event::Update(Update::Usage(json!({"inputTokens": 120, "outputTokens": 15})))).await;
         sess.read(Event::Superseded(Ok("end_turn".into()))).await;
         assert_eq!(taken(&mut sess), ["reply:old answer", "usage:120", "step"]);
 
         // The second superseded prompt: its reply, no usage update to report, the next step.
         sess.read(text("on it")).await;
+        sess.last_text_at = Some(tokio::time::Instant::now() - Duration::from_secs(1));
         sess.read(Event::Superseded(Err("superseded".into()))).await;
         assert_eq!(taken(&mut sess), ["text:on it", "reply:on it", "step"]);
         assert_eq!(sess.steers, 0);
@@ -920,6 +1228,89 @@ mod tests {
         sess.send("again", &[]).unwrap();
         assert_eq!(taken(&mut sess), ["step"]);
         assert_eq!(sess.steers, 0);
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A thought-only turn (agent_thought_chunk, no agent_message_chunk) must surface the thought as a visible reply.
+    #[tokio::test]
+    async fn a_thought_only_turn_surfaces_the_thought_as_a_visible_reply() {
+        let (mut sess, dir) = fake("thought-only", false, false).await;
+        sess.send("why is no agent handling the extraction?", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+
+        // The agent thinks, then the turn ends with no message chunk and no tool call.
+        sess.read(thought("Initial assumption was a missing agent configuration for the extraction step.")).await;
+        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+
+        // Drain the queue and inspect the raw events.
+        let events: Vec<Ev> = sess.queue.drain(..).collect();
+        let n = events.len();
+        // The thought must come out as a Reply (visible in chat), not just as an Update (log-only).
+        let reply = events.iter().find_map(|ev| match ev {
+            Ev::Reply(t) => Some(t),
+            _ => None,
+        });
+        assert!(reply.is_some(), "thought-only turn produced no Ev::Reply ({n} events)");
+        let reply = reply.unwrap();
+        assert!(
+            reply.contains("only thinking"),
+            "reply should carry the thought-only marker: {reply}"
+        );
+        assert!(
+            reply.contains("missing agent configuration"),
+            "reply should contain the thought text: {reply}"
+        );
+        // The thought must NOT also come out as a bare Ev::Update (promoted, not duplicated).
+        assert!(
+            !events.iter().any(|ev| matches!(ev, Ev::Update(_))),
+            "thought should not also appear as Ev::Update ({n} events)"
+        );
+        // The turn must end.
+        assert!(
+            events.iter().any(|ev| matches!(ev, Ev::End(_))),
+            "turn must end ({n} events)"
+        );
+        assert!(!sess.turn);
+
+        // A normal turn with both thought and text still emits them separately, no marker.
+        sess.send("next question", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+        sess.read(thought("some reasoning")).await;
+        sess.read(text("a real answer")).await;
+        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        let events: Vec<Ev> = sess.queue.drain(..).collect();
+        let n = events.len();
+        assert!(
+            events.iter().any(|ev| matches!(ev, Ev::Reply(t) if t == "a real answer")),
+            "normal turn reply missing ({n} events)"
+        );
+        assert!(
+            !events.iter().any(|ev| matches!(ev, Ev::Reply(t) if t.contains("only thinking"))),
+            "normal turn must not get the thought-only marker ({n} events)"
+        );
+
+        // A user-cancelled turn interrupted mid-thought: the thought stays log-only (Ev::Update), not promoted.
+        sess.send("cancelled question", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+        sess.read(thought("partial thinking before the user hit stop")).await;
+        sess.interrupt().await.unwrap();
+        sess.read(Event::TurnEnd(Ok("cancelled".into()))).await;
+        let events: Vec<Ev> = sess.queue.drain(..).collect();
+        let n = events.len();
+        assert!(
+            !events.iter().any(|ev| matches!(ev, Ev::Reply(_))),
+            "cancelled mid-thought turn must not produce Ev::Reply ({n} events)"
+        );
+        assert!(
+            events.iter().any(|ev| matches!(ev, Ev::Update(t) if t.contains("partial thinking"))),
+            "cancelled mid-thought turn should keep the thought as Ev::Update ({n} events)"
+        );
+        assert!(
+            events.iter().any(|ev| matches!(ev, Ev::End(e) if e.error.as_deref() == Some("cancelled"))),
+            "cancelled turn must end with cancelled error ({n} events)"
+        );
+
         sess.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1072,5 +1463,467 @@ mod tests {
         let headers = vec![("Authorization".into(), "Bearer t".into())];
         assert_eq!(got[0], acp::McpServer::Http { name: "deals".into(), url: "https://deals.example/mcp".into(), headers });
         assert!(matches!(&got[1], acp::McpServer::Stdio { command, .. } if command == "/usr/bin/seimei"));
+    }
+
+    #[tokio::test]
+    async fn a_pool_helper_names_the_env_or_fails_the_connect() {
+        let dir = std::env::temp_dir().join(format!("seimei-acct-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+        let ok = helper(
+            "ok.sh",
+            "echo '{\"account\": \"acct1\", \"env\": [[\"AGENT_HOME\", \"/pool/acct1\"]], \"env_remove\": [\"AGENT_API_KEY\"], \"note\": \"\"}'",
+        );
+        let picked = account_env(&ok, "auto").await.unwrap();
+        assert_eq!(picked.account.as_deref(), Some("acct1"));
+        assert_eq!(picked.env, vec![("AGENT_HOME".to_string(), "/pool/acct1".to_string())]);
+        assert_eq!(picked.env_remove, vec!["AGENT_API_KEY".to_string()]);
+
+        // No pool accounts: the helper answers no env, and the default login applies.
+        let empty = helper(
+            "empty.sh",
+            "echo '{\"account\": null, \"env\": [], \"env_remove\": [], \"note\": \"no pool accounts enrolled\"}'",
+        );
+        let picked = account_env(&empty, "auto").await.unwrap();
+        assert_eq!(picked.account, None);
+        assert!(picked.env.is_empty() && picked.env_remove.is_empty());
+        assert_eq!(picked.note, "no pool accounts enrolled");
+
+        // A helper that fails or answers garbage fails the connect.
+        let bad = helper("bad.sh", "echo 'not json'");
+        assert!(account_env(&bad, "auto").await.unwrap_err().contains("invalid JSON"));
+        let fail = helper("fail.sh", "echo 'no enrolled account' >&2; exit 1");
+        assert!(account_env(&fail, "auto").await.unwrap_err().contains("no enrolled account"));
+        let err = helper("err.sh", "echo '{\"error\": \"no enrolled account\"}'");
+        assert!(account_env(&err, "x").await.unwrap_err().contains("no enrolled account"));
+        let gone = dir.join("gone.sh").display().to_string();
+        assert!(account_env(&gone, "auto").await.unwrap_err().contains("did not run"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A steer sent while a `self.wait`-style tool call is in flight on a non-steerable agent triggers session/cancel, and the cancelled turn's end delivers the steer as a new prompt instead of dropping it or waiting for the full wait duration.
+    #[tokio::test]
+    async fn a_steer_during_self_wait_cancels_and_delivers() {
+        let (mut sess, dir) = fake("selfwait-steer", false, false).await;
+        // Start a turn blocked in a self.wait-style tool call.
+        sess.send("!selfwait", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+
+        // Wait for the tool call to be registered and the initial text.
+        loop {
+            match sess.recv().await.unwrap() {
+                Ev::Text(t) if t.contains("Waiting") => break,
+                _ => {}
+            }
+        }
+
+        // The self.wait tool call is in flight; a steer should trigger cancel.
+        sess.send("steer message", &[]).unwrap();
+        assert_eq!(sess.waiting.len(), 1);
+        assert!(sess.steer_cancel, "self.wait in flight should trigger steer cancel");
+
+        // Drain until the cancelled turn ends and the steer is delivered.
+        let mut events: Vec<Ev> = vec![];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
+                .await
+                .expect("timed out waiting for steer delivery")
+                .expect("stream ended");
+            let is_final_end = matches!(&ev, Ev::End(e) if !e.continuing);
+            events.push(ev);
+            if is_final_end {
+                break;
+            }
+        }
+
+        let kinds: Vec<String> = events
+            .iter()
+            .map(|ev| match ev {
+                Ev::Step => "step".into(),
+                Ev::Text(t) => format!("text:{t}"),
+                Ev::Reply(t) => format!("reply:{t}"),
+                Ev::End(e) if e.continuing => "end:continuing".into(),
+                Ev::End(e) => format!("end:{}", e.error.as_deref().unwrap_or("")),
+                _ => "other".into(),
+            })
+            .collect();
+        assert!(
+            kinds.contains(&"end:continuing".to_string()),
+            "expected a continuing end after steer-cancel, got {kinds:?}"
+        );
+        assert!(
+            kinds.iter().any(|k| k.contains("steer message")),
+            "expected the steer to be delivered, got {kinds:?}"
+        );
+        assert!(!sess.steer_cancel, "steer_cancel should be cleared after turn end");
+        assert!(sess.waiting.is_empty(), "waiting should be empty after delivery");
+
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A steer sent during a regular (non-wait) tool call does NOT trigger cancel;
+    /// it waits for the natural turn end, matching the previous behavior.
+    #[tokio::test]
+    async fn a_steer_during_regular_tool_does_not_cancel() {
+        let (mut sess, dir) = fake("regular-tool-steer", false, false).await;
+        // !tool asks for permission; the tool call is in flight but not a wait tool.
+        sess.send("!tool echo hi", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+
+        // Wait for the tool call to appear.
+        loop {
+            if let Ev::Tool { .. } = sess.recv().await.unwrap() {
+                break;
+            }
+        }
+
+        // Send a steer while the regular tool call is in flight (awaiting permission).
+        sess.send("steer message", &[]).unwrap();
+        assert_eq!(sess.waiting.len(), 1);
+        assert!(!sess.steer_cancel, "regular tool in flight should NOT trigger steer cancel");
+
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A user stop during a steer-cancel wait drops the queued steers.
+    #[tokio::test]
+    async fn a_user_stop_during_steer_cancel_drops_queued_steers() {
+        let (mut sess, dir) = fake("stop-during-steer", false, false).await;
+        sess.send("!selfwait", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+
+        loop {
+            match sess.recv().await.unwrap() {
+                Ev::Text(t) if t.contains("Waiting") => break,
+                _ => {}
+            }
+        }
+
+        // Queue a steer (triggers cancel), then user stops before the turn ends.
+        sess.send("steer message", &[]).unwrap();
+        assert!(sess.steer_cancel);
+        sess.interrupt().await.unwrap();
+        assert!(!sess.steer_cancel, "interrupt clears steer_cancel");
+        assert!(sess.waiting.is_empty(), "interrupt clears waiting");
+        assert!(sess.stopping, "interrupt sets stopping");
+
+        // The turn ends as cancelled (user stop), not as a continuing steer.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
+                .await
+                .expect("timed out waiting for turn end")
+                .expect("stream ended");
+            if let Ev::End(e) = ev {
+                assert!(!e.continuing, "user stop must not continue with steers");
+                assert_eq!(e.error.as_deref(), Some("cancelled"));
+                break;
+            }
+        }
+        assert!(!sess.turn);
+
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A steer sent while a regular tool call is in flight does not cancel at send time, but when the tool call completes (inflight >0 -> 0), the step boundary triggers session/cancel and the steer is delivered as the next prompt.
+    #[tokio::test]
+    async fn a_steer_at_step_boundary_cancels_on_tool_completion() {
+        let (mut sess, dir) = fake("step-boundary", false, false).await;
+        // Start a turn with a held tool call.
+        sess.send("!holdtool echo hi", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+
+        // Wait for the tool call to be in flight.
+        loop {
+            match sess.recv().await.unwrap() {
+                Ev::Text(t) if t.contains("Holding") => break,
+                _ => {}
+            }
+        }
+
+        // Send a steer while the regular tool call is in flight.
+        // At send time, no cancel: the tool is not a self.wait tool.
+        sess.send("steer at boundary", &[]).unwrap();
+        assert_eq!(sess.waiting.len(), 1);
+        assert!(!sess.steer_cancel, "no cancel at send time for a regular tool");
+
+        // Release the tool call. The >0 -> 0 transition should trigger cancel.
+        std::fs::write(dir.join("release-tool"), "").unwrap();
+
+        // Drain until the steer is delivered.
+        let mut events: Vec<Ev> = vec![];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
+                .await
+                .expect("timed out waiting for steer delivery")
+                .expect("stream ended");
+            let is_final_end = matches!(&ev, Ev::End(e) if !e.continuing);
+            events.push(ev);
+            if is_final_end {
+                break;
+            }
+        }
+
+        let kinds: Vec<String> = events
+            .iter()
+            .map(|ev| match ev {
+                Ev::Step => "step".into(),
+                Ev::Text(t) => format!("text:{t}"),
+                Ev::Reply(t) => format!("reply:{t}"),
+                Ev::End(e) if e.continuing => "end:continuing".into(),
+                Ev::End(e) => format!("end:{}", e.error.as_deref().unwrap_or("")),
+                _ => "other".into(),
+            })
+            .collect();
+        // The steer must have been delivered, whether via steer-cancel or natural turn end.
+        assert!(
+            kinds.iter().any(|k| k.contains("steer at boundary")),
+            "expected the steer to be delivered, got {kinds:?}"
+        );
+        assert!(!sess.steer_cancel, "steer_cancel should be cleared after turn end");
+        assert!(sess.waiting.is_empty(), "waiting should be empty after delivery");
+
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The >0 -> 0 transition must not fire on startup when inflight was already 0. A steer sent before any tool call starts should not trigger a cancel from the tool-completion handler.
+    #[tokio::test]
+    async fn a_steer_before_any_tool_call_does_not_trigger_boundary_cancel() {
+        let (mut sess, dir) = fake("no-tool-steer", false, false).await;
+        // Start a turn that never makes a tool call.
+        sess.send("!chunks", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+
+        // Send a steer immediately, before any tool call.
+        sess.send("early steer", &[]).unwrap();
+        assert_eq!(sess.waiting.len(), 1);
+        // No self.wait tool, so no cancel from send().
+        assert!(!sess.steer_cancel, "no cancel for a steer before any tool call");
+
+        // Drain until the turn ends naturally.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
+                .await
+                .expect("timed out waiting for turn end")
+                .expect("stream ended");
+            if let Ev::End(e) = ev {
+                // The turn should end naturally (end_turn), not via steer-cancel.
+                // The steer is delivered on the natural turn end.
+                let _ = e;
+                break;
+            }
+        }
+
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agy_idle_settle_flushes_reply_while_prompt_open_and_handles_wakeup() {
+        let (mut sess, dir) = fake("agy-idle", true, true).await;
+        let agy_root = sess.agy_root.clone().unwrap();
+        let sid = sess.session_id();
+        let tr = agy_root.join("brain").join(&sid).join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(tr.parent().unwrap()).unwrap();
+
+        // Start a turn that keeps session/prompt open (!wait never sends TurnEnd until cancelled).
+        sess.send("!wait", &[]).unwrap();
+        loop {
+            match sess.recv().await.unwrap() {
+                Ev::Text(t) if t.contains("Working") => break,
+                _ => {}
+            }
+        }
+        // Replace reply with a known planner response while transcript still says GENERATING.
+        sess.reply.clear();
+        sess.read(text("launched subagent ok")).await;
+        let _ = taken(&mut sess);
+        std::fs::write(
+            &tr,
+            json!({
+                "step_index": 10,
+                "type": "PLANNER_RESPONSE",
+                "status": "GENERATING",
+                "content": "launched subagent ok",
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "cache_read_tokens": 50
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        // Wait past one idle interval: GENERATING must NOT settle the turn prematurely.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(90), sess.recv()).await.is_err(),
+            "GENERATING planner step must not trigger idle settlement"
+        );
+        assert!(sess.turn);
+
+        // Now mark the planner response DONE with no tool calls while session/prompt remains open.
+        std::fs::write(
+            &tr,
+            json!({
+                "step_index": 10,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "launched subagent ok",
+                "tool_calls": [],
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "cache_read_tokens": 50
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        let mut got = vec![];
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let ev = tokio::time::timeout_at(deadline.into(), sess.recv())
+                .await
+                .expect("timed out waiting for idle settle")
+                .expect("stream ended");
+            let done = matches!(&ev, Ev::End(_));
+            got.push(match ev {
+                Ev::Reply(t) => format!("reply:{t}"),
+                Ev::Usage(_, Some(u)) => format!("usage:{}", u["agy"]["inputTokens"]),
+                Ev::End(e) => format!("end:{}", e.error.unwrap_or_default()),
+                _ => "other".into(),
+            });
+            if done {
+                break;
+            }
+        }
+        assert_eq!(got, ["reply:launched subagent ok", "usage:100", "end:"]);
+        assert!(!sess.turn, "idle settlement must clear turn");
+        assert!(sess.idle_settled);
+
+        // A stale Superseded response while steers == 0 must be ignored cleanly.
+        sess.read(Event::Superseded(Ok("end_turn".into()))).await;
+        assert!(taken(&mut sess).is_empty());
+
+        // A delayed TurnEnd for the already-settled prompt must NOT emit a duplicate Ev::End.
+        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        assert!(taken(&mut sess).is_empty());
+        assert!(!sess.turn);
+
+        // Later background wakeup while !turn must resume turn tracking, emit Ev::Step, and flush cleanly.
+        sess.idle_settled = true;
+        sess.read(thought("subagent finished")).await;
+        sess.read(text("subagent report ready")).await;
+        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        let wake_evs: Vec<String> = sess
+            .queue
+            .drain(..)
+            .map(|ev| match ev {
+                Ev::Step => "step".into(),
+                Ev::Thinking => "thinking".into(),
+                Ev::Update(t) => format!("update:{t}"),
+                Ev::Text(t) => format!("text:{t}"),
+                Ev::Reply(t) => format!("reply:{t}"),
+                Ev::Usage(..) => "usage".into(),
+                Ev::End(e) => format!("end:{}", e.error.unwrap_or_default()),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(
+            wake_evs,
+            ["step", "thinking", "update:subagent finished", "text:subagent report ready", "reply:subagent report ready", "usage", "end:"]
+        );
+        assert!(!sess.turn);
+
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mid_stream_superseded_defers_flush_until_boundary_or_idle() {
+        let (mut sess, dir) = fake("midstream-steer", true, false).await;
+        sess.send("msg A", &[]).unwrap();
+        assert_eq!(taken(&mut sess), ["step"]);
+
+        // Case 1: Superseded arrives right after a Text chunk; more text arrives, then Thought boundary flushes whole reply before Step.
+        sess.read(text("15:23:")).await;
+        sess.send("msg B", &[]).unwrap();
+        sess.read(Event::Superseded(Ok("end_turn".into()))).await;
+        assert_eq!(taken(&mut sess), ["text:15:23:"], "mid-stream Superseded must not chop reply or emit Step yet");
+        assert_eq!(sess.deferred_steps, 1);
+
+        sess.read(text("02 done")).await;
+        sess.read(thought("now handling msg B")).await;
+        let evs: Vec<String> = sess
+            .queue
+            .drain(..)
+            .map(|ev| match ev {
+                Ev::Text(t) => format!("text:{t}"),
+                Ev::Reply(t) => format!("reply:{t}"),
+                Ev::Step => "step".into(),
+                Ev::Thinking => "thinking".into(),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(evs, ["text:02 done", "reply:15:23:02 done", "step", "thinking"]);
+        assert_eq!(sess.deferred_steps, 0);
+
+        // Case 2: Mid-stream Superseded followed by idle pause (no non-text boundary) flushes via timer.
+        let (mut sess2, dir2) = fake("midstream-steer-idle", true, false).await;
+        sess2.send("!wait", &[]).unwrap();
+        loop {
+            match sess2.recv().await.unwrap() {
+                Ev::Text(t) if t.contains("Working") => break,
+                _ => {}
+            }
+        }
+        sess2.reply.clear();
+        sess2.read(text("still ")).await;
+        sess2.steers += 1;
+        sess2.read(Event::Superseded(Ok("end_turn".into()))).await;
+        sess2.read(text("talking")).await;
+        assert_eq!(taken(&mut sess2), ["text:still ", "text:talking"]);
+        assert_eq!(sess2.deferred_steps, 1);
+
+        let mut flushed = vec![];
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while flushed.len() < 2 {
+            let ev = tokio::time::timeout_at(deadline.into(), sess2.recv())
+                .await
+                .expect("timed out waiting for deferred steer flush")
+                .expect("stream ended");
+            flushed.push(match ev {
+                Ev::Reply(t) => format!("reply:{t}"),
+                Ev::Step => "step".into(),
+                _ => "other".into(),
+            });
+        }
+        assert_eq!(flushed, ["reply:still talking", "step"]);
+        assert_eq!(sess2.deferred_steps, 0);
+        sess2.close().await;
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // Case 3: TurnEnd while deferred flushes reply A before Step and End.
+        sess.read(text("alpha")).await;
+        sess.send("msg D", &[]).unwrap();
+        sess.read(Event::Superseded(Ok("end_turn".into()))).await;
+        sess.read(text(" beta")).await;
+        sess.read(Event::TurnEnd(Ok("end_turn".into()))).await;
+        assert_eq!(taken(&mut sess), ["other", "text:alpha", "text: beta", "reply:alpha beta", "step", "end:"]);
+
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

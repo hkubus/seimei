@@ -28,7 +28,7 @@ use crate::watches::{self, DEFAULT_HOURS, NOTE_TRIGGERS, NewRule, TRIGGERS, WAKE
 use crate::workers::harness::transcript;
 use crate::workers::{ACTIVE, EFFORTS, MODELS, Pool, Summon, Worker, slug};
 
-/// data/tools.json: the dispatcher's server, "shikigami" (ask, board, show_image, send_file, show_artifact, after_reboot, message_peer), and "session" (`seimei mcp`).
+/// data/tools.json: the dispatcher's server, "shikigami" (ask, board, show_image, send_file, show_artifact, after_reboot, message_peer, broadcast_channel), and "session" (`seimei mcp`).
 pub(crate) static SERVER: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(include_str!("../data/tools.json")).expect("tools.json"));
 
@@ -368,11 +368,11 @@ pub fn share(
     a: &Value,
     from: Value,
 ) -> Value {
-    share_with(|ev| { events.add(ev); }, files, uploads, denied, tool, a, from)
+    share_with(|ev| events.add(ev).map(|_| ()), files, uploads, denied, tool, a, from)
 }
 
 fn share_with(
-    emit: impl FnOnce(Value),
+    emit: impl FnOnce(Value) -> Result<(), String>,
     files: &Files,
     uploads: &Uploads,
     denied: &[String],
@@ -415,8 +415,11 @@ fn share_with(
     } else {
         format!("Sent {} to the user.", as_text(&ev["name"]))
     };
-    emit(ev);
-    text(&said, false)
+    // The user saw it only if the event persisted and fanned out: a failed append says so instead of claiming success.
+    match emit(ev) {
+        Ok(()) => text(&said, false),
+        Err(e) => text(&format!("Could not show it: the event log is not writable ({e})"), true),
+    }
 }
 
 /// show_artifact for whoever calls it: validates kind, size, UTF-8, and denied paths, stores mode 0600, and emits an artifact event.
@@ -427,11 +430,11 @@ pub fn share_artifact(
     a: &Value,
     from: Value,
 ) -> Value {
-    share_artifact_with(|ev| { events.add(ev); }, artifacts, denied, a, from)
+    share_artifact_with(|ev| events.add(ev).map(|_| ()), artifacts, denied, a, from)
 }
 
 fn share_artifact_with(
-    emit: impl FnOnce(Value),
+    emit: impl FnOnce(Value) -> Result<(), String>,
     artifacts: &Artifacts,
     denied: &[String],
     a: &Value,
@@ -487,8 +490,10 @@ fn share_artifact_with(
     for (k, v) in from.as_object().into_iter().flatten() {
         ev[k] = v.clone();
     }
-    emit(ev);
-    text(&format!("Shown artifact \"{title}\" to the user."), false)
+    match emit(ev) {
+        Ok(()) => text(&format!("Shown artifact \"{title}\" to the user."), false),
+        Err(e) => text(&format!("Could not show the artifact: the event log is not writable ({e})"), true),
+    }
 }
 
 /// head, then as many of the newest lines as fit in PEEK_MAX, saying where the rest is when some are left out.
@@ -618,14 +623,17 @@ fn upper_first(s: &str) -> String {
     it.next().map(|c| c.to_uppercase().chain(it).collect()).unwrap_or_default()
 }
 
-/// The shikigami MCP server spec for one worker: `message_peer` is listed only when the worker has allowed peers,
-/// and the swarm tools only when it belongs to a swarm. A swarm member never gets the user-direct tools
-/// (ask, show_image, send_file, show_artifact): it talks to the coordinator on the swarm board instead.
-pub fn shikigami_spec(has_peers: bool, in_swarm: bool) -> Value {
+/// The shikigami MCP server spec for one worker: `message_peer` is listed when it has allowed peers or channels,
+/// `broadcast_channel` only when it has channels, and the swarm tools only when it belongs to a swarm.
+/// A swarm member never gets the user-direct tools (ask, show_image, send_file, show_artifact): it talks to the coordinator on the swarm board instead.
+pub fn shikigami_spec(has_peers: bool, has_channels: bool, in_swarm: bool) -> Value {
     let mut spec = SERVER["shikigami"].clone();
     if let Some(tools) = spec["tools"].as_array_mut() {
-        if !has_peers {
+        if !has_peers && !has_channels {
             tools.retain(|t| t["name"] != "message_peer");
+        }
+        if !has_channels {
+            tools.retain(|t| t["name"] != "broadcast_channel");
         }
         if !in_swarm {
             tools.retain(|t| t["name"] != "swarm_post" && t["name"] != "swarm_read");
@@ -634,6 +642,52 @@ pub fn shikigami_spec(has_peers: bool, in_swarm: bool) -> Value {
         }
     }
     spec
+}
+
+/// Parses optional `channels` (array) and/or `channel` (single string shorthand) tool arguments.
+fn parse_channels_arg(a: &Value) -> Result<Option<Vec<String>>, String> {
+    let mut provided = false;
+    let mut out = vec![];
+    match a.get("channels") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            provided = true;
+            for item in items {
+                let s = as_text(item);
+                if !s.trim().is_empty() {
+                    out.push(s);
+                }
+            }
+        }
+        Some(_) => return Err("channels must be a list of channel names.".into()),
+    }
+    match a.get("channel") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => {
+            provided = true;
+            if !s.trim().is_empty() {
+                out.push(s.clone());
+            }
+        }
+        Some(_) => return Err("channel must be a channel name string.".into()),
+    }
+    Ok(provided.then_some(out))
+}
+
+/// Parses optional `max_channel_messages` within `[1, HARD_MAX_CHANNEL_MESSAGES]`.
+fn parse_max_channel_messages(a: &Value) -> Result<Option<u32>, String> {
+    match a.get("max_channel_messages") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let parsed = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+            let cap = crate::workers::HARD_MAX_CHANNEL_MESSAGES;
+            parsed
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| (1..=cap).contains(&n))
+                .map(Some)
+                .ok_or_else(|| format!("max_channel_messages must be an integer between 1 and {cap}."))
+        }
+    }
 }
 
 /// The summon tool as listed: tools.json's with the plan's models and contexts, plus a tools option when plugins can be granted and a harness option when config has ACP agents.
@@ -720,6 +774,11 @@ fn summon_spec_with(
             ),
         };
         props["harness"] = json!({"type": "string", "enum": harness, "description": desc});
+    }
+    if agents.values().any(|a| a.account_command.is_some()) {
+        props["account"] = json!({"type": "string",
+            "description": "login account for an agent whose config sets account_command: auto (the least-used \
+                           pool account) or an enrolled account name; default auto"});
     }
     if drop_effort_context && let Some(req) = t["inputSchema"]["required"].as_array_mut() {
         req.retain(|v| v != "effort" && v != "context");
@@ -888,7 +947,7 @@ impl Tools {
                     Ok(()) => {
                         // A message to a shikigami that asks answers it: its open card settles in its owning thread.
                         if asked {
-                            self.pool.events_for(owner_thread.as_deref()).add(json!({
+                            let _ = self.pool.events_for(owner_thread.as_deref()).add(json!({
                                 "type": "worker",
                                 "event": "settled",
                                 "worker": w.id,
@@ -977,8 +1036,26 @@ impl Tools {
                 let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
                 let (effort, model) = (arg(a, "effort"), arg(a, "model"));
                 let quiet = a.get("quiet").and_then(Value::as_bool);
+                let channels = match parse_channels_arg(a) {
+                    Ok(c) => c,
+                    Err(e) => return text(&format!("Could not tune: {e}"), true),
+                };
+                let max_channel_messages = match parse_max_channel_messages(a) {
+                    Ok(m) => m,
+                    Err(e) => return text(&format!("Could not tune: {e}"), true),
+                };
                 let pick = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
-                match w.tune(pick(&effort).as_deref(), pick(&model).as_deref(), quiet, "seimei").await {
+                match w
+                    .tune(
+                        pick(&effort).as_deref(),
+                        pick(&model).as_deref(),
+                        quiet,
+                        channels,
+                        max_channel_messages,
+                        "seimei",
+                    )
+                    .await
+                {
                     Err(e) => text(&e, true),
                     Ok(changed) if changed.is_empty() => text(&format!("{} already runs like that.", w.name()), false),
                     Ok(changed) => {
@@ -987,6 +1064,7 @@ impl Tools {
                     }
                 }
             }
+            "recall" => self.recall(a).await,
             "usage" => {
                 let _ = self.usage.refresh_agy(60.0).await;
                 let me = self.clone();
@@ -1091,6 +1169,7 @@ impl Tools {
                         tools: (a["tools"].as_array().into_iter().flatten()).map(as_text).collect(),
                         mode: None,
                         harness: Some(arg(a, "harness")).filter(|h| !h.is_empty()),
+                        account: None,
                         worktree: (workspace == "worktree").then_some(branch.clone()),
                         quiet,
                         ephemeral: false,
@@ -1099,6 +1178,8 @@ impl Tools {
                         role: Some(role.clone()).filter(|r| !r.is_empty()),
                         can_message: vec![],
                         max_peer_turns: None,
+                        channels: vec![],
+                        max_channel_messages: None,
                         swarm: Some(s.id.clone()),
                         owner_thread: s.owner_thread.clone(),
                         // The roster entry is registered inside summon, before the session starts, so the
@@ -1325,6 +1406,14 @@ impl Tools {
                 }
             }
         };
+        let channels = match parse_channels_arg(a) {
+            Ok(c) => c.unwrap_or_default(),
+            Err(e) => return text(&format!("Could not summon: {e}"), true),
+        };
+        let max_channel_messages = match parse_max_channel_messages(a) {
+            Ok(m) => m,
+            Err(e) => return text(&format!("Could not summon: {e}"), true),
+        };
         let context =
             opt("context").unwrap_or_else(|| crate::plan::get().contexts().last().copied().unwrap_or("256k").into());
         let task_brief = arg(a, "task");
@@ -1343,6 +1432,7 @@ impl Tools {
             tools,
             mode: opt("mode"),
             harness: opt("harness"),
+            account: opt("account"),
             worktree: opt("worktree"),
             quiet: flag(&a["quiet"]),
             ephemeral: flag(&a["ephemeral"]),
@@ -1354,6 +1444,8 @@ impl Tools {
             swarm: opt("swarm_id"),
             swarm_member: None,
             owner_thread: thread_id,
+            channels,
+            max_channel_messages,
         };
         let w = match self.pool.summon(s).await {
             Ok(w) => w,
@@ -1393,6 +1485,11 @@ impl Tools {
                 })
                 .collect();
             said += &format!(" Linked peers: {}.", peers.join(", "));
+        }
+        if !r.channels.is_empty() {
+            let chs: Vec<String> = r.channels.iter().map(|c| format!("#{c}")).collect();
+            let cap = r.max_channel_messages.unwrap_or(crate::workers::DEFAULT_MAX_CHANNEL_MESSAGES);
+            said += &format!(" Channels: {} (max {cap} msgs).", chs.join(", "));
         }
         if let Some(t) = &r.worktree {
             said += &format!(" It works in its own worktree on branch {}, made from {}.", t.branch, t.repo);
@@ -1561,7 +1658,7 @@ impl Tools {
                 if summary.is_empty() {
                     return text("Not written: the text is empty.", true);
                 }
-                self.events.add(json!({"type": "voice_summary", "call": call, "summary": summary}));
+                let _ = self.events.add(json!({"type": "voice_summary", "call": call, "summary": summary}));
                 text("Written onto the call's card.", false)
             }
             "end_call" | "mute_call" | "unmute_call" => {
@@ -1655,6 +1752,24 @@ impl Tools {
             "session_spawn" => self.session_spawn(a),
             "session_close" => self.session_close(a),
             _ => text(&format!("Tool '{name}' not found"), true),
+        }
+    }
+
+    /// Ranked BM25 search over local memory files, tasks, and conversational events.
+    async fn recall(&self, a: &Value) -> Value {
+        let q = arg(a, "q");
+        if q.trim().is_empty() {
+            return text("recall needs a non-empty query `q`.", true);
+        }
+        let scope = a["scope"].as_str().map(String::from);
+        let limit = a["limit"].as_u64().map(|n| n as usize).unwrap_or(crate::memory::DEFAULT_LIMIT);
+        let state = self.pool.state().to_path_buf();
+        let res = tokio::task::spawn_blocking(move || crate::memory::search(&state, &q, scope.as_deref(), limit))
+            .await
+            .unwrap_or_else(|e| Err(format!("recall task failed: {e}")));
+        match res {
+            Ok(hits) => text(&crate::memory::format_hits(&hits), false),
+            Err(e) => text(&e, true),
         }
     }
 
@@ -2716,8 +2831,8 @@ mod tests {
     }
 
     #[test]
-    fn shikigami_spec_gates_message_peer_swarm_tools_and_summon_lists_peer_fields() {
-        let without = shikigami_spec(false, false);
+    fn shikigami_spec_gates_message_peer_channel_swarm_tools_and_summon_lists_peer_fields() {
+        let without = shikigami_spec(false, false, false);
         let names_without: Vec<&str> = without["tools"]
             .as_array()
             .unwrap()
@@ -2725,25 +2840,36 @@ mod tests {
             .filter_map(|t| t["name"].as_str())
             .collect();
         assert!(!names_without.contains(&"message_peer"), "{names_without:?}");
+        assert!(!names_without.contains(&"broadcast_channel"), "{names_without:?}");
         assert!(!names_without.contains(&"swarm_post"), "{names_without:?}");
         assert!(!names_without.contains(&"swarm_read"), "{names_without:?}");
         assert!(names_without.contains(&"ask"), "{names_without:?}");
 
-        let with = shikigami_spec(true, true);
+        let with_swarm = shikigami_spec(true, false, true);
         let names_with: Vec<&str> =
-            with["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+            with_swarm["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names_with.contains(&"swarm_post"), "{names_with:?}");
         assert!(names_with.contains(&"swarm_read"), "{names_with:?}");
-        let mp = with["tools"].as_array().unwrap().iter().find(|t| t["name"] == "message_peer").unwrap();
+        let mp = with_swarm["tools"].as_array().unwrap().iter().find(|t| t["name"] == "message_peer").unwrap();
         assert_eq!(mp["inputSchema"]["required"], json!(["worker", "text"]));
         assert_eq!(mp["inputSchema"]["properties"]["rotate"]["type"], "boolean");
 
-        // A worker with peers but no swarm gets message_peer and not the swarm tools.
-        let peers_only = shikigami_spec(true, false);
+        // A worker with peers but no swarm or channel gets message_peer and neither swarm nor broadcast tools.
+        let peers_only = shikigami_spec(true, false, false);
         let names_po: Vec<&str> =
             peers_only["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names_po.contains(&"message_peer"), "{names_po:?}");
+        assert!(!names_po.contains(&"broadcast_channel"), "{names_po:?}");
         assert!(!names_po.contains(&"swarm_post"), "{names_po:?}");
+
+        // A worker in a shared channel gets message_peer and broadcast_channel.
+        let with_chan = shikigami_spec(false, true, false);
+        let names_chan: Vec<&str> =
+            with_chan["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names_chan.contains(&"message_peer"), "{names_chan:?}");
+        assert!(names_chan.contains(&"broadcast_channel"), "{names_chan:?}");
+        let bc = with_chan["tools"].as_array().unwrap().iter().find(|t| t["name"] == "broadcast_channel").unwrap();
+        assert_eq!(bc["inputSchema"]["required"], json!(["channel", "text"]));
 
         // A swarm member gets the swarm tools but none of the user-direct ones: it talks to the
         // coordinator on the board, never to the user in chat.
@@ -2759,5 +2885,9 @@ mod tests {
         assert_eq!(props["can_message"]["type"], "array");
         assert_eq!(props["max_peer_turns"]["minimum"], 1);
         assert_eq!(props["max_peer_turns"]["maximum"], crate::workers::HARD_MAX_PEER_TURNS);
+        assert_eq!(props["channel"]["type"], "string");
+        assert_eq!(props["channels"]["type"], "array");
+        assert_eq!(props["max_channel_messages"]["minimum"], 1);
+        assert_eq!(props["max_channel_messages"]["maximum"], crate::workers::HARD_MAX_CHANNEL_MESSAGES);
     }
 }

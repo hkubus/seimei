@@ -98,6 +98,7 @@ async fn acp_shikigami() {
         tools: vec!["music".into(), "acptest-notes".into(), "acptest-web".into()],
         mode: None,
         harness: Some(harness.into()),
+        account: None,
         worktree: None,
         quiet: false,
         ephemeral: false,
@@ -109,6 +110,8 @@ async fn acp_shikigami() {
         swarm: None,
         swarm_member: None,
         owner_thread: None,
+        channels: vec![],
+        max_channel_messages: None,
     };
     let e = pool.summon(summon("acp:nope")).await.err().unwrap();
     assert!(e.contains("acp:fake"), "{e}");
@@ -295,7 +298,7 @@ async fn acp_shikigami() {
     );
 
     // 10. What only the default harness can do.
-    for e in [w.tune(Some("high"), None, None, "the user").await.err(), w.hand_over().await.err(), w.release().await.err()] {
+    for e in [w.tune(Some("high"), None, None, None, None, "the user").await.err(), w.hand_over().await.err(), w.release().await.err()] {
         assert!(e.as_deref().is_some_and(|e| e.contains("runs on the ACP agent fake")), "{e:?}");
     }
 
@@ -484,6 +487,7 @@ async fn acp_multiplexed_shikigami() {
         tools: vec![],
         mode: None,
         harness: Some("acp:mux".into()),
+        account: None,
         worktree: None,
         quiet: false,
         ephemeral: false,
@@ -495,6 +499,8 @@ async fn acp_multiplexed_shikigami() {
         swarm: None,
         swarm_member: None,
         owner_thread: None,
+        channels: vec![],
+        max_channel_messages: None,
     };
 
     // 1. Two concurrent shikigami in one folder share one OS process.

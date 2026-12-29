@@ -327,16 +327,19 @@ async fn send_to_thread(app: &Arc<App>, t: &Arc<ProjectThread>, b: &mut Value) -
         if let Some(c) = cid.as_deref() {
             uev["cid"] = json!(c);
         }
-        let user_ev = t.log.add(uev);
+        let user_ev = t.log.add(uev).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
         let user_id = user_ev["id"].as_i64().unwrap_or(0);
         let reply_text = commands::run_thread(app, t, cmd_name, cmd_arg).await;
-        let reply_ev = t.log.add(json!({
-            "type": "assistant",
-            "text": reply_text,
-            "lane": "c",
-            "re": user_id,
-            "command": cmd_name,
-        }));
+        let reply_ev = t
+            .log
+            .add(json!({
+                "type": "assistant",
+                "text": reply_text,
+                "lane": "c",
+                "re": user_id,
+                "command": cmd_name,
+            }))
+            .map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
         app.threads.touch_activity(&t.id);
         return Ok(json!({
             "ok": true,

@@ -185,9 +185,20 @@ class Page(val kind: String, id: String) {
         drawn = raw.size
     }
 
-    private fun finish(added: List<JSONObject>): Boolean {
-        // The sent message arrived: its dimmed copy goes (the oldest, when the transcript's text differs).
-        for (e in added) if (e.str("type") == "user" && sent.isNotEmpty()) sent.remove(sent.firstOrNull { it.text == e.str("text") } ?: sent.first())
+    private fun finish(added: List<JSONObject>, reset: Boolean = false): Boolean {
+        // Remove a pending bubble when a matching user echo arrives (by cid or exact non-peer text/files), including after a reset catch-up.
+        val source = if (reset) raw else added
+        for (e in source) {
+            if (e.str("type") == "user" && e.str("from_worker").isEmpty() && sent.isNotEmpty()) {
+                val cid = e.str("cid")
+                val txt = e.str("text")
+                val hit = (if (cid.isNotEmpty()) sent.firstOrNull { it.cid == cid } else null)
+                    ?: if (txt.isNotEmpty()) sent.firstOrNull { it.text == txt }
+                    else if ((e.optJSONArray("files")?.length() ?: 0) > 0) sent.firstOrNull { it.sending.isNotEmpty() }
+                    else null
+                if (hit != null) sent.remove(hit)
+            }
+        }
         for (e in added) if (e.opt("id") is Number) last = maxOf(last, e.getLong("id"))
         items = chat.items.toList()
         return true
@@ -199,7 +210,7 @@ class Page(val kind: String, id: String) {
             last = 0L
             gapAt = 0L
             redraw(evs)
-            return finish(evs)
+            return finish(evs, reset = true)
         }
         if (evs.isEmpty()) return false
         val byId = HashMap<String, Int>(raw.size)
@@ -256,6 +267,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     var harness by mutableStateOf(""); protected set
     var live by mutableStateOf(""); protected set
     var liveLane by mutableStateOf("c"); protected set
+    var liveRe by mutableStateOf(0L); protected set
     var items by mutableStateOf<List<Item>>(emptyList()); protected set
     var trail by mutableStateOf<List<Item>>(emptyList()); protected set
     var waiting by mutableStateOf(0); protected set
@@ -347,9 +359,13 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected var costFetched = 0L
     /** Counts page opens, so a slow answer for a page no longer wanted is dropped. */
     protected var opening = 0
+    /** Live worker/thread events buffered while an uncached page fetch is in flight. */
+    private var openingTargetId: String? = null
+    private val openingBuffer = ArrayList<JSONObject>()
 
     private val deltaBuf = StringBuilder()
     private var deltaLane = "c"
+    private var deltaRe = 0L
     private var deltaFlush: Job? = null
     private var lastDeltaFlush = 0L
     private var asrCheckedAt = 0L
@@ -378,6 +394,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected open suspend fun onBeforeRestore() {}
     protected open fun onHistoryMeta(r: JSONObject) {}
     protected open fun onHistoryLoaded() = rebuild()
+    protected open fun onChatReset() {}
     protected open fun onChatEvent(ev: JSONObject) {}
     protected open fun onThreadChatEvent(tid: String, ev: JSONObject) {}
     protected open fun onActiveThreadReconnected() {}
@@ -631,6 +648,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         events = ArrayList()
         pending.clear()
         lastId = 0
+        onChatReset()
         rebuild()
     }
 
@@ -735,14 +753,23 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         deltaFlush?.cancel()
         deltaFlush = null
         deltaBuf.setLength(0)
+        deltaRe = 0L
+        liveRe = 0L
         if (live.isNotEmpty()) live = ""
     }
+
+    /** Placement of the streaming live bubble in a reversed list (`items.asReversed()`). */
+    fun liveInsertIndex(lane: String): Int =
+        if (lane == "c") chat.liveInsertIndex(liveRe, pending.isNotEmpty()) else -1
 
     protected fun flushDelta() {
         deltaFlush?.cancel()
         deltaFlush = null
         if (deltaBuf.isEmpty()) return
-        if (live.isEmpty()) liveLane = deltaLane
+        if (live.isEmpty()) {
+            liveLane = deltaLane
+            liveRe = deltaRe
+        }
         live += deltaBuf.toString()
         deltaBuf.setLength(0)
         lastDeltaFlush = System.currentTimeMillis()
@@ -752,7 +779,10 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     private fun pushDelta(ev: JSONObject) {
         val text = ev.str("text")
         if (text.isEmpty()) return
-        if (live.isEmpty() && deltaBuf.isEmpty()) deltaLane = if (ev.str("lane") == "t") "t" else "c"
+        if (live.isEmpty() && deltaBuf.isEmpty()) {
+            deltaLane = if (ev.str("lane") == "t") "t" else "c"
+            deltaRe = ev.optLong("re")
+        }
         deltaBuf.append(text)
         val elapsed = System.currentTimeMillis() - lastDeltaFlush
         if (elapsed >= policy.deltaCoalesceMs) {
@@ -822,6 +852,23 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             }
         }
         when (type) {
+            "reset" -> {
+                if (activeThreadId == null) {
+                    events = ArrayList()
+                    lastId = 0L
+                    clearLive()
+                    chatSave?.cancel()
+                    chatDirty = false
+                    viewModelScope.launch(Dispatchers.IO + NonCancellable) { store.drop(Store.CHAT) }
+                    onChatReset()
+                    rebuild()
+                } else {
+                    mainCache = ConvCache()
+                    chatSave?.cancel()
+                    chatDirty = false
+                    viewModelScope.launch(Dispatchers.IO + NonCancellable) { store.drop(Store.CHAT) }
+                }
+            }
             "state" -> if (activeThreadId == null) setState(ev) else applyStateToCache(ev, mainCache)
             "t_state" -> {
                 val tid = ev.str("thread")
@@ -964,13 +1011,20 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
 
     protected fun openPage(kind: String, id: String) {
         val token = ++opening
+        openingTargetId = null
+        openingBuffer.clear()
         page?.poll?.cancel()
         fun listedNow() = when (kind) {
             "worker" -> workers.firstOrNull { it.str("id") == id }
             "thread" -> threads.firstOrNull { it.str("id") == id } ?: allThreads?.firstOrNull { it.str("id") == id }
             else -> sessions.firstOrNull { it.optLong("pid").toString() == id }
         } ?: JSONObject()
+        val prevList = when (kind) { "worker" -> workers; "thread" -> threads; else -> null }
         val immediate = if (policy.showPageBeforeFetch) Page(kind, id).also { it.row = listedNow(); page = it } else null
+        // Buffer live worker/thread flashes before the async disk read starts so nothing emitted during store.read is dropped.
+        if (immediate == null && (kind == "worker" || kind == "thread")) {
+            openingTargetId = id
+        }
         viewModelScope.launch {
             val kept = withContext(Dispatchers.IO) { store.read(Store.pageKey(kind, id)) }
                 ?.takeIf { kind != "session" || it.optInt("shape") == Store.SESSION_SHAPE }
@@ -985,21 +1039,46 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                     pg.row = (kept.optJSONObject("row") ?: JSONObject()).merged(listedNow())
                     cached = pg
                 }
-                if (immediate == null) { page = pg; presence() }
+                if (immediate == null) {
+                    val early = if (openingTargetId == id) ArrayList(openingBuffer) else emptyList()
+                    openingTargetId = null
+                    openingBuffer.clear()
+                    if (early.isNotEmpty()) pg.take(early, reset = false)
+                    page = pg
+                    presence()
+                }
             }
             var activePg = cached ?: immediate
             try {
                 val r = if (kind == "session") fetchSession(id, cached?.next, cached?.row?.str("session_id").orEmpty(), dropOnReset = false)
                 else api.get("api/${kind}s/$id" + if (cached != null && cached.last > 0) "?after=${cached.last}" else "")
                 if (token != opening) return@launch
+                val buffered = if (openingTargetId == id) ArrayList(openingBuffer) else emptyList()
+                openingTargetId = null
+                openingBuffer.clear()
                 val pg = activePg ?: Page(kind, id)
                 activePg = pg
+                val curList = when (kind) { "worker" -> workers; "thread" -> threads; else -> null }
                 val freshListed = listedNow()
                 val prevNext = pg.next
                 val prevRow = pg.row.toString()
-                val changed = pg.take(r.getJSONArray("events").objects(), reset = cached == null || r.optBoolean("reset"))
+                // On Wear (showPageBeforeFetch), preserve live flashes newer than the initial HTTP snapshot instead of wiping them on reset.
+                val liveBeforeFetch = if (immediate != null && cached == null && !r.optBoolean("reset") && (kind == "worker" || kind == "thread")) pg.raw else emptyList()
+                var changed = pg.take(r.getJSONArray("events").objects(), reset = cached == null || r.optBoolean("reset"))
+                if (liveBeforeFetch.isNotEmpty()) {
+                    val newer = liveBeforeFetch.filter { it.opt("id") is Number && it.getLong("id") > pg.last }
+                    if (newer.isNotEmpty() && pg.take(newer, reset = false)) changed = true
+                }
+                if (buffered.isNotEmpty() && pg.take(buffered, reset = false)) changed = true
                 when (kind) {
-                    "worker", "thread" -> pg.row = pg.row.merged(freshListed).merged(r.getJSONObject(kind))
+                    "worker", "thread" -> {
+                        val fetched = r.getJSONObject(kind)
+                        pg.row = if (prevList != null && curList !== prevList && freshListed.length() > 0) {
+                            pg.row.merged(fetched).merged(freshListed)
+                        } else {
+                            pg.row.merged(freshListed).merged(fetched)
+                        }
+                    }
                     else -> { pg.row = pg.row.merged(freshListed); takeSession(pg, r) }
                 }
                 if (page !== pg) { page = pg; presence() }
@@ -1016,6 +1095,10 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                 if (immediate != null) immediate.note = "Can't reach server."
                 else snack = if (cached == null) "Can't reach server." else "Offline. Showing cached copy."
             } finally {
+                if (token == opening && openingTargetId == id) {
+                    openingTargetId = null
+                    openingBuffer.clear()
+                }
                 // Start session polling only after the initial fetch settles, so the two cannot race.
                 if (activeTransport && kind == "session" && token == opening && activePg != null && page === activePg && activePg.poll?.isActive != true) {
                     activePg.poll = viewModelScope.launch { pollSession(activePg) }
@@ -1066,13 +1149,21 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected fun refreshPage(after: Long? = null) {
         if (page?.kind == "session") return wakePage()
         val pg = page?.takeIf { (it.kind == "worker" || it.kind == "thread") && it.id.isNotEmpty() } ?: return
+        val prevList = if (pg.kind == "worker") workers else threads
         launchIo {
             val r = api.get("api/${pg.kind}s/${pg.id}?after=${after ?: pg.last}")
             if (page !== pg) return@launchIo
             val prevRow = pg.row.toString()
             val changed = pg.take(r.getJSONArray("events").objects(), reset = r.optBoolean("reset"))
-            val base = if (pg.kind == "worker") workers.firstOrNull { it.str("id") == pg.id }?.let { pg.row.merged(it) } ?: pg.row else pg.row
-            pg.row = base.merged(r.getJSONObject(pg.kind))
+            val curList = if (pg.kind == "worker") workers else threads
+            val liveRow = curList.firstOrNull { it.str("id") == pg.id }
+            val fetched = r.getJSONObject(pg.kind)
+            pg.row = if (curList !== prevList && liveRow != null) {
+                pg.row.merged(fetched).merged(liveRow)
+            } else {
+                val base = liveRow?.let { pg.row.merged(it) } ?: pg.row
+                base.merged(fetched)
+            }
             if (changed || pg.row.toString() != prevRow) { pg.dirty = true; savePage(pg) }
             if (pg.kind == "thread") onThreadViewed(pg)
         }
@@ -1085,12 +1176,15 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     }
 
     private fun workerEvent(ev: JSONObject) {
-        val pg = page?.takeIf { (it.kind == "worker" || it.kind == "thread") && it.id == ev.str("worker") } ?: return
+        val wid = ev.str("worker")
         val e = ev.optJSONObject("ev") ?: return
+        if (openingTargetId == wid) {
+            openingBuffer.add(e)
+            return
+        }
+        val pg = page?.takeIf { (it.kind == "worker" || it.kind == "thread") && it.id == wid } ?: return
         val prev = pg.last
         val id = if (e.opt("id") is Number) e.getLong("id") else null
-        // The page loaded the log a moment ago; skip what it already holds.
-        if (id != null && id <= prev) return
         if (e.str("type") in setOf("assistant", "tool", "update", "system", "approval")) pg.liveText = ""
         val gapped = id != null && prev > 0 && id > prev + 1 && pg.gapAt != id
         if (pg.take(listOf(e), reset = false)) { pg.dirty = true; savePage(pg) }
@@ -1100,6 +1194,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
 
     fun closePage() {
         opening++
+        openingTargetId = null
+        openingBuffer.clear()
         page?.poll?.cancel()
         page = null
         onPageClosed()
@@ -1116,18 +1212,21 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         pg.files = emptyList()
         val ask = pg.ask
         val shown = if (pg.kind != "session" || ask?.optBoolean("answerable") != true)
-            Pending(UUID.randomUUID().toString().take(12), text.ifEmpty { files.joinToString(", ") { it.name } }).also { pg.sent.add(it) }
+            Pending(UUID.randomUUID().toString().take(12), text.ifEmpty { files.joinToString(", ") { it.name } }, if (text.isEmpty()) files else emptyList()).also { pg.sent.add(it) }
         else null
         viewModelScope.launch {
             try {
                 files.forEach { it.job?.join() }
                 val ready = files.mapNotNull { it.id }
-                if (text.isEmpty() && ready.isEmpty()) {
+                if (files.any { it.id == null } || (text.isEmpty() && ready.isEmpty())) {
                     shown?.let { pg.sent.remove(it) }
+                    if (pg.draft.isEmpty() && text.isNotEmpty()) pg.draft = text
+                    pg.files = files.filter { it.id != null } + pg.files
                     pg.note = "Couldn't upload the attachment"
                     return@launch
                 }
                 val body = JSONObject().put("text", text).put("files", JSONArray(ready))
+                if (shown != null && (pg.kind == "worker" || pg.kind == "thread")) body.put("cid", shown.cid)
                 when {
                     pg.kind == "worker" -> {
                         api.post("api/workers/${pg.id}/send", body)
@@ -1297,8 +1396,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
 
     fun retry(p: Pending) {
         pending.remove(p)
-        // A file whose upload failed is gone; the rest go again.
-        deliver(Pending(p.cid + "r", p.text, p.sending.filter { it !is Attachment.Doc || it.id != null }, p.reply))
+        // Reuse the original cid so server-side idempotency prevents double-posting after a lost response.
+        deliver(Pending(p.cid, p.text, p.sending.filter { it !is Attachment.Doc || it.id != null }, p.reply))
     }
 
     protected fun deliver(p: Pending) {

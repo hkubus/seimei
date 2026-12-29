@@ -235,6 +235,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf, agent: PathBuf) {
     let w = first
         .pool
         .summon(seimei_core::workers::Summon {
+            account: None,
             name: "cutter".into(),
             task: "the first task".into(),
             cwd: work.display().to_string(),
@@ -258,6 +259,8 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf, agent: PathBuf) {
             swarm: None,
             swarm_member: None,
             owner_thread: None,
+            channels: vec![],
+            max_channel_messages: None,
         })
         .await
         .unwrap();

@@ -856,7 +856,7 @@ impl Computer {
             let (name, _) = Files::new(&self.state).save(data)?;
             let caption = chars(&as_text(&a["caption"]), 300);
             if let Some(h) = self.host.get() {
-                h.events.add(json!({"type": "image", "file": name, "caption": caption}));
+                let _ = h.events.add(json!({"type": "image", "file": name, "caption": caption}));
             }
             return Ok(json!({"content": [{"type": "image", "data": b64(data), "mimeType": mime},
                                          {"type": "text", "text": format!("{note} Shown to the user.")}]}));

@@ -92,8 +92,11 @@ def save(sid: str):
         if s is None:
             return
         data = {"cwd": s["cwd"], "history": list(s["history"])}
-    (DIR / "sessions").mkdir(parents=True, exist_ok=True)
-    (DIR / "sessions" / f"{sid}.json").write_text(json.dumps(data))
+        folder = DIR / "sessions"
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp = folder / f"{sid}.json.tmp"
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, folder / f"{sid}.json")
 
 
 def turn(sid: str, text: str, req_id: int) -> str:
@@ -264,6 +267,37 @@ def turn(sid: str, text: str, req_id: int) -> str:
                 return "cancelled"
             time.sleep(0.05)
         say(sid, "Gave up waiting.")
+    elif cmd == "!selfwait":
+        # A self.wait-style tool call: blocks until cancelled, with "wait" in the tool name.
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_w", "name": "self.wait",
+                     "title": "Wait for background work", "kind": "other", "status": "in_progress",
+                     "rawInput": {"seconds": 1800}})
+        say(sid, "Waiting.")
+        for _ in range(600):
+            if sid in cancelled:
+                update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_w", "status": "failed"})
+                return "cancelled"
+            time.sleep(0.05)
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_w", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": "waited"}}]})
+        say(sid, "Gave up waiting.")
+    elif cmd == "!holdtool":
+        # A regular tool call held in flight until a release file appears or the session is cancelled. Tests the >0 -> 0 inflight transition.
+        release = DIR / "release-tool"
+        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_h", "title": f"Run {rest}",
+                     "kind": "execute", "status": "in_progress", "rawInput": {"command": rest}})
+        say(sid, "Holding.")
+        for _ in range(600):
+            if sid in cancelled:
+                update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_h", "status": "failed"})
+                return "cancelled"
+            if release.exists():
+                release.unlink()
+                break
+            time.sleep(0.05)
+        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_h", "status": "completed",
+                     "content": [{"type": "content", "content": {"type": "text", "text": f"ran {rest}"}}]})
+        say(sid, f"Ran it ({rest}).")
     elif cmd == "!fail":
         say(sid, "Thinking it over.")
         time.sleep(1)

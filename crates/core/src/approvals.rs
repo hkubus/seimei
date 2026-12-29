@@ -108,7 +108,7 @@ impl Approvals {
             if is_done {
                 done.insert(aid);
             } else if !done.contains(&aid) {
-                log.add(json!({"type": "approval_done", "aid": aid, "outcome": "restart"}));
+                let _ = log.add(json!({"type": "approval_done", "aid": aid, "outcome": "restart"}));
             }
         }
     }
@@ -238,7 +238,7 @@ impl Approvals {
             };
         }
         ev["expires"] = json!(wait.map(|w| now() + w.as_secs_f64()));
-        target_log.add(ev);
+        let _ = target_log.add(ev);
         if let Some(cb) = self.on_change.get() {
             cb(target_thread.as_deref());
         }
@@ -316,7 +316,7 @@ impl Drop for CardEnd<'_> {
         if option.as_deref() == Some("chat") {
             ev["by"] = json!("chat");
         }
-        target_log.add(ev);
+        let _ = target_log.add(ev);
         if let Some(cb) = self.cards.on_change.get() {
             cb(target_thread.as_deref());
         }

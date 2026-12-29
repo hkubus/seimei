@@ -488,7 +488,7 @@ fn main() {
             let at = if place.is_empty() { String::new() } else { format!(" {place}") };
             d.interrupt();
             let text = format!("Stopped with the stop key{at}.");
-            ev.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
+            let _ = ev.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
             d.note(&format!("The user pressed the stop key{at}: your turn was interrupted.{halted}"), None);
         });
         let (pool, disp, host_stop) = (app.pool.clone(), app.dispatcher.clone(), stop_key.clone());
@@ -515,16 +515,20 @@ fn main() {
                 // A reply cut off mid-stream would vanish without a word.
                 if app.dispatcher.busy() {
                     let text = format!("{} restarted mid-reply; that turn was cut off.", app.brand);
-                    app.events.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
+                    let _ = app.events.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
                 }
                 // End every open SSE and WebSocket stream so graceful shutdown does not hang on open connections.
                 app.shutdown_streams();
                 // The agents close as on any session end, so they finish their transcripts; dropped, they would be killed.
-                let agents = async {
-                    tokio::join!(app.dispatcher.close(), app.threads.close_all(), app.pool.close_all());
-                    app.pool.acp.close_all().await;
-                };
-                let _ = tokio::time::timeout(AGENTS_CLOSE, agents).await;
+                // Reserve part of the close budget for shared ACP daemons so a stuck solo worker cannot skip them.
+                let sessions_budget = Duration::from_secs(7);
+                let acp_budget = AGENTS_CLOSE.saturating_sub(sessions_budget);
+                let _ = tokio::time::timeout(
+                    sessions_budget,
+                    async { tokio::join!(app.dispatcher.close(), app.threads.close_all(), app.pool.close_all()) },
+                )
+                .await;
+                let _ = tokio::time::timeout(acp_budget, app.pool.acp.close_all()).await;
                 tokio::spawn(async {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     std::process::exit(0);
@@ -637,7 +641,7 @@ fn main() {
             async move |version: &str| {
                 tokio::join!(d2.handoff(), th2.handoff_all());
                 let text = format!("Restarting on {update_brand} {version}.");
-                ev.add(serde_json::json!({"type": "system", "text": text}));
+                let _ = ev.add(serde_json::json!({"type": "system", "text": text}));
                 ev.close();
             },
         ));
@@ -689,7 +693,13 @@ fn wire(app: &Arc<seimei_server::App>) {
             })
             .collect();
         let live = if live.is_empty() { "(none)".to_string() } else { live.join("\n") };
-        Some(format!("## Open board items\n{}\n\n## Shikigami at work\n{live}", a.board.lock().unwrap().text(false)))
+        let board = a.board.lock().unwrap();
+        let mut block = format!("## Open board items\n{}", board.text(false));
+        if let Some(paused) = board.paused_line() {
+            block.push_str(&format!("\n\n## Paused board items\n{paused}"));
+        }
+        block.push_str(&format!("\n\n## Shikigami at work\n{live}"));
+        Some(block)
     }));
 }
 

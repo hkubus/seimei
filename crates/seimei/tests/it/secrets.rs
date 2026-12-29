@@ -249,7 +249,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     assert!(!base.join("evil").exists());
 
     // The export: the value pasted in the chat later is hidden, and no secrets/ file goes in.
-    app.events.add(json!({"type": "user", "text": format!("the token is {VALUE}")}));
+    let _ = app.events.add(json!({"type": "user", "text": format!("the token is {VALUE}")}));
     let (status, head, raw) = tokio::task::spawn_blocking({
         let cookie = cookie.clone();
         move || call_raw(port, "GET", "/api/export", &[cookie.as_str()], b"")

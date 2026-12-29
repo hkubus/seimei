@@ -394,6 +394,11 @@ impl Plugins {
     }
 
     fn plugin(&self, name: &str, own: &toml::Table, dir: &Path) -> Result<Plugin, String> {
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!("invalid plugin name {name:?}"));
+        }
         let base = |mcp, prompt: String, worker_note: String, own, linked| Plugin {
             name: name.into(),
             mcp,
@@ -562,6 +567,8 @@ impl Plugins {
             !matches
         });
         self.abort_inflight(&revoked);
+        let cfg_id = worker.unwrap_or(who);
+        let _ = std::fs::remove_file(self.config_file(cfg_id));
     }
 
     fn abort_inflight(&self, tokens: &[String]) {
@@ -748,7 +755,7 @@ impl Plugins {
         let scope = (own == "shikigami").then(|| {
             let spec = worker
                 .and_then(|w| self.own_spec.get().and_then(|f| f(w)))
-                .unwrap_or_else(|| crate::tools::shikigami_spec(false, false));
+                .unwrap_or_else(|| crate::tools::shikigami_spec(false, false, false));
             Self::spec_scope(&spec)
         });
         if let Some(base) = http_base {
@@ -768,7 +775,7 @@ impl Plugins {
             .own_spec
             .get()
             .and_then(|f| f(worker))
-            .unwrap_or_else(|| crate::tools::shikigami_spec(false, false));
+            .unwrap_or_else(|| crate::tools::shikigami_spec(false, false, false));
         let worker = worker.to_string();
         crate::tools::serve(&spec, msg, move |tool, args| async move {
             let fut = self.own.get().map(|f| f(&worker, &tool, &args));
@@ -1625,6 +1632,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ok["result"], json!({}));
+
+        // Invalid plugin names containing path traversal are ignored safely on load.
+        let bad_cfg: toml::Table = "enabled = [\"../escape\", \"a/b\"]\n".parse().unwrap();
+        let p_bad = Plugins::load_at(&bad_cfg, &dir, "seimei", &[]);
+        assert!(p_bad.names().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1735,10 +1747,10 @@ mod tests {
         let plugins = Plugins::load_at(&toml::Table::new(), &dir, "seimei", &[]);
         plugins.set_http_base("http://127.0.0.1:8417".into());
         let _ = plugins.own_spec.set(Box::new(|worker| match worker {
-            "w-direct" => Some(crate::tools::shikigami_spec(false, false)),
-            "w-peer" => Some(crate::tools::shikigami_spec(true, false)),
-            "w-swarm-1" | "w-swarm-2" => Some(crate::tools::shikigami_spec(false, true)),
-            "w-swarm-peer" => Some(crate::tools::shikigami_spec(true, true)),
+            "w-direct" => Some(crate::tools::shikigami_spec(false, false, false)),
+            "w-peer" => Some(crate::tools::shikigami_spec(true, false, false)),
+            "w-swarm-1" | "w-swarm-2" => Some(crate::tools::shikigami_spec(false, false, true)),
+            "w-swarm-peer" => Some(crate::tools::shikigami_spec(true, false, true)),
             _ => None,
         }));
 

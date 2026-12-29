@@ -32,8 +32,13 @@ const CORE_RULES: &str = "\
 - send_file(path*, [caption])
 - show_image(path*, [caption])
 - workers([archived, metrics, worker])
-- watch(action*=list|add|remove|after_restart, [trigger, target, title, body, level, key, reply, hours, repeat, note, bundle, every, session, message, id])";
+- watch(action*=list|add|remove|after_restart, [trigger, target, title, body, level, key, reply, hours, repeat, note, bundle, every, session, message, id])
+- recall(q*, [scope, limit])";
+const RULES_MAX: usize = 8000;
+const STATE_MAX: usize = 8000;
+const ASSETS_MAX: usize = 4000;
 const NOTES_MAX: usize = 8000;
+const AGY_RECALL_HINT: &str = "note: compaction summary may drop unpromoted details; call mcp__seimei__recall(q) before claiming an asset/design does not exist.";
 const CHAT_LAST: usize = 10;
 /// Recent chat messages together, chars (about 2k tokens).
 const CHAT_MAX: usize = 8000;
@@ -182,6 +187,49 @@ fn read_trimmed(path: &Path) -> String {
     std::fs::read(path).map(|b| String::from_utf8_lossy(&b).trim().to_string()).unwrap_or_default()
 }
 
+fn bounded_section(path: &Path, text: &str, cap: usize) -> (String, Option<String>) {
+    let count = text.chars().count();
+    if count <= cap {
+        return (format!("## {}\n{text}", path.display()), None);
+    }
+    let dropped = count - cap;
+    let warn = format!(
+        "WARNING: {} overflow ({count} > {cap} chars, {dropped} clipped) - trim or archive it.",
+        path.display()
+    );
+    let shown = clip(text, cap, &format!("OVERFLOW {count}/{cap} chars; {dropped} clipped in {}", path.display()));
+    (format!("## {}\n{shown}\n{warn}", path.display()), Some(warn))
+}
+
+fn paused_items_from_disk(dir: &Path) -> Option<String> {
+    let bytes = std::fs::read(dir.join("tasks.json")).ok()?;
+    let val = serde_json::from_slice::<Value>(&bytes).ok()?;
+    let mut held: Vec<&str> = vec![];
+    if let Some(projects) = val["projects"].as_array() {
+        for p in projects {
+            if p["paused"].as_bool() == Some(true)
+                && let Some(name) = p["name"].as_str()
+            {
+                held.push(name);
+            }
+        }
+    }
+    let mut items: Vec<String> = vec![];
+    if let Some(tasks) = val["tasks"].as_array() {
+        for t in tasks {
+            if t["state"].as_str() == Some("paused") {
+                let id = t["id"].as_str().unwrap_or("");
+                let project = t["project"].as_str().unwrap_or("");
+                items.push(format!("{id} ({project})"));
+            }
+        }
+    }
+    for name in held {
+        items.push(format!("project:{name}"));
+    }
+    (!items.is_empty()).then(|| items.join(", "))
+}
+
 /// The [seimei] After compaction: block. state: the open board items and the running shikigami.
 /// recap: optional short summary written by the previous session right before rollover.
 pub fn block(notes: &Path, events: &[Event], state: &str, recap: Option<&str>) -> String {
@@ -196,13 +244,31 @@ pub fn block_with_rules(
     state: &str,
     recap: Option<&str>,
 ) -> String {
-    block_with_rules_at(rules_dir, notes, events, state, recap, Local::now().date_naive())
+    block_with_rules_at_for(rules_dir, notes, events, state, recap, Local::now().date_naive(), false)
+}
+
+/// Like `block_with_rules`, with an optional post-compaction recall reminder when hooks do not run pre-compact.
+pub fn block_with_rules_for(
+    rules_dir: &Path,
+    notes: &Path,
+    events: &[Event],
+    state: &str,
+    recap: Option<&str>,
+    agy_hint: bool,
+) -> String {
+    block_with_rules_at_for(rules_dir, notes, events, state, recap, Local::now().date_naive(), agy_hint)
 }
 
 /// Like `block`, with an explicit `today` date for deterministic stale-state detection.
 pub fn block_at(notes: &Path, events: &[Event], state: &str, recap: Option<&str>, today: NaiveDate) -> String {
     let dir = notes.parent().unwrap_or(Path::new("."));
-    block_with_rules_at(dir, notes, events, state, recap, today)
+    block_with_rules_at_for(dir, notes, events, state, recap, today, false)
+}
+
+/// Like `block_at`, with an optional 1-line post-compaction recall reminder when hooks do not run pre-compact.
+pub fn block_at_for(notes: &Path, events: &[Event], state: &str, today: NaiveDate, agy_hint: bool) -> String {
+    let dir = notes.parent().unwrap_or(Path::new("."));
+    block_with_rules_at_for(dir, notes, events, state, None, today, agy_hint)
 }
 
 /// Like `block_with_rules`, with an explicit `today` date for deterministic stale-state detection.
@@ -214,56 +280,95 @@ pub fn block_with_rules_at(
     recap: Option<&str>,
     today: NaiveDate,
 ) -> String {
+    block_with_rules_at_for(rules_dir, notes, events, state, recap, today, false)
+}
+
+/// Core builder for the post-compaction recall block.
+pub fn block_with_rules_at_for(
+    rules_dir: &Path,
+    notes: &Path,
+    events: &[Event],
+    state: &str,
+    recap: Option<&str>,
+    today: NaiveDate,
+    agy_hint: bool,
+) -> String {
     let notes_dir = notes.parent().unwrap_or(Path::new("."));
     let same_dir = notes_dir == rules_dir;
     let rules_path = rules_dir.join("rules.md");
     let state_path = notes_dir.join("state.md");
-    let has_split = rules_path.is_file() || (same_dir && state_path.is_file());
+    let assets_path = notes_dir.join("assets.md");
+    let has_split = rules_path.is_file() || (same_dir && (state_path.is_file() || assets_path.is_file()));
     let notes_text = read_trimmed(notes);
-    let mut parts = vec![
-        "[seimei] After compaction: what must survive it, put back by seimei (no need to re-read these now)."
-            .to_string(),
-        CORE_RULES.to_string(),
-    ];
-    if let Some(summary) = recap.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(format!("## Recap from previous session\n{summary}"));
-    }
+    let mut warnings: Vec<String> = vec![];
+    let mut body_parts: Vec<String> = vec![];
     if !has_split {
-        let shown = if notes_text.is_empty() {
-            "(empty)".into()
+        if notes_text.is_empty() {
+            body_parts.push(format!("## {}\n(empty)", notes.display()));
         } else {
-            clip(&notes_text, NOTES_MAX, &format!("the rest is in {}", notes.display()))
-        };
-        parts.push(format!("## {}\n{shown}", notes.display()));
+            let (sec, warn) = bounded_section(notes, &notes_text, NOTES_MAX);
+            body_parts.push(sec);
+            warnings.extend(warn);
+        }
     } else {
         let rules_text = if rules_path.is_file() { read_trimmed(&rules_path) } else { String::new() };
         let state_text = if same_dir && state_path.is_file() { read_trimmed(&state_path) } else { String::new() };
+        let assets_text = if same_dir && assets_path.is_file() { read_trimmed(&assets_path) } else { String::new() };
         let mut added = false;
         if !rules_text.is_empty() {
-            let shown = clip(&rules_text, NOTES_MAX, &format!("the rest is in {}", rules_path.display()));
-            parts.push(format!("## {}\n{shown}", rules_path.display()));
+            let (sec, warn) = bounded_section(&rules_path, &rules_text, RULES_MAX);
+            body_parts.push(sec);
+            warnings.extend(warn);
             added = true;
         }
         if !state_text.is_empty() {
-            let shown = clip(&state_text, NOTES_MAX, &format!("the rest is in {}", state_path.display()));
-            let mut section = format!("## {}\n{shown}", state_path.display());
+            let (mut sec, warn) = bounded_section(&state_path, &state_text, STATE_MAX);
             if let Some(hint) = stale_state_hint(&state_text, today) {
-                section.push_str(&format!("\n\n{hint}"));
+                sec.push_str(&format!("\n\n{hint}"));
             }
-            parts.push(section);
+            body_parts.push(sec);
+            warnings.extend(warn);
             added = true;
         }
-        if !notes_text.is_empty() && notes_text != rules_text && notes_text != state_text {
-            let shown = clip(&notes_text, NOTES_MAX, &format!("the rest is in {}", notes.display()));
-            parts.push(format!("## {}\n{shown}", notes.display()));
+        if !assets_text.is_empty() {
+            let (sec, warn) = bounded_section(&assets_path, &assets_text, ASSETS_MAX);
+            body_parts.push(sec);
+            warnings.extend(warn);
+            added = true;
+        }
+        if !notes_text.is_empty() && notes_text != rules_text && notes_text != state_text && notes_text != assets_text {
+            let (sec, warn) = bounded_section(notes, &notes_text, NOTES_MAX);
+            body_parts.push(sec);
+            warnings.extend(warn);
             added = true;
         }
         if !added {
-            parts.push(format!("## {}\n(empty)", notes.display()));
+            body_parts.push(format!("## {}\n(empty)", notes.display()));
         }
     }
+    let mut parts = vec![
+        "[seimei] After compaction: what must survive it, put back by seimei (no need to re-read these now)."
+            .to_string(),
+    ];
+    if agy_hint {
+        parts.push(AGY_RECALL_HINT.to_string());
+    }
+    if !warnings.is_empty() {
+        parts.push(warnings.join("\n"));
+    }
+    parts.push(CORE_RULES.to_string());
+    if let Some(summary) = recap.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("## Recap from previous session\n{summary}"));
+    }
+    parts.extend(body_parts);
     if !state.is_empty() {
         parts.push(state.into());
+    }
+    if same_dir
+        && !state.contains("## Paused board items")
+        && let Some(paused) = paused_items_from_disk(rules_dir)
+    {
+        parts.push(format!("## Paused board items\n{paused}"));
     }
     let lines = chat_lines(events);
     if !lines.is_empty() {
@@ -388,11 +493,46 @@ mod tests {
         let dedup = block_at(&notes, &[], "", None, ymd(2026, 12, 10));
         assert!(!dedup.contains(&format!("## {}", notes.display())), "{dedup}");
 
-        // Core dispatcher rules and top-8 MCP signatures are always re-injected after compaction.
+        // Core dispatcher rules and top MCP signatures are always re-injected after compaction.
         assert!(dedup.contains("## Core dispatcher rules"), "{dedup}");
-        for tool in ["summon(", "message(", "peek(", "tasks(", "send_file(", "show_image(", "workers(", "watch("] {
+        for tool in [
+            "summon(",
+            "message(",
+            "peek(",
+            "tasks(",
+            "send_file(",
+            "show_image(",
+            "workers(",
+            "watch(",
+            "recall(",
+        ] {
             assert!(dedup.contains(tool), "missing {tool} in recall block:\n{dedup}");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn assets_overflow_warning_paused_items_and_agy_hint() {
+        let dir = std::env::temp_dir().join(format!("seimei-recall-tier2-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes.md");
+        std::fs::write(dir.join("rules.md"), "- rule one\n").unwrap();
+        let big_assets = "a".repeat(ASSETS_MAX + 37);
+        std::fs::write(dir.join("assets.md"), &big_assets).unwrap();
+        std::fs::write(
+            dir.join("tasks.json"),
+            r##"{"tasks":[{"id":"#42","project":"demo","state":"paused"}],"projects":[{"name":"parked-proj","paused":true}]}"##,
+        )
+        .unwrap();
+
+        let out = block_at_for(&notes, &[], "", ymd(2026, 12, 24), true);
+        assert!(out.contains(AGY_RECALL_HINT), "{out}");
+        assert!(
+            out.contains(&format!("overflow ({} > {ASSETS_MAX} chars, 37 clipped)", ASSETS_MAX + 37)),
+            "{out}"
+        );
+        assert!(out.contains("## Paused board items\n#42 (demo), project:parked-proj"), "{out}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -100,13 +100,29 @@ data class Agent(
     val unread: Int = 0,
     val ownerThread: String = "",
     val ownerThreadName: String = "",
+    /** Linked peer worker ids from can_message. */
+    val peers: List<String> = emptyList(),
+    /** True for untouched idle sessions that only have a raw harness id fallback name. */
+    val untitled: Boolean = false,
 )
+
+private val RAW_SESSION_NAME = Regex("^(?:(vibe|dsh) [0-9a-f]{6,}|pid \\d+)$", RegexOption.IGNORE_CASE)
+
+/** Formats raw harness fallback session names ("vibe a1b2c3d4", "pid 123") into readable labels. */
+fun sessionDisplayName(raw: String, project: String, kind: String): Pair<String, Boolean> {
+    if (!RAW_SESSION_NAME.matches(raw.trim())) return raw to false
+    val label = kind.trim().ifEmpty { raw.trim().substringBefore(' ').lowercase() }.cap()
+    return if (project.isNotEmpty()) "$project ($label)" to true else "Untitled $label" to true
+}
 
 fun JSONObject.context(): Int? = if (has("context") && !isNull("context")) optInt("context") else null
 
 fun fromWorker(w: JSONObject): Agent {
     val st = w.str("state")
     val state = if (st == "asking") "ask" else if (st in ACTIVE) "work" else "done"
+    val peers = w.optJSONArray("can_message")?.let { arr ->
+        List(arr.length()) { arr.optString(it) }.filter { it.isNotEmpty() }
+    }.orEmpty()
     return Agent(
         "worker", w.str("id"), w.str("name"), w.str("project"), w.context(), state, w.optDouble("updated", 0.0),
         when (state) {
@@ -118,6 +134,7 @@ fun fromWorker(w: JSONObject): Agent {
         find = listOf(w.str("name"), w.str("task"), w.str("summary"),
             w.optJSONObject("now")?.let { "${it.str("id")} ${it.str("title")}" } ?: ""),
         ownerThread = w.str("owner_thread"), ownerThreadName = w.str("owner_thread_name"),
+        peers = peers,
     )
 }
 
@@ -125,16 +142,23 @@ fun fromSession(s: JSONObject, seen: JSONObject): Agent {
     val q = s.optBoolean("question")
     val asking = q || s.str("status") == "waiting"
     val state = if (asking) "ask" else if (s.str("status") == "busy") "work" else "idle"
+    val rawName = s.str("name")
+    val project = s.str("project")
+    val (displayName, rawFallback) = sessionDisplayName(rawName, project, s.str("kind"))
+    val rawLine = when {
+        q -> s.str("ask")
+        asking -> s.str("waiting_text").ifEmpty { "Waiting on the server" }
+        state == "work" -> sessionLine(s.optJSONObject("doing"))
+        else -> s.str("line")
+    }
+    val untitledIdle = rawFallback && state == "idle" && rawLine.isEmpty()
+    val line = if (untitledIdle) "Idle in terminal" else rawLine
     return Agent(
-        "session", s.optLong("pid").toString(), s.str("name"), s.str("project"), s.context(), state, s.optDouble("since", 0.0),
-        when {
-            q -> s.str("ask")
-            asking -> s.str("waiting_text").ifEmpty { "Waiting on the server" }
-            state == "work" -> sessionLine(s.optJSONObject("doing"))
-            else -> s.str("line")
-        },
-        fresh = state == "idle" && s.optDouble("active", 0.0) > seen.optDouble(s.str("session_id"), 0.0) + 1,
-        archived = s.optBoolean("archived"), find = listOf(s.str("name"), s.str("project"), s.str("line")),
+        "session", s.optLong("pid").toString(), displayName, project, s.context(), state, s.optDouble("since", 0.0),
+        line,
+        fresh = state == "idle" && !untitledIdle && s.optDouble("active", 0.0) > seen.optDouble(s.str("session_id"), 0.0) + 1,
+        archived = s.optBoolean("archived"), find = listOf(displayName, rawName, project, rawLine),
+        untitled = untitledIdle,
     )
 }
 

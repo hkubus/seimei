@@ -158,11 +158,13 @@ fun ChatTab(vm: Seimei, lane: String) {
     var follow by remember { mutableStateOf(true) }
     LaunchedEffect(state) {
         snapshotFlow { Triple(state.isScrollInProgress, state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset) }
-            .collect { (moving, i, off) -> if (moving) follow = i == 0 && off < 160 }
+            .collect { (moving, i, off) -> if (moving || (i == 0 && off == 0)) follow = i == 0 && off < 160 }
     }
     val newest = rows.firstOrNull()
     val liveHere by remember(lane) { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == lane } }
-    LaunchedEffect(newest?.key, liveHere, vm.busy) {
+    val livePos = if (liveHere && !traj) vm.liveInsertIndex(lane) else -1
+    val liveSplit = if (liveHere && livePos >= 0) livePos.coerceIn(0, rows.size) else -1
+    LaunchedEffect(rows.size, newest?.key, liveHere, vm.busy) {
         if (vm.focus != null) return@LaunchedEffect
         // A card waiting for the user's OK always comes into view.
         if (follow || (newest is Item.Approval && newest.outcome == null)) {
@@ -178,15 +180,18 @@ fun ChatTab(vm: Seimei, lane: String) {
         }
     }
     // Rows sit after the away card and the live or working row, when those show.
-    val lead = listOf(!vm.online && vm.awaySince != null, liveHere || (vm.online && vm.busy && vm.waiting == 0)).count { it } +
-        if (traj) 0 else vm.pending.size
+    val baseLead = listOf(
+        !vm.online && vm.awaySince != null,
+        (liveHere && liveSplit < 0) || (!liveHere && vm.online && vm.busy && vm.waiting == 0),
+    ).count { it } + if (traj) 0 else vm.pending.size
+    fun rowIndex(i: Int) = baseLead + i + if (liveSplit in 0..i) 1 else 0
     // A tapped notification names an event; it may sit in either lane.
     LaunchedEffect(vm.focus, rows.size) {
         if (lane != vm.lane) return@LaunchedEffect
         val id = vm.focus ?: return@LaunchedEffect
         val i = rows.indexOfFirst { it.key == "e$id" }
         if (i >= 0) {
-            state.scrollToItem(lead + i)
+            state.scrollToItem(rowIndex(i))
             vm.focus = null
         } else if ((if (traj) vm.items else vm.trail).any { it.key == "e$id" }) vm.showLane(if (traj) "c" else "t")
     }
@@ -200,7 +205,7 @@ fun ChatTab(vm: Seimei, lane: String) {
         val i = rows.indexOfFirst { it.key == key }
         if (i < 0) return@LaunchedEffect
         follow = false
-        state.scrollToItem(lead + i, -200)
+        state.scrollToItem(rowIndex(i), -200)
         flashing = key
         delay(1400)
         flashing = null
@@ -223,10 +228,10 @@ fun ChatTab(vm: Seimei, lane: String) {
     LaunchedEffect(away) { if (away) state.animateScrollToItem(0) }
     DisposableEffect(spotKey) { onDispose { vm.laneSpot[spotKey] = Triple(state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset, follow) } }
     LaunchedEffect(state) { snapshotFlow { state.canScrollBackward }.collect { vm.lifted = it } }
-    // Rows that came in below since the reader left the end: the jump button counts them
-    var leftAt by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(follow) { leftAt = if (follow) null else rows.firstOrNull()?.key }
-    val missed = leftAt?.let { k -> rows.indexOfFirst { it.key == k }.takeIf { it > 0 } } ?: 0
+    // Rows that came in since the reader left the end (including hoisted late replies): the jump button counts them
+    var leftMaxId by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(follow) { leftMaxId = if (follow) null else maxEventId(rows) }
+    val missed = leftMaxId?.let { missedSince(rows, it) } ?: 0
     Box(Modifier.fillMaxSize()) {
     LazyColumn(
         Modifier.fillMaxSize(),
@@ -236,14 +241,32 @@ fun ChatTab(vm: Seimei, lane: String) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (!vm.online && vm.awaySince != null) item(key = "away") { Away(vm) }
-        if (liveHere) item(key = "live") { Md(vm.live, live = true) }
-        else if (vm.online && vm.busy && vm.waiting == 0) item(key = "working") { Working() }
+        if (liveHere && liveSplit < 0) item(key = "live") { Md(vm.live, live = true) }
+        else if (!liveHere && vm.online && vm.busy && vm.waiting == 0) item(key = "working") { Working() }
         if (!traj) items(vm.pending.asReversed(), key = { "p" + it.cid }) { PendingMsg(it, vm) }
-        items(rows, key = { it.key }, contentType = { it::class }) { row ->
-            Box(if (row.key == flashing) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)) else Modifier) {
-                val quote = row.quote(if (traj) "t" else "c")
-                if (quote != null) SwipeReply({ vm.replyIn(quote) }) { Row(row, vm, chat = !traj) { zoom = it } }
-                else Row(row, vm, chat = !traj) { zoom = it }
+        if (liveSplit >= 0) {
+            items(rows.subList(0, liveSplit), key = { it.key }, contentType = { it::class }) { row ->
+                Box(if (row.key == flashing) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)) else Modifier) {
+                    val quote = row.quote(if (traj) "t" else "c")
+                    if (quote != null) SwipeReply({ vm.replyIn(quote) }) { Row(row, vm, chat = !traj) { zoom = it } }
+                    else Row(row, vm, chat = !traj) { zoom = it }
+                }
+            }
+            item(key = "live") { Md(vm.live) }
+            items(rows.subList(liveSplit, rows.size), key = { it.key }, contentType = { it::class }) { row ->
+                Box(if (row.key == flashing) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)) else Modifier) {
+                    val quote = row.quote(if (traj) "t" else "c")
+                    if (quote != null) SwipeReply({ vm.replyIn(quote) }) { Row(row, vm, chat = !traj) { zoom = it } }
+                    else Row(row, vm, chat = !traj) { zoom = it }
+                }
+            }
+        } else {
+            items(rows, key = { it.key }, contentType = { it::class }) { row ->
+                Box(if (row.key == flashing) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)) else Modifier) {
+                    val quote = row.quote(if (traj) "t" else "c")
+                    if (quote != null) SwipeReply({ vm.replyIn(quote) }) { Row(row, vm, chat = !traj) { zoom = it } }
+                    else Row(row, vm, chat = !traj) { zoom = it }
+                }
             }
         }
         if (vm.hasOlder) item(key = "older") {
@@ -294,7 +317,7 @@ fun ChatTab(vm: Seimei, lane: String) {
                     scope.launch {
                         val open = rows.indexOfFirst { (it is Item.Approval && it.outcome == null) || (it is Item.Worker && it.event == "asking" && it.settled == null) }
                         val last = state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                        if (open >= 0 && lead + open > last) state.animateScrollToItem(lead + open)
+                        if (open >= 0 && rowIndex(open) > last) state.animateScrollToItem(rowIndex(open))
                         else {
                             state.animateScrollToItem(0)
                             follow = true
@@ -420,11 +443,14 @@ fun TrigRow(t: Item.Trig) {
 fun Row(item: Item, vm: Seimei, live: JSONObject? = null, chat: Boolean = false, onPicture: (String) -> Unit) {
     when (item) {
         is Item.Day -> NotePill(dayLabel(item.t), "")
-        is Item.Msg -> if (item.role == "user") UserMsg(item, vm, onPicture) else AssistantMsg(item, vm, chat)
+        is Item.Msg -> if (item.role == "user" && item.fromWorker.isNotEmpty()) PeerMsg(item, vm)
+            else if (item.role == "user") UserMsg(item, vm, onPicture)
+            else AssistantMsg(item, vm, chat)
         is Item.Fold -> FoldPill(item, vm)
         is Item.Trig -> TrigRow(item)
         is Item.Note -> NotePill(item.text + if (item.n > 1) "  ×${item.n}" else "", item.level)
         is Item.Activity -> ActivityChip(item, live)
+        is Item.Hop -> HopCard(item)
         is Item.Worker -> WorkerCard(item, vm)
         is Item.Swarm -> SwarmEventCard(item, vm)
         is Item.Approval -> item.secret.let { s -> if (s != null) SecretCard(item, s, vm) else ApprovalCard(item, vm) }
@@ -471,9 +497,60 @@ fun NotePill(text: String, level: String) {
     }
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Text(
-            text, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, color = color, textAlign = TextAlign.Center,
+            text, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = color, textAlign = TextAlign.Center,
             modifier = Modifier.widthIn(max = 340.dp).padding(horizontal = 12.dp, vertical = 4.dp),
         )
+    }
+}
+
+/** Incoming peer-to-peer agent message rendered distinctly from human user turns. */
+@Composable
+fun PeerMsg(m: Item.Msg, vm: Seimei) {
+    val cs = MaterialTheme.colorScheme
+    val x = LocalExtra.current
+    val who = m.fromName.ifEmpty { m.fromWorker }
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+        Column(
+            Modifier
+                .fillMaxWidth(.92f)
+                .clip(RoundedCornerShape(20.dp, 20.dp, 20.dp, 4.dp))
+                .background(cs.surfaceContainerHigh)
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { vm.openWorker(m.fromWorker) },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ShapeTile(who, 22.dp, cs.secondaryContainer, false) {
+                    Icon(Icons.spark, null, Modifier.size(12.dp), tint = cs.onSecondaryContainer)
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    who,
+                    Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = cs.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (m.peerCap > 0 && m.peerHop > 0) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "Hop ${m.peerHop}/${m.peerCap}",
+                        Modifier.clip(CircleShape).background(cs.secondaryContainer).padding(horizontal = 8.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = cs.onSecondaryContainer,
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                Icon(Icons.chev, null, Modifier.size(14.dp), tint = x.text3)
+            }
+            if (m.text.isNotEmpty()) SelectionContainer {
+                Md(m.text, 15, cs.onSurface)
+            }
+        }
     }
 }
 
@@ -857,11 +934,14 @@ fun Blocks(blocks: List<Block>, size: Int, color: Color) {
                         modifier = Modifier.fillMaxWidth().sideScroll(rememberScrollState())
                             .padding(start = 12.dp, end = 48.dp, top = 10.dp, bottom = 10.dp),
                     )
-                    IconButton({
-                        scope.launch { clip.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("code", b.text))) }
-                        vm?.snack = "Copied code"
-                    }, Modifier.align(Alignment.TopEnd).size(48.dp)) {
-                        Icon(Icons.copy, "Copy code", Modifier.size(16.dp), tint = LocalExtra.current.text3)
+                    Box(Modifier.align(Alignment.TopEnd).padding(4.dp).clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.92f))) {
+                        IconButton({
+                            scope.launch { clip.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("code", b.text))) }
+                            vm?.snack = "Copied code"
+                        }, Modifier.size(40.dp)) {
+                            Icon(Icons.copy, "Copy code", Modifier.size(16.dp), tint = LocalExtra.current.text3)
+                        }
                     }
                 }
             }
@@ -1045,9 +1125,9 @@ fun LivePill(a: Item.Activity, live: JSONObject, open: Boolean, toggle: () -> Un
         Text(live.str("what"), style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
             modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 8.dp))
         if (out.isNotEmpty()) Text(out.joinToString("\n"), fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 16.sp,
-            color = LocalExtra.current.text3, maxLines = 6, softWrap = false, overflow = TextOverflow.Clip,
+            color = LocalExtra.current.text3, maxLines = 6, softWrap = false,
             modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 8.dp).clip(RoundedCornerShape(12.dp))
-                .background(cs.surface).padding(horizontal = 10.dp, vertical = 7.dp))
+                .background(cs.surface).sideScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 7.dp))
         if (open) Column(Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             for (s in a.steps) when (s) {
                 is ActivityStep.Tool -> CallRow(s.call)
@@ -1168,6 +1248,92 @@ fun modelLine(w: Item.Worker) = listOf(w.model.replaceFirstChar { it.uppercase()
 
 /** The first sentence of a failure, without its period. */
 fun firstSentence(t: String) = t.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim().split(SENTENCE_SPLIT_RE).first().removeSuffix(".")
+
+@Composable
+fun HopCard(h: Item.Hop) {
+    val cs = MaterialTheme.colorScheme
+    val x = LocalExtra.current
+    var open by rememberSaveable(h.key) { mutableStateOf(false) }
+    val sizeSpec = if (reducedMotion()) snap<IntSize>() else ExpressiveMotion.fastSpatial()
+    val preview = remember(h.text) { h.text.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim() }
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(if (open) 20.dp else 24.dp)).background(cs.surfaceContainer)
+            .animateContentSize(sizeSpec),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { open = !open }.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier.size(28.dp).clip(CircleShape)
+                    .background(if (h.isChannel) cs.primaryContainer else cs.surfaceContainerHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    if (h.isChannel) Icons.channel else Icons.peer,
+                    null,
+                    Modifier.size(16.dp),
+                    tint = if (h.isChannel) cs.onPrimaryContainer else cs.primary,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Text(
+                androidx.compose.ui.text.buildAnnotatedString {
+                    pushStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.SemiBold, color = cs.onSurface)); append(h.from); pop()
+                    pushStyle(androidx.compose.ui.text.SpanStyle(color = x.text3)); append(" → "); pop()
+                    pushStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.SemiBold, color = if (h.isChannel) cs.primary else cs.onSurface)); append(h.to); pop()
+                },
+                Modifier.weight(1f),
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (h.rotated) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "rotated",
+                    Modifier.clip(CircleShape).background(cs.surfaceContainerHigh).padding(horizontal = 8.dp, vertical = 2.dp),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = x.text2,
+                )
+            }
+            if (h.hop > 0 && h.cap > 0) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "${h.hop}/${h.cap}",
+                    fontSize = 12.sp,
+                    color = x.text3,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum"),
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            Icon(Icons.expand, null, Modifier.size(18.dp).rotate(if (open) 180f else 0f), tint = x.text3)
+        }
+        if (!open && preview.isNotEmpty()) {
+            Text(
+                preview,
+                Modifier.padding(start = 52.dp, end = 14.dp, bottom = 10.dp),
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                color = x.text3,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (open) {
+            Column(Modifier.padding(start = 52.dp, end = 14.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (h.isChannel && h.recipients.isNotEmpty()) {
+                    Text("To: ${h.recipients.joinToString(", ")}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = x.text3)
+                } else if (!h.isChannel && h.channel.isNotEmpty()) {
+                    Text("via #${h.channel}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = x.text3)
+                }
+                if (h.text.isNotEmpty()) Md(h.text, 14, x.text2)
+            }
+        }
+    }
+}
 
 @Composable
 fun WorkerCard(w: Item.Worker, vm: Seimei) {
@@ -1413,14 +1579,17 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
             Text(a.detail, style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text2)
         } else {
             val mono = !question
-            val text = if (perm && a.action == "edit") diffText(a.detail) else androidx.compose.ui.text.AnnotatedString(a.detail)
+            val isDiff = perm && a.action == "edit"
+            val text = if (isDiff) diffText(a.detail) else androidx.compose.ui.text.AnnotatedString(a.detail)
             Text(
                 text, style = MaterialTheme.typography.bodySmall.copy(fontFamily = if (mono) FontFamily.Monospace else null),
                 color = if (a.outcome == null) cs.onSurface else LocalExtra.current.text2,
+                softWrap = !isDiff,
                 maxLines = if (a.outcome == null) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
                 modifier = box
                     .clip(RoundedCornerShape(12.dp)).background(cs.surface).padding(horizontal = 10.dp, vertical = 8.dp)
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(rememberScrollState())
+                    .then(if (isDiff) Modifier.sideScroll(rememberScrollState()) else Modifier),
             )
         }
         val once = a.options.firstOrNull { it.id == "once" }

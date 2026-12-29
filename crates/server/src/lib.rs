@@ -422,7 +422,7 @@ impl App {
 
     /// Urgent: a phone paired, a passkey added, login data forged on the server.
     pub fn alarm(events: &EventLog, push: &Arc<Push>, title: &str, text: &str) {
-        events.add(json!({"type": "system", "level": "error", "text": format!("{title}. {text}")}));
+        let _ = events.add(json!({"type": "system", "level": "error", "text": format!("{title}. {text}")}));
         push.ping(title, text, "urgent", None, false);
     }
 
@@ -1527,7 +1527,11 @@ async fn config_get(State(app): Shared) -> Response {
 }
 
 /// Validates and atomically writes non-secret server configuration to `config.toml` (mode 0600, `.bak` backup).
-async fn config_put(State(app): Shared, bytes: Bytes) -> ApiResult {
+async fn config_put(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
+    // Only browser sessions edit server config; phone bearer tokens cannot change host commands or approval modes.
+    if app.auth.as_ref().is_some_and(|a| a.device_of(&headers).is_some()) {
+        return Err(text(StatusCode::FORBIDDEN, "server config can only be edited from a browser session"));
+    }
     let b = body(&bytes)?;
     let res = {
         let _guard = app.config_lock.lock().unwrap();
@@ -1650,7 +1654,9 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     };
     let limit = limit.clamp(0, 1000) as usize;
     let ev = app.events.clone();
-    let events: Vec<Event> = tokio::task::spawn_blocking(move || ev.before(before, limit)).await.unwrap_or_default();
+    let (events, last) = tokio::task::spawn_blocking(move || ev.before_with_last(before, limit))
+        .await
+        .unwrap_or_default();
     let events: Vec<Cow<Value>> = events.iter().map(|e| app.sized(e)).collect();
     let mut buf = Vec::with_capacity(events.len() * 256 + 1024);
     buf.extend_from_slice(b"{\"events\":[");
@@ -1661,7 +1667,7 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
         let _ = serde_json::to_writer(&mut buf, e.as_ref());
     }
     buf.extend_from_slice(b"],\"last\":");
-    let _ = serde_json::to_writer(&mut buf, &app.events.last_id());
+    let _ = serde_json::to_writer(&mut buf, &last);
     buf.extend_from_slice(b",\"state\":");
     let _ = serde_json::to_writer(&mut buf, &app.state());
     buf.extend_from_slice(b",\"workers\":");
@@ -1759,7 +1765,7 @@ async fn export(State(app): Shared, method: Method, headers: HeaderMap) -> Respo
         Some(who) => format!("Your data was exported from {who}."),
         None => "Your data was exported.".into(),
     };
-    app.events.add(json!({"type": "system", "level": "warn", "text": text}));
+    let _ = app.events.add(json!({"type": "system", "level": "warn", "text": text}));
     let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(16);
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
@@ -1867,6 +1873,22 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
         .into_response()
 }
 
+/// Maximum missed events replayed on a single SSE connection (matching `/api/history`), preventing full-log OOM.
+const STREAM_REPLAY_CAP: usize = 1000;
+/// Maximum time an SSE send waits on a stalled TCP reader before closing the stream and re-enabling pushes.
+const STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn send_sse(
+    tx: &mpsc::Sender<Result<Bytes, Infallible>>,
+    shut: &mut tokio::sync::watch::Receiver<bool>,
+    b: Bytes,
+) -> bool {
+    tokio::select! {
+        _ = wait_shutdown(shut) => false,
+        r = tokio::time::timeout(STREAM_SEND_TIMEOUT, tx.send(Ok(b))) => matches!(r, Ok(Ok(()))),
+    }
+}
+
 async fn stream_events(
     app: &App,
     headers: &HeaderMap,
@@ -1874,17 +1896,27 @@ async fn stream_events(
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
     mut last: i64,
 ) {
-    let send = |b: Bytes| {
-        let tx = tx.clone();
-        async move { tx.send(Ok(b)).await.is_ok() }
-    };
+    let mut shut = app.shutdown_rx();
     let ev = app.events.clone();
-    let missed = tokio::task::spawn_blocking(move || ev.after(last)).await.unwrap_or_default();
+    let (missed, reset, head_last) =
+        tokio::task::spawn_blocking(move || ev.after_bounded(last, STREAM_REPLAY_CAP))
+            .await
+            .unwrap_or_else(|_| (vec![], false, last));
+    if reset {
+        // Reset browser Last-Event-ID and tell clients to clear their timeline before replaying the bounded tail.
+        if !send_sse(tx, &mut shut, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n")).await {
+            return;
+        }
+        last = 0;
+    }
     for ev in missed {
-        if !send(sse(&app.sized(&ev))).await {
+        if !send_sse(tx, &mut shut, sse(&app.sized(&ev))).await {
             return;
         }
         last = ev["id"].as_i64().unwrap_or(last);
+    }
+    if reset && last == 0 {
+        last = head_last;
     }
     let snaps = [
         app.dispatcher.state(),
@@ -1895,7 +1927,7 @@ async fn stream_events(
         app.swarms.snapshot(&app.pool),
     ];
     for snap in snaps {
-        if !send(sse(&snap)).await {
+        if !send_sse(tx, &mut shut, sse(&snap)).await {
             return;
         }
     }
@@ -1910,21 +1942,24 @@ async fn stream_events(
             }
             checked = Instant::now();
         }
-        let chunk = match tokio::time::timeout(HEARTBEAT, sub.recv()).await {
-            // A data event, not a comment, so the page can tell a silent dead link from a quiet one.
-            Err(_) => Bytes::from_static(b"data: {\"type\":\"ping\"}\n\n"),
-            Ok(None) => break,
-            Ok(Some(ev)) => {
-                if let Some(id) = ev.get("id").and_then(Value::as_i64) {
-                    if id <= last {
-                        continue;
+        let chunk = tokio::select! {
+            _ = wait_shutdown(&mut shut) => break,
+            got = tokio::time::timeout(HEARTBEAT, sub.recv()) => match got {
+                // A data event, not a comment, so the page can tell a silent dead link from a quiet one.
+                Err(_) => Bytes::from_static(b"data: {\"type\":\"ping\"}\n\n"),
+                Ok(None) => break,
+                Ok(Some(ev)) => {
+                    if let Some(id) = ev.get("id").and_then(Value::as_i64) {
+                        if id <= last {
+                            continue;
+                        }
+                        last = id;
                     }
-                    last = id;
+                    sse(&app.sized(&ev))
                 }
-                sse(&app.sized(&ev))
-            }
+            },
         };
-        if !send(chunk).await {
+        if !send_sse(tx, &mut shut, chunk).await {
             break;
         }
     }
@@ -1955,7 +1990,7 @@ async fn push_token(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> Api
     let rec = if let Some(up) = b.get("up").filter(|u| u.is_object()) {
         let field = |k: &str, n: usize| json!(seimei_core::util::cut(up[k].as_str().unwrap_or(""), n));
         let rec = json!({"up": field("endpoint", 2048), "p256dh": field("p256dh", 200), "auth": field("auth", 100)});
-        if !push_mod::valid_endpoint(rec["up"].as_str().unwrap()) || rec["p256dh"] == "" || rec["auth"] == "" {
+        if !app.push.webpush.valid_endpoint(rec["up"].as_str().unwrap()) || rec["p256dh"] == "" || rec["auth"] == "" {
             return Err(text(StatusCode::BAD_REQUEST, "not a push endpoint"));
         }
         Some(rec)
@@ -2012,7 +2047,7 @@ async fn web_push_set(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> A
     let field = |v: &Value, n: usize| json!(seimei_core::util::cut(v.as_str().unwrap_or(""), n));
     let rec = json!({"up": field(&b["endpoint"], 2048), "p256dh": field(&b["keys"]["p256dh"], 200),
                      "auth": field(&b["keys"]["auth"], 100)});
-    if !push_mod::valid_endpoint(rec["up"].as_str().unwrap()) || rec["p256dh"] == "" || rec["auth"] == "" {
+    if !app.push.webpush.valid_endpoint(rec["up"].as_str().unwrap()) || rec["p256dh"] == "" || rec["auth"] == "" {
         return Err(text(StatusCode::BAD_REQUEST, "not a push subscription"));
     }
     auth(&app).set_browser_push(&id, Some(rec));
@@ -2140,10 +2175,7 @@ async fn artifact(
         });
         let ext = format!(".{kind}");
         let fname = if base.to_ascii_lowercase().ends_with(&ext) { base } else { format!("{base}{ext}") };
-        let disp = format!("attachment; filename=\"{}\"", safe_disposition_name(&fname));
-        if let Ok(hv) = HeaderValue::from_str(&disp) {
-            r.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
-        }
+        r.headers_mut().insert(header::CONTENT_DISPOSITION, attachment_disposition(&fname));
     }
     r
 }
@@ -2166,6 +2198,19 @@ fn safe_disposition_name(name: &str) -> String {
     if clean.is_empty() { "file".into() } else { clean }
 }
 
+/// Content-Disposition attachment header with RFC 5987 fallback so non-ASCII filenames never drop attachment.
+fn attachment_disposition(name: &str) -> HeaderValue {
+    let clean = safe_disposition_name(name);
+    let disp = if clean.is_ascii() {
+        format!("attachment; filename=\"{clean}\"")
+    } else {
+        let ascii: String = clean.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+        let encoded = percent_encoding::utf8_percent_encode(&clean, percent_encoding::NON_ALPHANUMERIC);
+        format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+    };
+    HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+
 /// Authenticated read-only access to a host file from a `file://` link: JSON metadata/text preview, or raw bytes (`?raw=1`).
 async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>) -> Response {
     let raw_path = q.get("path").map(String::as_str).unwrap_or("").trim();
@@ -2176,7 +2221,9 @@ async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>
     if !expanded.is_absolute() {
         return text(StatusCode::BAD_REQUEST, "path must be absolute");
     }
-    let denied = app.pool.denied();
+    let mut denied = app.pool.denied();
+    denied.push(app.config_path.display().to_string());
+    denied.push(app.config_path.with_extension("toml.bak").display().to_string());
     if seimei_core::permissions::path_denied(&expanded, &denied) {
         return text(StatusCode::FORBIDDEN, "path is denied");
     }
@@ -2184,7 +2231,8 @@ async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>
     if !meta.is_file() {
         return text(StatusCode::BAD_REQUEST, "not a regular file");
     }
-    let canon = tokio::fs::canonicalize(&expanded).await.unwrap_or(expanded);
+    // Fail closed if canonicalize fails rather than serving an unresolved path.
+    let Ok(canon) = tokio::fs::canonicalize(&expanded).await else { return not_found().await };
     if seimei_core::permissions::path_denied(&canon, &denied) {
         return text(StatusCode::FORBIDDEN, "path is denied");
     }
@@ -2209,10 +2257,7 @@ async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>
         )
             .into_response();
         if want_dl || img_mime.is_none() {
-            let v = format!("attachment; filename=\"{}\"", safe_disposition_name(&name));
-            if let Ok(hv) = HeaderValue::from_str(&v) {
-                r.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
-            }
+            r.headers_mut().insert(header::CONTENT_DISPOSITION, attachment_disposition(&name));
         }
         return r;
     }
@@ -2443,34 +2488,30 @@ pub(crate) async fn event_log_page(
     after: Option<i64>,
     limit: usize,
 ) -> (Vec<Event>, bool) {
-    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match (before, after) {
+    tokio::task::spawn_blocking(move || match (before, after) {
         (Some(b), _) => (log.before(Some(b), limit), false),
-        (None, Some(a)) if a <= log.last_id() => (log.after(a), false),
+        (None, Some(a)) if a > 0 => {
+            let (events, reset, _) = log.after_bounded(a, limit);
+            (events, reset)
+        }
         _ => (log.before(None, limit), true),
     })
     .await
-    .unwrap_or_else(|_| (vec![], true));
-    if before.is_none() && events.len() > limit {
-        events.drain(..events.len() - limit);
-        reset = true;
-    }
-    (events, reset)
+    .unwrap_or_else(|_| (vec![], true))
 }
 
 /// Loads up to `PAGE` events from a worker log, before `before` or incrementally after `after` when still in range.
 pub(crate) async fn log_page(w: Arc<workers::Worker>, before: Option<i64>, after: Option<i64>) -> (Vec<Event>, bool) {
-    let (mut events, mut reset) = tokio::task::spawn_blocking(move || match (before, after) {
+    tokio::task::spawn_blocking(move || match (before, after) {
         (Some(b), _) => (w.log.before(Some(b), PAGE), false),
-        (None, Some(a)) if a <= w.log.last_id() => (w.log.after(a), false),
+        (None, Some(a)) if a > 0 => {
+            let (events, reset, _) = w.log.after_bounded(a, PAGE);
+            (events, reset)
+        }
         _ => (w.log.before(None, PAGE), true),
     })
     .await
-    .unwrap_or_else(|_| (vec![], true));
-    if before.is_none() && events.len() > PAGE {
-        events.drain(..events.len() - PAGE);
-        reset = true;
-    }
-    (events, reset)
+    .unwrap_or_else(|_| (vec![], true))
 }
 
 /// A shikigami's row and its log: the last PAGE events, those after ?after= (a page's cached copy), or those before ?before= (older scrollback).
@@ -2613,16 +2654,19 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
         if let Some(c) = cid.as_deref() {
             uev["cid"] = json!(c);
         }
-        let user_ev = app.events.add(uev);
+        let user_ev = app.events.add(uev).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
         let user_id = user_ev["id"].as_i64().unwrap_or(0);
         let reply_text = commands::run(&app, cmd_name, cmd_arg).await;
-        let reply_ev = app.events.add(json!({
-            "type": "assistant",
-            "text": reply_text,
-            "lane": "c",
-            "re": user_id,
-            "command": cmd_name,
-        }));
+        let reply_ev = app
+            .events
+            .add(json!({
+                "type": "assistant",
+                "text": reply_text,
+                "lane": "c",
+                "re": user_id,
+                "command": cmd_name,
+            }))
+            .map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
         return Ok(ok(json!({
             "ok": true,
             "mode": "command",
@@ -2789,12 +2833,17 @@ async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
     }
     let asked = w.state() == "asking";
     let owner = w.rec().owner_thread;
-    if let Err(e) = w.send(&said, Some(&shown), chips).await {
+    let mut extra = serde_json::Map::new();
+    let cid = as_text(&b["cid"]);
+    if !cid.is_empty() {
+        extra.insert("cid".into(), json!(cid));
+    }
+    if let Err(e) = w.send_with(&said, Some(&shown), chips, extra).await {
         return Err(conflict(e));
     }
     // The owning chat says the user answered or messaged it; an open "asks" card settles on it.
     let quote = if shown.is_empty() { "(files)".to_string() } else { seimei_core::util::chars(&shown, 200) };
-    app.pool.events_for(owner.as_deref()).add(json!({"type": "worker", "event": "replied", "worker": w.id, "name": w.name(), "asked": asked,
+    let _ = app.pool.events_for(owner.as_deref()).add(json!({"type": "worker", "event": "replied", "worker": w.id, "name": w.name(), "asked": asked,
         "text": quote}));
     let line = format!(
         "the user messaged shikigami {} ({}) directly: {}",
@@ -2810,7 +2859,7 @@ async fn worker_send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
 async fn worker_settle(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
     let w = worker_of(&app, &id)?;
     let owner = w.rec().owner_thread;
-    app.pool.events_for(owner.as_deref()).add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "user"}));
+    let _ = app.pool.events_for(owner.as_deref()).add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "user"}));
     Ok(ok(json!({"ok": true})))
 }
 
@@ -2830,7 +2879,7 @@ async fn worker_tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: By
         if let Some(mode) = pick("mode").filter(|m| *m != w.mode()) {
             w.set_mode(&mode).await?;
         }
-        w.tune(pick("effort").as_deref(), pick("model").as_deref(), quiet, "the user").await
+        w.tune(pick("effort").as_deref(), pick("model").as_deref(), quiet, None, None, "the user").await
     };
     match tuned.await {
         Ok(_) => Ok(ok(app.pool.info(&w.rec()))),
@@ -3182,7 +3231,8 @@ async fn worker_laptop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiR
     let w = worker_of(&app, &id)?;
     let owner = w.rec().owner_thread;
     let win = w.hand_over().await.map_err(conflict)?;
-    app.pool
+    let _ = app
+        .pool
         .events_for(owner.as_deref())
         .add(json!({"type": "system", "text": format!("{} is open in a terminal on the server", w.name())}));
     let line = format!(
@@ -3442,8 +3492,8 @@ mod tests {
             let wdir = dir.join("workers");
             std::fs::create_dir_all(&wdir).unwrap();
             let wlog = EventLog::open(&wdir.join("w1.jsonl")).unwrap();
-            wlog.add(json!({"type": "user", "text": "one"}));
-            wlog.add(json!({"type": "assistant", "text": "two"}));
+            let _ = wlog.add(json!({"type": "user", "text": "one"}));
+            let _ = wlog.add(json!({"type": "assistant", "text": "two"}));
             std::fs::write(
                 dir.join("workers.json"),
                 json!([{
@@ -3475,9 +3525,9 @@ mod tests {
     async fn history_and_gallery_serve_disk_fallback_events() {
         let (app, dir) = test_app("hist", None, Default::default(), |_, events, _| {
             // Seed more than CACHE (64) events so history and gallery hit the disk-fallback scan via spawn_blocking.
-            events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
+            let _ = events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
             for i in 0..80 {
-                events.add(json!({"type": "assistant", "text": format!("msg-{i}")}));
+                let _ = events.add(json!({"type": "assistant", "text": format!("msg-{i}")}));
             }
         });
         let v = body_json(history(State(app.clone()), Query([("limit".into(), "200".into())].into())).await).await;
@@ -3492,11 +3542,11 @@ mod tests {
     #[tokio::test]
     async fn history_omits_episodes_and_paginates_events() {
         let (app, dir) = test_app("hist-plain", None, Default::default(), |_, events, _| {
-            let u1 = events.add(json!({"type": "user", "text": "first message", "lane": "c"}));
-            events.add(json!({"type": "assistant", "text": "first reply", "lane": "c", "re": u1["id"]}));
+            let u1 = events.add(json!({"type": "user", "text": "first message", "lane": "c"})).unwrap();
+            let _ = events.add(json!({"type": "assistant", "text": "first reply", "lane": "c", "re": u1["id"]}));
         });
-        let u2 = app.events.add(json!({"type": "user", "text": "second message", "lane": "c"}));
-        app.events.add(json!({"type": "assistant", "text": "second reply", "lane": "c", "re": u2["id"]}));
+        let u2 = app.events.add(json!({"type": "user", "text": "second message", "lane": "c"})).unwrap();
+        let _ = app.events.add(json!({"type": "assistant", "text": "second reply", "lane": "c", "re": u2["id"]}));
 
         let v = body_json(history(State(app.clone()), Query([("limit".into(), "200".into())].into())).await).await;
         assert!(v.get("episodes").is_none(), "{v}");
@@ -3560,7 +3610,7 @@ mod tests {
     async fn branding_defaults_to_seimei_and_applies_custom_name() {
         let make = |brand: Option<&str>| {
             test_app("brand", brand, Default::default(), |_, events, _| {
-                events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
+                let _ = events.add(json!({"type": "file", "file": "f1", "name": "a.txt", "size": 3, "kind": "text/plain"}));
             })
         };
 
@@ -3983,6 +4033,39 @@ surface = "#fafbff"
         assert!(hdrs.get("content-disposition").is_some_and(|v| v.starts_with("attachment;")));
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_events_emits_reset_when_cursor_overflows_or_exceeds_head() {
+        let (app, dir) = test_app("sse-reset", None, Default::default(), |_, events, _| {
+            for i in 1..=(STREAM_REPLAY_CAP as i64 + 5) {
+                let _ = events.add(json!({"type": "user", "text": format!("msg {i}")}));
+            }
+        });
+        let (tx, mut rx) = mpsc::channel(STREAM_REPLAY_CAP + 32);
+        let mut sub = app.events.subscribe_client();
+        let app_clone = app.clone();
+        let task = tokio::spawn(async move {
+            stream_events(&app_clone, &HeaderMap::new(), &mut sub, &tx, 1).await;
+        });
+        let first = rx.recv().await.unwrap().unwrap();
+        assert_eq!(first, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n"));
+        let second = rx.recv().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&second).starts_with("id: 6\n"), "got: {:?}", second);
+        task.abort();
+
+        // Cursor ahead of log head also emits reset before replaying the head tail.
+        let (tx2, mut rx2) = mpsc::channel(STREAM_REPLAY_CAP + 32);
+        let mut sub2 = app.events.subscribe_client();
+        let app_clone2 = app.clone();
+        let task2 = tokio::spawn(async move {
+            stream_events(&app_clone2, &HeaderMap::new(), &mut sub2, &tx2, 999_999).await;
+        });
+        let first2 = rx2.recv().await.unwrap().unwrap();
+        assert_eq!(first2, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n"));
+        task2.abort();
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

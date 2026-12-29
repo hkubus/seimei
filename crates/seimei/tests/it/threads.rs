@@ -199,6 +199,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
             tools: vec![],
             mode: None,
             harness: None,
+            account: None,
             worktree: None,
             quiet: false,
             ephemeral: true,
@@ -207,6 +208,8 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
             role: None,
             can_message: vec![],
             max_peer_turns: None,
+            channels: vec![],
+            max_channel_messages: None,
             swarm: None,
             swarm_member: None,
             owner_thread: Some(t.id.clone()),
@@ -295,6 +298,7 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     let make = || {
         let app = app_on(&state, &work, "harness = \"acp:fake\"");
         let agent = Agent {
+            account_command: None,
             command: root.join("tests/fakes/acp.py").display().to_string(),
             args: vec![],
             env: vec![

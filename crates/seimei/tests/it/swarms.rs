@@ -144,6 +144,7 @@ fn summon(work: &Path, name: &str, task: &str, swarm: Option<String>) -> Summon 
         tools: vec![],
         mode: None,
         harness: Some("acp:fake".into()),
+        account: None,
         worktree: None,
         quiet: false,
         ephemeral: false,
@@ -152,6 +153,8 @@ fn summon(work: &Path, name: &str, task: &str, swarm: Option<String>) -> Summon 
         role: None,
         can_message: vec![],
         max_peer_turns: None,
+        channels: vec![],
+        max_channel_messages: None,
         swarm,
         swarm_member: None,
         owner_thread: None,
@@ -291,10 +294,10 @@ async fn swarm_member_tools_post_read_and_hop_cap() {
     let plain = rig.pool.summon(summon(&rig.work, "plain", "!say hi", None)).await.unwrap();
     let (_, ok) = turn(&plain, "!say again", "done").await;
     assert!(ok, "{}", plain.state());
-    let spec = seimei_core::tools::shikigami_spec(false, plain.rec().swarm.is_some());
+    let spec = seimei_core::tools::shikigami_spec(false, false, plain.rec().swarm.is_some());
     let names: Vec<&str> = spec["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(!names.contains(&"swarm_post"), "{names:?}");
-    let spec = seimei_core::tools::shikigami_spec(false, wa.rec().swarm.is_some());
+    let spec = seimei_core::tools::shikigami_spec(false, false, wa.rec().swarm.is_some());
     let names: Vec<&str> = spec["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names.contains(&"swarm_post") && names.contains(&"swarm_read"), "{names:?}");
 
@@ -713,6 +716,7 @@ async fn swarm_acp_config_options_propagate_model_effort_and_reasoning_events() 
         protocol: "acp".into(),
         model: Some("model-a".into()),
         models: vec!["model-a".into(), "model-b".into(), "model-c".into()],
+        account_command: None,
     };
     pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
     let push = Push::new(
@@ -795,7 +799,7 @@ async fn swarm_acp_config_options_propagate_model_effort_and_reasoning_events() 
     assert_eq!(live_updates, vec!["Checking the files.", "Wrapping up."]);
 
     // Live tune updates effort via session/set_config_option.
-    w.tune(Some("low"), None, None, "test").await.unwrap();
+    w.tune(Some("low"), None, None, None, None, "test").await.unwrap();
     let cfg_after = call_tool(&w, "!config").await;
     assert_eq!(cfg_after, json!({"model": "model-b", "thinking": "low"}));
 

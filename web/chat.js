@@ -191,6 +191,8 @@ const ICONS = {
   Web: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18',
   Tool: 'M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-2.4z',
   Think: 'M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z',
+  Peer: 'M5 12h14M13 6l6 6-6 6',
+  Channel: 'M4 9h16M4 15h16M10 3 8 21M16 3l-2 18',
 };
 
 // Map built-in plugin tool prefixes onto mcp__seimei__ for shared phrasing.
@@ -213,6 +215,8 @@ function phrase(name, n) {
   if (name === 'mcp__seimei__session_peek') return n === 1 ? 'checked a session' : `checked sessions ${n} times`;
   if (name === 'mcp__seimei__screenshot') return n === 1 ? 'took a screenshot' : `took ${n} screenshots`;
   if (name === 'mcp__seimei__message') return n === 1 ? 'messaged a shikigami' : `sent ${n} shikigami messages`;
+  if (name === 'mcp__shikigami__message_peer') return n === 1 ? 'messaged a peer' : `sent ${n} peer messages`;
+  if (name === 'mcp__shikigami__broadcast_channel') return n === 1 ? 'broadcast to a channel' : `sent ${n} channel broadcasts`;
   if (name === 'mcp__seimei__stop') return 'stopped a shikigami';
   if (name === 'mcp__seimei__archive') return n === 1 ? 'archived a shikigami' : `archived ${n} shikigami`;
   if (name === 'mcp__seimei__show_image') return n === 1 ? 'showed you an image' : `showed you ${n} images`;
@@ -238,6 +242,8 @@ export function doing(name) {
   if (name === 'WebSearch') return 'searching the web';
   if (name === 'WebFetch') return 'opening a page';
   if (/^(Agent|Task)$/.test(name)) return 'running a subagent';
+  if (name === 'mcp__shikigami__message_peer') return 'messaging a peer';
+  if (name === 'mcp__shikigami__broadcast_channel') return 'broadcasting to a channel';
   const short = name.startsWith('mcp__') ? name.split('__').pop().replace(/_/g, ' ') : name;
   return `using ${short}`;
 }
@@ -1619,7 +1625,23 @@ function shownArtifact(ev) {
   return fig;
 }
 
+const PEER_PREFIX = /^\[from peer [^\]]+\]\s*\n?/;
+
 function message(ev) {
+  if (ev.type === 'user' && ev.from_worker) {
+    const node = el('div', 'msg peer');
+    const head = el('button', 'peer-head sl');
+    head.type = 'button';
+    head.dataset.worker = ev.from_worker;
+    head.append(el('b', null, ev.from_name || ev.from_worker));
+    if (ev.peer_cap > 0 && ev.peer_hop > 0) head.append(el('span', 'peer-hop', `Hop ${ev.peer_hop}/${ev.peer_cap}`));
+    head.append(svg(ICON.chev, 14));
+    const body = el('div', 'peer-body');
+    body.innerHTML = md(String(ev.text || '').replace(PEER_PREFIX, ''));
+    node.append(head, body);
+    node.dataset.t = ev.t;
+    return node;
+  }
   const node = el('div', `msg ${ev.type}`);
   if (ev.type === 'assistant') {
     rich(node, ev.text);
@@ -1715,9 +1737,60 @@ function isQuietSystem(ev) {
     || text.startsWith('Compacting older context');
 }
 
+function stripPeerHeader(text) {
+  return String(text || '').replace(/^\[from (?:peer|#)[^\]]*\]\n?/, '');
+}
+
+// Compact expandable pill for a peer-to-peer or shared-channel message hop.
+function hopCard(ev) {
+  const isChan = ev.type === 'channel_message' || (ev.type === 'user' && !!ev.channel);
+  const from = ev.from_name || ev.from_worker || 'peer';
+  const to = isChan ? `#${ev.channel}` : (ev.to_name || ev.to_worker || 'peer');
+  const hop = ev.hop ?? ev.peer_hop ?? 0;
+  const cap = ev.cap ?? ev.peer_cap ?? 0;
+  const rawText = ev.type === 'user' ? stripPeerHeader(ev.text) : (ev.text || '');
+  const node = el('div', `hop ${isChan ? 'channel' : 'peer'}`);
+  const chip = el('button', 'hop-chip sl');
+  chip.type = 'button';
+  chip.setAttribute('aria-expanded', 'false');
+  const ico = el('span', 'hop-ico');
+  ico.append(svg(isChan ? ICONS.Channel : ICONS.Peer, 15));
+  const route = el('span', 'hop-route');
+  route.append(el('b', null, from), el('span', 'hop-arrow', '→'), el('b', 'hop-dst', to));
+  chip.append(ico, route);
+  if (ev.rotated) chip.append(el('span', 'hop-tag', 'rotated'));
+  if (hop > 0 && cap > 0) chip.append(el('span', 'hop-meta', `${hop}/${cap}`));
+  const chev = svg(ICON.down, 16);
+  chev.classList.add('chev');
+  chip.append(chev);
+  node.append(chip);
+  const snippet = firstLine(rawText);
+  if (snippet) node.append(el('div', 'hop-preview', snippet));
+  const body = el('div', 'hop-body');
+  body.hidden = true;
+  if (isChan && Array.isArray(ev.recipients) && ev.recipients.length) {
+    body.append(el('div', 'hop-sub', `To: ${ev.recipients.join(', ')}`));
+  } else if (!isChan && ev.channel) {
+    body.append(el('div', 'hop-sub', `via #${ev.channel}`));
+  }
+  const textEl = el('div', 'hop-text');
+  textEl.innerHTML = md(rawText);
+  body.append(textEl);
+  node.append(body);
+  chip.addEventListener('click', () => {
+    const open = body.hidden;
+    body.hidden = !open;
+    node.classList.toggle('open', open);
+    chip.setAttribute('aria-expanded', String(open));
+  });
+  return node;
+}
+
 function foldLabel(ev) {
   if (ev.type === 'worker') return `${ev.name} ${ENDED[ev.event] || ev.event}`;
   if (ev.type === 'swarm') return `swarm ${ev.event || ''}`.trim();
+  if (ev.type === 'peer_message') return `${ev.from_name || ev.from_worker} → ${ev.to_name || ev.to_worker}`;
+  if (ev.type === 'channel_message') return `${ev.from_name || ev.from_worker} → #${ev.channel}`;
   if (ev.type === 'system') return isQuietSystem(ev) ? '' : noteText(ev).replace(/\.$/, '');
   if (ev.type === 'rate_limit') return limitText(ev);
   // A reply of the user's turn that seimei marked trajectory:.
@@ -1813,6 +1886,9 @@ export class Renderer {
     this.betweenFold = null;
     this.lastUser = null;
     this.between = false;
+    // Recent user message anchors so a late reply from an earlier turn renders before the next user message.
+    this.users = [];
+    this.maxAnsweredRe = 0;
     // Trajectory: the dispatcher turn being drawn.
     this.turn = null;
     this.cur = null;
@@ -1840,6 +1916,8 @@ export class Renderer {
     this.betweenFold = null;
     this.lastUser = null;
     this.between = false;
+    this.users = [];
+    this.maxAnsweredRe = 0;
     this.turn = null;
     this.cur = null;
     this.spoken.clear();
@@ -2297,15 +2375,25 @@ export class Renderer {
     this.onRowEvent?.({ node: finalItem.node, id: finalItem.ev?.id ?? finalItem.node.dataset?.id, kind: 'finished' });
   }
 
-  put(node, { keepFold = false } = {}) {
+  put(node, opts) {
+    const isObj = opts && typeof opts === 'object' && !('nodeType' in opts);
+    const keepFold = isObj ? !!opts.keepFold : false;
+    const before = isObj ? ('before' in opts ? opts.before : this.before) : (opts !== undefined ? opts : this.before);
     if (!keepFold) this.folded = null;
     // The last thing drawn, when it is an approval card (add sets it after this)
     this.card = null;
     if (this.cur && !node.dataset.id) node.dataset.id = this.cur;
-    this.target.insertBefore(node, this.before);
+    this.target.insertBefore(node, before);
     // What the last drawn node says happened ("dev finished"): a trigger line naming it right after repeats it
     this.said = node.dataset.said || null;
     return node;
+  }
+
+  hoistTarget(re) {
+    if (this.lane !== 'c' || !(re > 0)) return null;
+    this.users = this.users.filter((u) => u.start.isConnected);
+    const u = this.users.find((x) => x.id > re);
+    return u && this.maxAnsweredRe < u.id ? u : null;
   }
 
   trig(ev) {
@@ -2518,6 +2606,7 @@ export class Renderer {
         capMap(this.turnWhy, 256);
       }
     }
+    const hoist = ev.type === 'assistant' && !ev.re_pin && !ev.quick && ev.re ? this.hoistTarget(ev.re) : null;
     // The part of an event turn that came to the chat (a picture, a reply for the user) says what started it once per turn.
     const willReplaceInPlace = ev.type === 'assistant' && this.compact && ev.replaces != null && (
       (ev.watch_id && !!this.findWatchEntry(ev.watch_id, ev.replaces))
@@ -2528,7 +2617,7 @@ export class Renderer {
       || ((ev.type === 'update' || ev.type === 'reasoning') && !(ev.text || '').trim())
       || ev.type === 'voice_end' || ev.type === 'voice_summary'
       || (ev.type === 'worker' && (ev.event === 'replied' || ev.event === 'settled'));
-    if (!willReplaceInPlace && !hidden) this.daily(ev);
+    if (!hoist && !willReplaceInPlace && !hidden) this.daily(ev);
     // Each dispatcher turn in the trajectory opens with what started it.
     if (this.lane === 't' && ev.turn && ev.turn !== this.turn && ev.type !== 'tool_result') {
       this.turn = ev.turn;
@@ -2536,7 +2625,7 @@ export class Renderer {
       this.activity = null;
       this.trig(ev);
     } else if (this.lane === 't' && !ev.turn) this.turn = null;
-    if (this.lane === 'c' && ev.from && ev.type !== 'tool_result' && ev.type !== 'user') {
+    if (this.lane === 'c' && !hoist && ev.from && ev.type !== 'tool_result' && ev.type !== 'user') {
       if (!this.seenFrom.has(ev.from) && !willReplaceInPlace) {
         this.activity?.finish();
         this.activity = null;
@@ -2549,7 +2638,7 @@ export class Renderer {
         }
       }
     }
-    // The summoned card already says it.
+    // The summoned and question cards already say it.
     if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion' || ev.name === 'mcp__seimei__ask')) return;
     if (ev.type === 'tool') {
       const tid = ev.turn_id ?? null;
@@ -2600,11 +2689,15 @@ export class Renderer {
       }
       return;
     }
-    if (!ev.parallel && !ev.quick && !ev.command) this.activity = null;
+    if (!hoist && !ev.parallel && !ev.quick && !ev.command) this.activity = null;
     // A voice call flows into the chat like typed messages, with a voice mark: no card, no summary.
     if (ev.type === 'voice_end' || ev.type === 'voice_summary') return;
     // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
     if (ev.type === 'voice') ev = { ...ev, type: ev.who === 'user' ? 'user' : 'assistant', voice: true };
+    if (ev.type === 'user' && ev.from_worker) {
+      this.put(hopCard(ev));
+      return;
+    }
     if (ev.type === 'user' || ev.type === 'assistant') {
       if (ev.type === 'assistant') {
         if (ev.re != null && ev.re !== 0) this.markChatReplied(ev.re);
@@ -2697,11 +2790,16 @@ export class Renderer {
           return;
         }
       }
+      let userStart = null;
       // Linked thread reference above a message, one tap to jump to that thread.
-      if (ev.type === 'user' && ev.thread) this.put(threadLine(ev));
+      if (ev.type === 'user' && ev.thread) userStart = this.put(threadLine(ev));
       // In a project thread: sender tag when Main wrote to it.
-      if (ev.type === 'user' && ev.from) this.put(el('div', 'trig sender', ev.from === 'seimei' ? brand() : ev.from));
-      const node = this.put(message(ev));
+      if (ev.type === 'user' && ev.from) {
+        const trig = this.put(el('div', 'trig sender', ev.from === 'seimei' ? brand() : ev.from));
+        userStart ??= trig;
+      }
+      const node = this.put(message(ev), { before: hoist ? hoist.start : this.before });
+      userStart ??= node;
       if (ev.type === 'user' && ev.id != null) {
         this.userNodes.set(ev.id, node);
         capMap(this.userNodes, 256);
@@ -2759,6 +2857,10 @@ export class Renderer {
       }
       if (ev.voice || (ev.type === 'assistant' && this.spoken.has(ev.re))) node.classList.add('voiced');
       if (ev.type === 'user') {
+        if (this.lane === 'c' && ev.id && !ev.parallel) {
+          this.users.push({ id: ev.id, start: userStart, prevUser: this.lastUser, prevBetween: this.between });
+          if (this.users.length > 64) this.users.shift();
+        }
         if (ev.parallel) {
           this.between = true;
           this.betweenFold = null;
@@ -2774,12 +2876,21 @@ export class Renderer {
         if (!prevIsRe && ev.re && ((this.global && said.has(ev.re)) || ev.re_text)) {
           this.insertHeader(node, anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
         }
+      } else if (hoist) {
+        if (ev.re > this.maxAnsweredRe) this.maxAnsweredRe = ev.re;
+        if ((hoist.prevUser !== ev.re || hoist.prevBetween) && ((this.global && said.has(ev.re)) || ev.re_text)) {
+          this.insertHeader(node, anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
+        }
+        hoist.prevBetween = false;
       } else if (ev.re && (ev.re_pin || ev.re !== this.lastUser || this.between) && ((this.global && said.has(ev.re)) || ev.re_text)) {
         // A reply far from what it answers says which message that was.
         // re_pin: seimei named the message (re:), so the chip shows even right after it.
+        if (ev.re > this.maxAnsweredRe) this.maxAnsweredRe = ev.re;
         this.insertHeader(node, anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
         this.between = false;
         this.betweenFold = null;
+      } else if (ev.re && ev.re > this.maxAnsweredRe) {
+        this.maxAnsweredRe = ev.re;
       }
       if (this.global && ev.type === 'assistant') replyable(node, ev, ev.text || '');
       if (this.lane === 't' && ev.type === 'assistant') {
@@ -2808,6 +2919,7 @@ export class Renderer {
       const row = swarmTrajRow(ev);
       if (row) this.put(row);
     }
+    else if (ev.type === 'peer_message' || ev.type === 'channel_message') this.put(hopCard(ev));
     else if (ev.type === 'worker') {
       const open = this.asks.get(ev.worker);
       if (open && ev.event !== 'summoned') {
@@ -3028,8 +3140,11 @@ export function clearLive(streamKey = null) {
 }
 
 function appendLiveNodes() {
-  for (const s of streams.values()) {
-    if (s.node?.parentNode) s.node.parentNode.append(s.node);
+  for (const [key, s] of streams.entries()) {
+    if (!s.node?.parentNode) continue;
+    const liveHoisted = key === 'main' && s.node.parentNode === thread && s.re
+      && (main.hoistTarget(s.re) || (pending.size > 0 && main.lastUser === s.re));
+    if (!liveHoisted) s.node.parentNode.append(s.node);
   }
 }
 
@@ -3042,19 +3157,26 @@ export function onDelta(text, lane, streamKey = 'main', re = null) {
     const node = el('div', `msg assistant live${isQuick ? ' quick' : ''}`);
     node.hidden = lane !== (S.lane === 't' ? 't' : 'c');
     const stick = pinned;
+    const liveRe = typeof re === 'number' && re > 0 ? re : null;
     let frozenNodes = 0;
     if (isQuick) {
       node.append(el('span', 'msg-tag quick', 'Alongside'));
       frozenNodes++;
       const last = parent.lastElementChild;
-      if (re && said.has(re) && String(last?.dataset?.id) !== String(re)) {
-        node.append(anchor(said.get(re), re, 'c'));
+      if (liveRe && said.has(liveRe) && String(last?.dataset?.id) !== String(liveRe)) {
+        node.append(anchor(said.get(liveRe), liveRe, 'c'));
         frozenNodes++;
       }
     }
-    s = { node, text, lane: lane === 't' ? 't' : 'c', re, frame: 0, timer: 0, dirty: false, lastFlush: 0, stick, frozenAt: 0, frozenNodes };
+    s = { node, text, lane: lane === 't' ? 't' : 'c', re: liveRe, frame: 0, timer: 0, dirty: false, lastFlush: 0, stick, frozenAt: 0, frozenNodes };
     streams.set(streamKey, s);
-    parent.append(node);
+    if (!isQuick && lane !== 't' && liveRe) {
+      const before = main.hoistTarget(liveRe)?.start
+        || (pending.size && main.lastUser === liveRe ? thread.querySelector(':scope > .msg.user.pending') : null);
+      parent.insertBefore(node, before);
+    } else {
+      parent.append(node);
+    }
     syncWorking();
     if (document.hidden) {
       s.dirty = true;
@@ -3119,8 +3241,17 @@ function trimLiveDom() {
   older.hidden = olderT.hidden = !firstId || firstId <= 1;
 }
 
+export function finishReplay() {
+  trimLiveDom();
+  if (pinned || nearBottom()) toBottom();
+}
+
 // A logged event: draw it, keep the streaming replies last, and follow the bottom.
-export function addEvent(ev) {
+export function addEvent(ev, replaying = false) {
+  if (ev.id && firstId === null) {
+    firstId = ev.id;
+    older.hidden = olderT.hidden = firstId <= 1;
+  }
   if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) {
     const p = pending.get(ev.cid);
     for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
@@ -3133,6 +3264,10 @@ export function addEvent(ev) {
   if (ev.type === 'assistant' && !ev.command) {
     clearLive(ev.quick ? `q:${ev.turn_id ?? ev.re}` : 'main');
   }
+  const firstPending = ev.type === 'assistant' && !ev.re_pin && !ev.quick && ev.re && !inTraj(ev) && pending.size > 0 && main.lastUser === ev.re
+    ? thread.querySelector(':scope > .msg.user.pending')
+    : null;
+  if (firstPending) main.before = firstPending;
   liveRowEvents = [];
   let editedInPlace = false;
   try {
@@ -3141,20 +3276,23 @@ export function addEvent(ev) {
     appendLiveNodes();
     hello();
     if (stick) {
-      trimLiveDom();
+      if (!replaying) trimLiveDom();
       toBottom();
     }
-    else if (!editedInPlace && /^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
+    else if (!replaying && !editedInPlace && /^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
       missed++;
       jumpState();
     }
-    for (const info of liveRowEvents) {
-      offscreenPing.notify(info.node, info.kind, info.id);
+    if (!replaying) {
+      for (const info of liveRowEvents) {
+        offscreenPing.notify(info.node, info.kind, info.id);
+      }
     }
   } finally {
+    if (firstPending) main.before = null;
     liveRowEvents = null;
   }
-  say(spoken(ev));
+  if (!replaying) say(spoken(ev));
   return true;
 }
 
@@ -3299,6 +3437,45 @@ $('lt-tasks').addEventListener('click', () => showLane('k'));
 let firstId = null;
 let loadingOlder = false;
 
+export function resetChat() {
+  clearLive();
+  offscreenPing.clear?.();
+  asks.clear();
+  completedTurns.clear();
+  pendingDoneTurns.clear();
+  watchMessages.clear();
+  replacedMessages.clear();
+  chatRepliedTo.clear();
+  replyFolds.clear();
+  approvals.clear();
+  openApprovals.clear();
+  outcomes.clear();
+  syncExpiryTimer();
+  said.clear();
+  quotable.clear();
+  for (const box of [thread, traj]) {
+    let cur = box.firstElementChild;
+    while (cur) {
+      const next = cur.nextElementSibling;
+      const keep = cur === older || cur === olderT || cur.classList.contains('traj-empty') || cur.classList.contains('pending');
+      if (!keep) {
+        unobserveCharts(cur);
+        unobserveClips(cur);
+        cur.remove();
+      }
+      cur = next;
+    }
+  }
+  main.reset();
+  trail.reset();
+  if (pending.size) thread.append(...pending.values());
+  firstId = null;
+  missed = 0;
+  older.hidden = olderT.hidden = true;
+  jumpState();
+  hello();
+}
+
 export function resetChatView({ threadId = null, events = [], state = null, fromCache = false } = {}) {
   saveDraft(true);
   clearLive();
@@ -3348,11 +3525,20 @@ export function resetChatView({ threadId = null, events = [], state = null, from
 export function loadHistory(r) {
   batching = true;
   try {
-    r.events.forEach((ev) => route(ev));
+    r.events.forEach((ev) => {
+      if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) {
+        const p = pending.get(ev.cid);
+        for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+        p.remove();
+        pending.delete(ev.cid);
+      }
+      route(ev);
+    });
   } finally {
     batching = false;
   }
   if (!r.fromCache && !r.state?.busy) main.finishLegacy();
+  if (pending.size) thread.append(...pending.values());
   firstId = r.events[0]?.id ?? null;
   older.hidden = olderT.hidden = !firstId || firstId <= 1;
   hello();
@@ -3369,7 +3555,11 @@ async function loadOlder(limit = 200) {
       ? `api/threads/${encodeURIComponent(targetThread)}?before=${firstId}&limit=${limit}`
       : `api/history?before=${firstId}&limit=${limit}`;
     const r = await fetch(url).then((x) => x.json()).catch(() => null);
-    if (!r || !r.events.length || S.activeThread !== targetThread) return;
+    if (!r || !Array.isArray(r.events) || S.activeThread !== targetThread) return;
+    if (!r.events.length) {
+      older.hidden = olderT.hidden = true;
+      return;
+    }
     const height = log.scrollHeight;
     const anchor = older.nextSibling;
     const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
@@ -3544,9 +3734,9 @@ function pendingBubble(cid, text, sending, reply, mode = null) {
   return node;
 }
 
-async function deliver(text, sending, reply = null) {
+async function deliver(text, sending, reply = null, retryCid = null) {
   const targetThread = S.activeThread;
-  const cid = Math.random().toString(36).slice(2, 12);
+  const cid = retryCid || Math.random().toString(36).slice(2, 12);
   const isCmd = !sending.length && isKnownCommand(text);
   const mode = (S.session.busy && waitingApprovals().length === 0) ? 'parallel' : 'steer';
   const node = pendingBubble(cid, text, sending, reply, (!isCmd && S.session.busy) ? mode : null);
@@ -3584,8 +3774,8 @@ async function deliver(text, sending, reply = null) {
     again.addEventListener('click', () => {
       pending.delete(cid);
       node.remove();
-      // A file whose upload failed is gone; the rest go again.
-      deliver(text, sending.filter((a) => a.kind !== 'file' || a.id), reply);
+      // Reuse cid so server-side idempotency prevents double-posting after a lost response.
+      deliver(text, sending.filter((a) => a.kind !== 'file' || a.id), reply, cid);
     });
     edit.addEventListener('click', () => {
       pending.delete(cid);
