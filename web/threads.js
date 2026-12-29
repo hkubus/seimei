@@ -1,21 +1,20 @@
-// Project threads: setup modal, thread settings/details sheet, quick menu, and archived threads view.
-import { $, S, hooks, el, svg, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, getJSON, snack, ask, keep, ICON } from './util.js';
+// Project threads: setup modal, thread settings/details sheet, and quick menu.
+import { S, hooks, el, svg, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, getJSON, snack, ask, keep, ICON } from './util.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
-import { postJSON, patchJSON, deleteJSON, ARCH, LOCK, MODE_LABEL, MODE_NOTE, workerMetrics, refreshRelativeTimes } from './agents.js';
+import { postJSON, patchJSON, deleteJSON, ARCH, LOCK, MODE_LABEL, MODE_NOTE, workerMetrics } from './agents.js';
 
 // Two speech bubbles: a project thread.
 export const THR = 'M4.5 4.5h9A1.5 1.5 0 0 1 15 6v5.5A1.5 1.5 0 0 1 13.5 13H8.5L5 16v-3h-.5A1.5 1.5 0 0 1 3 11.5V6a1.5 1.5 0 0 1 1.5-1.5zM18 8.5h1.5A1.5 1.5 0 0 1 21 10v5.5a1.5 1.5 0 0 1-1.5 1.5H19v3l-3.5-3h-4A1.5 1.5 0 0 1 10 15.5V16';
 export const PIN = 'M15 4.5l4.5 4.5-2.5 2.5-1.5-.5-3.5 3.5.5 2.5-1.5 1.5-3.5-3.5-3.5 3.5-1-1 3.5-3.5L3 11l1.5-1.5 2.5.5 3.5-3.5-.5-1.5z';
-const PLUS = 'M12 5v14M5 12h14';
+export const PLUS = 'M12 5v14M5 12h14';
 const FRESH = 'M4 12a8 8 0 1 0 2.3-5.6L4 8.5M4 4v4.5h4.5';
 const cap = (t) => (t ? t.charAt(0).toUpperCase() + t.slice(1) : '');
-
-const page = $('threads');
 
 S.threadsArchived = 0;
 S.threadsAll = null;
 let threadDefaults = null;
 let recentCwds = [];
+let projectSuggestions = [];
 
 export function findThread(id) {
   if (!id) return null;
@@ -25,10 +24,6 @@ export function findThread(id) {
 export function setThreads(ev) {
   S.threads = ev.list || [];
   S.threadsArchived = ev.archived || 0;
-  if (S.tab === 'threads') {
-    renderThreads();
-    refreshAll();
-  }
   hooks.threadsChanged?.();
   hooks.chrome();
 }
@@ -43,7 +38,8 @@ export async function refreshAll(force = false) {
   if (r.defaults) threadDefaults = r.defaults;
   if (Array.isArray(r.recent_cwds)) recentCwds = r.recent_cwds;
   else if (r.cwd && !recentCwds.includes(r.cwd)) recentCwds = [r.cwd, ...recentCwds];
-  if (S.tab === 'threads') renderThreads();
+  if (Array.isArray(r.projects)) projectSuggestions = r.projects;
+  hooks.drawer?.();
 }
 
 export function threadSeen(id, last) {
@@ -72,116 +68,9 @@ function harnessLabel(h) {
   return h.startsWith('acp:') ? h.slice(4) : cap(h);
 }
 
-// ---------- thread list & archived view ----------
-
-function threadListRow(t, q = '') {
-  const state = t.pending_cards > 0 ? 'ask' : (t.busy || t.state === 'running') ? 'work' : 'idle';
-  const b = el('button', `agent sl ${state}${t.archived ? ' arch' : ''}`);
-  b.type = 'button';
-  const ic = el('span', `tile ${state === 'work' ? 'sh work' : state}`);
-  ic.append(svg(THR, 20));
-  const top = el('span', 'top');
-  top.append(el('b', null, t.name));
-  if (t.pinned) top.append(el('span', 'tag', 'Pinned'));
-  if (t.project && t.project !== t.name) top.append(el('span', 'tag', t.project));
-  if (t.pending_cards > 0) top.append(el('i', 'nbadge attn', String(t.pending_cards)));
-  else if (t.unread > 0) top.append(el('i', 'nbadge', t.unread > 99 ? '99+' : String(t.unread)));
-  const sub = el('span', 'sub');
-  const line = t.card || t.last || (t.cwd ? home(t.cwd) : 'Ready to chat');
-  sub.append(el('span', 'line', line));
-  const txt = el('span', 'txt');
-  txt.append(top, sub);
-  b.append(ic, txt);
-  b.addEventListener('click', () => hooks.openThread?.(t.id));
-  b.addEventListener('contextmenu', (e) => {
-    e.preventDefault();
-    threadRowMenu(t);
-  });
-  return b;
-}
-
-function threadGroup(title, items) {
-  const sec = el('section', 'agroup');
-  if (title) sec.append(el('h2', null, title));
-  sec.append(...items.map((t) => threadListRow(t)));
-  return sec;
-}
-
-const arch = createArchiveView({
-  stateKey: 'tarchive',
-  backLabel: 'Back to threads',
-  searchLabel: 'Search archived threads',
-  container: page,
-  items: () => (S.threadsAll || []).filter((t) => t.archived),
-  match: (t, q) => [t.name, t.project, t.cwd, t.last].some((f) => f && f.toLowerCase().includes(q)),
-  renderBody: (hits, q) => [hits.length ? threadGroup(q ? 'Matches' : '', hits)
-    : el('div', 'empty', q ? 'No matches' : 'No archived threads.')],
-  onOpen: () => refreshAll(true),
-  onChange: renderThreads,
-});
-export const threadsArchOpen = arch.isOpen;
-export const closeThreadsArch = arch.close;
-export const openThreadsArch = arch.open;
-
-export function showThreads() {
-  arch.sync();
-  renderThreads();
-  refreshAll(true);
-}
-hooks.threads = () => { if (S.tab === 'threads') refreshAll(true); };
-
-function renderThreads() {
-  const top = page.scrollTop;
-  if (arch.isOpen()) {
-    arch.render();
-    page.scrollTop = top;
-    return;
-  }
-  const parts = [];
-  const open = S.threads || [];
-  const pinned = open.filter((t) => t.pinned);
-  const rest = open.filter((t) => !t.pinned);
-  if (pinned.length) parts.push(threadGroup('Pinned', pinned));
-  if (rest.length) parts.push(threadGroup(pinned.length ? 'Threads' : '', rest));
-  if (S.threadsArchived) parts.push(arch.row(`${S.threadsArchived} archived thread${S.threadsArchived === 1 ? '' : 's'}`));
-  if (!parts.length) {
-    const empty = el('div', 'empty');
-    const createBtn = el('button', 'btn filled sl', 'New project thread');
-    createBtn.type = 'button';
-    createBtn.addEventListener('click', () => openCreateThreadSheet());
-    empty.append(
-      el('b', null, 'No project threads yet'),
-      el('span', null, 'Create a dedicated thread per project with its own folder, model, and worker cards.'),
-      createBtn,
-    );
-    parts.push(empty);
-  }
-  page.replaceChildren(...parts);
-  page.scrollTop = top;
-  syncThreadsTimer();
-}
-
-let threadsTimeTimer = 0;
-function syncThreadsTimer() {
-  const on = !document.hidden && S.tab === 'threads' && !arch.isOpen();
-  if (on && !threadsTimeTimer) {
-    threadsTimeTimer = setInterval(() => {
-      if (document.hidden || S.tab !== 'threads' || arch.isOpen()) return syncThreadsTimer();
-      refreshRelativeTimes(page);
-    }, 30000);
-  } else if (!on && threadsTimeTimer) {
-    clearInterval(threadsTimeTimer);
-    threadsTimeTimer = 0;
-  }
-}
-document.addEventListener('visibilitychange', () => {
-  syncThreadsTimer();
-  if (!document.hidden && S.tab === 'threads' && !arch.isOpen()) refreshRelativeTimes(page);
-});
-
 // ---------- shared thread config form (create + edit) ----------
 
-function buildConfigFields(initial) {
+function buildConfigFields(initial, { isEdit = false } = {}) {
   const harnesses = harnessChoices();
   const pick = {
     harness: initial.harness || harnesses[0] || '',
@@ -191,16 +80,17 @@ function buildConfigFields(initial) {
   };
   let projectTouched = !!initial.projectEdited;
 
-  const name = el('input', 'sfield');
-  name.type = 'text';
-  name.value = initial.name || '';
-  name.placeholder = 'e.g. seimei, homelab';
-  name.setAttribute('aria-label', 'Thread name');
+  const project = el('input', 'sfield');
+  project.type = 'text';
+  project.value = initial.project || '';
+  project.placeholder = 'Project name, e.g. webapp';
+  project.setAttribute('aria-label', 'Project name');
+  project.addEventListener('input', () => { projectTouched = !!project.value.trim(); });
 
   const folder = el('input', 'sfield mono');
   folder.type = 'text';
   folder.value = initial.cwd ? home(initial.cwd) : '';
-  folder.placeholder = 'Optional folder, e.g. ~/seimei';
+  folder.placeholder = 'Project folder, e.g. ~/src/webapp';
   folder.spellcheck = false;
   folder.setAttribute('aria-label', 'Folder');
   const dlId = `cwd-list-${Math.random().toString(36).slice(2, 8)}`;
@@ -213,18 +103,38 @@ function buildConfigFields(initial) {
   }
   folder.setAttribute('list', dlId);
 
-  const project = el('input', 'sfield');
-  project.type = 'text';
-  project.value = initial.project || '';
-  project.placeholder = 'Derived from folder or name';
-  project.setAttribute('aria-label', 'Board project key');
-  project.addEventListener('input', () => { projectTouched = !!project.value.trim(); });
+  const name = el('input', 'sfield');
+  name.type = 'text';
+  name.value = initial.name || '';
+  name.placeholder = 'Optional display name (defaults to project)';
+  name.setAttribute('aria-label', 'Display name');
 
   const syncDerivedProject = () => {
     if (!projectTouched) project.value = deriveProject(folder.value, name.value);
   };
   name.addEventListener('input', syncDerivedProject);
   folder.addEventListener('input', syncDerivedProject);
+
+  const projChipParts = [];
+  if (!isEdit) {
+    const avail = projectSuggestions.filter((p) => !p.has_thread).slice(0, 8);
+    if (avail.length) {
+      const chips = el('div', 'proj-chips');
+      for (const p of avail) {
+        const b = el('button', 'proj-chip sl', p.name);
+        b.type = 'button';
+        b.addEventListener('click', () => {
+          projectTouched = true;
+          project.value = p.name;
+          name.value = p.name;
+          if (p.cwd) folder.value = home(p.cwd);
+          project.dispatchEvent(new Event('input'));
+        });
+        chips.append(b);
+      }
+      projChipParts.push(el('p', 'lab', 'Projects'), chips);
+    }
+  }
 
   const dynModelBox = el('div', 'tdyn');
   const rebuildModelEffort = () => {
@@ -272,35 +182,45 @@ function buildConfigFields(initial) {
   instructions.setAttribute('aria-label', 'Instructions');
 
   const parts = [
-    el('p', 'lab', 'Name'), name,
-    el('p', 'lab', 'Folder (optional)'), folder, datalist,
-    el('p', 'lab', 'Board project'), project,
+    ...projChipParts,
+    el('p', 'lab', 'Project'), project,
+    el('p', 'lab', 'Folder'), folder, datalist,
+    el('p', 'lab', 'Display name (optional)'), name,
     ...harnessNode,
     dynModelBox,
     el('p', 'lab', 'Permissions'), modes,
     el('p', 'lab', 'Instructions (optional)'), instructions,
   ];
 
+  const hasIdent = () => !!(project.value.trim() || folder.value.trim() || name.value.trim());
   return {
     parts,
     name,
-    getPayload: () => ({
-      name: name.value.trim(),
-      cwd: folder.value.trim(),
-      project: project.value.trim(),
-      harness: pick.harness || undefined,
-      model: pick.model || undefined,
-      effort: pick.effort || null,
-      mode: pick.mode,
-      instructions: instructions.value.trim() || null,
-    }),
+    project,
+    folder,
+    hasIdent,
+    getPayload: () => {
+      const cwd = folder.value.trim();
+      const rawName = name.value.trim();
+      const proj = project.value.trim() || deriveProject(cwd, rawName);
+      return {
+        name: rawName || proj,
+        cwd,
+        project: proj,
+        harness: pick.harness || undefined,
+        model: pick.model || undefined,
+        effort: pick.effort || null,
+        mode: pick.mode,
+        instructions: instructions.value.trim() || null,
+      };
+    },
   };
 }
 
 // ---------- New Project Thread Setup Sheet ----------
 
 export async function openCreateThreadSheet() {
-  if (!threadDefaults) await refreshAll(true);
+  await refreshAll(true);
   const def = threadDefaults || {};
   const form = buildConfigFields({
     name: '',
@@ -312,17 +232,17 @@ export async function openCreateThreadSheet() {
     mode: def.mode || 'default',
     instructions: '',
     projectEdited: false,
-  });
+  }, { isEdit: false });
   const { ok } = sheetForm({
     view: 'tcreate',
-    title: 'New project thread',
+    title: 'Add project thread',
     parts: form.parts,
     okLabel: 'Create',
-    disabled: true,
-    canSubmit: () => !!form.name.value.trim(),
+    disabled: !form.hasIdent(),
+    canSubmit: () => form.hasIdent(),
     onOk: async ({ fail }) => {
       const payload = form.getPayload();
-      if (!payload.name) return fail('Name is required.');
+      if (!payload.name) return fail('Project or folder is required.');
       const res = await postJSON('api/threads', payload);
       if (!res.ok) return fail(res.error || "Couldn't create thread");
       const created = res.thread;
@@ -335,8 +255,11 @@ export async function openCreateThreadSheet() {
       if (created?.id) hooks.openThread?.(created.id, { focusComposer: true });
     },
   });
-  form.name.addEventListener('input', () => { ok.disabled = !form.name.value.trim(); });
-  form.name.focus();
+  const syncOk = () => { ok.disabled = !form.hasIdent(); };
+  form.project.addEventListener('input', syncOk);
+  form.folder.addEventListener('input', syncOk);
+  form.name.addEventListener('input', syncOk);
+  form.project.focus();
 }
 
 // ---------- Thread Settings / Details Sheet ----------
@@ -456,24 +379,27 @@ function editThreadSheet(r) {
     mode: r.mode || 'default',
     instructions: r.instructions || '',
     projectEdited: true,
-  });
+  }, { isEdit: true });
   const { ok } = sheetForm({
     view: 'tedit',
     title: `Edit ${r.name}`,
     parts: form.parts,
     okLabel: 'Save',
-    canSubmit: () => !!form.name.value.trim(),
+    canSubmit: () => form.hasIdent(),
     onCancel: () => threadSettingsSheet(r),
     onOk: async ({ fail }) => {
       const payload = form.getPayload();
-      if (!payload.name) return fail('Name is required.');
+      if (!payload.name) return fail('Project or folder is required.');
       const res = await patchJSON(`api/threads/${encodeURIComponent(r.id)}`, payload);
       if (!res.ok) return fail(res.error || "Couldn't save changes");
       applyThreadRow(res.thread);
       threadSettingsSheet(res.thread || r);
     },
   });
-  form.name.addEventListener('input', () => { ok.disabled = !form.name.value.trim(); });
+  const syncOk = () => { ok.disabled = !form.hasIdent(); };
+  form.project.addEventListener('input', syncOk);
+  form.folder.addEventListener('input', syncOk);
+  form.name.addEventListener('input', syncOk);
 }
 
 export async function patchThread(id, patch) {
@@ -499,7 +425,6 @@ function applyThreadRow(row) {
     S.threadsAll = exists ? S.threadsAll.map((t) => (t.id === row.id ? { ...t, ...row } : t)) : [row, ...S.threadsAll];
   }
   hooks.threadsChanged?.();
-  if (S.tab === 'threads') renderThreads();
   hooks.chrome();
 }
 
@@ -532,7 +457,6 @@ export async function confirmDeleteThread(r) {
   closeSheet();
   if (S.activeThread === r.id) hooks.openThread?.(null);
   hooks.threadsChanged?.();
-  if (S.tab === 'threads') renderThreads();
   hooks.chrome();
   snack(`Deleted ${r.name}`);
 }
@@ -554,5 +478,3 @@ export function threadRowMenu(t) {
   );
   showSheet('rowmenu');
 }
-
-export { PLUS };

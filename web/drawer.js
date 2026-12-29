@@ -1,8 +1,8 @@
-// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei, search, full scrollable Threads list, agents, watches, files; usage and settings at its foot.
+// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): brand + nested project threads, search, agents, watches, files; usage and settings at its foot.
 import { $, S, hooks, brand, el, svg, fmtPct, short, when, reduced, ICON, syncChildren } from './util.js';
 import { fromWorker, fromSession, tile, pageOpen, activePage } from './agents.js';
 import { swarmPageOpen } from './swarms.js';
-import { THR, PIN, PLUS, threadRowMenu } from './threads.js';
+import { PIN, PLUS, refreshAll, threadRowMenu } from './threads.js';
 import { WATCH_ICON, due, loadWatches } from './pages.js';
 import { tone } from './usage.js';
 import { sheetOpen } from './sheet.js';
@@ -15,14 +15,13 @@ const foot = $('drawer-foot');
 const desktop = matchMedia('(min-width: 1080px)');
 const isRail = () => desktop.matches;
 const CLOSE_FALLBACK_MS = 220;
-const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
 const FILES = 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 16l4.5-4.5 4 4 2.5-2.5L20 18M15.5 8.5v.01';
 const TUNE = 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4z';
-// How many recent rows Agents/Watches show; Threads lists every open project thread.
+// How many recent rows Agents/Watches show; project threads nest directly under the brand row.
 const RECENT = { agents: 4, watches: 3 };
 
-// Set by app.js: where a pick goes (a page, a thread, new thread modal, threads archive, search hit).
-export const nav = { go: () => {}, thread: () => {}, newThread: () => {}, threadEvent: () => {}, agent: () => {}, threadsArchive: () => {}, chatEvent: () => {} };
+// Set by app.js: where a pick goes (a page, a thread, new thread modal, search hit).
+export const nav = { go: () => {}, thread: () => {}, newThread: () => {}, threadEvent: () => {}, agent: () => {}, chatEvent: () => {} };
 
 // What a pick does once the drawer's history entry is gone (app.js runs it from popstate).
 let after = null;
@@ -117,27 +116,41 @@ function recentAgents() {
 
 // Persistent drawer nodes so SSE ticks patch in place without dropping focus or restarting animations.
 let ui = null;
+let archOpenInline = false;
 const threadNodes = new Map();
+const archThreadNodes = new Map();
 const agentNodes = new Map();
 const watchNodes = new Map();
 
 function ensureUI() {
   if (ui) return ui;
+  const brandRow = el('div', 'dbrand-row');
   const seimei = item(glyph(), brand(), { run: () => nav.thread(null) });
   const seimeiLbl = seimei.querySelector('.lbl');
-  const search = item(svg(SEARCH, 22), 'Search', { run: () => nav.go('search') });
-  const hrs = [el('hr'), el('hr'), el('hr'), el('hr')];
-  const hdThreadsRow = el('div', 'dhd-row');
-  const hdThreads = head('Threads', () => nav.go('threads'));
   const addThread = el('button', 'dhd-add sl');
   addThread.type = 'button';
-  addThread.setAttribute('aria-label', 'New project thread');
-  addThread.title = 'New project thread';
+  addThread.setAttribute('aria-label', 'Add project thread');
+  addThread.title = 'Add project thread';
   addThread.append(svg(PLUS, 18));
   addThread.addEventListener('click', () => pick(() => nav.newThread()));
-  hdThreadsRow.append(hdThreads, addThread);
-  const darch = item(svg(ARCH, 22), 'Archived', { cls: 'darch', run: () => nav.threadsArchive() });
-  const darchLbl = darch.querySelector('.lbl');
+  brandRow.append(seimei, addThread);
+
+  const threadNest = el('div', 'dthreads-nest');
+  const darch = el('button', 'ditem sl darch-toggle');
+  darch.type = 'button';
+  const darchChev = svg(ICON.chev, 14);
+  darchChev.classList.add('chev');
+  const darchLbl = el('span', 'lbl', 'Archived');
+  darch.append(darchChev, darchLbl);
+  darch.addEventListener('click', () => {
+    archOpenInline = !archOpenInline;
+    darch.classList.toggle('open', archOpenInline);
+    if (archOpenInline) refreshAll(true).then(() => renderDrawer());
+    renderDrawer();
+  });
+
+  const search = item(svg(SEARCH, 22), 'Search', { run: () => nav.go('search') });
+  const hrs = [el('hr'), el('hr'), el('hr'), el('hr')];
   const hdAgents = head('Agents', () => nav.go('agents'));
   const hdWatches = head('Watches', () => nav.go('watches'));
   const files = item(svg(FILES, 22), 'Files', { run: () => nav.go('files') });
@@ -150,7 +163,7 @@ function ensureUI() {
   const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
   foot.replaceChildren(usage, settings);
 
-  ui = { seimei, seimeiLbl, search, hrs, hdThreadsRow, hdThreads, darch, darchLbl, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
+  ui = { brandRow, seimei, seimeiLbl, threadNest, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
   return ui;
 }
 
@@ -166,24 +179,27 @@ export function renderDrawer() {
   setOn(d.seimei, tab === 'chat' && !S.activeThread && !hasOpen);
   const mainCards = hooks.mainPendingCards?.() || 0;
   setBadge(d.seimei, mainCards > 0 ? mainCards : (S.unread || 0), mainCards > 0);
-  setOn(d.search, tab === 'search' && !hasOpen);
-  setOn(d.hdThreads, tab === 'threads' && !hasOpen);
-  parts.push(d.seimei, d.search, d.hrs[0], d.hdThreadsRow);
+  parts.push(d.brandRow);
 
+  // Per-project threads nested directly under the brand row (no separate Threads section).
+  const nestedParts = [];
   const liveThreads = new Set();
-  for (const t of S.threads) {
+  const openThreads = [...S.threads].filter((t) => !t.archived).sort((a, b) =>
+    Number(!!b.pinned) - Number(!!a.pinned) || (b.updated || b.created || 0) - (a.updated || a.created || 0));
+  for (const t of openThreads) {
     liveThreads.add(t.id);
     let rec = threadNodes.get(t.id);
     if (!rec) {
-      const ico = svg(THR, 20);
-      const pinEl = svg(PIN, 13);
+      const node = el('button', 'ditem sl dthread');
+      node.type = 'button';
+      const lbl = el('span', 'lbl', t.name);
+      const pinEl = svg(PIN, 12);
       pinEl.classList.add('tpin');
       pinEl.hidden = !t.pinned;
       const dotEl = el('i', 'tdot');
       dotEl.hidden = true;
-      const node = item(ico, t.name, { cls: 'dthread', run: () => nav.thread(t.id) });
-      const lbl = node.querySelector('.lbl');
-      lbl.after(pinEl, dotEl);
+      node.append(lbl, pinEl, dotEl);
+      node.addEventListener('click', () => pick(() => nav.thread(t.id)));
       node.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         const cur = S.threads.find((x) => x.id === t.id) || t;
@@ -201,14 +217,53 @@ export function renderDrawer() {
     rec.el.classList.toggle('asking', hasCards);
     setOn(rec.el, tab === 'chat' && S.activeThread === t.id && !hasOpen);
     setBadge(rec.el, hasCards ? t.pending_cards : (t.unread || 0), hasCards);
-    parts.push(rec.el);
+    nestedParts.push(rec.el);
   }
   for (const k of [...threadNodes.keys()]) if (!liveThreads.has(k)) threadNodes.delete(k);
+
+  const liveArch = new Set();
   if (S.threadsArchived) {
     const archTxt = `Archived (${S.threadsArchived})`;
     if (d.darchLbl.textContent !== archTxt) d.darchLbl.textContent = archTxt;
-    parts.push(d.darch);
+    d.darch.classList.toggle('open', archOpenInline);
+    nestedParts.push(d.darch);
+    if (archOpenInline) {
+      const archived = (S.threadsAll || []).filter((t) => t.archived)
+        .sort((a, b) => (b.updated || b.created || 0) - (a.updated || a.created || 0));
+      for (const t of archived) {
+        liveArch.add(t.id);
+        let rec = archThreadNodes.get(t.id);
+        if (!rec) {
+          const node = el('button', 'ditem sl dthread dthread-arch');
+          node.type = 'button';
+          const lbl = el('span', 'lbl', t.name);
+          node.append(lbl);
+          node.addEventListener('click', () => pick(() => nav.thread(t.id)));
+          node.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            const cur = S.threadsAll?.find((x) => x.id === t.id) || t;
+            pick(() => threadRowMenu(cur));
+          });
+          rec = { el: node, lbl };
+          archThreadNodes.set(t.id, rec);
+        }
+        if (rec.lbl.textContent !== t.name) rec.lbl.textContent = t.name;
+        setOn(rec.el, tab === 'chat' && S.activeThread === t.id && !hasOpen);
+        nestedParts.push(rec.el);
+      }
+    }
+  } else {
+    archOpenInline = false;
   }
+  for (const k of [...archThreadNodes.keys()]) if (!liveArch.has(k)) archThreadNodes.delete(k);
+
+  if (nestedParts.length) {
+    syncChildren(d.threadNest, nestedParts);
+    parts.push(d.threadNest);
+  }
+
+  setOn(d.search, tab === 'search' && !hasOpen);
+  parts.push(d.hrs[0], d.search);
   setOn(d.hdAgents, tab === 'agents' && !hasOpen);
   parts.push(d.hrs[1], d.hdAgents);
 

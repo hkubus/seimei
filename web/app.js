@@ -3,7 +3,7 @@ import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView,
 import { render, onDelta, clearLive, addEvent, loadHistory, resetChatView, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, mainComposer, setCommands } from './chat.js';
 import { setWorkers, setSessions, sheetEvent, sheetDelta, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, activePageComposer } from './agents.js';
 import { initAutofocus } from './autofocus.js';
-import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch, openCreateThreadSheet, threadSettingsSheet, findThread, threadSeen } from './threads.js';
+import { setThreads, openCreateThreadSheet, threadSettingsSheet, findThread, threadSeen } from './threads.js';
 import { showWatches, showFiles, loadWatches } from './pages.js';
 import { showSearch } from './search.js';
 import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';
@@ -68,12 +68,12 @@ function getThreadCache(id) {
 
 // ---------- pages ----------
 
-// The drawer's destinations; chat is home.
-const TABS = ['chat', 'search', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
-const TITLES = { search: 'Search', threads: 'Threads', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
+// The drawer's destinations; chat is home (project threads nest directly under brand).
+const TABS = ['chat', 'search', 'agents', 'watches', 'files', 'usage', 'settings'];
+const TITLES = { search: 'Search', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
 const titleFor = (tab) => (tab === 'chat' ? brand() : TITLES[tab]);
 const pages = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t)]));
-const SHOW = { search: showSearch, threads: showThreads, agents: showAgents, watches: showWatches, files: showFiles, usage: renderUsage };
+const SHOW = { search: showSearch, agents: showAgents, watches: showWatches, files: showFiles, usage: renderUsage };
 
 function show(tab) {
   if (!TABS.includes(tab)) tab = 'chat';
@@ -282,14 +282,6 @@ nav.threadEvent = (tid, lane, id) => {
   else jump();
 };
 nav.agent = openPage;
-nav.threadsArchive = () => {
-  const openArch = () => {
-    go('threads');
-    openThreadsArch();
-  };
-  if (spageOpen()) thenGo(openArch);
-  else openArch();
-};
 // A search hit in the chat: back to Main chat, then to the message once loaded.
 nav.chatEvent = (lane, id) => {
   const jump = () => selectThread(null, { gotoLane: lane, gotoEventId: id });
@@ -359,7 +351,6 @@ window.addEventListener('popstate', () => {
   } else if (pageOpen()) {}
   else if (archOpen() && !history.state?.arch) closeArch();
   else if (tasksArchOpen() && !history.state?.tarch) closeTasksArch();
-  else if (threadsArchOpen() && !history.state?.tarchive) closeThreadsArch();
   else if (!openFromHash(location.hash)) {
     const tab = location.hash.slice(1) || 'chat';
     if (tab === 'chat' && S.activeThread) selectThread(null, { replaceHash: true });
