@@ -11,7 +11,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, ElementId, ExternalPaths, Focusable, FontWeight, KeyDownEvent,
     MouseButton, MouseDownEvent, SharedString, Window, div, px,
 };
-use seimei_client::format::{clock_local, format_bytes, now_ms, now_secs, phase_ms, shape_of};
+use seimei_client::format::{clock_local, format_bytes, home_path, now_ms, now_secs, phase_ms, shape_of};
 use seimei_client::models::{EventRecord, is_quick_stream};
 use serde_json::Value;
 
@@ -379,8 +379,11 @@ pub fn render_chat_or_trajectory_with_window(
             app.state.pending_messages.iter().filter(|p| !arrived_cids.contains(p.cid.as_str())).collect()
         };
 
-        let has_chat_swarms =
-            !is_traj && app.state.swarms.iter().any(|s| !crate::views::swarms::is_swarm_settled(&s.status));
+        let active_tid = app.state.active_thread.as_deref();
+        let has_chat_swarms = !is_traj
+            && app.state.swarms.iter().any(|s| {
+                !crate::views::swarms::is_swarm_settled(&s.status) && s.owner_thread.as_deref() == active_tid
+            });
         if visible_indices.is_empty() && !has_live_in_lane && pending_visible.is_empty() && !has_chat_swarms {
             if is_traj {
                 thread = thread.child(
@@ -523,7 +526,10 @@ pub fn render_chat_or_trajectory_with_window(
         // timeline declaratively each frame, so without this filter a settled card would stay
         // pinned at the very bottom below all newer messages. They remain on the Agents page.
         if !is_traj {
-            for s in app.state.swarms.iter().filter(|s| !crate::views::swarms::is_swarm_settled(&s.status)) {
+            let active_tid = app.state.active_thread.as_deref();
+            for s in app.state.swarms.iter().filter(|s| {
+                !crate::views::swarms::is_swarm_settled(&s.status) && s.owner_thread.as_deref() == active_tid
+            }) {
                 thread = thread.child(crate::views::swarms::render_swarm_card(app, s, true, cx));
             }
         }
@@ -806,9 +812,8 @@ pub(crate) fn render_message_context_menu(
     let eid = menu.event_id;
     let text_copy = menu.text.clone();
     let preview: String = menu.text.chars().take(120).collect();
-    let preview_side = preview.clone();
     let lane_str = if is_traj { "t" } else { "c" };
-    let row_count = 1 + usize::from(menu.can_reply) + usize::from(menu.can_quote_side);
+    let row_count = 1 + usize::from(menu.can_reply);
     let menu_w = 196.0;
     let menu_h = 14.0 + row_count as f32 * 40.0;
     let (left, top) = crate::components::widgets::clamp_context_menu_pos(
@@ -859,32 +864,6 @@ pub(crate) fn render_message_context_menu(
                 }))
                 .child(icon(Icon::Reply, 17.0, t.text_2))
                 .child("Reply"),
-        );
-    }
-
-    if menu.can_quote_side {
-        items = items.child(
-            div()
-                .id("ctx-msg-side")
-                .h(px(38.0))
-                .px(px(12.0))
-                .rounded(px(M3Shape::SM))
-                .hover(move |s| s.bg(hover))
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .text_size(px(14.0))
-                .text_color(t.text)
-                .cursor_pointer()
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.state.chat_context_menu = None;
-                    app.open_draft_thread(
-                        Some(QuoteReply { event_id: eid, preview: preview_side.clone(), lane: lane_str.into() }),
-                        cx,
-                    );
-                }))
-                .child(icon(Icon::Thread, 17.0, t.text_2))
-                .child("Ask on the side"),
         );
     }
 
@@ -1025,7 +1004,7 @@ fn render_timeline_item(
             let el = render_user_bubble(app, event, *handoff_tag, *voiced, is_flashed, cx);
             Some(wrap_rise_if_newest(el, event.id, newest_id, reduced_motion))
         }
-        TimelineItem::Assistant { event, root_id, trace, re_quote, voiced, has_offer, watch_trig } => {
+        TimelineItem::Assistant { event, root_id, trace, re_quote, voiced, has_offer: _, watch_trig } => {
             let is_flashed = flashed == Some(event.id) || flashed == Some(*root_id);
             let el = render_assistant_message(
                 app,
@@ -1034,7 +1013,6 @@ fn render_timeline_item(
                 trace.as_ref(),
                 re_quote.as_ref(),
                 *voiced,
-                *has_offer,
                 watch_trig.as_deref(),
                 is_traj,
                 is_flashed,
@@ -1266,10 +1244,10 @@ fn render_user_bubble(
 
     let mut outer = div().w_full().min_w_0().flex().flex_col().gap(px(4.0));
 
-    // Side-thread origin line above user bubble (`ev.thread`).
+    // Thread origin line above user bubble (`ev.thread`).
     if let Some(tid) = ev.thread.as_deref().filter(|s| !s.is_empty()) {
         let tid_open = tid.to_string();
-        let tname = ev.thread_name.as_deref().filter(|s| !s.is_empty()).unwrap_or("Side thread").to_string();
+        let tname = ev.thread_name.as_deref().filter(|s| !s.is_empty()).unwrap_or("Thread").to_string();
         outer = outer.child(
             div()
                 .id(ElementId::Name(SharedString::from(format!("u-thr-{}", ev.id))))
@@ -1282,7 +1260,7 @@ fn render_user_bubble(
                 .cursor_pointer()
                 .hover(|s| s.text_color(t.primary))
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    app.open_thread_detail(tid_open.clone(), cx);
+                    app.select_thread(Some(tid_open.clone()), false, None, cx);
                 }))
                 .child(icon(Icon::Thread, 13.0, t.text_3))
                 .child(format!("From {tname}")),
@@ -1328,7 +1306,6 @@ fn render_user_bubble(
                     x: ev_mouse.position.x.into(),
                     y: ev_mouse.position.y.into(),
                     can_reply: eid > 0,
-                    can_quote_side: false,
                 });
                 cx.notify();
             }),
@@ -1739,7 +1716,6 @@ fn render_assistant_message(
     trace: Option<&TurnTraceData>,
     re_quote: Option<&(u64, String, String)>,
     voiced: bool,
-    has_offer: bool,
     watch_trig: Option<&str>,
     is_traj: bool,
     flashed: bool,
@@ -1750,7 +1726,6 @@ fn render_assistant_message(
     let is_quick = ev.quick || ev.mode.as_deref() == Some("parallel") || ev.str_field("stream") == Some("quick");
     let show_time = app.is_timestamp_expanded(root_id);
     let preview: String = text.chars().take(120).collect();
-    let quote_side = preview.clone();
     let ctx_text = text.to_string();
 
     let mut outer = div().w_full().min_w_0().flex().flex_col().gap(px(4.0));
@@ -1784,7 +1759,6 @@ fn render_assistant_message(
                     x: ev_mouse.position.x.into(),
                     y: ev_mouse.position.y.into(),
                     can_reply: true,
-                    can_quote_side: true,
                 });
                 cx.notify();
             }),
@@ -1888,25 +1862,6 @@ fn render_assistant_message(
         ));
     } else {
         outer = outer.child(box_el);
-    }
-
-    // "Ask on the side" tonal button from `type == "offer"` events (P0-E04).
-    if has_offer {
-        let q = quote_side;
-        outer = outer.child(
-            tonal_pill(ElementId::Name(SharedString::from(format!("offer-{root_id}"))), "Ask on the side", t)
-                .self_start()
-                .h(px(40.0))
-                .px(px(18.0))
-                .child(icon(Icon::Thread, 18.0, t.on_tonal))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    let lane = if app.state.lane == ChatLane::Trajectory { "t" } else { "c" };
-                    app.open_draft_thread(
-                        Some(QuoteReply { event_id: root_id, preview: q.clone(), lane: lane.into() }),
-                        cx,
-                    );
-                })),
-        );
     }
 
     outer
@@ -4143,6 +4098,18 @@ fn render_trajectory_fold(
 
 fn render_hello(app: &SeimeiApp) -> Div {
     let t = &app.theme;
+    let (badge_icon, title, subtitle) = if let Some(th) = app.state.active_thread_info() {
+        let sub = th
+            .cwd
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(home_path)
+            .or_else(|| th.project.clone().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "Project thread".into());
+        (Icon::Thread, th.name.clone(), sub)
+    } else {
+        (Icon::Mark, app.state.brand.clone(), "Ask anything, or hand off a task".into())
+    };
     div()
         .w_full()
         .min_h(px(420.0))
@@ -4157,19 +4124,13 @@ fn render_hello(app: &SeimeiApp) -> Div {
             72.0,
             t.primary_container,
             t.on_primary_container,
-            Some((Icon::Mark, 40.0)),
+            Some((badge_icon, 40.0)),
             false,
             0,
             app.freeze_motion,
         ))
-        .child(
-            div()
-                .text_size(px(22.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.text)
-                .child(app.state.brand.clone()),
-        )
-        .child(div().text_size(px(14.0)).text_color(t.text_3).child("Ask anything, or hand off a task"))
+        .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
+        .child(div().text_size(px(14.0)).text_color(t.text_3).child(subtitle))
 }
 
 fn away_since_subtitle(away_since_ms: Option<u64>) -> String {

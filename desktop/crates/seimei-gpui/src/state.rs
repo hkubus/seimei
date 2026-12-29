@@ -55,7 +55,7 @@ impl Tab {
         match self {
             Tab::Chat => brand.to_string(),
             Tab::Search => "Search".into(),
-            Tab::Threads => "Side threads".into(),
+            Tab::Threads => "Threads".into(),
             Tab::Agents => "Agents".into(),
             Tab::Watches => "Watches".into(),
             Tab::Files => "Files".into(),
@@ -76,8 +76,37 @@ pub enum ChatLane {
 pub enum DetailKind {
     Worker(String),
     Session(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowMenuKind {
+    Worker(String),
+    Session(u64),
     Thread(String),
-    DraftThread { quote: Option<QuoteReply> },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ThreadChatCache {
+    pub events: Vec<EventRecord>,
+    pub last_id: u64,
+    pub session: DispatcherState,
+    pub live_main: String,
+    pub live_quick: String,
+    pub live_streams: Vec<(String, LiveStream)>,
+    pub pending_messages: Vec<PendingMessage>,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ThreadFormState {
+    pub editing_id: Option<String>,
+    pub harness: String,
+    pub model: String,
+    pub effort: String,
+    pub mode: String,
+    pub project_touched: bool,
+    pub submitting: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -105,11 +134,6 @@ pub struct DetailPageState {
     pub expanded_timestamps: HashSet<String>,
     pub flash_key: Option<String>,
     pub detail_context_menu: Option<DetailContextMenu>,
-    pub detail_slash_active: usize,
-    pub detail_slash_dismissed: bool,
-    pub shikigami_model: String,
-    pub shikigami_effort: String,
-    pub shikigami_submitting: bool,
     pub tune_model: String,
     pub tune_effort: String,
     pub tune_mode: String,
@@ -142,11 +166,6 @@ impl DetailPageState {
             expanded_timestamps: HashSet::new(),
             flash_key: None,
             detail_context_menu: None,
-            detail_slash_active: 0,
-            detail_slash_dismissed: false,
-            shikigami_model: String::new(),
-            shikigami_effort: String::new(),
-            shikigami_submitting: false,
             tune_model: String::new(),
             tune_effort: String::new(),
             tune_mode: String::new(),
@@ -164,9 +183,9 @@ pub enum ActiveSheet {
     Secrets,
     WatchDetail(String),
     DetailInfo,
-    RenameThread { thread_id: String },
-    SendThreadSummary { thread_id: String, summary: String },
-    MakeShikigami { thread_id: String },
+    CreateThread,
+    ThreadSettings { thread_id: String },
+    EditThread { thread_id: String },
     ThreadTune { kind: DetailKind },
     CloseSwarm { swarm_id: String },
     LocalFile { path: String, start: usize, end: usize },
@@ -294,14 +313,14 @@ pub struct MessageContextMenu {
     pub x: f32,
     pub y: f32,
     pub can_reply: bool,
-    pub can_quote_side: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowContextMenu {
-    pub kind: DetailKind,
+    pub kind: RowMenuKind,
     pub title: String,
     pub archived: bool,
+    pub pinned: bool,
     pub x: f32,
     pub y: f32,
 }
@@ -336,6 +355,10 @@ pub struct UiState {
 
     pub tab: Tab,
     pub lane: ChatLane,
+    pub active_thread: Option<String>,
+    pub thread_switch_gen: u64,
+    pub main_cache: ThreadChatCache,
+    pub thread_caches: HashMap<String, ThreadChatCache>,
     pub drawer_open: bool,
     pub scrolled: bool,
     pub unread: u32,
@@ -390,6 +413,11 @@ pub struct UiState {
     pub open_swarm_task_groups: HashSet<String>,
     pub threads_archived_count: usize,
     pub threads_last_cwd: Option<String>,
+    pub threads_defaults: Option<Value>,
+    pub threads_recent_cwds: Vec<String>,
+    pub thread_form: ThreadFormState,
+    pub thread_metrics: Option<Value>,
+    pub open_agent_thread_groups: HashMap<String, bool>,
     pub agents_show_archived: bool,
     pub agents_show_all_finished: bool,
     pub agents_archive_query: String,
@@ -398,6 +426,8 @@ pub struct UiState {
     pub agent_row_menu: Option<RowContextMenu>,
     pub detail_drafts: HashMap<String, String>,
     pub tasks_view_all: bool,
+    pub tasks_project_filter: Option<String>,
+    pub tasks_show_all_projects: bool,
     pub tasks: Option<Value>,
     pub tasks_error: Option<String>,
     pub tasks_loading: bool,
@@ -475,7 +505,6 @@ pub struct UiState {
 
     pub detail: Option<DetailPageState>,
     pub detail_open_gen: u64,
-    pub summary_loading: bool,
     pub summary_error: Option<String>,
     pub sheet: Option<ActiveSheet>,
     pub lightbox: Option<LightboxState>,
@@ -502,6 +531,10 @@ impl Default for UiState {
             session: DispatcherState::default(),
             tab: Tab::Chat,
             lane: ChatLane::Chat,
+            active_thread: None,
+            thread_switch_gen: 0,
+            main_cache: ThreadChatCache::default(),
+            thread_caches: HashMap::new(),
             drawer_open: false,
             scrolled: false,
             unread: 0,
@@ -554,6 +587,11 @@ impl Default for UiState {
             open_swarm_task_groups: HashSet::new(),
             threads_archived_count: 0,
             threads_last_cwd: None,
+            threads_defaults: None,
+            threads_recent_cwds: Vec::new(),
+            thread_form: ThreadFormState::default(),
+            thread_metrics: None,
+            open_agent_thread_groups: HashMap::new(),
             agents_show_archived: false,
             agents_show_all_finished: false,
             agents_archive_query: String::new(),
@@ -562,6 +600,8 @@ impl Default for UiState {
             agent_row_menu: None,
             detail_drafts: HashMap::new(),
             tasks_view_all: false,
+            tasks_project_filter: None,
+            tasks_show_all_projects: true,
             tasks: None,
             tasks_error: None,
             tasks_loading: false,
@@ -635,7 +675,6 @@ impl Default for UiState {
             artifact_temp_path: None,
             detail: None,
             detail_open_gen: 0,
-            summary_loading: false,
             summary_error: None,
             sheet: None,
             lightbox: None,
@@ -649,9 +688,17 @@ impl Default for UiState {
 }
 
 impl UiState {
-    /// True while a detail page (worker, session, side thread) or swarm page covers the active tab.
+    /// True while a detail page (worker, session) or swarm page covers the active tab.
     pub fn has_open_page(&self) -> bool {
         self.detail.is_some() || self.open_swarm_id.is_some()
+    }
+
+    pub fn find_thread(&self, id: &str) -> Option<&ThreadInfo> {
+        self.threads.iter().find(|t| t.id == id).or_else(|| self.threads_all.iter().find(|t| t.id == id))
+    }
+
+    pub fn active_thread_info(&self) -> Option<&ThreadInfo> {
+        self.active_thread.as_deref().and_then(|id| self.find_thread(id))
     }
 
     /// Extracts the 5-hour usage utilization and tone (`""`, `"warn"`, `"bad"`) for the drawer ring.

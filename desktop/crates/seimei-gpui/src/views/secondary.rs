@@ -363,7 +363,7 @@ pub fn render_search_with_window(app: &SeimeiApp, window: &Window, cx: &mut Cont
                     .child(div().text_size(px(14.0)).text_color(t.text_3).child("Searching...")),
             );
         } else if query_val.trim().is_empty() {
-            content = content.child(empty_state("Search your history", "Search messages, side threads, and agents", t));
+            content = content.child(empty_state("Search your history", "Search messages, threads, and agents", t));
         } else {
             content = content.child(empty_state("No matches", "All search terms must appear in the same message.", t));
         }
@@ -395,7 +395,7 @@ pub fn render_search_with_window(app: &SeimeiApp, window: &Window, cx: &mut Cont
                 };
                 let source_tag: Option<&'static str> = match hit.where_in.as_str() {
                     "chat" if is_traj => Some("Trajectory"),
-                    "thread" => Some("Side thread"),
+                    "thread" => Some("Thread"),
                     "worker" => Some("Shikigami"),
                     _ => None,
                 };
@@ -681,11 +681,31 @@ pub fn render_watches(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
                         .gap(px(2.0))
                         .child(
                             div()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text)
-                                .truncate()
-                                .child(w.title.clone()),
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .truncate()
+                                        .child(w.title.clone()),
+                                )
+                                .when_some(w.owner_thread_name.clone(), |el, tname| {
+                                    el.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(7.0))
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(t.container_high)
+                                            .text_size(px(11.0))
+                                            .text_color(t.text_2)
+                                            .child(tname),
+                                    )
+                                }),
                         )
                         .when(!sub_text.is_empty(), |el| {
                             el.child(div().text_size(px(13.0)).text_color(t.text_2).truncate().child(sub_text))

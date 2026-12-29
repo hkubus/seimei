@@ -13,10 +13,10 @@ use gpui::{
 };
 use seimei_client::cache::UiPrefs;
 use seimei_client::format::{
-    clock_local, day_key, day_label, doing_phrase, elapsed_compact, human_effort, human_model, now_secs, phase_ms,
-    shape_of, short_elapsed, when_local, worker_state_text,
+    clock_local, day_key, day_label, doing_phrase, elapsed_compact, now_secs, phase_ms, shape_of, short_elapsed,
+    when_local, worker_state_text,
 };
-use seimei_client::models::{EventRecord, UserSessionInfo, WorkerInfo, doing_line, session_doing_line};
+use seimei_client::models::{EventRecord, ThreadInfo, UserSessionInfo, WorkerInfo, doing_line, session_doing_line};
 use serde_json::Value;
 
 use crate::app::header::spage_back_badge;
@@ -33,6 +33,7 @@ use crate::motion::{
 use crate::shapes::{circular_ring_animated, morph_loader, shaped_badge};
 use crate::state::{
     ConfirmAction, ConfirmDialog, DetailContextMenu, DetailKind, DetailPageState, QuoteReply, RowContextMenu,
+    RowMenuKind,
 };
 use crate::theme::{
     AlphaExt, M3Shape, M3Type, SeimeiTheme, mix_hsla, mono_font, state_layer_hover, state_layer_press, tabular_font,
@@ -128,6 +129,90 @@ fn worker_to_row(w: &WorkerInfo, live_lookup: &HashMap<&str, &WorkerInfo>, now: 
     }
 }
 
+struct ThreadWorkerGroup {
+    thread_id: String,
+    thread_name: String,
+    asking: usize,
+    working: usize,
+    latest: f64,
+    rows: Vec<AgentRowData>,
+}
+
+/// Groups active and finished thread-owned shikigami by their owning project thread.
+fn collect_thread_worker_groups(
+    workers: &[WorkerInfo],
+    workers_all: &[WorkerInfo],
+    swarms: &[seimei_client::models::SwarmInfo],
+    threads: &[ThreadInfo],
+    threads_all: &[ThreadInfo],
+    now: f64,
+) -> Vec<ThreadWorkerGroup> {
+    let live_by_id: HashMap<&str, &WorkerInfo> = workers.iter().map(|w| (w.id.as_str(), w)).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut by_thread: HashMap<String, ThreadWorkerGroup> = HashMap::new();
+
+    for w in workers.iter().chain(workers_all.iter()) {
+        if !seen.insert(w.id.as_str()) {
+            continue;
+        }
+        let Some(tid) = w.owner_thread.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if w.archived || w.state == "released" || crate::views::swarms::is_swarm_worker(w, swarms) {
+            continue;
+        }
+        let row = worker_to_row(w, &live_by_id, now);
+        let entry = by_thread.entry(tid.to_string()).or_insert_with(|| {
+            let name = w
+                .owner_thread_name
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    threads
+                        .iter()
+                        .chain(threads_all.iter())
+                        .find(|t| t.id == tid)
+                        .map(|t| t.name.clone())
+                })
+                .unwrap_or_else(|| tid.to_string());
+            ThreadWorkerGroup {
+                thread_id: tid.to_string(),
+                thread_name: name,
+                asking: 0,
+                working: 0,
+                latest: 0.0,
+                rows: Vec::new(),
+            }
+        });
+        if row.state == "ask" {
+            entry.asking += 1;
+        } else if row.state == "work" {
+            entry.working += 1;
+        }
+        if row.since > entry.latest {
+            entry.latest = row.since;
+        }
+        entry.rows.push(row);
+    }
+
+    let rank = |st: &str| match st {
+        "ask" => 0u8,
+        "work" => 1,
+        _ => 2,
+    };
+    let mut groups: Vec<ThreadWorkerGroup> = by_thread.into_values().collect();
+    for g in &mut groups {
+        g.rows.sort_by(|a, b| rank(a.state).cmp(&rank(b.state)).then_with(|| b.since.total_cmp(&a.since)));
+    }
+    groups.sort_by(|a, b| {
+        (b.asking > 0)
+            .cmp(&(a.asking > 0))
+            .then_with(|| (b.working > 0).cmp(&(a.working > 0)))
+            .then_with(|| b.latest.total_cmp(&a.latest))
+    });
+    groups
+}
+
 /// Combines SSE live workers (`workers`) and `/api/workers` historical workers (`workers_all`) without clobbering either.
 fn collect_agent_rows(
     workers: &[WorkerInfo],
@@ -142,7 +227,8 @@ fn collect_agent_rows(
     let live_by_id: HashMap<&str, &WorkerInfo> = workers.iter().map(|w| (w.id.as_str(), w)).collect();
     let hist_workers = if !workers_all.is_empty() { workers_all } else { workers };
 
-    let is_standalone = |w: &WorkerInfo| !crate::views::swarms::is_swarm_worker(w, swarms);
+    let is_standalone =
+        |w: &WorkerInfo| w.owner_thread.is_none() && !crate::views::swarms::is_swarm_worker(w, swarms);
 
     // Exclude active workers from archived count (`P3-F03`).
     let is_arch_worker =
@@ -253,6 +339,18 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
         show_arch,
         now,
     );
+    let thread_groups = if show_arch {
+        Vec::new()
+    } else {
+        collect_thread_worker_groups(
+            &app.state.workers,
+            &app.state.workers_all,
+            &app.state.swarms,
+            &app.state.threads,
+            &app.state.threads_all,
+            now,
+        )
+    };
 
     let query_raw = app.state.agents_archive_query.trim().to_string();
     let query_lower = query_raw.to_ascii_lowercase();
@@ -331,7 +429,7 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
             }
             content = content.child(grp);
         }
-    } else if items.is_empty() && archived_count == 0 && app.state.swarms.is_empty() {
+    } else if items.is_empty() && archived_count == 0 && app.state.swarms.is_empty() && thread_groups.is_empty() {
         content = content.child(empty_state("No shikigami or sessions yet", "", t));
     } else {
         if !app.state.swarms.is_empty() {
@@ -341,12 +439,7 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
             }
             content = content.child(host);
         }
-        for (sec_state, title, color) in [
-            ("ask", "Needs you", t.warn),
-            ("work", "Working", t.primary),
-            ("idle", "Idle", t.text_3),
-            ("done", "Finished", t.text_3),
-        ] {
+        for (sec_state, title, color) in [("ask", "Needs you", t.warn), ("work", "Working", t.primary), ("idle", "Idle", t.text_3)] {
             let group_items: Vec<&AgentRowData> = items.iter().copied().filter(|x| x.state == sec_state).collect();
             if group_items.is_empty() {
                 continue;
@@ -357,20 +450,150 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             );
-            let total_in_group = group_items.len();
-            let cap = if sec_state == "done" && !app.state.agents_show_all_finished {
+            let mut grp = div().flex().flex_col().gap(px(2.0));
+            let n = group_items.len();
+            for (i, item) in group_items.iter().enumerate() {
+                grp = grp.child(render_agent_row(app, item, i, n, now, "", pause_anim, cx));
+            }
+            content = content.child(grp);
+        }
+
+        if !thread_groups.is_empty() {
+            content = content.child(
+                M3Type::TITLE_SM
+                    .apply(div().mt(px(18.0)).mb(px(8.0)).px(px(16.0)).text_color(t.text_3))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Threads"),
+            );
+            let mut groups_col = div().w_full().flex().flex_col().gap(px(8.0));
+            for tg in &thread_groups {
+                let tid = tg.thread_id.clone();
+                let tid_toggle = tid.clone();
+                let tid_jump = tid.clone();
+                let default_open = tg.asking > 0 || tg.working > 0;
+                let is_open = *app.state.open_agent_thread_groups.get(&tid).unwrap_or(&default_open);
+                let total_members = tg.rows.len();
+                let hdr_bg = if tg.asking > 0 { t.warn_container } else { t.container };
+                let hdr_fg = if tg.asking > 0 { t.on_warn_container } else { t.text };
+                let hdr_hover = state_layer_hover(hdr_fg, hdr_bg);
+
+                let mut summary = div().flex().items_center().gap(px(6.0));
+                if tg.asking > 0 {
+                    summary = summary.child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(t.warn)
+                            .text_color(t.on_warn)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{} asking", tg.asking)),
+                    );
+                }
+                if tg.working > 0 {
+                    summary = summary.child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(t.primary_container)
+                            .text_color(t.on_primary_container)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("{} working", tg.working)),
+                    );
+                }
+                summary = summary.child(
+                    div()
+                        .font(tabular_font())
+                        .text_size(px(12.0))
+                        .text_color(if tg.asking > 0 { t.on_warn_container } else { t.text_3 })
+                        .child(total_members.to_string()),
+                );
+
+                let header = div()
+                    .id(ElementId::Name(SharedString::from(format!("ag-tgrp-{}", tg.thread_id))))
+                    .w_full()
+                    .min_h(px(52.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .rounded_tl(px(M3Shape::LG))
+                    .rounded_tr(px(M3Shape::LG))
+                    .rounded_bl(px(if is_open { M3Shape::XS } else { M3Shape::LG }))
+                    .rounded_br(px(if is_open { M3Shape::XS } else { M3Shape::LG }))
+                    .bg(hdr_bg)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hdr_hover))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let cur = *app.state.open_agent_thread_groups.get(&tid_toggle).unwrap_or(&default_open);
+                        app.state.open_agent_thread_groups.insert(tid_toggle.clone(), !cur);
+                        cx.notify();
+                    }))
+                    .child(icon(if is_open { Icon::ChevronDown } else { Icon::ChevronRight }, 16.0, hdr_fg))
+                    .child(icon(Icon::Thread, 17.0, hdr_fg))
+                    .child(
+                        M3Type::TITLE_MD
+                            .apply(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).text_color(hdr_fg).truncate())
+                            .child(tg.thread_name.clone()),
+                    )
+                    .child(summary)
+                    .child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!("ag-tgrp-go-{}", tg.thread_id))))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(t.container_high)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.primary)
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.select_thread(Some(tid_jump.clone()), false, None, cx);
+                            }))
+                            .child("Open"),
+                    );
+
+                let mut box_el = div().w_full().flex().flex_col().gap(px(2.0)).child(header);
+                if is_open {
+                    let n = tg.rows.len();
+                    for (i, item) in tg.rows.iter().enumerate() {
+                        box_el = box_el.child(render_agent_row(app, item, i, n, now, "", pause_anim, cx));
+                    }
+                }
+                groups_col = groups_col.child(box_el);
+            }
+            content = content.child(groups_col);
+        }
+
+        let done_items: Vec<&AgentRowData> = items.iter().copied().filter(|x| x.state == "done").collect();
+        if !done_items.is_empty() {
+            content = content.child(
+                M3Type::TITLE_SM
+                    .apply(div().mt(px(18.0)).mb(px(8.0)).px(px(16.0)).text_color(t.text_3))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Finished"),
+            );
+            let total_in_group = done_items.len();
+            let cap = if !app.state.agents_show_all_finished {
                 FINISHED_CAP.min(total_in_group)
             } else {
                 total_in_group
             };
-            let shown = &group_items[..cap];
+            let shown = &done_items[..cap];
             let mut grp = div().flex().flex_col().gap(px(2.0));
             let n = shown.len();
             for (i, item) in shown.iter().enumerate() {
                 grp = grp.child(render_agent_row(app, item, i, n, now, "", pause_anim, cx));
             }
             content = content.child(grp);
-            if sec_state == "done" && total_in_group > cap {
+            if total_in_group > cap {
                 content = content.child(
                     div()
                         .id("agents-show-all-done")
@@ -513,7 +736,7 @@ fn render_agent_row(
     let pid = item.session_pid;
     let is_w = item.is_worker;
     let can_ctx = matches!(item.state, "done" | "idle") || item.archived;
-    let ctx_kind = if is_w { wid.clone().map(DetailKind::Worker) } else { pid.map(DetailKind::Session) };
+    let ctx_kind = if is_w { wid.clone().map(RowMenuKind::Worker) } else { pid.map(RowMenuKind::Session) };
     let ctx_title = item.name.clone();
     let ctx_archived = item.archived;
 
@@ -578,8 +801,14 @@ fn render_agent_row(
                 cx.stop_propagation();
                 let x: f32 = ev.position.x.into();
                 let y: f32 = ev.position.y.into();
-                app.state.agent_row_menu =
-                    Some(RowContextMenu { kind: ck.clone(), title: ctx_title.clone(), archived: ctx_archived, x, y });
+                app.state.agent_row_menu = Some(RowContextMenu {
+                    kind: ck.clone(),
+                    title: ctx_title.clone(),
+                    archived: ctx_archived,
+                    pinned: false,
+                    x,
+                    y,
+                });
                 cx.notify();
             }),
         );
@@ -1355,8 +1584,7 @@ pub(crate) fn render_detail_context_menu(
         )
 }
 
-/// Renders `#spage` detail view (worker, session, side thread, or draft thread).
-/// Responsive `#spage` detail view gating outer 24px margins on `wide_margins` (`width >= 900px`, `P2-C05`).
+/// Responsive `#spage` detail view for a shikigami worker or user session.
 pub fn render_detail_page_responsive(
     app: &SeimeiApp,
     detail: &DetailPageState,
@@ -1367,22 +1595,8 @@ pub fn render_detail_page_responsive(
     let margin_x = if wide_margins { 24.0 } else { 0.0 };
     let now = now_secs();
     let brand = app.state.brand.clone();
-    let is_draft = matches!(detail.kind, DetailKind::DraftThread { .. });
 
-    let (
-        title,
-        sub_proj,
-        sub_state,
-        ctx_pct,
-        is_ask,
-        is_busy,
-        can_stop,
-        is_read_only,
-        action_btn,
-        thread_send_id,
-        is_archived,
-        promoted_shiki,
-    ) = match &detail.kind {
+    let (title, sub_proj, sub_state, ctx_pct, is_ask, is_busy, can_stop, action_btn, is_archived) = match &detail.kind {
         DetailKind::Worker(id) => {
             let w = app.state.workers.iter().chain(app.state.workers_all.iter()).find(|w| &w.id == id);
             let name = w
@@ -1432,7 +1646,7 @@ pub fn render_detail_page_responsive(
             };
             let arch = detail.meta["archived"].as_bool().or_else(|| w.map(|w| w.archived)).unwrap_or(false);
             let active_work = matches!(st, "starting" | "running");
-            (name, proj, st_txt, pct, st == "asking", active_work, active_work, false, btn, None, arch, String::new())
+            (name, proj, st_txt, pct, st == "asking", active_work, active_work, btn, arch)
         }
         DetailKind::Session(pid) => {
             let s = app.state.sessions.iter().find(|s| s.pid == *pid);
@@ -1491,89 +1705,8 @@ pub fn render_detail_page_responsive(
                 other if other.starts_with("waiting") => "Needs you".into(),
                 _ => "Idle".into(),
             };
-            (name, proj, st_label, pct, asking, busy, can_stop, false, btn, None, arch, String::new())
+            (name, proj, st_label, pct, asking, busy, can_stop, btn, arch)
         }
-        DetailKind::Thread(id) => {
-            let th = app.state.threads.iter().chain(app.state.threads_all.iter()).find(|x| &x.id == id);
-            let name = th
-                .map(|x| x.name.clone())
-                .or_else(|| detail.meta["name"].as_str().map(String::from))
-                .unwrap_or_else(|| "Side thread".into());
-            let model = th
-                .and_then(|x| x.model.clone())
-                .or_else(|| detail.meta["model"].as_str().map(String::from))
-                .unwrap_or_default();
-            let effort = th
-                .and_then(|x| x.effort.clone())
-                .or_else(|| detail.meta["effort"].as_str().map(String::from))
-                .unwrap_or_default();
-            let card = th
-                .and_then(|x| x.card.clone())
-                .or_else(|| detail.meta["card"].as_str().map(String::from))
-                .unwrap_or_default();
-            let st = th.map(|x| x.state.as_str()).or_else(|| detail.meta["state"].as_str()).unwrap_or("idle");
-            let shiki = th
-                .and_then(|x| x.worker_id.clone())
-                .or_else(|| detail.meta["shikigami"].as_str().map(String::from))
-                .or_else(|| detail.meta["worker_id"].as_str().map(String::from))
-                .unwrap_or_default();
-            let has_reply = detail.events.iter().any(|e| e.kind == "assistant");
-            let busy = matches!(st, "running" | "starting");
-            let ask = !card.is_empty() || st == "asking";
-            let can_stop = matches!(st, "starting" | "running" | "asking");
-            // Humanized `"Opus, High, Working"` subtitle (`P2-F04`).
-            let word = if ask {
-                "Needs you"
-            } else if busy {
-                "Working"
-            } else if !shiki.is_empty() {
-                "Shikigami"
-            } else {
-                "Idle"
-            };
-            let mut parts = Vec::new();
-            if !model.is_empty() {
-                parts.push(human_model(&model));
-            }
-            if !effort.is_empty() {
-                parts.push(human_effort(&effort));
-            }
-            parts.push(word.into());
-            let pct = th
-                .and_then(|x| x.context_pct)
-                .or_else(|| detail.meta["context"].as_f64())
-                .or_else(|| detail.meta["context_pct"].as_f64());
-            let send_id = if shiki.is_empty() && has_reply { Some(id.clone()) } else { None };
-            let arch = detail.meta["archived"].as_bool().or_else(|| th.map(|x| x.archived)).unwrap_or(false);
-            (
-                name,
-                String::new(),
-                parts.join(", "),
-                pct,
-                ask,
-                busy,
-                can_stop,
-                !shiki.is_empty(),
-                None,
-                send_id,
-                arch,
-                shiki,
-            )
-        }
-        DetailKind::DraftThread { .. } => (
-            "New side thread".into(),
-            String::new(),
-            "New".into(),
-            None,
-            false,
-            false,
-            false,
-            false,
-            None,
-            None,
-            false,
-            String::new(),
-        ),
     };
 
     // Header bar (`min_h(64)`, `8px 8px 8px 4px` padding, Back news badge, status dot, 48x48 animated ring).
@@ -1596,13 +1729,15 @@ pub fn render_detail_page_responsive(
     };
     let show_status_dot = is_ask || is_busy;
 
-    let mut title_btn = div()
+    let title_btn = div()
         .id("spage-title-btn")
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
         .gap(px(2.0))
+        .cursor_pointer()
+        .on_click(cx.listener(|app, _, _, cx| app.open_sheet(crate::state::ActiveSheet::DetailInfo, cx)))
         .child(M3Type::TITLE_LG.apply(div().text_color(t.text).truncate()).child(title.clone()))
         .child(
             div()
@@ -1616,12 +1751,6 @@ pub fn render_detail_page_responsive(
                 })
                 .when(!sub_state.is_empty(), |el| el.child(div().text_color(state_col).child(sub_state))),
         );
-    // Disable click handler on DraftThread so it cannot open an empty DetailInfo (`P3-F06`).
-    if !is_draft {
-        title_btn = title_btn
-            .cursor_pointer()
-            .on_click(cx.listener(|app, _, _, cx| app.open_sheet(crate::state::ActiveSheet::DetailInfo, cx)));
-    }
 
     let mut sbar = div()
         .flex_none()
@@ -1671,106 +1800,52 @@ pub fn render_detail_page_responsive(
         sbar = sbar.child(hb);
     }
 
-    if let Some(tid) = thread_send_id {
-        let lbl = format!("Send to {}", app.state.brand);
-        let mut sb = div()
-            .id("spage-send-main")
-            .h(px(40.0))
-            .px(px(16.0))
-            .rounded(px(20.0))
-            .bg(t.tonal)
-            .text_color(t.on_tonal)
-            .text_size(px(14.0))
-            .font_weight(FontWeight::MEDIUM)
+    let ring_btn = if let Some(pct) = ctx_pct {
+        let frac = (pct / 100.0) as f32;
+        let ring_color = if pct >= 80.0 { t.warn } else { t.text_3 };
+        let ring_key = format!("spage-ring-{title}");
+        let mut rb = div()
+            .id("spage-details-ring")
+            .relative()
+            .size(px(48.0))
+            .rounded_full()
+            .bg(t.text.with_alpha(0.0))
             .flex()
             .items_center()
+            .justify_center()
             .cursor_pointer()
-            .hover(move |s| s.bg(state_layer_hover(t.on_tonal, t.tonal)))
-            .active(move |s| {
-                let s = s.bg(state_layer_press(t.on_tonal, t.tonal));
-                if reduced { s } else { s.rounded(px(M3Shape::MD)) }
-            })
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.request_thread_summary(tid.clone(), cx);
-            }))
-            .child(lbl);
+            .hover(move |s| s.bg(t.text.with_alpha(0.08)))
+            .active(move |s| s.bg(t.text.with_alpha(0.14)))
+            .on_click(cx.listener(|app, _, _, cx| app.open_sheet(crate::state::ActiveSheet::DetailInfo, cx)))
+            .child(circular_ring_animated(
+                ring_key,
+                36.0,
+                3.0,
+                frac,
+                t.container_highest,
+                ring_color,
+                app.freeze_motion,
+            ))
+            .child(
+                div()
+                    .absolute()
+                    .font(tabular_font())
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_2)
+                    .child(format!("{}", pct.round() as u32)),
+            );
         if !reduced {
-            sb = sb.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
+            rb = rb.transitions(|tr| tr.bg(effects_fast()));
         }
-        sbar = sbar.child(sb);
-    }
+        rb
+    } else {
+        icon_btn_titled("spage-details-info", Icon::Info, 22.0, t.text_2, "Details", t)
+            .on_click(cx.listener(|app, _, _, cx| app.open_sheet(crate::state::ActiveSheet::DetailInfo, cx)))
+    };
+    sbar = sbar.child(ring_btn);
 
-    if !is_draft {
-        let ring_btn = if let Some(pct) = ctx_pct {
-            let frac = (pct / 100.0) as f32;
-            let ring_color = if pct >= 80.0 { t.warn } else { t.text_3 };
-            let ring_key = format!("spage-ring-{title}");
-            let mut rb = div()
-                .id("spage-details-ring")
-                .relative()
-                .size(px(48.0))
-                .rounded_full()
-                .bg(t.text.with_alpha(0.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(t.text.with_alpha(0.08)))
-                .active(move |s| s.bg(t.text.with_alpha(0.14)))
-                .on_click(cx.listener(|app, _, _, cx| app.open_sheet(crate::state::ActiveSheet::DetailInfo, cx)))
-                .child(circular_ring_animated(
-                    ring_key,
-                    36.0,
-                    3.0,
-                    frac,
-                    t.container_highest,
-                    ring_color,
-                    app.freeze_motion,
-                ))
-                .child(
-                    div()
-                        .absolute()
-                        .font(tabular_font())
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_2)
-                        .child(format!("{}", pct.round() as u32)),
-                );
-            if !reduced {
-                rb = rb.transitions(|tr| tr.bg(effects_fast()));
-            }
-            rb
-        } else {
-            icon_btn_titled("spage-details-info", Icon::Info, 22.0, t.text_2, "Details", t)
-                .on_click(cx.listener(|app, _, _, cx| app.open_sheet(crate::state::ActiveSheet::DetailInfo, cx)))
-        };
-        sbar = sbar.child(ring_btn);
-    }
-
-    // Banner for promoted threads ("Became a shikigami") or archived targets (`P1-F06`).
-    let arch_banner = if !promoted_shiki.is_empty() {
-        let wid = promoted_shiki.clone();
-        Some(
-            div()
-                .flex_none()
-                .mx(px(margin_x))
-                .mb(px(6.0))
-                .px(px(16.0))
-                .py(px(8.0))
-                .rounded(px(M3Shape::LG))
-                .bg(t.container)
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .child(icon(Icon::Check, 18.0, t.text_2))
-                .child(div().flex_1().text_size(px(13.0)).text_color(t.text_2).child("Became a shikigami"))
-                .child(tonal_pill("spage-open-shiki", "Open", t).h(px(32.0)).px(px(14.0)).on_click(cx.listener(
-                    move |app, _, _, cx| {
-                        app.open_worker_detail(wid.clone(), cx);
-                    },
-                ))),
-        )
-    } else if is_archived {
+    let arch_banner = if is_archived {
         let msg = if matches!(detail.kind, DetailKind::Session(_)) {
             "Archived, still running."
         } else {
@@ -1830,7 +1905,6 @@ pub fn render_detail_page_responsive(
                 }))),
         );
     } else {
-        let is_thread_view = matches!(detail.kind, DetailKind::Thread(_));
         let first_id = detail
             .events
             .iter()
@@ -1838,7 +1912,7 @@ pub fn render_detail_page_responsive(
             .map(|e| e.id)
             .min()
             .unwrap_or(0);
-        if matches!(detail.kind, DetailKind::Worker(_) | DetailKind::Thread(_)) && detail.has_more && first_id > 1 {
+        if matches!(detail.kind, DetailKind::Worker(_)) && detail.has_more && first_id > 1 {
             let lbl = if detail.loading_earlier { "Loading\u{2026}" } else { "Load earlier" };
             timeline = timeline.child(
                 div()
@@ -1859,7 +1933,7 @@ pub fn render_detail_page_responsive(
         }
 
         let items = cached_build_detail_timeline(&detail.events, now);
-        if items.is_empty() && !is_draft && detail.live.is_empty() && !is_busy {
+        if items.is_empty() && detail.live.is_empty() && !is_busy {
             timeline = timeline.child(empty_state("Nothing yet", "", t));
         }
 
@@ -1891,13 +1965,7 @@ pub fn render_detail_page_responsive(
                             let is_pending = SeimeiApp::is_pending_detail_event(ev);
                             let failed_msg = ev.extra.get("__failed").and_then(Value::as_str).map(String::from);
                             let quote_preview = ev.str_field("quote").unwrap_or("");
-                            let from_sender = if is_thread_view {
-                                ev.str_field("from")
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| if s == "seimei" { app.state.brand.clone() } else { s.to_string() })
-                            } else {
-                                None
-                            };
+                            let from_sender: Option<String> = None;
                             let mut pic_items: Vec<(String, Option<String>)> = ev
                                 .extra
                                 .get("images")
@@ -1955,7 +2023,7 @@ pub fn render_detail_page_responsive(
                                 let k_ts = ev_key.clone();
                                 let eid_ctx = ev.id;
                                 let txt_ctx = text.to_string();
-                                let can_reply = is_thread_view && !is_read_only;
+                                let can_reply = false;
                                 bubble = bubble
                                     .on_click(cx.listener(move |app, _, _, cx| {
                                         if let Some(d) = &mut app.state.detail {
@@ -2158,7 +2226,7 @@ pub fn render_detail_page_responsive(
                             let k_ts = ev_key.clone();
                             let eid_ctx = ev.id;
                             let txt_ctx = text.to_string();
-                            let can_reply = is_thread_view && !is_read_only;
+                            let can_reply = false;
 
                             let mut msg_wrap = div()
                                 .id(ElementId::Name(SharedString::from(format!("det-amsg-{ev_key}"))))
@@ -2459,18 +2527,6 @@ pub fn render_detail_page_responsive(
 
     let typed_raw = app.detail_composer_input.read(cx).value().to_string();
     let empty_input = typed_raw.trim().is_empty() && detail.attachments.is_empty();
-    let is_thread_open = matches!(detail.kind, DetailKind::Thread(_));
-    let is_thread_or_draft = matches!(detail.kind, DetailKind::Thread(_) | DetailKind::DraftThread { .. });
-    let slash_matches: Vec<_> = if is_thread_open
-        && !detail.detail_slash_dismissed
-        && let Some(prefix) = typed_raw.strip_prefix('/')
-        && !prefix.chars().any(char::is_whitespace)
-    {
-        let p = prefix.to_ascii_lowercase();
-        app.state.commands.iter().filter(|c| c.name.to_ascii_lowercase().starts_with(&p)).cloned().collect()
-    } else {
-        Vec::new()
-    };
 
     let live_sess = match detail.kind {
         DetailKind::Session(pid) => app.state.sessions.iter().find(|s| s.pid == pid),
@@ -2492,11 +2548,7 @@ pub fn render_detail_page_responsive(
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .capture_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
-            if app.handle_detail_slash_key(ev, window, cx) {
-                cx.stop_propagation();
-                return;
-            }
+        .capture_key_down(cx.listener(|app, ev: &KeyDownEvent, _window, cx| {
             let m = ev.keystroke.modifiers;
             let cmd = m.control || m.platform;
             if cmd && !m.alt && ev.keystroke.key.eq_ignore_ascii_case("v") && app.paste_detail_clipboard_image(cx) {
@@ -2523,64 +2575,6 @@ pub fn render_detail_page_responsive(
         );
     }
 
-    if !slash_matches.is_empty() {
-        let active_idx = detail.detail_slash_active.min(slash_matches.len().saturating_sub(1));
-        let mut menu = div()
-            .w_full()
-            .max_w(px(720.0))
-            .mx_auto()
-            .p(px(6.0))
-            .rounded(px(M3Shape::LG))
-            .bg(t.container_high)
-            .border_1()
-            .border_color(t.outline_variant)
-            .flex()
-            .flex_col()
-            .gap(px(2.0));
-        for (ci, cmd) in slash_matches.into_iter().enumerate() {
-            let name = cmd.name.clone();
-            let args = cmd.args.clone();
-            let has_args = !args.is_empty();
-            let is_active = ci == active_idx;
-            menu = menu.child(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!("det-slash-{}", cmd.name))))
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(M3Shape::MD))
-                    .when(is_active, |el| el.bg(t.container_highest))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.container_highest))
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        let fill = if has_args { format!("/{name} ") } else { format!("/{name}") };
-                        app.detail_composer_input.update(cx, |i, cx| i.set_value(fill, cx));
-                        if !has_args {
-                            app.send_detail_message(window, cx);
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .font(mono_font())
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.primary)
-                            .child(format!("/{}", cmd.name)),
-                    )
-                    .when(!cmd.args.is_empty(), |el| {
-                        el.child(div().font(mono_font()).text_size(px(12.0)).text_color(t.text_3).child(cmd.args))
-                    })
-                    .child(div().flex_1().text_size(px(12.5)).text_color(t.text_2).truncate().child(cmd.summary)),
-            );
-        }
-        sfoot = sfoot.child(menu);
-    }
-
-    // Quote bar above composer for both reply quotes and DraftThread quotes (without cancel X on draft quote).
     if let Some(q) = &detail.quote {
         sfoot = sfoot.child(
             div()
@@ -2612,30 +2606,6 @@ pub fn render_detail_page_responsive(
                         cx.notify();
                     },
                 ))),
-        );
-    } else if let DetailKind::DraftThread { quote: Some(q) } = &detail.kind {
-        sfoot = sfoot.child(
-            div()
-                .w_full()
-                .max_w(px(720.0))
-                .mx_auto()
-                .px(px(12.0))
-                .py(px(6.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.container_high)
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(icon(Icon::Reply, 15.0, t.text_3))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(12.5))
-                        .text_color(t.text_2)
-                        .truncate()
-                        .child(q.preview.clone()),
-                ),
         );
     }
 
@@ -2725,24 +2695,8 @@ pub fn render_detail_page_responsive(
         sfoot = sfoot.child(tray);
     }
 
-    if is_read_only {
-        // Promoted thread disabled composer row (`P2-F09`).
-        sfoot = sfoot.child(
-            div()
-                .w_full()
-                .max_w(px(720.0))
-                .mx_auto()
-                .h(px(52.0))
-                .px(px(18.0))
-                .rounded(px(28.0))
-                .bg(t.container_high)
-                .opacity(0.6)
-                .flex()
-                .items_center()
-                .child(div().text_size(px(14.0)).text_color(t.text_3).child("Now a shikigami")),
-        );
-    } else if blocked_note.is_none() {
-        let mut field = div()
+    if blocked_note.is_none() {
+        let field = div()
             .flex_1()
             .min_w_0()
             .min_h(px(52.0))
@@ -2757,14 +2711,6 @@ pub fn render_detail_page_responsive(
                     .on_click(cx.listener(|app, _, _, cx| app.pick_detail_attachments(cx))),
             )
             .child(div().flex_1().min_w_0().py(px(14.0)).child(app.detail_composer_input.clone()));
-        // Restrict `#spage` dictation mic to Side Threads and Drafts (`P2-F10`).
-        if app.state.asr_enabled && is_thread_or_draft {
-            let mic_color = if app.state.dictating { t.error } else { t.text_3 };
-            field = field.child(
-                icon_btn_titled("spage-mic", Icon::Mic, 20.0, mic_color, "Dictate", t)
-                    .on_click(cx.listener(|app, _, _, cx| app.toggle_dictation(cx))),
-            );
-        }
 
         // Keep Stop visible whenever `can_stop`, alongside Send whenever typing (`P1-F13`).
         let mut row = div().w_full().max_w(px(720.0)).mx_auto().flex().items_end().gap(px(8.0)).child(field);
@@ -2837,9 +2783,7 @@ pub fn render_detail_page_responsive(
 
     let detail_enter_key = match &detail.kind {
         DetailKind::Worker(id) => format!("spage-enter-w-{id}"),
-        DetailKind::Thread(id) => format!("spage-enter-t-{id}"),
         DetailKind::Session(pid) => format!("spage-enter-s-{pid}"),
-        DetailKind::DraftThread { .. } => "spage-enter-draft".into(),
     };
     let mut jump_btn = div()
         .id("spage-jump-latest")
@@ -3012,6 +2956,49 @@ mod tests {
         let (arch_rows, _) = collect_agent_rows(&live, &all, &[], &[], &prefs, true, 1000.0);
         assert_eq!(arch_rows.len(), 1);
         assert_eq!(arch_rows[0].name, "gamma");
+    }
+
+    #[test]
+    fn thread_owned_workers_group_under_owner_thread_and_stay_out_of_main_rows() {
+        let live = vec![
+            WorkerInfo {
+                id: "w-main".into(),
+                name: "main-worker".into(),
+                state: "running".into(),
+                updated: 200.0,
+                ..Default::default()
+            },
+            WorkerInfo {
+                id: "w-th1".into(),
+                name: "child-ask".into(),
+                state: "asking".into(),
+                owner_thread: Some("t1".into()),
+                owner_thread_name: Some("seimei".into()),
+                updated: 150.0,
+                ..Default::default()
+            },
+            WorkerInfo {
+                id: "w-th2".into(),
+                name: "child-done".into(),
+                state: "done".into(),
+                owner_thread: Some("t1".into()),
+                owner_thread_name: Some("seimei".into()),
+                updated: 180.0,
+                ..Default::default()
+            },
+        ];
+        let prefs = UiPrefs::default();
+        let (rows, _) = collect_agent_rows(&live, &live, &[], &[], &prefs, false, 1000.0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "main-worker");
+
+        let groups = collect_thread_worker_groups(&live, &live, &[], &[], &[], 1000.0);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].thread_id, "t1");
+        assert_eq!(groups[0].thread_name, "seimei");
+        assert_eq!(groups[0].asking, 1);
+        assert_eq!(groups[0].rows[0].name, "child-ask");
+        assert_eq!(groups[0].rows[1].name, "child-done");
     }
 
     #[test]

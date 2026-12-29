@@ -976,7 +976,7 @@ fn render_session_detail(app: &SeimeiApp, s: &Value, narrow: bool, cx: &mut Cont
                 if let Some(tab) = nav_tab {
                     app.navigate_tab(tab, cx);
                 } else if let Some(tid) = &nav_thread {
-                    app.open_thread_detail(tid.clone(), cx);
+                    app.select_thread(Some(tid.clone()), false, None, cx);
                 } else if let Some(wid) = &nav_worker {
                     app.open_worker_detail(wid.clone(), cx);
                 }

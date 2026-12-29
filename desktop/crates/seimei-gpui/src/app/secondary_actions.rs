@@ -12,7 +12,7 @@ use seimei_client::models::{ConfigResponse, SearchHit};
 use seimei_host::device::{self, Pairing, Session};
 use serde_json::{Value, json};
 
-use crate::state::{ActiveSheet, AuthScreenMode, ChatLane, DetailKind, LightboxState, Tab};
+use crate::state::{ActiveSheet, AuthScreenMode, ChatLane, DetailKind, LightboxState};
 use crate::views::{config_editor, login, secondary};
 
 use super::SeimeiApp;
@@ -882,13 +882,12 @@ impl SeimeiApp {
 
     /// Jumps from a search hit into the matching Chat, Trajectory, Thread, or Worker timeline and flashes the message.
     pub fn jump_to_search_hit(&mut self, hit: SearchHit, cx: &mut Context<Self>) {
+        let is_traj = hit.lane.as_deref() == Some("t");
+        let lane = if is_traj { ChatLane::Trajectory } else { ChatLane::Chat };
         match hit.where_in.as_str() {
             "thread" => {
-                if hit.id > 0 {
-                    self.open_detail_at_event(DetailKind::Thread(hit.log), hit.id.to_string(), cx);
-                } else {
-                    self.open_thread_detail(hit.log, cx);
-                }
+                let goto = (hit.id > 0).then_some((lane, hit.id));
+                self.select_thread(Some(hit.log), false, goto, cx);
             }
             "worker" => {
                 if hit.id > 0 {
@@ -898,17 +897,13 @@ impl SeimeiApp {
                 }
             }
             _ => {
-                let is_traj = hit.lane.as_deref() == Some("t");
-                self.state.lane = if is_traj { ChatLane::Trajectory } else { ChatLane::Chat };
-                self.navigate_tab(Tab::Chat, cx);
-                if hit.id > 0 {
-                    self.jump_to_search_chat_event(hit.id, is_traj, cx);
-                }
+                let goto = (hit.id > 0).then_some((lane, hit.id));
+                self.select_thread(None, false, goto, cx);
             }
         }
     }
 
-    fn jump_to_search_chat_event(&mut self, target_id: u64, is_traj: bool, cx: &mut Context<Self>) {
+    pub(crate) fn jump_to_search_chat_event(&mut self, target_id: u64, is_traj: bool, cx: &mut Context<Self>) {
         self.state.flash_event_id = Some(target_id);
         self.state.flash_until = Some(Instant::now() + Duration::from_millis(1400));
         self.state.chat_pinned = false;
@@ -1145,49 +1140,45 @@ impl SeimeiApp {
                 }
             }
             ActiveSheet::DetailInfo => {
-                if let (Some(c), Some(detail)) = (self.client.clone(), self.state.detail.as_ref()) {
-                    match &detail.kind {
-                        DetailKind::Thread(id) => {
-                            let tid = id.clone();
-                            let rx = self
-                                .runtime
-                                .dispatch(async move { c.thread_metrics(&tid).await.map_err(|e| e.to_string()) });
-                            self.spawn_bg(rx, cx, move |app, res, cx| {
-                                if app.state.sheet_req_gen != req_gen {
-                                    return;
-                                }
-                                if let (Ok(v), Some(d)) = (res, &mut app.state.detail)
-                                    && !v["metrics"].is_null()
-                                {
-                                    d.metrics = Some(v["metrics"].clone());
-                                    cx.notify();
-                                }
-                            });
+                if let (Some(c), Some(detail)) = (self.client.clone(), self.state.detail.as_ref())
+                    && let DetailKind::Worker(id) = &detail.kind
+                {
+                    let wid = id.clone();
+                    let rx = self
+                        .runtime
+                        .dispatch(async move { c.worker_metrics(&wid).await.map_err(|e| e.to_string()) });
+                    self.spawn_bg(rx, cx, move |app, res, cx| {
+                        if app.state.sheet_req_gen != req_gen {
+                            return;
                         }
-                        DetailKind::Worker(id) => {
-                            let wid = id.clone();
-                            let rx = self
-                                .runtime
-                                .dispatch(async move { c.worker_metrics(&wid).await.map_err(|e| e.to_string()) });
-                            self.spawn_bg(rx, cx, move |app, res, cx| {
-                                if app.state.sheet_req_gen != req_gen {
-                                    return;
-                                }
-                                if let (Ok(v), Some(d)) = (res, &mut app.state.detail)
-                                    && !v["metrics"].is_null()
-                                {
-                                    d.metrics = Some(v["metrics"].clone());
-                                    cx.notify();
-                                }
-                            });
+                        if let (Ok(v), Some(d)) = (res, &mut app.state.detail)
+                            && !v["metrics"].is_null()
+                        {
+                            d.metrics = Some(v["metrics"].clone());
+                            cx.notify();
                         }
-                        _ => {}
-                    }
+                    });
                 }
             }
-            ActiveSheet::RenameThread { .. } => {
-                let cur = self.state.detail.as_ref().and_then(|d| d.meta["name"].as_str()).unwrap_or("").to_string();
-                self.thread_rename_input.update(cx, |i, cx| i.set_value(cur, cx));
+            ActiveSheet::ThreadSettings { thread_id } => {
+                self.state.thread_metrics = None;
+                if let Some(c) = self.client.clone() {
+                    let tid = thread_id.clone();
+                    let rx = self
+                        .runtime
+                        .dispatch(async move { c.thread_metrics(&tid).await.map_err(|e| e.to_string()) });
+                    self.spawn_bg(rx, cx, move |app, res, cx| {
+                        if app.state.sheet_req_gen != req_gen {
+                            return;
+                        }
+                        if let Ok(v) = res
+                            && !v["metrics"].is_null()
+                        {
+                            app.state.thread_metrics = Some(v["metrics"].clone());
+                            cx.notify();
+                        }
+                    });
+                }
             }
             _ => {}
         }

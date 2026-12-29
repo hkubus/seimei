@@ -6,16 +6,19 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui::{Context, KeyDownEvent, Window};
+use gpui::{Context, Window};
 use seimei_client::api::ApiError;
 use seimei_client::cache;
 use seimei_client::format::{home_path, now_ms, now_secs};
-use seimei_client::models::{EventRecord, ThreadInfo, UserSessionInfo};
+use seimei_client::models::{DispatcherState, EventRecord, ThreadInfo, UserSessionInfo};
 use serde_json::{Value, json};
 
-use crate::app::chat_actions::media_prep::{MAX_FILE_BYTES, MAX_FILES, MAX_IMAGES, is_image_ext, prepare_image_bytes};
+use crate::app::chat_actions::media_prep::{MAX_FILE_BYTES, MAX_FILES};
 use crate::runtime::await_task;
-use crate::state::{ActiveSheet, ChatLane, DetailKind, DetailPageState, PendingAttachment, QuoteReply, Tab};
+use crate::state::{
+    ActiveSheet, ChatLane, DetailKind, DetailPageState, PendingAttachment, QuoteReply, RowMenuKind, Tab,
+    ThreadChatCache, ThreadFormState,
+};
 
 use super::{SeimeiApp, collect_event_images, merge_json_object};
 
@@ -30,9 +33,7 @@ const FLASH_CLEAR_MS: u64 = 1_400;
 
 #[derive(Clone, Debug)]
 enum DetailSnackAction {
-    UndoArchive { kind: DetailKind, title: String, restore_archived: bool },
-    OpenWorker(String),
-    ShowChat,
+    UndoArchive { kind: RowMenuKind, title: String, restore_archived: bool },
 }
 
 thread_local! {
@@ -90,15 +91,12 @@ pub(crate) fn detail_storage_key(kind: &DetailKind) -> String {
     match kind {
         DetailKind::Worker(id) => format!("worker:{id}"),
         DetailKind::Session(pid) => format!("session:{pid}"),
-        DetailKind::Thread(id) => format!("thread:{id}"),
-        DetailKind::DraftThread { .. } => "thread:new".into(),
     }
 }
 
 /// Computes the dynamic composer placeholder matching `web/agents.js` (22-char name cap).
 pub(crate) fn detail_composer_placeholder(detail: &DetailPageState, name: &str) -> String {
     match &detail.kind {
-        DetailKind::DraftThread { .. } => "Ask on the side".into(),
         DetailKind::Worker(_) => {
             if detail.meta["state"].as_str() == Some("asking") {
                 "Your answer".into()
@@ -112,10 +110,6 @@ pub(crate) fn detail_composer_placeholder(detail: &DetailPageState, name: &str) 
             } else {
                 format!("Message {}", truncate_chars(name, 22))
             }
-        }
-        DetailKind::Thread(_) => {
-            let shiki = detail.meta["shikigami"].as_str().or_else(|| detail.meta["worker_id"].as_str()).unwrap_or("");
-            if !shiki.is_empty() { "Now a shikigami".into() } else { format!("Message {}", truncate_chars(name, 22)) }
         }
     }
 }
@@ -356,20 +350,15 @@ fn prepend_earlier_events(existing: &mut Vec<EventRecord>, older: Vec<EventRecor
     count
 }
 
-fn draft_thread_payload(text: &str, files: &[String], images: &[Value], quote: Option<&QuoteReply>) -> Value {
-    let mut body = json!({ "text": text });
-    if !files.is_empty() {
-        body["files"] = json!(files);
+fn derive_project_key(cwd: &str, name: &str) -> String {
+    let trimmed = cwd.trim().trim_end_matches('/');
+    if !trimmed.is_empty() && trimmed != "~" {
+        let is_home_root = trimmed.starts_with("/home/") && trimmed.matches('/').count() == 2;
+        if !is_home_root && let Some(base) = trimmed.rsplit('/').next().filter(|s| !s.is_empty()) {
+            return base.to_string();
+        }
     }
-    if !images.is_empty() {
-        body["images"] = json!(images);
-    }
-    if let Some(q) = quote
-        && q.event_id > 0
-    {
-        body["quote"] = json!(q.event_id);
-    }
-    body
+    name.trim().to_string()
 }
 
 fn first_numeric_event_id(events: &[EventRecord]) -> u64 {
@@ -402,6 +391,515 @@ impl SeimeiApp {
                 self.state.threads_archived_count = self.state.threads_all.iter().filter(|t| t.archived).count();
             }
         }
+        if v.get("defaults").is_some_and(Value::is_object) {
+            self.state.threads_defaults = Some(v["defaults"].clone());
+        }
+        if let Some(arr) = v.get("recent_cwds").and_then(Value::as_array) {
+            self.state.threads_recent_cwds =
+                arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(String::from).collect();
+        }
+    }
+
+    pub(crate) fn sync_derived_thread_project(&mut self, cx: &mut Context<Self>) {
+        if self.state.thread_form.project_touched {
+            return;
+        }
+        let name = self.thread_name_input.read(cx).value().to_string();
+        let cwd = self.thread_cwd_input.read(cx).value().to_string();
+        let derived = derive_project_key(&cwd, &name);
+        self.thread_project_input.update(cx, |i, cx| i.set_value(derived, cx));
+    }
+
+    /// Saves the currently active conversation (Main or project thread) back into its cache slot.
+    fn park_active_conversation(&mut self, cx: &mut Context<Self>) {
+        self.flush_chat_draft_now(cx);
+        let snapshot = ThreadChatCache {
+            events: std::mem::take(&mut self.state.events),
+            last_id: self.state.last_id,
+            session: std::mem::take(&mut self.state.session),
+            live_main: std::mem::take(&mut self.state.live_main),
+            live_quick: std::mem::take(&mut self.state.live_quick),
+            live_streams: std::mem::take(&mut self.state.live_streams),
+            pending_messages: std::mem::take(&mut self.state.pending_messages),
+            has_more: self.state.chat_has_more,
+        };
+        if let Some(prev_tid) = self.state.active_thread.clone() {
+            self.state.thread_caches.insert(prev_tid, snapshot);
+        } else {
+            self.state.main_cache = snapshot;
+        }
+    }
+
+    fn set_tasks_project_filter(&mut self, project: Option<String>) {
+        let cleaned = project.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if self.state.tasks_project_filter == cleaned {
+            return;
+        }
+        self.state.tasks_show_all_projects = cleaned.is_none();
+        if let Some(p) = &cleaned {
+            self.state.open_projects.insert(p.clone());
+        }
+        self.state.tasks_project_filter = cleaned;
+    }
+
+    /// Switches the primary Chat/Trajectory/Tasks shell between Main (`None`) and a project thread (`Some(tid)`).
+    pub fn select_thread(
+        &mut self,
+        target: Option<String>,
+        _focus_composer: bool,
+        goto: Option<(ChatLane, u64)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.detail.is_some() {
+            self.close_detail(cx);
+        }
+        if self.state.open_swarm_id.is_some() {
+            self.close_swarm_detail(cx);
+        }
+        self.state.drawer_open = false;
+        self.state.agent_row_menu = None;
+        self.state.chat_context_menu = None;
+        self.state.tab = Tab::Chat;
+
+        if self.state.active_thread != target {
+            self.park_active_conversation(cx);
+            self.state.quote = None;
+            self.state.attachments.clear();
+            self.state.offscreen_ping = None;
+            self.state.flash_event_id = None;
+            self.state.flash_until = None;
+            self.state.chat_missed = 0;
+            self.state.chat_pinned = true;
+            self.state.stop_pending = false;
+            self.state.stop_retry_at = None;
+            self.state.chat_loading_earlier = false;
+
+            let next = match &target {
+                None => std::mem::take(&mut self.state.main_cache),
+                Some(tid) => {
+                    if let Some(cached) = self.state.thread_caches.remove(tid) {
+                        cached
+                    } else if let Some(cp) = cache::read_cached_page(&self.data_dir, &format!("thread:{tid}")) {
+                        let last_id = last_numeric_event_id(&cp.events);
+                        let has_more = first_numeric_event_id(&cp.events) > 1;
+                        ThreadChatCache {
+                            events: cp.events,
+                            last_id,
+                            session: DispatcherState::default(),
+                            live_main: String::new(),
+                            live_quick: String::new(),
+                            live_streams: Vec::new(),
+                            pending_messages: Vec::new(),
+                            has_more,
+                        }
+                    } else {
+                        ThreadChatCache { has_more: true, ..Default::default() }
+                    }
+                }
+            };
+
+            self.record_approval_outcomes(&next.events);
+            let imgs = collect_event_images(&next.events);
+            self.state.events = next.events;
+            self.state.last_id = next.last_id;
+            self.state.session = next.session;
+            self.state.live_main = next.live_main;
+            self.state.live_quick = next.live_quick;
+            self.state.live_streams = next.live_streams;
+            self.state.pending_messages = next.pending_messages;
+            self.state.chat_has_more = next.has_more;
+            self.state.active_thread = target.clone();
+            self.state.events_rev = self.state.events_rev.wrapping_add(1);
+            self.restore_chat_draft(cx);
+            if !imgs.is_empty() {
+                self.prefetch_media(imgs, cx);
+            }
+        }
+
+        if let Some((lane, _)) = goto {
+            self.state.lane = lane;
+            self.on_chat_lane_changed(lane, cx);
+        }
+
+        let Some(tid) = target else {
+            self.set_tasks_project_filter(None);
+            self.state.unread = 0;
+            self.sync_composer_placeholder(cx);
+            self.update_presence(None);
+            if let Some((lane, eid)) = goto {
+                self.jump_to_search_chat_event(eid, lane == ChatLane::Trajectory, cx);
+            } else {
+                self.scroll_chat_to_bottom_soon(cx);
+                self.scroll_traj_to_bottom_soon(cx);
+            }
+            cx.notify();
+            return;
+        };
+
+        let proj = self.state.find_thread(&tid).and_then(|t| t.project.clone());
+        self.set_tasks_project_filter(proj);
+        for th in self.state.threads.iter_mut().chain(self.state.threads_all.iter_mut()) {
+            if th.id == tid {
+                th.unread = 0;
+            }
+        }
+        self.sync_composer_placeholder(cx);
+        self.update_presence(None);
+        if goto.is_none() {
+            self.scroll_chat_to_bottom_soon(cx);
+            self.scroll_traj_to_bottom_soon(cx);
+        }
+
+        let Some(c) = self.client.clone() else {
+            cx.notify();
+            return;
+        };
+        self.state.thread_switch_gen = self.state.thread_switch_gen.wrapping_add(1);
+        let switch_gen = self.state.thread_switch_gen;
+        let after_cursor = (self.state.last_id > 0).then_some(self.state.last_id);
+        let tid_req = tid.clone();
+        let rx = self
+            .runtime
+            .dispatch(async move { c.thread_history(&tid_req, None, after_cursor).await.map_err(|e| e.to_string()) });
+        self.spawn_bg(rx, cx, move |app, res, cx| {
+            if app.state.thread_switch_gen != switch_gen || app.state.active_thread.as_deref() != Some(tid.as_str()) {
+                return;
+            }
+            if let Ok(v) = res {
+                if v["thread"].is_object() {
+                    app.apply_updated_thread_row(&tid, v["thread"].clone(), cx);
+                }
+                if v["state"].is_object()
+                    && let Ok(st) = serde_json::from_value::<DispatcherState>(v["state"].clone())
+                {
+                    let was_busy = app.state.session.busy || app.state.session.quick_busy > 0;
+                    app.state.session = st;
+                    app.on_chat_state_updated(was_busy, cx);
+                }
+                let incoming: Vec<EventRecord> = v["events"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
+                    .unwrap_or_default();
+                app.record_approval_outcomes(&incoming);
+                let imgs = collect_event_images(&incoming);
+                let is_reset = v["reset"].as_bool().unwrap_or(false) || after_cursor.is_none();
+                if is_reset {
+                    app.state.events = incoming;
+                } else {
+                    merge_worker_thread_events(&mut app.state.events, incoming);
+                }
+                let server_last = v["last"].as_u64().unwrap_or(0);
+                let ev_last = last_numeric_event_id(&app.state.events);
+                app.state.last_id = server_last.max(ev_last).max(app.state.last_id);
+                app.state.chat_has_more = first_numeric_event_id(&app.state.events) > 1;
+                app.state.events_rev = app.state.events_rev.wrapping_add(1);
+                app.write_thread_disk_cache(&tid, &app.state.events);
+                if app.state.last_id > 0 {
+                    app.schedule_thread_seen(tid.clone(), app.state.last_id, cx);
+                }
+                if !imgs.is_empty() {
+                    app.prefetch_media(imgs, cx);
+                }
+                if let Some((lane, eid)) = goto {
+                    app.jump_to_search_chat_event(eid, lane == ChatLane::Trajectory, cx);
+                } else {
+                    app.scroll_chat_to_bottom_soon(cx);
+                    app.scroll_traj_to_bottom_soon(cx);
+                }
+                cx.notify();
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_active_thread(&mut self, cx: &mut Context<Self>) {
+        let Some(tid) = self.state.active_thread.clone() else { return };
+        let Some(c) = self.client.clone() else { return };
+        let after = (self.state.last_id > 0).then_some(self.state.last_id);
+        let tid_req = tid.clone();
+        let rx = self
+            .runtime
+            .dispatch(async move { c.thread_history(&tid_req, None, after).await.map_err(|e| e.to_string()) });
+        self.spawn_bg(rx, cx, move |app, res, cx| {
+            if app.state.active_thread.as_deref() != Some(tid.as_str()) {
+                return;
+            }
+            let Ok(v) = res else { return };
+            if v["thread"].is_object() {
+                app.apply_updated_thread_row(&tid, v["thread"].clone(), cx);
+            }
+            if v["state"].is_object()
+                && let Ok(st) = serde_json::from_value::<DispatcherState>(v["state"].clone())
+            {
+                let was_busy = app.state.session.busy || app.state.session.quick_busy > 0;
+                app.state.session = st;
+                app.on_chat_state_updated(was_busy, cx);
+            }
+            let incoming: Vec<EventRecord> = v["events"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
+                .unwrap_or_default();
+            if !incoming.is_empty() || v["reset"].as_bool().unwrap_or(false) {
+                app.record_approval_outcomes(&incoming);
+                let imgs = collect_event_images(&incoming);
+                if v["reset"].as_bool().unwrap_or(false) {
+                    app.state.events = incoming;
+                } else {
+                    merge_worker_thread_events(&mut app.state.events, incoming);
+                }
+                let ev_last = last_numeric_event_id(&app.state.events);
+                app.state.last_id = v["last"].as_u64().unwrap_or(0).max(ev_last).max(app.state.last_id);
+                app.state.events_rev = app.state.events_rev.wrapping_add(1);
+                app.write_thread_disk_cache(&tid, &app.state.events);
+                if app.state.last_id > 0 {
+                    app.schedule_thread_seen(tid.clone(), app.state.last_id, cx);
+                }
+                if !imgs.is_empty() {
+                    app.prefetch_media(imgs, cx);
+                }
+                cx.notify();
+            }
+        });
+    }
+
+    /// Applies one live SSE `"w"` sub-event belonging to project thread `tid`.
+    pub(crate) fn on_thread_stream_event(&mut self, tid: &str, v: &Value, cx: &mut Context<Self>) {
+        let raw_ev = v.get("ev").or_else(|| v.get("event"));
+        let Some(rec) = raw_ev.and_then(|e| EventRecord::from_value(e.clone())) else {
+            return;
+        };
+        self.record_approval_outcomes(std::slice::from_ref(&rec));
+        if self.state.active_thread.as_deref() == Some(tid) {
+            if rec.id > 0 && rec.id <= self.state.last_id && rec.replaces.is_none() {
+                return;
+            }
+            if rec.id > self.state.last_id {
+                self.state.last_id = rec.id;
+            }
+            if rec.kind == "user"
+                && let Some(cid) = rec.cid.as_deref()
+            {
+                self.state.pending_messages.retain(|p| p.cid != cid);
+            }
+            if rec.kind == "assistant" {
+                self.clear_matching_live_stream(&rec);
+            }
+            let imgs = collect_event_images(std::slice::from_ref(&rec));
+            if !imgs.is_empty() {
+                self.prefetch_media(imgs, cx);
+            }
+            let mut replaced_in_place = false;
+            if let Some(rep) = rec.replaces {
+                if let Some(slot) = self.state.events.iter_mut().find(|e| e.id == rep) {
+                    *slot = rec.clone();
+                    replaced_in_place = true;
+                } else {
+                    self.state.events.push(rec.clone());
+                }
+            } else {
+                self.state.events.push(rec.clone());
+            }
+            self.state.events_rev = self.state.events_rev.wrapping_add(1);
+            self.on_chat_event_added(&rec, replaced_in_place, cx);
+            self.write_thread_disk_cache(tid, &self.state.events);
+            if rec.id > 0 {
+                self.schedule_thread_seen(tid.to_string(), rec.id, cx);
+            }
+        } else {
+            let entry = self.state.thread_caches.entry(tid.to_string()).or_default();
+            if rec.id > 0 && rec.id <= entry.last_id && rec.replaces.is_none() {
+                return;
+            }
+            if rec.id > entry.last_id {
+                entry.last_id = rec.id;
+            }
+            if let Some(rep) = rec.replaces {
+                if let Some(slot) = entry.events.iter_mut().find(|e| e.id == rep) {
+                    *slot = rec;
+                } else {
+                    entry.events.push(rec);
+                }
+            } else {
+                entry.events.push(rec);
+            }
+            let events_copy = entry.events.clone();
+            self.write_thread_disk_cache(tid, &events_copy);
+        }
+    }
+
+    fn write_thread_disk_cache(&self, tid: &str, events: &[EventRecord]) {
+        let key = format!("thread:{tid}");
+        let evs: Vec<EventRecord> = events.iter().rev().take(300).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+        let dir = self.data_dir.clone();
+        self.runtime.spawn(async move {
+            cache::write_cached_page_async(dir, key, Value::Null, evs).await;
+        });
+    }
+
+    /// Opens the setup modal for creating a new persistent per-project thread.
+    pub fn open_create_thread_sheet(&mut self, cx: &mut Context<Self>) {
+        if self.state.threads_defaults.is_none() {
+            self.refresh_threads(cx);
+        }
+        let def = self.state.threads_defaults.as_ref();
+        let cwd = def.and_then(|d| d["cwd"].as_str()).map(home_path).unwrap_or_default();
+        let harness = def
+            .and_then(|d| d["harness"].as_str())
+            .or(self.state.session.harness.as_deref())
+            .unwrap_or("")
+            .to_string();
+        let model = def.and_then(|d| d["model"].as_str()).unwrap_or("").to_string();
+        let effort = def.and_then(|d| d["effort"].as_str()).unwrap_or("high").to_string();
+        let mode = def.and_then(|d| d["mode"].as_str()).unwrap_or("default").to_string();
+
+        self.state.thread_form = ThreadFormState {
+            editing_id: None,
+            harness,
+            model,
+            effort,
+            mode,
+            project_touched: false,
+            submitting: false,
+            error: None,
+        };
+        self.thread_name_input.update(cx, |i, cx| i.clear(cx));
+        self.thread_cwd_input.update(cx, |i, cx| i.set_value(cwd, cx));
+        self.thread_project_input.update(cx, |i, cx| i.clear(cx));
+        self.thread_instructions_input.update(cx, |i, cx| i.clear(cx));
+        self.state.drawer_open = false;
+        self.open_sheet(ActiveSheet::CreateThread, cx);
+    }
+
+    pub fn open_thread_settings_sheet(&mut self, tid: String, cx: &mut Context<Self>) {
+        self.state.agent_row_menu = None;
+        self.open_sheet(ActiveSheet::ThreadSettings { thread_id: tid }, cx);
+    }
+
+    pub fn open_edit_thread_sheet(&mut self, tid: String, cx: &mut Context<Self>) {
+        let Some(th) = self.state.find_thread(&tid).cloned() else { return };
+        self.state.thread_form = ThreadFormState {
+            editing_id: Some(tid.clone()),
+            harness: th.harness.unwrap_or_default(),
+            model: th.model.unwrap_or_default(),
+            effort: th.effort.unwrap_or_default(),
+            mode: th.mode.unwrap_or_else(|| "default".into()),
+            project_touched: true,
+            submitting: false,
+            error: None,
+        };
+        self.thread_name_input.update(cx, |i, cx| i.set_value(th.name, cx));
+        self.thread_cwd_input.update(cx, |i, cx| i.set_value(th.cwd.as_deref().map(home_path).unwrap_or_default(), cx));
+        self.thread_project_input.update(cx, |i, cx| i.set_value(th.project.unwrap_or_default(), cx));
+        self.thread_instructions_input.update(cx, |i, cx| i.set_value(th.instructions.unwrap_or_default(), cx));
+        self.open_sheet(ActiveSheet::EditThread { thread_id: tid }, cx);
+    }
+
+    pub fn submit_thread_form(&mut self, cx: &mut Context<Self>) {
+        if self.state.thread_form.submitting {
+            return;
+        }
+        let name = self.thread_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.state.thread_form.error = Some("Name is required.".into());
+            cx.notify();
+            return;
+        }
+        let Some(c) = self.client.clone() else { return };
+        let cwd = self.thread_cwd_input.read(cx).value().trim().to_string();
+        let project = self.thread_project_input.read(cx).value().trim().to_string();
+        let instructions = self.thread_instructions_input.read(cx).value().trim().to_string();
+        let form = self.state.thread_form.clone();
+        let mut body = json!({
+            "name": name,
+            "cwd": cwd,
+            "project": project,
+            "mode": if form.mode.is_empty() { "default" } else { form.mode.as_str() },
+            "effort": if form.effort.is_empty() { Value::Null } else { json!(form.effort) },
+            "instructions": if instructions.is_empty() { Value::Null } else { json!(instructions) },
+        });
+        if !form.harness.is_empty() {
+            body["harness"] = json!(form.harness);
+        }
+        if !form.model.is_empty() {
+            body["model"] = json!(form.model);
+        }
+
+        self.state.thread_form.submitting = true;
+        self.state.thread_form.error = None;
+        cx.notify();
+
+        if let Some(tid) = form.editing_id {
+            let tid_req = tid.clone();
+            let rx = self
+                .runtime
+                .dispatch(async move { c.thread_update(&tid_req, body).await.map_err(|e| e.to_string()) });
+            self.spawn_bg(rx, cx, move |app, res, cx| {
+                app.state.thread_form.submitting = false;
+                match res {
+                    Ok(v) => {
+                        let row = if v["thread"].is_object() { v["thread"].clone() } else { v };
+                        app.apply_updated_thread_row(&tid, row, cx);
+                        app.open_thread_settings_sheet(tid, cx);
+                    }
+                    Err(e) => {
+                        app.state.thread_form.error = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
+        } else {
+            let rx = self.runtime.dispatch(async move { c.thread_create(body).await.map_err(|e| e.to_string()) });
+            self.spawn_bg(rx, cx, move |app, res, cx| {
+                app.state.thread_form.submitting = false;
+                match res {
+                    Ok(v) => {
+                        app.state.sheet = None;
+                        if let Ok(info) = serde_json::from_value::<ThreadInfo>(v["thread"].clone()) {
+                            let new_id = info.id.clone();
+                            app.state.threads.retain(|t| t.id != new_id);
+                            app.state.threads.insert(0, info.clone());
+                            app.state.threads_all.retain(|t| t.id != new_id);
+                            app.state.threads_all.insert(0, info);
+                            app.select_thread(Some(new_id), true, None, cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        app.state.thread_form.error = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn toggle_thread_pinned(&mut self, tid: String, pinned: bool, cx: &mut Context<Self>) {
+        let Some(c) = self.client.clone() else { return };
+        self.state.agent_row_menu = None;
+        let tid_req = tid.clone();
+        let rx = self
+            .runtime
+            .dispatch(async move { c.thread_update(&tid_req, json!({ "pinned": pinned })).await.map_err(|e| e.to_string()) });
+        self.spawn_bg(rx, cx, move |app, res, cx| match res {
+            Ok(v) => {
+                let row = if v["thread"].is_object() { v["thread"].clone() } else { v };
+                app.apply_updated_thread_row(&tid, row, cx);
+            }
+            Err(e) => app.show_snack(e, None, cx),
+        });
+    }
+
+    pub fn rollover_thread(&mut self, tid: String, cx: &mut Context<Self>) {
+        let Some(c) = self.client.clone() else { return };
+        let rx = self.runtime.dispatch(async move { c.thread_rollover(&tid).await.map_err(|e| e.to_string()) });
+        self.spawn_bg(rx, cx, move |app, res, cx| match res {
+            Ok(v) => {
+                app.state.sheet = None;
+                let msg = v["text"].as_str().unwrap_or("Started a fresh session.").to_string();
+                app.show_snack(msg, None, cx);
+            }
+            Err(e) => app.show_snack(e, None, cx),
+        });
     }
 
     fn save_current_detail_draft(&mut self, cx: &Context<Self>) {
@@ -430,9 +928,6 @@ impl SeimeiApp {
 
     fn write_open_detail_cache(&self) {
         let Some(detail) = &self.state.detail else { return };
-        if matches!(detail.kind, DetailKind::DraftThread { .. }) {
-            return;
-        }
         let key = detail_storage_key(&detail.kind);
         let events: Vec<EventRecord> = detail.events.iter().filter(|e| !is_pending_detail_event(e)).cloned().collect();
         let meta = detail.meta.clone();
@@ -497,8 +992,7 @@ impl SeimeiApp {
         }
     }
 
-    /// Handles live SSE `WorkerEvent` for open worker/thread detail with ID-gap backfill, sort, and scroll pinning.
-    #[allow(dead_code)]
+    /// Handles live SSE `WorkerEvent` for open worker detail with ID-gap backfill, sort, and scroll pinning.
     pub(crate) fn on_worker_event(&mut self, v: &Value, cx: &mut Context<Self>) {
         let target = v["worker"].as_str().or_else(|| v["id"].as_str()).unwrap_or("");
         let raw_ev = v.get("ev").or_else(|| v.get("event"));
@@ -509,15 +1003,11 @@ impl SeimeiApp {
 
         let pinned_now = self.is_detail_near_bottom();
         let mut prefetch = Vec::new();
-        let mut seen_thread: Option<(String, u64)> = None;
         let mut backfill: Option<(DetailKind, u64)> = None;
         let mut should_scroll = false;
 
         if let Some(detail) = &mut self.state.detail {
-            let matches = match &detail.kind {
-                DetailKind::Worker(id) | DetailKind::Thread(id) => id == target,
-                _ => false,
-            };
+            let matches = matches!(&detail.kind, DetailKind::Worker(id) if id == target);
             if matches {
                 detail.pinned = pinned_now;
                 let prev_last = last_numeric_event_id(&detail.events);
@@ -526,11 +1016,6 @@ impl SeimeiApp {
                     detail.live.clear();
                 }
                 prefetch.extend(collect_event_images(std::slice::from_ref(&ev_rec)));
-                if let DetailKind::Thread(tid) = &detail.kind
-                    && ev_rec.id > 0
-                {
-                    seen_thread = Some((tid.clone(), ev_rec.id));
-                }
                 let kind_clone = detail.kind.clone();
                 if merge_worker_thread_events(&mut detail.events, vec![ev_rec]) {
                     if detail.pinned {
@@ -551,17 +1036,13 @@ impl SeimeiApp {
         if !prefetch.is_empty() {
             self.prefetch_media(prefetch, cx);
         }
-        if let Some((tid, last)) = seen_thread {
-            self.schedule_thread_seen(tid, last, cx);
-        }
         if let Some((kind, after)) = backfill {
             self.fetch_detail_after(kind, after, cx);
         }
         self.write_open_detail_cache();
     }
 
-    /// Handles live SSE `WorkerDelta` for open worker/thread detail respecting scroll-pin state.
-    #[allow(dead_code)]
+    /// Handles live SSE `WorkerDelta` for open worker detail respecting scroll-pin state.
     pub(crate) fn on_worker_delta(&mut self, worker: &str, text: &str, _cx: &mut Context<Self>) {
         if text.is_empty() {
             return;
@@ -569,7 +1050,7 @@ impl SeimeiApp {
         let pinned_now = self.is_detail_near_bottom();
         let mut should_scroll = false;
         if let Some(detail) = &mut self.state.detail
-            && matches!(&detail.kind, DetailKind::Worker(id) | DetailKind::Thread(id) if id == worker)
+            && matches!(&detail.kind, DetailKind::Worker(id) if id == worker)
         {
             detail.pinned = pinned_now;
             detail.live.push_str(text);
@@ -580,23 +1061,21 @@ impl SeimeiApp {
         }
     }
 
-    /// Handles remote archive or deletion when an open thread disappears from the SSE live `threads` list.
-    #[allow(dead_code)]
+    /// Syncs project filter and remote deletion when SSE pushes an updated `threads` snapshot.
     pub(crate) fn on_threads_sse_updated(&mut self, cx: &mut Context<Self>) {
         if self.state.tab == Tab::Threads {
             self.refresh_threads(cx);
         }
-        let open_tid = match self.state.detail.as_ref().map(|d| &d.kind) {
-            Some(DetailKind::Thread(id)) => id.clone(),
-            _ => return,
-        };
-        if self.state.threads.iter().any(|t| t.id == open_tid) {
+        let Some(active_tid) = self.state.active_thread.clone() else { return };
+        if let Some(th) = self.state.threads.iter().find(|t| t.id == active_tid) {
+            let proj = th.project.clone();
+            self.set_tasks_project_filter(proj);
+            self.sync_composer_placeholder(cx);
             return;
         }
         // Thread disappeared from open SSE list: check server to distinguish remote archive vs delete.
         let Some(c) = self.client.clone() else { return };
-        let open_gen = self.state.detail_open_gen;
-        let tid = open_tid.clone();
+        let tid = active_tid.clone();
         let rx = self.runtime.dispatch(async move {
             match c.thread_history(&tid, None, None).await {
                 Ok(v) => Ok(Some(v)),
@@ -605,20 +1084,17 @@ impl SeimeiApp {
             }
         });
         self.spawn_bg(rx, cx, move |app, res, cx| {
-            if app.state.detail_open_gen != open_gen {
+            if app.state.active_thread.as_deref() != Some(active_tid.as_str()) {
                 return;
             }
             match res {
                 Ok(Some(v)) => {
-                    if let Some(detail) = &mut app.state.detail
-                        && matches!(&detail.kind, DetailKind::Thread(id) if id == &open_tid)
-                    {
-                        merge_json_object(&mut detail.meta, v["thread"].clone());
-                        cx.notify();
+                    if v["thread"].is_object() {
+                        app.apply_updated_thread_row(&active_tid, v["thread"].clone(), cx);
                     }
                 }
                 Ok(None) => {
-                    app.close_detail(cx);
+                    app.select_thread(None, false, None, cx);
                     app.show_snack("Thread was deleted.".into(), None, cx);
                 }
                 Err(_) => {}
@@ -626,8 +1102,7 @@ impl SeimeiApp {
         });
     }
 
-    /// Incrementally refreshes the open detail page on SSE reconnect (`?after=` for worker/thread, poll for session).
-    #[allow(dead_code)]
+    /// Incrementally refreshes the open detail page on SSE reconnect (`?after=` for worker, poll for session).
     pub(crate) fn refresh_open_detail_incremental(&mut self, cx: &mut Context<Self>) {
         let Some((kind, last_id)) =
             self.state.detail.as_ref().map(|d| (d.kind.clone(), last_numeric_event_id(&d.events)))
@@ -635,7 +1110,7 @@ impl SeimeiApp {
             return;
         };
         match kind {
-            DetailKind::Worker(_) | DetailKind::Thread(_) => {
+            DetailKind::Worker(_) => {
                 if last_id > 0 {
                     self.fetch_detail_after(kind, last_id, cx);
                 } else {
@@ -643,7 +1118,6 @@ impl SeimeiApp {
                 }
             }
             DetailKind::Session(pid) => self.start_session_poll_loop(pid, false, cx),
-            DetailKind::DraftThread { .. } => {}
         }
     }
 
@@ -654,8 +1128,7 @@ impl SeimeiApp {
         let rx = self.runtime.dispatch(async move {
             match kind_req {
                 DetailKind::Worker(id) => c.worker_history(&id, None, Some(after)).await.map_err(|e| e.to_string()),
-                DetailKind::Thread(id) => c.thread_history(&id, None, Some(after)).await.map_err(|e| e.to_string()),
-                _ => Ok(Value::Null),
+                DetailKind::Session(_) => Ok(Value::Null),
             }
         });
         self.spawn_bg(rx, cx, move |app, res, cx| {
@@ -674,9 +1147,8 @@ impl SeimeiApp {
             if let Some(detail) = &mut app.state.detail
                 && detail.kind == kind
             {
-                let meta_key = if matches!(kind, DetailKind::Worker(_)) { "worker" } else { "thread" };
-                if v[meta_key].is_object() {
-                    merge_json_object(&mut detail.meta, v[meta_key].clone());
+                if v["worker"].is_object() {
+                    merge_json_object(&mut detail.meta, v["worker"].clone());
                 }
                 let added = events.len();
                 if merge_worker_thread_events(&mut detail.events, events) {
@@ -700,10 +1172,10 @@ impl SeimeiApp {
         });
     }
 
-    /// Loads older worker or thread history (`?before=first_id`) preserving scroll position.
+    /// Loads older worker history (`?before=first_id`) preserving scroll position.
     pub fn load_earlier_detail(&mut self, cx: &mut Context<Self>) {
         let Some((kind, first_id)) = self.state.detail.as_mut().and_then(|d| {
-            if d.loading_earlier || !d.has_more {
+            if d.loading_earlier || !d.has_more || !matches!(d.kind, DetailKind::Worker(_)) {
                 return None;
             }
             let fid = first_numeric_event_id(&d.events);
@@ -726,8 +1198,7 @@ impl SeimeiApp {
         let rx = self.runtime.dispatch(async move {
             match kind_req {
                 DetailKind::Worker(id) => c.worker_history(&id, Some(first_id), None).await.map_err(|e| e.to_string()),
-                DetailKind::Thread(id) => c.thread_history(&id, Some(first_id), None).await.map_err(|e| e.to_string()),
-                _ => Ok(Value::Null),
+                DetailKind::Session(_) => Ok(Value::Null),
             }
         });
         self.spawn_bg(rx, cx, move |app, res, cx| {
@@ -792,16 +1263,14 @@ impl SeimeiApp {
                 th.unread = 0;
             }
         }
-        let open_gen = self.state.detail_open_gen;
         self.thread_seen_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor().timer(Duration::from_millis(THREAD_SEEN_DEBOUNCE_MS)).await;
             let _ = weak.update(cx, |app, _| {
-                if app.state.detail_open_gen != open_gen || !app.host.current_presence().focused {
-                    return;
-                }
-                let still_open =
-                    app.state.detail.as_ref().is_some_and(|d| matches!(&d.kind, DetailKind::Thread(id) if id == &tid));
-                if !still_open {
+                if !app.host.current_presence().focused
+                    || app.state.tab != Tab::Chat
+                    || app.state.has_open_page()
+                    || app.state.active_thread.as_deref() != Some(tid.as_str())
+                {
                     return;
                 }
                 if let Some(c) = app.client.clone() {
@@ -816,7 +1285,7 @@ impl SeimeiApp {
         }));
     }
 
-    /// Handles snackbar action clicks registered by detail actions (Undo archive, Open summoned shikigami, Show chat).
+    /// Handles snackbar action clicks registered by detail actions (Undo archive).
     #[allow(dead_code)]
     pub(crate) fn handle_detail_snack_action(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(action) = take_pending_snack_action() else {
@@ -827,103 +1296,8 @@ impl SeimeiApp {
             DetailSnackAction::UndoArchive { kind, title, restore_archived } => {
                 self.archive_target(kind, title, restore_archived, false, cx);
             }
-            DetailSnackAction::OpenWorker(id) => {
-                self.open_worker_detail(id, cx);
-            }
-            DetailSnackAction::ShowChat => {
-                self.show_home_chat(cx);
-            }
         }
         true
-    }
-
-    /// Navigates back to main Chat (used by snackbar "Show" action after posting a thread summary).
-    pub(crate) fn show_home_chat(&mut self, cx: &mut Context<Self>) {
-        self.save_current_detail_draft(cx);
-        self.session_poll_task = None;
-        self.thread_seen_task = None;
-        self.state.detail_open_gen = self.state.detail_open_gen.wrapping_add(1);
-        self.state.detail = None;
-        self.state.sheet = None;
-        self.state.lane = ChatLane::Chat;
-        self.navigate_tab(Tab::Chat, cx);
-    }
-
-    /// Handles `#spage` slash command keyboard navigation (`Up`/`Down`/`Tab`/`Enter`/`Escape`).
-    pub(crate) fn handle_detail_slash_key(
-        &mut self,
-        ev: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let is_thread = matches!(self.state.detail.as_ref().map(|d| &d.kind), Some(DetailKind::Thread(_)));
-        if !is_thread {
-            return false;
-        }
-        if self.state.detail.as_ref().is_some_and(|d| d.detail_slash_dismissed) {
-            return false;
-        }
-        let typed = self.detail_composer_input.read(cx).value().to_string();
-        let Some(prefix) = typed.strip_prefix('/') else {
-            return false;
-        };
-        if prefix.chars().any(char::is_whitespace) {
-            return false;
-        }
-        let p = prefix.to_ascii_lowercase();
-        let matches: Vec<_> =
-            self.state.commands.iter().filter(|c| c.name.to_ascii_lowercase().starts_with(&p)).cloned().collect();
-        if matches.is_empty() {
-            return false;
-        }
-        let m = ev.keystroke.modifiers;
-        if m.control || m.alt || m.platform {
-            return false;
-        }
-        let len = matches.len();
-        let cur = self.state.detail.as_ref().map(|d| d.detail_slash_active.min(len - 1)).unwrap_or(0);
-        match ev.keystroke.key.as_str() {
-            "down" => {
-                if let Some(d) = &mut self.state.detail {
-                    d.detail_slash_active = (cur + 1) % len;
-                }
-                cx.notify();
-                true
-            }
-            "up" => {
-                if let Some(d) = &mut self.state.detail {
-                    d.detail_slash_active = if cur == 0 { len - 1 } else { cur - 1 };
-                }
-                cx.notify();
-                true
-            }
-            "escape" => {
-                if let Some(d) = &mut self.state.detail {
-                    d.detail_slash_dismissed = true;
-                }
-                cx.notify();
-                true
-            }
-            "tab" => {
-                let cmd = &matches[cur];
-                let fill = format!("/{} ", cmd.name);
-                self.detail_composer_input.update(cx, |i, cx| i.set_value(fill, cx));
-                cx.notify();
-                true
-            }
-            "enter" if !m.shift => {
-                let cmd = matches[cur].clone();
-                let has_args = !cmd.args.is_empty();
-                let fill = if has_args { format!("/{} ", cmd.name) } else { format!("/{}", cmd.name) };
-                self.detail_composer_input.update(cx, |i, cx| i.set_value(fill, cx));
-                if !has_args {
-                    self.send_detail_message(window, cx);
-                }
-                cx.notify();
-                true
-            }
-            _ => false,
-        }
     }
 
     pub fn open_priority_first_agent(&mut self, cx: &mut Context<Self>) {
@@ -969,14 +1343,12 @@ impl SeimeiApp {
         });
     }
 
-    /// Opens a worker, thread, or session detail page and flashes a specific event key (e.g. from Search).
+    /// Opens a worker or session detail page and flashes a specific event key (e.g. from Search).
     #[allow(dead_code)]
     pub fn open_detail_at_event(&mut self, kind: DetailKind, event_key: String, cx: &mut Context<Self>) {
         match kind {
             DetailKind::Worker(id) => self.open_worker_detail(id, cx),
             DetailKind::Session(pid) => self.open_session_detail(pid, cx),
-            DetailKind::Thread(id) => self.open_thread_detail(id, cx),
-            DetailKind::DraftThread { quote } => self.open_draft_thread(quote, cx),
         }
         if !event_key.is_empty()
             && let Some(d) = &mut self.state.detail
@@ -1342,147 +1714,11 @@ impl SeimeiApp {
         }));
     }
 
-    pub fn open_thread_detail(&mut self, id: String, cx: &mut Context<Self>) {
-        self.save_current_detail_draft(cx);
-        self.session_poll_task = None;
-        self.thread_seen_task = None;
-        self.state.detail_open_gen = self.state.detail_open_gen.wrapping_add(1);
-        let open_gen = self.state.detail_open_gen;
-        self.state.drawer_open = false;
-        self.state.open_swarm_id = None;
-        self.state.agent_row_menu = None;
-
-        // Optimistically clear unread count immediately on open.
-        for th in self.state.threads.iter_mut().chain(self.state.threads_all.iter_mut()) {
-            if th.id == id {
-                th.unread = 0;
-            }
-        }
-
-        let mut seed_meta = self
-            .state
-            .threads
-            .iter()
-            .chain(self.state.threads_all.iter())
-            .find(|t| t.id == id)
-            .and_then(|t| serde_json::to_value(t).ok())
-            .unwrap_or(Value::Null);
-
-        let kind = DetailKind::Thread(id.clone());
-        let cache_key = detail_storage_key(&kind);
-        let cached = cache::read_cached_page(&self.data_dir, &cache_key);
-        let mut detail = DetailPageState::new(kind.clone(), cached.is_none(), seed_meta.clone());
-        let mut after_cursor: Option<u64> = None;
-        if let Some(cp) = cached {
-            if cp.meta.is_object() {
-                merge_json_object(&mut seed_meta, cp.meta);
-                detail.meta = seed_meta;
-            }
-            let last_cached = last_numeric_event_id(&cp.events);
-            if last_cached > 0 {
-                after_cursor = Some(last_cached);
-            }
-            detail.has_more = first_numeric_event_id(&cp.events) > 1;
-            detail.events = cp.events;
-        }
-        self.state.detail = Some(detail);
-        self.restore_detail_draft(&kind, cx);
-        self.sync_open_detail_placeholder(cx);
-        self.update_presence(None);
-
-        let Some(c) = self.client.clone() else {
-            if let Some(detail) = &mut self.state.detail {
-                detail.loading = false;
-                detail.error = Some("Not connected to server.".into());
-            }
-            cx.notify();
-            return;
-        };
-        let tid = id.clone();
-        let rx = self
-            .runtime
-            .dispatch(async move { c.thread_history(&tid, None, after_cursor).await.map_err(|e| e.to_string()) });
-        self.spawn_bg(rx, cx, move |app, res, cx| {
-            if app.state.detail_open_gen != open_gen {
-                return;
-            }
-            let matches_open = app
-                .state
-                .detail
-                .as_ref()
-                .is_some_and(|d| matches!(&d.kind, DetailKind::Thread(open_id) if open_id == &id));
-            if !matches_open {
-                return;
-            }
-            match res {
-                Ok(v) => {
-                    let events: Vec<EventRecord> = v["events"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
-                        .unwrap_or_default();
-                    app.record_approval_outcomes(&events);
-                    let imgs = collect_event_images(&events);
-                    let mut last_ev = 0u64;
-                    if let Some(detail) = &mut app.state.detail {
-                        detail.loading = false;
-                        detail.error = None;
-                        merge_json_object(&mut detail.meta, v["thread"].clone());
-                        if after_cursor.is_some() {
-                            merge_worker_thread_events(&mut detail.events, events);
-                        } else {
-                            detail.events = events;
-                        }
-                        detail.has_more = first_numeric_event_id(&detail.events) > 1;
-                        last_ev = last_numeric_event_id(&detail.events);
-                    }
-                    if last_ev > 0 {
-                        app.schedule_thread_seen(id.clone(), last_ev, cx);
-                    }
-                    app.sync_open_detail_placeholder(cx);
-                    app.write_open_detail_cache();
-                    app.prefetch_media(imgs, cx);
-                    app.detail_scroll.scroll_to_bottom();
-                    cx.notify();
-                }
-                Err(e) => {
-                    if let Some(detail) = &mut app.state.detail {
-                        detail.loading = false;
-                        if detail.events.is_empty() {
-                            detail.error = Some(e);
-                        }
-                    }
-                    cx.notify();
-                }
-            }
-        });
-        cx.notify();
-    }
-
-    pub fn open_draft_thread(&mut self, quote: Option<QuoteReply>, cx: &mut Context<Self>) {
-        self.save_current_detail_draft(cx);
-        self.session_poll_task = None;
-        self.thread_seen_task = None;
-        self.state.detail_open_gen = self.state.detail_open_gen.wrapping_add(1);
-        self.state.drawer_open = false;
-        self.state.open_swarm_id = None;
-        self.state.agent_row_menu = None;
-        let kind = DetailKind::DraftThread { quote };
-        let mut detail = DetailPageState::new(kind.clone(), false, Value::Null);
-        detail.has_more = false;
-        self.state.detail = Some(detail);
-        self.restore_detail_draft(&kind, cx);
-        self.sync_open_detail_placeholder(cx);
-        self.update_presence(None);
-        cx.notify();
-    }
-
     pub fn retry_detail_load(&mut self, cx: &mut Context<Self>) {
         let Some(kind) = self.state.detail.as_ref().map(|d| d.kind.clone()) else { return };
         match kind {
             DetailKind::Worker(id) => self.open_worker_detail(id, cx),
             DetailKind::Session(pid) => self.open_session_detail(pid, cx),
-            DetailKind::Thread(id) => self.open_thread_detail(id, cx),
-            DetailKind::DraftThread { .. } => {}
         }
     }
 
@@ -1499,8 +1735,6 @@ impl SeimeiApp {
                     .map(String::from);
                 let atts: Vec<_> = std::mem::take(&mut d.attachments);
                 let q = d.quote.take();
-                d.detail_slash_dismissed = false;
-                d.detail_slash_active = 0;
                 (d.kind.clone(), atts, q, ask_tool)
             }
             None => return,
@@ -1511,16 +1745,11 @@ impl SeimeiApp {
         let Some(c) = self.client.clone() else { return };
 
         let mut files = Vec::new();
-        let mut images = Vec::new();
         for a in &atts {
-            if let Some(b64) = &a.image_b64 {
-                images.push(json!({ "data": b64 }));
-            } else if let Some(fid) = &a.upload_id {
+            if let Some(fid) = &a.upload_id {
                 files.push(fid.clone());
             }
         }
-        let reply_id = quote_opt.as_ref().map(|q| q.event_id);
-        let open_gen = self.state.detail_open_gen;
         let draft_key = detail_storage_key(&kind);
         self.state.detail_drafts.remove(&draft_key);
         self.detail_composer_input.update(cx, |i, cx| i.clear(cx));
@@ -1592,75 +1821,6 @@ impl SeimeiApp {
                     });
                 }
             }
-            DetailKind::Thread(id) => {
-                let cid = next_cid();
-                if let Some(d) = &mut self.state.detail {
-                    d.events.push(make_pending_user_event(&cid, &text, &atts, quote_opt.as_ref()));
-                    d.pinned = true;
-                    d.missed = 0;
-                }
-                self.detail_scroll.scroll_to_bottom();
-                let mut body = json!({ "text": text, "cid": cid });
-                if !files.is_empty() {
-                    body["files"] = json!(files);
-                }
-                if !images.is_empty() {
-                    body["images"] = json!(images);
-                }
-                if let Some(r) = reply_id {
-                    body["reply"] = json!(r);
-                }
-                let cid_cb = cid.clone();
-                let rx =
-                    self.runtime.dispatch(async move { c.thread_send(&id, body).await.map_err(|e| e.to_string()) });
-                self.spawn_bg(rx, cx, move |app, res, cx| {
-                    if let Err(e) = res {
-                        app.mark_pending_detail_failed(&cid_cb, e, cx);
-                    }
-                });
-            }
-            DetailKind::DraftThread { quote } => {
-                // Promote draft thread in place without flashing `loading: true` (`P3-F07`).
-                let cid = next_cid();
-                if let Some(d) = &mut self.state.detail {
-                    d.events.push(make_pending_user_event(&cid, &text, &atts, quote.as_ref()));
-                    d.pinned = true;
-                }
-                let mut body = draft_thread_payload(&text, &files, &images, quote.as_ref());
-                body["cid"] = json!(cid);
-                let cid_cb = cid.clone();
-                let rx = self.runtime.dispatch(async move { c.thread_start(body).await.map_err(|e| e.to_string()) });
-                self.spawn_bg(rx, cx, move |app, res, cx| match res {
-                    Ok(v) => {
-                        if app.state.detail_open_gen != open_gen {
-                            return;
-                        }
-                        if let Some(id) = v["thread"]["id"].as_str().map(String::from) {
-                            app.state.detail_drafts.remove("thread:new");
-                            if let Some(d) = &mut app.state.detail
-                                && matches!(d.kind, DetailKind::DraftThread { .. })
-                            {
-                                d.kind = DetailKind::Thread(id.clone());
-                                d.loading = false;
-                                d.error = None;
-                                merge_json_object(&mut d.meta, v["thread"].clone());
-                            }
-                            if let Ok(info) = serde_json::from_value::<ThreadInfo>(v["thread"].clone())
-                                && !app.state.threads.iter().any(|t| t.id == info.id)
-                            {
-                                app.state.threads.insert(0, info);
-                            }
-                            app.sync_open_detail_placeholder(cx);
-                            app.update_presence(None);
-                            app.fetch_detail_after(DetailKind::Thread(id), 0, cx);
-                            cx.notify();
-                        }
-                    }
-                    Err(e) => {
-                        app.mark_pending_detail_failed(&cid_cb, e, cx);
-                    }
-                });
-            }
         }
         cx.notify();
     }
@@ -1724,7 +1884,6 @@ impl SeimeiApp {
         }
         if let Some(rid) = ev.extra.get("__reply_id").and_then(Value::as_u64)
             && rid > 0
-            && !matches!(d.kind, DetailKind::DraftThread { .. })
         {
             d.quote = Some(QuoteReply {
                 event_id: rid,
@@ -1783,10 +1942,8 @@ impl SeimeiApp {
         };
         let rx = self.runtime.dispatch(async move {
             match kind {
-                DetailKind::Thread(id) => c.thread_stop(&id).await.map_err(|e| e.to_string()),
                 DetailKind::Worker(id) => c.worker_stop(&id).await.map_err(|e| e.to_string()),
                 DetailKind::Session(pid) => c.session_stop(pid).await.map_err(|e| e.to_string()),
-                DetailKind::DraftThread { .. } => Ok(Value::Null),
             }
         });
         self.spawn_bg(rx, cx, move |app, res, cx| match res {
@@ -1858,95 +2015,45 @@ impl SeimeiApp {
         self.state.summary_error = None;
         cx.notify();
 
-        match kind {
-            DetailKind::Worker(id) => {
-                let mut body = serde_json::Map::new();
-                if !next_model.is_empty() && next_model != cur_model {
-                    body.insert("model".into(), json!(next_model));
-                }
-                if !next_effort.is_empty() && next_effort != cur_effort {
-                    body.insert("effort".into(), json!(next_effort));
-                }
-                if !next_mode.is_empty() && next_mode != cur_mode {
-                    body.insert("mode".into(), json!(next_mode));
-                }
-                if body.is_empty() {
-                    if let Some(d) = &mut self.state.detail {
-                        d.tune_saving = false;
-                    }
-                    self.state.sheet = Some(ActiveSheet::DetailInfo);
-                    cx.notify();
-                    return;
-                }
-                let wid = id.clone();
-                let rx = self
-                    .runtime
-                    .dispatch(async move { c.worker_tune(&wid, Value::Object(body)).await.map_err(|e| e.to_string()) });
-                self.spawn_bg(rx, cx, move |app, res, cx| {
-                    if let Some(d) = &mut app.state.detail {
-                        d.tune_saving = false;
-                    }
-                    match res {
-                        Ok(row) => {
-                            app.apply_updated_worker_row(&id, row, cx);
-                            app.state.sheet = Some(ActiveSheet::DetailInfo);
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            app.state.summary_error = Some(e);
-                            cx.notify();
-                        }
-                    }
-                });
+        if let DetailKind::Worker(id) = kind {
+            let mut body = serde_json::Map::new();
+            if !next_model.is_empty() && next_model != cur_model {
+                body.insert("model".into(), json!(next_model));
             }
-            DetailKind::Thread(id) => {
-                let mut tune_body = serde_json::Map::new();
-                if !next_model.is_empty() && next_model != cur_model {
-                    tune_body.insert("model".into(), json!(next_model));
-                }
-                if !next_effort.is_empty() && next_effort != cur_effort {
-                    tune_body.insert("effort".into(), json!(next_effort));
-                }
-                let mode_changed = !next_mode.is_empty() && next_mode != cur_mode;
-                if tune_body.is_empty() && !mode_changed {
-                    if let Some(d) = &mut self.state.detail {
-                        d.tune_saving = false;
-                    }
-                    self.state.sheet = Some(ActiveSheet::DetailInfo);
-                    cx.notify();
-                    return;
-                }
-                let tid = id.clone();
-                let rx = self.runtime.dispatch(async move {
-                    let mut merged = json!({});
-                    if !tune_body.is_empty() {
-                        let r = c.thread_tune(&tid, Value::Object(tune_body)).await.map_err(|e| e.to_string())?;
-                        merge_json_object(&mut merged, r);
-                    }
-                    if mode_changed {
-                        let r = c.thread_mode(&tid, &next_mode).await.map_err(|e| e.to_string())?;
-                        merge_json_object(&mut merged, r);
-                    }
-                    Ok(merged)
-                });
-                self.spawn_bg(rx, cx, move |app, res, cx| {
-                    if let Some(d) = &mut app.state.detail {
-                        d.tune_saving = false;
-                    }
-                    match res {
-                        Ok(row) => {
-                            app.apply_updated_thread_row(&id, row, cx);
-                            app.state.sheet = Some(ActiveSheet::DetailInfo);
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            app.state.summary_error = Some(e);
-                            cx.notify();
-                        }
-                    }
-                });
+            if !next_effort.is_empty() && next_effort != cur_effort {
+                body.insert("effort".into(), json!(next_effort));
             }
-            _ => {}
+            if !next_mode.is_empty() && next_mode != cur_mode {
+                body.insert("mode".into(), json!(next_mode));
+            }
+            if body.is_empty() {
+                if let Some(d) = &mut self.state.detail {
+                    d.tune_saving = false;
+                }
+                self.state.sheet = Some(ActiveSheet::DetailInfo);
+                cx.notify();
+                return;
+            }
+            let wid = id.clone();
+            let rx = self
+                .runtime
+                .dispatch(async move { c.worker_tune(&wid, Value::Object(body)).await.map_err(|e| e.to_string()) });
+            self.spawn_bg(rx, cx, move |app, res, cx| {
+                if let Some(d) = &mut app.state.detail {
+                    d.tune_saving = false;
+                }
+                match res {
+                    Ok(row) => {
+                        app.apply_updated_worker_row(&id, row, cx);
+                        app.state.sheet = Some(ActiveSheet::DetailInfo);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        app.state.summary_error = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
         }
     }
 
@@ -1991,92 +2098,6 @@ impl SeimeiApp {
         cx.notify();
     }
 
-    /// Opens the `"Make this a shikigami"` sheet pre-populated from the current thread (`P1-F15`).
-    pub fn open_make_shikigami_sheet(&mut self, thread_id: String, cx: &mut Context<Self>) {
-        if self.state.threads_last_cwd.is_none() {
-            self.refresh_threads(cx);
-        }
-        let (name, cwd, model) = match &self.state.detail {
-            Some(d) => (
-                d.meta["name"].as_str().unwrap_or("").to_string(),
-                self.state
-                    .threads_last_cwd
-                    .as_deref()
-                    .or_else(|| d.meta["cwd"].as_str())
-                    .map(home_path)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "~".into()),
-                d.meta["model"].as_str().unwrap_or("opus").to_string(),
-            ),
-            None => (String::new(), "~".into(), "opus".into()),
-        };
-        if let Some(d) = &mut self.state.detail {
-            d.shikigami_model = model;
-            d.shikigami_effort = "high".into();
-            d.shikigami_submitting = false;
-        }
-        self.shikigami_name_input.update(cx, |i, cx| i.set_value(name, cx));
-        self.shikigami_cwd_input.update(cx, |i, cx| i.set_value(cwd, cx));
-        self.shikigami_task_input.update(cx, |i, cx| {
-            i.clear(cx);
-            i.set_placeholder("What it should do", cx);
-        });
-        self.state.summary_error = None;
-        self.state.sheet = Some(ActiveSheet::MakeShikigami { thread_id });
-        cx.notify();
-    }
-
-    pub fn submit_make_shikigami(&mut self, thread_id: String, cx: &mut Context<Self>) {
-        let task = self.shikigami_task_input.read(cx).value().trim().to_string();
-        if task.is_empty() {
-            return;
-        }
-        let name = self.shikigami_name_input.read(cx).value().trim().to_string();
-        let cwd = self.shikigami_cwd_input.read(cx).value().trim().to_string();
-        let Some((model, effort)) = self.state.detail.as_mut().map(|d| {
-            d.shikigami_submitting = true;
-            (d.shikigami_model.clone(), d.shikigami_effort.clone())
-        }) else {
-            return;
-        };
-        let Some(c) = self.client.clone() else { return };
-        self.state.summary_error = None;
-        cx.notify();
-
-        let mut body = json!({ "name": name, "cwd": cwd, "model": model, "task": task });
-        if !effort.is_empty() {
-            body["effort"] = json!(effort);
-        }
-        let tid = thread_id.clone();
-        let rx = self.runtime.dispatch(async move { c.thread_shikigami(&tid, body).await.map_err(|e| e.to_string()) });
-        self.spawn_bg(rx, cx, move |app, res, cx| {
-            if let Some(d) = &mut app.state.detail {
-                d.shikigami_submitting = false;
-            }
-            match res {
-                Ok(v) => {
-                    app.state.sheet = None;
-                    if v["thread"].is_object() {
-                        app.apply_updated_thread_row(&thread_id, v["thread"].clone(), cx);
-                    }
-                    let summoned_name = v["name"].as_str().unwrap_or("shikigami").to_string();
-                    if let Some(wid) = v["worker"].as_str().map(String::from) {
-                        set_pending_snack_action(Some(DetailSnackAction::OpenWorker(wid)));
-                        app.show_snack(format!("Summoned {summoned_name}"), Some("Open".into()), cx);
-                    } else {
-                        app.show_snack(format!("Summoned {summoned_name}"), None, cx);
-                    }
-                    app.sync_open_detail_placeholder(cx);
-                    cx.notify();
-                }
-                Err(e) => {
-                    app.state.summary_error = Some(e);
-                    cx.notify();
-                }
-            }
-        });
-    }
-
     pub fn compact_thread(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(c) = self.client.clone() else { return };
         let rx = self.runtime.dispatch(async move { c.thread_compact(&id).await.map_err(|e| e.to_string()) });
@@ -2090,88 +2111,48 @@ impl SeimeiApp {
         });
     }
 
-    pub fn rename_thread(&mut self, id: String, name: String, cx: &mut Context<Self>) {
-        let trimmed = name.trim().to_string();
-        if trimmed.is_empty() {
-            return;
-        }
-        // No-op when unchanged: return directly to DetailInfo (`P3-F08`).
-        let current = self.state.detail.as_ref().and_then(|d| d.meta["name"].as_str()).unwrap_or("");
-        if trimmed == current {
-            self.state.summary_error = None;
-            self.state.sheet = Some(ActiveSheet::DetailInfo);
-            cx.notify();
-            return;
-        }
-        let Some(c) = self.client.clone() else { return };
-        self.state.summary_error = None;
-        let tid = id.clone();
-        let rx = self.runtime.dispatch(async move { c.thread_rename(&tid, &trimmed).await.map_err(|e| e.to_string()) });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(row) => {
-                app.apply_updated_thread_row(&id, row, cx);
-                app.state.summary_error = None;
-                app.state.sheet = Some(ActiveSheet::DetailInfo);
-                cx.notify();
-            }
-            Err(e) => {
-                app.state.summary_error = Some(e);
-                cx.notify();
-            }
-        });
-    }
-
     fn apply_updated_thread_row(&mut self, id: &str, row: Value, cx: &mut Context<Self>) {
-        if let Ok(mut info) = serde_json::from_value::<ThreadInfo>(row.clone()) {
-            if let Some(slot) = self.state.threads.iter_mut().find(|t| t.id == id) {
+        if let Ok(mut info) = serde_json::from_value::<ThreadInfo>(row) {
+            if info.archived {
+                self.state.threads.retain(|t| t.id != id);
+            } else if let Some(slot) = self.state.threads.iter_mut().find(|t| t.id == id) {
                 if info.context_pct.is_none() {
                     info.context_pct = slot.context_pct;
                 }
                 *slot = info.clone();
+            } else {
+                self.state.threads.insert(0, info.clone());
             }
             if let Some(slot) = self.state.threads_all.iter_mut().find(|t| t.id == id) {
                 if info.context_pct.is_none() {
                     info.context_pct = slot.context_pct;
                 }
-                *slot = info;
+                *slot = info.clone();
+            } else {
+                self.state.threads_all.insert(0, info.clone());
             }
-        }
-        if let Some(detail) = &mut self.state.detail
-            && matches!(&detail.kind, DetailKind::Thread(tid) if tid == id)
-        {
-            merge_json_object(&mut detail.meta, row);
+            if self.state.active_thread.as_deref() == Some(id) {
+                self.set_tasks_project_filter(info.project);
+                self.sync_composer_placeholder(cx);
+            }
         }
         cx.notify();
     }
 
-    /// Attaches dropped or picked local file paths to `#spage` enforcing 6-image / 10-file / 50MB caps and JPEG downscaling (`P3-F09`).
+    /// Attaches dropped or picked local file paths to `#spage` enforcing 10-file / 50MB caps.
     pub fn attach_detail_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let Some(c) = self.client.clone() else { return };
-        let Some((is_thread, mut img_count, mut file_count)) = self.state.detail.as_ref().map(|d| {
-            let imgs = d.attachments.iter().filter(|a| a.image_b64.is_some()).count();
-            let files = d.attachments.iter().filter(|a| a.image_b64.is_none()).count();
-            (matches!(d.kind, DetailKind::Thread(_) | DetailKind::DraftThread { .. }), imgs, files)
-        }) else {
+        let Some(mut file_count) = self.state.detail.as_ref().map(|d| d.attachments.len()) else {
             return;
         };
         let runtime = self.runtime.clone();
         for p in paths {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-            let treat_as_img = is_thread && is_image_ext(ext);
-            if treat_as_img {
-                if img_count >= MAX_IMAGES {
-                    self.show_snack(format!("Up to {MAX_IMAGES} images per message."), None, cx);
-                    continue;
-                }
-                img_count += 1;
-            } else {
-                if file_count >= MAX_FILES {
-                    self.show_snack(format!("Up to {MAX_FILES} files per message."), None, cx);
-                    continue;
-                }
-                file_count += 1;
+            if file_count >= MAX_FILES {
+                self.show_snack(format!("Up to {MAX_FILES} files per message."), None, cx);
+                continue;
             }
+            file_count += 1;
             let client = c.clone();
             let name_bg = name.clone();
             let rx = runtime.dispatch(async move {
@@ -2179,18 +2160,11 @@ impl SeimeiApp {
                 if bytes.len() > MAX_FILE_BYTES {
                     return Err(format!("{name_bg} exceeds the 50 MB limit"));
                 }
-                if treat_as_img {
-                    let b64 = tokio::task::spawn_blocking(move || prepare_image_bytes(&name_bg, &bytes))
-                        .await
-                        .map_err(|e| e.to_string())??;
-                    Ok(PendingAttachment { name, upload_id: None, image_b64: Some(b64) })
-                } else {
-                    let up = client
-                        .upload_file(&name_bg, bytes)
-                        .await
-                        .map_err(|e| format!("Upload {name_bg} failed: {e}"))?;
-                    Ok(PendingAttachment { name: up.name, upload_id: Some(up.id), image_b64: None })
-                }
+                let up = client
+                    .upload_file(&name_bg, bytes)
+                    .await
+                    .map_err(|e| format!("Upload {name_bg} failed: {e}"))?;
+                Ok(PendingAttachment { name: up.name, upload_id: Some(up.id), image_b64: None })
             });
             self.spawn_bg(rx, cx, |app, res, cx| match res {
                 Ok(att) => {
@@ -2205,13 +2179,6 @@ impl SeimeiApp {
     }
 
     /// Pastes an image from the OS clipboard into `#spage` attachments (`P3-F09`).
-    /// Returns true when the paste was handled here (image attached); false when the
-    /// focused input should insert the clipboard text itself.
-    ///
-    /// Uses the same snapshot + decision logic as the chat composer: arboard (with
-    /// Wayland support) reads the `image/png` target directly, and
-    /// [`clipboard_paste::decide_paste`] chooses between image and text when both
-    /// targets are present.
     pub fn paste_detail_clipboard_image(&mut self, cx: &mut Context<Self>) -> bool {
         let snapshot = crate::app::chat_actions::read_clipboard_for_paste(cx);
         match crate::app::chat_actions::clipboard_paste::decide_paste(snapshot.has_image, snapshot.text.as_deref()) {
@@ -2225,39 +2192,14 @@ impl SeimeiApp {
         }
     }
 
-    /// Attaches a pasted clipboard image to the detail page: threads get a resized
-    /// JPEG base64 attachment; other detail targets get a PNG file upload.
+    /// Uploads a pasted clipboard image as a PNG file attachment for worker/session detail pages.
     fn attach_detail_clipboard_image(
         &mut self,
         img: crate::app::chat_actions::ClipboardImageData,
         cx: &mut Context<Self>,
     ) {
-        let is_thread = matches!(
-            self.state.detail.as_ref().map(|d| &d.kind),
-            Some(DetailKind::Thread(_) | DetailKind::DraftThread { .. })
-        );
-        let cur_imgs = self
-            .state
-            .detail
-            .as_ref()
-            .map(|d| d.attachments.iter().filter(|a| a.image_b64.is_some()).count())
-            .unwrap_or(0);
-        if is_thread && cur_imgs >= MAX_IMAGES {
-            self.show_snack(format!("Up to {MAX_IMAGES} images per message."), None, cx);
-            return;
-        }
         let name = format!("clipboard-{}.png", now_ms());
-        if is_thread {
-            match img.prepare() {
-                Ok(b64) => {
-                    if let Some(d) = &mut self.state.detail {
-                        d.attachments.push(PendingAttachment { name, upload_id: None, image_b64: Some(b64) });
-                        cx.notify();
-                    }
-                }
-                Err(e) => self.show_snack(e, None, cx),
-            }
-        } else if let Some(c) = self.client.clone() {
+        if let Some(c) = self.client.clone() {
             let bytes = match img.to_png_bytes() {
                 Ok(b) => b,
                 Err(e) => {
@@ -2315,17 +2257,21 @@ impl SeimeiApp {
     pub fn archive_detail_target(&mut self, archived: bool, cx: &mut Context<Self>) {
         let Some((kind, title)) = self.state.detail.as_ref().map(|d| {
             let name = d.meta["name"].as_str().unwrap_or("item").to_string();
-            (d.kind.clone(), name)
+            let rk = match &d.kind {
+                DetailKind::Worker(id) => RowMenuKind::Worker(id.clone()),
+                DetailKind::Session(pid) => RowMenuKind::Session(*pid),
+            };
+            (rk, name)
         }) else {
             return;
         };
         self.archive_target(kind, title, archived, true, cx);
     }
 
-    /// Archives or unarchives any worker, session, or side thread (from `DetailInfo` or right-click row menu).
+    /// Archives or unarchives any worker, session, or project thread.
     pub fn archive_target(
         &mut self,
-        kind: DetailKind,
+        kind: RowMenuKind,
         title: String,
         archived: bool,
         allow_undo: bool,
@@ -2335,18 +2281,19 @@ impl SeimeiApp {
         self.state.sheet = None;
         self.state.agent_row_menu = None;
 
-        // Optimistically update local collections and keep `#spage` open (`P1-F05`).
         self.set_local_archived(&kind, archived);
+        if archived && let RowMenuKind::Thread(ref id) = kind && self.state.active_thread.as_deref() == Some(id.as_str()) {
+            self.select_thread(None, false, None, cx);
+        }
         cx.notify();
 
         let kind_req = kind.clone();
         let kind_err = kind.clone();
         let rx = self.runtime.dispatch(async move {
             match kind_req {
-                DetailKind::Worker(id) => c.worker_archive(&id, archived).await.map_err(|e| e.to_string()),
-                DetailKind::Session(pid) => c.session_archive(pid, archived).await.map_err(|e| e.to_string()),
-                DetailKind::Thread(id) => c.thread_archive(&id, archived).await.map_err(|e| e.to_string()),
-                DetailKind::DraftThread { .. } => Ok(Value::Null),
+                RowMenuKind::Worker(id) => c.worker_archive(&id, archived).await.map_err(|e| e.to_string()),
+                RowMenuKind::Session(pid) => c.session_archive(pid, archived).await.map_err(|e| e.to_string()),
+                RowMenuKind::Thread(id) => c.thread_update(&id, json!({ "archived": archived })).await.map_err(|e| e.to_string()),
             }
         });
         self.spawn_bg(rx, cx, move |app, res, cx| match res {
@@ -2373,23 +2320,43 @@ impl SeimeiApp {
         });
     }
 
-    fn set_local_archived(&mut self, kind: &DetailKind, archived: bool) {
+    fn set_local_archived(&mut self, kind: &RowMenuKind, archived: bool) {
         match kind {
-            DetailKind::Worker(id) => {
+            RowMenuKind::Worker(id) => {
                 for w in self.state.workers.iter_mut().chain(self.state.workers_all.iter_mut()) {
                     if &w.id == id {
                         w.archived = archived;
                     }
                 }
+                if let Some(detail) = &mut self.state.detail
+                    && matches!(&detail.kind, DetailKind::Worker(wid) if wid == id)
+                {
+                    if !detail.meta.is_object() {
+                        detail.meta = json!({});
+                    }
+                    if let Some(obj) = detail.meta.as_object_mut() {
+                        obj.insert("archived".into(), json!(archived));
+                    }
+                }
             }
-            DetailKind::Session(pid) => {
+            RowMenuKind::Session(pid) => {
                 for s in &mut self.state.sessions {
                     if s.pid == *pid {
                         s.archived = archived;
                     }
                 }
+                if let Some(detail) = &mut self.state.detail
+                    && detail.kind == DetailKind::Session(*pid)
+                {
+                    if !detail.meta.is_object() {
+                        detail.meta = json!({});
+                    }
+                    if let Some(obj) = detail.meta.as_object_mut() {
+                        obj.insert("archived".into(), json!(archived));
+                    }
+                }
             }
-            DetailKind::Thread(id) => {
+            RowMenuKind::Thread(id) => {
                 let mut was_archived = None;
                 for th in self.state.threads.iter_mut().chain(self.state.threads_all.iter_mut()) {
                     if &th.id == id {
@@ -2407,85 +2374,7 @@ impl SeimeiApp {
                     }
                 }
             }
-            DetailKind::DraftThread { .. } => {}
         }
-        if let Some(detail) = &mut self.state.detail
-            && &detail.kind == kind
-        {
-            if !detail.meta.is_object() {
-                detail.meta = json!({});
-            }
-            if let Some(obj) = detail.meta.as_object_mut() {
-                obj.insert("archived".into(), json!(archived));
-            }
-        }
-    }
-
-    pub fn request_thread_summary(&mut self, thread_id: String, cx: &mut Context<Self>) {
-        let Some(c) = self.client.clone() else { return };
-        self.state.summary_loading = true;
-        self.state.summary_error = None;
-        self.summary_input.update(cx, |i, cx| {
-            i.clear(cx);
-            i.set_placeholder("Writing a summary\u{2026}", cx);
-        });
-        self.state.sheet =
-            Some(ActiveSheet::SendThreadSummary { thread_id: thread_id.clone(), summary: String::new() });
-        cx.notify();
-
-        let tid = thread_id.clone();
-        let rx = self.runtime.dispatch(async move { c.thread_summary(&tid).await.map_err(|e| e.to_string()) });
-        self.spawn_bg(rx, cx, move |app, res, cx| {
-            let still_open = matches!(
-                &app.state.sheet,
-                Some(ActiveSheet::SendThreadSummary { thread_id: open_id, .. }) if open_id == &thread_id
-            );
-            if !still_open {
-                return;
-            }
-            app.state.summary_loading = false;
-            let brand = app.state.brand.clone();
-            app.summary_input.update(cx, |i, cx| {
-                i.set_placeholder(format!("What {brand} should know"), cx);
-            });
-            match res {
-                Ok(v) => {
-                    let summary = v["summary"].as_str().or_else(|| v["text"].as_str()).unwrap_or("").to_string();
-                    app.state.summary_error = None;
-                    app.summary_input.update(cx, |i, cx| i.set_value(summary.clone(), cx));
-                    app.state.sheet = Some(ActiveSheet::SendThreadSummary { thread_id, summary });
-                }
-                Err(e) => {
-                    app.state.summary_error = Some(format!("Couldn't generate summary ({e}). Enter one below."));
-                }
-            }
-            cx.notify();
-        });
-    }
-
-    pub fn post_thread_summary(&mut self, thread_id: String, text: String, cx: &mut Context<Self>) {
-        let trimmed = text.trim().to_string();
-        if trimmed.is_empty() {
-            return;
-        }
-        let Some(c) = self.client.clone() else { return };
-        let rx =
-            self.runtime.dispatch(async move { c.thread_post(&thread_id, &trimmed).await.map_err(|e| e.to_string()) });
-        self.spawn_bg(rx, cx, |app, res, cx| match res {
-            Ok(_) => {
-                app.state.sheet = None;
-                app.state.summary_loading = false;
-                app.state.summary_error = None;
-                app.summary_input.update(cx, |i, cx| i.clear(cx));
-                let brand = app.state.brand.clone();
-                set_pending_snack_action(Some(DetailSnackAction::ShowChat));
-                app.show_snack(format!("Sent to {brand}"), Some("Show".into()), cx);
-            }
-            Err(e) => {
-                app.state.summary_error = Some(e);
-                cx.notify();
-            }
-        });
     }
 
     pub fn answer_session_option(&mut self, pid: u64, tool_id: String, option_1based: i64, cx: &mut Context<Self>) {
@@ -2513,19 +2402,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn draft_thread_payload_sends_integer_event_id_quote() {
-        let q = QuoteReply { event_id: 42, preview: "Hello world preview".into(), lane: "c".into() };
-        let body = draft_thread_payload("Follow up", &[], &[], Some(&q));
-        assert_eq!(body["text"], "Follow up");
-        assert_eq!(body["quote"], json!(42));
-        assert!(body.get("quote_id").is_none());
-    }
-
-    #[test]
-    fn draft_thread_payload_omits_zero_event_id_quote() {
-        let q = QuoteReply { event_id: 0, preview: "No id".into(), lane: String::new() };
-        let body = draft_thread_payload("Hi", &[], &[], Some(&q));
-        assert!(body.get("quote").is_none());
+    fn derive_project_key_uses_folder_basename_or_name() {
+        assert_eq!(derive_project_key("~/seimei", "My Thread"), "seimei");
+        assert_eq!(derive_project_key("/home/alice/work/app/", "App"), "app");
+        assert_eq!(derive_project_key("~", "homelab"), "homelab");
+        assert_eq!(derive_project_key("", "homelab"), "homelab");
     }
 
     #[test]

@@ -277,11 +277,9 @@ pub fn render_sheet_focused(
         ActiveSheet::ThemePicker => unreachable!(),
         ActiveSheet::ServerConfig => config_editor::render_server_config_sheet(app, cx),
         ActiveSheet::DetailInfo => detail_info::render_detail_info_sheet(app, cx),
-        ActiveSheet::RenameThread { thread_id } => detail_info::render_rename_thread_sheet(app, thread_id, cx),
-        ActiveSheet::SendThreadSummary { thread_id, summary } => {
-            detail_info::render_send_thread_summary_sheet(app, thread_id, summary, cx)
-        }
-        ActiveSheet::MakeShikigami { thread_id } => detail_info::render_make_shikigami_sheet(app, thread_id, cx),
+        ActiveSheet::CreateThread => detail_info::render_thread_form_sheet(app, None, cx),
+        ActiveSheet::ThreadSettings { thread_id } => detail_info::render_thread_settings_sheet(app, thread_id, cx),
+        ActiveSheet::EditThread { thread_id } => detail_info::render_thread_form_sheet(app, Some(thread_id), cx),
         ActiveSheet::ThreadTune { kind } => detail_info::render_tune_sheet(app, kind, cx),
         ActiveSheet::CloseSwarm { swarm_id } => swarms::render_close_swarm_sheet(app, swarm_id, cx),
         ActiveSheet::ChartOverlay { src, zoom_pct } => {

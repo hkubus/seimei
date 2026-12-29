@@ -191,18 +191,36 @@ fn paused_project_set(data: &Value) -> HashSet<&str> {
         .unwrap_or_default()
 }
 
+fn effective_project_filter(app: &SeimeiApp) -> Option<&str> {
+    if app.state.tasks_show_all_projects {
+        return None;
+    }
+    app.state.tasks_project_filter.as_deref().filter(|s| !s.is_empty())
+}
+
+fn matches_project_filter(item: &Value, filter: Option<&str>) -> bool {
+    let Some(f) = filter else { return true };
+    item["project"].as_str().is_some_and(|p| p.eq_ignore_ascii_case(f))
+}
+
 fn collect_tasks(data: &Value) -> Vec<&Value> {
+    collect_tasks_filtered(data, None)
+}
+
+fn collect_tasks_filtered<'a>(data: &'a Value, filter: Option<&str>) -> Vec<&'a Value> {
+    let mut out = Vec::new();
     if let Some(arr) = data["tasks"].as_array() {
-        return arr.iter().collect();
+        out.extend(arr.iter().filter(|t| matches_project_filter(t, filter)));
+        return out;
     }
     if let Some(arr) = data["items"].as_array() {
-        return arr.iter().collect();
+        out.extend(arr.iter().filter(|t| matches_project_filter(t, filter)));
+        return out;
     }
-    let mut out = Vec::new();
     if let Some(projects) = data["projects"].as_array() {
         for p in projects {
             if let Some(ts) = p["tasks"].as_array() {
-                out.extend(ts.iter());
+                out.extend(ts.iter().filter(|t| matches_project_filter(t, filter)));
             }
         }
     }
@@ -210,9 +228,9 @@ fn collect_tasks(data: &Value) -> Vec<&Value> {
 }
 
 /// Live tasks belonging to non-paused projects (matching `active()` in web/tasks.js).
-fn active_tasks(data: &Value) -> Vec<&Value> {
+fn active_tasks_filtered<'a>(data: &'a Value, filter: Option<&str>) -> Vec<&'a Value> {
     let paused = paused_project_set(data);
-    collect_tasks(data)
+    collect_tasks_filtered(data, filter)
         .into_iter()
         .filter(|t| {
             let state = t["state"].as_str().unwrap_or("open");
@@ -501,27 +519,54 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
         );
     }
 
-    let switcher = div()
-        .w_full()
-        .flex()
-        .gap(px(2.0))
-        .mb(px(8.0))
-        .child(segmented_button("tv-now", "Now", 0, 2, !all_view, t.container, t).on_click(cx.listener(
-            |app, _, _, cx| {
-                app.state.tasks_view_all = false;
-                app.prefs.tasks_view = "now".into();
-                seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
-                cx.notify();
-            },
-        )))
-        .child(segmented_button("tv-all", "All tasks", 1, 2, all_view, t.container, t).on_click(cx.listener(
-            |app, _, _, cx| {
-                app.state.tasks_view_all = true;
-                app.prefs.tasks_view = "all".into();
-                seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
-                cx.notify();
-            },
-        )));
+    let proj_filter = app.state.tasks_project_filter.clone().filter(|s| !s.is_empty());
+    let show_all_proj = app.state.tasks_show_all_projects;
+    let mut switcher_row = div().w_full().flex().items_center().gap(px(8.0)).mb(px(8.0)).child(
+        div()
+            .flex_1()
+            .flex()
+            .gap(px(2.0))
+            .child(segmented_button("tv-now", "Now", 0, 2, !all_view, t.container, t).on_click(cx.listener(
+                |app, _, _, cx| {
+                    app.state.tasks_view_all = false;
+                    app.prefs.tasks_view = "now".into();
+                    seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
+                    cx.notify();
+                },
+            )))
+            .child(segmented_button("tv-all", "All tasks", 1, 2, all_view, t.container, t).on_click(cx.listener(
+                |app, _, _, cx| {
+                    app.state.tasks_view_all = true;
+                    app.prefs.tasks_view = "all".into();
+                    seimei_client::cache::write_prefs(&app.data_dir, &app.prefs);
+                    cx.notify();
+                },
+            ))),
+    );
+    if let Some(proj) = proj_filter {
+        let hover = state_layer_hover(t.text, t.container);
+        switcher_row = switcher_row.child(
+            div()
+                .id("tv-proj-filter")
+                .h(px(40.0))
+                .px(px(14.0))
+                .rounded_full()
+                .bg(if show_all_proj { t.container } else { t.primary_container })
+                .text_color(if show_all_proj { t.text_2 } else { t.on_primary_container })
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.state.tasks_show_all_projects = !app.state.tasks_show_all_projects;
+                    cx.notify();
+                }))
+                .child(if show_all_proj { format!("All ({proj})") } else { proj }),
+        );
+    }
+    let switcher = switcher_row;
 
     let content: AnyElement = match &app.state.tasks {
         None => {
@@ -633,7 +678,8 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
 fn render_now_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) -> Div {
     let t = &app.theme;
     let now = now_secs();
-    let ts = active_tasks(data);
+    let filter = effective_project_filter(app);
+    let ts = active_tasks_filtered(data, filter);
 
     let mut asks: Vec<&Value> = ts.iter().copied().filter(|x| x["state"].as_str() == Some("asks")).collect();
     let mut review: Vec<&Value> = ts.iter().copied().filter(|x| x["state"].as_str() == Some("review")).collect();
@@ -650,7 +696,11 @@ fn render_now_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) 
     // Needs you section (all asks, then all review, then 1 user task + "Show N more").
     if needs_count == 0 {
         let clear_since = app.state.tasks_clear_since.unwrap_or_else(|| {
-            collect_tasks(data).iter().filter_map(|x| x["done_at"].as_f64()).fold(0.0_f64, f64::max).max(0.0)
+            collect_tasks_filtered(data, filter)
+                .iter()
+                .filter_map(|x| x["done_at"].as_f64())
+                .fold(0.0_f64, f64::max)
+                .max(0.0)
         });
         let clear_ts = if clear_since > 0.0 { clear_since } else { now };
         let animated_badge = shaped_badge_arrive(
@@ -795,12 +845,25 @@ enum BoardRowItem<'a> {
     Task { item: &'a Value, kind: TaskKind, parts: Vec<SubPart>, run: bool, key_prefix: String },
 }
 
+#[cfg(test)]
 fn build_project_buckets(data: &Value) -> (Vec<ProjectBucket<'_>>, Vec<ProjectBucket<'_>>, Vec<String>) {
-    let all = collect_tasks(data);
+    build_project_buckets_filtered(data, None)
+}
+
+fn build_project_buckets_filtered<'a>(
+    data: &'a Value,
+    filter: Option<&str>,
+) -> (Vec<ProjectBucket<'a>>, Vec<ProjectBucket<'a>>, Vec<String>) {
+    let all = collect_tasks_filtered(data, filter);
     let mut entries: Vec<(String, bool)> = Vec::new();
     if let Some(ps) = data["projects"].as_array() {
         for p in ps {
             let name = p["name"].as_str().or_else(|| p["id"].as_str()).unwrap_or("").to_string();
+            if let Some(f) = filter
+                && !name.eq_ignore_ascii_case(f)
+            {
+                continue;
+            }
             if !name.is_empty() && !entries.iter().any(|(n, _)| n == &name) {
                 entries.push((name, p["paused"].as_bool().unwrap_or(false)));
             }
@@ -1188,16 +1251,21 @@ fn render_board_group(app: &SeimeiApp, rows: Vec<BoardRowItem<'_>>, cx: &mut Con
 fn render_all_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) -> Div {
     let t = &app.theme;
     let now = now_secs();
+    let filter = effective_project_filter(app);
     let paused_projects = paused_project_set(data);
-    let active = active_tasks(data);
+    let active = active_tasks_filtered(data, filter);
     let next_ids: HashSet<&str> = next_per_owner(&active).into_iter().filter_map(|x| x["id"].as_str()).collect();
 
-    let (active_buckets, held_buckets, gone_names) = build_project_buckets(data);
+    let (active_buckets, held_buckets, gone_names) = build_project_buckets_filtered(data, filter);
     let mut col = div().w_full().mt(px(12.0)).flex().flex_col();
 
     let active_rows = flatten_board_rows(app, active_buckets, &next_ids, &paused_projects, now, "act");
     if !active_rows.is_empty() {
         col = col.child(render_board_group(app, active_rows, cx));
+    } else if held_buckets.is_empty()
+        && let Some(proj) = filter
+    {
+        col = col.child(empty_state(format!("No open tasks in {proj}"), "", t));
     }
 
     if !held_buckets.is_empty() {
@@ -1256,7 +1324,7 @@ fn render_all_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) 
 
     let live_done_count = collect_tasks(data).iter().filter(|x| x["state"].as_str() == Some("done")).count() as u64;
     let done_count = data["archived"].as_u64().unwrap_or(0) + live_done_count;
-    if done_count > 0 {
+    if filter.is_none() && done_count > 0 {
         let subtitle = if !gone_names.is_empty() {
             format!("{}: all done", gone_names.join(", "))
         } else {

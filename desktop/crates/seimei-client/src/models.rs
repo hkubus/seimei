@@ -441,6 +441,10 @@ pub struct WorkerInfo {
     pub context_pct: Option<f64>,
     #[serde(default)]
     pub swarm_id: Option<String>,
+    #[serde(default)]
+    pub owner_thread: Option<String>,
+    #[serde(default)]
+    pub owner_thread_name: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
 }
@@ -511,6 +515,10 @@ pub struct SwarmInfo {
     pub cost_usd: f64,
     #[serde(default, deserialize_with = "null_default")]
     pub tokens: u64,
+    #[serde(default)]
+    pub owner_thread: Option<String>,
+    #[serde(default)]
+    pub owner_thread_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -579,6 +587,8 @@ pub struct ThreadInfo {
     pub id: String,
     #[serde(default, deserialize_with = "null_default")]
     pub name: String,
+    #[serde(default)]
+    pub project: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub state: String,
     #[serde(default)]
@@ -590,6 +600,26 @@ pub struct ThreadInfo {
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub worker_budget: Option<usize>,
+    #[serde(default)]
+    pub spawned_by: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub pinned: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    pub busy: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    pub connected: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    pub quick_busy: u32,
+    #[serde(default, deserialize_with = "null_default")]
+    pub queued: u32,
+    #[serde(default, deserialize_with = "null_default")]
+    pub pending_cards: u32,
+    #[serde(default)]
     pub card: Option<String>,
     #[serde(default)]
     pub last: Option<String>,
@@ -597,6 +627,14 @@ pub struct ThreadInfo {
     pub doing: Option<Value>,
     #[serde(default)]
     pub harness: Option<String>,
+    #[serde(default, deserialize_with = "opt_u64_lenient")]
+    pub turn_id: Option<u64>,
+    #[serde(default)]
+    pub turn_started: Option<f64>,
+    #[serde(default)]
+    pub turn_steps: Option<u32>,
+    #[serde(default)]
+    pub turn_doing: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub unread: u32,
     #[serde(default, deserialize_with = "null_default")]
@@ -711,6 +749,10 @@ pub struct WatchItem {
     pub state: Option<String>,
     #[serde(default)]
     pub hook: Option<WatchHook>,
+    #[serde(default)]
+    pub owner_thread: Option<String>,
+    #[serde(default)]
+    pub owner_thread_name: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
 }
@@ -873,13 +915,15 @@ pub enum StreamEvent {
     Workers { list: Vec<WorkerInfo>, total: usize },
     /// Live worker or thread sub-event (`type == "w"`).
     WorkerEvent(Value),
-    /// Streaming text delta for a worker or side thread (`type == "w_delta"`).
-    WorkerDelta { worker: String, text: String },
+    /// Streaming text delta for a worker or project thread (`type == "w_delta"`).
+    WorkerDelta { worker: String, text: String, lane: Option<String>, stream: String, re: Option<u64> },
+    /// Project thread live state update (`type == "t_state"`).
+    ThreadState { thread: String, state: DispatcherState },
     /// User session activity wakeup (`type == "s"`).
     SessionEvent(Value),
     /// User sessions list snapshot.
     Sessions(Vec<UserSessionInfo>),
-    /// Side threads list snapshot.
+    /// Project threads list snapshot.
     Threads(Value),
     /// Swarms list snapshot.
     Swarms(Vec<SwarmInfo>),

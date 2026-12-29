@@ -251,14 +251,13 @@ pub struct SeimeiApp {
     pub search_input: Entity<TextInput>,
     pub seed_input: Entity<TextInput>,
     pub deny_note_input: Entity<TextInput>,
-    pub thread_rename_input: Entity<TextInput>,
-    pub summary_input: Entity<TextInput>,
+    pub thread_name_input: Entity<TextInput>,
+    pub thread_cwd_input: Entity<TextInput>,
+    pub thread_project_input: Entity<TextInput>,
+    pub thread_instructions_input: Entity<TextInput>,
     pub config_toml_input: Entity<TextInput>,
     pub agents_archive_input: Entity<TextInput>,
     pub threads_archive_input: Entity<TextInput>,
-    pub shikigami_name_input: Entity<TextInput>,
-    pub shikigami_cwd_input: Entity<TextInput>,
-    pub shikigami_task_input: Entity<TextInput>,
     pub tasks_archive_input: Entity<TextInput>,
     pub approval_notes: HashMap<String, Entity<TextInput>>,
     pub secret_inputs: HashMap<String, Entity<TextInput>>,
@@ -323,13 +322,13 @@ impl SeimeiApp {
         let weak_search_submit = weak.clone();
         let weak_seed_change = weak.clone();
         let weak_seed = weak.clone();
-        let weak_summary_change = weak.clone();
         let weak_config_change = weak.clone();
         let weak_ag_arch = weak.clone();
         let weak_th_arch = weak.clone();
-        let weak_shiki_name = weak.clone();
-        let weak_shiki_cwd = weak.clone();
-        let weak_shiki_task = weak.clone();
+        let weak_th_name = weak.clone();
+        let weak_th_cwd = weak.clone();
+        let weak_th_proj = weak.clone();
+        let weak_th_inst = weak.clone();
         let weak_tasks_arch = weak.clone();
 
         let initial_server = cfg.server.clone().or_else(|| prefs.last_server.clone());
@@ -378,10 +377,7 @@ impl SeimeiApp {
             TextInput::new("Message", cx)
                 .multiline(true)
                 .on_change(move |_, _, cx| {
-                    let _ = weak_detail_change.update(cx, |app, cx| {
-                        if let Some(d) = &mut app.state.detail {
-                            d.detail_slash_dismissed = false;
-                        }
+                    let _ = weak_detail_change.update(cx, |_, cx| {
                         cx.notify();
                     });
                 })
@@ -415,21 +411,41 @@ impl SeimeiApp {
                 })
         });
         let deny_note_input = cx.new(|cx| TextInput::new("Reason (optional)", cx).font_size(14.0, 20.0));
-        let weak_rename = weak.clone();
-        let thread_rename_input = cx.new(|cx| {
-            TextInput::new("Thread name", cx).font_size(14.0, 20.0).on_submit(move |v, _, cx| {
-                let name = v.trim().to_string();
-                let _ = weak_rename.update(cx, |app, cx| {
-                    if let Some(ActiveSheet::RenameThread { thread_id }) = app.state.sheet.clone() {
-                        app.rename_thread(thread_id, name, cx);
-                    }
+        let thread_name_input = cx.new(|cx| {
+            TextInput::new("e.g. seimei, homelab", cx).font_size(14.0, 20.0).on_change(move |_, _, cx| {
+                let _ = weak_th_name.update(cx, |app, cx| {
+                    app.sync_derived_thread_project(cx);
+                    cx.notify();
                 });
             })
         });
-        let summary_input = cx.new(|cx| {
-            TextInput::new("Summary", cx).multiline(true).font_size(14.0, 20.0).on_change(move |_, _, cx| {
-                let _ = weak_summary_change.update(cx, |_, cx| cx.notify());
+        let thread_cwd_input = cx.new(|cx| {
+            TextInput::new("Optional folder, e.g. ~/seimei", cx)
+                .monospace(true)
+                .font_size(13.0, 19.0)
+                .on_change(move |_, _, cx| {
+                    let _ = weak_th_cwd.update(cx, |app, cx| {
+                        app.sync_derived_thread_project(cx);
+                        cx.notify();
+                    });
+                })
+        });
+        let thread_project_input = cx.new(|cx| {
+            TextInput::new("Derived from folder or name", cx).font_size(14.0, 20.0).on_change(move |v, _, cx| {
+                let touched = !v.trim().is_empty();
+                let _ = weak_th_proj.update(cx, |app, cx| {
+                    app.state.thread_form.project_touched = touched;
+                    cx.notify();
+                });
             })
+        });
+        let thread_instructions_input = cx.new(|cx| {
+            TextInput::new("Optional standing instructions for this project thread", cx)
+                .multiline(true)
+                .font_size(14.0, 20.0)
+                .on_change(move |_, _, cx| {
+                    let _ = weak_th_inst.update(cx, |_, cx| cx.notify());
+                })
         });
         let config_toml_input = cx.new(|cx| {
             TextInput::new("Server config (TOML)", cx).multiline(true).monospace(true).font_size(12.5, 19.0).on_change(
@@ -454,21 +470,6 @@ impl SeimeiApp {
                     app.state.threads_archive_query = q;
                     cx.notify();
                 });
-            })
-        });
-        let shikigami_name_input = cx.new(|cx| {
-            TextInput::new("Shikigami name", cx).font_size(14.0, 20.0).on_change(move |_, _, cx| {
-                let _ = weak_shiki_name.update(cx, |_, cx| cx.notify());
-            })
-        });
-        let shikigami_cwd_input = cx.new(|cx| {
-            TextInput::new("Working directory", cx).monospace(true).font_size(13.0, 19.0).on_change(move |_, _, cx| {
-                let _ = weak_shiki_cwd.update(cx, |_, cx| cx.notify());
-            })
-        });
-        let shikigami_task_input = cx.new(|cx| {
-            TextInput::new("Task instructions", cx).multiline(true).font_size(14.0, 20.0).on_change(move |_, _, cx| {
-                let _ = weak_shiki_task.update(cx, |_, cx| cx.notify());
             })
         });
         let weak_swarm_submit = weak.clone();
@@ -584,14 +585,13 @@ impl SeimeiApp {
             search_input,
             seed_input,
             deny_note_input,
-            thread_rename_input,
-            summary_input,
+            thread_name_input,
+            thread_cwd_input,
+            thread_project_input,
+            thread_instructions_input,
             config_toml_input,
             agents_archive_input,
             threads_archive_input,
-            shikigami_name_input,
-            shikigami_cwd_input,
-            shikigami_task_input,
             tasks_archive_input,
             approval_notes: HashMap::new(),
             secret_inputs: HashMap::new(),
@@ -688,7 +688,7 @@ impl SeimeiApp {
     /// Navigates to an in-app deep link (`#thread=<id>`, `#worker/<id>`, `#session/<pid>`, `#swarm/<id>`).
     pub fn open_deep_link(&mut self, link: DeepLink, cx: &mut Context<Self>) {
         match link {
-            DeepLink::Thread(id) => self.open_thread_detail(id, cx),
+            DeepLink::Thread(id) => self.select_thread(Some(id), false, None, cx),
             DeepLink::Worker(id) => self.open_worker_detail(id, cx),
             DeepLink::Session(pid) => self.open_session_detail(pid, cx),
             DeepLink::Swarm(id) => self.open_swarm_detail(id, cx),
@@ -956,7 +956,7 @@ impl SeimeiApp {
         }
     }
 
-    fn all_text_inputs(&self) -> [&Entity<TextInput>; 19] {
+    fn all_text_inputs(&self) -> [&Entity<TextInput>; 18] {
         [
             &self.login_server_input,
             &self.login_password_input,
@@ -968,14 +968,13 @@ impl SeimeiApp {
             &self.search_input,
             &self.seed_input,
             &self.deny_note_input,
-            &self.thread_rename_input,
-            &self.summary_input,
+            &self.thread_name_input,
+            &self.thread_cwd_input,
+            &self.thread_project_input,
+            &self.thread_instructions_input,
             &self.config_toml_input,
             &self.agents_archive_input,
             &self.threads_archive_input,
-            &self.shikigami_name_input,
-            &self.shikigami_cwd_input,
-            &self.shikigami_task_input,
             &self.tasks_archive_input,
         ]
     }
@@ -1157,6 +1156,15 @@ impl SeimeiApp {
         self.state.threads.clear();
         self.state.threads_all.clear();
         self.state.threads_archived_count = 0;
+        self.state.active_thread = None;
+        self.state.main_cache = crate::state::ThreadChatCache::default();
+        self.state.thread_caches.clear();
+        self.state.threads_defaults = None;
+        self.state.threads_recent_cwds.clear();
+        self.state.thread_metrics = None;
+        self.state.tasks_project_filter = None;
+        self.state.tasks_show_all_projects = true;
+        self.state.open_agent_thread_groups.clear();
         // P0 fix: clear swarm state on auth loss so it doesn't survive logout
         // or cross servers.
         self.state.swarms.clear();
@@ -1541,6 +1549,33 @@ impl SeimeiApp {
     fn handle_stream_event(&mut self, ev: StreamEvent, cx: &mut Context<Self>) {
         match ev {
             StreamEvent::Stored(rec) => {
+                if self.state.active_thread.is_some() {
+                    if rec.id <= self.state.main_cache.last_id {
+                        return;
+                    }
+                    self.state.main_cache.last_id = rec.id;
+                    self.record_approval_outcomes(std::slice::from_ref(&rec));
+                    if let Some(rep) = rec.replaces {
+                        if let Some(slot) = self.state.main_cache.events.iter_mut().find(|e| e.id == rep) {
+                            *slot = rec.clone();
+                        } else {
+                            self.state.main_cache.events.push(rec.clone());
+                        }
+                    } else {
+                        self.state.main_cache.events.push(rec.clone());
+                    }
+                    if !rec.is_trajectory()
+                        && matches!(
+                            rec.kind.as_str(),
+                            "assistant" | "approval" | "worker" | "image" | "file" | "artifact"
+                        )
+                    {
+                        self.state.unread += 1;
+                    }
+                    self.runtime
+                        .schedule_chat_cache(self.data_dir.clone(), Arc::from(self.state.main_cache.events.as_slice()));
+                    return;
+                }
                 if rec.id <= self.state.last_id {
                     return;
                 }
@@ -1575,6 +1610,18 @@ impl SeimeiApp {
                 self.runtime.schedule_chat_cache(self.data_dir.clone(), Arc::from(self.state.events.as_slice()));
             }
             StreamEvent::State(s) => {
+                if self.state.active_thread.is_some() {
+                    if !s.busy {
+                        self.state.main_cache.live_main.clear();
+                        self.state.main_cache.live_streams.retain(|(k, _)| k != "main");
+                    }
+                    if s.quick_busy == 0 {
+                        self.state.main_cache.live_quick.clear();
+                        self.state.main_cache.live_streams.retain(|(k, _)| !is_quick_stream(k));
+                    }
+                    self.state.main_cache.session = s;
+                    return;
+                }
                 let was_busy = self.state.session.busy || self.state.session.quick_busy > 0;
                 if !s.busy {
                     self.state.live_main.clear();
@@ -1588,25 +1635,10 @@ impl SeimeiApp {
                 self.on_chat_state_updated(was_busy, cx);
             }
             StreamEvent::Delta { text, lane, stream, re } => {
-                let is_traj_delta = lane.as_deref() == Some("t");
-                let key = if stream.is_empty() { "main".to_string() } else { stream };
-                if is_quick_stream(&key) {
-                    self.state.live_quick.push_str(&text);
-                } else {
-                    self.state.live_main.push_str(&text);
+                if self.state.active_thread.is_some() {
+                    return;
                 }
-                if let Some((_, entry)) = self.state.live_streams.iter_mut().find(|(k, _)| k == &key) {
-                    entry.text.push_str(&text);
-                    if lane.is_some() {
-                        entry.lane = lane;
-                    }
-                    if re.is_some() {
-                        entry.re = re;
-                    }
-                } else {
-                    self.state.live_streams.push((key, LiveStream { text, lane, re }));
-                }
-                self.on_chat_delta_received(is_traj_delta);
+                self.push_active_live_delta(text, lane, stream, re);
             }
             StreamEvent::Workers { list, .. } => {
                 if let Some(detail) = &mut self.state.detail
@@ -1638,17 +1670,6 @@ impl SeimeiApp {
             StreamEvent::Threads(v) => {
                 self.apply_threads_value(&v);
                 self.on_threads_sse_updated(cx);
-                if let Some(detail) = &mut self.state.detail
-                    && let DetailKind::Thread(id) = &detail.kind
-                    && let Some(th) = self.state.threads.iter().find(|t| &t.id == id)
-                {
-                    if let Ok(patch) = serde_json::to_value(th) {
-                        merge_json_object(&mut detail.meta, patch);
-                    }
-                    if !matches!(th.state.as_str(), "starting" | "running" | "asking") {
-                        detail.live.clear();
-                    }
-                }
             }
             StreamEvent::Swarms(list) => {
                 if let Some(open_id) = self.state.open_swarm_id.as_deref()
@@ -1684,10 +1705,49 @@ impl SeimeiApp {
                 }
             }
             StreamEvent::WorkerEvent(v) => {
-                self.on_worker_event(&v, cx);
+                let target = v["worker"].as_str().or_else(|| v["id"].as_str()).unwrap_or("");
+                let is_thread = !target.is_empty()
+                    && (self.state.active_thread.as_deref() == Some(target)
+                        || self.state.find_thread(target).is_some()
+                        || self.state.thread_caches.contains_key(target));
+                if is_thread {
+                    self.on_thread_stream_event(target, &v, cx);
+                } else {
+                    self.on_worker_event(&v, cx);
+                }
             }
-            StreamEvent::WorkerDelta { worker, text } => {
-                self.on_worker_delta(&worker, &text, cx);
+            StreamEvent::WorkerDelta { worker, text, lane, stream, re } => {
+                if self.state.active_thread.as_deref() == Some(worker.as_str()) {
+                    self.push_active_live_delta(text, lane, stream, re);
+                } else {
+                    self.on_worker_delta(&worker, &text, cx);
+                }
+            }
+            StreamEvent::ThreadState { thread, state } => {
+                if self.state.active_thread.as_deref() == Some(thread.as_str()) {
+                    let was_busy = self.state.session.busy || self.state.session.quick_busy > 0;
+                    if !state.busy {
+                        self.state.live_main.clear();
+                        self.state.live_streams.retain(|(k, _)| k != "main");
+                    }
+                    if state.quick_busy == 0 {
+                        self.state.live_quick.clear();
+                        self.state.live_streams.retain(|(k, _)| !is_quick_stream(k));
+                    }
+                    self.state.session = state;
+                    self.on_chat_state_updated(was_busy, cx);
+                } else {
+                    let entry = self.state.thread_caches.entry(thread).or_default();
+                    if !state.busy {
+                        entry.live_main.clear();
+                        entry.live_streams.retain(|(k, _)| k != "main");
+                    }
+                    if state.quick_busy == 0 {
+                        entry.live_quick.clear();
+                        entry.live_streams.retain(|(k, _)| !is_quick_stream(k));
+                    }
+                    entry.session = state;
+                }
             }
             StreamEvent::SessionEvent(v) => {
                 self.on_session_event(&v, cx);
@@ -1742,6 +1802,29 @@ impl SeimeiApp {
             });
         }
         self.refresh_open_detail_incremental(cx);
+        self.refresh_active_thread(cx);
+    }
+
+    fn push_active_live_delta(&mut self, text: String, lane: Option<String>, stream: String, re: Option<u64>) {
+        let is_traj_delta = lane.as_deref() == Some("t");
+        let key = if stream.is_empty() { "main".to_string() } else { stream };
+        if is_quick_stream(&key) {
+            self.state.live_quick.push_str(&text);
+        } else {
+            self.state.live_main.push_str(&text);
+        }
+        if let Some((_, entry)) = self.state.live_streams.iter_mut().find(|(k, _)| k == &key) {
+            entry.text.push_str(&text);
+            if lane.is_some() {
+                entry.lane = lane;
+            }
+            if re.is_some() {
+                entry.re = re;
+            }
+        } else {
+            self.state.live_streams.push((key, LiveStream { text, lane, re }));
+        }
+        self.on_chat_delta_received(is_traj_delta);
     }
 
     fn clear_matching_live_stream(&mut self, rec: &EventRecord) {
@@ -1770,12 +1853,15 @@ impl SeimeiApp {
             return match &detail.kind {
                 DetailKind::Worker(id) => format!("worker:{id}"),
                 DetailKind::Session(pid) => format!("session:{pid}"),
-                DetailKind::Thread(id) => format!("thread:{id}"),
-                DetailKind::DraftThread { .. } => "threads".into(),
             };
         }
         if let Some(id) = &self.state.open_swarm_id {
             return format!("swarm:{id}");
+        }
+        if self.state.tab == Tab::Chat
+            && let Some(id) = &self.state.active_thread
+        {
+            return format!("thread:{id}");
         }
         self.state.tab.slug().to_string()
     }
@@ -2043,10 +2129,10 @@ impl SeimeiApp {
                     Ok(_) => {
                         app.state.threads.retain(|t| t.id != id);
                         app.state.threads_all.retain(|t| t.id != id);
+                        app.state.thread_caches.remove(&id);
                         app.state.sheet = None;
-                        if matches!(app.state.detail.as_ref().map(|d| &d.kind), Some(DetailKind::Thread(d)) if d == &id)
-                        {
-                            app.close_detail(cx);
+                        if app.state.active_thread.as_deref() == Some(id.as_str()) {
+                            app.select_thread(None, false, None, cx);
                         }
                         app.show_snack("Deleted thread".into(), None, cx);
                         cx.notify();
@@ -2125,9 +2211,6 @@ impl SeimeiApp {
             return;
         }
         if self.handle_chat_slash_key(ev, window, cx) {
-            return;
-        }
-        if self.handle_detail_slash_key(ev, window, cx) {
             return;
         }
         let vw: f32 = window.viewport_size().width.into();
@@ -2339,19 +2422,18 @@ impl Render for SeimeiApp {
         root = root.child(self.scroll_pump_view.clone()).child(shell);
 
         // Floating right-click context menus mounted at root so window cursor coordinates align regardless of sidebar/header offsets.
-        if let Some(detail) = &self.state.detail {
+        if let Some(menu) = &self.state.agent_row_menu {
+            root = root.child(views::threads::render_row_context_menu(self, menu, viewport, cx));
+        } else if let Some(detail) = &self.state.detail {
             if let Some(menu) = &detail.detail_context_menu {
                 root = root.child(views::agents::render_detail_context_menu(self, menu, viewport, cx));
             }
-        } else if self.state.tab == Tab::Chat && self.state.lane != ChatLane::Tasks {
-            if let Some(menu) = &self.state.chat_context_menu {
-                let is_traj = self.state.lane == ChatLane::Trajectory;
-                root = root.child(views::chat::render_message_context_menu(menu, is_traj, viewport, &theme, cx));
-            }
-        } else if matches!(self.state.tab, Tab::Agents | Tab::Threads)
-            && let Some(menu) = &self.state.agent_row_menu
+        } else if self.state.tab == Tab::Chat
+            && self.state.lane != ChatLane::Tasks
+            && let Some(menu) = &self.state.chat_context_menu
         {
-            root = root.child(views::threads::render_row_context_menu(self, menu, viewport, cx));
+            let is_traj = self.state.lane == ChatLane::Trajectory;
+            root = root.child(views::chat::render_message_context_menu(menu, is_traj, viewport, &theme, cx));
         }
 
         // Stackable overlay z-order (`drawer -> sheet -> artifact -> lightbox -> table/chart -> confirm`).
@@ -2444,7 +2526,7 @@ impl Render for SeimeiApp {
                     if let Some(undo) = snack_snap.as_ref().and_then(|s| s.undo_task.clone()) {
                         app.tick_task_with_undo(undo.0, undo.1, false, cx);
                     } else if snack_snap.as_ref().and_then(|s| s.action_label.as_deref()) == Some("Show") {
-                        app.show_home_chat(cx);
+                        app.select_thread(None, false, None, cx);
                     } else {
                         cx.notify();
                     }
@@ -2673,10 +2755,10 @@ mod tests {
             win.draw();
         }
 
-        // 3. Detail view (#spage): unfocused + focused composer + slash + Enter.
+        // 3. Detail view (#spage): unfocused + focused composer.
         win.update(|app, window, cx| {
             app.state.detail =
-                Some(DetailPageState::new(DetailKind::Thread("t1".into()), false, serde_json::json!({ "name": "T" })));
+                Some(DetailPageState::new(DetailKind::Worker("w1".into()), false, serde_json::json!({ "name": "W" })));
             let fh = app.detail_composer_input.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
             cx.notify();
@@ -2891,8 +2973,8 @@ mod tests {
             win.draw();
         }
 
-        // Simulate Detail view (Worker + Thread + Session) with busy + stop_pending + copy/paste.
-        for kind in [DetailKind::Worker("w1".into()), DetailKind::Thread("t1".into()), DetailKind::Session(1234)] {
+        // Simulate Detail view (Worker + Session) with busy + stop_pending + copy/paste.
+        for kind in [DetailKind::Worker("w1".into()), DetailKind::Session(1234)] {
             win.update(|app, window, cx| {
                 let mut d = DetailPageState::new(
                     kind,
@@ -2958,7 +3040,6 @@ mod tests {
                 x: 200.0,
                 y: 200.0,
                 can_reply: true,
-                can_quote_side: false,
             });
             window.focus(&app.root_focus, cx);
             cx.notify();

@@ -340,6 +340,11 @@ impl SeimeiClient {
         serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
     }
 
+    pub async fn patch_value(&self, path: &str, body: Value) -> Result<Value, ApiError> {
+        let bytes = self.request_bytes(Method::PATCH, path, Some(body)).await?;
+        serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
+    }
+
     pub async fn delete_value(&self, path: &str) -> Result<Value, ApiError> {
         let bytes = self.request_bytes(Method::DELETE, path, None).await?;
         serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
@@ -590,8 +595,13 @@ impl SeimeiClient {
         self.get_value("api/threads").await
     }
 
-    pub async fn thread_start(&self, body: Value) -> Result<Value, ApiError> {
+    pub async fn thread_create(&self, body: Value) -> Result<Value, ApiError> {
         self.post_value("api/threads", body).await
+    }
+
+    pub async fn thread_update(&self, id: &str, body: Value) -> Result<Value, ApiError> {
+        let enc = encode_path_segment(id);
+        self.patch_value(&format!("api/threads/{enc}"), body).await
     }
 
     pub async fn thread_history(&self, id: &str, before: Option<u64>, after: Option<u64>) -> Result<Value, ApiError> {
@@ -608,14 +618,9 @@ impl SeimeiClient {
         self.post_value(&format!("api/threads/{enc}/stop"), json!({})).await
     }
 
-    pub async fn thread_summary(&self, id: &str) -> Result<Value, ApiError> {
+    pub async fn thread_rollover(&self, id: &str) -> Result<Value, ApiError> {
         let enc = encode_path_segment(id);
-        self.post_value(&format!("api/threads/{enc}/summary"), json!({})).await
-    }
-
-    pub async fn thread_post(&self, id: &str, text: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/threads/{enc}/post"), json!({ "text": text })).await
+        self.post_value(&format!("api/threads/{enc}/new"), json!({})).await
     }
 
     pub async fn thread_seen(&self, id: &str, last: u64) -> Result<Value, ApiError> {
@@ -656,11 +661,6 @@ impl SeimeiClient {
     pub async fn thread_archive(&self, id: &str, archived: bool) -> Result<Value, ApiError> {
         let enc = encode_path_segment(id);
         self.post_value(&format!("api/threads/{enc}/archive"), json!({ "archived": archived })).await
-    }
-
-    pub async fn thread_shikigami(&self, id: &str, body: Value) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/threads/{enc}/shikigami"), body).await
     }
 
     pub async fn search(&self, q: &str, before: Option<f64>) -> Result<SearchResponse, ApiError> {

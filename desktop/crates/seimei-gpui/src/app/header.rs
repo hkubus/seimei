@@ -39,11 +39,9 @@ pub fn compute_scrolled(tab: Tab, lane: ChatLane, chat_near_bottom: bool, page_s
     if tab == Tab::Chat && lane != ChatLane::Tasks { !chat_near_bottom } else { page_scroll_top_px > 1.0 }
 }
 
-/// Counts unsettled approval cards in main Chat (`web/app.js:216` `waitingApprovals().length`).
-pub fn waiting_chat_approvals_count(state: &UiState) -> u32 {
+fn count_open_approvals(events: &[seimei_client::models::EventRecord], state: &UiState) -> u32 {
     let now = seimei_client::format::now_secs();
-    state
-        .events
+    events
         .iter()
         .filter(|ev| {
             if ev.kind != "approval" || ev.is_trajectory() {
@@ -65,13 +63,24 @@ pub fn waiting_chat_approvals_count(state: &UiState) -> u32 {
         .count() as u32
 }
 
-/// Counts Chat news (`unread + waitingApprovals`) when Chat is out of view (`web/app.js:216`).
-pub fn seimei_news_count(state: &UiState) -> u32 {
-    let chat_in_view = state.tab == Tab::Chat && !state.has_open_page();
-    if chat_in_view { 0 } else { state.unread.saturating_add(waiting_chat_approvals_count(state)) }
+/// Counts unsettled approval cards in the currently active chat view (Main or active project thread).
+pub fn waiting_chat_approvals_count(state: &UiState) -> u32 {
+    count_open_approvals(&state.events, state)
 }
 
-/// Counts asking agents across workers and sessions ONLY (excluding side threads, matching `web/agents.js:158-167`).
+/// Counts unsettled approval cards belonging specifically to Main chat.
+pub fn main_pending_cards_count(state: &UiState) -> u32 {
+    let events = if state.active_thread.is_some() { &state.main_cache.events } else { &state.events };
+    count_open_approvals(events, state)
+}
+
+/// Counts Main chat news (`unread + waitingApprovals`) when Main chat is out of view.
+pub fn seimei_news_count(state: &UiState) -> u32 {
+    let main_in_view = state.tab == Tab::Chat && state.active_thread.is_none() && !state.has_open_page();
+    if main_in_view { 0 } else { state.unread.saturating_add(main_pending_cards_count(state)) }
+}
+
+/// Counts asking agents across workers and sessions ONLY (excluding threads).
 pub fn asking_agents_count_strict(state: &UiState) -> u32 {
     let w = state.workers.iter().filter(|w| !w.archived && w.state == "asking").count();
     let s =
@@ -79,12 +88,32 @@ pub fn asking_agents_count_strict(state: &UiState) -> u32 {
     (w + s) as u32
 }
 
-/// Computes the `#drawer-badge` count and amber attention flag matching `web/app.js:238-245`.
+/// Computes the `#drawer-badge` count and amber attention flag matching `web/app.js`.
 pub fn drawer_news_badge(state: &UiState) -> (u32, bool) {
     let asks = asking_agents_count_strict(state);
-    let thread_unread: u32 = state.threads.iter().filter(|t| !t.archived).map(|t| t.unread).sum();
-    let chat_news = if state.tab != Tab::Chat { seimei_news_count(state) } else { 0 };
-    (asks.saturating_add(thread_unread).saturating_add(chat_news), asks > 0)
+    let viewing_thread = if state.tab == Tab::Chat && !state.has_open_page() {
+        state.active_thread.as_deref()
+    } else {
+        None
+    };
+    let thread_unread: u32 = state
+        .threads
+        .iter()
+        .filter(|t| !t.archived && Some(t.id.as_str()) != viewing_thread)
+        .map(|t| t.unread)
+        .sum();
+    let thread_cards: u32 = state
+        .threads
+        .iter()
+        .filter(|t| !t.archived && Some(t.id.as_str()) != viewing_thread)
+        .map(|t| t.pending_cards)
+        .sum();
+    let main_cards = main_pending_cards_count(state);
+    let main_away = state.tab != Tab::Chat || state.active_thread.is_some();
+    let chat_news = if main_away { state.unread.saturating_add(main_cards) } else { 0 };
+    let total = asks.saturating_add(thread_cards).saturating_add(thread_unread).saturating_add(chat_news);
+    let attn = asks > 0 || thread_cards > 0 || (main_away && main_cards > 0);
+    (total, attn)
 }
 
 /// Renders the Chat news badge positioned on `#spage` Back button (`left: 28px; top: 6px`) when Chat has news (`P1-C06`).
@@ -109,7 +138,7 @@ pub fn resolve_header_status(state: &UiState) -> HeaderStatus {
     if state.tab == Tab::Chat {
         if !state.online {
             if state.away_since_ms.is_some() { HeaderStatus::Hidden } else { HeaderStatus::Connecting }
-        } else if !state.session.connected {
+        } else if state.active_thread.is_none() && !state.session.connected {
             HeaderStatus::SessionStarting
         } else {
             HeaderStatus::Hidden
@@ -132,7 +161,12 @@ pub fn render_header_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mu
     let t = &app.theme;
     let lifted = app.state.scrolled;
     let bg = if lifted { t.container } else { t.surface };
-    let title = app.state.tab.title(&app.state.brand);
+    let cur_thread = if app.state.tab == Tab::Chat { app.state.active_thread_info() } else { None };
+    let title = cur_thread.map(|th| th.name.clone()).unwrap_or_else(|| app.state.tab.title(&app.state.brand));
+    let proj_tag = cur_thread
+        .and_then(|th| th.project.as_deref())
+        .filter(|p| !p.is_empty() && *p != title.as_str())
+        .map(String::from);
     let status = resolve_header_status(&app.state);
     let reduced = is_reduced_motion();
     let on_call = app.state.voice_call.as_ref().is_some_and(|v| v.active);
@@ -176,10 +210,22 @@ pub fn render_header_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mu
         M3Type::TITLE_LG.apply(div().text_color(t.text).truncate()).child(title)
     };
 
-    let mut titles = if compact_landscape {
-        div().flex_1().min_w_0().pl(px(4.0)).flex().flex_row().items_baseline().gap(px(12.0)).child(title_el)
+    let title_row = if let Some(proj) = proj_tag {
+        div()
+            .flex()
+            .items_baseline()
+            .gap(px(8.0))
+            .min_w_0()
+            .child(title_el)
+            .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3).truncate()).child(proj))
     } else {
-        div().flex_1().min_w_0().pl(px(4.0)).flex().flex_col().child(title_el)
+        div().min_w_0().child(title_el)
+    };
+
+    let mut titles = if compact_landscape {
+        div().flex_1().min_w_0().pl(px(4.0)).flex().flex_row().items_baseline().gap(px(12.0)).child(title_row)
+    } else {
+        div().flex_1().min_w_0().pl(px(4.0)).flex().flex_col().child(title_row)
     };
 
     match status {
@@ -197,7 +243,7 @@ pub fn render_header_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mu
 
     inner = inner.child(titles);
 
-    if app.state.tab == Tab::Chat && app.state.voice_enabled && !on_call {
+    if app.state.tab == Tab::Chat && app.state.active_thread.is_none() && app.state.voice_enabled && !on_call {
         inner = inner.child(icon_btn_titled("hdr-voice", Icon::Voice, 22.0, t.text, "Voice call", t).on_click(
             cx.listener(|app, _, _, cx| {
                 if app.state.lane == ChatLane::Tasks {
@@ -208,11 +254,21 @@ pub fn render_header_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mu
         ));
     }
 
+    if app.state.tab == Tab::Chat
+        && let Some(tid) = app.state.active_thread.clone()
+    {
+        inner = inner.child(icon_btn_titled("hdr-thread-settings", Icon::Settings, 22.0, t.text, "Thread settings", t).on_click(
+            cx.listener(move |app, _, _, cx| {
+                app.open_thread_settings_sheet(tid.clone(), cx);
+            }),
+        ));
+    }
+
     if matches!(app.state.tab, Tab::Chat | Tab::Threads) {
         inner =
-            inner.child(icon_btn_titled("hdr-new-thread", Icon::Compose, 22.0, t.text, "New side thread", t).on_click(
+            inner.child(icon_btn_titled("hdr-new-thread", Icon::Plus, 22.0, t.text, "New project thread", t).on_click(
                 cx.listener(|app, _, _, cx| {
-                    app.open_draft_thread(None, cx);
+                    app.open_create_thread_sheet(cx);
                 }),
             ));
     }
@@ -345,21 +401,26 @@ mod tests {
         // Only a1 is unsettled -> seimei_news_count = 2 unread + 1 waiting approval = 3.
         assert_eq!(seimei_news_count(&s), 3);
 
-        // A side thread with a card must NOT turn asking_agents_count amber.
+        // A thread with unread only (no pending_cards) keeps the badge neutral when Main has pending cards on another tab.
         s.threads.push(ThreadInfo {
             id: "t1".into(),
-            name: "Side".into(),
+            name: "Project".into(),
             unread: 4,
             card: Some("ask".into()),
             ..Default::default()
         });
         assert_eq!(asking_agents_count_strict(&s), 0);
-        assert_eq!(drawer_news_badge(&s), (7, false));
+        // Main has 1 unsettled approval while tab == Agents, so attn is true.
+        assert_eq!(drawer_news_badge(&s), (7, true));
+
+        // Settling Main's approval leaves only thread unread -> neutral badge.
+        s.approval_outcomes.insert("a1".into(), json!({"decision": "allow"}));
+        assert_eq!(drawer_news_badge(&s), (6, false));
 
         // An asking worker turns the menu badge amber.
         s.workers.push(WorkerInfo { id: "w1".into(), name: "W".into(), state: "asking".into(), ..Default::default() });
         assert_eq!(asking_agents_count_strict(&s), 1);
-        assert_eq!(drawer_news_badge(&s), (8, true));
+        assert_eq!(drawer_news_badge(&s), (7, true));
 
         // A waiting user session also counts toward asking_agents_count_strict.
         s.sessions.push(UserSessionInfo { pid: 42, name: "S".into(), state: "waiting".into(), ..Default::default() });
@@ -369,7 +430,7 @@ mod tests {
         s.tab = Tab::Chat;
         assert_eq!(seimei_news_count(&s), 0);
         s.open_swarm_id = Some("sw1".into());
-        assert_eq!(seimei_news_count(&s), 3);
+        assert_eq!(seimei_news_count(&s), 2);
     }
 
     #[test]

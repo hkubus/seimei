@@ -10,15 +10,14 @@ use gpui::{
 use seimei_client::format::{now_ms, now_secs, phase_ms, reset_clock_local, shape_of, short_elapsed, when_local};
 
 use crate::app::SeimeiApp;
-use crate::app::header::seimei_news_count;
+use crate::app::header::{main_pending_cards_count, seimei_news_count};
 use crate::assets::{Icon, icon};
-use crate::components::widgets::{count_badge, focus_ring_style, is_emergency_stop_key};
+use crate::components::widgets::{count_badge, focus_ring_style, icon_btn_titled, is_emergency_stop_key};
 use crate::motion::{drawer_enter_animation, effects_fast, is_reduced_motion, scrim_fade_animation};
 use crate::shapes::{circular_ring_animated, shaped_badge};
-use crate::state::{ChatLane, DetailKind, Tab, UiState};
+use crate::state::{ChatLane, DetailKind, RowContextMenu, RowMenuKind, Tab, UiState};
 use crate::theme::{AlphaExt, M3Shape, M3Type, SeimeiTheme, state_layer_hover, state_layer_press, tabular_font};
 
-const RECENT_THREADS: usize = 3;
 const RECENT_AGENTS: usize = 4;
 const RECENT_WATCHES: usize = 3;
 const WATCH_REFRESH_THROTTLE_MS: u64 = 3000;
@@ -246,15 +245,23 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         &drawer_handle,
     );
 
-    // Brand / Chat item.
-    let chat_on = tab == Tab::Chat && !has_open_page;
-    let chat_news = seimei_news_count(&app.state);
+    // Brand / Main Chat item.
+    let chat_on = tab == Tab::Chat && app.state.active_thread.is_none() && !has_open_page;
+    let main_cards = main_pending_cards_count(&app.state);
+    let main_badge = if main_cards > 0 { main_cards } else { seimei_news_count(&app.state) };
     let mut seimei_btn = drawer_item("nav-chat", chat_on, t)
         .child(icon(Icon::Mark, 22.0, if chat_on { t.on_primary_container } else { t.text_2 }))
         .child(div().flex_1().truncate().child(app.state.brand.clone()))
-        .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Chat, cx)));
-    if chat_news > 0 {
-        seimei_btn = seimei_btn.child(count_badge(chat_news, false, t));
+        .on_click(cx.listener(|app, _, _, cx| {
+            if app.state.tab == Tab::Chat && app.state.active_thread.is_none() && !app.state.has_open_page() {
+                app.state.drawer_open = false;
+                scroll_active_tab_to_rest(app, cx);
+            } else {
+                app.select_thread(None, false, None, cx);
+            }
+        }));
+    if main_badge > 0 && !chat_on {
+        seimei_btn = seimei_btn.child(count_badge(main_badge, main_cards > 0, t));
     }
     list = list.child(seimei_btn);
 
@@ -267,24 +274,81 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
             .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Search, cx))),
     );
 
-    // Side threads section (uniform neutral Icon::Thread + primary count_badge matching web/drawer.js:146-158).
-    list = list.child(divider(t)).child(
-        section_head("nav-threads", "Side threads", tab == Tab::Threads && !has_open_page, t).on_click(cx.listener(
-            |app, _, _, cx| {
-                app.state.threads_show_archived = false;
-                handle_nav_tab_click(app, Tab::Threads, cx);
-            },
-        )),
-    );
-    for th in app.state.threads.iter().filter(|x| !x.archived).take(RECENT_THREADS) {
+    // Full scrollable Threads list with inline "+" button.
+    let threads_head_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            div().flex_1().min_w_0().child(
+                section_head("nav-threads", "Threads", tab == Tab::Threads && !has_open_page, t).on_click(
+                    cx.listener(|app, _, _, cx| {
+                        app.state.threads_show_archived = false;
+                        handle_nav_tab_click(app, Tab::Threads, cx);
+                    }),
+                ),
+            ),
+        )
+        .child(
+            icon_btn_titled("nav-new-thread", Icon::Plus, 18.0, t.text_3, "New project thread", t)
+                .size(px(36.0))
+                .on_click(cx.listener(|app, _, _, cx| app.open_create_thread_sheet(cx))),
+        );
+    list = list.child(divider(t)).child(threads_head_row);
+    let mut open_threads: Vec<&seimei_client::models::ThreadInfo> =
+        app.state.threads.iter().filter(|x| !x.archived).collect();
+    open_threads.sort_by(|a, b| {
+        b.pinned.cmp(&a.pinned).then_with(|| {
+            let ta = if a.updated > 0.0 { a.updated } else { a.created };
+            let tb = if b.updated > 0.0 { b.updated } else { b.created };
+            tb.total_cmp(&ta)
+        })
+    });
+    for th in open_threads {
         let tid = th.id.clone();
-        let active = matches!(open, Some(DetailKind::Thread(id)) if id == &th.id);
+        let active = tab == Tab::Chat && app.state.active_thread.as_deref() == Some(th.id.as_str()) && !has_open_page;
+        let is_working = th.busy || matches!(th.state.as_str(), "running" | "starting");
+        let has_cards = th.pending_cards > 0;
         let ic_col = if active { t.on_primary_container } else { t.text_3 };
+        let lbl_col = if active {
+            t.on_primary_container
+        } else if has_cards {
+            t.warn
+        } else {
+            t.text_2
+        };
+        let ctx_id = th.id.clone();
+        let ctx_title = th.name.clone();
+        let ctx_pinned = th.pinned;
         let mut row = drawer_item(ElementId::Name(SharedString::from(format!("nav-thread-{}", th.id))), active, t)
-            .child(icon(Icon::Thread, 22.0, ic_col))
-            .child(div().flex_1().min_w_0().truncate().child(th.name.clone()))
-            .on_click(cx.listener(move |app, _, _, cx| app.open_thread_detail(tid.clone(), cx)));
-        if th.unread > 0 {
+            .child(icon(Icon::Thread, 20.0, ic_col))
+            .child(div().flex_1().min_w_0().text_color(lbl_col).truncate().child(th.name.clone()))
+            .on_click(cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    app.state.agent_row_menu = Some(RowContextMenu {
+                        kind: RowMenuKind::Thread(ctx_id.clone()),
+                        title: ctx_title.clone(),
+                        archived: false,
+                        pinned: ctx_pinned,
+                        x: ev.position.x.into(),
+                        y: ev.position.y.into(),
+                    });
+                    cx.notify();
+                }),
+            );
+        if th.pinned {
+            row = row.child(icon(Icon::Pin, 13.0, t.text_3));
+        }
+        if is_working && !has_cards {
+            row = row.child(div().flex_none().size(px(7.0)).rounded_full().bg(t.primary));
+        }
+        if has_cards {
+            row = row.child(count_badge(th.pending_cards, true, t));
+        } else if th.unread > 0 && !active {
             row = row.child(count_badge(th.unread, false, t));
         }
         list = list.child(row);
@@ -293,7 +357,12 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         list = list.child(
             drawer_item("nav-threads-arch", false, t)
                 .child(icon(Icon::Archive, 22.0, t.text_3))
-                .child(div().flex_1().text_color(t.text_3).child("Archived"))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(t.text_3)
+                        .child(format!("Archived ({})", app.state.threads_archived_count)),
+                )
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.state.threads_show_archived = true;
                     app.navigate_tab(Tab::Threads, cx);

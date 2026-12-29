@@ -436,13 +436,13 @@ impl SeimeiApp {
     }
 
     pub(crate) fn desired_composer_placeholder(&self) -> String {
-        let brand = &self.state.brand;
+        let who = self.state.active_thread_info().map(|t| t.name.as_str()).unwrap_or(&self.state.brand);
         if self.state.lane == ChatLane::Trajectory {
-            format!("Message {brand} (switches to Chat)")
+            format!("Message {who} (switches to Chat)")
         } else if self.state.session.busy && self.open_approval_count() == 0 {
             "Send alongside or follow up\u{2026}".into()
         } else {
-            format!("Message {brand}")
+            format!("Message {who}")
         }
     }
 
@@ -567,17 +567,24 @@ impl SeimeiApp {
         cx.notify();
     }
 
-    /// 300ms debounced persistence of the Chat composer draft into `data_dir/chat-draft.txt` (`P1-E09`).
+    fn chat_draft_path(&self) -> PathBuf {
+        match &self.state.active_thread {
+            Some(tid) => self.data_dir.join(format!("thread-draft-{tid}.txt")),
+            None => self.data_dir.join("chat-draft.txt"),
+        }
+    }
+
+    /// 300ms debounced persistence of the Chat composer draft (`P1-E09`).
     pub(crate) fn schedule_save_chat_draft(&mut self, cx: &mut Context<Self>) {
         let save_gen = DRAFT_SAVE_GEN.fetch_add(1, Ordering::Relaxed) + 1;
         let data_dir = self.data_dir.clone();
+        let path = self.chat_draft_path();
         let text = self.composer_input.read(cx).value().to_string();
         cx.spawn(async move |weak, cx| {
             cx.background_executor().timer(Duration::from_millis(300)).await;
             if DRAFT_SAVE_GEN.load(Ordering::Relaxed) != save_gen {
                 return;
             }
-            let path = data_dir.join("chat-draft.txt");
             if text.is_empty() {
                 let _ = std::fs::remove_file(&path);
             } else {
@@ -591,25 +598,31 @@ impl SeimeiApp {
         .detach();
     }
 
+    pub(crate) fn flush_chat_draft_now(&mut self, cx: &Context<Self>) {
+        DRAFT_SAVE_GEN.fetch_add(1, Ordering::Relaxed);
+        let path = self.chat_draft_path();
+        let text = self.composer_input.read(cx).value().to_string();
+        if text.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            let _ = std::fs::create_dir_all(&self.data_dir);
+            let _ = std::fs::write(&path, text.as_bytes());
+        }
+    }
+
     fn clear_persisted_chat_draft(&mut self) {
         DRAFT_SAVE_GEN.fetch_add(1, Ordering::Relaxed);
-        let path = self.data_dir.join("chat-draft.txt");
+        let path = self.chat_draft_path();
         let _ = std::fs::remove_file(&path);
         self.state.chat_draft_saved_at = Some(Instant::now());
     }
 
-    /// Restores any previously persisted unsent Chat draft into `composer_input` (`P1-E09`).
+    /// Restores any previously persisted unsent draft into `composer_input` (`P1-E09`).
     pub(crate) fn restore_chat_draft(&mut self, cx: &mut Context<Self>) {
-        if !self.composer_input.read(cx).value().is_empty() {
-            return;
-        }
-        let path = self.data_dir.join("chat-draft.txt");
-        if let Ok(saved) = std::fs::read_to_string(&path)
-            && !saved.is_empty()
-        {
-            self.composer_input.update(cx, |i, cx| i.set_value(saved, cx));
-            self.state.chat_draft_saved_at = Some(Instant::now());
-        }
+        let path = self.chat_draft_path();
+        let saved = std::fs::read_to_string(&path).unwrap_or_default();
+        self.composer_input.update(cx, |i, cx| i.set_value(saved, cx));
+        self.state.chat_draft_saved_at = Some(Instant::now());
     }
 
     /// Opens a worker detail page and optionally focuses `#spage` `detail_composer_input` (`P1-E07`).
@@ -871,40 +884,77 @@ impl SeimeiApp {
             mode: payload.mode,
         };
 
+        let target_thread = self.state.active_thread.clone();
         self.state.chat_pinned = true;
         self.state.chat_missed = 0;
         self.scroll_chat_to_bottom_soon(cx);
         let cid_done = cid.clone();
-        let rx = self.runtime.dispatch(async move { c.send(&req).await.map_err(|e| e.to_string()) });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(val) => {
-                app.state.pending_messages.retain(|p| p.cid != cid_done);
-                if let Ok(mut map) = PENDING_PAYLOADS.get_or_init(Default::default).lock() {
-                    map.remove(&cid_done);
-                }
-                for key in ["event", "reply"] {
-                    if let Some(ev_val) = val.get(key)
-                        && let Some(rec) = EventRecord::from_value(ev_val.clone())
-                        && (rec.id == 0 || !app.state.events.iter().any(|e| e.id == rec.id))
-                    {
-                        if rec.id > app.state.last_id {
-                            app.state.last_id = rec.id;
+        let target_req = target_thread.clone();
+        let rx = self.runtime.dispatch(async move {
+            if let Some(tid) = target_req {
+                let body = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+                c.thread_send(&tid, body).await.map_err(|e| e.to_string())
+            } else {
+                c.send(&req).await.map_err(|e| e.to_string())
+            }
+        });
+        self.spawn_bg(rx, cx, move |app, res, cx| {
+            let on_target = app.state.active_thread == target_thread;
+            match res {
+                Ok(val) => {
+                    if on_target {
+                        app.state.pending_messages.retain(|p| p.cid != cid_done);
+                    } else if let Some(tid) = &target_thread {
+                        if let Some(cache) = app.state.thread_caches.get_mut(tid) {
+                            cache.pending_messages.retain(|p| p.cid != cid_done);
                         }
-                        let imgs = collect_event_images(std::slice::from_ref(&rec));
-                        app.state.events.push(rec);
-                        app.state.events_rev = app.state.events_rev.wrapping_add(1);
-                        if !imgs.is_empty() {
-                            app.prefetch_media(imgs, cx);
+                    } else {
+                        app.state.main_cache.pending_messages.retain(|p| p.cid != cid_done);
+                    }
+                    if let Ok(mut map) = PENDING_PAYLOADS.get_or_init(Default::default).lock() {
+                        map.remove(&cid_done);
+                    }
+                    if on_target {
+                        for key in ["event", "reply"] {
+                            if let Some(ev_val) = val.get(key)
+                                && let Some(rec) = EventRecord::from_value(ev_val.clone())
+                                && (rec.id == 0 || !app.state.events.iter().any(|e| e.id == rec.id))
+                            {
+                                if rec.id > app.state.last_id {
+                                    app.state.last_id = rec.id;
+                                }
+                                let imgs = collect_event_images(std::slice::from_ref(&rec));
+                                app.state.events.push(rec);
+                                app.state.events_rev = app.state.events_rev.wrapping_add(1);
+                                if !imgs.is_empty() {
+                                    app.prefetch_media(imgs, cx);
+                                }
+                            }
                         }
                     }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-            Err(e) => {
-                if let Some(pm) = app.state.pending_messages.iter_mut().find(|p| p.cid == cid_done) {
-                    pm.failed = Some(e);
+                Err(e) => {
+                    if on_target {
+                        if let Some(pm) = app.state.pending_messages.iter_mut().find(|p| p.cid == cid_done) {
+                            pm.failed = Some(e);
+                        }
+                    } else if let Some(tid) = &target_thread {
+                        if let Some(pm) = app
+                            .state
+                            .thread_caches
+                            .get_mut(tid)
+                            .and_then(|c| c.pending_messages.iter_mut().find(|p| p.cid == cid_done))
+                        {
+                            pm.failed = Some(e);
+                        }
+                    } else if let Some(pm) =
+                        app.state.main_cache.pending_messages.iter_mut().find(|p| p.cid == cid_done)
+                    {
+                        pm.failed = Some(e);
+                    }
+                    cx.notify();
                 }
-                cx.notify();
             }
         });
         cx.notify();
@@ -979,7 +1029,14 @@ impl SeimeiApp {
         })
         .detach();
 
-        let rx = self.runtime.dispatch(async move { c.interrupt().await.map_err(|e| e.to_string()) });
+        let target_thread = self.state.active_thread.clone();
+        let rx = self.runtime.dispatch(async move {
+            if let Some(tid) = target_thread {
+                c.thread_stop(&tid).await.map_err(|e| e.to_string())
+            } else {
+                c.interrupt().await.map_err(|e| e.to_string())
+            }
+        });
         self.spawn_bg(rx, cx, move |app, res, cx| {
             if let Err(e) = res {
                 app.state.stop_pending = false;
@@ -1217,21 +1274,37 @@ impl SeimeiApp {
         let old_off = scroll.offset();
         let old_y: f32 = old_off.y.into();
 
+        let target_thread = self.state.active_thread.clone();
+        let target_req = target_thread.clone();
         self.state.chat_loading_earlier = true;
         cx.notify();
 
-        let rx = self.runtime.dispatch(async move { c.history(Some(before), 200).await.map_err(|e| e.to_string()) });
+        let rx = self.runtime.dispatch(async move {
+            if let Some(tid) = target_req {
+                let v = c.thread_history(&tid, Some(before), None).await.map_err(|e| e.to_string())?;
+                let events: Vec<EventRecord> = v["events"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
+                    .unwrap_or_default();
+                Ok(events)
+            } else {
+                c.history(Some(before), 200).await.map(|h| h.events).map_err(|e| e.to_string())
+            }
+        });
         self.spawn_bg(rx, cx, move |app, res, cx| {
+            if app.state.active_thread != target_thread {
+                return;
+            }
             app.state.chat_loading_earlier = false;
             match res {
-                Ok(hist) => {
-                    let fetched_len = hist.events.len();
-                    app.record_approval_outcomes(&hist.events);
-                    let imgs = collect_event_images(&hist.events);
+                Ok(fetched) => {
+                    let fetched_len = fetched.len();
+                    app.record_approval_outcomes(&fetched);
+                    let imgs = collect_event_images(&fetched);
                     let existing_ids: HashSet<u64> =
                         app.state.events.iter().filter(|e| e.id > 0).map(|e| e.id).collect();
                     let mut older: Vec<EventRecord> =
-                        hist.events.into_iter().filter(|e| e.id == 0 || !existing_ids.contains(&e.id)).collect();
+                        fetched.into_iter().filter(|e| e.id == 0 || !existing_ids.contains(&e.id)).collect();
                     let new_first = older.iter().filter(|e| e.id > 0).map(|e| e.id).min().unwrap_or(1);
                     if older.is_empty() || fetched_len < 200 || new_first <= 1 {
                         app.state.chat_has_more = false;
@@ -1240,7 +1313,9 @@ impl SeimeiApp {
                         older.append(&mut app.state.events);
                         app.state.events = older;
                         app.state.events_rev = app.state.events_rev.wrapping_add(1);
-                        app.runtime.schedule_chat_cache(app.data_dir.clone(), Arc::from(app.state.events.as_slice()));
+                        if target_thread.is_none() {
+                            app.runtime.schedule_chat_cache(app.data_dir.clone(), Arc::from(app.state.events.as_slice()));
+                        }
                         if !imgs.is_empty() {
                             app.prefetch_media(imgs, cx);
                         }
@@ -1723,11 +1798,11 @@ impl SeimeiApp {
         let draft = target_inp.read(cx).value().to_string();
         let (chat_id, screen) = if let Some(d) = &self.state.detail {
             match &d.kind {
-                crate::state::DetailKind::Thread(id) => (format!("thread:{id}"), "thread".to_string()),
                 crate::state::DetailKind::Worker(id) => (format!("worker:{id}"), "worker".to_string()),
                 crate::state::DetailKind::Session(pid) => (format!("session:{pid}"), "session".to_string()),
-                crate::state::DetailKind::DraftThread { .. } => ("seimei".to_string(), "thread".to_string()),
             }
+        } else if let Some(tid) = &self.state.active_thread {
+            (tid.clone(), "chat".to_string())
         } else {
             ("seimei".to_string(), "chat".to_string())
         };

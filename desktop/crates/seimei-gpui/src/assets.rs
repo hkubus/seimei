@@ -28,6 +28,9 @@ pub fn load_fonts(cx: &mut App) {
 pub enum Icon {
     Mark,
     Menu,
+    Plus,
+    Pin,
+    Refresh,
     Compose,
     Voice,
     Search,
@@ -88,6 +91,9 @@ impl Icon {
         match self {
             Icon::Mark => "icons/mark.svg",
             Icon::Menu => "icons/menu.svg",
+            Icon::Plus => "icons/plus.svg",
+            Icon::Pin => "icons/pin.svg",
+            Icon::Refresh => "icons/refresh.svg",
             Icon::Compose => "icons/compose.svg",
             Icon::Voice => "icons/voice.svg",
             Icon::Search => "icons/search.svg",
@@ -167,6 +173,9 @@ macro_rules! stroke_svg {
 const ALL_ICON_PATHS: &[&str] = &[
     "icons/mark.svg",
     "icons/menu.svg",
+    "icons/plus.svg",
+    "icons/pin.svg",
+    "icons/refresh.svg",
     "icons/compose.svg",
     "icons/voice.svg",
     "icons/search.svg",
@@ -229,6 +238,12 @@ impl AssetSource for EmbeddedAssets {
         let bytes: Option<Cow<'static, [u8]>> = match path {
             "icons/mark.svg" => Some(Cow::Borrowed(ICON_MARK)),
             "icons/menu.svg" => Some(stroke_svg!(r#"<path d="M4 7h16M4 12h16M4 17h16"/>"#, "2")),
+            "icons/plus.svg" => Some(stroke_svg!(r#"<path d="M12 5v14M5 12h14"/>"#, "2")),
+            "icons/pin.svg" => Some(stroke_svg!(
+                r#"<path d="M15 4.5l4.5 4.5-2.5 2.5-1.5-.5-3.5 3.5.5 2.5-1.5 1.5-3.5-3.5-3.5 3.5-1-1 3.5-3.5L3 11l1.5-1.5 2.5.5 3.5-3.5-.5-1.5z"/>"#,
+                "2"
+            )),
+            "icons/refresh.svg" => Some(stroke_svg!(r#"<path d="M4 12a8 8 0 1 0 2.3-5.6L4 8.5M4 4v4.5h4.5"/>"#, "2")),
             "icons/compose.svg" => Some(stroke_svg!(
                 r#"<path d="M12 4H6.5A2.5 2.5 0 0 0 4 6.5v11A2.5 2.5 0 0 0 6.5 20h11a2.5 2.5 0 0 0 2.5-2.5V12M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.5 14.4 9 15l.6-3.5z"/>"#,
                 "1.8"
