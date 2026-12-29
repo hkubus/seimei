@@ -313,7 +313,7 @@ fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
                         val sel = project.trim().equals(pname, ignoreCase = true)
                         val chipShape = RoundedCornerShape(8.dp)
                         Row(
-                            Modifier.heightIn(min = 32.dp).clip(chipShape)
+                            Modifier.heightIn(min = 48.dp).clip(chipShape)
                                 .background(if (sel) cs.primaryContainer else cs.surfaceContainerHigh)
                                 .then(if (sel) Modifier else Modifier.border(1.dp, cs.outlineVariant, chipShape))
                                 .clickable {

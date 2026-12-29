@@ -26,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,7 +60,7 @@ fun SearchTab(vm: Seimei) {
         delay(WAIT_MS)
         vm.search(q)
     }
-    val days = vm.searchHits.groupBy { dayOf(it.optDouble("t")) }
+    val days = remember(vm.searchHits) { vm.searchHits.groupBy { dayOf(it.optDouble("t")) } }
     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
         item("field") {
             TextField(vm.searchQuery, { vm.searchQuery = it }, Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp), singleLine = true,

@@ -315,7 +315,7 @@ fun ChatTab(vm: Seimei, lane: String) {
                 .background(cs.secondaryContainer)
                 .clickable {
                     scope.launch {
-                        val open = rows.indexOfFirst { (it is Item.Approval && it.outcome == null) || (it is Item.Worker && it.event == "asking" && it.settled == null) }
+                        val open = rows.indexOfLast { (it is Item.Approval && it.outcome == null) || (it is Item.Worker && it.event == "asking" && it.settled == null) }
                         val last = state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
                         if (open >= 0 && rowIndex(open) > last) state.animateScrollToItem(rowIndex(open))
                         else {
@@ -519,7 +519,7 @@ fun PeerMsg(m: Item.Msg, vm: Seimei) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { vm.openWorker(m.fromWorker) },
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp)).clickable { vm.openWorker(m.fromWorker) },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ShapeTile(who, 22.dp, cs.secondaryContainer, false) {
@@ -877,17 +877,18 @@ fun AssistantMsg(m: Item.Msg, vm: Seimei, chat: Boolean = false) {
 private val WHITESPACE_RE = Regex("\\s+")
 private val SENTENCE_SPLIT_RE = Regex("(?<=[.!?])\\s")
 private val CMD_WORD_RE = Regex("[\\s'\"=]+")
+/** A draft that is one slash word, the shape the web page's slash menu opens on. */
+private val SLASH_DRAFT = Regex("^/[^\\s]*$")
 
 /** Reply and Copy: a message of the agent's, held. */
 @Composable
 fun MsgMenu(vm: Seimei, m: Item.Msg, id: Long, done: () -> Unit) {
     val clip = LocalClipboard.current
-    val scope = rememberCoroutineScope()
     val flat = m.text.replace(WHITESPACE_RE, " ").trim()
     Sheet(done, if (flat.length > 90) flat.take(90) + "…" else flat) {
         @Composable
         fun Opt(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, run: () -> Unit) = androidx.compose.foundation.layout.Row(
-            Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(16.dp)).clickable { done(); run() }.padding(horizontal = 8.dp),
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(16.dp)).clickable { run(); done() }.padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(icon, null, Modifier.size(22.dp), tint = LocalExtra.current.text2)
@@ -897,7 +898,8 @@ fun MsgMenu(vm: Seimei, m: Item.Msg, id: Long, done: () -> Unit) {
         Column {
             Opt(Icons.reply, "Reply") { vm.replyIn(ReplyTo(id, m.text, "c")) }
             Opt(Icons.copy, "Copy") {
-                scope.launch { clip.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("message", m.text))) }
+                // The sheet closes on the tap, so the write rides the model's scope, not this composition's.
+                vm.scope.launch { clip.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("message", m.text))) }
                 vm.snack = "Copied"
             }
         }
@@ -939,7 +941,7 @@ fun Blocks(blocks: List<Block>, size: Int, color: Color) {
                         IconButton({
                             scope.launch { clip.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("code", b.text))) }
                             vm?.snack = "Copied code"
-                        }, Modifier.size(40.dp)) {
+                        }, Modifier.size(48.dp)) {
                             Icon(Icons.copy, "Copy code", Modifier.size(16.dp), tint = LocalExtra.current.text3)
                         }
                     }
@@ -1504,12 +1506,38 @@ fun diffText(detail: String): androidx.compose.ui.text.AnnotatedString {
 val PEN = icon("M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4")
 val PLAN = icon("M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01")
 
+/** The current time in epoch seconds, re-read each second while [ticking]; a card's countdown hangs on it. */
+@Composable
+private fun rememberNow(key: Any, ticking: Boolean): Double {
+    var now by remember(key) { mutableStateOf(System.currentTimeMillis() / 1000.0) }
+    LaunchedEffect(key, ticking) {
+        while (ticking) {
+            now = System.currentTimeMillis() / 1000.0
+            delay(1000)
+        }
+    }
+    return now
+}
+
+/** An open card's expiry as the web page words it: "Ns left", "M:SS left", "Hh Mm left", then "Expired". */
+private fun expiryText(expires: Double, now: Double): String {
+    val left = kotlin.math.ceil(expires - now).toLong()
+    if (left <= 0) return "Expired"
+    if (left < 60) return "${left}s left"
+    if (left < 3600) return "${left / 60}:${(left % 60).toString().padStart(2, '0')} left"
+    return "${left / 3600}h ${(left % 3600) / 60}m left"
+}
+
 @Composable
 fun ApprovalCard(a: Item.Approval, vm: Seimei) {
     val cs = MaterialTheme.colorScheme
     var sent by remember(a.aid) { mutableStateOf(false) }
     var noting by remember(a.aid) { mutableStateOf(false) }
     var note by remember(a.aid) { mutableStateOf("") }
+    var expanded by remember(a.aid) { mutableStateOf(false) }
+    // The card's own clock, ticking while it can still expire: the countdown and the terminal state hang on it.
+    val now = rememberNow(a.aid, a.outcome == null && a.expires > 0)
+    val expired = a.outcome == null && a.isExpired(now)
     // seimei's AskUserQuestion: the options are the answers, the note writes one, Skip leaves it
     val question = a.action == "question"
     // A permission card carries the agent's choices; a card of seimei's own tools is Approve/Deny.
@@ -1544,7 +1572,7 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
     }
     val haptic = LocalHapticFeedback.current
     fun answer(approve: Boolean, option: String?, note: String? = null, key: String = option ?: "") {
-        if (sent) return
+        if (sent || expired) return
         sent = true
         tapped = key
         // Confirm once the server took the answer, Reject when it didn't go through; nothing on the tap
@@ -1572,7 +1600,7 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
         }
         if (!brief) CardHead(if (a.action == "plan") PLAN else if (question) Icons.question else Icons.lock, bg, fg,
             if (question) "$who asked a question" else "$who wants to ${a.target}", sub, big = true)
-        val box = Modifier.fillMaxWidth().heightIn(max = if (a.outcome == null) 220.dp else 80.dp)
+        val box = Modifier.fillMaxWidth().heightIn(max = if (a.outcome == null || expanded) 220.dp else 80.dp)
         if (perm && a.action == "plan") {
             Box(box.verticalScroll(rememberScrollState())) { Md(a.detail, 14, if (a.outcome == null) cs.onSurface else LocalExtra.current.text2) }
         } else if (brief) {
@@ -1581,21 +1609,40 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
             val mono = !question
             val isDiff = perm && a.action == "edit"
             val text = if (isDiff) diffText(a.detail) else androidx.compose.ui.text.AnnotatedString(a.detail)
-            Text(
-                text, style = MaterialTheme.typography.bodySmall.copy(fontFamily = if (mono) FontFamily.Monospace else null),
-                color = if (a.outcome == null) cs.onSurface else LocalExtra.current.text2,
-                softWrap = !isDiff,
-                maxLines = if (a.outcome == null) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
-                modifier = box
-                    .clip(RoundedCornerShape(12.dp)).background(cs.surface).padding(horizontal = 10.dp, vertical = 8.dp)
-                    .verticalScroll(rememberScrollState())
-                    .then(if (isDiff) Modifier.sideScroll(rememberScrollState()) else Modifier),
-            )
+            val clip = LocalClipboard.current
+            val scope = rememberCoroutineScope()
+            Box {
+                SelectionContainer {
+                    Text(
+                        text, style = MaterialTheme.typography.bodySmall.copy(fontFamily = if (mono) FontFamily.Monospace else null),
+                        color = if (a.outcome == null) cs.onSurface else LocalExtra.current.text2,
+                        softWrap = !isDiff,
+                        maxLines = if (a.outcome == null || expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
+                        modifier = box
+                            .clip(RoundedCornerShape(12.dp)).background(cs.surface).padding(start = 10.dp, end = 44.dp, top = 8.dp, bottom = 8.dp)
+                            .verticalScroll(rememberScrollState())
+                            .then(if (isDiff) Modifier.sideScroll(rememberScrollState()) else Modifier),
+                    )
+                }
+                // The detail is selectable and one tap from the clipboard, open or settled.
+                IconButton({
+                    scope.launch { clip.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("detail", a.detail))) }
+                    vm.snack = "Copied"
+                }, Modifier.align(Alignment.TopEnd).size(48.dp)) {
+                    Icon(Icons.copy, "Copy detail", Modifier.size(16.dp), tint = LocalExtra.current.text3)
+                }
+            }
+        }
+        // A settled card caps its detail; the whole record stays a toggle away.
+        if (a.outcome != null && !brief && (a.detail.lineSequence().count() > 3 || a.detail.length > 200)) {
+            TextButton({ expanded = !expanded }, Modifier.heightIn(min = 48.dp)) {
+                Text(if (expanded) "Show less" else "Show more")
+            }
         }
         val once = a.options.firstOrNull { it.id == "once" }
         val deny = a.options.firstOrNull { it.id == "deny" }
         val extra = a.options.filter { it.id != "once" && it.id != "deny" }
-        if (a.outcome == null && extra.isNotEmpty() && !noting) {
+        if (a.outcome == null && !expired && extra.isNotEmpty() && !noting) {
             // Optical inner corners inside 28dp card with 16dp pad: 12dp outer, 4dp inner.
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 for ((n, o) in extra.withIndex()) {
@@ -1605,7 +1652,7 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
                     Row(
                         held(o.id).fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(top, top, bottom, bottom))
                             .background(if (o.broad) t.warnContainer else cs.surfaceContainerHigh)
-                            .clickable { answer(true, o.id) }.padding(horizontal = 16.dp, vertical = 13.dp),
+                            .clickable(enabled = !sent) { answer(true, o.id) }.padding(horizontal = 16.dp, vertical = 13.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (o.broad) {
@@ -1617,21 +1664,28 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
                 }
             }
         }
-        if (a.outcome == null && noting) {
+        if (a.outcome == null && !expired && noting) {
             // The note goes to the agent with a deny, like the note the agent's own terminal prompt takes.
             val focus = remember { FocusRequester() }
             LaunchedEffect(Unit) { focus.requestFocus() }
             TextField(note, { note = it }, Modifier.fillMaxWidth().focusRequester(focus), placeholder = { Text(if (question) "Answer ${a.who}" else "Note for ${a.who}") }, minLines = 2, maxLines = 5,
                 shape = RoundedCornerShape(12.dp), colors = fieldColors())
         }
+        // The live countdown, as the web page words it; a card that waits (expires 0) shows nothing.
+        if (a.outcome == null && !expired && a.expires > 0) {
+            Text(expiryText(a.expires, now), style = MaterialTheme.typography.labelMedium,
+                color = LocalExtra.current.text3, modifier = Modifier.padding(top = 4.dp))
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            if (a.outcome != null) {
-                val outcomeColor = when (a.outcome) {
-                    "approved" -> LocalExtra.current.ok
-                    "denied", "expired" -> cs.error
+            if (a.outcome != null || expired) {
+                val outcomeColor = when {
+                    expired -> cs.error
+                    a.outcome == "approved" -> LocalExtra.current.ok
+                    a.outcome == "denied" || a.outcome == "expired" -> cs.error
                     else -> LocalExtra.current.text3
                 }
-                Text(settledText(a), style = if (brief) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelMedium,
+                Text(if (a.outcome != null) settledText(a) else "Expired",
+                    style = if (brief) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Medium, color = outcomeColor,
                     modifier = Modifier.weight(1f).padding(vertical = if (brief) 0.dp else 10.dp))
             } else if (noting) {
@@ -1644,7 +1698,7 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
             } else {
                 // The auto-deny line is hidden while the card waits: the buttons say it waits
                 // A full-width group: the main action largest and on the thumb side
-                if (perm) FilledTonalIconButton({ if (!sent) noting = true }, Modifier.size(52.dp).then(held("pen"))) {
+                if (perm) FilledTonalIconButton({ if (!sent) noting = true }, Modifier.size(52.dp).then(held("pen")), enabled = !sent) {
                     Icon(PEN, if (question) "Write an answer" else "Add a note", Modifier.size(20.dp))
                 }
                 if (perm) Spacer(Modifier.width(8.dp))
@@ -1661,13 +1715,13 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
                 val denyR by animateDpAsState(if (denyDown) 12.dp else 26.dp, cornerSpec, label = "denyR")
                 val allowR by animateDpAsState(if (allowDown) 12.dp else 26.dp, cornerSpec, label = "allowR")
                 FilledTonalButton({ answer(false, if (perm) "deny" else null, key = "deny") }, Modifier.weight(denyW).heightIn(min = 52.dp).then(held("deny")),
-                    shape = RoundedCornerShape(denyR), interactionSource = denyPress) {
+                    enabled = !sent, shape = RoundedCornerShape(denyR), interactionSource = denyPress) {
                     Label("deny", deny?.label ?: "Deny")
                 }
                 if (!question) {
                     Spacer(Modifier.width(8.dp))
                     Button({ answer(true, if (perm) "once" else null, key = "once") }, Modifier.weight(allowW).heightIn(min = 52.dp).then(held("once")),
-                        shape = RoundedCornerShape(allowR), interactionSource = allowPress) {
+                        enabled = !sent, shape = RoundedCornerShape(allowR), interactionSource = allowPress) {
                         Icon(Icons.check, null, Modifier.size(20.dp).alpha(if (slow && tapped == "once") 0f else 1f))
                         Spacer(Modifier.width(8.dp))
                         Label("once", once?.label ?: "Allow")
@@ -1720,6 +1774,9 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
     var value by remember(a.aid) { mutableStateOf("") }
     var sent by remember(a.aid) { mutableStateOf("") }
     var error by remember(a.aid) { mutableStateOf("") }
+    var reveal by remember(a.aid) { mutableStateOf(false) }
+    val now = rememberNow(a.aid, a.outcome == null && a.expires > 0)
+    val expired = a.outcome == null && a.isExpired(now)
     val haptic = LocalHapticFeedback.current
     // Settled anywhere, the card lets go of what was typed
     LaunchedEffect(a.outcome) { if (a.outcome != null) value = "" }
@@ -1736,7 +1793,7 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
         haptic.performHapticFeedback(if (err == null) HapticFeedbackType.Confirm else HapticFeedbackType.Reject)
     }
     fun give() {
-        if (sent.isNotEmpty() || value.isBlank()) return
+        if (sent.isNotEmpty() || value.isBlank() || expired) return
         sent = "give"
         error = ""
         vm.giveSecret(a.aid, value, ::landed)
@@ -1746,7 +1803,7 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
         CardHead(Icons.key, bg, fg, "$actor requested a secret", "saved as ${s.name}", big = true)
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(s.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = if (a.outcome == null) cs.onSurface else ex.text2)
-            if (a.outcome == null) {
+            if (a.outcome == null && !expired) {
                 Text(s.reason, style = MaterialTheme.typography.bodySmall, color = ex.text2)
                 if (s.replaces) Text(
                     "Replaces the existing secret saved as ${s.name}.",
@@ -1757,14 +1814,22 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
                 )
             }
         }
-        if (a.outcome == null) {
+        if (a.outcome == null && !expired) {
+            if (a.expires > 0) {
+                Text(expiryText(a.expires, now), style = MaterialTheme.typography.labelMedium, color = ex.text3)
+            }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                // A password field, or a box of many lines for a key; the keyboard learns nothing and suggests nothing.
+                // A password field, or a box of many lines for a key; masked until the eye reveals it, and the keyboard learns nothing.
                 TextField(value, { value = it; error = "" }, Modifier.fillMaxWidth(),
                     placeholder = { Text(if (s.multiline) "Paste secret" else "Enter or paste secret") },
                     singleLine = !s.multiline, minLines = if (s.multiline) 3 else 1, maxLines = if (s.multiline) 6 else 1,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    visualTransformation = if (s.multiline) VisualTransformation.None else PasswordVisualTransformation(),
+                    visualTransformation = if (reveal) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton({ reveal = !reveal }) {
+                            Icon(if (reveal) Icons.eyeOff else Icons.eye, if (reveal) "Hide secret" else "Show secret", Modifier.size(20.dp))
+                        }
+                    },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false,
                         imeAction = if (s.multiline) ImeAction.Default else ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { give() }),
@@ -1786,12 +1851,12 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
                         vm.decide(a.aid, false, landed = { ok -> haptic.performHapticFeedback(if (ok) HapticFeedbackType.Confirm else HapticFeedbackType.Reject) }) { sent = "" }
                     }
                 }, Modifier.weight(1f).heightIn(min = 52.dp).alpha(if (sent == "give") .38f else 1f),
-                    shape = RoundedCornerShape(refR), interactionSource = refPress) {
+                    enabled = sent.isEmpty(), shape = RoundedCornerShape(refR), interactionSource = refPress) {
                     BusyLabel("Refuse", sent == "refuse")
                 }
                 Spacer(Modifier.width(8.dp))
                 Button(::give, Modifier.weight(1.4f).heightIn(min = 52.dp).alpha(if (sent == "refuse") .38f else 1f),
-                    enabled = value.isNotBlank() || sent == "give",
+                    enabled = sent == "give" || (sent.isEmpty() && value.isNotBlank()),
                     shape = RoundedCornerShape(giveR), interactionSource = givePress) {
                     Icon(Icons.check, null, Modifier.size(20.dp).alpha(if (sent == "give") 0f else 1f))
                     Spacer(Modifier.width(8.dp))
@@ -1799,7 +1864,7 @@ fun SecretCard(a: Item.Approval, s: Secret, vm: Seimei) {
                 }
             }
         } else {
-            Text(settledText(a), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium,
+            Text(if (a.outcome != null) settledText(a) else "Expired", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium,
                 color = if (a.outcome == "approved") ex.ok else cs.error, modifier = Modifier.padding(vertical = 10.dp))
         }
     }
@@ -1956,6 +2021,33 @@ fun Composer(vm: Seimei) {
                     .clickable { vm.detach(a) }, contentAlignment = Alignment.TopEnd) {
                     Box(Modifier.padding(2.dp).size(22.dp).clip(CircleShape).background(Color.Black.copy(alpha = .6f)), contentAlignment = Alignment.Center) {
                         Icon(Icons.close, "Remove", Modifier.size(12.dp), tint = Color.White)
+                    }
+                }
+            }
+        }
+        // Slash completion: a "/word" draft offers the server's commands that start with it, as the web page's menu does.
+        var slashDismissed by remember { mutableStateOf<String?>(null) }
+        val slashItems = remember(vm.commands, vm.draft, slashDismissed) {
+            if (slashDismissed == vm.draft || !SLASH_DRAFT.matches(vm.draft)) emptyList()
+            else vm.commands.filter { it.str("name").startsWith(vm.draft.substring(1), ignoreCase = true) }
+        }
+        if (slashItems.isNotEmpty()) {
+            Column(Modifier.fillMaxWidth().padding(bottom = 8.dp).clip(RoundedCornerShape(16.dp)).background(cs.surfaceContainerHigh)) {
+                for (c in slashItems.take(6)) {
+                    val name = c.str("name")
+                    val args = c.str("args")
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
+                        val next = "/$name" + if (args.isNotEmpty()) " " else ""
+                        slashDismissed = next
+                        vm.edit(next)
+                    }.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("/$name" + if (args.isNotEmpty()) " $args" else "",
+                                style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            val summary = c.str("summary")
+                            if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.labelSmall,
+                                color = LocalExtra.current.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }

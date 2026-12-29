@@ -84,6 +84,9 @@ data class Secret(val name: String, val label: String, val reason: String, val m
 /** How a card was settled: what was picked (a rule), the note sent with a deny, "chat" when a message settled it. */
 data class Done(val outcome: String, val chosen: String, val note: String, val by: String)
 
+/** A card past its expiry, both in epoch seconds; expires 0 is a card that waits, so it never expires. */
+fun Item.Approval.isExpired(now: Double): Boolean = expires > 0 && expires <= now
+
 /** What the next message answers: an event id, the composer's quote and the lane the event shows in. */
 data class ReplyTo(val id: Long, val text: String, val lane: String)
 

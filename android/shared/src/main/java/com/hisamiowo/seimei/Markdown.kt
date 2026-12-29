@@ -38,11 +38,17 @@ sealed interface Block {
 
 data class MdColors(val link: Color, val codeBg: Color)
 
+// A link destination keeps one level of balanced parens, as in "https://en.wikipedia.org/wiki/Foo_(bar)".
+private const val URL_MD = "(?:[^\\s()]|\\([^\\s()]*\\))+"
+// A bare url ends on a solid char, so its trailing punctuation stays text, and then takes balanced paren groups
+// with any query string after them. An unmatched ")" never joins the url, so "(see https://x.org)" keeps its wrapper.
+private const val URL_CORE = "[^\\s<>()]*[^\\s<>().,;:!?'\"]"
+private const val URL_TAIL = "(?:\\([^\\s<>()]*\\)[^\\s<>().,;:!'\"()]*)*"
 private val INLINE = Regex(
     "`([^`\\n]+)`" +
         "|!?\\[([^\\]\\n]*)\\]\\((file:///[^\\s)]+)\\)" +
-        "|\\[([^\\]\\n]+)\\]\\((https?://[^\\s)]+)\\)" +
-        "|(https?://[^\\s<>()]*[^\\s<>().,;:!?'\"])" +
+        "|\\[([^\\]\\n]+)\\]\\((https?://" + URL_MD + ")\\)" +
+        "|(https?://" + URL_CORE + URL_TAIL + ")" +
         "|\\*\\*([^*\\n]+)\\*\\*" +
         "|~~([^~\\n]+)~~" +
         "|(?<![\\w*])\\*([^*\\s](?:[^*\\n]*[^*\\s])?)\\*(?![\\w*])" +
@@ -183,8 +189,9 @@ class Markdown(private val c: MdColors) {
         return if (c.chart != null) listOf(Block.Chart(c.chart)) else listOf(Block.Code(src), Block.Note("This chart didn't draw: ${c.problem}."))
     }
 
+    // An escaped pipe stays in its cell: the split skips it, then the backslash comes off.
     private fun cells(row: String) =
-        row.trim().removePrefix("|").removeSuffix("|").split(TABLE_SPLIT).map { inline(it.trim()) }
+        row.trim().removePrefix("|").removeSuffix("|").split(TABLE_SPLIT).map { inline(it.trim().replace("\\|", "|")) }
 
     private fun list(ls: List<String>, start: Int, live: Boolean): Pair<Block, Int> {
         var i = start

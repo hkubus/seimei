@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -175,7 +177,9 @@ fun SwarmPage(vm: Seimei, id: String) {
         var busy by remember(id) { mutableStateOf(false) }
         var confirmClose by remember(id) { mutableStateOf(false) }
         val list = rememberLazyListState()
-        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+        // The IME brings its own inset; the navigation bar padding applies only when it is not showing.
+        val imeVisible = WindowInsets.isImeVisible
+        Column(Modifier.fillMaxSize().statusBarsPadding().imePadding().then(if (!imeVisible) Modifier.navigationBarsPadding() else Modifier)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(start = 4.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 IconButton(vm::closeSwarm, Modifier.size(48.dp)) { Icon(Icons.back, "Back", Modifier.size(22.dp)) }
@@ -200,7 +204,7 @@ fun SwarmPage(vm: Seimei, id: String) {
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Roster", style = MaterialTheme.typography.labelLarge, color = LocalExtra.current.text3)
                         for (m in s.members) {
-                            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(10.dp))
                                 .clickable { vm.openWorker(m.workerId) }.padding(vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 Box(Modifier.size(8.dp).clip(CircleShape).background(memberStateColor(m)))
@@ -259,13 +263,14 @@ fun SwarmPage(vm: Seimei, id: String) {
                             }
                         }))
                     Spacer(Modifier.width(8.dp))
+                    val canPost = draft.isNotBlank() && !busy
                     IconButton({
-                        if (draft.trim().isNotEmpty() && !busy) {
-                            busy = true
-                            vm.swarmPost(s.id, draft.trim()) { busy = false; draft = "" }
-                        }
-                    }, Modifier.size(48.dp).clip(CircleShape).background(cs.primary).semantics { contentDescription = "Post" }) {
-                        Icon(Icons.send, null, Modifier.size(20.dp), tint = cs.onPrimary)
+                        busy = true
+                        vm.swarmPost(s.id, draft.trim()) { busy = false; draft = "" }
+                    }, Modifier.size(48.dp).clip(CircleShape).background(if (canPost) cs.primary else cs.primary.copy(alpha = .38f))
+                        .semantics { contentDescription = "Post" }, enabled = canPost) {
+                        if (busy) Loader(20.dp, contained = false, color = cs.onPrimary)
+                        else Icon(Icons.send, null, Modifier.size(20.dp), tint = cs.onPrimary)
                     }
                 }
             }
@@ -334,8 +339,11 @@ fun SwarmEventCard(e: Item.Swarm, vm: Seimei) {
 fun SwarmBadge(swarmTitle: String, onClick: () -> Unit) {
     if (swarmTitle.isEmpty()) return
     val cs = MaterialTheme.colorScheme
-    Text("[swarm: $swarmTitle]",
-        Modifier.clip(RoundedCornerShape(8.dp)).background(cs.secondaryContainer).clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-        style = MaterialTheme.typography.labelSmall, color = cs.onSecondaryContainer, maxLines = 1)
+    // The pill stays small; its touch area reaches the 48dp target.
+    Box(Modifier.heightIn(min = 48.dp).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
+        Text("[swarm: $swarmTitle]",
+            Modifier.clip(RoundedCornerShape(8.dp)).background(cs.secondaryContainer)
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            style = MaterialTheme.typography.labelSmall, color = cs.onSecondaryContainer, maxLines = 1)
+    }
 }

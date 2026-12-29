@@ -233,7 +233,9 @@ fun AgentsTab(vm: Seimei) {
     val archived = remember(vm.allWorkers, vm.workers, vm.sessions, vm.seen) { archivedAgents(vm) }
     val swarms = remember(vm.swarms) { vm.swarms.map { it.swarm() } }
     if (items.isEmpty() && done.isEmpty() && threadGroups.isEmpty() && archived.isEmpty() && swarms.isEmpty()) {
-        EmptyState(Icons.agents, "No shikigami or sessions yet", "Ask ${vm.brand} to summon a shikigami or open a terminal session.")
+        // Before the stream's first snapshot the lists are still loading, not definitively empty.
+        if (!vm.rosterLoaded) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Loader(40.dp) }
+        else EmptyState(Icons.agents, "No shikigami or sessions yet", "Ask ${vm.brand} to summon a shikigami or open a terminal session.")
         return
     }
     val groups = listOf(Triple("Needs you", PEACH, ask), Triple("Working", MAUVE, work), Triple("Idle", LocalExtraText3, idle))

@@ -3,6 +3,7 @@ package com.hisamiowo.seimei
 import androidx.compose.ui.graphics.Color
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -551,6 +552,15 @@ class ChatTest {
         assertEquals("hello team", whop.text)
     }
 
+    @Test fun approvalExpiryPredicate() {
+        // expires and now are both epoch seconds; 0 is a card that waits, so it never expires.
+        val a = Item.Approval("k", "a1", "w", "command", "run", "d", 100.0, null)
+        assertFalse(a.isExpired(99.0))
+        assertTrue(a.isExpired(100.0))
+        assertTrue(a.isExpired(101.0))
+        assertFalse(a.copy(expires = 0.0).isExpired(101.0))
+    }
+
 }
 
 class MarkdownTest {
@@ -589,6 +599,27 @@ class MarkdownTest {
         assertEquals("see the docs or https://y.org/b. and snake_case_name, 2*3*4", s.text)
         val links = s.getLinkAnnotations(0, s.length).map { (it.item as androidx.compose.ui.text.LinkAnnotation.Url).url }
         assertEquals(listOf("https://x.org/a", "https://y.org/b"), links)
+    }
+
+    @Test fun parenUrlsKeepBalancedParens() {
+        // A destination keeps its balanced parens; a wrapper's ")" and trailing punctuation stay outside the link.
+        val s = md.inline("see [wiki](https://x.org/Foo_(bar)) and (https://y.org/a_(b)) or https://z.org/c).")
+        assertEquals("see wiki and (https://y.org/a_(b)) or https://z.org/c).", s.text)
+        val links = s.getLinkAnnotations(0, s.length).map { (it.item as androidx.compose.ui.text.LinkAnnotation.Url).url }
+        assertEquals(listOf("https://x.org/Foo_(bar)", "https://y.org/a_(b)", "https://z.org/c"), links)
+        // A query string after the parens stays in the link; the sentence's final dot does not.
+        val q = md.inline("https://x.org/a_(b)?x=1&y=2.")
+        assertEquals("https://x.org/a_(b)?x=1&y=2.", q.text)
+        assertEquals(listOf("https://x.org/a_(b)?x=1&y=2"),
+            q.getLinkAnnotations(0, q.length).map { (it.item as androidx.compose.ui.text.LinkAnnotation.Url).url })
+    }
+
+    @Test fun tableCellsUnescapePipes() {
+        // An escaped pipe stays inside its cell and loses its backslash.
+        val b = md.parse("| a \\| b | c |\n|---|---|\n| 1 | 2 |")
+        val t = b[0] as Block.Table
+        assertEquals(listOf("a | b", "c"), t.head.map { it.text })
+        assertEquals(listOf("1", "2"), t.rows[0].map { it.text })
     }
 
     @Test fun italicAndStrike() {

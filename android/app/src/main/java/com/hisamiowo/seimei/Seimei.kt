@@ -34,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -42,6 +43,7 @@ import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.ProviderException
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 
 enum class Phase { Pair, Locked, Ready }
 
@@ -221,7 +223,16 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     override fun onBrandChanged(brand: String) = Push.syncChannels(getApplication())
     override fun onServerThemeChanged() { themeMode = prefs.themeMode; accent = prefs.accent }
     override fun onSpeedChanged(speed: Double) { CallService.call?.changeSpeed(speed) }
-    override fun onStreamOpen() { awaySince = null; loadBoard() }
+    override fun onStreamOpen() { awaySince = null; loadBoard(); loadCommands() }
+
+    /** The server's slash commands, for the composer's completion (crates/server/src/commands.rs). */
+    var commands by mutableStateOf<List<JSONObject>>(emptyList())
+        private set
+
+    fun loadCommands() = launchIo {
+        if (commands.isNotEmpty()) return@launchIo
+        runCatching { JSONArray(String(api.bytes("api/commands"))).objects() }.getOrNull()?.let { commands = it }
+    }
     override fun onActiveThreadReconnected() { activeThreadId?.let { refreshActiveThread(it) } }
     override suspend fun onBeforeRestore() { if (board == null) board = storedBoard.await() }
     override fun onHistoryMeta(r: JSONObject) { if (r.has("harnesses")) applyHello(r) }
@@ -901,15 +912,16 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         }
     }
 
-    private var seenJob: Job? = null
+    // One pending mark-read per thread: switching threads must not cancel the thread the user just left.
+    private val seenJobs = ConcurrentHashMap<String, Job>()
 
     /** What the user saw of an open thread, told to the server a moment later: its unread count and its pushes go by it. */
     private fun seenThreadSoon(id: String, last: Long) {
         if (id.isEmpty() || last <= 0) return
-        seenJob?.cancel()
-        seenJob = viewModelScope.launch {
+        seenJobs[id]?.cancel()
+        seenJobs[id] = viewModelScope.launch {
             delay(800)
-            if (!foreground || activeThreadId != id) return@launch
+            if (!foreground) return@launch
             try {
                 api.post("api/threads/$id/seen", JSONObject().put("last", last))
             } catch (_: IOException) {
@@ -1329,8 +1341,8 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                 api.post("api/approvals/$aid/secret", JSONObject().put("value", value))
                 landed(null)
             } catch (e: IOException) {
-                // 409: answered elsewhere or expired, the event stream settles the card.
-                if (e is HttpError && e.code == 409) return@launch landed(null)
+                // 409: answered elsewhere or expired; the card keeps what was typed and says so, the stream settles it.
+                if (e is HttpError && e.code == 409) return@launch landed("Already answered or expired")
                 landed(errorOf(e))
             }
         }

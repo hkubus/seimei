@@ -273,6 +273,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     var waiting by mutableStateOf(0); protected set
     var workers by mutableStateOf<List<JSONObject>>(emptyList()); protected set
     var sessions by mutableStateOf<List<JSONObject>>(emptyList()); protected set
+    /** The first workers or sessions snapshot arrived: empty lists before it are still loading, not definitive. */
+    var rosterLoaded by mutableStateOf(false); protected set
     /** Active project thread id inside the primary Chat shell, or null for Main. */
     var activeThreadId by mutableStateOf<String?>(null); protected set
     var threads by mutableStateOf<List<JSONObject>>(emptyList()); protected set
@@ -286,6 +288,9 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     var cost by mutableStateOf<JSONObject?>(null); protected set
     var costRefreshing by mutableStateOf(false); protected set
     var watches by mutableStateOf<List<JSONObject>>(emptyList()); protected set
+    /** Watches fetched at least once, and the last fetch's failure: an empty list is only definitive after a load. */
+    var watchesLoaded by mutableStateOf(false); protected set
+    var watchesError by mutableStateOf<String?>(null); protected set
     /** The swarms, as the stream's "swarms" snapshot last sent them (swarm.rs snapshot()). */
     var swarms by mutableStateOf<List<JSONObject>>(emptyList()); protected set
     var gallery by mutableStateOf<List<JSONObject>?>(null); protected set
@@ -952,6 +957,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
 
     private fun takeWorkers(list: List<JSONObject>) {
         workers = list
+        rosterLoaded = true
         page?.takeIf { it.kind == "worker" }?.let { pg ->
             list.firstOrNull { it.str("id") == pg.id }?.let {
                 pg.row = pg.row.merged(it)
@@ -963,6 +969,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
 
     private fun takeSwarms(list: List<JSONObject>) {
         swarms = list
+        rosterLoaded = true
         onSwarmsTaken()
     }
 
@@ -999,6 +1006,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         }
         if (fresh) saveSeen(s)
         sessions = list
+        rosterLoaded = true
         page?.takeIf { it.kind == "session" }?.let { pg ->
             list.firstOrNull { it.optLong("pid").toString() == pg.id }?.let { pg.row = pg.row.merged(it) }
         }
@@ -1331,7 +1339,17 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         }
     }
 
-    fun loadWatches() = launchIo { watches = api.get("api/watches").optJSONArray("watches").objects() }
+    fun loadWatches() {
+        watchesError = null
+        launchIo {
+            try {
+                watches = api.get("api/watches").optJSONArray("watches").objects()
+                watchesLoaded = true
+            } catch (e: IOException) {
+                watchesError = errorOf(e)
+            }
+        }
+    }
 
     fun loadGallery() = launchIo { gallery = api.get("api/gallery").optJSONArray("items").objects() }
 
@@ -1454,8 +1472,13 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                     .apply { option?.let { put("option", it) }; if (!note.isNullOrEmpty()) put("note", note) })
                 landed(true)
             } catch (e: IOException) {
-                // 409: answered elsewhere, the event stream settles the card.
-                if (e is HttpError && e.code == 409) return@launch
+                // 409: answered elsewhere or expired; say so and free the card's controls, the event stream settles it.
+                if (e is HttpError && e.code == 409) {
+                    snack = "Already answered or expired"
+                    landed(false)
+                    onFail()
+                    return@launch
+                }
                 landed(false)
                 onFail()
                 if (retryOnFail) tell("Couldn't send your answer") { decide(aid, approve, option, note, landed, true, onFail) }

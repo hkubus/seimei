@@ -209,7 +209,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Row(
-                    Modifier.weight(1f).heightIn(min = 40.dp).clip(CircleShape)
+                    Modifier.weight(1f).heightIn(min = 48.dp).clip(CircleShape)
                         .clickable(enabled = hasTree) { vm.drawerThreadsCollapsed = !vm.drawerThreadsCollapsed }
                         .padding(horizontal = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -235,7 +235,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                         }
                     }
                 }
-                IconButton({ pick { vm.showCreateThread = true } }, Modifier.size(40.dp)) {
+                IconButton({ pick { vm.showCreateThread = true } }, Modifier.size(48.dp)) {
                     Icon(Icons.plus, "New project", Modifier.size(18.dp), tint = x.text3)
                 }
             }
@@ -439,7 +439,16 @@ fun WatchesTab(vm: Seimei) {
     }
     val scroll = rememberScrollState()
     LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
-    if (vm.watches.isEmpty()) return EmptyState(Icons.watch.getValue("time"), "No watches", "Timers and active triggers appear here.")
+    if (vm.watches.isEmpty()) {
+        // An empty list means "none" only after a load; before it the tab is loading, after a failure it says so.
+        val error = vm.watchesError
+        if (error != null) return EmptyState(Icons.fail, "Couldn't load watches", error, "Retry" to { vm.loadWatches() })
+        if (!vm.watchesLoaded) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Loader(40.dp) }
+            return
+        }
+        return EmptyState(Icons.watch.getValue("time"), "No watches", "Timers and active triggers appear here.")
+    }
     Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
         for ((g, title) in WATCH_GROUPS) {
             val rows = vm.watches.filter { it.str("group") == g }
