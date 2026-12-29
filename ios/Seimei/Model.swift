@@ -2389,17 +2389,17 @@ final class Model {
         effort: String,
         mode: String,
         instructions: String
-    ) async -> Result<ThreadInfo, String> {
+    ) async -> String? {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanProject = project.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty || !cleanProject.isEmpty || !cleanCwd.isEmpty else {
-            return .failure("Project or folder is required.")
+            return "Project or folder is required."
         }
         var body: [String: Any] = [
             "name": cleanName.isEmpty ? cleanProject : cleanName,
-            "cwd": cwd.trimmingCharacters(in: .whitespacesAndNewlines),
-            "project": project.trimmingCharacters(in: .whitespacesAndNewlines),
+            "cwd": cleanCwd,
+            "project": cleanProject,
             "mode": mode.isEmpty ? "default" : mode,
         ]
         if !harness.isEmpty { body["harness"] = harness }
@@ -2410,15 +2410,15 @@ final class Model {
         do {
             let r = try await api.post("api/threads", body)
             guard let row = r["thread"] as? [String: Any], let created = ThreadInfo(json: row) else {
-                return .failure("Couldn't create thread.")
+                return "Couldn't create thread."
             }
             upsertThread(created)
             selectThread(created.id)
-            return .success(created)
+            return nil
         } catch ApiError.status(_, let said) {
-            return .failure(said.isEmpty ? "Couldn't create thread." : said)
+            return said.isEmpty ? "Couldn't create thread." : said
         } catch {
-            return .failure("Couldn't create thread.")
+            return "Couldn't create thread."
         }
     }
 
