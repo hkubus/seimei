@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -178,6 +179,7 @@ fun SwarmPage(vm: Seimei, id: String) {
         var confirmClose by remember(id) { mutableStateOf(false) }
         val list = rememberLazyListState()
         // The IME brings its own inset; the navigation bar padding applies only when it is not showing.
+        @OptIn(ExperimentalLayoutApi::class)
         val imeVisible = WindowInsets.isImeVisible
         Column(Modifier.fillMaxSize().statusBarsPadding().imePadding().then(if (!imeVisible) Modifier.navigationBarsPadding() else Modifier)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(start = 4.dp, end = 8.dp),

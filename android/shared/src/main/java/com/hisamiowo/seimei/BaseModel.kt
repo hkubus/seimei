@@ -357,7 +357,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected var trailChat = Chat(lane = "t")
     protected var lastId = 0L
     protected var stream: Job? = null
-    protected var foreground = false
+    /** On screen between onStart and onStop; the drawer badge reads it, so the getter stays public. */
+    var foreground = false; protected set
     protected var restored = false
     protected var chatSave: Job? = null
     protected var chatDirty = false
