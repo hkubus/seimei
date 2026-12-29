@@ -210,7 +210,7 @@ struct MainView: View {
                 .accessibilityLabel("Thread settings")
             }
 
-            if model.destination == .chat || model.destination == .threads {
+            if model.destination == .chat {
                 Button {
                     model.showCreateThreadSheet = true
                 } label: {
@@ -222,7 +222,7 @@ struct MainView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("New project thread")
+                .accessibilityLabel("Add project thread")
             }
         }
         .padding(.horizontal, 14)
@@ -494,8 +494,6 @@ struct MainView: View {
                 chatLanesContent
             case .search:
                 SearchView(model: model)
-            case .threads:
-                ThreadsView(model: model)
             case .agents:
                 AgentsView(model: model)
             case .watches:
@@ -559,7 +557,6 @@ struct MainView: View {
         switch model.destination {
         case .chat: return model.activeThread?.name ?? model.brand
         case .search: return "Search"
-        case .threads: return "Threads"
         case .agents: return "Agents"
         case .watches: return "Watches"
         case .files: return "Files"
@@ -580,6 +577,7 @@ struct DrawerSheet: View {
     let drawerWidth: CGFloat
     let close: () -> Void
     @Environment(\.tokens) private var t
+    @State private var archivedExpanded = false
 
     private var openThreads: [ThreadInfo] {
         model.threads
@@ -662,9 +660,9 @@ struct DrawerSheet: View {
             VStack(spacing: 0) {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 2) {
-                        primarySection
+                        brandAndThreadsSection
                         drawerRule
-                        threadsSection
+                        searchItem
                         drawerRule
                         agentsSection
                         drawerRule
@@ -703,34 +701,21 @@ struct DrawerSheet: View {
     // MARK: - Sections
 
     @ViewBuilder
-    private var primarySection: some View {
+    private var brandAndThreadsSection: some View {
         let chatBadge = model.unreadChat
-        drawerItem(
-            label: model.brand,
-            selected: model.destination == .chat && model.activeThreadId == nil && model.navPath.isEmpty,
-            badge: chatBadge > 0 ? (chatBadge > 99 ? "99+" : "\(chatBadge)") : nil
-        ) {
-            ZStack {
-                Circle().fill(t.primaryContainer).frame(width: 26, height: 26)
-                SeimanGlyph(size: 16, color: t.onPrimaryContainer)
-            }
-        } action: {
-            withAnimation(Motion.snappy) { model.selectThread(nil) }
-            close()
-        }
-
-        drawerItem(label: "Search", selected: model.destination == .search && model.navPath.isEmpty) {
-            Image(systemName: "magnifyingglass").font(.system(size: 16))
-        } action: {
-            select(.search)
-        }
-    }
-
-    @ViewBuilder
-    private var threadsSection: some View {
         HStack(spacing: 4) {
-            sectionHeader("Threads", selected: model.destination == .threads && model.navPath.isEmpty) {
-                select(.threads)
+            drawerItem(
+                label: model.brand,
+                selected: model.destination == .chat && model.activeThreadId == nil && model.navPath.isEmpty,
+                badge: chatBadge > 0 ? (chatBadge > 99 ? "99+" : "\(chatBadge)") : nil
+            ) {
+                ZStack {
+                    Circle().fill(t.primaryContainer).frame(width: 26, height: 26)
+                    SeimanGlyph(size: 16, color: t.onPrimaryContainer)
+                }
+            } action: {
+                withAnimation(Motion.snappy) { model.selectThread(nil) }
+                close()
             }
             Button {
                 close()
@@ -743,65 +728,144 @@ struct DrawerSheet: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("New project thread")
+            .accessibilityLabel("Add project thread")
         }
-        ForEach(openThreads) { th in
-            let isSelected = model.destination == .chat && model.activeThreadId == th.id && model.navPath.isEmpty
-            let isAsk = th.pendingCards > 0 || !th.card.isEmpty
-            let badgeText: String? = {
-                if th.pendingCards > 0 { return th.pendingCards > 99 ? "99+" : "\(th.pendingCards)" }
-                if th.unreadCount > 0 { return th.unreadCount > 99 ? "99+" : "\(th.unreadCount)" }
-                return nil
-            }()
-            let subText: String = {
-                if isAsk { return th.card.isEmpty ? "Needs you" : th.card }
-                if th.busy { return th.doing.isEmpty ? "Working\u{2026}" : th.doing }
-                if !th.project.isEmpty && th.project != th.name { return th.project }
-                return ""
-            }()
-            drawerItem(
-                label: th.name,
-                sub: subText,
-                selected: isSelected,
-                badge: badgeText,
-                badgeWarn: isAsk,
-                busy: th.busy && !isAsk
-            ) {
-                Image(systemName: th.pinned ? "pin.fill" : "text.bubble")
-                    .font(.system(size: th.pinned ? 13 : 16))
-            } action: {
-                withAnimation(Motion.snappy) { model.selectThread(th.id) }
-                close()
+
+        if !openThreads.isEmpty || model.threadsArchived > 0 {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(openThreads) { th in
+                    let isSelected = model.destination == .chat && model.activeThreadId == th.id && model.navPath.isEmpty
+                    let isAsk = th.pendingCards > 0 || !th.card.isEmpty
+                    let badgeText: String? = {
+                        if th.pendingCards > 0 { return th.pendingCards > 99 ? "99+" : "\(th.pendingCards)" }
+                        if th.unreadCount > 0 { return th.unreadCount > 99 ? "99+" : "\(th.unreadCount)" }
+                        return nil
+                    }()
+                    Button {
+                        withAnimation(Motion.snappy) { model.selectThread(th.id) }
+                        close()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(th.name)
+                                .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? t.onPrimaryContainer : (isAsk ? t.warn : t.text2))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if th.pinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(isSelected ? t.onPrimaryContainer : t.text3)
+                            }
+                            if th.busy && !isAsk {
+                                Circle().fill(t.primary).frame(width: 7, height: 7)
+                            }
+                            if let badgeText {
+                                Text(badgeText)
+                                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(isAsk ? t.onWarn : t.onPrimary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(isAsk ? t.warn : t.primary, in: Capsule())
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(isSelected ? t.primaryContainer : Color.clear, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            model.toggleThreadPinned(id: th.id, pinned: !th.pinned)
+                        } label: {
+                            Label(th.pinned ? "Unpin" : "Pin", systemImage: th.pinned ? "pin.slash" : "pin")
+                        }
+                        Button {
+                            close()
+                            model.settingsThreadId = th.id
+                        } label: {
+                            Label("Thread settings", systemImage: "slider.horizontal.3")
+                        }
+                        Button {
+                            model.setThreadArchived(id: th.id, archived: true)
+                        } label: {
+                            Label("Archive", systemImage: "archivebox")
+                        }
+                    }
+                }
+
+                if model.threadsArchived > 0 {
+                    Button {
+                        withAnimation(Motion.snappy) { archivedExpanded.toggle() }
+                        if archivedExpanded {
+                            Task { await model.refreshThreads(includeArchived: true) }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: archivedExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(t.text3)
+                            Text("Archived (\(model.threadsArchived))")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(t.text3)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if archivedExpanded {
+                        let archived = (model.allThreads ?? []).filter(\.archived).sorted { $0.updated > $1.updated }
+                        ForEach(archived) { th in
+                            let isSelected = model.destination == .chat && model.activeThreadId == th.id && model.navPath.isEmpty
+                            Button {
+                                withAnimation(Motion.snappy) { model.selectThread(th.id) }
+                                close()
+                            } label: {
+                                Text(th.name)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(isSelected ? t.onPrimaryContainer : t.text3)
+                                    .lineLimit(1)
+                                    .padding(.leading, 22)
+                                    .padding(.trailing, 12)
+                                    .frame(minHeight: 32)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(isSelected ? t.primaryContainer : Color.clear, in: Capsule())
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button {
+                                    model.setThreadArchived(id: th.id, archived: false)
+                                } label: {
+                                    Label("Unarchive", systemImage: "tray.and.arrow.up")
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            .contextMenu {
-                Button {
-                    model.toggleThreadPinned(id: th.id, pinned: !th.pinned)
-                } label: {
-                    Label(th.pinned ? "Unpin" : "Pin", systemImage: th.pinned ? "pin.slash" : "pin")
-                }
-                Button {
-                    close()
-                    model.settingsThreadId = th.id
-                } label: {
-                    Label("Thread settings", systemImage: "slider.horizontal.3")
-                }
-                Button {
-                    model.setThreadArchived(id: th.id, archived: true)
-                } label: {
-                    Label("Archive", systemImage: "archivebox")
-                }
+            .padding(.leading, 10)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(t.outlineVariant.opacity(0.55))
+                    .frame(width: 1)
             }
+            .padding(.leading, 18)
+            .padding(.top, 2)
+            .padding(.bottom, 4)
         }
-        if model.threadsArchived > 0 {
-            drawerItem(label: "Archived (\(model.threadsArchived))", selected: model.destination == .threads && model.showArchivedThreads && model.navPath.isEmpty) {
-                Image(systemName: "archivebox").font(.system(size: 16))
-            } action: {
-                withAnimation(Motion.snappy) {
-                    model.navigate(to: .threads, archivedThreads: true)
-                }
-                close()
-                Task { await model.refreshThreads(includeArchived: true) }
-            }
+    }
+
+    @ViewBuilder
+    private var searchItem: some View {
+        drawerItem(label: "Search", selected: model.destination == .search && model.navPath.isEmpty) {
+            Image(systemName: "magnifyingglass").font(.system(size: 16))
+        } action: {
+            select(.search)
         }
     }
 

@@ -2,340 +2,7 @@ import SeimeiKit
 import SwiftUI
 import UIKit
 
-/// Persistent per-project threads list (Pinned / Threads / Archived) matching web/threads.js.
-struct ThreadsView: View {
-    @Bindable var model: Model
-    @Environment(\.tokens) private var t
-    @State private var archiveQuery = ""
-    @State private var pendingDelete: ThreadInfo?
-
-    private var showArchive: Bool { model.showArchivedThreads }
-
-    private var activeThreads: [ThreadInfo] {
-        model.threads
-            .filter { !$0.archived }
-            .sorted { a, b in
-                if a.pinned != b.pinned { return a.pinned }
-                let ta = a.updated > 0 ? a.updated : a.created
-                let tb = b.updated > 0 ? b.updated : b.created
-                return ta > tb
-            }
-    }
-
-    private var pinnedThreads: [ThreadInfo] {
-        activeThreads.filter(\.pinned)
-    }
-
-    private var regularThreads: [ThreadInfo] {
-        activeThreads.filter { !$0.pinned }
-    }
-
-    var body: some View {
-        Group {
-            if showArchive {
-                archiveList
-            } else {
-                mainList
-            }
-        }
-        .alert(
-            "Delete \(pendingDelete?.name ?? "thread")?",
-            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
-        ) {
-            Button("Cancel", role: .cancel) { pendingDelete = nil }
-            Button("Delete", role: .destructive) {
-                if let th = pendingDelete {
-                    pendingDelete = nil
-                    Task {
-                        if let err = await model.threadDelete(id: th.id) {
-                            model.showToast(err)
-                        }
-                    }
-                }
-            }
-        } message: {
-            Text("Removes this project thread and its log permanently. Running shikigami, swarms, and watches move back to Main.")
-        }
-    }
-
-    private var mainList: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                if activeThreads.isEmpty && model.threadsArchived == 0 {
-                    emptyState
-                } else {
-                    if !pinnedThreads.isEmpty {
-                        groupHeader("Pinned", color: t.primary)
-                        ForEach(Array(pinnedThreads.enumerated()), id: \.element.id) { idx, th in
-                            rowWithMenu(th, shape: segmentShape(index: idx, count: pinnedThreads.count))
-                        }
-                    }
-
-                    if !regularThreads.isEmpty {
-                        groupHeader("Threads", color: t.text3)
-                        ForEach(Array(regularThreads.enumerated()), id: \.element.id) { idx, th in
-                            rowWithMenu(th, shape: segmentShape(index: idx, count: regularThreads.count))
-                        }
-                    }
-
-                    if model.threadsArchived > 0 {
-                        ArchivedSectionRow(
-                            subtitle: "\(model.threadsArchived) thread\(model.threadsArchived == 1 ? "" : "s")"
-                        ) {
-                            withAnimation(Motion.snappy) { model.showArchivedThreads = true }
-                            Task { await model.refreshThreads(includeArchived: true) }
-                        }
-                        .padding(.top, 12)
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 24)
-            .animation(Motion.spring, value: model.threads)
-        }
-        .background(t.surfaceLow)
-        .refreshable {
-            await model.refreshThreads(includeArchived: false)
-        }
-        .task {
-            await model.refreshThreads(includeArchived: false)
-        }
-    }
-
-    private func rowWithMenu(_ th: ThreadInfo, shape: UnevenRoundedRectangle) -> some View {
-        threadRow(th, shape: shape)
-            .contextMenu {
-                Button {
-                    model.toggleThreadPinned(id: th.id, pinned: !th.pinned)
-                } label: {
-                    Label(th.pinned ? "Unpin" : "Pin", systemImage: th.pinned ? "pin.slash" : "pin")
-                }
-                Button {
-                    model.settingsThreadId = th.id
-                } label: {
-                    Label("Thread settings", systemImage: "slider.horizontal.3")
-                }
-                Button {
-                    model.setThreadArchived(id: th.id, archived: !th.archived)
-                } label: {
-                    Label(th.archived ? "Unarchive" : "Archive", systemImage: th.archived ? "tray.and.arrow.up" : "archivebox")
-                }
-                Button(role: .destructive) {
-                    pendingDelete = th
-                } label: {
-                    Label("Delete thread", systemImage: "trash")
-                }
-            }
-    }
-
-    private var archiveList: some View {
-        let archived = (model.allThreads ?? []).filter(\.archived).sorted { $0.updated > $1.updated }
-        let q = archiveQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let hits = q.isEmpty ? archived : archived.filter {
-            $0.name.lowercased().contains(q)
-                || $0.project.lowercased().contains(q)
-                || $0.cwd.lowercased().contains(q)
-                || $0.last.lowercased().contains(q)
-        }
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Button {
-                        withAnimation(Motion.snappy) {
-                            model.showArchivedThreads = false
-                            archiveQuery = ""
-                        }
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(t.text)
-                            .frame(width: 42, height: 42)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Back")
-                    Text("Archived")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(t.text)
-                    Spacer()
-                    Text(q.isEmpty ? "\(archived.count)" : "\(hits.count) of \(archived.count)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(t.text3)
-                        .padding(.trailing, 8)
-                }
-                .padding(.top, 4)
-
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(t.text3)
-                    TextField("Search", text: $archiveQuery)
-                        .font(.system(size: 15))
-                        .foregroundStyle(t.text)
-                    if !archiveQuery.isEmpty {
-                        Button { archiveQuery = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 17))
-                                .foregroundStyle(t.text3)
-                                .frame(width: 36, height: 36)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Clear search")
-                    }
-                }
-                .padding(.leading, 14)
-                .padding(.trailing, archiveQuery.isEmpty ? 14 : 4)
-                .frame(minHeight: 42)
-                .background(t.containerHigh, in: Capsule())
-                .padding(.vertical, 8)
-
-                if hits.isEmpty {
-                    Text(q.isEmpty ? "Nothing archived yet." : "No matches")
-                        .font(.system(size: 14))
-                        .foregroundStyle(t.text3)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 32)
-                } else {
-                    ForEach(Array(hits.enumerated()), id: \.element.id) { idx, th in
-                        rowWithMenu(th, shape: segmentShape(index: idx, count: hits.count))
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 24)
-        }
-        .background(t.surfaceLow)
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 12) {
-            Text("No project threads yet")
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(t.text)
-            Text("Create a persistent thread for each project or domain.")
-                .font(.system(size: 14))
-                .foregroundStyle(t.text3)
-                .multilineTextAlignment(.center)
-            Button {
-                model.showCreateThreadSheet = true
-            } label: {
-                Text("New project thread")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(t.onPrimary)
-                    .padding(.horizontal, 20)
-                    .frame(height: 40)
-                    .background(t.primary, in: Capsule())
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 4)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 32)
-        .padding(.top, 80)
-    }
-
-    private func groupHeader(_ title: String, color: Color) -> some View {
-        Text(title)
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(color)
-            .padding(.leading, 16)
-            .padding(.top, 18)
-            .padding(.bottom, 6)
-    }
-
-    private func threadRow(_ th: ThreadInfo, shape: UnevenRoundedRectangle) -> some View {
-        let isAsk = th.pendingCards > 0 || !th.card.isEmpty
-        return Button {
-            model.selectThread(th.id)
-        } label: {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(isAsk ? t.warn : (th.busy ? t.primary : t.containerHigh))
-                        .frame(width: 42, height: 42)
-                    if th.busy && !isAsk {
-                        ProgressView().controlSize(.mini).tint(t.onPrimary)
-                    } else {
-                        Image(systemName: isAsk ? "exclamationmark" : "text.bubble")
-                            .font(.system(size: 17, weight: isAsk ? .bold : .regular))
-                            .foregroundStyle(isAsk ? t.onWarn : t.text2)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        if th.pinned {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(isAsk ? t.onWarnContainer : t.primary)
-                        }
-                        Text(th.name)
-                            .font(.system(size: 15, weight: (isAsk || th.unread) ? .semibold : .medium))
-                            .foregroundStyle(isAsk ? t.onWarnContainer : t.text)
-                            .lineLimit(1)
-                        if !th.project.isEmpty && th.project != th.name {
-                            Text(th.project)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(isAsk ? t.onWarnContainer.opacity(0.85) : t.text2)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(
-                                    isAsk ? t.onWarnContainer.opacity(0.14) : t.containerHigh,
-                                    in: Capsule()
-                                )
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-                        let ts = th.updated > 0 ? th.updated : th.created
-                        if ts > 0 {
-                            Text(th.archived ? whenText(ts) : shortAge(ts))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(isAsk ? t.onWarnContainer.opacity(0.75) : t.text3)
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        let preview: String = {
-                            if isAsk { return th.card.isEmpty ? "\(max(1, th.pendingCards)) waiting" : th.card }
-                            if th.busy { return th.doing.isEmpty ? (th.turnDoing.isEmpty ? "Working\u{2026}" : th.turnDoing) : th.doing }
-                            if !th.last.isEmpty { return th.last }
-                            if !th.cwd.isEmpty { return th.cwd }
-                            return "Ready to chat"
-                        }()
-                        Text(preview)
-                            .font(.system(size: 13))
-                            .foregroundStyle(isAsk ? t.onWarnContainer.opacity(0.85) : (th.busy ? t.primary : t.text3))
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        if th.pendingCards > 0 {
-                            Text(th.pendingCards > 99 ? "99+" : "\(th.pendingCards)")
-                                .font(.system(size: 11, weight: .bold).monospacedDigit())
-                                .foregroundStyle(t.onWarn)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(t.warn, in: Capsule())
-                        } else if th.unreadCount > 0 {
-                            Text(th.unreadCount > 99 ? "99+" : "\(th.unreadCount)")
-                                .font(.system(size: 11, weight: .bold).monospacedDigit())
-                                .foregroundStyle(t.onPrimary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(t.primary, in: Capsule())
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 11)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isAsk ? t.warnContainer : t.container, in: shape)
-            .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-/// Shared Archived section shortcut row used on Threads, Agents, and Tasks.
+/// Shared Archived section shortcut row used on Agents and Tasks.
 struct ArchivedSectionRow: View {
     let subtitle: String
     let action: () -> Void
@@ -873,18 +540,57 @@ struct ThreadFormSheet: View {
         return ["low", "medium", "high", "xhigh", "max"]
     }
 
+    private var hasIdent: Bool {
+        !project.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    fieldLabel("Name")
-                    TextField("e.g. webapp, infra", text: $name)
+                    if editing == nil {
+                        let available = model.projectSuggestions.filter { !$0.hasThread }
+                        if !available.isEmpty {
+                            fieldLabel("Projects")
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(Array(available.prefix(8))) { proj in
+                                        Button {
+                                            projectTouched = true
+                                            project = proj.name
+                                            name = proj.name
+                                            if !proj.cwd.isEmpty { cwd = proj.cwd }
+                                        } label: {
+                                            Text(proj.name)
+                                                .font(.system(size: 13, weight: .medium))
+                                                .foregroundStyle(t.onPrimaryContainer)
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6)
+                                                .background(t.primaryContainer, in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    fieldLabel("Project")
+                    TextField("e.g. webapp, infra", text: $project)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                         .padding(12)
                         .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .onChange(of: name) { _, _ in syncDerivedProject() }
+                        .onChange(of: project) { _, next in
+                            if next != deriveProjectKey(cwd: cwd, name: name) {
+                                projectTouched = true
+                            }
+                        }
 
-                    fieldLabel("Folder (optional)")
-                    TextField("~/project", text: $cwd)
+                    fieldLabel("Folder")
+                    TextField("~/src/webapp", text: $cwd)
                         .font(.system(size: 14, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -913,17 +619,11 @@ struct ThreadFormSheet: View {
                         }
                     }
 
-                    fieldLabel("Board project")
-                    TextField("Auto-derived from folder or name", text: $project)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    fieldLabel("Display name (optional)")
+                    TextField("Defaults to project", text: $name)
                         .padding(12)
                         .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .onChange(of: project) { _, next in
-                            if next != deriveProjectKey(cwd: cwd, name: name) {
-                                projectTouched = true
-                            }
-                        }
+                        .onChange(of: name) { _, _ in syncDerivedProject() }
 
                     if harnessEntries.count > 1 {
                         fieldLabel("Harness")
@@ -1025,7 +725,7 @@ struct ThreadFormSheet: View {
                 .padding(20)
             }
             .background(t.container.ignoresSafeArea())
-            .navigationTitle(editing == nil ? "New project thread" : "Edit \(editing?.name ?? "thread")")
+            .navigationTitle(editing == nil ? "Add project thread" : "Edit \(editing?.name ?? "thread")")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -1036,17 +736,15 @@ struct ThreadFormSheet: View {
                         submit()
                     }
                     .fontWeight(.semibold)
-                    .disabled(submitting || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(submitting || !hasIdent)
                 }
             }
         }
         .presentationDetents([.large])
         .task {
-            if model.threadsDefaults.isEmpty {
-                await model.refreshThreads(includeArchived: false)
-                if editing == nil && cwd.isEmpty {
-                    cwd = jsonStr(model.threadsDefaults, "cwd")
-                }
+            await model.refreshThreads(includeArchived: false)
+            if editing == nil && cwd.isEmpty {
+                cwd = jsonStr(model.threadsDefaults, "cwd")
             }
         }
     }
@@ -1061,9 +759,13 @@ struct ThreadFormSheet: View {
     }
 
     private func submit() {
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawProj = project.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanProj = rawProj.isEmpty ? deriveProjectKey(cwd: cleanCwd, name: rawName) : rawProj
+        let cleanName = rawName.isEmpty ? cleanProj : rawName
         guard !cleanName.isEmpty else {
-            error = "Name is required."
+            error = "Project or folder is required."
             return
         }
         submitting = true
@@ -1073,8 +775,8 @@ struct ThreadFormSheet: View {
                 let cleanInstr = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
                 var body: [String: Any] = [
                     "name": cleanName,
-                    "cwd": cwd.trimmingCharacters(in: .whitespacesAndNewlines),
-                    "project": project.trimmingCharacters(in: .whitespacesAndNewlines),
+                    "cwd": cleanCwd,
+                    "project": cleanProj,
                     "mode": selectedMode.isEmpty ? "default" : selectedMode,
                 ]
                 if cleanInstr.isEmpty {
@@ -1091,8 +793,8 @@ struct ThreadFormSheet: View {
             } else {
                 let res = await model.createProjectThread(
                     name: cleanName,
-                    cwd: cwd,
-                    project: project,
+                    cwd: cleanCwd,
+                    project: cleanProj,
                     harness: selectedHarness,
                     model: selectedModel,
                     effort: selectedEffort,

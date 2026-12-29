@@ -22,12 +22,18 @@ struct Answer {
 enum Destination: Hashable {
     case chat
     case search
-    case threads
     case agents
     case watches
     case files
     case usage
     case settings
+}
+
+struct ProjectSuggestion: Identifiable, Hashable {
+    let name: String
+    let cwd: String
+    let hasThread: Bool
+    var id: String { name }
 }
 
 /// Pushed detail route inside the main navigation stack.
@@ -220,7 +226,6 @@ final class Model {
             sendPresence(focused: true)
         }
     }
-    var showArchivedThreads = false
     var composerHeight: CGFloat = 68
     var themeId: String {
         didSet { UserDefaults.standard.set(themeId, forKey: "themeId") }
@@ -325,6 +330,7 @@ final class Model {
     private(set) var threadsArchived = 0
     private(set) var threadsDefaults: [String: Any] = [:]
     private(set) var recentCwds: [String] = []
+    private(set) var projectSuggestions: [ProjectSuggestion] = []
     private(set) var harnessesJSON: [String: Any] = [:]
     private(set) var threadMetrics: [String: Any]? = nil
     private(set) var taskBoard: TaskBoard?
@@ -990,7 +996,6 @@ final class Model {
         detailLoading = false
         detailMetrics = nil
         navPath = []
-        showArchivedThreads = false
         activeThreadId = nil
         showCreateThreadSheet = false
         settingsThreadId = nil
@@ -1000,6 +1005,7 @@ final class Model {
         threadSwitchGen += 1
         threadsDefaults = [:]
         recentCwds = []
+        projectSuggestions = []
         harnessesJSON = [:]
         threadMetrics = nil
         destination = .chat
@@ -1352,6 +1358,17 @@ final class Model {
         }
         if let cwds = obj["recent_cwds"] as? [String] {
             recentCwds = cwds
+        }
+        if let projs = obj["projects"] as? [[String: Any]] {
+            projectSuggestions = projs.compactMap { p in
+                let name = jsonStr(p, "name").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { return nil }
+                return ProjectSuggestion(
+                    name: name,
+                    cwd: jsonStr(p, "cwd"),
+                    hasThread: (p["has_thread"] as? Bool) ?? false
+                )
+            }
         }
         if let h = obj["harnesses"] as? [String: Any] {
             harnessesJSON = h
@@ -1779,9 +1796,8 @@ final class Model {
 
     // MARK: - Navigation & Jumping
 
-    func navigate(to dest: Destination, archivedThreads: Bool = false) {
+    func navigate(to dest: Destination) {
         navPath = []
-        showArchivedThreads = dest == .threads ? archivedThreads : false
         destination = dest
     }
 
@@ -2335,14 +2351,31 @@ final class Model {
     func refreshThreads(includeArchived: Bool = false) async {
         let path = includeArchived ? "api/threads?archived=1" : "api/threads"
         if let r = try? await api.get(path) {
-            if includeArchived {
-                let list = (r["list"] as? [[String: Any]]) ?? (r["threads"] as? [[String: Any]]) ?? []
-                allThreads = list.compactMap(ThreadInfo.init)
-                if let n = (r["archived"] as? NSNumber)?.intValue {
-                    threadsArchived = max(0, n)
+            if let list = (r["threads"] as? [[String: Any]]) ?? (r["list"] as? [[String: Any]]) {
+                let parsed = list.compactMap(ThreadInfo.init)
+                allThreads = parsed
+                let open = parsed.filter { !$0.archived }
+                if !includeArchived || threads.isEmpty {
+                    threads = open
                 }
-            } else {
-                applyThreads(r)
+                threadsArchived = parsed.filter(\.archived).count
+            }
+            if let def = r["defaults"] as? [String: Any] {
+                threadsDefaults = def
+            }
+            if let cwds = r["recent_cwds"] as? [String] {
+                recentCwds = cwds
+            }
+            if let projs = r["projects"] as? [[String: Any]] {
+                projectSuggestions = projs.compactMap { p in
+                    let name = jsonStr(p, "name").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty else { return nil }
+                    return ProjectSuggestion(
+                        name: name,
+                        cwd: jsonStr(p, "cwd"),
+                        hasThread: (p["has_thread"] as? Bool) ?? false
+                    )
+                }
             }
         }
     }
@@ -2358,9 +2391,13 @@ final class Model {
         instructions: String
     ) async -> Result<ThreadInfo, String> {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty else { return .failure("Name is required.") }
+        let cleanCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanProject = project.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty || !cleanProject.isEmpty || !cleanCwd.isEmpty else {
+            return .failure("Project or folder is required.")
+        }
         var body: [String: Any] = [
-            "name": cleanName,
+            "name": cleanName.isEmpty ? cleanProject : cleanName,
             "cwd": cwd.trimmingCharacters(in: .whitespacesAndNewlines),
             "project": project.trimmingCharacters(in: .whitespacesAndNewlines),
             "mode": mode.isEmpty ? "default" : mode,
@@ -2635,7 +2672,6 @@ final class Model {
             }
             return chatLane == "c" ? "chat" : (chatLane == "t" ? "trajectory" : "tasks")
         case .search: return "search"
-        case .threads: return "threads"
         case .agents: return "agents"
         case .watches: return "watches"
         case .files: return "files"
