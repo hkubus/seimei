@@ -9,7 +9,9 @@ use seimei_client::models::{EventRecord, SwarmInfo, SwarmMemberInfo, WorkerInfo}
 use crate::app::SeimeiApp;
 use crate::assets::{Icon, icon};
 use crate::components::markdown::render_markdown;
-use crate::components::widgets::{focus_ring_style, icon_btn, modal_sheet, text_btn, tonal_pill};
+use crate::components::widgets::{
+    focus_ring_style, icon_btn_titled, modal_sheet, text_btn, tonal_pill, tonal_pill_disabled,
+};
 use crate::motion::{effects_fast, fade_in_fast_animation, is_reduced_motion, spatial_fast};
 use crate::shapes::shaped_badge;
 use crate::theme::{AlphaExt, M3Shape, M3Type, SeimeiTheme, state_layer_hover, state_layer_press, tabular_font};
@@ -503,9 +505,11 @@ pub(crate) fn render_swarm_page(
         .flex()
         .items_center()
         .gap(px(4.0))
-        .child(icon_btn("swarm-back", Icon::Back, 22.0, t.text).on_click(cx.listener(|app, _, _, cx| {
-            app.close_swarm_detail(cx);
-        })))
+        .child(icon_btn_titled("swarm-back", Icon::Back, 22.0, t.text, "Back", t).on_click(cx.listener(
+            |app, _, _, cx| {
+                app.close_swarm_detail(cx);
+            },
+        )))
         .child(
             div()
                 .flex_1()
@@ -669,22 +673,18 @@ pub(crate) fn render_swarm_page(
     let id_stop = swarm.id.clone();
     let id_close = swarm.id.clone();
 
-    let mut pause_btn = tonal_pill("swarm-act-pause", "Pause", t);
+    let mut pause_btn = tonal_pill_disabled("swarm-act-pause", "Pause", !can_pause, t);
     if can_pause {
         pause_btn = pause_btn.on_click(cx.listener(move |app, _, _, cx| {
             app.request_pause_swarm(id_pause.clone(), cx);
         }));
-    } else {
-        pause_btn = pause_btn.opacity(0.4).cursor_default();
     }
 
-    let mut stop_btn = tonal_pill("swarm-act-stop", "Stop", t);
+    let mut stop_btn = tonal_pill_disabled("swarm-act-stop", "Stop", !active, t);
     if active {
         stop_btn = stop_btn.on_click(cx.listener(move |app, _, _, cx| {
             app.request_stop_swarm(id_stop.clone(), cx);
         }));
-    } else {
-        stop_btn = stop_btn.opacity(0.4).cursor_default();
     }
 
     let close_btn = text_btn("swarm-act-close", "Close", true, t).on_click(cx.listener(move |app, _, _, cx| {
@@ -737,6 +737,8 @@ pub(crate) fn render_swarm_page(
         let press = state_layer_press(send_fg, send_bg);
         send_btn = send_btn
             .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|s| focus_ring_style(s, t))
             .hover(move |s| s.bg(hover))
             .active(move |s| {
                 let s = s.bg(press);
@@ -748,6 +750,8 @@ pub(crate) fn render_swarm_page(
         if !reduced {
             send_btn = send_btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
         }
+    } else {
+        send_btn = send_btn.opacity(0.38);
     }
 
     let foot = div()

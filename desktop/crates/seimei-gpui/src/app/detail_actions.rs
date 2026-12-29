@@ -985,7 +985,6 @@ impl SeimeiApp {
         crate::smooth_scroll::cancel(crate::smooth_scroll::DIFF);
         self.save_current_detail_draft(cx);
         self.session_poll_task = None;
-        self.thread_seen_task = None;
         self.state.detail_open_gen = self.state.detail_open_gen.wrapping_add(1);
         self.state.detail = None;
         self.update_presence(None);
@@ -1265,9 +1264,16 @@ impl SeimeiApp {
         });
     }
 
-    /// Debounced 800ms `thread_seen` sync gated on window focus, with immediate optimistic unread clear.
+    /// Debounced 800ms per-thread `thread_seen` sync with immediate optimistic unread clear.
     pub(crate) fn schedule_thread_seen(&mut self, tid: String, last_ev: u64, cx: &mut Context<Self>) {
         if last_ev == 0 {
+            return;
+        }
+        if !self.host.current_presence().focused
+            || self.state.tab != Tab::Chat
+            || self.state.has_open_page()
+            || self.state.active_thread.as_deref() != Some(tid.as_str())
+        {
             return;
         }
         for th in self.state.threads.iter_mut().chain(self.state.threads_all.iter_mut()) {
@@ -1275,25 +1281,28 @@ impl SeimeiApp {
                 th.unread = 0;
             }
         }
-        self.thread_seen_task = Some(cx.spawn(async move |weak, cx| {
+        let target_ev = self.thread_seen_tasks.get(&tid).map(|(prev, _)| (*prev).max(last_ev)).unwrap_or(last_ev);
+        let auth_gen_at_start = self.auth_gen;
+        let tid_task = tid.clone();
+        let task = cx.spawn(async move |weak, cx| {
             cx.background_executor().timer(Duration::from_millis(THREAD_SEEN_DEBOUNCE_MS)).await;
             let _ =
                 weak.update(cx, |app, _| {
-                    if !app.host.current_presence().focused
-                        || app.state.tab != Tab::Chat
-                        || app.state.has_open_page()
-                        || app.state.active_thread.as_deref() != Some(tid.as_str())
-                    {
+                    if app.thread_seen_tasks.get(&tid_task).is_some_and(|(ev, _)| *ev == target_ev) {
+                        app.thread_seen_tasks.remove(&tid_task);
+                    }
+                    if app.auth_gen != auth_gen_at_start {
                         return;
                     }
                     if let Some(c) = app.client.clone() {
-                        let tid_send = tid.clone();
+                        let tid_send = tid_task.clone();
                         drop(app.runtime.dispatch(async move {
-                            c.thread_seen(&tid_send, last_ev).await.map_err(|e| e.to_string())
+                            c.thread_seen(&tid_send, target_ev).await.map_err(|e| e.to_string())
                         }));
                     }
                 });
-        }));
+        });
+        self.thread_seen_tasks.insert(tid, (target_ev, task));
     }
 
     /// Handles snackbar action clicks registered by detail actions (Undo archive).
@@ -1385,7 +1394,6 @@ impl SeimeiApp {
     pub fn open_worker_detail(&mut self, id: String, cx: &mut Context<Self>) {
         self.save_current_detail_draft(cx);
         self.session_poll_task = None;
-        self.thread_seen_task = None;
         self.state.detail_open_gen = self.state.detail_open_gen.wrapping_add(1);
         let open_gen = self.state.detail_open_gen;
         self.state.drawer_open = false;
@@ -1489,7 +1497,6 @@ impl SeimeiApp {
     pub fn open_session_detail(&mut self, pid: u64, cx: &mut Context<Self>) {
         self.save_current_detail_draft(cx);
         self.session_poll_task = None;
-        self.thread_seen_task = None;
         self.state.detail_open_gen = self.state.detail_open_gen.wrapping_add(1);
         self.state.drawer_open = false;
         self.state.open_swarm_id = None;

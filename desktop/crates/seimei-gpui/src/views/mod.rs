@@ -294,8 +294,13 @@ pub fn render_sheet_focused(
             .absolute()
             .inset_0()
             .track_focus(fh)
-            .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
                 if is_emergency_stop_key(ev) {
+                    return;
+                }
+                if crate::components::widgets::handle_tab_traversal(ev, window, cx) {
+                    cx.stop_propagation();
+                    cx.notify();
                     return;
                 }
                 if ev.keystroke.key.as_str() == "escape" {

@@ -19,8 +19,8 @@ use serde_json::Value;
 use crate::app::SeimeiApp;
 use crate::assets::{Icon, icon};
 use crate::components::widgets::{
-    apply_group_radii, apply_stateful_group_radii, empty_state, filled_pill, icon_btn_titled, m3_switch, modal_sheet,
-    text_btn, tonal_pill,
+    apply_group_radii, apply_stateful_group_radii, empty_state, filled_pill, filled_pill_disabled, icon_btn_titled,
+    m3_switch, modal_sheet, text_btn, text_btn_disabled, tonal_pill, tonal_pill_disabled,
 };
 use crate::motion::{effects_fast, fade_in_fast_animation, is_reduced_motion, spatial_fast};
 use crate::shapes::{morph_loader, shaped_badge};
@@ -505,10 +505,9 @@ pub fn render_search_with_window(app: &SeimeiApp, window: &Window, cx: &mut Cont
             let q = query_val;
             let loading = app.state.search_loading;
             content = content.child(
-                tonal_pill("search-more", if loading { "Loading..." } else { "Older matches" }, t)
+                tonal_pill_disabled("search-more", if loading { "Loading..." } else { "Older matches" }, loading, t)
                     .self_center()
                     .mt(px(14.0))
-                    .when(loading, |el| el.opacity(0.5).cursor_default())
                     .when(!loading, |el| {
                         el.on_click(cx.listener(move |app, _, _, cx| app.run_search(q.clone(), Some(last_t), cx)))
                     }),
@@ -2163,40 +2162,36 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
             let show_source = artifact_source_visible(id, is_svg);
             let svg_preview = if is_svg && loaded { crate::components::charts::rasterize_svg(&src, 2.0) } else { None };
 
-            let copy_btn = tonal_pill("art-copy", "Copy", t)
-                .h(px(36.0))
-                .when(!loaded, |el| el.opacity(0.45).cursor_default())
-                .when(loaded, |el| {
-                    el.on_click(cx.listener(move |app, _, _, cx| {
-                        crate::app::chat_actions::write_clipboard_text(src_copy.clone(), cx);
-                        app.show_snack("Copied source".into(), None, cx);
-                    }))
-                });
+            let copy_btn = tonal_pill_disabled("art-copy", "Copy", !loaded, t).h(px(36.0)).when(loaded, |el| {
+                el.on_click(cx.listener(move |app, _, _, cx| {
+                    crate::app::chat_actions::write_clipboard_text(src_copy.clone(), cx);
+                    app.show_snack("Copied source".into(), None, cx);
+                }))
+            });
 
-            let dl_btn = tonal_pill("art-dl", "Download", t)
-                .h(px(36.0))
-                .when(!loaded, |el| el.opacity(0.45).cursor_default())
-                .when(loaded, |el| {
-                    el.on_click(cx.listener(move |app, _, _, cx| {
-                        app.download_artifact_to_exports(art_id_dl.clone(), title_dl.clone(), kind_dl.clone(), cx);
-                    }))
-                });
+            let dl_btn = tonal_pill_disabled("art-dl", "Download", !loaded, t).h(px(36.0)).when(loaded, |el| {
+                el.on_click(cx.listener(move |app, _, _, cx| {
+                    app.download_artifact_to_exports(art_id_dl.clone(), title_dl.clone(), kind_dl.clone(), cx);
+                }))
+            });
 
-            let toggle_btn =
-                text_btn("art-toggle-src", if show_source { "Hide source" } else { "Show source" }, false, t)
-                    .h(px(36.0))
-                    .when(!loaded, |el| el.opacity(0.45).cursor_default())
-                    .when(loaded, |el| {
-                        el.on_click(cx.listener(move |_, _, _, cx| {
-                            toggle_artifact_source(&art_id_toggle);
-                            cx.notify();
-                        }))
-                    });
+            let toggle_btn = text_btn_disabled(
+                "art-toggle-src",
+                if show_source { "Hide source" } else { "Show source" },
+                false,
+                !loaded,
+                t,
+            )
+            .h(px(36.0))
+            .when(loaded, |el| {
+                el.on_click(cx.listener(move |_, _, _, cx| {
+                    toggle_artifact_source(&art_id_toggle);
+                    cx.notify();
+                }))
+            });
 
-            let browser_btn = filled_pill("art-browser", "Open in browser", t)
-                .h(px(36.0))
-                .when(!loaded, |el| el.opacity(0.45).cursor_default())
-                .when(loaded, |el| {
+            let browser_btn =
+                filled_pill_disabled("art-browser", "Open in browser", !loaded, t).h(px(36.0)).when(loaded, |el| {
                     el.on_click(cx.listener(move |app, _, _, cx| {
                         app.open_artifact_in_browser(art_id_open.clone(), title_open.clone(), kind_open.clone(), cx);
                     }))

@@ -155,6 +155,11 @@ pub fn icon(kind: Icon, size: f32, color: Hsla) -> Svg {
     svg().path(kind.path()).size(px(size)).text_color(color).flex_none()
 }
 
+/// Renders an icon whose stroke color inherits the parent element's `text_color` (including hover/press styles).
+pub fn icon_inherited(kind: Icon, size: f32) -> Svg {
+    svg().path(kind.path()).size(px(size)).flex_none()
+}
+
 macro_rules! stroke_svg {
     ($body:expr, $w:expr) => {
         Cow::Borrowed(

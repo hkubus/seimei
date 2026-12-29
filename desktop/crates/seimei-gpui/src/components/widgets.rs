@@ -64,6 +64,20 @@ pub fn is_activate_key(ev: &KeyDownEvent) -> bool {
     !m.control && !m.alt && !m.platform && matches!(ev.keystroke.key.as_str(), "enter" | "space")
 }
 
+/// Moves focus to the next or previous tab stop on unmodified `Tab` / `Shift-Tab`.
+pub fn handle_tab_traversal(ev: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
+    let m = ev.keystroke.modifiers;
+    if ev.keystroke.key.as_str() != "tab" || m.control || m.alt || m.platform {
+        return false;
+    }
+    if m.shift {
+        window.focus_prev(cx);
+    } else {
+        window.focus_next(cx);
+    }
+    true
+}
+
 /// Applies the M3E `:focus-visible` 2px `theme.primary` ring style matching `web/style.css:56-57`.
 pub fn focus_ring_style(s: StyleRefinement, theme: &SeimeiTheme) -> StyleRefinement {
     s.border_2().border_color(theme.primary)
@@ -87,14 +101,21 @@ pub enum AutofocusAction {
     Paste,
 }
 
-/// Returns true when any unsettled secret approval card is currently open in `events`.
+/// Returns true when any unsettled, non-expired secret approval card is currently open in `events`.
 pub fn has_open_secret_card(events: &[EventRecord], outcomes: &HashMap<String, Value>) -> bool {
+    let now = seimei_client::format::now_secs();
     events.iter().any(|ev| {
         if ev.kind != "approval" {
             return false;
         }
         let is_secret = ev.extra.get("secret").is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
         if !is_secret {
+            return false;
+        }
+        if ev.str_field("status").is_some() || ev.str_field("decision").is_some() {
+            return false;
+        }
+        if crate::state::is_expired(ev.f64_field("expires").unwrap_or(0.0), now) {
             return false;
         }
         let aid = ev.str_field("aid").unwrap_or("");
@@ -313,10 +334,9 @@ fn pill_btn(
     bg: Hsla,
     fg: Hsla,
     semibold: bool,
+    disabled: bool,
     theme: &SeimeiTheme,
 ) -> Stateful<Div> {
-    let hover = state_layer_hover(fg, bg);
-    let press = state_layer_press(fg, bg);
     let reduced = is_reduced_motion();
     let mut el = M3Type::LABEL_LG.apply(
         div()
@@ -329,30 +349,60 @@ fn pill_btn(
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(8.0))
+            .gap(px(8.0)),
+    );
+    if semibold {
+        el = el.font_weight(FontWeight::SEMIBOLD);
+    }
+    if disabled {
+        el = el.opacity(0.38);
+    } else {
+        let hover = state_layer_hover(fg, bg);
+        let press = state_layer_press(fg, bg);
+        el = el
             .cursor_pointer()
+            .tab_index(0)
             .focus_visible(|s| focus_ring_style(s, theme))
             .hover(move |s| s.bg(hover))
             .active(move |s| {
                 let s = s.bg(press);
                 if reduced { s } else { s.rounded(px(M3Shape::MD)) }
-            }),
-    );
-    if semibold {
-        el = el.font_weight(FontWeight::SEMIBOLD);
+            });
+        if !reduced {
+            el = el.transitions(|t| t.rounded(spatial_fast()).bg(effects_fast()));
+        }
     }
-    let el = el.child(label.into());
-    if reduced { el } else { el.transitions(|t| t.rounded(spatial_fast()).bg(effects_fast())) }
+    el.child(label.into())
 }
 
 /// M3E filled primary pill button (`.btn.filled`, 48px height, morphs corner radius on active).
 pub fn filled_pill(id: impl Into<ElementId>, label: impl Into<String>, theme: &SeimeiTheme) -> Stateful<Div> {
-    pill_btn(id, label, theme.primary, theme.on_primary, true, theme)
+    pill_btn(id, label, theme.primary, theme.on_primary, true, false, theme)
+}
+
+/// M3E filled primary pill button with proper disabled state (no pointer, hover, active, or focus ring).
+pub fn filled_pill_disabled(
+    id: impl Into<ElementId>,
+    label: impl Into<String>,
+    disabled: bool,
+    theme: &SeimeiTheme,
+) -> Stateful<Div> {
+    pill_btn(id, label, theme.primary, theme.on_primary, true, disabled, theme)
 }
 
 /// M3E tonal pill button (`.btn.tonal`).
 pub fn tonal_pill(id: impl Into<ElementId>, label: impl Into<String>, theme: &SeimeiTheme) -> Stateful<Div> {
-    pill_btn(id, label, theme.tonal, theme.on_tonal, false, theme)
+    pill_btn(id, label, theme.tonal, theme.on_tonal, false, false, theme)
+}
+
+/// M3E tonal pill button with proper disabled state (no pointer, hover, active, or focus ring).
+pub fn tonal_pill_disabled(
+    id: impl Into<ElementId>,
+    label: impl Into<String>,
+    disabled: bool,
+    theme: &SeimeiTheme,
+) -> Stateful<Div> {
+    pill_btn(id, label, theme.tonal, theme.on_tonal, false, disabled, theme)
 }
 
 /// M3E text button (`.btn.text`).
@@ -362,52 +412,82 @@ pub fn text_btn(
     danger: bool,
     theme: &SeimeiTheme,
 ) -> Stateful<Div> {
-    let fg = if danger { theme.error } else { theme.primary };
+    text_btn_disabled(id, label, danger, false, theme)
+}
+
+/// M3E text button with proper disabled state (no pointer, hover, active, or focus ring).
+pub fn text_btn_disabled(
+    id: impl Into<ElementId>,
+    label: impl Into<String>,
+    danger: bool,
+    disabled: bool,
+    theme: &SeimeiTheme,
+) -> Stateful<Div> {
+    let fg = if danger {
+        theme.error
+    } else {
+        crate::theme::ensure_contrast(theme.primary, theme.container, theme.text, 4.5)
+    };
     let base_bg = fg.with_alpha(0.0);
-    let hover = state_layer_hover(fg, gpui::transparent_black());
-    let press = state_layer_press(fg, gpui::transparent_black());
     let reduced = is_reduced_motion();
-    let el = M3Type::LABEL_LG
-        .apply(
-            div()
-                .id(id)
-                .h(px(48.0))
-                .px(px(16.0))
-                .rounded(px(24.0))
-                .bg(base_bg)
-                .text_color(fg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .focus_visible(|s| focus_ring_style(s, theme))
-                .hover(move |s| s.bg(hover))
-                .active(move |s| s.bg(press)),
-        )
-        .child(label.into());
-    if reduced { el } else { el.transitions(|t| t.bg(effects_fast())) }
+    let mut el = M3Type::LABEL_LG.apply(
+        div()
+            .id(id)
+            .h(px(48.0))
+            .px(px(16.0))
+            .rounded(px(24.0))
+            .bg(base_bg)
+            .text_color(fg)
+            .flex()
+            .items_center()
+            .justify_center(),
+    );
+    if disabled {
+        el = el.opacity(0.38);
+    } else {
+        let hover = state_layer_hover(fg, gpui::transparent_black());
+        let press = state_layer_press(fg, gpui::transparent_black());
+        el = el
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|s| focus_ring_style(s, theme))
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(press));
+        if !reduced {
+            el = el.transitions(|t| t.bg(effects_fast()));
+        }
+    }
+    el.child(label.into())
 }
 
 /// Circular 48x48 header / toolbar icon button (`.icon-btn`) with M3E hover/press state layers.
 pub fn icon_btn(id: impl Into<ElementId>, kind: Icon, icon_size: f32, color: Hsla) -> Stateful<Div> {
+    icon_btn_disabled(id, kind, icon_size, color, false)
+}
+
+/// Circular 48x48 icon button with proper disabled state (no pointer, hover, active, or tab stop).
+pub fn icon_btn_disabled(
+    id: impl Into<ElementId>,
+    kind: Icon,
+    icon_size: f32,
+    color: Hsla,
+    disabled: bool,
+) -> Stateful<Div> {
     let base_bg = color.with_alpha(0.0);
-    let hover = state_layer_hover(color, gpui::transparent_black());
-    let press = state_layer_press(color, gpui::transparent_black());
     let reduced = is_reduced_motion();
-    let el = div()
-        .id(id)
-        .size(px(48.0))
-        .flex_none()
-        .rounded_full()
-        .bg(base_bg)
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(press))
-        .child(icon(kind, icon_size, color));
-    if reduced { el } else { el.transitions(|t| t.bg(effects_fast())) }
+    let mut el =
+        div().id(id).size(px(48.0)).flex_none().rounded_full().bg(base_bg).flex().items_center().justify_center();
+    if disabled {
+        el = el.opacity(0.38);
+    } else {
+        let hover = state_layer_hover(color, gpui::transparent_black());
+        let press = state_layer_press(color, gpui::transparent_black());
+        el = el.cursor_pointer().tab_index(0).hover(move |s| s.bg(hover)).active(move |s| s.bg(press));
+        if !reduced {
+            el = el.transitions(|t| t.bg(effects_fast()));
+        }
+    }
+    el.child(icon(kind, icon_size, color))
 }
 
 /// Circular 48x48 header / toolbar icon button with `:focus-visible` ring and M3 hover tooltip (`P3-C05`).
@@ -419,9 +499,24 @@ pub fn icon_btn_titled(
     title: impl Into<SharedString>,
     theme: &SeimeiTheme,
 ) -> Stateful<Div> {
-    icon_btn(id, kind, icon_size, color)
-        .focus_visible(|s| focus_ring_style(s, theme))
-        .tooltip(tooltip_view(title, theme))
+    icon_btn_titled_disabled(id, kind, icon_size, color, title, false, theme)
+}
+
+/// Circular 48x48 titled icon button with proper disabled state (no pointer, hover, active, or focus ring).
+pub fn icon_btn_titled_disabled(
+    id: impl Into<ElementId>,
+    kind: Icon,
+    icon_size: f32,
+    color: Hsla,
+    title: impl Into<SharedString>,
+    disabled: bool,
+    theme: &SeimeiTheme,
+) -> Stateful<Div> {
+    let mut el = icon_btn_disabled(id, kind, icon_size, color, disabled).tooltip(tooltip_view(title, theme));
+    if !disabled {
+        el = el.focus_visible(|s| focus_ring_style(s, theme));
+    }
+    el
 }
 
 /// Numeric unread/attention pill badge (`.nbadge`) with OpenType tabular numerals.
@@ -496,6 +591,7 @@ pub fn connected_segmented_button(
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
+                .tab_index(0)
                 .focus_visible(|s| focus_ring_style(s, theme))
                 .hover(move |s| s.bg(hover))
                 .active(move |s| {
@@ -551,6 +647,7 @@ pub fn m3_switch(id: impl Into<ElementId>, checked: bool, theme: &SeimeiTheme) -
         .flex()
         .items_center()
         .cursor_pointer()
+        .tab_index(0)
         .focus_visible(|s| focus_ring_style(s, theme))
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(press))
@@ -728,6 +825,10 @@ pub fn modal_sheet_with_options(
             if is_emergency_stop_key(ev) {
                 return;
             }
+            if handle_tab_traversal(ev, window, cx) {
+                cx.stop_propagation();
+                return;
+            }
             if ev.keystroke.key.as_str() == "escape" {
                 cx.stop_propagation();
                 on_close_key(window, cx);
@@ -883,6 +984,10 @@ pub fn confirm_dialog_view_responsive(
             if is_emergency_stop_key(ev) {
                 return;
             }
+            if handle_tab_traversal(ev, window, cx) {
+                cx.stop_propagation();
+                return;
+            }
             let m = ev.keystroke.modifiers;
             match ev.keystroke.key.as_str() {
                 "escape" => {
@@ -952,8 +1057,9 @@ pub fn snackbar_view_positioned(
     bar = bar.child(div().flex_1().min_w_0().child(snack.text));
 
     if let Some(lbl) = snack.action_label {
-        let action_hover = state_layer_hover(theme.inverse_primary, theme.text);
-        let action_press = state_layer_press(theme.inverse_primary, theme.text);
+        let action_fg = crate::theme::ensure_contrast(theme.inverse_primary, theme.text, theme.surface, 4.5);
+        let action_hover = state_layer_hover(action_fg, theme.text);
+        let action_press = state_layer_press(action_fg, theme.text);
         let close_hover = state_layer_hover(theme.surface, theme.text);
         let close_press = state_layer_press(theme.surface, theme.text);
         let mut act = M3Type::LABEL_LG
@@ -965,11 +1071,12 @@ pub fn snackbar_view_positioned(
                     .px(px(16.0))
                     .rounded(px(24.0))
                     .bg(theme.text)
-                    .text_color(theme.inverse_primary)
+                    .text_color(action_fg)
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
+                    .tab_index(0)
                     .focus_visible(|s| focus_ring_style(s, theme))
                     .hover(move |s| s.bg(action_hover))
                     .active(move |s| s.bg(action_press))
@@ -987,6 +1094,7 @@ pub fn snackbar_view_positioned(
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .tab_index(0)
             .focus_visible(|s| focus_ring_style(s, theme))
             .hover(move |s| s.bg(close_hover))
             .active(move |s| s.bg(close_press))

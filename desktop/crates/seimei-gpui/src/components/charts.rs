@@ -25,11 +25,12 @@ use seimei_client::markdown::Inline;
 use seimei_client::tex::{esc_xml, format_latex};
 
 use crate::app::SeimeiApp;
-use crate::assets::{Icon, icon};
+use crate::assets::{Icon, icon, icon_inherited};
 use crate::components::markdown::render_styled_segment;
-use crate::components::widgets::modal_sheet;
+use crate::components::widgets::{focus_ring_style, modal_sheet, tooltip_view};
+use crate::motion::{effects_fast, is_reduced_motion};
 use crate::state::ActiveSheet;
-use crate::theme::{AlphaExt, M3Shape, SeimeiTheme, mono_font};
+use crate::theme::{AlphaExt, M3Shape, SeimeiTheme, mono_font, state_layer_press};
 
 const CHAR_W: f64 = 6.6;
 const PLOT_H: f64 = 150.0;
@@ -261,18 +262,35 @@ pub fn trigger_tool_flash(flash_key: String, text: &'static str, ok: bool, cx: &
     .detach();
 }
 
+#[cfg(test)]
+static TEST_TOOL_BTN_BOUNDS: OnceLock<Mutex<HashMap<String, Bounds<Pixels>>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn test_tool_btn_bounds(id: &str) -> Option<Bounds<Pixels>> {
+    TEST_TOOL_BTN_BOUNDS.get()?.lock().ok()?.get(id).copied()
+}
+
 /// Renders a 28px rounded-8px `container_high` toolbar pill button matching `.card-tool-btn` in web/style.css.
 pub fn card_tool_btn(
     id: impl Into<ElementId>,
     icon_kind: Icon,
+    title: impl Into<SharedString>,
     flash_key: Option<&str>,
     t: &SeimeiTheme,
 ) -> Stateful<Div> {
+    let elem_id = id.into();
+    #[cfg(test)]
+    let test_key = match &elem_id {
+        ElementId::Name(name) => name.to_string(),
+        other => format!("{other:?}"),
+    };
     let flash = flash_key.and_then(active_flash);
     let hover_bg = t.container_highest;
+    let press_bg = state_layer_press(t.text, hover_bg);
     let hover_fg = t.text;
+    let reduced = is_reduced_motion();
     let mut btn = div()
-        .id(id)
+        .id(elem_id)
         .min_w(px(28.0))
         .h(px(28.0))
         .px(px(6.0))
@@ -286,14 +304,29 @@ pub fn card_tool_btn(
         .justify_center()
         .gap(px(4.0))
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg).text_color(hover_fg));
+        .tab_index(0)
+        .focus_visible(|s| focus_ring_style(s, t))
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .active(move |s| s.bg(press_bg).text_color(hover_fg))
+        .tooltip(tooltip_view(title, t));
+    if !reduced {
+        btn = btn.transitions(|tr| tr.bg(effects_fast()).text_color(effects_fast()));
+    }
 
     if let Some((label, ok)) = flash {
         let fg = if ok { t.ok } else { t.error };
         let ic = if ok { Icon::Check } else { Icon::Close };
         btn = btn.text_color(fg).child(icon(ic, 14.0, fg)).child(div().whitespace_nowrap().text_color(fg).child(label));
     } else {
-        btn = btn.child(icon(icon_kind, 15.0, t.text_2));
+        btn = btn.child(icon_inherited(icon_kind, 15.0));
+    }
+    #[cfg(test)]
+    {
+        btn = btn.on_prepaint(move |prepaint, _, _| {
+            if let Ok(mut map) = TEST_TOOL_BTN_BOUNDS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+                map.insert(test_key.clone(), prepaint.bounds);
+            }
+        });
     }
     btn
 }
@@ -1341,10 +1374,12 @@ fn render_chart_card(
                 card_tool_btn(
                     ElementId::Name(SharedString::from(format!("chart-cp-{key}"))),
                     Icon::Copy,
+                    "Copy chart",
                     Some(&flash_key),
                     t,
                 )
                 .on_click(cx.listener(move |_app, _, _, cx| {
+                    cx.stop_propagation();
                     // Build export SVG lazily only when Copy is clicked (P3-D04).
                     let export_svg = build_export_svg(&spec_copy, eff_width.max(520.0), &theme_copy);
                     let (label, ok) = copy_svg_as_png_2x_outcome(&export_svg, spec_copy.title.as_deref());
@@ -1352,11 +1387,18 @@ fn render_chart_card(
                 })),
             )
             .child(
-                card_tool_btn(ElementId::Name(SharedString::from(format!("chart-exp-{key}"))), Icon::Expand, None, t)
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.state.sheet = Some(ActiveSheet::ChartOverlay { src: src_open.clone(), zoom_pct: 100 });
-                        cx.notify();
-                    })),
+                card_tool_btn(
+                    ElementId::Name(SharedString::from(format!("chart-exp-{key}"))),
+                    Icon::Expand,
+                    "Expand chart",
+                    None,
+                    t,
+                )
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.state.sheet = Some(ActiveSheet::ChartOverlay { src: src_open.clone(), zoom_pct: 100 });
+                    cx.notify();
+                })),
             );
 
         let head = div()
@@ -1532,8 +1574,8 @@ pub fn render_chart_overlay(src: &str, zoom_pct: u32, t: &SeimeiTheme, cx: &mut 
         cx.notify();
     }));
 
-    let copy_btn = card_tool_btn("modal-chart-cp-btn", Icon::Copy, Some(&flash_key), t).on_click(cx.listener(
-        move |_app, _, _, cx| {
+    let copy_btn = card_tool_btn("modal-chart-cp-btn", Icon::Copy, "Copy chart", Some(&flash_key), t).on_click(
+        cx.listener(move |_app, _, _, cx| {
             if let Some(ref sp) = spec_copy {
                 let svg = build_export_svg(sp, 760.0, &theme_copy);
                 let (label, ok) = copy_svg_as_png_2x_outcome(&svg, sp.title.as_deref());
@@ -1541,13 +1583,14 @@ pub fn render_chart_overlay(src: &str, zoom_pct: u32, t: &SeimeiTheme, cx: &mut 
             } else {
                 trigger_tool_flash(flash_key_click.clone(), "Failed", false, cx);
             }
-        },
-    ));
+        }),
+    );
 
-    let close_btn = card_tool_btn("zoom-close", Icon::Close, None, t).on_click(cx.listener(|app, _, _, cx| {
-        app.state.sheet = None;
-        cx.notify();
-    }));
+    let close_btn =
+        card_tool_btn("zoom-close", Icon::Close, "Close", None, t).on_click(cx.listener(|app, _, _, cx| {
+            app.state.sheet = None;
+            cx.notify();
+        }));
 
     let header = div()
         .w_full()
@@ -1649,20 +1692,22 @@ pub fn render_table_overlay(
         cx.notify();
     }));
 
-    let copy_btn =
-        card_tool_btn("tbl-cp-png", Icon::Copy, Some(&flash_key), t).on_click(cx.listener(move |_app, _, _, cx| {
+    let copy_btn = card_tool_btn("tbl-cp-png", Icon::Copy, "Copy table", Some(&flash_key), t).on_click(cx.listener(
+        move |_app, _, _, cx| {
             let svg = match &rich_cp {
                 Some(r) => build_rich_table_svg(&r.headers, &r.rows, &theme_cp),
                 None => build_plain_table_svg(&h_cp, &r_cp, &theme_cp),
             };
             let (label, ok) = copy_svg_as_png_2x_outcome(&svg, Some("table"));
             trigger_tool_flash(flash_key_click.clone(), label, ok, cx);
-        }));
+        },
+    ));
 
-    let close_btn = card_tool_btn("tbl-zm-close", Icon::Close, None, t).on_click(cx.listener(|app, _, _, cx| {
-        app.state.sheet = None;
-        cx.notify();
-    }));
+    let close_btn =
+        card_tool_btn("tbl-zm-close", Icon::Close, "Close", None, t).on_click(cx.listener(|app, _, _, cx| {
+            app.state.sheet = None;
+            cx.notify();
+        }));
 
     let header = div()
         .w_full()
@@ -2123,9 +2168,16 @@ fn render_matrix_body(
                     None
                 }
             });
-            let bg = match rank {
-                Some(rk) => t.chart_1.with_alpha(((FAINT + (STRONG - FAINT) * rk) / 100.0) as f32),
-                None => gpui::transparent_black(),
+            let strong = if t.is_dark { STRONG } else { 34.0 };
+            let (bg, fg) = match rank {
+                Some(rk) => {
+                    let alpha = ((FAINT + (strong - FAINT) * rk) / 100.0) as f32;
+                    let eff_bg = crate::theme::mix_hsla(t.chart_1, t.container, alpha);
+                    let target = if t.is_dark { gpui::white() } else { gpui::black() };
+                    let fg = crate::theme::ensure_contrast(t.text, eff_bg, target, 4.5);
+                    (t.chart_1.with_alpha(alpha), fg)
+                }
+                None => (gpui::transparent_black(), if val.is_none() { t.text_3 } else { t.text }),
             };
             let is_best = rank.is_some_and(|rk| (rk - 1.0).abs() < 1e-9);
             let txt = match val {
@@ -2141,7 +2193,7 @@ fn render_matrix_body(
                     .bg(bg)
                     .text_size(px(14.0))
                     .font_weight(if is_best { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                    .text_color(if val.is_none() { t.text_3 } else { t.text })
+                    .text_color(fg)
                     .child(txt),
             );
         }

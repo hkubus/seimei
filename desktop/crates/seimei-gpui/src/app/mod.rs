@@ -263,7 +263,7 @@ pub struct SeimeiApp {
     pub secret_inputs: HashMap<String, Entity<TextInput>>,
 
     pub session_poll_task: Option<Task<()>>,
-    pub thread_seen_task: Option<Task<()>>,
+    pub thread_seen_tasks: HashMap<String, (u64, Task<()>)>,
     pub search_debounce_task: Option<Task<()>>,
     last_id_atomic: Arc<AtomicU64>,
     /// Monotonically increasing generation counter incremented on every
@@ -583,7 +583,7 @@ impl SeimeiApp {
             approval_notes: HashMap::new(),
             secret_inputs: HashMap::new(),
             session_poll_task: None,
-            thread_seen_task: None,
+            thread_seen_tasks: HashMap::new(),
             search_debounce_task: None,
             last_id_atomic: Arc::new(AtomicU64::new(0)),
             auth_gen: 0,
@@ -682,6 +682,32 @@ impl SeimeiApp {
         }
     }
 
+    /// Scrolls the swarm board to the newest post now and across layout frames after open or fetch.
+    pub(crate) fn scroll_swarm_to_bottom_soon(&mut self, cx: &mut Context<Self>) {
+        crate::smooth_scroll::cancel(crate::smooth_scroll::SWARM);
+        self.swarm_scroll.scroll_to_bottom();
+        let target_id = self.state.open_swarm_id.clone();
+        cx.spawn(async move |weak, cx| {
+            for delay_ms in [16_u64, 80, 160] {
+                cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
+                let keep_going = weak
+                    .update(cx, |app, cx| {
+                        if app.state.open_swarm_id != target_id || target_id.is_none() {
+                            return false;
+                        }
+                        app.swarm_scroll.scroll_to_bottom();
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn open_swarm_detail(&mut self, id: String, cx: &mut Context<Self>) {
         if self.state.detail.is_some() {
             self.close_detail(cx);
@@ -692,8 +718,7 @@ impl SeimeiApp {
         self.state.open_swarm_id = Some(id.clone());
         self.state.swarm_posting = false;
         self.swarm_composer_input.update(cx, |i, cx| i.clear(cx));
-        crate::smooth_scroll::cancel(crate::smooth_scroll::SWARM);
-        self.swarm_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.scroll_swarm_to_bottom_soon(cx);
         if !self.state.swarms.iter().any(|s| s.id == id)
             && let Some(c) = self.client.clone()
         {
@@ -711,6 +736,9 @@ impl SeimeiApp {
                             *slot = row;
                         } else {
                             app.state.swarms.push(row);
+                        }
+                        if app.state.open_swarm_id.as_deref() == Some(id.as_str()) {
+                            app.scroll_swarm_to_bottom_soon(cx);
                         }
                         cx.notify();
                     }
@@ -1084,7 +1112,7 @@ impl SeimeiApp {
         self._stream_pump = None;
         self._bootstrap_retry_task = None;
         self.session_poll_task = None;
-        self.thread_seen_task = None;
+        self.thread_seen_tasks.clear();
         self.search_debounce_task = None;
 
         if unpair {
@@ -1530,6 +1558,9 @@ impl SeimeiApp {
                 && let Ok(v) = serde_json::to_value(ev)
             {
                 self.state.approval_outcomes.insert(aid.to_string(), v);
+                self.state.approval_errors.remove(aid);
+                self.state.secret_revealed.remove(aid);
+                self.secret_inputs.remove(aid);
             }
         }
     }
@@ -1660,12 +1691,25 @@ impl SeimeiApp {
                 self.on_threads_sse_updated(cx);
             }
             StreamEvent::Swarms(list) => {
-                if let Some(open_id) = self.state.open_swarm_id.as_deref()
-                    && !list.iter().any(|s| s.id == open_id)
-                {
-                    self.close_swarm_detail(cx);
+                let mut follow_swarm_bottom = false;
+                if let Some(open_id) = self.state.open_swarm_id.as_deref() {
+                    if let Some(next_swarm) = list.iter().find(|s| s.id == open_id) {
+                        let prev_len =
+                            self.state.swarms.iter().find(|s| s.id == open_id).map(|s| s.board.len()).unwrap_or(0);
+                        let max_y: f32 = self.swarm_scroll.max_offset().y.into();
+                        let cur_y: f32 = (-self.swarm_scroll.offset().y).into();
+                        let near_bottom = max_y <= 1.0 || (max_y - cur_y) <= 96.0;
+                        if next_swarm.board.len() > prev_len && near_bottom {
+                            follow_swarm_bottom = true;
+                        }
+                    } else {
+                        self.close_swarm_detail(cx);
+                    }
                 }
                 self.state.swarms = list;
+                if follow_swarm_bottom {
+                    crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::SWARM, &self.swarm_scroll, cx);
+                }
             }
             StreamEvent::Tasks(v) => {
                 self.apply_tasks_snapshot(v, cx);
@@ -2212,6 +2256,11 @@ impl SeimeiApp {
         if self.handle_chat_slash_key(ev, window, cx) {
             return;
         }
+        if self.state.authenticated && crate::components::widgets::handle_tab_traversal(ev, window, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let vw: f32 = window.viewport_size().width.into();
         let is_rail = vw >= header::RAIL_BREAKPOINT_PX;
         if ev.keystroke.key.as_str() == "escape" {
@@ -2371,6 +2420,7 @@ impl Render for SeimeiApp {
         self.overlay_focus.sync(overlay_layer, &self.root_focus, window, cx);
 
         crate::components::markdown::set_root_focus(self.root_focus.clone());
+        crate::components::markdown::begin_selection_frame();
 
         let mut root = div()
             .id("seimei-root")
@@ -2472,8 +2522,13 @@ impl Render for SeimeiApp {
             root = root.child(
                 views::secondary::render_lightbox_with_window(self, lb, window, cx)
                     .track_focus(&self.overlay_focus.lightbox)
-                    .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _, cx| {
+                    .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
                         if is_emergency_stop_key(ev) {
+                            return;
+                        }
+                        if crate::components::widgets::handle_tab_traversal(ev, window, cx) {
+                            cx.stop_propagation();
+                            cx.notify();
                             return;
                         }
                         if ev.keystroke.key.as_str() == "escape" {
@@ -3468,6 +3523,263 @@ mod tests {
         assert!(du.contains("Detail"), "unexpected detail user slice: {du:?}");
         let da = drag_and_copy(&mut win, "det-11-b0", false, "ctrl-c");
         assert!(da.contains("Detail"), "unexpected detail assistant slice: {da:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tab_traverses_out_of_non_slash_composer_while_preserving_slash_completion() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-tabtest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            app.state.commands =
+                vec![SlashCommand { name: "help".into(), summary: "Show help".into(), args: String::new() }];
+            app.composer_input.update(cx, |i, cx| i.set_value("hello", cx));
+            let fh = app.composer_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            app
+        });
+        win.draw();
+
+        let composer_fh = win.read(|app, cx| app.composer_input.read(cx).focus_handle(cx));
+        assert!(win.update(|_, window, cx| window.focused(cx).as_ref() == Some(&composer_fh)));
+
+        // Non-slash composer: Tab must move focus to a non-input interactive control.
+        win.simulate_keystroke("tab");
+        win.draw();
+        let (focused_after_tab, editable_after_tab) =
+            win.update(|app, window, cx| (window.focused(cx), app.is_editable_focused(window, cx)));
+        assert!(focused_after_tab.is_some(), "Tab must land on a focusable control");
+        assert_ne!(focused_after_tab.as_ref(), Some(&composer_fh), "Tab must leave the non-slash composer");
+        assert!(!editable_after_tab, "Tab from main chat composer must reach a non-input control");
+
+        // Shift-Tab moves focus back to the composer.
+        win.simulate_keystroke("shift-tab");
+        win.draw();
+        assert_eq!(win.update(|_, window, cx| window.focused(cx)), Some(composer_fh.clone()));
+
+        // Slash menu completion: Tab still completes `/help` when slash matches exist.
+        win.update(|app, window, cx| {
+            app.composer_input.update(cx, |i, cx| i.set_value("/h", cx));
+            let fh = app.composer_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            cx.notify();
+        });
+        win.draw();
+        win.simulate_keystroke("tab");
+        win.draw();
+        assert_eq!(win.read(|app, cx| app.composer_input.read(cx).value().to_string()), "/help");
+        assert_eq!(win.update(|_, window, cx| window.focused(cx)), Some(composer_fh));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn code_and_table_tool_buttons_do_not_toggle_message_timestamp() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-toolclick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            app.state.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 201,
+                    "t": 1700000002.0,
+                    "type": "assistant",
+                    "text": "Summary:\n\n```rust\nlet x = 7;\n```\n\n| Col | Val |\n|---|---|\n| a | 1 |"
+                }))
+                .unwrap(),
+            );
+            app.state.events_rev = 9001;
+            app
+        });
+        win.draw();
+
+        let click_tool = |win: &mut gpui::TestAppWindow<SeimeiApp>, key: &str| {
+            let bounds = crate::components::charts::test_tool_btn_bounds(key)
+                .unwrap_or_else(|| panic!("expected tool button bounds for '{key}'"));
+            let center = point(bounds.origin.x + bounds.size.width * 0.5, bounds.origin.y + bounds.size.height * 0.5);
+            win.simulate_event(gpui::MouseMoveEvent {
+                position: center,
+                pressed_button: None,
+                modifiers: Default::default(),
+            });
+            win.simulate_event(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Left,
+                position: center,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            });
+            win.simulate_event(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Left,
+                position: center,
+                modifiers: Default::default(),
+                click_count: 1,
+            });
+            win.draw();
+        };
+
+        // Code block Copy must copy text without toggling the message timestamp.
+        click_tool(&mut win, "copy-code-ev-201-b1");
+        assert!(!win.read(|app, _| app.is_timestamp_expanded(201)), "code Copy must not toggle timestamp");
+        let clip = win.read(|_, cx| cx.read_from_clipboard().and_then(|i| i.text())).unwrap_or_default();
+        assert_eq!(clip, "let x = 7;");
+
+        // Table Copy must not toggle the message timestamp.
+        click_tool(&mut win, "tbl-cp-ev-201-b2");
+        assert!(!win.read(|app, _| app.is_timestamp_expanded(201)), "table Copy must not toggle timestamp");
+
+        // Table Expand must open the table overlay without toggling the message timestamp.
+        click_tool(&mut win, "tbl-exp-ev-201-b2");
+        assert!(!win.read(|app, _| app.is_timestamp_expanded(201)), "table Expand must not toggle timestamp");
+        assert!(matches!(win.read(|app, _| app.state.sheet.clone()), Some(ActiveSheet::TableOverlay { .. })));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cross_block_markdown_drag_selects_and_copies_joined_text() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-xblock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            app.state.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 202,
+                    "t": 1700000002.0,
+                    "type": "assistant",
+                    "text": "First paragraph alpha beta\n\n```rust\nlet answer = 42;\n```"
+                }))
+                .unwrap(),
+            );
+            app.state.events_rev = 9002;
+            app
+        });
+        win.draw();
+
+        let b1 = crate::components::markdown::test_text_bounds("ev-202-b0").expect("paragraph bounds");
+        let b2 = crate::components::markdown::test_text_bounds("code-txt-ev-202-b1").expect("code bounds");
+        let start = point(b1.origin.x + px(4.0), b1.origin.y + px(8.0));
+        let end = point(b2.origin.x + b2.size.width.min(px(160.0)), b2.origin.y + px(8.0));
+
+        win.update(|_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new())));
+        win.simulate_event(gpui::MouseMoveEvent {
+            position: start,
+            pressed_button: None,
+            modifiers: Default::default(),
+        });
+        win.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: start,
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        win.simulate_event(gpui::MouseMoveEvent {
+            position: end,
+            pressed_button: Some(gpui::MouseButton::Left),
+            modifiers: Default::default(),
+        });
+        win.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: end,
+            modifiers: Default::default(),
+            click_count: 1,
+        });
+        win.draw();
+
+        let (_, selected) = crate::components::markdown::test_active_selection().expect("cross-block selection");
+        assert!(
+            selected.contains("First")
+                && selected.contains('\n')
+                && (selected.contains("let") || selected.contains("answer")),
+            "expected joined text across both blocks, got {selected:?}"
+        );
+        assert!(!win.read(|app, _| app.is_timestamp_expanded(202)), "cross-block drag must not toggle timestamp");
+
+        win.simulate_keystroke("ctrl-c");
+        let clip = win.read(|_, cx| cx.read_from_clipboard().and_then(|i| i.text())).unwrap_or_default();
+        assert_eq!(clip, selected);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn per_thread_seen_scheduling_does_not_cancel_previous_thread() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-tseen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.tab = Tab::Chat;
+            app.host.set_presence("chat", true);
+            app
+        });
+
+        win.update(|app, _, cx| {
+            app.state.active_thread = Some("t1".into());
+            app.schedule_thread_seen("t1".into(), 10, cx);
+            app.schedule_thread_seen("t1".into(), 12, cx);
+
+            // Switching to t2 and scheduling t2 must keep t1's pending mark-read task alive.
+            app.state.active_thread = Some("t2".into());
+            app.schedule_thread_seen("t2".into(), 5, cx);
+
+            assert_eq!(app.thread_seen_tasks.get("t1").map(|(ev, _)| *ev), Some(12));
+            assert_eq!(app.thread_seen_tasks.get("t2").map(|(ev, _)| *ev), Some(5));
+        });
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

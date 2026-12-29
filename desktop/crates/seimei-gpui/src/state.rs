@@ -439,6 +439,7 @@ pub struct UiState {
     pub tasks_refreshing: bool,
     pub tasks_show_archived: bool,
     pub tasks_archive: Option<Value>,
+    pub tasks_archive_error: Option<String>,
     pub tasks_archive_loading: bool,
     pub tasks_archive_refreshing: bool,
     pub tasks_archive_query: String,
@@ -614,6 +615,7 @@ impl Default for UiState {
             tasks_refreshing: false,
             tasks_show_archived: false,
             tasks_archive: None,
+            tasks_archive_error: None,
             tasks_archive_loading: false,
             tasks_archive_refreshing: false,
             tasks_archive_query: String::new(),
@@ -723,4 +725,9 @@ impl UiState {
         };
         Some((util.clamp(0.0, 1.0), pct, tone))
     }
+}
+
+/// Returns true when a positive Unix-seconds expiry timestamp has elapsed at `now`.
+pub fn is_expired(expires: f64, now: f64) -> bool {
+    expires > 0.0 && expires <= now
 }

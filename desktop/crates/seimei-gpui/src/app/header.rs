@@ -58,7 +58,7 @@ fn count_open_approvals(events: &[seimei_client::models::EventRecord], state: &U
                 return false;
             }
             let expires = ev.f64_field("expires").unwrap_or(0.0);
-            !(expires > 0.0 && expires <= now)
+            !crate::state::is_expired(expires, now)
         })
         .count() as u32
 }
@@ -195,12 +195,12 @@ pub fn render_header_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mu
 
     let title_el = if compact_landscape {
         M3Type::TITLE_LG
-            .apply(div().text_color(t.text).truncate())
+            .apply(div().min_w_0().text_color(t.text).truncate())
             .text_size(px(18.0))
             .line_height(px(24.0))
             .child(title)
     } else {
-        M3Type::TITLE_LG.apply(div().text_color(t.text).truncate()).child(title)
+        M3Type::TITLE_LG.apply(div().min_w_0().text_color(t.text).truncate()).child(title)
     };
 
     let title_row = if let Some(proj) = proj_tag {
@@ -210,7 +210,7 @@ pub fn render_header_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: &mu
             .gap(px(8.0))
             .min_w_0()
             .child(title_el)
-            .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3).truncate()).child(proj))
+            .child(M3Type::LABEL_MD.apply(div().min_w_0().text_color(t.text_3).truncate()).child(proj))
     } else {
         div().min_w_0().child(title_el)
     };
@@ -317,6 +317,7 @@ pub fn render_lane_tabs_responsive(app: &SeimeiApp, viewport: Size<Pixels>, cx: 
                     .flex()
                     .items_center()
                     .cursor_pointer()
+                    .tab_index(0)
                     .focus_visible(|s| focus_ring_style(s, t))
                     .hover(move |s| s.bg(hover))
                     .active(move |s| s.bg(press))

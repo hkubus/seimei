@@ -34,9 +34,20 @@ struct SwipeDrag {
     locked: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LastSwipeEnd {
+    tid: String,
+    at_ms: u64,
+}
+
+fn should_suppress_click_after_swipe(last: Option<&LastSwipeEnd>, clicked_tid: &str, now_ms: u64) -> bool {
+    let Some(last) = last else { return false };
+    !clicked_tid.is_empty() && last.tid == clicked_tid && now_ms.saturating_sub(last.at_ms) < 400
+}
+
 thread_local! {
     static SWIPE_DRAG: RefCell<Option<SwipeDrag>> = const { RefCell::new(None) };
-    static LAST_SWIPE_END_MS: RefCell<u64> = const { RefCell::new(0) };
+    static LAST_SWIPE_END: RefCell<Option<LastSwipeEnd>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -544,20 +555,24 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
             ))),
     );
     if let Some(proj) = proj_filter {
-        let hover = state_layer_hover(t.text, t.container);
+        let pill_bg = if show_all_proj { t.container } else { t.primary_container };
+        let pill_fg = if show_all_proj { t.text_2 } else { t.on_primary_container };
+        let hover = state_layer_hover(pill_fg, pill_bg);
         switcher_row = switcher_row.child(
             div()
                 .id("tv-proj-filter")
                 .h(px(40.0))
                 .px(px(14.0))
                 .rounded_full()
-                .bg(if show_all_proj { t.container } else { t.primary_container })
-                .text_color(if show_all_proj { t.text_2 } else { t.on_primary_container })
+                .bg(pill_bg)
+                .text_color(pill_fg)
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .flex()
                 .items_center()
                 .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| focus_ring_style(s, t))
                 .hover(move |s| s.bg(hover))
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.state.tasks_show_all_projects = !app.state.tasks_show_all_projects;
@@ -575,17 +590,24 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
             {
                 div()
                     .w_full()
-                    .py(px(48.0))
-                    .px(px(24.0))
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child("Couldn't load tasks"))
-                    .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(err.clone()))
+                    .child(switcher)
                     .child(
-                        tonal_pill("tasks-retry", "Retry", t)
-                            .on_click(cx.listener(|app, _, _, cx| app.refresh_tasks(cx))),
+                        div()
+                            .w_full()
+                            .py(px(48.0))
+                            .px(px(24.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child("Couldn't load tasks"))
+                            .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(err.clone()))
+                            .child(
+                                tonal_pill("tasks-retry", "Retry", t)
+                                    .on_click(cx.listener(|app, _, _, cx| app.refresh_tasks(cx))),
+                            ),
                     )
                     .into_any_element()
             } else {
@@ -1473,6 +1495,27 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
         );
     }
 
+    if let Some(err) = &app.state.tasks_archive_error
+        && hits.is_empty()
+    {
+        return col.child(
+            div()
+                .w_full()
+                .py(px(48.0))
+                .px(px(24.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.0))
+                .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child("Couldn't load archive"))
+                .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(err.clone()))
+                .child(
+                    tonal_pill("tasks-archive-retry", "Retry", t)
+                        .on_click(cx.listener(|app, _, _, cx| app.refresh_tasks_archive(cx))),
+                ),
+        );
+    }
+
     if hits.is_empty() {
         let msg =
             if query_raw.is_empty() { "Nothing done yet. Done items move here a day after." } else { "No matches" };
@@ -1641,10 +1684,10 @@ fn render_needs_row(
     .child(inner);
 
     if kind == TaskKind::You && state != "done" && !id.is_empty() {
-        row = attach_swipe_to_tick(row, id, cx);
+        row = attach_swipe_to_tick(row, id.clone(), cx);
     }
 
-    attach_row_activation(row, nav_target, cx)
+    attach_row_activation(row, id, nav_target, cx)
 }
 
 fn render_running_row(
@@ -1701,7 +1744,7 @@ fn render_running_row(
         row = row.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
     }
 
-    attach_row_activation(row, nav_target, cx)
+    attach_row_activation(row, id.to_string(), nav_target, cx)
 }
 
 fn render_progress_bar(frac: Option<f32>, prog_label: &str, freeze_motion: bool, t: &SeimeiTheme) -> Div {
@@ -1866,10 +1909,10 @@ fn render_task_row(
     .child(inner);
 
     if owner == "you" && !done && !id.is_empty() {
-        row = attach_swipe_to_tick(row, id, cx);
+        row = attach_swipe_to_tick(row, id.clone(), cx);
     }
 
-    attach_row_activation(row, nav_target, cx)
+    attach_row_activation(row, id, nav_target, cx)
 }
 
 fn attach_swipe_to_tick(row: gpui::Stateful<Div>, tid: String, cx: &mut Context<SeimeiApp>) -> gpui::Stateful<Div> {
@@ -1944,7 +1987,10 @@ fn attach_swipe_to_tick(row: gpui::Stateful<Div>, tid: String, cx: &mut Context<
                     && app.state.tasks_swipe_dx >= SWIPE_ARM_PX;
                 app.state.tasks_swipe_tid = None;
                 app.state.tasks_swipe_dx = 0.0;
-                LAST_SWIPE_END_MS.with(|c| *c.borrow_mut() = seimei_client::format::now_ms());
+                let ended_tid = tid_up.clone();
+                LAST_SWIPE_END.with(|c| {
+                    *c.borrow_mut() = Some(LastSwipeEnd { tid: ended_tid, at_ms: seimei_client::format::now_ms() });
+                });
                 if armed {
                     app.tick_task_with_undo(tid_up.clone(), true, true, cx);
                 } else {
@@ -1957,6 +2003,7 @@ fn attach_swipe_to_tick(row: gpui::Stateful<Div>, tid: String, cx: &mut Context<
 
 fn attach_row_activation(
     mut row: gpui::Stateful<Div>,
+    tid: String,
     nav_target: Option<TaskNavTarget>,
     cx: &mut Context<SeimeiApp>,
 ) -> gpui::Stateful<Div> {
@@ -1964,9 +2011,11 @@ fn attach_row_activation(
         let target_key = target.clone();
         row = row
             .cursor_pointer()
+            .tab_index(0)
             .on_click(cx.listener(move |app, _, _, cx| {
-                let recent_swipe =
-                    LAST_SWIPE_END_MS.with(|c| seimei_client::format::now_ms().saturating_sub(*c.borrow()) < 400);
+                let recent_swipe = LAST_SWIPE_END.with(|c| {
+                    should_suppress_click_after_swipe(c.borrow().as_ref(), &tid, seimei_client::format::now_ms())
+                });
                 if recent_swipe {
                     return;
                 }
@@ -2064,5 +2113,14 @@ mod tests {
         assert_eq!(merged[0]["id"], "#4");
         assert_eq!(merged[1]["id"], "#5");
         assert_eq!(match_highlight_ranges("Fix Cache Bug", "cache"), vec![4..9]);
+    }
+
+    #[test]
+    fn swipe_suppression_is_keyed_by_task_id() {
+        let last = LastSwipeEnd { tid: "task-a".into(), at_ms: 1000 };
+        assert!(should_suppress_click_after_swipe(Some(&last), "task-a", 1200));
+        assert!(!should_suppress_click_after_swipe(Some(&last), "task-b", 1200));
+        assert!(!should_suppress_click_after_swipe(Some(&last), "task-a", 1400));
+        assert!(!should_suppress_click_after_swipe(None, "task-a", 1200));
     }
 }

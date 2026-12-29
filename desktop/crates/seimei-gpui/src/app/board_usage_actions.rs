@@ -244,15 +244,22 @@ impl SeimeiApp {
         let Some(c) = self.client.clone() else { return };
         self.state.tasks_archive_refreshing = true;
         self.state.tasks_archive_loading = self.state.tasks_archive.is_none();
+        self.state.tasks_archive_error = None;
         cx.notify();
         let rx = self.runtime.dispatch(async move { c.tasks_archive("", 500).await.map_err(|e| e.to_string()) });
         self.spawn_bg(rx, cx, move |app, res, cx| {
             app.state.tasks_archive_refreshing = false;
             app.state.tasks_archive_loading = false;
-            if let Ok(v) = res
-                && app.state.tasks_archive.as_ref() != Some(&v)
-            {
-                app.state.tasks_archive = Some(v);
+            match res {
+                Ok(v) => {
+                    app.state.tasks_archive_error = None;
+                    if app.state.tasks_archive.as_ref() != Some(&v) {
+                        app.state.tasks_archive = Some(v);
+                    }
+                }
+                Err(e) => {
+                    app.state.tasks_archive_error = Some(e);
+                }
             }
             cx.notify();
         });

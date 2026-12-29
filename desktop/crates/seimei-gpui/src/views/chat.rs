@@ -19,7 +19,8 @@ use crate::app::{SeimeiApp, local_image_api_path};
 use crate::assets::{Icon, icon};
 use crate::components::markdown::{render_markdown, render_selectable_styled, render_selectable_text};
 use crate::components::widgets::{
-    apply_stateful_group_radii, count_badge, filled_pill, icon_btn, text_btn, tonal_pill,
+    apply_stateful_group_radii, count_badge, filled_pill, filled_pill_disabled, focus_ring_style, icon_btn,
+    icon_btn_disabled, text_btn, tonal_pill, tonal_pill_disabled, tooltip_view,
 };
 use crate::motion::{
     effects_fast, effects_slow, fade_in_fast_animation, flash_intensity, flash_ring_animation, is_reduced_motion,
@@ -73,28 +74,60 @@ fn estimate_item_height(item: &TimelineItem, content_w: f32) -> f32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum VirtSlotKey {
+    Event(EventIdPair),
+    AnonAfter { prev_id: u64, run_offset: usize },
+    AnonBefore { next_id: u64, rev_offset: usize },
+    AnonSlot(usize),
+}
+
 #[derive(Default)]
 struct VirtHeightCache {
     width_bucket: u32,
     heights: Vec<f32>,
-    measured: HashMap<EventIdPair, f32>,
+    slot_keys: Vec<VirtSlotKey>,
+    measured: HashMap<VirtSlotKey, f32>,
 }
 
 impl VirtHeightCache {
+    fn compute_slot_keys(keys: &[EventIdPair]) -> Vec<VirtSlotKey> {
+        let mut out = Vec::with_capacity(keys.len());
+        let first_known = keys.iter().enumerate().find_map(|(i, k)| k.0.map(|id| (i, id)));
+        let mut last_id: Option<u64> = None;
+        let mut run_offset: usize = 0;
+        for (slot_idx, &key) in keys.iter().enumerate() {
+            if let Some(id) = key.0 {
+                last_id = Some(id);
+                run_offset = 0;
+                out.push(VirtSlotKey::Event(key));
+            } else if let Some(prev_id) = last_id {
+                out.push(VirtSlotKey::AnonAfter { prev_id, run_offset });
+                run_offset += 1;
+            } else if let Some((first_idx, next_id)) = first_known {
+                out.push(VirtSlotKey::AnonBefore { next_id, rev_offset: first_idx.saturating_sub(slot_idx + 1) });
+            } else {
+                out.push(VirtSlotKey::AnonSlot(slot_idx));
+            }
+        }
+        out
+    }
+
     /// Rebuilds the slot height table while preserving previously measured heights across event updates.
     fn sync_items(&mut self, width_bucket: u32, keys: &[EventIdPair], estimates: &[f32]) {
         if self.width_bucket != width_bucket {
             self.width_bucket = width_bucket;
             self.measured.clear();
         }
+        self.slot_keys = Self::compute_slot_keys(keys);
         if self.measured.len() > VIRT_MAX_MEASURED_ENTRIES {
-            let live: std::collections::HashSet<EventIdPair> = keys.iter().copied().filter(|k| k.0.is_some()).collect();
+            let live: std::collections::HashSet<VirtSlotKey> = self.slot_keys.iter().copied().collect();
             self.measured.retain(|k, _| live.contains(k));
         }
         self.heights.clear();
         self.heights.reserve(keys.len());
-        for (&key, &est) in keys.iter().zip(estimates.iter()) {
-            let h = if key.0.is_some() { self.measured.get(&key).copied().unwrap_or(est) } else { est };
+        for (&slot_key, &est) in self.slot_keys.iter().zip(estimates.iter()) {
+            let h = self.measured.get(&slot_key).copied().unwrap_or(est);
             self.heights.push(h);
         }
     }
@@ -105,9 +138,10 @@ impl VirtHeightCache {
             if let Some(slot) = self.heights.get_mut(slot_idx) {
                 *slot = measured;
             }
-            if key.0.is_some() {
-                self.measured.insert(key, measured);
-            }
+            let slot_key = self.slot_keys.get(slot_idx).copied().unwrap_or_else(|| {
+                if key.0.is_some() { VirtSlotKey::Event(key) } else { VirtSlotKey::AnonSlot(slot_idx) }
+            });
+            self.measured.insert(slot_key, measured);
             measured - prev
         } else {
             0.0
@@ -261,7 +295,8 @@ fn trim_timeline_indices(items: &[TimelineItem], outcomes: &std::collections::Ha
                 let aid = ev.str_field("aid").unwrap_or("");
                 let settled = (!aid.is_empty() && outcomes.contains_key(aid))
                     || ev.str_field("status").is_some()
-                    || ev.str_field("decision").is_some();
+                    || ev.str_field("decision").is_some()
+                    || crate::state::is_expired(ev.f64_field("expires").unwrap_or(0.0), now_secs());
                 !settled
             }
             TimelineItem::Worker { event, asking_settled_label } => {
@@ -393,10 +428,11 @@ pub fn render_chat_or_trajectory_with_window(
         };
 
         let active_tid = app.state.active_thread.as_deref();
-        let has_chat_swarms = !is_traj
-            && app.state.swarms.iter().any(|s| {
-                !crate::views::swarms::is_swarm_settled(&s.status) && s.owner_thread.as_deref() == active_tid
-            });
+        let has_chat_swarms =
+            !is_traj
+                && app.state.swarms.iter().any(|s| {
+                    !crate::views::swarms::is_swarm_settled(&s.status) && s.owner_thread.as_deref() == active_tid
+                });
         if visible_indices.is_empty() && !has_live_in_lane && pending_visible.is_empty() && !has_chat_swarms {
             if is_traj {
                 thread = thread.child(
@@ -870,7 +906,7 @@ pub(crate) fn render_message_context_menu(
                     app.state.chat_context_menu = None;
                     app.state.quote =
                         Some(QuoteReply { event_id: eid, preview: preview.clone(), lane: lane_str.into() });
-                    app.state.lane = ChatLane::Chat;
+                    app.set_lane(ChatLane::Chat, cx);
                     let focus = app.composer_input.read(cx).focus_handle(cx);
                     window.focus(&focus, cx);
                     cx.notify();
@@ -967,11 +1003,14 @@ fn render_hover_reply_btn(
         .group_hover(SharedString::from(group_name), |s| s.opacity(1.0))
         .hover(move |s| s.bg(hover))
         .cursor_pointer()
+        .tab_index(0)
+        .focus_visible(|s| focus_ring_style(s, t).opacity(1.0))
+        .tooltip(tooltip_view("Reply", t))
         .on_click(cx.listener(move |app, _, window, cx| {
             cx.stop_propagation();
             let lane = if app.state.lane == ChatLane::Trajectory { "t" } else { "c" };
             app.state.quote = Some(QuoteReply { event_id, preview: preview.clone(), lane: lane.into() });
-            app.state.lane = ChatLane::Chat;
+            app.set_lane(ChatLane::Chat, cx);
             let focus = app.composer_input.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
             cx.notify();
@@ -1847,7 +1886,7 @@ fn render_assistant_message(
                     cx.stop_propagation();
                     app.state.quote =
                         Some(QuoteReply { event_id: root_id, preview: reply_preview.clone(), lane: "t".into() });
-                    app.state.lane = ChatLane::Chat;
+                    app.set_lane(ChatLane::Chat, cx);
                     let focus = app.composer_input.read(cx).focus_handle(cx);
                     window.focus(&focus, cx);
                     cx.notify();
@@ -2260,7 +2299,33 @@ fn approval_sub(app: &SeimeiApp, ev: &EventRecord) -> String {
     String::new()
 }
 
+/// Clips `text` to at most `max_lines` lines and `max_chars` characters, returning `(preview, was_clipped)`.
+fn clip_card_preview(text: &str, max_lines: usize, max_chars: usize) -> (String, bool) {
+    let mut lines: Vec<&str> = Vec::with_capacity(max_lines);
+    let mut clipped_lines = false;
+    for (idx, line) in text.lines().enumerate() {
+        if idx >= max_lines {
+            clipped_lines = true;
+            break;
+        }
+        lines.push(line);
+    }
+    let joined = lines.join("\n");
+    if joined.chars().count() > max_chars {
+        let mut out: String = joined.chars().take(max_chars).collect();
+        out.push('\u{2026}');
+        (out, true)
+    } else if clipped_lines {
+        (joined, true)
+    } else {
+        (text.to_string(), false)
+    }
+}
+
 fn format_expiry(expires: f64, now: f64) -> (String, &'static str) {
+    if crate::state::is_expired(expires, now) {
+        return ("Expired".into(), "urgent");
+    }
     let rem = (expires - now).ceil() as i64;
     let tone = if rem <= 10 {
         "urgent"
@@ -2270,7 +2335,7 @@ fn format_expiry(expires: f64, now: f64) -> (String, &'static str) {
         ""
     };
     if rem <= 0 {
-        return ("Expiring\u{2026}".into(), "urgent");
+        return ("Expired".into(), "urgent");
     }
     if rem < 60 {
         return (format!("{rem}s left"), tone);
@@ -2375,13 +2440,16 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
     let inflight = !aid.is_empty() && app.state.approval_inflight.contains(&aid);
     let inline_err = (!aid.is_empty()).then(|| app.state.approval_errors.get(&aid)).flatten();
     let expires = ev.f64_field("expires").unwrap_or(0.0);
+    let now = now_secs();
+    let expired = !settled && crate::state::is_expired(expires, now);
+    let terminal = settled || expired;
 
-    if !settled && expires > 0.0 {
+    if !terminal && expires > 0.0 {
         app.ensure_expiry_ticker(cx);
     }
 
     // Ensure per-aid TextInput exists on SeimeiApp.
-    let per_aid_input = if !settled && !aid.is_empty() {
+    let per_aid_input = if !terminal && !aid.is_empty() {
         if let Some(inp) = app.secret_inputs.get(&aid) {
             Some(inp.clone())
         } else {
@@ -2403,6 +2471,7 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
         Some("approved") | Some("allow") => (t.ok_container, t.ok),
         Some("denied") | Some("expired") => (t.error_container, t.error),
         Some(_) => (t.container_high, t.text_2),
+        None if expired => (t.error_container, t.error),
         None => (t.primary_container, t.on_primary_container),
     };
 
@@ -2412,7 +2481,7 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
         .rounded(px(M3Shape::XL))
         .bg(t.container)
         .border(px(1.5))
-        .border_color(if settled { gpui::transparent_black() } else { t.primary })
+        .border_color(if terminal { gpui::transparent_black() } else { t.primary })
         .flex()
         .flex_col()
         .gap(px(10.0))
@@ -2492,6 +2561,11 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
             _ => t.text_3,
         };
         return card.child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(color).child(label));
+    }
+
+    if expired {
+        return card
+            .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(t.error).child("Expired"));
     }
 
     if !aid.is_empty() {
@@ -2634,24 +2708,28 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
             foot = foot.child(div().flex_1());
         }
 
-        let mut refuse_btn =
-            tonal_pill(ElementId::Name(SharedString::from(format!("{prefix}-sec-deny-{}", ev.id))), "Refuse", t)
-                .h(px(52.0));
-        if inflight {
-            refuse_btn = refuse_btn.opacity(0.38);
-        } else {
+        let mut refuse_btn = tonal_pill_disabled(
+            ElementId::Name(SharedString::from(format!("{prefix}-sec-deny-{}", ev.id))),
+            "Refuse",
+            inflight,
+            t,
+        )
+        .h(px(52.0));
+        if !inflight {
             refuse_btn = refuse_btn.on_click(cx.listener(move |app, _, _, cx| {
                 app.decide_approval(aid_deny.clone(), "deny", None, None, cx);
             }));
         }
 
-        let mut give_btn =
-            filled_pill(ElementId::Name(SharedString::from(format!("{prefix}-sec-give-{}", ev.id))), "Give", t)
-                .h(px(52.0))
-                .child(icon(Icon::Check, 20.0, t.on_primary));
-        if give_disabled {
-            give_btn = give_btn.opacity(0.38);
-        } else {
+        let mut give_btn = filled_pill_disabled(
+            ElementId::Name(SharedString::from(format!("{prefix}-sec-give-{}", ev.id))),
+            "Give",
+            give_disabled,
+            t,
+        )
+        .h(px(52.0))
+        .child(icon(Icon::Check, 20.0, t.on_primary));
+        if !give_disabled {
             give_btn = give_btn.on_click(cx.listener(move |app, _, _, cx| {
                 app.submit_secret(aid_give.clone(), cx);
             }));
@@ -2709,9 +2787,13 @@ pub(crate) fn render_approval_card_with_prefix(
         .or_else(|| ev.str_field("decision"));
     let settled = status.is_some();
     let inflight = !aid.is_empty() && app.state.approval_inflight.contains(&aid);
+    let inline_err = (!aid.is_empty()).then(|| app.state.approval_errors.get(&aid)).flatten();
     let expires = ev.f64_field("expires").unwrap_or(0.0);
+    let now = now_secs();
+    let expired = !settled && crate::state::is_expired(expires, now);
+    let terminal = settled || expired;
 
-    if !settled && expires > 0.0 {
+    if !terminal && expires > 0.0 {
         app.ensure_expiry_ticker(cx);
     }
 
@@ -2719,6 +2801,7 @@ pub(crate) fn render_approval_card_with_prefix(
         Some("approved") | Some("allow") => (t.ok_container, t.ok),
         Some("denied") | Some("expired") => (t.error_container, t.error),
         Some(_) => (t.container_high, t.text_2),
+        None if expired => (t.error_container, t.error),
         None if is_question => (t.warn, t.on_warn),
         None => (t.primary_container, t.on_primary_container),
     };
@@ -2730,9 +2813,9 @@ pub(crate) fn render_approval_card_with_prefix(
         Icon::Lock
     };
 
-    // Open question cards use warm `warn_container` surface; settled questions collapse to neutral container without header.
-    let card_bg = if !settled && is_question { t.warn_container } else { t.container };
-    let border_col = if settled {
+    // Open question cards use warm `warn_container` surface; settled or expired cards collapse to neutral container.
+    let card_bg = if !terminal && is_question { t.warn_container } else { t.container };
+    let border_col = if terminal {
         gpui::transparent_black()
     } else if is_question {
         t.warn
@@ -2752,8 +2835,8 @@ pub(crate) fn render_approval_card_with_prefix(
         .gap(px(10.0));
 
     if !(settled && is_question) {
-        let head_fg = if !settled && is_question { t.on_warn_container } else { t.text };
-        let sub_fg = if !settled && is_question { t.on_warn_container.with_alpha(0.75) } else { t.text_3 };
+        let head_fg = if !terminal && is_question { t.on_warn_container } else { t.text };
+        let sub_fg = if !terminal && is_question { t.on_warn_container.with_alpha(0.75) } else { t.text_3 };
         let swarm_pill = ev.str_field("swarm_id").and_then(|sid| {
             crate::views::swarms::render_swarm_pill(
                 app,
@@ -2814,12 +2897,9 @@ pub(crate) fn render_approval_card_with_prefix(
             is_long = long;
             card = card.child(diff_el);
         } else if is_perm && is_plan {
-            is_long = detail.lines().count() > 14 || detail.len() > 900;
-            let shown = if is_long && !expanded {
-                detail.lines().take(14).collect::<Vec<_>>().join("\n")
-            } else {
-                detail.to_string()
-            };
+            let (preview, long) = clip_card_preview(detail, 14, 900);
+            is_long = long;
+            let shown = if is_long && !expanded { preview } else { detail.to_string() };
             card = card.child(
                 div()
                     .w_full()
@@ -2830,12 +2910,9 @@ pub(crate) fn render_approval_card_with_prefix(
                     .child(render_markdown(&shown, false, &format!("{prefix}-plan-{}", ev.id), t, &app.media, cx)),
             );
         } else {
-            is_long = detail.lines().count() > 8 || detail.len() > 480;
-            let display_cmd = if is_long && !expanded {
-                detail.lines().take(8).collect::<Vec<_>>().join("\n")
-            } else {
-                detail.to_string()
-            };
+            let (preview, long) = clip_card_preview(detail, 8, 480);
+            is_long = long;
+            let display_cmd = if is_long && !expanded { preview } else { detail.to_string() };
             card = card.child(
                 div()
                     .w_full()
@@ -2887,6 +2964,16 @@ pub(crate) fn render_approval_card_with_prefix(
         return card.child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(color).child(label));
     }
 
+    if expired {
+        return card
+            .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(t.error).child("Expired"));
+    }
+
+    if let Some(err) = inline_err {
+        card = card
+            .child(div().text_size(px(12.5)).text_color(t.error).font_weight(FontWeight::MEDIUM).child(err.clone()));
+    }
+
     if !aid.is_empty() {
         let opts = ev.extra.get("options").and_then(Value::as_array);
         let once_label = opts
@@ -2924,8 +3011,6 @@ pub(crate) fn render_approval_card_with_prefix(
                         .px(px(14.0))
                         .py(px(10.0))
                         .bg(opt_bg)
-                        .hover(|s| s.bg(t.container_highest))
-                        .active(move |s| if opt_reduced { s } else { s.rounded(px(M3Shape::MD)) })
                         .flex()
                         .flex_col()
                         .gap(px(3.0)),
@@ -2934,8 +3019,15 @@ pub(crate) fn render_approval_card_with_prefix(
                     M3Shape::LG,
                     M3Shape::XS,
                 );
-                if !opt_reduced {
-                    row = row.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
+                if !inflight {
+                    row = row
+                        .tab_index(0)
+                        .focus_visible(|s| focus_ring_style(s, t))
+                        .hover(|s| s.bg(t.container_highest))
+                        .active(move |s| if opt_reduced { s } else { s.rounded(px(M3Shape::MD)) });
+                    if !opt_reduced {
+                        row = row.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
+                    }
                 }
 
                 if okind == "rule" && !orule.is_empty() {
@@ -3088,15 +3180,14 @@ pub(crate) fn render_approval_card_with_prefix(
                                 })),
                             )
                             .child({
-                                let mut go = filled_pill(
+                                let mut go = filled_pill_disabled(
                                     ElementId::Name(SharedString::from(format!("{prefix}-deny-go-{}", ev.id))),
                                     send_label,
+                                    send_disabled,
                                     t,
                                 )
                                 .h(px(40.0));
-                                if send_disabled {
-                                    go = go.opacity(0.38);
-                                } else {
+                                if !send_disabled {
                                     let note_inp_click = note_input.clone();
                                     go = go.on_click(cx.listener(move |app, _, _, cx| {
                                         let val = note_inp_click.read(cx).value().trim().to_string();
@@ -3150,16 +3241,15 @@ pub(crate) fn render_approval_card_with_prefix(
 
             // Guard Note pen button strictly on `Array.isArray(ev.options)` (P3-E01, web/chat.js:1054).
             if is_perm {
-                let mut note_btn = icon_btn(
+                let mut note_btn = icon_btn_disabled(
                     ElementId::Name(SharedString::from(format!("{prefix}-dnote-{}", ev.id))),
                     Icon::Compose,
                     18.0,
                     if is_question { t.on_warn_container } else { t.text_2 },
+                    inflight,
                 )
                 .size(px(48.0));
-                if inflight {
-                    note_btn = note_btn.opacity(0.38);
-                } else {
+                if !inflight {
                     note_btn = note_btn.on_click(cx.listener(move |app, _, window, cx| {
                         let inp = app.ensure_approval_note_input(&aid_note, is_question, &actor_owned, cx);
                         app.state.deny_note_card = Some(aid_note.clone());
@@ -3171,13 +3261,15 @@ pub(crate) fn render_approval_card_with_prefix(
                 foot = foot.child(note_btn);
             }
 
-            let mut deny_btn =
-                tonal_pill(ElementId::Name(SharedString::from(format!("{prefix}-deny-{}", ev.id))), deny_label, t)
-                    .h(px(52.0))
-                    .min_w(px(96.0));
-            if inflight {
-                deny_btn = deny_btn.opacity(0.38);
-            } else {
+            let mut deny_btn = tonal_pill_disabled(
+                ElementId::Name(SharedString::from(format!("{prefix}-deny-{}", ev.id))),
+                deny_label,
+                inflight,
+                t,
+            )
+            .h(px(52.0))
+            .min_w(px(96.0));
+            if !inflight {
                 deny_btn = deny_btn.on_click(cx.listener(move |app, _, _, cx| {
                     app.decide_approval(aid_deny.clone(), "deny", Some("deny".into()), None, cx);
                 }));
@@ -3185,17 +3277,16 @@ pub(crate) fn render_approval_card_with_prefix(
             foot = foot.child(deny_btn);
 
             if !is_question {
-                let mut allow_btn = filled_pill(
+                let mut allow_btn = filled_pill_disabled(
                     ElementId::Name(SharedString::from(format!("{prefix}-allow-{}", ev.id))),
                     once_label,
+                    inflight,
                     t,
                 )
                 .h(px(52.0))
                 .min_w(px(124.0))
                 .child(icon(Icon::Check, 20.0, t.on_primary));
-                if inflight {
-                    allow_btn = allow_btn.opacity(0.38);
-                } else {
+                if !inflight {
                     allow_btn = allow_btn.on_click(cx.listener(move |app, _, _, cx| {
                         app.decide_approval(aid_allow.clone(), "approve", Some("once".into()), None, cx);
                     }));
@@ -3336,10 +3427,9 @@ fn render_worker_card(
     let state = ev.str_field("state").or_else(|| ev.str_field("event")).unwrap_or("done");
     let body = ev.text.as_deref().or_else(|| ev.str_field("summary")).unwrap_or("");
     let eid = ev.id;
-    let is_long = body.lines().count() > 10 || body.len() > 600;
+    let (preview_body, is_long) = clip_card_preview(body, 10, 600);
     let expanded = app.state.expanded_cards.contains(&eid);
-    let shown_body =
-        if is_long && !expanded { body.lines().take(10).collect::<Vec<_>>().join("\n") } else { body.to_string() };
+    let shown_body = if is_long && !expanded { preview_body } else { body.to_string() };
 
     let swarm_pill = ev.str_field("swarm_id").and_then(|sid| {
         crate::views::swarms::render_swarm_pill(app, sid, ev.str_field("swarm_title"), format!("wc-{}", ev.id), cx)
@@ -3398,6 +3488,26 @@ fn render_worker_card(
                 );
             if !shown_body.is_empty() {
                 card = card.child(render_markdown(&shown_body, false, &format!("wask-s-{}", ev.id), t, &app.media, cx));
+                if is_long {
+                    card = card.child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!("wc-ask-s-more-{}", ev.id))))
+                            .self_start()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.primary)
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|s| focus_ring_style(s, t))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if !app.state.expanded_cards.remove(&eid) {
+                                    app.state.expanded_cards.insert(eid);
+                                }
+                                cx.notify();
+                            }))
+                            .child(if expanded { "Show less" } else { "Show more" }),
+                    );
+                }
             }
             return card.into_any_element();
         }
@@ -3405,6 +3515,39 @@ fn render_worker_card(
         let wid_open = wid.clone();
         let wid_ans = wid.clone();
         let wid_settle = wid.clone();
+        let settle_bg = t.surface.with_alpha(0.55);
+        let settle_hover = state_layer_hover(t.on_warn_container, settle_bg);
+        let settle_press = state_layer_press(t.on_warn_container, settle_bg);
+        let ans_hover = state_layer_hover(t.on_warn, t.warn);
+        let ans_press = state_layer_press(t.on_warn, t.warn);
+        let reduced_w = is_reduced_motion();
+        let mut settle_btn = div()
+            .id(ElementId::Name(SharedString::from(format!("wc-settle-{}", ev.id))))
+            .h(px(36.0))
+            .px(px(12.0))
+            .rounded_full()
+            .bg(settle_bg)
+            .text_color(t.on_warn_container)
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|s| focus_ring_style(s, t))
+            .hover(move |s| s.bg(settle_hover))
+            .active(move |s| s.bg(settle_press))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if !wid_settle.is_empty() {
+                    app.settle_worker_card(wid_settle.clone(), cx);
+                }
+            }))
+            .child(icon(Icon::Check, 15.0, t.on_warn_container))
+            .child("Mark done");
+        if !reduced_w {
+            settle_btn = settle_btn.transitions(|tr| tr.bg(effects_fast()));
+        }
         let mut card = div()
             .w_full()
             .p(px(16.0))
@@ -3444,28 +3587,7 @@ fn render_worker_card(
                             )
                             .when_some(swarm_pill, |el, pill| el.child(pill)),
                     )
-                    .child(
-                        div()
-                            .id(ElementId::Name(SharedString::from(format!("wc-settle-{}", ev.id))))
-                            .h(px(36.0))
-                            .px(px(12.0))
-                            .rounded_full()
-                            .bg(t.surface.with_alpha(0.55))
-                            .text_color(t.on_warn_container)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                if !wid_settle.is_empty() {
-                                    app.settle_worker_card(wid_settle.clone(), cx);
-                                }
-                            }))
-                            .child(icon(Icon::Check, 15.0, t.on_warn_container))
-                            .child("Mark done"),
-                    ),
+                    .child(settle_btn),
             );
         if !shown_body.is_empty() {
             card = card.child(render_markdown(&shown_body, false, &format!("wask-{}", ev.id), t, &app.media, cx));
@@ -3478,6 +3600,8 @@ fn render_worker_card(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.on_warn_container)
                         .cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(|s| focus_ring_style(s, t))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             if !app.state.expanded_cards.remove(&eid) {
                                 app.state.expanded_cards.insert(eid);
@@ -3487,6 +3611,35 @@ fn render_worker_card(
                         .child(if expanded { "Show less" } else { "Show more" }),
                 );
             }
+        }
+        let mut ans_btn = div()
+            .id(ElementId::Name(SharedString::from(format!("wc-ans-{}", ev.id))))
+            .flex_1()
+            .h(px(48.0))
+            .rounded(px(24.0))
+            .bg(t.warn)
+            .text_color(t.on_warn)
+            .text_size(px(14.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|s| focus_ring_style(s, t))
+            .hover(move |s| s.bg(ans_hover))
+            .active(move |s| {
+                let s = s.bg(ans_press);
+                if reduced_w { s } else { s.rounded(px(M3Shape::MD)) }
+            })
+            .on_click(cx.listener(move |app, _, window, cx| {
+                if !wid_ans.is_empty() {
+                    app.open_worker_and_focus(wid_ans.clone(), true, window, cx);
+                }
+            }))
+            .child("Answer");
+        if !reduced_w {
+            ans_btn = ans_btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
         }
         return card
             .child(
@@ -3503,27 +3656,7 @@ fn render_worker_card(
                                 }
                             })),
                     )
-                    .child(
-                        div()
-                            .id(ElementId::Name(SharedString::from(format!("wc-ans-{}", ev.id))))
-                            .flex_1()
-                            .h(px(48.0))
-                            .rounded(px(24.0))
-                            .bg(t.warn)
-                            .text_color(t.on_warn)
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if !wid_ans.is_empty() {
-                                    app.open_worker_and_focus(wid_ans.clone(), true, window, cx);
-                                }
-                            }))
-                            .child("Answer"),
-                    ),
+                    .child(ans_btn),
             )
             .into_any_element();
     }
@@ -4523,7 +4656,7 @@ fn render_composer_dock(app: &SeimeiApp, window: Option<&Window>, offline: bool,
             if (mods.control || mods.platform)
                 && !mods.alt
                 && ev.keystroke.key.eq_ignore_ascii_case("v")
-                && app.try_paste_clipboard_image(cx)
+                && app.try_paste_clipboard_image(window, cx)
             {
                 cx.stop_propagation();
                 return;
@@ -6896,6 +7029,63 @@ mod timeline {
             // Resizing width clears cached heights.
             cache.sync_items(50, &keys2, &est2);
             assert!((cache.heights[10] - 100.0).abs() < 0.01);
+        }
+
+        #[test]
+        fn virt_height_cache_persists_anonymous_slot_heights_without_drift() {
+            let mut cache = super::super::VirtHeightCache::default();
+            let keys: Vec<super::super::EventIdPair> = vec![(None, None), (Some(10), None), (None, None)];
+            let estimates = vec![100.0, 120.0, 100.0];
+
+            cache.sync_items(70, &keys, &estimates);
+            let dh1 = cache.record_measured(0, (None, None), 340.0);
+            assert!((dh1 - 240.0).abs() < 0.01, "first measure delta should be 240.0, got {dh1}");
+            let dh1_tail = cache.record_measured(2, (None, None), 260.0);
+            assert!((dh1_tail - 160.0).abs() < 0.01);
+
+            // Second sync + measure at the same width must produce zero delta (no per-frame scroll drift).
+            cache.sync_items(70, &keys, &estimates);
+            let dh2 = cache.record_measured(0, (None, None), 340.0);
+            assert_eq!(dh2, 0.0, "second measure delta on (None, None) slot must be 0.0");
+            let dh2_tail = cache.record_measured(2, (None, None), 260.0);
+            assert_eq!(dh2_tail, 0.0, "trailing (None, None) slot must also stay stable");
+
+            // Purely anonymous list still caches stably per slot.
+            let mut anon_only = super::super::VirtHeightCache::default();
+            let anon_keys = vec![(None, None)];
+            let anon_est = vec![100.0];
+            anon_only.sync_items(70, &anon_keys, &anon_est);
+            assert!((anon_only.record_measured(0, (None, None), 340.0) - 240.0).abs() < 0.01);
+            anon_only.sync_items(70, &anon_keys, &anon_est);
+            assert_eq!(anon_only.record_measured(0, (None, None), 340.0), 0.0);
+        }
+
+        #[test]
+        fn clip_card_preview_clips_long_single_line_and_multiline_consistently() {
+            let short = "cargo test --workspace";
+            let (p_short, clipped_short) = super::super::clip_card_preview(short, 8, 480);
+            assert!(!clipped_short);
+            assert_eq!(p_short, short);
+
+            let long_single = "x".repeat(600);
+            let (p_long, clipped_long) = super::super::clip_card_preview(&long_single, 8, 480);
+            assert!(clipped_long, "600-char single line must be marked clipped");
+            assert!(p_long.chars().count() < long_single.chars().count(), "preview must actually shorten the line");
+
+            let many_lines = (1..=12).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+            let (p_lines, clipped_lines) = super::super::clip_card_preview(&many_lines, 8, 480);
+            assert!(clipped_lines);
+            assert_eq!(p_lines.lines().count(), 8);
+        }
+
+        #[test]
+        fn approval_expiry_predicate_and_format_match() {
+            assert!(!crate::state::is_expired(0.0, 1000.0));
+            assert!(!crate::state::is_expired(1005.0, 1000.0));
+            assert!(crate::state::is_expired(1000.0, 1000.0));
+            assert!(crate::state::is_expired(995.0, 1000.0));
+            assert_eq!(super::super::format_expiry(1000.0, 1000.0), ("Expired".into(), "urgent"));
+            assert_eq!(super::super::format_expiry(995.0, 1000.0), ("Expired".into(), "urgent"));
         }
     }
 }

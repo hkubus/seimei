@@ -12,7 +12,9 @@ use seimei_client::format::{now_ms, now_secs, phase_ms, reset_clock_local, shape
 use crate::app::SeimeiApp;
 use crate::app::header::{main_pending_cards_count, seimei_news_count};
 use crate::assets::{Icon, icon};
-use crate::components::widgets::{count_badge, focus_ring_style, is_emergency_stop_key, tooltip_view};
+use crate::components::widgets::{
+    count_badge, focus_ring_style, handle_tab_traversal, is_emergency_stop_key, tooltip_view,
+};
 use crate::motion::{drawer_enter_animation, effects_fast, is_reduced_motion, scrim_fade_animation};
 use crate::shapes::{circular_ring_animated, shaped_badge};
 use crate::state::{ChatLane, DetailKind, RowContextMenu, RowMenuKind, Tab, UiState};
@@ -111,8 +113,13 @@ pub fn render_modal_drawer_focused(
         });
 
     let overlay = div().absolute().inset_0().occlude().track_focus(focus_handle).on_key_down(cx.listener(
-        |app, ev: &KeyDownEvent, _, cx| {
+        |app, ev: &KeyDownEvent, window, cx| {
             if is_emergency_stop_key(ev) {
+                return;
+            }
+            if handle_tab_traversal(ev, window, cx) {
+                cx.stop_propagation();
+                cx.notify();
                 return;
             }
             if ev.keystroke.key.as_str() == "escape" {
@@ -141,8 +148,12 @@ pub fn render_modal_drawer_focused(
     overlay.child(scrim).child(animated_panel)
 }
 
-/// Wraps the scrollable drawer body with a 28px bottom fade gradient matching `.dscroll.has-more` (`P2-C06`).
+/// Wraps the scrollable drawer body with a 28px bottom fade gradient when more content remains below.
 fn drawer_scroll_with_fade(app: &SeimeiApp, panel_bg: gpui::Hsla, cx: &mut Context<SeimeiApp>) -> Div {
+    let drawer_handle = crate::smooth_scroll::handle_for(crate::smooth_scroll::DRAWER);
+    let max_y: f32 = drawer_handle.max_offset().y.into();
+    let cur_y: f32 = (-drawer_handle.offset().y).into();
+    let has_more = max_y > 1.0 && (max_y - cur_y) > 4.0;
     let fade =
         linear_gradient(180.0, linear_color_stop(panel_bg.with_alpha(0.0), 0.0), linear_color_stop(panel_bg, 1.0));
     div()
@@ -152,7 +163,7 @@ fn drawer_scroll_with_fade(app: &SeimeiApp, panel_bg: gpui::Hsla, cx: &mut Conte
         .flex()
         .flex_col()
         .child(drawer_scroll_body(app, cx))
-        .child(div().absolute().left_0().right_0().bottom_0().h(px(28.0)).bg(fade))
+        .when(has_more, |el| el.child(div().absolute().left_0().right_0().bottom_0().h(px(28.0)).bg(fade)))
 }
 
 fn drawer_item(id: impl Into<ElementId>, active: bool, t: &SeimeiTheme) -> Stateful<Div> {
@@ -174,6 +185,7 @@ fn drawer_item(id: impl Into<ElementId>, active: bool, t: &SeimeiTheme) -> State
             .items_center()
             .gap(px(12.0))
             .cursor_pointer()
+            .tab_index(0)
             .focus_visible(|s| focus_ring_style(s, t))
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(press)),
@@ -203,6 +215,7 @@ fn section_head(id: impl Into<ElementId>, label: &'static str, active: bool, t: 
                 .items_center()
                 .gap(px(4.0))
                 .cursor_pointer()
+                .tab_index(0)
                 .focus_visible(|s| focus_ring_style(s, t))
                 .hover(move |s| s.bg(hover))
                 .active(move |s| s.bg(press)),
@@ -265,7 +278,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
     let mut seimei_btn = drawer_item("nav-chat", chat_on, t)
         .font_weight(if chat_on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
         .child(icon(Icon::Mark, 22.0, if chat_on { t.on_primary_container } else { t.text_2 }))
-        .child(div().flex_1().truncate().child(app.state.brand.clone()))
+        .child(div().flex_1().min_w_0().truncate().child(app.state.brand.clone()))
         .on_click(cx.listener(|app, _, _, cx| {
             if app.state.tab == Tab::Chat && app.state.active_thread.is_none() && !app.state.has_open_page() {
                 app.state.drawer_open = false;
@@ -313,6 +326,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
     if has_tree {
         proj_hd = proj_hd
             .cursor_pointer()
+            .tab_index(0)
             .focus_visible(|s| focus_ring_style(s, t))
             .hover(move |s| s.bg(hd_hover))
             .active(move |s| s.bg(hd_press))
@@ -341,6 +355,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         .items_center()
         .justify_center()
         .cursor_pointer()
+        .tab_index(0)
         .focus_visible(|s| focus_ring_style(s, t))
         .hover(move |s| s.bg(hd_hover))
         .active(move |s| s.bg(hd_press))
@@ -572,7 +587,14 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                     .flex()
                     .items_baseline()
                     .gap(px(6.0))
-                    .child(div().text_color(name_color).font_weight(FontWeight::MEDIUM).truncate().child(ag.name))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_color(name_color)
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(ag.name),
+                    )
                     .when(!ag.project.is_empty(), |el| {
                         el.child(
                             div()

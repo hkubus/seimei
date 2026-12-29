@@ -535,6 +535,7 @@ impl SeimeiApp {
     }
 
     pub(crate) fn newest_unsettled_attention_event_id(&self) -> Option<u64> {
+        let now = seimei_client::format::now_secs();
         let mut settled_workers: HashSet<&str> = HashSet::new();
         for ev in self.state.events.iter().rev() {
             if ev.is_trajectory() {
@@ -544,7 +545,8 @@ impl SeimeiApp {
                 let aid = ev.str_field("aid").unwrap_or("");
                 let settled = (!aid.is_empty() && self.state.approval_outcomes.contains_key(aid))
                     || ev.str_field("status").is_some()
-                    || ev.str_field("decision").is_some();
+                    || ev.str_field("decision").is_some()
+                    || crate::state::is_expired(ev.f64_field("expires").unwrap_or(0.0), now);
                 if !settled && ev.id > 0 {
                     return Some(ev.id);
                 }
@@ -1217,7 +1219,7 @@ impl SeimeiApp {
     /// (built with the `wayland-data-control` feature), which requests the `image/png`
     /// target directly, then apply [`clipboard_paste::decide_paste`] to choose between
     /// image and text. See the module docs for the precedence heuristic and its tradeoff.
-    pub(crate) fn try_paste_clipboard_image(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn try_paste_clipboard_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let snapshot = read_clipboard_for_paste(cx);
         match clipboard_paste::decide_paste(snapshot.has_image, snapshot.text.as_deref()) {
             clipboard_paste::PasteDecision::PasteImage => {
@@ -1225,7 +1227,18 @@ impl SeimeiApp {
                 self.attach_pasted_clipboard_image(img, cx);
                 true
             }
-            clipboard_paste::PasteDecision::PasteText => false,
+            clipboard_paste::PasteDecision::PasteText => {
+                // Insert captured text directly so arboard fallback text is not lost if GPUI's clipboard is empty.
+                if let Some(text) = snapshot.text
+                    && self.composer_input.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    let target = self.composer_input.clone();
+                    target.update(cx, |i, cx| i.insert_text(&text, window, cx));
+                    true
+                } else {
+                    false
+                }
+            }
             clipboard_paste::PasteDecision::Nothing => true,
         }
     }
@@ -1314,7 +1327,8 @@ impl SeimeiApp {
                         app.state.events = older;
                         app.state.events_rev = app.state.events_rev.wrapping_add(1);
                         if target_thread.is_none() {
-                            app.runtime.schedule_chat_cache(app.data_dir.clone(), Arc::from(app.state.events.as_slice()));
+                            app.runtime
+                                .schedule_chat_cache(app.data_dir.clone(), Arc::from(app.state.events.as_slice()));
                         }
                         if !imgs.is_empty() {
                             app.prefetch_media(imgs, cx);
@@ -1518,8 +1532,10 @@ impl SeimeiApp {
             return;
         }
         cx.spawn(async move |weak, cx| {
+            let mut prev_expiring = true;
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
+                let now = seimei_client::format::now_secs();
                 let keep_going = weak
                     .update(cx, |app, cx| {
                         let any_expiring = app.state.events.iter().any(|ev| {
@@ -1530,14 +1546,16 @@ impl SeimeiApp {
                             let settled = (!aid.is_empty() && app.state.approval_outcomes.contains_key(aid))
                                 || ev.str_field("status").is_some()
                                 || ev.str_field("decision").is_some();
-                            !settled && ev.f64_field("expires").is_some_and(|e| e > 0.0)
+                            let expires = ev.f64_field("expires").unwrap_or(0.0);
+                            !settled && expires > 0.0 && !crate::state::is_expired(expires, now)
                         });
-                        if any_expiring {
+                        if any_expiring || prev_expiring {
                             cx.notify();
                         }
                         any_expiring
                     })
                     .unwrap_or(false);
+                prev_expiring = keep_going;
                 if !keep_going {
                     EXPIRY_TICKER_RUNNING.store(false, Ordering::SeqCst);
                     break;
@@ -1573,6 +1591,16 @@ impl SeimeiApp {
         .detach();
     }
 
+    fn is_approval_aid_expired(&self, aid: &str) -> bool {
+        let now = seimei_client::format::now_secs();
+        let detail_evs = self.state.detail.as_ref().map(|d| d.events.as_slice()).unwrap_or(&[]);
+        self.state.events.iter().chain(detail_evs.iter()).any(|ev| {
+            ev.kind == "approval"
+                && ev.str_field("aid") == Some(aid)
+                && crate::state::is_expired(ev.f64_field("expires").unwrap_or(0.0), now)
+        })
+    }
+
     pub fn decide_approval(
         &mut self,
         aid: String,
@@ -1581,6 +1609,12 @@ impl SeimeiApp {
         note: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.is_approval_aid_expired(&aid) {
+            self.state.approval_errors.insert(aid, "Already answered or expired".to_string());
+            self.show_snack("Already answered or expired".into(), None, cx);
+            cx.notify();
+            return;
+        }
         if !self.state.approval_inflight.insert(aid.clone()) {
             return;
         }
@@ -1588,6 +1622,7 @@ impl SeimeiApp {
             self.state.approval_inflight.remove(&aid);
             return;
         };
+        self.state.approval_errors.remove(&aid);
         self.state.deny_note_card = None;
         if let Some(inp) = self.approval_notes.get(&aid) {
             inp.update(cx, |i, cx| i.clear(cx));
@@ -1603,15 +1638,23 @@ impl SeimeiApp {
             })
         });
         self.spawn_bg(rx, cx, move |app, res, cx| {
+            app.state.approval_inflight.remove(&aid);
             match res {
                 Ok(_) => {
-                    app.state.approval_inflight.remove(&aid);
+                    app.state.approval_errors.remove(&aid);
                 }
-                Err(e) if e == "409" || app.state.approval_outcomes.contains_key(&aid) => {
-                    app.state.approval_inflight.remove(&aid);
+                Err(e) if e == "409" => {
+                    if app.state.approval_outcomes.contains_key(&aid) {
+                        app.state.approval_errors.remove(&aid);
+                    } else {
+                        app.state.approval_errors.insert(aid, "Already answered or expired".to_string());
+                        app.show_snack("Already answered or expired".into(), None, cx);
+                    }
+                }
+                Err(_) if app.state.approval_outcomes.contains_key(&aid) => {
+                    app.state.approval_errors.remove(&aid);
                 }
                 Err(e) => {
-                    app.state.approval_inflight.remove(&aid);
                     app.show_snack(format!("Couldn't send your answer: {e}"), None, cx);
                 }
             }
@@ -1620,12 +1663,15 @@ impl SeimeiApp {
     }
 
     pub fn submit_secret(&mut self, aid: String, cx: &mut Context<Self>) {
-        // P0 fix: never fall back to the shared `self.secret_input` — that could
-        // submit a secret typed for a different approval card (cross-card confusion).
-        // If the per-aid input doesn't exist yet, refuse (no-op).
+        // Never fall back to a shared input; cross-card confusion would leak the wrong secret.
         let Some(input_entity) = self.secret_inputs.get(&aid).cloned() else {
             return;
         };
+        if self.is_approval_aid_expired(&aid) {
+            self.state.approval_errors.insert(aid, "Already answered or expired".to_string());
+            cx.notify();
+            return;
+        }
         let val = input_entity.read(cx).value().to_string();
         if val.trim().is_empty() || !self.state.approval_inflight.insert(aid.clone()) {
             return;
@@ -1657,10 +1703,29 @@ impl SeimeiApp {
                     app.state.secret_revealed.remove(&aid);
                     app.state.approval_errors.remove(&aid);
                 }
-                Err(e) if e == "409" || app.state.approval_outcomes.contains_key(&aid) => {
-                    if let Some(inp) = app.secret_inputs.get(&aid) {
-                        inp.update(cx, |i, cx| i.clear(cx));
+                Err(e) if e == "409" => {
+                    if app.state.approval_outcomes.contains_key(&aid) {
+                        if let Some(inp) = app.secret_inputs.get(&aid) {
+                            inp.update(cx, |i, cx| {
+                                i.clear(cx);
+                                i.set_masked(true, cx);
+                            });
+                        }
+                        app.state.secret_revealed.remove(&aid);
+                        app.state.approval_errors.remove(&aid);
+                    } else {
+                        // Preserve typed input until the settle event arrives and show 409 feedback.
+                        app.state.approval_errors.insert(aid, "Already answered or expired".to_string());
                     }
+                }
+                Err(_) if app.state.approval_outcomes.contains_key(&aid) => {
+                    if let Some(inp) = app.secret_inputs.get(&aid) {
+                        inp.update(cx, |i, cx| {
+                            i.clear(cx);
+                            i.set_masked(true, cx);
+                        });
+                    }
+                    app.state.secret_revealed.remove(&aid);
                     app.state.approval_errors.remove(&aid);
                 }
                 Err(e) => {

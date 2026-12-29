@@ -159,7 +159,7 @@ pub struct TextInput {
 impl TextInput {
     pub fn new(placeholder: impl Into<String>, cx: &mut Context<Self>) -> Self {
         TextInput {
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             value: String::new(),
             placeholder: placeholder.into(),
             cursor: 0,
@@ -721,7 +721,9 @@ impl TextInput {
                 cx.stop_propagation();
             }
             "enter" => {
-                if self.multiline && mods.shift {
+                if self.multiline
+                    && (mods.shift || (self.on_submit.is_none() && !mods.control && !mods.alt && !mods.platform))
+                {
                     self.insert_text("\n", window, cx);
                     cx.stop_propagation();
                 } else if let Some(cb) = self.on_submit.clone() {
@@ -951,6 +953,7 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_composing = self.marked_range.is_some();
         let range = range_utf16
             .map(|r| {
                 let a = self.utf16_to_utf8(r.start);
@@ -959,7 +962,26 @@ impl EntityInputHandler for TextInput {
             })
             .or_else(|| self.marked_range.clone().map(|r| self.clamp_byte_range(r)))
             .unwrap_or_else(|| self.selected_byte_range());
-        self.replace_byte_range(range, new_text, window, cx);
+        if was_composing {
+            // Undo snapshot was recorded on composition entry; commit in place and close the edit group.
+            let range = self.clamp_byte_range(range);
+            let cleaned: Cow<'_, str> = if self.multiline || !new_text.contains(['\r', '\n']) {
+                Cow::Borrowed(new_text)
+            } else {
+                Cow::Owned(new_text.replace(['\r', '\n'], ""))
+            };
+            self.value.replace_range(range.clone(), &cleaned);
+            self.cursor = range.start + cleaned.len();
+            self.selection_anchor = None;
+            self.marked_range = None;
+            self.last_shaped = None;
+            self.reset_nav();
+            self.history.finish_edit(EditKind::Other, self.cursor, false);
+            self.emit_change(window, cx);
+            cx.notify();
+        } else {
+            self.replace_byte_range(range, new_text, window, cx);
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -970,6 +992,9 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.marked_range.is_none() {
+            self.history.record(&self.value, self.cursor, self.selection_anchor, EditKind::Other, false);
+        }
         let range = range_utf16
             .map(|r| {
                 let a = self.utf16_to_utf8(r.start);
@@ -982,8 +1007,7 @@ impl EntityInputHandler for TextInput {
         self.value.replace_range(range.clone(), new_text);
         self.marked_range = if new_text.is_empty() { None } else { Some(range.start..range.start + new_text.len()) };
         self.last_shaped = None;
-        // P1 fix: `new_selected_range_utf16` is relative to `new_text`, not `self.value`.
-        // Convert the UTF-16 offset against `new_text` to get the correct byte offset.
+        // `new_selected_range_utf16` is relative to `new_text`, not `self.value`.
         let raw_cursor = new_selected_range_utf16
             .map(|r| {
                 let byte_offset_in_new = utf16_offset_to_byte_offset(new_text, r.end);
@@ -995,18 +1019,46 @@ impl EntityInputHandler for TextInput {
         self.vertical_nav_x = None;
         self.logical_nav_col = None;
         self.ensure_caret_visible = true;
+        if self.marked_range.is_none() {
+            self.history.finish_edit(EditKind::Other, self.cursor, false);
+        }
         self.emit_change(window, cx);
         cx.notify();
     }
 
     fn bounds_for_range(
         &mut self,
-        _range_utf16: Range<usize>,
+        range_utf16: Range<usize>,
         bounds: Bounds<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(bounds)
+        let line_h = px(self.line_height);
+        if self.value.is_empty() {
+            return Some(Bounds::new(bounds.origin, size(px(2.0), line_h)));
+        }
+        let a = self.utf16_to_utf8(range_utf16.start);
+        let b = self.utf16_to_utf8(range_utf16.end);
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        if let Some(ref st) = self.last_shaped {
+            let disp_start = self.value_to_display_index(start);
+            let disp_end = self.value_to_display_index(end);
+            if disp_start < disp_end
+                && let Some(first_rect) = st.selection_bounds(disp_start..disp_end, line_h).into_iter().next()
+            {
+                let origin =
+                    point(bounds.origin.x + first_rect.origin.x, bounds.origin.y + first_rect.origin.y - self.scroll_y);
+                return Some(Bounds::new(
+                    origin,
+                    size(first_rect.size.width.max(px(2.0)), first_rect.size.height.max(line_h)),
+                ));
+            }
+            if let Some(pos) = st.visual_position_for_byte_index(disp_start, line_h) {
+                let origin = point(bounds.origin.x + pos.x, bounds.origin.y + pos.y - self.scroll_y);
+                return Some(Bounds::new(origin, size(px(2.0), line_h)));
+            }
+        }
+        Some(Bounds::new(bounds.origin, size(px(2.0), line_h)))
     }
 
     fn character_index_for_point(
@@ -1516,5 +1568,61 @@ mod tests {
             ti.replace_text_in_range(None, "ok", window, cx);
             assert_eq!(ti.value(), "cafok");
         });
+    }
+
+    #[test]
+    fn multiline_without_submit_inserts_newline_on_plain_enter_and_preserves_ctrl_enter() {
+        let mut cx = gpui::TestApp::new();
+        let mut win = cx.open_window(|window, cx| {
+            let ti = TextInput::new("Note for agent", cx).multiline(true);
+            let focus = ti.focus_handle(cx);
+            window.focus(&focus, cx);
+            ti
+        });
+        win.draw();
+        win.simulate_keystroke("h");
+        win.simulate_keystroke("i");
+        win.simulate_keystroke("enter");
+        win.simulate_keystroke("o");
+        win.simulate_keystroke("k");
+        win.draw();
+        assert_eq!(win.read(|ti, _| ti.value().to_string()), "hi\nok");
+
+        // Ctrl+Enter must not insert a newline so parent submit handlers can submit the note.
+        win.simulate_keystroke("ctrl-enter");
+        win.draw();
+        assert_eq!(win.read(|ti, _| ti.value().to_string()), "hi\nok");
+    }
+
+    #[test]
+    fn ime_bounds_for_range_tracks_caret_and_undo_reverts_composition() {
+        let mut cx = gpui::TestApp::new();
+        let mut win = cx.open_window(|window, cx| {
+            let mut ti = TextInput::new("Prompt", cx).multiline(true);
+            ti.set_value("hello ", cx);
+            let focus = ti.focus_handle(cx);
+            window.focus(&focus, cx);
+            ti
+        });
+        win.draw();
+        let full_bounds = win.read(|ti, _| ti.last_bounds.expect("input should record layout bounds"));
+        let (caret_b, range_b) = win.update(|ti, window, cx| {
+            let cb = ti.bounds_for_range(6..6, full_bounds, window, cx).expect("caret bounds");
+            let rb = ti.bounds_for_range(0..5, full_bounds, window, cx).expect("range bounds");
+            (cb, rb)
+        });
+        assert!(caret_b.origin.x > full_bounds.origin.x, "caret bounds should advance past 'hello '");
+        assert!(range_b.size.width < full_bounds.size.width, "range bounds should match range width, not whole box");
+
+        // IME preedit updates + commit should undo back to pre-composition text in one step.
+        win.update(|ti, window, cx| {
+            ti.replace_and_mark_text_in_range(None, "n", None, window, cx);
+            ti.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            ti.replace_text_in_range(None, "world", window, cx);
+            assert_eq!(ti.value(), "hello world");
+        });
+        win.simulate_keystroke("ctrl-z");
+        win.draw();
+        assert_eq!(win.read(|ti, _| ti.value().to_string()), "hello ");
     }
 }

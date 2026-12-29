@@ -1,6 +1,6 @@
 //! GPUI Markdown, selectable text, code block, GFM table, file-link, local image, and 2D math renderer.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -11,7 +11,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Div, Element, ElementId, Entity, FocusHandle,
     FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
     IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    RenderImage, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window, div, px,
+    Point, RenderImage, SharedString, StrikethroughStyle, StyledText, TextLayout, UnderlineStyle, Window, div, px,
 };
 use seimei_client::markdown::{Block, Inline, parse_markdown};
 use seimei_client::tex::{format_latex, needs_2d_layout, render_latex_svg};
@@ -25,12 +25,21 @@ use crate::theme::{AlphaExt, FONT_MONO, M3Shape, SeimeiTheme, mono_font};
 
 #[derive(Clone)]
 struct ActiveTextSelection {
-    owner: String,
-    anchor: usize,
-    focus: usize,
+    anchor_key: String,
+    anchor_idx: usize,
+    focus_key: String,
+    focus_idx: usize,
     dragging: bool,
     drag_moved: bool,
+    fallback_text: SharedString,
+}
+
+#[derive(Clone)]
+struct PaintedTextBlock {
+    key: String,
     text: SharedString,
+    bounds: Bounds<Pixels>,
+    layout: TextLayout,
 }
 
 static ACTIVE_SELECTION: OnceLock<Mutex<Option<ActiveTextSelection>>> = OnceLock::new();
@@ -47,9 +56,8 @@ pub(crate) fn test_text_bounds(key: &str) -> Option<Bounds<Pixels>> {
 pub(crate) fn test_active_selection() -> Option<(String, String)> {
     let g = ACTIVE_SELECTION.get()?.lock().ok()?;
     let sel = g.as_ref()?;
-    let a = floor_char_boundary(&sel.text, sel.anchor.min(sel.focus));
-    let b = floor_char_boundary(&sel.text, sel.anchor.max(sel.focus));
-    (a < b).then(|| (sel.owner.clone(), sel.text[a..b].to_string()))
+    let txt = selected_text_for(sel)?;
+    Some((sel.anchor_key.clone(), txt))
 }
 
 /// Removes a path from the prefetch cache so a failed prefetch can be retried.
@@ -71,6 +79,122 @@ thread_local! {
     static MATH_IMG_CACHE: RefCell<HashMap<(u64, String), MathImgEntry>> = RefCell::new(HashMap::new());
     static INLINE_RUNS_CACHE: RefCell<InlineRunsCache> = RefCell::new(HashMap::new());
     static ROOT_FOCUS: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
+    static FRAME_BLOCKS: RefCell<Vec<PaintedTextBlock>> = const { RefCell::new(Vec::new()) };
+    static FRAME_RESET_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the start of a render frame so prepainted selectable blocks rebuild in document order.
+pub(crate) fn begin_selection_frame() {
+    FRAME_RESET_PENDING.with(|f| f.set(true));
+}
+
+fn register_frame_block(key: String, text: SharedString, bounds: Bounds<Pixels>, layout: TextLayout) {
+    FRAME_BLOCKS.with(|slot| {
+        let mut blocks = slot.borrow_mut();
+        if FRAME_RESET_PENDING.with(|f| f.replace(false)) {
+            blocks.clear();
+        }
+        if let Some(existing) = blocks.iter_mut().find(|b| b.key == key) {
+            existing.text = text;
+            existing.bounds = bounds;
+            existing.layout = layout;
+        } else {
+            blocks.push(PaintedTextBlock { key, text, bounds, layout });
+        }
+    });
+}
+
+fn resolve_block_for_point(pos: Point<Pixels>, blocks: &[PaintedTextBlock]) -> Option<&PaintedTextBlock> {
+    if let Some(hit) = blocks.iter().find(|b| b.bounds.contains(&pos)) {
+        return Some(hit);
+    }
+    let px_x: f32 = pos.x.into();
+    let px_y: f32 = pos.y.into();
+    let horiz_dist = |b: &Bounds<Pixels>| -> f32 {
+        let l: f32 = b.left().into();
+        let r: f32 = b.right().into();
+        if px_x < l {
+            l - px_x
+        } else if px_x > r {
+            px_x - r
+        } else {
+            0.0
+        }
+    };
+    let vert_dist = |b: &Bounds<Pixels>| -> f32 {
+        let t: f32 = b.top().into();
+        let bot: f32 = b.bottom().into();
+        if px_y < t {
+            t - px_y
+        } else if px_y > bot {
+            px_y - bot
+        } else {
+            0.0
+        }
+    };
+    if let Some(same_row) = blocks
+        .iter()
+        .filter(|b| vert_dist(&b.bounds) == 0.0)
+        .min_by(|a, b| horiz_dist(&a.bounds).total_cmp(&horiz_dist(&b.bounds)))
+    {
+        return Some(same_row);
+    }
+    blocks.iter().min_by(|a, b| {
+        vert_dist(&a.bounds)
+            .total_cmp(&vert_dist(&b.bounds))
+            .then_with(|| horiz_dist(&a.bounds).total_cmp(&horiz_dist(&b.bounds)))
+    })
+}
+
+fn ordered_selection_endpoints(
+    sel: &ActiveTextSelection,
+    blocks: &[PaintedTextBlock],
+) -> Option<(usize, usize, usize, usize)> {
+    let anchor_pos = blocks.iter().position(|b| b.key == sel.anchor_key)?;
+    let focus_pos = blocks.iter().position(|b| b.key == sel.focus_key)?;
+    if anchor_pos < focus_pos || (anchor_pos == focus_pos && sel.anchor_idx <= sel.focus_idx) {
+        Some((anchor_pos, sel.anchor_idx, focus_pos, sel.focus_idx))
+    } else {
+        Some((focus_pos, sel.focus_idx, anchor_pos, sel.anchor_idx))
+    }
+}
+
+fn selected_text_for(sel: &ActiveTextSelection) -> Option<String> {
+    if sel.anchor_key == sel.focus_key {
+        let from_frame = FRAME_BLOCKS.with(|slot| {
+            let blocks = slot.borrow();
+            let b = blocks.iter().find(|b| b.key == sel.anchor_key)?;
+            let a = floor_char_boundary(&b.text, sel.anchor_idx.min(sel.focus_idx));
+            let c = floor_char_boundary(&b.text, sel.anchor_idx.max(sel.focus_idx));
+            (a < c).then(|| b.text[a..c].to_string())
+        });
+        if from_frame.is_some() {
+            return from_frame;
+        }
+        let a = floor_char_boundary(&sel.fallback_text, sel.anchor_idx.min(sel.focus_idx));
+        let b = floor_char_boundary(&sel.fallback_text, sel.anchor_idx.max(sel.focus_idx));
+        return (a < b).then(|| sel.fallback_text[a..b].to_string());
+    }
+    FRAME_BLOCKS.with(|slot| {
+        let blocks = slot.borrow();
+        let (start_pos, start_idx, end_pos, end_idx) = ordered_selection_endpoints(sel, &blocks)?;
+        let mut parts: Vec<&str> = Vec::with_capacity(end_pos - start_pos + 1);
+        for (i, block) in blocks.iter().enumerate().take(end_pos + 1).skip(start_pos) {
+            let (a, b) = if i == start_pos && i == end_pos {
+                (floor_char_boundary(&block.text, start_idx), floor_char_boundary(&block.text, end_idx))
+            } else if i == start_pos {
+                (floor_char_boundary(&block.text, start_idx), block.text.len())
+            } else if i == end_pos {
+                (0, floor_char_boundary(&block.text, end_idx))
+            } else {
+                (0, block.text.len())
+            };
+            if a < b {
+                parts.push(&block.text[a..b]);
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    })
 }
 
 /// Records the root window focus handle so starting a text drag blurs focused inputs without dropping root key routing.
@@ -88,9 +212,7 @@ pub(crate) fn copy_active_selection(cx: &App) -> bool {
     let copied = ACTIVE_SELECTION.get().and_then(|slot| {
         let g = slot.lock().ok()?;
         let sel = g.as_ref()?;
-        let a = floor_char_boundary(&sel.text, sel.anchor.min(sel.focus));
-        let b = floor_char_boundary(&sel.text, sel.anchor.max(sel.focus));
-        (a < b).then(|| sel.text[a..b].to_string())
+        selected_text_for(sel)
     });
     if let Some(txt) = copied {
         crate::app::chat_actions::write_clipboard_text(txt, cx);
@@ -169,6 +291,7 @@ pub(crate) fn clear_caches() -> Vec<Arc<RenderImage>> {
     {
         *s = None;
     }
+    FRAME_BLOCKS.with(|slot| slot.borrow_mut().clear());
     images
 }
 
@@ -361,10 +484,12 @@ fn render_code_block(lang: &str, code: &str, key: &str, t: &SeimeiTheme, cx: &mu
     let copy_btn = charts::card_tool_btn(
         ElementId::Name(SharedString::from(format!("copy-code-{key}"))),
         Icon::Copy,
+        "Copy code",
         Some(&flash_key),
         t,
     )
     .on_click(cx.listener(move |_app, _, _, cx| {
+        cx.stop_propagation();
         crate::app::chat_actions::write_clipboard_text(code_copy.to_string(), cx);
         charts::trigger_tool_flash(flash_key_click.clone(), "Copied", true, cx);
     }));
@@ -495,10 +620,12 @@ fn render_table(
             charts::card_tool_btn(
                 ElementId::Name(SharedString::from(format!("tbl-cp-{key}"))),
                 Icon::Copy,
+                "Copy table",
                 Some(&flash_key),
                 t,
             )
             .on_click(cx.listener(move |_app, _, _, cx| {
+                cx.stop_propagation();
                 // Build wrapped 2x PNG SVG lazily on click (P3-D04).
                 let svg = charts::build_rich_table_svg(&rich_headers_copy, &rich_rows_copy, &theme_copy);
                 let (label, ok) = charts::copy_svg_as_png_2x_outcome(&svg, Some("table"));
@@ -506,21 +633,23 @@ fn render_table(
             })),
         )
         .child(
-            charts::card_tool_btn(ElementId::Name(SharedString::from(format!("tbl-exp-{key}"))), Icon::Expand, None, t)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    charts::store_rich_table(
-                        &plain_headers_exp,
-                        &plain_rows_exp,
-                        rich_headers.clone(),
-                        rich_rows.clone(),
-                    );
-                    app.state.sheet = Some(ActiveSheet::TableOverlay {
-                        headers: plain_headers_exp.clone(),
-                        rows: plain_rows_exp.clone(),
-                        zoom_pct: 100,
-                    });
-                    cx.notify();
-                })),
+            charts::card_tool_btn(
+                ElementId::Name(SharedString::from(format!("tbl-exp-{key}"))),
+                Icon::Expand,
+                "Expand table",
+                None,
+                t,
+            )
+            .on_click(cx.listener(move |app, _, _, cx| {
+                cx.stop_propagation();
+                charts::store_rich_table(&plain_headers_exp, &plain_rows_exp, rich_headers.clone(), rich_rows.clone());
+                app.state.sheet = Some(ActiveSheet::TableOverlay {
+                    headers: plain_headers_exp.clone(),
+                    rows: plain_rows_exp.clone(),
+                    zoom_pct: 100,
+                });
+                cx.notify();
+            })),
         );
 
     let mut grid = div().min_w_full().w(px(total_w)).flex().flex_col();
@@ -764,18 +893,38 @@ fn selection_range_for(key: &str, text: &str) -> Option<Range<usize>> {
     let slot = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None));
     let g = slot.lock().ok()?;
     let sel = g.as_ref()?;
-    if sel.owner != key {
-        return None;
+    if sel.anchor_key == sel.focus_key {
+        if sel.anchor_key != key {
+            return None;
+        }
+        let a = floor_char_boundary(text, sel.anchor_idx);
+        let b = floor_char_boundary(text, sel.focus_idx);
+        return if a == b {
+            None
+        } else if a < b {
+            Some(a..b)
+        } else {
+            Some(b..a)
+        };
     }
-    let a = floor_char_boundary(text, sel.anchor);
-    let b = floor_char_boundary(text, sel.focus);
-    if a == b {
-        None
-    } else if a < b {
-        Some(a..b)
-    } else {
-        Some(b..a)
-    }
+    FRAME_BLOCKS.with(|fb| {
+        let blocks = fb.borrow();
+        let (start_pos, start_idx, end_pos, end_idx) = ordered_selection_endpoints(sel, &blocks)?;
+        let my_pos = blocks.iter().position(|b| b.key == key)?;
+        if my_pos < start_pos || my_pos > end_pos {
+            return None;
+        }
+        let (a, b) = if my_pos == start_pos && my_pos == end_pos {
+            (floor_char_boundary(text, start_idx), floor_char_boundary(text, end_idx))
+        } else if my_pos == start_pos {
+            (floor_char_boundary(text, start_idx), text.len())
+        } else if my_pos == end_pos {
+            (0, floor_char_boundary(text, end_idx))
+        } else {
+            (0, text.len())
+        };
+        (a < b).then_some(a..b)
+    })
 }
 
 struct SelectableStyledText {
@@ -832,6 +981,7 @@ impl Element for SelectableStyledText {
             map.insert(self.key.clone(), bounds);
         }
         self.text.prepaint(None, inspector_id, bounds, state, window, cx);
+        register_frame_block(self.key.clone(), self.raw_text.clone(), bounds, self.text.layout().clone());
         window.insert_hitbox(bounds, HitboxBehavior::Normal)
     }
 
@@ -908,20 +1058,26 @@ impl Element for SelectableStyledText {
         };
         window.set_cursor_style(if over_link { CursorStyle::PointingHand } else { CursorStyle::IBeam }, hitbox);
 
-        // Clear our selection when the user clicks outside this element (Capture phase runs before target Bubble).
+        // Clear selection when the user clicks outside every selectable block (Capture runs before target Bubble).
         // Copy (Ctrl/Cmd+C) and Escape are handled at the root view because non-focusable elements are not on dispatch_path.
-        if sel_range.is_some() {
+        let is_anchor = ACTIVE_SELECTION
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|s| s.anchor_key == self.key));
+        if is_anchor {
             let key_clear = self.key.clone();
-            let hitbox_clear = hitbox.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture
-                    && event.button == MouseButton::Left
-                    && !hitbox_clear.is_hovered(window)
-                    && let Ok(mut g) = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None)).lock()
-                    && g.as_ref().is_some_and(|s| s.owner == key_clear)
-                {
-                    *g = None;
-                    cx.notify(current_view);
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    let over_any =
+                        FRAME_BLOCKS.with(|fb| fb.borrow().iter().any(|b| b.bounds.contains(&event.position)));
+                    if !over_any
+                        && let Ok(mut g) = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None)).lock()
+                        && g.as_ref().is_some_and(|s| s.anchor_key == key_clear)
+                    {
+                        *g = None;
+                        cx.notify(current_view);
+                    }
                 }
             });
         }
@@ -944,45 +1100,48 @@ impl Element for SelectableStyledText {
             if let Ok(mut g) = slot.lock() {
                 if event.click_count >= 3 {
                     *g = Some(ActiveTextSelection {
-                        owner: key_down.clone(),
-                        anchor: 0,
-                        focus: raw_down.len(),
+                        anchor_key: key_down.clone(),
+                        anchor_idx: 0,
+                        focus_key: key_down.clone(),
+                        focus_idx: raw_down.len(),
                         dragging: false,
                         drag_moved: true,
-                        text: raw_down.clone(),
+                        fallback_text: raw_down.clone(),
                     });
                 } else if event.click_count == 2 {
                     let wr = word_range_at(&raw_down, idx);
                     *g = Some(ActiveTextSelection {
-                        owner: key_down.clone(),
-                        anchor: wr.start,
-                        focus: wr.end,
+                        anchor_key: key_down.clone(),
+                        anchor_idx: wr.start,
+                        focus_key: key_down.clone(),
+                        focus_idx: wr.end,
                         dragging: false,
                         drag_moved: true,
-                        text: raw_down.clone(),
+                        fallback_text: raw_down.clone(),
                     });
                 } else if event.modifiers.shift
                     && let Some(existing) = g.as_mut()
-                    && existing.owner == key_down
                 {
-                    existing.focus = idx;
+                    existing.focus_key = key_down.clone();
+                    existing.focus_idx = idx;
                     existing.dragging = true;
                     existing.drag_moved = true;
                 } else {
                     *g = Some(ActiveTextSelection {
-                        owner: key_down.clone(),
-                        anchor: idx,
-                        focus: idx,
+                        anchor_key: key_down.clone(),
+                        anchor_idx: idx,
+                        focus_key: key_down.clone(),
+                        focus_idx: idx,
                         dragging: true,
                         drag_moved: false,
-                        text: raw_down.clone(),
+                        fallback_text: raw_down.clone(),
                     });
                 }
             }
             cx.notify(current_view);
         });
 
-        // Extend drag selection while pointer moves.
+        // Extend drag selection across any painted selectable block while pointer moves.
         let key_move = self.key.clone();
         let raw_move = self.raw_text.clone();
         let layout_move = text_layout.clone();
@@ -994,18 +1153,28 @@ impl Element for SelectableStyledText {
             let mut changed = false;
             if let Ok(mut g) = slot.lock()
                 && let Some(sel) = g.as_mut()
-                && sel.owner == key_move
+                && sel.anchor_key == key_move
                 && sel.dragging
             {
                 if !event.dragging() {
                     sel.dragging = false;
                     changed = true;
                 } else {
-                    let idx = layout_move.index_for_position(event.position).unwrap_or_else(|i| i);
-                    let idx = floor_char_boundary(&raw_move, idx);
-                    if sel.focus != idx {
-                        sel.focus = idx;
-                        if idx != sel.anchor {
+                    let resolved = FRAME_BLOCKS.with(|fb| {
+                        let blocks = fb.borrow();
+                        let target = resolve_block_for_point(event.position, &blocks)?;
+                        let idx = target.layout.index_for_position(event.position).unwrap_or_else(|i| i);
+                        let idx = floor_char_boundary(&target.text, idx);
+                        Some((target.key.clone(), idx))
+                    });
+                    let (next_key, next_idx) = resolved.unwrap_or_else(|| {
+                        let idx = layout_move.index_for_position(event.position).unwrap_or_else(|i| i);
+                        (key_move.clone(), floor_char_boundary(&raw_move, idx))
+                    });
+                    if sel.focus_key != next_key || sel.focus_idx != next_idx {
+                        sel.focus_key = next_key;
+                        sel.focus_idx = next_idx;
+                        if sel.focus_key != sel.anchor_key || sel.focus_idx != sel.anchor_idx {
                             sel.drag_moved = true;
                         }
                         changed = true;
@@ -1033,18 +1202,23 @@ impl Element for SelectableStyledText {
             let mut suppress_parent_click = false;
             if let Ok(mut g) = slot.lock()
                 && let Some(sel) = g.as_mut()
-                && sel.owner == key_up
             {
-                if sel.dragging {
+                if sel.dragging && (sel.focus_key == key_up || sel.anchor_key == key_up) {
                     sel.dragging = false;
-                    if !sel.drag_moved && sel.anchor == sel.focus {
-                        click_anchor = Some(sel.anchor);
+                    if !sel.drag_moved && sel.anchor_key == sel.focus_key && sel.anchor_idx == sel.focus_idx {
+                        if sel.anchor_key == key_up {
+                            click_anchor = Some(sel.anchor_idx);
+                        }
                         *g = None;
                     } else {
                         suppress_parent_click = true;
                     }
                     changed = true;
-                } else if event.click_count >= 2 && sel.anchor != sel.focus && hitbox_up.is_hovered(window) {
+                } else if !sel.dragging
+                    && sel.drag_moved
+                    && (sel.focus_key == key_up || sel.anchor_key == key_up)
+                    && hitbox_up.is_hovered(window)
+                {
                     suppress_parent_click = true;
                 }
             }

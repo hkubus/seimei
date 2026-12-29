@@ -572,6 +572,37 @@ pub fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
     rgb_to_hsla(rgb(hex)).with_alpha(alpha)
 }
 
+fn srgb_lin(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Computes the WCAG 2.1 contrast ratio between two opaque colors (`1.0..=21.0`).
+pub fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+    let lum = |c: Hsla| {
+        let r = hsla_to_rgba(c).color;
+        0.2126 * srgb_lin(r.red) + 0.7152 * srgb_lin(r.green) + 0.0722 * srgb_lin(r.blue)
+    };
+    let la = lum(a);
+    let lb = lum(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Nudges `fg` toward `target` (preserving alpha) until WCAG contrast against `bg` meets `min_ratio`.
+pub fn ensure_contrast(fg: Hsla, bg: Hsla, target: Hsla, min_ratio: f32) -> Hsla {
+    if contrast_ratio(fg, bg) >= min_ratio {
+        return fg;
+    }
+    for step in 1..=20 {
+        let t = 1.0 - (step as f32) * 0.05;
+        let cand = mix_hsla(fg, target, t);
+        if contrast_ratio(cand, bg) >= min_ratio {
+            return cand.with_alpha(fg.alpha);
+        }
+    }
+    target.with_alpha(fg.alpha)
+}
+
 fn from_token_map(
     is_dark: bool,
     base: Option<&serde_json::Map<String, Value>>,
@@ -595,12 +626,18 @@ fn from_token_map(
     let on_warn = on_color("on-warn", warn, 0.22);
     let on_error = on_color("on-error", error, 0.18);
 
+    let container = hsla_from_rgb(rgb("container", "#26263a"));
+    let text = hsla_from_rgb(rgb("text", "#cdd6f4"));
+    let chart_1 = ensure_contrast(hsla_from_rgb(rgb("chart-1", "#3987e5")), container, text, 3.0);
+    let chart_2 = ensure_contrast(hsla_from_rgb(rgb("chart-2", "#d95926")), container, text, 3.0);
+    let chart_3 = ensure_contrast(hsla_from_rgb(rgb("chart-3", "#199e70")), container, text, 3.0);
+
     SeimeiTheme {
         is_dark,
         surface: hsla_from_rgb(surface),
         surface_low: hsla_from_rgb(rgb("surface-low", "#181825")),
         surface_lowest: hsla_from_rgb(rgb("surface-lowest", "#11111b")),
-        container: hsla_from_rgb(rgb("container", "#26263a")),
+        container,
         container_high: hsla_from_rgb(rgb("container-high", "#313244")),
         container_highest: hsla_from_rgb(rgb("container-highest", "#3a3b50")),
         primary: hsla_from_rgb(primary),
@@ -623,14 +660,14 @@ fn from_token_map(
         on_error: hsla_from_rgb(on_error),
         error_container: hsla_from_rgb(rgb("error-container", "#45293a")),
         on_error_container: hsla_from_rgb(rgb("on-error-container", "#ffd0dc")),
-        text: hsla_from_rgb(rgb("text", "#cdd6f4")),
+        text,
         text_2: hsla_from_rgb(rgb("text-2", "#bac2de")),
         text_3: hsla_from_rgb(rgb("text-3", "#a6adc8")),
         outline: hsla_from_rgb(outline),
         outline_variant: hsla_from_rgb(outline.mix(surface, 0.45)),
-        chart_1: hsla_from_rgb(rgb("chart-1", "#3987e5")),
-        chart_2: hsla_from_rgb(rgb("chart-2", "#d95926")),
-        chart_3: hsla_from_rgb(rgb("chart-3", "#199e70")),
+        chart_1,
+        chart_2,
+        chart_3,
     }
 }
 
@@ -690,7 +727,7 @@ fn compute_material_you_palette(raw: &Value, is_dark: bool, seed_hex: &str) -> M
     let on_error_container = Rgb8::from_argb(scheme.on_error_container());
     let text = Rgb8::from_argb(scheme.on_surface());
     let text_2 = Rgb8::from_argb(scheme.on_surface_variant());
-    let text_3 = text_2.mix(surface, 0.78);
+    let text_3 = text_2.mix(surface, if is_dark { 0.78 } else { 0.86 });
     let outline = Rgb8::from_argb(scheme.outline());
     let tint = primary.mix(surface, 0.07);
 
@@ -857,7 +894,7 @@ mod tests {
         assert_eq!(l.on_error_container.to_hex(), "#93000a");
         assert_eq!(l.text.to_hex(), "#1d1b20");
         assert_eq!(l.text_2.to_hex(), "#49454e");
-        assert_eq!(l.text_3.to_hex(), "#716c75");
+        assert_eq!(l.text_3.to_hex(), "#625e67");
         assert_eq!(l.outline.to_hex(), "#7a757f");
         assert_eq!(l.ok_container.to_hex(), "#e1e3e0");
         assert_eq!(l.on_ok_container.to_hex(), "#1c3510");
@@ -1077,5 +1114,28 @@ mod tests {
         assert!((h_semi.alpha - expected_a).abs() < 1e-4, "semi alpha: {} vs {}", h_semi.alpha, expected_a);
         let semi_rgb = hsla_to_rgba(h_semi);
         assert!(semi_rgb.color.red > 0.20 && semi_rgb.color.blue > 0.25);
+    }
+
+    #[test]
+    fn wcag_contrast_targets_hold_across_builtin_themes() {
+        let my_light = SeimeiTheme::resolve("material-you", false, None, Some(DEFAULT_MATERIAL_SEED), None);
+        let my_text3_ratio = contrast_ratio(my_light.text_3, my_light.surface);
+        assert!(my_text3_ratio >= 5.0, "Material You light text_3 contrast expected >= 5.0, got {my_text3_ratio:.2}");
+
+        for preset in BUILTIN_THEMES {
+            for is_dark in [true, false] {
+                let t = SeimeiTheme::resolve(preset, is_dark, None, None, None);
+                for (name, c) in [("chart_1", t.chart_1), ("chart_2", t.chart_2), ("chart_3", t.chart_3)] {
+                    let r = contrast_ratio(c, t.container);
+                    assert!(r >= 3.0, "{preset} dark={is_dark} {name} on container = {r:.2} < 3.0");
+                }
+                let snack_fg = ensure_contrast(t.inverse_primary, t.text, t.surface, 4.5);
+                let sr = contrast_ratio(snack_fg, t.text);
+                assert!(sr >= 4.5, "{preset} dark={is_dark} snackbar action = {sr:.2} < 4.5");
+                let text_btn_fg = ensure_contrast(t.primary, t.container, t.text, 4.5);
+                let tr = contrast_ratio(text_btn_fg, t.container);
+                assert!(tr >= 4.5, "{preset} dark={is_dark} primary text on container = {tr:.2} < 4.5");
+            }
+        }
     }
 }
