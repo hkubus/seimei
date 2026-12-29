@@ -73,6 +73,15 @@ struct MainView: View {
                 gestureTracker.closeStart = nil
             }
         }
+        .sheet(isPresented: $model.showCreateThreadSheet) {
+            ThreadFormSheet(editing: nil, model: model)
+        }
+        .sheet(item: Binding(
+            get: { model.settingsThreadId.map { ThreadIdBox(id: $0) } },
+            set: { if $0 == nil { model.settingsThreadId = nil } }
+        )) { box in
+            ThreadSettingsSheet(threadId: box.id, model: model)
+        }
     }
 
     // MARK: - Navigation Stack & Header
@@ -114,10 +123,6 @@ struct MainView: View {
     @ViewBuilder
     private func destinationView(for route: DetailRoute) -> some View {
         switch route {
-        case .thread(let id):
-            ThreadDetailView(threadId: id, model: model)
-        case .draftThread(let quoteId, let quoteText):
-            DraftThreadView(quoteId: quoteId, quoteText: quoteText, model: model)
         case .worker(let id):
             WorkerDetailView(workerId: id, model: model)
         case .session(let pid):
@@ -128,6 +133,14 @@ struct MainView: View {
     }
 
     private var harnessSubtitle: String? {
+        if let th = model.activeThread {
+            if !th.project.isEmpty && th.project != th.name {
+                return th.project
+            }
+            let h = th.harness.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = h.hasPrefix("acp:") ? String(h.dropFirst(4)) : h
+            return name.isEmpty ? nil : "on \(name)"
+        }
         let trimmed = model.harness.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = trimmed.hasPrefix("acp:") ? String(trimmed.dropFirst(4)) : trimmed
         return name.isEmpty ? nil : "on \(name)"
@@ -140,7 +153,7 @@ struct MainView: View {
         if !model.online && model.awaySince == nil {
             return ("Connecting\u{2026}", t.primary)
         }
-        if model.online && !model.dispatcherConnected && model.destination == .chat {
+        if model.online && !model.dispatcherConnected && model.destination == .chat && model.activeThreadId == nil {
             return ("Session starting\u{2026}", t.primary)
         }
         return nil
@@ -182,11 +195,11 @@ struct MainView: View {
                     .transition(.scale(scale: 0.8).combined(with: .opacity))
             }
 
-            if model.destination == .chat || model.destination == .threads {
+            if model.destination == .chat, let tid = model.activeThreadId {
                 Button {
-                    model.openDraftThread()
+                    model.settingsThreadId = tid
                 } label: {
-                    Image(systemName: "square.and.pencil")
+                    Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(t.text)
                         .frame(width: 42, height: 42)
@@ -194,7 +207,22 @@ struct MainView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("New side thread")
+                .accessibilityLabel("Thread settings")
+            }
+
+            if model.destination == .chat || model.destination == .threads {
+                Button {
+                    model.showCreateThreadSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(t.text)
+                        .frame(width: 42, height: 42)
+                        .glassSurface(in: Circle(), tint: t.container, interactive: true)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("New project thread")
             }
         }
         .padding(.horizontal, 14)
@@ -529,9 +557,9 @@ struct MainView: View {
 
     private var title: String {
         switch model.destination {
-        case .chat: return model.brand
+        case .chat: return model.activeThread?.name ?? model.brand
         case .search: return "Search"
-        case .threads: return "Side threads"
+        case .threads: return "Threads"
         case .agents: return "Agents"
         case .watches: return "Watches"
         case .files: return "Files"
@@ -539,6 +567,10 @@ struct MainView: View {
         case .settings: return "Settings"
         }
     }
+}
+
+private struct ThreadIdBox: Identifiable {
+    let id: String
 }
 
 /// Full-height edge-to-edge navigation sidebar matching Android's DrawerSheet.
@@ -549,8 +581,15 @@ struct DrawerSheet: View {
     let close: () -> Void
     @Environment(\.tokens) private var t
 
-    private var recentThreads: [ThreadInfo] {
-        Array(model.threads.filter { !$0.archived }.prefix(3))
+    private var openThreads: [ThreadInfo] {
+        model.threads
+            .filter { !$0.archived }
+            .sorted { a, b in
+                if a.pinned != b.pinned { return a.pinned }
+                let ta = a.updated > 0 ? a.updated : a.created
+                let tb = b.updated > 0 ? b.updated : b.created
+                return ta > tb
+            }
     }
 
     private enum RecentAgent: Identifiable {
@@ -601,8 +640,10 @@ struct DrawerSheet: View {
     }
 
     private var recentAgents: [RecentAgent] {
-        // Swarm members show inside their swarm card, not as standalone rows.
-        let ws = model.workers.filter { !$0.archived && $0.state != "released" && $0.swarmId.isEmpty }.map(RecentAgent.worker)
+        // Swarm members and thread-owned workers show in their group, not as standalone rows.
+        let ws = model.workers
+            .filter { !$0.archived && $0.state != "released" && $0.swarmId.isEmpty && $0.ownerThread.isEmpty }
+            .map(RecentAgent.worker)
         let ss = model.sessions.filter { !$0.archived }.map(RecentAgent.session)
         return Array((ws + ss).sorted {
             if $0.rank != $1.rank { return $0.rank < $1.rank }
@@ -666,7 +707,7 @@ struct DrawerSheet: View {
         let chatBadge = model.unreadChat
         drawerItem(
             label: model.brand,
-            selected: model.destination == .chat && model.navPath.isEmpty,
+            selected: model.destination == .chat && model.activeThreadId == nil && model.navPath.isEmpty,
             badge: chatBadge > 0 ? (chatBadge > 99 ? "99+" : "\(chatBadge)") : nil
         ) {
             ZStack {
@@ -674,7 +715,8 @@ struct DrawerSheet: View {
                 SeimanGlyph(size: 16, color: t.onPrimaryContainer)
             }
         } action: {
-            select(.chat)
+            withAnimation(Motion.snappy) { model.selectThread(nil) }
+            close()
         }
 
         drawerItem(label: "Search", selected: model.destination == .search && model.navPath.isEmpty) {
@@ -686,26 +728,72 @@ struct DrawerSheet: View {
 
     @ViewBuilder
     private var threadsSection: some View {
-        sectionHeader("Side threads", selected: model.destination == .threads && model.navPath.isEmpty) {
-            select(.threads)
+        HStack(spacing: 4) {
+            sectionHeader("Threads", selected: model.destination == .threads && model.navPath.isEmpty) {
+                select(.threads)
+            }
+            Button {
+                close()
+                model.showCreateThreadSheet = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(t.text2)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("New project thread")
         }
-        ForEach(recentThreads) { th in
-            let isSelected = model.navPath.last == .thread(th.id)
+        ForEach(openThreads) { th in
+            let isSelected = model.destination == .chat && model.activeThreadId == th.id && model.navPath.isEmpty
+            let isAsk = th.pendingCards > 0 || !th.card.isEmpty
+            let badgeText: String? = {
+                if th.pendingCards > 0 { return th.pendingCards > 99 ? "99+" : "\(th.pendingCards)" }
+                if th.unreadCount > 0 { return th.unreadCount > 99 ? "99+" : "\(th.unreadCount)" }
+                return nil
+            }()
+            let subText: String = {
+                if isAsk { return th.card.isEmpty ? "Needs you" : th.card }
+                if th.busy { return th.doing.isEmpty ? "Working\u{2026}" : th.doing }
+                if !th.project.isEmpty && th.project != th.name { return th.project }
+                return ""
+            }()
             drawerItem(
                 label: th.name,
-                sub: th.busy ? (th.doing.isEmpty ? "Working\u{2026}" : th.doing) : "",
+                sub: subText,
                 selected: isSelected,
-                badge: th.unreadCount > 0 ? (th.unreadCount > 99 ? "99+" : "\(th.unreadCount)") : nil,
-                busy: th.busy
+                badge: badgeText,
+                badgeWarn: isAsk,
+                busy: th.busy && !isAsk
             ) {
-                Image(systemName: "text.bubble").font(.system(size: 16))
+                Image(systemName: th.pinned ? "pin.fill" : "text.bubble")
+                    .font(.system(size: th.pinned ? 13 : 16))
             } action: {
-                withAnimation(Motion.snappy) { model.openThread(th.id) }
+                withAnimation(Motion.snappy) { model.selectThread(th.id) }
                 close()
+            }
+            .contextMenu {
+                Button {
+                    model.toggleThreadPinned(id: th.id, pinned: !th.pinned)
+                } label: {
+                    Label(th.pinned ? "Unpin" : "Pin", systemImage: th.pinned ? "pin.slash" : "pin")
+                }
+                Button {
+                    close()
+                    model.settingsThreadId = th.id
+                } label: {
+                    Label("Thread settings", systemImage: "slider.horizontal.3")
+                }
+                Button {
+                    model.setThreadArchived(id: th.id, archived: true)
+                } label: {
+                    Label("Archive", systemImage: "archivebox")
+                }
             }
         }
         if model.threadsArchived > 0 {
-            drawerItem(label: "Archived", selected: model.destination == .threads && model.showArchivedThreads && model.navPath.isEmpty) {
+            drawerItem(label: "Archived (\(model.threadsArchived))", selected: model.destination == .threads && model.showArchivedThreads && model.navPath.isEmpty) {
                 Image(systemName: "archivebox").font(.system(size: 16))
             } action: {
                 withAnimation(Motion.snappy) {
@@ -842,6 +930,7 @@ struct DrawerSheet: View {
         sub: String = "",
         selected: Bool,
         badge: String? = nil,
+        badgeWarn: Bool = false,
         trailText: String = "",
         busy: Bool = false,
         @ViewBuilder icon: () -> Icon,
@@ -872,7 +961,10 @@ struct DrawerSheet: View {
                 } else if let badge {
                     Text(badge)
                         .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(selected ? t.onPrimaryContainer : t.primary)
+                        .foregroundStyle(badgeWarn ? t.onWarn : (selected ? t.onPrimaryContainer : t.primary))
+                        .padding(.horizontal, badgeWarn ? 7 : 0)
+                        .padding(.vertical, badgeWarn ? 2 : 0)
+                        .background(badgeWarn ? AnyShapeStyle(t.warn) : AnyShapeStyle(Color.clear), in: Capsule())
                 } else if !trailText.isEmpty {
                     Text(trailText)
                         .font(.system(size: 12).monospacedDigit())

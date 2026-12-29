@@ -280,6 +280,9 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
     /// The swarm this worker sits in, when the server tagged it (workers/mod.rs row()).
     public let swarmId: String
     public let swarmTitle: String
+    /// The project thread owning this worker, empty for Main-owned workers.
+    public let ownerThread: String
+    public let ownerThreadName: String
 
     public var isActive: Bool { activeWorkerStates.contains(state) }
 
@@ -321,6 +324,8 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
         self.archived = (json["archived"] as? Bool) ?? false
         self.swarmId = jsonStr(json, "swarm_id")
         self.swarmTitle = jsonStr(json, "swarm_title")
+        self.ownerThread = jsonStr(json, "owner_thread")
+        self.ownerThreadName = jsonStr(json, "owner_thread_name")
     }
 
     public func preservingContext(from previous: WorkerInfo?) -> WorkerInfo {
@@ -330,7 +335,8 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
             cwd: cwd, project: project, task: task, summary: summary, question: question,
             doing: doing, created: created, updated: updated, tokens: tokens,
             contextCap: contextCap, context: prevContext, archived: archived,
-            swarmId: swarmId, swarmTitle: swarmTitle
+            swarmId: swarmId, swarmTitle: swarmTitle,
+            ownerThread: ownerThread, ownerThreadName: ownerThreadName
         )
     }
 
@@ -339,7 +345,8 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
         cwd: String, project: String, task: String, summary: String, question: String,
         doing: String, created: Double, updated: Double, tokens: Int64,
         contextCap: String, context: Int?, archived: Bool,
-        swarmId: String, swarmTitle: String
+        swarmId: String, swarmTitle: String,
+        ownerThread: String, ownerThreadName: String
     ) {
         self.id = id; self.name = name; self.state = state; self.model = model
         self.effort = effort; self.harness = harness; self.cwd = cwd; self.project = project
@@ -347,6 +354,7 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
         self.created = created; self.updated = updated; self.tokens = tokens
         self.contextCap = contextCap; self.context = context; self.archived = archived
         self.swarmId = swarmId; self.swarmTitle = swarmTitle
+        self.ownerThread = ownerThread; self.ownerThreadName = ownerThreadName
     }
 }
 
@@ -484,16 +492,24 @@ public struct SessionDiffSummary: Equatable, Hashable, Sendable {
     }
 }
 
-/// Summary of a side thread from `api/threads` or SSE `threads`.
+/// Summary of a persistent per-project thread from `api/threads` or SSE `threads`.
 public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let name: String
     public let state: String
     public let busy: Bool
+    public let connected: Bool
+    public let quickBusy: Int
+    public let queued: Int
+    public let pendingCards: Int
+    public let pinned: Bool
+    public let project: String
+    public let instructions: String
+    public let goal: String
+    public let workerBudget: Int?
+    public let spawnedBy: String
     public let unreadCount: Int
     public let unread: Bool
-    public let sent: Int
-    public let shikigami: String
     public let archived: Bool
     public let model: String
     public let effort: String
@@ -508,6 +524,9 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
     public let context: Int?
     public let last: String
     public let doing: String
+    public let turnStarted: Double
+    public let turnSteps: Int
+    public let turnDoing: String
 
     public var contextPercent: Int? {
         if let context { return context }
@@ -527,6 +546,17 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
         } else {
             self.busy = st == "running" || st == "starting"
         }
+        self.connected = (json["connected"] as? Bool) ?? false
+        self.quickBusy = max(0, Int(jsonInt64(json, "quick_busy")))
+        self.queued = max(0, Int(jsonInt64(json, "queued")))
+        self.pendingCards = max(0, Int(jsonInt64(json, "pending_cards")))
+        self.pinned = (json["pinned"] as? Bool) ?? false
+        self.project = jsonStr(json, "project")
+        self.instructions = jsonStr(json, "instructions")
+        self.goal = jsonStr(json, "goal")
+        let wb = Int(jsonInt64(json, "worker_budget"))
+        self.workerBudget = wb > 0 ? wb : nil
+        self.spawnedBy = jsonStr(json, "spawned_by")
         let count: Int
         if let n = json["unread"] as? Int {
             count = max(0, n)
@@ -539,8 +569,6 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
         }
         self.unreadCount = count
         self.unread = count > 0
-        self.sent = Int(jsonInt64(json, "sent"))
-        self.shikigami = jsonStr(json, "shikigami")
         self.archived = (json["archived"] as? Bool) ?? false
         self.model = jsonStr(json, "model")
         self.effort = jsonStr(json, "effort")
@@ -555,6 +583,9 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
         self.context = jsonContextPercent(json)
         self.last = jsonStr(json, "last")
         self.doing = doingText(json["doing"])
+        self.turnStarted = jsonDouble(json, "turn_started")
+        self.turnSteps = max(0, Int(jsonInt64(json, "turn_steps")))
+        self.turnDoing = jsonStr(json, "turn_doing")
     }
 }
 
@@ -718,6 +749,24 @@ public struct TaskBoard: Equatable, Sendable {
         return out
     }
 
+    /// Returns a board filtered to a single project (case-insensitive), or self when nil/empty.
+    public func filtered(project: String?) -> TaskBoard {
+        guard let p = project?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty else {
+            return self
+        }
+        let matchingTasks = tasks.filter { $0.project.caseInsensitiveCompare(p) == .orderedSame }
+        let matchingProjects = projects.filter { $0.name.caseInsensitiveCompare(p) == .orderedSame }
+        let matchingFolded = folded.filter { $0.caseInsensitiveCompare(p) == .orderedSame }
+        return TaskBoard(tasks: matchingTasks, projects: matchingProjects, folded: matchingFolded, archived: 0)
+    }
+
+    private init(tasks: [TaskItem], projects: [TaskProject], folded: [String], archived: Int) {
+        self.tasks = tasks
+        self.projects = projects
+        self.folded = folded
+        self.archived = archived
+    }
+
     public init(json: [String: Any], now: Double = Date().timeIntervalSince1970) {
         let rawProjects = (json["projects"] as? [[String: Any]]) ?? []
         var held = Set<String>()
@@ -793,7 +842,7 @@ public struct SearchHit: Identifiable, Equatable, Sendable {
 
     public var tag: String {
         switch place {
-        case "thread": return "Side thread"
+        case "thread": return "Thread"
         case "worker": return "Shikigami"
         default: return lane == "t" ? "Trajectory" : ""
         }
@@ -842,6 +891,8 @@ public struct WatchRule: Identifiable, Equatable, Sendable {
     public let hookPath: String
     public let hookSecret: String
     public let hookAuth: String
+    public let ownerThread: String
+    public let ownerThreadName: String
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String, !id.isEmpty else { return nil }
@@ -863,6 +914,8 @@ public struct WatchRule: Identifiable, Equatable, Sendable {
             self.hookSecret = ""
             self.hookAuth = ""
         }
+        self.ownerThread = jsonStr(json, "owner_thread")
+        self.ownerThreadName = jsonStr(json, "owner_thread_name")
     }
 }
 

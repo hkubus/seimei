@@ -474,11 +474,25 @@ struct ChatView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 6) {
-            Text(lane == "t" ? "No background activity yet" : "Say hello to \(model.brand)")
+        let title: String = {
+            if lane == "t" { return "No background activity yet" }
+            if let th = model.activeThread { return th.name }
+            return "Say hello to \(model.brand)"
+        }()
+        let subtitle: String = {
+            if lane == "t" { return "Worker updates and background turns appear here" }
+            if let th = model.activeThread {
+                if !th.cwd.isEmpty { return th.cwd }
+                if !th.project.isEmpty { return th.project }
+                return "Project thread"
+            }
+            return "Messages, cards, and results show up here"
+        }()
+        return VStack(spacing: 6) {
+            Text(title)
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(t.text)
-            Text(lane == "t" ? "Worker updates and background turns appear here" : "Messages, cards, and results show up here")
+            Text(subtitle)
                 .font(.system(size: 14))
                 .foregroundStyle(t.text3)
                 .multilineTextAlignment(.center)
@@ -958,6 +972,9 @@ private struct ChatComposerView: View {
         if model.dispatcherBusy && model.waitingApprovals == 0 {
             return "Send alongside or follow up\u{2026}"
         }
+        if let th = model.activeThread {
+            return "Message \(th.name)"
+        }
         return "Message \(model.brand)"
     }
 
@@ -1338,7 +1355,7 @@ struct ChatRowView: View {
         switch item {
         case .day(_, let ts):
             dayRow(ts)
-        case .msg(_, let role, let text, let images, let ts, let files, let anchor, let replyId, let thread, let threadName, let sender, let offer, let voiced, let trace, let tag):
+        case .msg(_, let role, let text, let images, let ts, let files, let anchor, let replyId, let thread, let threadName, let sender, _, let voiced, let trace, let tag):
             if role == "user" {
                 userMessageRow(
                     text: text, images: images, ts: ts, files: files, anchor: anchor,
@@ -1347,7 +1364,7 @@ struct ChatRowView: View {
             } else {
                 assistantMessageRow(
                     text: text, ts: ts, anchor: anchor, replyId: replyId,
-                    offer: offer, voiced: voiced, trace: trace, tag: tag
+                    voiced: voiced, trace: trace, tag: tag
                 )
             }
         case .fold(_, let text, let goto):
@@ -1391,11 +1408,11 @@ struct ChatRowView: View {
         VStack(alignment: .trailing, spacing: 4) {
             if !thread.isEmpty {
                 Button {
-                    model.openThread(thread)
+                    model.selectThread(thread)
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "text.bubble").font(.system(size: 11))
-                        Text("From \(threadName.isEmpty ? "side thread" : threadName)")
+                        Text("From \(threadName.isEmpty ? "thread" : threadName)")
                             .font(.system(size: 12, weight: .medium))
                     }
                     .foregroundStyle(t.text3)
@@ -1485,7 +1502,7 @@ struct ChatRowView: View {
 
     private func assistantMessageRow(
         text: String, ts: Double, anchor: SeimeiKit.Anchor?, replyId: Int64,
-        offer: Bool, voiced: Bool, trace: TurnTrace?, tag: MessageTag?
+        voiced: Bool, trace: TurnTrace?, tag: MessageTag?
     ) -> some View {
         let quote = allowReply ? item.quote(lane: lane) : nil
         let isQuick = tag == .alongside
@@ -1517,11 +1534,7 @@ struct ChatRowView: View {
                     turnTraceSection(trace)
                 }
                 MarkdownView(text: text)
-                if offer, let q = quote {
-                    tonalActionPill("Ask on the side") {
-                        model.openDraftThread(quote: q)
-                    }
-                } else if lane == "t" && replyId > 0, let q = quote {
+                if lane == "t" && replyId > 0, let q = quote {
                     tonalActionPill("Reply in chat") {
                         model.replyTo = q
                         model.showLane("c")
@@ -1559,11 +1572,6 @@ struct ChatRowView: View {
                         if lane == "t" { model.showLane("c") }
                     } label: {
                         Label("Reply", systemImage: "arrowshape.turn.up.left")
-                    }
-                    Button {
-                        model.openDraftThread(quote: q)
-                    } label: {
-                        Label("Ask on the side", systemImage: "text.bubble")
                     }
                 }
                 Button {

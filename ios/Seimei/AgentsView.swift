@@ -70,6 +70,17 @@ private enum AgentListItem: Identifiable, Equatable {
     }
 }
 
+/// Collapsible group of thread-owned shikigami on the Agents screen.
+private struct ThreadAgentGroup: Identifiable {
+    let threadId: String
+    let threadName: String
+    let asking: Int
+    let working: Int
+    let latest: Double
+    let items: [AgentListItem]
+    var id: String { threadId }
+}
+
 /// Shikigami and user terminal sessions list matching Android's AgentsTab.
 struct AgentsView: View {
     @Bindable var model: Model
@@ -77,6 +88,7 @@ struct AgentsView: View {
     @State private var showAllDone = false
     @State private var showArchive = false
     @State private var archiveQuery = ""
+    @State private var threadGroupExpanded: [String: Bool] = [:]
 
     private var allWorkersList: [WorkerInfo] {
         guard let all = model.allWorkers else { return model.workers }
@@ -91,17 +103,56 @@ struct AgentsView: View {
     }
 
     private var activeItems: [AgentListItem] {
-        // Swarm members show inside their swarm card, not as standalone rows.
-        let ws = model.workers.filter { $0.isActive && !$0.archived && $0.swarmId.isEmpty }.map(AgentListItem.worker)
+        // Swarm members and thread-owned workers show inside their own groups, not as standalone rows.
+        let ws = model.workers
+            .filter { $0.isActive && !$0.archived && $0.swarmId.isEmpty && $0.ownerThread.isEmpty }
+            .map(AgentListItem.worker)
         let ss = model.sessions.filter { !$0.archived }.map(AgentListItem.session)
         return ws + ss
     }
 
     private var finished: [AgentListItem] {
         allWorkersList
-            .filter { !$0.isActive && !$0.archived && $0.state != "released" && $0.swarmId.isEmpty }
+            .filter { !$0.isActive && !$0.archived && $0.state != "released" && $0.swarmId.isEmpty && $0.ownerThread.isEmpty }
             .sorted { $0.updated > $1.updated }
             .map(AgentListItem.worker)
+    }
+
+    private var threadGroups: [ThreadAgentGroup] {
+        var byThread: [String: [WorkerInfo]] = [:]
+        for w in allWorkersList where !w.ownerThread.isEmpty && !w.archived && w.state != "released" && w.swarmId.isEmpty {
+            byThread[w.ownerThread, default: []].append(w)
+        }
+        func rank(_ state: String) -> Int {
+            if state == "asking" { return 0 }
+            if state == "running" || state == "starting" { return 1 }
+            return 2
+        }
+        return byThread.map { tid, ws in
+            let sorted = ws.sorted { a, b in
+                let ra = rank(a.state)
+                let rb = rank(b.state)
+                return ra != rb ? ra < rb : a.updated > b.updated
+            }
+            let name = sorted.first(where: { !$0.ownerThreadName.isEmpty })?.ownerThreadName
+                ?? model.thread(id: tid)?.name
+                ?? tid
+            let asking = sorted.filter { $0.state == "asking" }.count
+            let working = sorted.filter { $0.state == "running" || $0.state == "starting" }.count
+            let latest = sorted.map(\.updated).max() ?? 0
+            return ThreadAgentGroup(
+                threadId: tid,
+                threadName: name,
+                asking: asking,
+                working: working,
+                latest: latest,
+                items: sorted.map(AgentListItem.worker)
+            )
+        }.sorted { a, b in
+            if (a.asking > 0) != (b.asking > 0) { return a.asking > 0 }
+            if (a.working > 0) != (b.working > 0) { return a.working > 0 }
+            return a.latest > b.latest
+        }
     }
 
     private var archivedItems: [AgentListItem] {
@@ -127,9 +178,10 @@ struct AgentsView: View {
         let idleList = active.filter { $0.uiState == "idle" }.sorted { $0.updated > $1.updated }
         let doneList = finished
         let archList = archivedItems
+        let groups = threadGroups
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                if active.isEmpty && doneList.isEmpty && archList.isEmpty && model.swarms.isEmpty {
+                if active.isEmpty && doneList.isEmpty && archList.isEmpty && model.swarms.isEmpty && groups.isEmpty {
                     Text("No shikigami or sessions yet")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(t.text3)
@@ -161,6 +213,14 @@ struct AgentsView: View {
                         groupHeader("Idle", color: t.text3)
                         ForEach(Array(idleList.enumerated()), id: \.element.id) { idx, item in
                             agentRow(item, shape: segmentShape(index: idx, count: idleList.count), warm: false)
+                        }
+                    }
+
+                    if !groups.isEmpty {
+                        groupHeader("Threads", color: t.text3)
+                        ForEach(groups) { group in
+                            threadGroupCard(group)
+                                .padding(.bottom, 6)
                         }
                     }
 
@@ -300,6 +360,83 @@ struct AgentsView: View {
             .padding(.bottom, 24)
         }
         .background(t.surfaceLow)
+    }
+
+    private func threadGroupCard(_ group: ThreadAgentGroup) -> some View {
+        let defaultOpen = group.asking > 0 || group.working > 0
+        let isOpen = threadGroupExpanded[group.threadId] ?? defaultOpen
+        let warm = group.asking > 0
+        let totalRows = 1 + (isOpen ? group.items.count : 0)
+        return VStack(spacing: 2) {
+            let hdrShape = segmentShape(index: 0, count: totalRows)
+            HStack(spacing: 10) {
+                Button {
+                    withAnimation(Motion.spring) {
+                        threadGroupExpanded[group.threadId] = !isOpen
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(warm ? t.onWarnContainer : t.text3)
+                        Image(systemName: "text.bubble")
+                            .font(.system(size: 15))
+                            .foregroundStyle(warm ? t.onWarnContainer : t.text2)
+                        Text(group.threadName)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(warm ? t.onWarnContainer : t.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if group.asking > 0 {
+                            Text("\(group.asking) asking")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(t.onWarn)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(t.warn, in: Capsule())
+                        }
+                        if group.working > 0 {
+                            Text("\(group.working) working")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(t.onPrimaryContainer)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(t.primaryContainer, in: Capsule())
+                        }
+                        Text("\(group.items.count)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(warm ? t.onWarnContainer.opacity(0.8) : t.text3)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    model.selectThread(group.threadId)
+                } label: {
+                    Text("Open")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(t.primary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(t.containerHigh, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(warm ? t.warnContainer : t.container, in: hdrShape)
+
+            if isOpen {
+                ForEach(Array(group.items.enumerated()), id: \.element.id) { idx, item in
+                    agentRow(
+                        item,
+                        shape: segmentShape(index: idx + 1, count: totalRows),
+                        warm: item.uiState == "ask"
+                    )
+                }
+            }
+        }
     }
 
     private func groupHeader(_ title: String, color: Color) -> some View {

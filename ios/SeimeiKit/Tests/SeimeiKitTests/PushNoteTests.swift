@@ -99,6 +99,14 @@ final class PushNoteTests: XCTestCase {
         XCTAssertEqual(note.replyRequest(text: "x").path, "api/send")
     }
 
+    func testApprovalNoteCarriesOwningThread() throws {
+        var info = card
+        info["thread"] = "proj-1"
+        let note = try XCTUnwrap(PushNote(userInfo: info))
+        XCTAssertEqual(note.thread, "proj-1")
+        XCTAssertEqual(note.link, "#thread=proj-1")
+    }
+
     func testTheTestAndDefaults() throws {
         let test: [AnyHashable: Any] = [
             "kind": "ping", "tag": "test", "title": "seimei", "body": "Notifications work.", "alert": "1", "test": "1",

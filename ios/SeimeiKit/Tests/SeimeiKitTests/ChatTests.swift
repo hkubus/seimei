@@ -91,10 +91,40 @@ final class ChatTests: XCTestCase {
             "name": "Idle thread",
             "state": "idle",
             "unread": 0,
+            "project": "seimei",
+            "pinned": true,
+            "pending_cards": 1,
+            "worker_budget": 6,
+            "spawned_by": "main",
+            "goal": "Ship v2",
+            "instructions": "Be concise",
         ])
         XCTAssertEqual(idle?.busy, false)
         XCTAssertEqual(idle?.unreadCount, 0)
         XCTAssertEqual(idle?.unread, false)
+        XCTAssertEqual(idle?.project, "seimei")
+        XCTAssertEqual(idle?.pinned, true)
+        XCTAssertEqual(idle?.pendingCards, 1)
+        XCTAssertEqual(idle?.workerBudget, 6)
+        XCTAssertEqual(idle?.spawnedBy, "main")
+        XCTAssertEqual(idle?.goal, "Ship v2")
+        XCTAssertEqual(idle?.instructions, "Be concise")
+    }
+
+    func testTaskBoardFiltersByProjectCaseInsensitively() {
+        let board = TaskBoard(json: [
+            "projects": [["name": "Seimei", "paused": false], ["name": "Homelab", "paused": false]],
+            "tasks": [
+                ["id": "#1", "title": "Fix SSE", "project": "Seimei", "owner": "w1", "state": "running", "pos": 1],
+                ["id": "#2", "title": "Update DNS", "project": "Homelab", "owner": "you", "state": "open", "pos": 1],
+            ],
+            "archived": 3,
+        ])
+        let filtered = board.filtered(project: "seimei")
+        XCTAssertEqual(filtered.tasks.count, 1)
+        XCTAssertEqual(filtered.tasks[0].id, "#1")
+        XCTAssertEqual(filtered.projects.map(\.name), ["Seimei"])
+        XCTAssertEqual(filtered.archived, 0)
     }
 
     func testSearchHitParsesServerPartsSchema() {

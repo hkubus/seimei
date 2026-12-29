@@ -76,6 +76,8 @@ public struct SwarmInfo: Identifiable, Equatable, Hashable, Sendable {
     public let cappedAt: Double?
     public let costUsd: Double
     public let tokens: Int64
+    public let ownerThread: String
+    public let ownerThreadName: String
 
     public init?(json: [String: Any]) {
         let id = jsonStr(json, "id")
@@ -99,6 +101,8 @@ public struct SwarmInfo: Identifiable, Equatable, Hashable, Sendable {
         self.cappedAt = capped > 0 ? capped : nil
         self.costUsd = jsonDouble(json, "cost_usd")
         self.tokens = jsonInt64(json, "tokens")
+        self.ownerThread = jsonStr(json, "owner_thread")
+        self.ownerThreadName = jsonStr(json, "owner_thread_name")
     }
 
     /// Members still working: starting, running or asking.

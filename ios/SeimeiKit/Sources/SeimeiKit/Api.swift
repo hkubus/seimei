@@ -68,6 +68,10 @@ public struct Api {
         try await call(path, method: "POST", body: body)
     }
 
+    public func patch(_ path: String, _ body: [String: Any] = [:]) async throws -> [String: Any] {
+        try await call(path, method: "PATCH", body: body)
+    }
+
     public func delete(_ path: String) async throws -> [String: Any] {
         try await call(path, method: "DELETE", body: nil)
     }

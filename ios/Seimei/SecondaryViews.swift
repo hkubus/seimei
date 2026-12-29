@@ -62,19 +62,40 @@ struct TasksView: View {
     }
 
     private var mainBoard: some View {
-        ScrollView {
+        let projFilter = model.activeTasksProjectFilter
+        let effectiveProject = model.tasksShowAllProjects ? nil : projFilter
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                if let board = model.taskBoard, !board.tasks.isEmpty || board.archived > 0 {
-                    ConnectedSegmentGroup(
-                        options: [("now", "Now"), ("all", "All tasks")],
-                        selection: $mode
-                    )
+                if let rawBoard = model.taskBoard, !rawBoard.tasks.isEmpty || rawBoard.archived > 0 {
+                    let board = rawBoard.filtered(project: effectiveProject)
+                    HStack(spacing: 8) {
+                        ConnectedSegmentGroup(
+                            options: [("now", "Now"), ("all", "All tasks")],
+                            selection: $mode
+                        )
+                        if let proj = projFilter {
+                            Button {
+                                withAnimation(Motion.spring) {
+                                    model.tasksShowAllProjects.toggle()
+                                }
+                            } label: {
+                                Text(model.tasksShowAllProjects ? "All" : proj)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(model.tasksShowAllProjects ? t.text2 : t.onPrimaryContainer)
+                                    .padding(.horizontal, 14)
+                                    .frame(height: 44)
+                                    .background(model.tasksShowAllProjects ? t.containerHigh : t.primaryContainer, in: Capsule())
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                     .padding(.vertical, 6)
 
                     if mode == "now" {
                         nowContent(board.now())
                     } else {
-                        allContent(board)
+                        allContent(board, filteredProject: effectiveProject)
                     }
                 } else {
                     Text(model.taskBoard == nil ? "Loading the board\u{2026}" : "No tasks")
@@ -92,6 +113,9 @@ struct TasksView: View {
         .background(t.surfaceLow)
         .refreshable { await model.refreshTasks() }
         .task { await model.refreshTasks() }
+        .onChange(of: projFilter, initial: true) { _, next in
+            if let p = next { openProjects.insert(p) }
+        }
     }
 
     @ViewBuilder
@@ -181,9 +205,17 @@ struct TasksView: View {
     }
 
     @ViewBuilder
-    private func allContent(_ board: TaskBoard) -> some View {
+    private func allContent(_ board: TaskBoard, filteredProject: String?) -> some View {
         let activeProjects = board.projects.filter { !$0.paused }
         let pausedProjects = board.projects.filter(\.paused)
+
+        if activeProjects.isEmpty && pausedProjects.isEmpty, let proj = filteredProject {
+            Text("No open tasks in \(proj)")
+                .font(.system(size: 14))
+                .foregroundStyle(t.text3)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 48)
+        }
 
         ForEach(activeProjects) { proj in
             projectBlock(proj, nextIds: board.nextIds)
@@ -226,7 +258,7 @@ struct TasksView: View {
         }
 
         let doneTotal = board.done.count + board.archived
-        if doneTotal > 0 {
+        if filteredProject == nil && doneTotal > 0 {
             let sub = board.folded.isEmpty
                 ? "\(doneTotal) done"
                 : "\(board.folded.joined(separator: ", ")): all done"
@@ -701,7 +733,7 @@ struct SearchView: View {
                         Text(first ? "Search your history" : "No matches")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(t.text)
-                        Text(first ? "What you, \(model.brand), the side threads and the shikigami said" : "Every word has to be in the message")
+                        Text(first ? "What you, \(model.brand), the threads and the shikigami said" : "Every word has to be in the message")
                             .font(.system(size: 14))
                             .foregroundStyle(t.text3)
                             .multilineTextAlignment(.center)
@@ -1017,6 +1049,15 @@ struct WatchesView: View {
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(t.text)
                             .lineLimit(1)
+                        if !rule.ownerThreadName.isEmpty {
+                            Text(rule.ownerThreadName)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(t.text2)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(t.containerHigh, in: Capsule())
+                                .lineLimit(1)
+                        }
                         Spacer(minLength: 4)
                         if !timeStr.isEmpty {
                             Text(timeStr)

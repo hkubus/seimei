@@ -23,7 +23,7 @@ public struct PushNote: Sendable {
         self.tag = tag
         aid = field("aid")
         perm = field("perm") == "1"
-        thread = tag.hasPrefix("thread:") ? field("thread") : nil
+        thread = tag == "reply" ? nil : field("thread").flatMap { $0.isEmpty ? nil : $0 }
         cancel = field("cancel") == "1"
         test = field("test") == "1"
     }

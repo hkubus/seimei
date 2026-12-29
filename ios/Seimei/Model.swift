@@ -32,11 +32,55 @@ enum Destination: Hashable {
 
 /// Pushed detail route inside the main navigation stack.
 enum DetailRoute: Hashable {
-    case thread(String)
-    case draftThread(quoteId: Int64, quoteText: String)
     case worker(String)
     case session(Int64)
     case swarm(String)
+}
+
+/// Cached conversation state for Main or a background project thread.
+private struct ConversationCache {
+    var rawEvents: [[String: Any]] = []
+    var seenEventIds: Set<Int64> = []
+    var lastEventId: Int64 = 0
+    var firstEventId: Int64 = 0
+    var hasOlder = false
+    var asks: AsksTracker
+    var chatLog: ChatLog
+    var trajLog: ChatLog
+    var chatItems: [ChatItem] = []
+    var trajectoryItems: [ChatItem] = []
+    var waitingApprovals = 0
+    var pendingMessages: [PendingMessage] = []
+    var liveStreams: [LiveStream] = []
+    var pendingDeltas: [String: (text: String, lane: String, re: Int64)] = [:]
+    var replyTo: ReplyTo? = nil
+    var dispatcherConnected = false
+    var dispatcherBusy = false
+    var quickBusy = 0
+    var queuedCount = 0
+    var turnStarted: Double = 0
+    var turnSteps = 0
+    var turnDoing = ""
+    var harness = ""
+
+    init() {
+        let a = AsksTracker()
+        self.asks = a
+        self.chatLog = ChatLog(lane: "c", asks: a, compactTurns: true)
+        self.trajLog = ChatLog(lane: "t", asks: a)
+    }
+
+    init(seeding th: ThreadInfo) {
+        self.init()
+        self.dispatcherConnected = th.connected
+        self.dispatcherBusy = th.busy
+        self.quickBusy = th.quickBusy
+        self.queuedCount = th.queued
+        self.turnStarted = th.turnStarted
+        self.turnSteps = th.turnSteps
+        self.turnDoing = th.turnDoing
+        self.harness = th.harness
+    }
 }
 
 /// A pending outgoing message before the server echoes it back on the stream.
@@ -147,19 +191,32 @@ final class Model {
     // Navigation & appearance
     var destination: Destination = .chat {
         didSet {
-            if destination == .chat && navPath.isEmpty { unreadChat = 0 }
+            if destination == .chat && activeThreadId == nil && navPath.isEmpty { unreadChat = 0 }
             sendPresence(focused: true)
         }
     }
     /// Active lane inside Chat: "c" (Chat), "t" (Trajectory), "k" (Tasks).
     var chatLane: String = "c" {
         didSet {
-            if chatLane == "c" && destination == .chat && navPath.isEmpty { unreadChat = 0 }
+            if chatLane == "c" && destination == .chat && activeThreadId == nil && navPath.isEmpty { unreadChat = 0 }
         }
+    }
+    /// Currently open project thread id inside the primary Chat shell, or nil for Main.
+    private(set) var activeThreadId: String? = nil
+    var activeThread: ThreadInfo? {
+        guard let id = activeThreadId else { return nil }
+        return thread(id: id)
+    }
+    var showCreateThreadSheet = false
+    var settingsThreadId: String? = nil
+    var tasksShowAllProjects = false
+    var activeTasksProjectFilter: String? {
+        let p = activeThread?.project.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return p.isEmpty ? nil : p
     }
     var navPath: [DetailRoute] = [] {
         didSet {
-            if destination == .chat && navPath.isEmpty { unreadChat = 0 }
+            if destination == .chat && activeThreadId == nil && navPath.isEmpty { unreadChat = 0 }
             sendPresence(focused: true)
         }
     }
@@ -266,6 +323,10 @@ final class Model {
     private(set) var threads: [ThreadInfo] = []
     private(set) var allThreads: [ThreadInfo]?
     private(set) var threadsArchived = 0
+    private(set) var threadsDefaults: [String: Any] = [:]
+    private(set) var recentCwds: [String] = []
+    private(set) var harnessesJSON: [String: Any] = [:]
+    private(set) var threadMetrics: [String: Any]? = nil
     private(set) var taskBoard: TaskBoard?
     private(set) var taskArchive: [TaskItem] = []
     var tasks: [TaskItem] { taskBoard?.tasks ?? [] }
@@ -325,6 +386,9 @@ final class Model {
     @ObservationIgnored private var lastPresenceKey: String?
     @ObservationIgnored private var watchesFetchedAt: Date = .distantPast
     @ObservationIgnored private var pendingDeltas: [String: (text: String, lane: String, re: Int64)] = [:]
+    @ObservationIgnored private var mainCache = ConversationCache()
+    @ObservationIgnored private var threadCaches: [String: ConversationCache] = [:]
+    @ObservationIgnored private var threadSwitchGen = 0
     @ObservationIgnored private var searchSeq = 0
     @ObservationIgnored private var detailGen = 0
     @ObservationIgnored private var rawEvents: [[String: Any]] = []
@@ -406,19 +470,27 @@ final class Model {
         }
     }
 
+    private func draftKey(for threadId: String?) -> String {
+        if let tid = threadId, !tid.isEmpty {
+            return "threadDraft:\(tid)"
+        }
+        return "chatDraft"
+    }
+
     private func scheduleDraftSave() {
+        let key = draftKey(for: activeThreadId)
         draftSaveTask?.cancel()
         draftSaveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 500_000_000)
             guard let self, !Task.isCancelled else { return }
-            UserDefaults.standard.set(self.chatDraft, forKey: "chatDraft")
+            UserDefaults.standard.set(self.chatDraft, forKey: key)
         }
     }
 
     private func flushDraftSave() {
         draftSaveTask?.cancel()
         draftSaveTask = nil
-        UserDefaults.standard.set(chatDraft, forKey: "chatDraft")
+        UserDefaults.standard.set(chatDraft, forKey: draftKey(for: activeThreadId))
     }
 
     static var canFaceID: Bool {
@@ -452,13 +524,16 @@ final class Model {
         UserDefaults.standard.set(remote, forKey: "dismissedServerProtocol")
     }
 
-    /// Total waiting items for the drawer badge: unread threads, asking agents, and unread chat out of view.
+    /// Total waiting items for the drawer badge: pending cards/unread threads, asking agents, and unread chat out of view.
     var drawerBadgeCount: Int {
-        let unreadThreads = threads.filter { !$0.archived }.reduce(0) { $0 + $1.unreadCount }
-        let askingWorkers = workers.filter { !$0.archived && $0.state == "asking" }.count
+        let viewingThread = destination == .chat && chatLane == "c" && navPath.isEmpty ? activeThreadId : nil
+        let threadAlerts = threads.filter { !$0.archived && $0.id != viewingThread }.reduce(0) {
+            $0 + ($1.pendingCards > 0 ? $1.pendingCards : $1.unreadCount)
+        }
+        let askingWorkers = workers.filter { !$0.archived && $0.ownerThread.isEmpty && $0.state == "asking" }.count
         let askingSessions = sessions.filter { !$0.archived && $0.uiState == "ask" }.count
-        let chatNotInView = !(destination == .chat && chatLane == "c" && navPath.isEmpty)
-        return unreadThreads + askingWorkers + askingSessions + (chatNotInView ? unreadChat : 0)
+        let mainVisible = destination == .chat && activeThreadId == nil && chatLane == "c" && navPath.isEmpty
+        return threadAlerts + askingWorkers + askingSessions + (mainVisible ? 0 : unreadChat)
     }
 
     /// Five-hour utilization fraction (0...1) for the drawer UsageRing.
@@ -916,6 +991,17 @@ final class Model {
         detailMetrics = nil
         navPath = []
         showArchivedThreads = false
+        activeThreadId = nil
+        showCreateThreadSheet = false
+        settingsThreadId = nil
+        tasksShowAllProjects = false
+        mainCache = ConversationCache()
+        threadCaches = [:]
+        threadSwitchGen += 1
+        threadsDefaults = [:]
+        recentCwds = []
+        harnessesJSON = [:]
+        threadMetrics = nil
         destination = .chat
         chatLane = "c"
         workers = []
@@ -982,10 +1068,11 @@ final class Model {
                 var didOpen = false
                 do {
                     // Only download full history on cold start; subsequent reconnects resume incrementally via ?after=.
-                    if self.lastEventId == 0 {
+                    let mainLast = self.activeThreadId == nil ? self.lastEventId : self.mainCache.lastEventId
+                    if mainLast == 0 {
                         try await self.loadHistory()
                     }
-                    let after = self.lastEventId
+                    let after = self.activeThreadId == nil ? self.lastEventId : self.mainCache.lastEventId
                     let currentApi = self.api
                     let clock = self.streamClock
                     try await currentApi.stream(
@@ -1000,6 +1087,9 @@ final class Model {
                                 self.sendPresence(focused: self.currentScenePhase == .active, immediate: true)
                             }
                             await self?.refreshTasks()
+                            if await self?.activeThreadId != nil {
+                                await self?.refreshActiveThread(reset: false)
+                            }
                             if await self?.detailId != nil {
                                 await self?.refreshDetail(reset: false)
                             }
@@ -1096,6 +1186,7 @@ final class Model {
         if let ws = r["workers"] as? [[String: Any]] { workers = ws.compactMap(WorkerInfo.init) }
         if let ss = r["sessions"] as? [[String: Any]] { sessions = ss.compactMap(SessionInfo.init) }
         if let th = r["threads"] as? [String: Any] { applyThreads(th) }
+        if let h = r["harnesses"] as? [String: Any] { harnessesJSON = h }
         // The history bootstrap carries the swarms too, so a restart shows them before any mutation.
         if let sw = r["swarms"] as? [[String: Any]] {
             let next = sw.compactMap(SwarmInfo.init)
@@ -1111,11 +1202,20 @@ final class Model {
 
     func loadOlder() {
         guard !loadingOlder, hasOlder, firstEventId > 1 else { return }
+        let targetThread = activeThreadId
+        let beforeId = firstEventId
         loadingOlder = true
         Task {
-            defer { loadingOlder = false }
+            defer {
+                if activeThreadId == targetThread {
+                    loadingOlder = false
+                }
+            }
             do {
-                let r = try await api.get("api/history?before=\(firstEventId)&limit=200")
+                let path = targetThread.map { "api/threads/\(Api.escape($0))?before=\(beforeId)&limit=200" }
+                    ?? "api/history?before=\(beforeId)&limit=200"
+                let r = try await api.get(path)
+                guard activeThreadId == targetThread else { return }
                 let evs = (r["events"] as? [[String: Any]]) ?? []
                 if evs.isEmpty {
                     hasOlder = false
@@ -1247,8 +1347,14 @@ final class Model {
         let list = (obj["list"] as? [[String: Any]]) ?? (obj["threads"] as? [[String: Any]]) ?? []
         let next = list.compactMap(ThreadInfo.init)
         if threads != next { threads = next }
-        if detailKind == "thread", let did = detailId, let th = next.first(where: { $0.id == did }), !th.busy {
-            if !detailLive.isEmpty { detailLive = "" }
+        if let def = obj["defaults"] as? [String: Any] {
+            threadsDefaults = def
+        }
+        if let cwds = obj["recent_cwds"] as? [String] {
+            recentCwds = cwds
+        }
+        if let h = obj["harnesses"] as? [String: Any] {
+            harnessesJSON = h
         }
         if let n = (obj["archived"] as? NSNumber)?.intValue {
             let clamped = max(0, n)
@@ -1269,8 +1375,134 @@ final class Model {
         rawEvents.insert(ev, at: idx)
     }
 
-    // Applies the user event returned by POST /api/send right away without advancing the SSE cursor.
-    private func applyImmediateSendEvent(_ ev: [String: Any]) {
+    private func applyStoredEventToCache(_ ev: [String: Any], cache: inout ConversationCache, advanceCursor: Bool) {
+        let type = jsonStr(ev, "type")
+        let id = jsonInt64(ev, "id")
+        if advanceCursor {
+            if id <= cache.lastEventId { return }
+            cache.lastEventId = id
+        }
+        if id > 0 && cache.seenEventIds.contains(id) {
+            if type == "user" {
+                let cid = jsonStr(ev, "cid")
+                if !cid.isEmpty { cache.pendingMessages.removeAll { $0.id == cid } }
+            }
+            return
+        }
+        if id > 0 { cache.seenEventIds.insert(id) }
+        if cache.firstEventId == 0 || (id > 0 && id < cache.firstEventId) {
+            cache.firstEventId = id
+            cache.hasOlder = id > 1
+        }
+        if type == "assistant" {
+            let isCommand = (ev["command"] as? String).map { !$0.isEmpty } ?? false
+            if !isCommand {
+                let isQuick = (ev["quick"] as? Bool) ?? false
+                let turnId = jsonInt64(ev, "turn_id")
+                let reId = jsonInt64(ev, "re")
+                let streamKey = isQuick ? "q:\(turnId > 0 ? turnId : reId)" : "main"
+                cache.pendingDeltas.removeValue(forKey: streamKey)
+                cache.liveStreams.removeAll { $0.id == streamKey }
+            }
+        }
+        if type == "user" {
+            let cid = jsonStr(ev, "cid")
+            if !cid.isEmpty { cache.pendingMessages.removeAll { $0.id == cid } }
+        }
+        if id <= 0 || (cache.rawEvents.last.map { jsonInt64($0, "id") } ?? 0) < id {
+            cache.rawEvents.append(ev)
+        } else {
+            var idx = cache.rawEvents.count
+            while idx > 0 && jsonInt64(cache.rawEvents[idx - 1], "id") > id { idx -= 1 }
+            cache.rawEvents.insert(ev, at: idx)
+        }
+        if jsonStr(ev, "lane") == "t" || type == "swarm" {
+            cache.trajLog.add(ev)
+            cache.chatLog.fold(ev)
+        } else {
+            cache.chatLog.add(ev)
+        }
+        _ = cache.chatLog.drainUpdates()
+        cache.chatItems = cache.chatLog.items
+        cache.trajectoryItems = cache.trajLog.items
+        cache.waitingApprovals = cache.chatLog.waitingApprovals
+    }
+
+    private func applyStateToCache(_ st: [String: Any], cache: inout ConversationCache) {
+        let wasBusy = cache.dispatcherBusy
+        cache.dispatcherConnected = (st["connected"] as? Bool) ?? false
+        cache.dispatcherBusy = (st["busy"] as? Bool) ?? false
+        cache.quickBusy = max(0, Int(jsonInt64(st, "quick_busy")))
+        cache.queuedCount = max(0, Int(jsonInt64(st, "queued")))
+        cache.turnStarted = jsonDouble(st, "turn_started")
+        cache.turnSteps = max(0, Int(jsonInt64(st, "turn_steps")))
+        cache.turnDoing = jsonStr(st, "turn_doing")
+        cache.harness = jsonStr(st, "harness")
+        if !cache.dispatcherBusy {
+            cache.pendingDeltas.removeValue(forKey: "main")
+            cache.liveStreams.removeAll { $0.id == "main" }
+            if wasBusy {
+                cache.chatLog.compactLegacy(includeLast: true)
+                _ = cache.chatLog.drainUpdates()
+                cache.chatItems = cache.chatLog.items
+                cache.waitingApprovals = cache.chatLog.waitingApprovals
+            }
+        }
+        if cache.quickBusy == 0 {
+            for k in cache.pendingDeltas.keys where k.hasPrefix("q:") {
+                cache.pendingDeltas.removeValue(forKey: k)
+            }
+            cache.liveStreams.removeAll { $0.id.hasPrefix("q:") }
+        }
+    }
+
+    private func applyDeltaToCache(_ ev: [String: Any], cache: inout ConversationCache) {
+        let rawStream = jsonStr(ev, "stream")
+        let streamKey = rawStream.isEmpty ? "main" : rawStream
+        let deltaLane = jsonStr(ev, "lane") == "t" ? "t" : "c"
+        let chunk = jsonStr(ev, "text")
+        guard !chunk.isEmpty else { return }
+        if let idx = cache.liveStreams.firstIndex(where: { $0.id == streamKey }) {
+            cache.liveStreams[idx].text += chunk
+        } else {
+            cache.liveStreams.append(LiveStream(id: streamKey, text: chunk, lane: deltaLane, re: jsonInt64(ev, "re")))
+        }
+    }
+
+    private func enqueueActiveDelta(_ ev: [String: Any]) {
+        let rawStream = jsonStr(ev, "stream")
+        let streamKey = rawStream.isEmpty ? "main" : rawStream
+        let deltaLane = jsonStr(ev, "lane") == "t" ? "t" : "c"
+        let chunk = jsonStr(ev, "text")
+        guard !chunk.isEmpty else { return }
+        if var existing = pendingDeltas[streamKey] {
+            existing.text += chunk
+            pendingDeltas[streamKey] = existing
+        } else {
+            pendingDeltas[streamKey] = (text: chunk, lane: deltaLane, re: jsonInt64(ev, "re"))
+        }
+        if deltaFlushTask == nil {
+            deltaFlushTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 66_000_000)
+                guard let self, !Task.isCancelled else { return }
+                self.flushPendingDeltas()
+            }
+        }
+    }
+
+    // Applies the user event returned by POST /api/send or /api/threads/{id}/send right away.
+    private func applyImmediateSendEvent(_ ev: [String: Any], threadId: String?) {
+        if activeThreadId != threadId {
+            if let tid = threadId {
+                if var cache = threadCaches[tid] {
+                    applyStoredEventToCache(ev, cache: &cache, advanceCursor: false)
+                    threadCaches[tid] = cache
+                }
+            } else {
+                applyStoredEventToCache(ev, cache: &mainCache, advanceCursor: false)
+            }
+            return
+        }
         let cid = jsonStr(ev, "cid")
         if !cid.isEmpty && pendingMessages.contains(where: { $0.id == cid }) {
             pendingMessages.removeAll { $0.id == cid }
@@ -1287,83 +1519,104 @@ final class Model {
         }
     }
 
-    private func handleEvent(_ ev: [String: Any]) {
+    private func applyActiveStoredEvent(_ ev: [String: Any], countUnread: Bool) {
         let type = jsonStr(ev, "type")
-        if ev["id"] != nil {
-            let id = jsonInt64(ev, "id")
-            if id <= lastEventId { return }
-            lastEventId = id
-            if id > 0 && seenEventIds.contains(id) {
-                if type == "user" {
-                    let cid = jsonStr(ev, "cid")
-                    if !cid.isEmpty && pendingMessages.contains(where: { $0.id == cid }) {
-                        pendingMessages.removeAll { $0.id == cid }
-                    }
-                }
-                return
-            }
-            if id > 0 { seenEventIds.insert(id) }
-            if type == "assistant" {
-                let isCommand = (ev["command"] as? String).map { !$0.isEmpty } ?? false
-                if !isCommand {
-                    clearSendGrace()
-                    let isQuick = (ev["quick"] as? Bool) ?? false
-                    let turnId = jsonInt64(ev, "turn_id")
-                    let reId = jsonInt64(ev, "re")
-                    let streamKey = isQuick ? "q:\(turnId > 0 ? turnId : reId)" : "main"
-                    pendingDeltas.removeValue(forKey: streamKey)
-                    if liveStreams.contains(where: { $0.id == streamKey }) {
-                        liveStreams.removeAll { $0.id == streamKey }
-                    }
-                }
-            }
+        let id = jsonInt64(ev, "id")
+        if id <= lastEventId { return }
+        lastEventId = id
+        if id > 0 && seenEventIds.contains(id) {
             if type == "user" {
                 let cid = jsonStr(ev, "cid")
                 if !cid.isEmpty && pendingMessages.contains(where: { $0.id == cid }) {
                     pendingMessages.removeAll { $0.id == cid }
                 }
             }
-            if type == "approval_done" {
-                let aid = jsonStr(ev, "aid")
-                if decidingAids.contains(aid) { decidingAids.remove(aid) }
-                if !aid.isEmpty {
-                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [aid])
+            return
+        }
+        if id > 0 { seenEventIds.insert(id) }
+        if type == "assistant" {
+            let isCommand = (ev["command"] as? String).map { !$0.isEmpty } ?? false
+            if !isCommand {
+                clearSendGrace()
+                let isQuick = (ev["quick"] as? Bool) ?? false
+                let turnId = jsonInt64(ev, "turn_id")
+                let reId = jsonInt64(ev, "re")
+                let streamKey = isQuick ? "q:\(turnId > 0 ? turnId : reId)" : "main"
+                pendingDeltas.removeValue(forKey: streamKey)
+                if liveStreams.contains(where: { $0.id == streamKey }) {
+                    liveStreams.removeAll { $0.id == streamKey }
                 }
             }
-            if (type == "assistant" || type == "approval") && jsonStr(ev, "lane") != "t" {
-                let chatVisible = destination == .chat && chatLane == "c" && navPath.isEmpty
-                if !chatVisible { unreadChat += 1 }
+        }
+        if type == "user" {
+            let cid = jsonStr(ev, "cid")
+            if !cid.isEmpty && pendingMessages.contains(where: { $0.id == cid }) {
+                pendingMessages.removeAll { $0.id == cid }
             }
-            insertRawEvent(ev, id: id)
-            routeEvent(ev)
-            publishLogs()
-            let updates = chatLog.drainUpdates()
-            if !updates.isEmpty {
-                liveRowUpdateBatch = LiveRowUpdateBatch(seq: liveRowUpdateBatch.seq + 1, updates: updates)
+        }
+        if type == "approval_done" {
+            let aid = jsonStr(ev, "aid")
+            if decidingAids.contains(aid) { decidingAids.remove(aid) }
+            if !aid.isEmpty {
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [aid])
+            }
+        }
+        if countUnread && (type == "assistant" || type == "approval") && jsonStr(ev, "lane") != "t" {
+            let mainVisible = destination == .chat && activeThreadId == nil && chatLane == "c" && navPath.isEmpty
+            if !mainVisible { unreadChat += 1 }
+        }
+        insertRawEvent(ev, id: id)
+        routeEvent(ev)
+        publishLogs()
+        let updates = chatLog.drainUpdates()
+        if !updates.isEmpty {
+            liveRowUpdateBatch = LiveRowUpdateBatch(seq: liveRowUpdateBatch.seq + 1, updates: updates)
+        }
+    }
+
+    private func handleEvent(_ ev: [String: Any]) {
+        let type = jsonStr(ev, "type")
+        if ev["id"] != nil {
+            if activeThreadId == nil {
+                applyActiveStoredEvent(ev, countUnread: true)
+            } else {
+                if type == "approval_done" {
+                    let aid = jsonStr(ev, "aid")
+                    if decidingAids.contains(aid) { decidingAids.remove(aid) }
+                    if !aid.isEmpty {
+                        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [aid])
+                    }
+                }
+                if (type == "assistant" || type == "approval") && jsonStr(ev, "lane") != "t" {
+                    unreadChat += 1
+                }
+                applyStoredEventToCache(ev, cache: &mainCache, advanceCursor: true)
             }
             return
         }
         switch type {
         case "state":
-            applyState(ev)
-        case "delta":
-            let rawStream = jsonStr(ev, "stream")
-            let streamKey = rawStream.isEmpty ? "main" : rawStream
-            let deltaLane = jsonStr(ev, "lane") == "t" ? "t" : "c"
-            let chunk = jsonStr(ev, "text")
-            if var existing = pendingDeltas[streamKey] {
-                existing.text += chunk
-                pendingDeltas[streamKey] = existing
+            if activeThreadId == nil {
+                applyState(ev)
             } else {
-                pendingDeltas[streamKey] = (text: chunk, lane: deltaLane, re: jsonInt64(ev, "re"))
+                applyServerBuild(ev)
+                applyStateToCache(ev, cache: &mainCache)
             }
-            // Coalesce high-frequency token deltas to ~15 Hz so Markdown/SwiftUI does not re-render per token.
-            if deltaFlushTask == nil {
-                deltaFlushTask = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 66_000_000)
-                    guard let self, !Task.isCancelled else { return }
-                    self.flushPendingDeltas()
-                }
+        case "t_state":
+            let tid = jsonStr(ev, "thread")
+            guard !tid.isEmpty else { return }
+            let st = (ev["state"] as? [String: Any]) ?? ev
+            if activeThreadId == tid {
+                applyState(st)
+            } else if var cache = threadCaches[tid] {
+                applyStateToCache(st, cache: &cache)
+                threadCaches[tid] = cache
+            }
+        case "delta":
+            if activeThreadId == nil {
+                enqueueActiveDelta(ev)
+            } else {
+                applyDeltaToCache(ev, cache: &mainCache)
             }
         case "workers":
             if let list = ev["list"] as? [[String: Any]] {
@@ -1382,10 +1635,39 @@ final class Model {
                 }
             }
         case "w":
+            let wid = jsonStr(ev, "worker")
+            if !wid.isEmpty, let inner = ev["ev"] as? [String: Any] {
+                if activeThreadId == wid {
+                    if inner["id"] != nil {
+                        applyActiveStoredEvent(inner, countUnread: false)
+                        if lastEventId > 0 { scheduleMarkThreadSeen(id: wid, last: lastEventId) }
+                    }
+                    return
+                }
+                if var cache = threadCaches[wid] {
+                    if inner["id"] != nil {
+                        if jsonStr(inner, "type") == "approval_done" {
+                            let aid = jsonStr(inner, "aid")
+                            if decidingAids.contains(aid) { decidingAids.remove(aid) }
+                            if !aid.isEmpty {
+                                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [aid])
+                            }
+                        }
+                        applyStoredEventToCache(inner, cache: &cache, advanceCursor: true)
+                        threadCaches[wid] = cache
+                    }
+                    return
+                }
+            }
             handleWorkerEvent(ev)
         case "w_delta":
-            if (detailKind == "thread" || detailKind == "worker"),
-               let openId = detailId, jsonStr(ev, "worker") == openId {
+            let wid = jsonStr(ev, "worker")
+            if activeThreadId == wid {
+                enqueueActiveDelta(ev)
+            } else if var cache = threadCaches[wid] {
+                applyDeltaToCache(ev, cache: &cache)
+                threadCaches[wid] = cache
+            } else if detailKind == "worker", let openId = detailId, wid == openId {
                 let delta = jsonStr(ev, "text")
                 if !delta.isEmpty { detailLive += delta }
             }
@@ -1523,14 +1805,147 @@ final class Model {
         }
     }
 
-    func openThread(_ id: String) {
-        let route = DetailRoute.thread(id)
-        if navPath.last != route { navPath.append(route) }
+    private func parkActiveConversation() {
+        flushDraftSave()
+        flushPendingDeltas()
+        var snap = ConversationCache()
+        snap.rawEvents = rawEvents
+        snap.seenEventIds = seenEventIds
+        snap.lastEventId = lastEventId
+        snap.firstEventId = firstEventId
+        snap.hasOlder = hasOlder
+        snap.asks = asks
+        snap.chatLog = chatLog
+        snap.trajLog = trajLog
+        snap.chatItems = chatItems
+        snap.trajectoryItems = trajectoryItems
+        snap.waitingApprovals = waitingApprovals
+        snap.pendingMessages = pendingMessages
+        snap.liveStreams = liveStreams
+        snap.pendingDeltas = pendingDeltas
+        snap.replyTo = replyTo
+        snap.dispatcherConnected = dispatcherConnected
+        snap.dispatcherBusy = dispatcherBusy
+        snap.quickBusy = quickBusy
+        snap.queuedCount = queuedCount
+        snap.turnStarted = turnStarted
+        snap.turnSteps = turnSteps
+        snap.turnDoing = turnDoing
+        snap.harness = harness
+        if let prev = activeThreadId {
+            threadCaches[prev] = snap
+        } else {
+            mainCache = snap
+        }
     }
 
-    func openDraftThread(quote: ReplyTo? = nil) {
-        let route = DetailRoute.draftThread(quoteId: quote?.id ?? 0, quoteText: quote?.text ?? "")
-        if navPath.last != route { navPath.append(route) }
+    /// Switches the unified Chat/Trajectory/Tasks shell between Main (`nil`) and a project thread.
+    func selectThread(_ targetId: String?, lane: String? = nil, goto key: String? = nil) {
+        navPath = []
+        destination = .chat
+        if let lane { chatLane = lane }
+        if activeThreadId != targetId {
+            parkActiveConversation()
+            let next: ConversationCache
+            if let tid = targetId {
+                if let cached = threadCaches.removeValue(forKey: tid) {
+                    next = cached
+                } else if let th = thread(id: tid) {
+                    next = ConversationCache(seeding: th)
+                } else {
+                    next = ConversationCache()
+                }
+            } else {
+                next = mainCache
+            }
+            rawEvents = next.rawEvents
+            seenEventIds = next.seenEventIds
+            lastEventId = next.lastEventId
+            firstEventId = next.firstEventId
+            hasOlder = next.hasOlder
+            asks = next.asks
+            chatLog = next.chatLog
+            trajLog = next.trajLog
+            chatItems = next.chatItems
+            trajectoryItems = next.trajectoryItems
+            waitingApprovals = next.waitingApprovals
+            pendingMessages = next.pendingMessages
+            liveStreams = next.liveStreams
+            pendingDeltas = next.pendingDeltas
+            replyTo = next.replyTo
+            dispatcherConnected = next.dispatcherConnected
+            dispatcherBusy = next.dispatcherBusy
+            quickBusy = next.quickBusy
+            queuedCount = next.queuedCount
+            turnStarted = next.turnStarted
+            turnSteps = next.turnSteps
+            turnDoing = next.turnDoing
+            harness = next.harness
+            chatAttachedImages = []
+            chatAttachedFiles = []
+            loadingOlder = false
+            gotoItemKey = nil
+            flashingItemKey = nil
+            tasksShowAllProjects = false
+            activeThreadId = targetId
+            chatDraft = UserDefaults.standard.string(forKey: draftKey(for: targetId)) ?? ""
+            historyGeneration += 1
+        }
+        if targetId == nil && chatLane == "c" {
+            unreadChat = 0
+        }
+        sendPresence(focused: true, immediate: true)
+        if let key {
+            jumpToItem(key)
+        }
+        if targetId != nil {
+            Task { await refreshActiveThread(reset: false) }
+        }
+    }
+
+    func refreshActiveThread(reset: Bool = false) async {
+        guard let tid = activeThreadId else { return }
+        threadSwitchGen += 1
+        let gen = threadSwitchGen
+        let cursor = reset ? 0 : lastEventId
+        let path = cursor > 0
+            ? "api/threads/\(Api.escape(tid))?after=\(cursor)"
+            : "api/threads/\(Api.escape(tid))?limit=200"
+        guard let r = try? await api.get(path), threadSwitchGen == gen, activeThreadId == tid else { return }
+        if let row = r["thread"] as? [String: Any], let updated = ThreadInfo(json: row) {
+            upsertThread(updated)
+        }
+        if let st = r["state"] as? [String: Any] {
+            applyState(st)
+        }
+        let evs = (r["events"] as? [[String: Any]]) ?? []
+        if cursor == 0 || reset {
+            rawEvents = evs
+            seenEventIds = Set(evs.compactMap {
+                let id = jsonInt64($0, "id")
+                return id > 0 ? id : nil
+            })
+            let lastFromResp = jsonInt64(r, "last")
+            let maxEv = evs.map { jsonInt64($0, "id") }.max() ?? 0
+            lastEventId = max(lastFromResp, maxEv)
+            firstEventId = evs.first.map { jsonInt64($0, "id") } ?? 0
+            hasOlder = firstEventId > 1
+            let echoed = Set(evs.map { jsonStr($0, "cid") }.filter { !$0.isEmpty })
+            pendingMessages.removeAll { echoed.contains($0.id) }
+            rebuildLogs()
+            historyGeneration += 1
+        } else if !evs.isEmpty {
+            for ev in evs {
+                applyActiveStoredEvent(ev, countUnread: false)
+            }
+        }
+        if lastEventId > 0 {
+            scheduleMarkThreadSeen(id: tid, last: lastEventId)
+        }
+    }
+
+    func openThread(_ id: String) {
+        selectThread(id)
     }
 
     func openWorker(_ id: String) {
@@ -1601,11 +2016,11 @@ final class Model {
     func openHit(_ hit: SearchHit) {
         switch hit.place {
         case "thread":
-            openThread(hit.log)
+            selectThread(hit.log, lane: hit.lane == "t" ? "t" : "c", goto: "e\(hit.eventId)")
         case "worker":
             openWorker(hit.log)
         default:
-            showLane(hit.lane == "t" ? "t" : "c", goto: "e\(hit.eventId)")
+            selectThread(nil, lane: hit.lane == "t" ? "t" : "c", goto: "e\(hit.eventId)")
         }
     }
 
@@ -1932,63 +2347,84 @@ final class Model {
         }
     }
 
-    @discardableResult
-    func createThread(text: String, quoteId: Int64 = 0, quoteText: String = "") async -> ThreadInfo? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        var body: [String: Any] = ["text": trimmed]
-        if quoteId > 0 { body["quote"] = quoteId }
-        guard let r = try? await api.post("api/threads", body),
-              let row = r["thread"] as? [String: Any],
-              let created = ThreadInfo(json: row) else {
-            showToast("Couldn't start side thread")
-            return nil
-        }
-        upsertThread(created)
-        return created
-    }
-
-    func threadSummary(id: String) async -> Result<String, Error> {
+    func createProjectThread(
+        name: String,
+        cwd: String,
+        project: String,
+        harness: String,
+        model: String,
+        effort: String,
+        mode: String,
+        instructions: String
+    ) async -> Result<ThreadInfo, String> {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return .failure("Name is required.") }
+        var body: [String: Any] = [
+            "name": cleanName,
+            "cwd": cwd.trimmingCharacters(in: .whitespacesAndNewlines),
+            "project": project.trimmingCharacters(in: .whitespacesAndNewlines),
+            "mode": mode.isEmpty ? "default" : mode,
+        ]
+        if !harness.isEmpty { body["harness"] = harness }
+        if !model.isEmpty { body["model"] = model }
+        if !effort.isEmpty { body["effort"] = effort }
+        let cleanInstr = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanInstr.isEmpty { body["instructions"] = cleanInstr }
         do {
-            let r = try await api.post("api/threads/\(Api.escape(id))/summary")
-            let text = jsonStr(r, "text")
-            return .success(text.isEmpty ? jsonStr(r, "summary") : text)
+            let r = try await api.post("api/threads", body)
+            guard let row = r["thread"] as? [String: Any], let created = ThreadInfo(json: row) else {
+                return .failure("Couldn't create thread.")
+            }
+            upsertThread(created)
+            selectThread(created.id)
+            return .success(created)
+        } catch ApiError.status(_, let said) {
+            return .failure(said.isEmpty ? "Couldn't create thread." : said)
         } catch {
-            return .failure(error)
-        }
-    }
-
-    func threadPost(id: String, text: String) async -> String? {
-        do {
-            _ = try await api.post("api/threads/\(Api.escape(id))/post", ["text": text])
-            showToast("Sent to \(brand)")
-            return nil
-        } catch {
-            return "Couldn't send to \(brand)."
-        }
-    }
-
-    func threadTune(id: String, model: String? = nil, effort: String? = nil) async -> String? {
-        var body: [String: Any] = [:]
-        if let model, !model.isEmpty { body["model"] = model }
-        if let effort, !effort.isEmpty { body["effort"] = effort }
-        guard !body.isEmpty else { return nil }
-        do {
-            _ = try await api.post("api/threads/\(Api.escape(id))/tune", body)
-            await refreshDetail(reset: false)
-            return nil
-        } catch {
-            return "Couldn't change thread settings."
+            return .failure("Couldn't create thread.")
         }
     }
 
-    func threadMode(id: String, mode: String) async -> String? {
+    func updateProjectThread(id: String, body: [String: Any]) async -> String? {
         do {
-            _ = try await api.post("api/threads/\(Api.escape(id))/mode", ["mode": mode])
-            await refreshDetail(reset: false)
+            let r = try await api.patch("api/threads/\(Api.escape(id))", body)
+            let row = (r["thread"] as? [String: Any]) ?? r
+            if let updated = ThreadInfo(json: row) {
+                upsertThread(updated)
+            }
             return nil
+        } catch ApiError.status(_, let said) {
+            return said.isEmpty ? "Couldn't update thread." : said
         } catch {
-            return "Couldn't change permissions."
+            return "Couldn't update thread."
+        }
+    }
+
+    func toggleThreadPinned(id: String, pinned: Bool) {
+        Task {
+            if let err = await updateProjectThread(id: id, body: ["pinned": pinned]) {
+                showToast(err)
+            }
+        }
+    }
+
+    func rolloverThread(id: String) async -> String? {
+        do {
+            let r = try await api.post("api/threads/\(Api.escape(id))/new", [:])
+            let msg = jsonStr(r, "text")
+            showToast(msg.isEmpty ? "Started a fresh session." : msg)
+            return nil
+        } catch ApiError.status(_, let said) {
+            return said.isEmpty ? "Couldn't start a fresh session." : said
+        } catch {
+            return "Couldn't start a fresh session."
+        }
+    }
+
+    func loadThreadMetrics(id: String) async {
+        threadMetrics = nil
+        if let r = try? await api.get("api/threads/\(Api.escape(id))/metrics") {
+            threadMetrics = (r["metrics"] as? [String: Any]) ?? r
         }
     }
 
@@ -2003,21 +2439,15 @@ final class Model {
         }
     }
 
-    func threadRename(id: String, name: String) async -> String? {
-        do {
-            _ = try await api.post("api/threads/\(Api.escape(id))/rename", ["name": name])
-            await refreshDetail(reset: false)
-            return nil
-        } catch {
-            return "Couldn't rename thread."
-        }
-    }
-
     func threadDelete(id: String) async -> String? {
         do {
             _ = try await api.delete("api/threads/\(Api.escape(id))")
             threads.removeAll { $0.id == id }
             allThreads?.removeAll { $0.id == id }
+            threadCaches.removeValue(forKey: id)
+            if activeThreadId == id {
+                selectThread(nil)
+            }
             showToast("Deleted thread")
             return nil
         } catch {
@@ -2025,23 +2455,13 @@ final class Model {
         }
     }
 
-    func threadShikigami(id: String, name: String, cwd: String, model: String, effort: String, task: String) async -> String? {
-        do {
-            _ = try await api.post("api/threads/\(Api.escape(id))/shikigami", [
-                "name": name, "cwd": cwd, "model": model, "effort": effort, "task": task,
-            ])
-            await refreshDetail(reset: false)
-            showToast("Summoned \(name)")
-            return nil
-        } catch {
-            return "Couldn't make this a shikigami."
-        }
-    }
-
     func setThreadArchived(id: String, archived: Bool) {
         Task {
             do {
-                _ = try await api.post("api/threads/\(Api.escape(id))/archive", ["archived": archived])
+                _ = try await api.patch("api/threads/\(Api.escape(id))", ["archived": archived])
+                if archived && activeThreadId == id {
+                    selectThread(nil)
+                }
                 await refreshThreads(includeArchived: true)
                 if let all = allThreads {
                     let open = all.filter { !$0.archived }
@@ -2068,9 +2488,21 @@ final class Model {
 
     private func upsertThread(_ row: ThreadInfo) {
         if let idx = threads.firstIndex(where: { $0.id == row.id }) {
-            threads[idx] = row
+            if row.archived {
+                threads.remove(at: idx)
+            } else {
+                threads[idx] = row
+            }
         } else if !row.archived {
             threads.insert(row, at: 0)
+        }
+        if var all = allThreads {
+            if let idx = all.firstIndex(where: { $0.id == row.id }) {
+                all[idx] = row
+            } else {
+                all.insert(row, at: 0)
+            }
+            allThreads = all
         }
         syncLiveActivity()
     }
@@ -2197,7 +2629,11 @@ final class Model {
     private var currentPresenceView: String {
         if !navPath.isEmpty { return "page" }
         switch destination {
-        case .chat: return chatLane == "c" ? "chat" : (chatLane == "t" ? "trajectory" : "tasks")
+        case .chat:
+            if let tid = activeThreadId {
+                return "thread:\(tid)"
+            }
+            return chatLane == "c" ? "chat" : (chatLane == "t" ? "trajectory" : "tasks")
         case .search: return "search"
         case .threads: return "threads"
         case .agents: return "agents"
@@ -2319,13 +2755,14 @@ final class Model {
         let mode: String? = (!isCmd && dispatcherBusy)
             ? (waitingApprovals == 0 ? "parallel" : "steer")
             : nil
+        let targetThread = activeThreadId
         let pending = PendingMessage(
             id: cid, text: trimmed, imageData: images,
             fileNames: files.map(\.name), filesData: files, reply: reply, mode: mode, expectsReply: !isCmd
         )
         pendingMessages.append(pending)
         syncLiveActivity()
-        postChatPending(pending)
+        postChatPending(pending, threadId: targetThread)
     }
 
     func retryPending(_ pending: PendingMessage) {
@@ -2333,7 +2770,7 @@ final class Model {
             pendingMessages[idx].failed = false
         }
         syncLiveActivity()
-        postChatPending(pending)
+        postChatPending(pending, threadId: activeThreadId)
     }
 
     func dismissPending(_ id: String) {
@@ -2341,7 +2778,7 @@ final class Model {
         syncLiveActivity()
     }
 
-    private func postChatPending(_ pending: PendingMessage) {
+    private func postChatPending(_ pending: PendingMessage, threadId: String?) {
         Task {
             do {
                 var uploadedIds: [String] = []
@@ -2362,19 +2799,30 @@ final class Model {
                 ]
                 if let reply = pending.reply { body["reply"] = reply.id }
                 if let mode = pending.mode { body["mode"] = mode }
-                let res = try await api.post("api/send", body)
+                let path = threadId.map { "api/threads/\(Api.escape($0))/send" } ?? "api/send"
+                let res = try await api.post(path, body)
                 if pending.expectsReply && res["reply"] == nil {
                     startSendGrace()
                 }
                 if let ev = res["event"] as? [String: Any] {
-                    applyImmediateSendEvent(ev)
+                    applyImmediateSendEvent(ev, threadId: threadId)
                 }
                 if let replyEv = res["reply"] as? [String: Any] {
-                    applyImmediateSendEvent(replyEv)
+                    applyImmediateSendEvent(replyEv, threadId: threadId)
                 }
             } catch {
-                if let idx = pendingMessages.firstIndex(where: { $0.id == pending.id }) {
-                    pendingMessages[idx].failed = true
+                if activeThreadId == threadId {
+                    if let idx = pendingMessages.firstIndex(where: { $0.id == pending.id }) {
+                        pendingMessages[idx].failed = true
+                    }
+                } else if let tid = threadId {
+                    if var cache = threadCaches[tid],
+                       let idx = cache.pendingMessages.firstIndex(where: { $0.id == pending.id }) {
+                        cache.pendingMessages[idx].failed = true
+                        threadCaches[tid] = cache
+                    }
+                } else if let idx = mainCache.pendingMessages.firstIndex(where: { $0.id == pending.id }) {
+                    mainCache.pendingMessages[idx].failed = true
                 }
                 clearSendGrace()
                 syncLiveActivity()
@@ -2383,7 +2831,8 @@ final class Model {
     }
 
     func interrupt() {
-        Task { _ = try? await api.post("api/interrupt") }
+        let path = activeThreadId.map { "api/threads/\(Api.escape($0))/stop" } ?? "api/interrupt"
+        Task { _ = try? await api.post(path) }
     }
 
     func decideApproval(aid: String, approve: Bool, option: String? = nil, note: String? = nil) {
@@ -2578,7 +3027,8 @@ final class Model {
     // MARK: - Live Activity, Deep Links & Background Refresh
 
     private var hasActiveWork: Bool {
-        if dispatcherBusy || quickBusy > 0 || waitingApprovals > 0 { return true }
+        let mainBusy = activeThreadId == nil ? (dispatcherBusy || quickBusy > 0 || waitingApprovals > 0) : (mainCache.dispatcherBusy || mainCache.quickBusy > 0 || mainCache.waitingApprovals > 0)
+        if mainBusy || dispatcherBusy || quickBusy > 0 || waitingApprovals > 0 { return true }
         if workers.contains(where: { !$0.archived && $0.isActive }) { return true }
         if sessions.contains(where: { !$0.archived && ($0.uiState == "work" || $0.uiState == "ask") }) { return true }
         if threads.contains(where: { !$0.archived && $0.busy }) { return true }
@@ -2625,21 +3075,28 @@ final class Model {
     }
 
     private func makeLiveActivityInput() -> LiveActivityInput {
-        LiveActivityInput(
+        let mBusy = activeThreadId == nil ? dispatcherBusy : mainCache.dispatcherBusy
+        let mQuick = activeThreadId == nil ? quickBusy : mainCache.quickBusy
+        let mDoing = activeThreadId == nil ? turnDoing : mainCache.turnDoing
+        let mStarted = activeThreadId == nil ? turnStarted : mainCache.turnStarted
+        let mSteps = activeThreadId == nil ? turnSteps : mainCache.turnSteps
+        let mItems = activeThreadId == nil ? chatItems : mainCache.chatItems
+        let mWaiting = activeThreadId == nil ? waitingApprovals : mainCache.waitingApprovals
+        return LiveActivityInput(
             brand: brand,
-            dispatcherBusy: dispatcherBusy,
-            quickBusy: quickBusy,
-            turnDoing: turnDoing,
-            turnStarted: turnStarted,
-            turnSteps: max(turnSteps, LiveActivityInput.extractChatStepCount(from: chatItems)),
+            dispatcherBusy: mBusy,
+            quickBusy: mQuick,
+            turnDoing: mDoing,
+            turnStarted: mStarted,
+            turnSteps: max(mSteps, LiveActivityInput.extractChatStepCount(from: mItems)),
             workers: workers,
             sessions: sessions,
             threads: threads,
             tasks: tasks,
-            pendingApprovals: PendingApprovalInfo.fromChatItems(chatItems, brand: brand),
-            pendingApprovalCount: waitingApprovals,
-            chatToolDetail: LiveActivityInput.extractChatDetail(from: chatItems),
-            chatError: LiveActivityInput.extractChatError(from: chatItems),
+            pendingApprovals: PendingApprovalInfo.fromChatItems(mItems, brand: brand),
+            pendingApprovalCount: mWaiting,
+            chatToolDetail: LiveActivityInput.extractChatDetail(from: mItems),
+            chatError: LiveActivityInput.extractChatError(from: mItems),
             hasPendingOutgoing: hasOptimisticLiveSend
         )
     }
@@ -2729,7 +3186,12 @@ final class Model {
         var needsStreamRestart = false
         if let r = summary {
             if let st = r["state"] as? [String: Any] {
-                applyState(st)
+                if activeThreadId == nil {
+                    applyState(st)
+                } else {
+                    applyServerBuild(st)
+                    applyStateToCache(st, cache: &mainCache)
+                }
             }
             if let ws = r["workers"] as? [[String: Any]] {
                 let next = ws.compactMap(WorkerInfo.init)
@@ -2743,10 +3205,11 @@ final class Model {
                 if swarms != next { swarms = next }
             }
             let serverLast = jsonInt64(r, "last")
+            let mainLast = activeThreadId == nil ? lastEventId : mainCache.lastEventId
             if !online {
                 needsStreamRestart = true
                 consecutiveBehindSyncs = 0
-            } else if serverLast > lastEventId {
+            } else if serverLast > mainLast {
                 consecutiveBehindSyncs += 1
                 if streamClock.age > 10 || consecutiveBehindSyncs >= 2 {
                     needsStreamRestart = true
@@ -2943,9 +3406,9 @@ final class Model {
             answer(Answer(post: note.replyRequest(text: said), failed: "Couldn't send your reply."))
         default:
             if let thread = note.thread {
-                openThread(thread)
+                selectThread(thread)
             } else {
-                navigate(to: .chat)
+                selectThread(nil)
             }
         }
     }
