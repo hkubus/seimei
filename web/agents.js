@@ -3,7 +3,7 @@ import { $, S, hooks, brand, el, svg, clock, at as atTime, duration, home, human
 import { Renderer, doing as doingPhrase, elapsed, unobserveClips } from './chat.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
 import { current as themeNow } from './theme.js';
-import { THR, threadDetails, sendSheet, threadSeen } from './threads.js';
+import { THR } from './threads.js';
 
 const page = $('agents');
 const sp = $('spage');
@@ -149,16 +149,6 @@ export function fromSession(s) {
     fresh: state === 'idle' && !untitled && s.active > (seen[s.session_id] || 0) + 1,
     untitled,
     archived: !!s.archived, find: [name, s.name, s.project, rawLine],
-  };
-}
-
-// A side thread as a row of the lists and the page's header: the agents' idle tile wearing the thread icon.
-export function fromThread(t) {
-  const work = t.state === 'running' || t.state === 'starting';
-  const line = work ? (t.doing ? workerLine({ doing: t.doing }) : 'Working') : t.shikigami ? 'Became a shikigami' : (t.last || '');
-  return {
-    kind: 'thread', id: t.id, name: t.name, context: t.context, state: work ? 'work' : 'idle', since: t.updated, line,
-    icon: THR, archived: !!t.archived, unread: t.unread || 0, fresh: t.unread > 0, sent: t.sent, find: [t.name, t.last, t.quote],
   };
 }
 
@@ -325,8 +315,7 @@ export const archOpen = arch.isOpen;
 export const closeArch = arch.close;
 
 export async function setArchived(x, on, undo = true) {
-  const path = x.kind === 'worker' ? `api/workers/${encodeURIComponent(x.id)}/archive`
-    : x.kind === 'thread' ? `api/threads/${x.id}/archive` : `api/sessions/${x.id}/archive`;
+  const path = x.kind === 'worker' ? `api/workers/${encodeURIComponent(x.id)}/archive` : `api/sessions/${x.id}/archive`;
   const r = await postJSON(path, { archived: on });
   if (!r.ok) return snack(r.error);
   // An archived conversation is not kept in this browser.
@@ -335,9 +324,6 @@ export async function setArchived(x, on, undo = true) {
   if (x.kind === 'worker') {
     S.workers = S.workers.map((w) => (w.id === x.id ? { ...w, archived: on } : w));
     if (all) all = all.map((w) => (w.id === x.id ? { ...w, archived: on } : w));
-  } else if (x.kind === 'thread') {
-    S.threads = S.threads.map((t) => (t.id === x.id ? { ...t, archived: on } : t));
-    if (S.threadsAll) S.threadsAll = S.threadsAll.map((t) => (t.id === x.id ? { ...t, archived: on } : t));
   } else {
     S.sessions = S.sessions.map((s) => (s.pid === x.id ? { ...s, archived: on } : s));
   }
@@ -346,7 +332,6 @@ export async function setArchived(x, on, undo = true) {
     head();
   }
   changed();
-  hooks.threads?.();
   if (undo) snack(`${on ? 'Archived' : 'Unarchived'} ${x.name}`, { label: 'Undo', run: () => setArchived(x, !on, false) });
 }
 
@@ -373,6 +358,79 @@ function archived() {
     ...S.sessions.filter((s) => s.archived).map(fromSession)].sort((a, b) => b.since - a.since);
 }
 
+const TGROUPS_KEY = 'seimei.ag.tgroups';
+let tgroupOpen = {};
+try { tgroupOpen = JSON.parse(localStorage.getItem(TGROUPS_KEY) || '{}'); } catch {}
+const saveTgroups = () => { try { localStorage.setItem(TGROUPS_KEY, JSON.stringify(tgroupOpen)); } catch {} };
+
+// Collapsible per-thread groups for shikigami owned by project threads.
+function threadGroups() {
+  const byId = new Map();
+  for (const w of all || []) {
+    if (!w.archived && w.state !== 'released' && w.owner_thread) byId.set(w.id, w);
+  }
+  for (const w of S.workers) {
+    if (!w.archived && w.state !== 'released' && w.owner_thread) byId.set(w.id, w);
+  }
+  const byThread = new Map();
+  for (const w of byId.values()) {
+    const tid = w.owner_thread;
+    let g = byThread.get(tid);
+    if (!g) {
+      const th = S.threads.find((t) => t.id === tid) || S.threadsAll?.find((t) => t.id === tid);
+      g = { tid, name: w.owner_thread_name || th?.name || tid, workers: [], latest: 0 };
+      byThread.set(tid, g);
+    }
+    g.workers.push(w);
+    if ((w.updated || 0) > g.latest) g.latest = w.updated || 0;
+  }
+  const rank = { ask: 0, work: 1, done: 2 };
+  const groups = [...byThread.values()].map((g) => {
+    const items = g.workers.map(fromWorker).sort((a, b) => (rank[a.state] ?? 3) - (rank[b.state] ?? 3) || b.since - a.since);
+    const asking = items.filter((x) => x.state === 'ask').length;
+    const working = items.filter((x) => x.state === 'work').length;
+    return { ...g, items, asking, working };
+  });
+  groups.sort((a, b) => (b.asking > 0 ? 1 : 0) - (a.asking > 0 ? 1 : 0)
+    || (b.working > 0 ? 1 : 0) - (a.working > 0 ? 1 : 0)
+    || b.latest - a.latest);
+
+  return groups.map((g) => {
+    const open = g.tid in tgroupOpen ? !!tgroupOpen[g.tid] : (g.asking > 0 || g.working > 0);
+    const sec = el('section', `agroup ag-tgroup${open ? ' open' : ''}${g.asking > 0 ? ' has-ask' : ''}`);
+    const headRow = el('div', 'ag-thead-row');
+    const toggle = el('button', 'ag-thead sl');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', String(open));
+    const sum = el('span', 'ag-tsum');
+    if (g.asking > 0) sum.append(el('span', 'ag-pill ask', `${g.asking} asking`));
+    if (g.working > 0) sum.append(el('span', 'ag-pill work', `${g.working} working`));
+    sum.append(el('span', 'ag-pill', String(g.items.length)));
+    const chev = svg(ICON.down, 18);
+    chev.classList.add('chev');
+    toggle.append(svg(THR, 18), el('b', 'ag-tname', g.name), sum, chev);
+    toggle.addEventListener('click', () => {
+      tgroupOpen[g.tid] = !open;
+      saveTgroups();
+      renderAgents();
+    });
+    const goBtn = el('button', 'ag-tgo sl');
+    goBtn.type = 'button';
+    goBtn.setAttribute('aria-label', `Open thread ${g.name}`);
+    goBtn.title = `Open thread ${g.name}`;
+    goBtn.append(svg('M5 12h14M13 6l6 6-6 6', 18));
+    goBtn.addEventListener('click', () => hooks.openThread?.(g.tid));
+    headRow.append(toggle, goBtn);
+    sec.append(headRow);
+    if (open) {
+      const body = el('div', 'ag-tbody');
+      body.append(...g.items.map((x) => row(x)));
+      sec.append(body);
+    }
+    return sec;
+  });
+}
+
 function renderAgents() {
   if (arch.isOpen()) {
     const top = page.scrollTop;
@@ -380,7 +438,9 @@ function renderAgents() {
     page.scrollTop = top;
     return;
   }
-  const items = [...S.workers.filter((w) => ACTIVE.has(w.state)).map(fromWorker), ...S.sessions.map(fromSession)]
+  // Thread-owned shikigami fold into per-thread groups below; standalone lists keep the rest.
+  const standalone = (w) => !w.owner_thread;
+  const items = [...S.workers.filter((w) => ACTIVE.has(w.state) && standalone(w)).map(fromWorker), ...S.sessions.map(fromSession)]
     .filter((x) => !x.archived);
   const by = (st) => items.filter((x) => x.state === st).sort((a, b) => b.since - a.since);
   const ask = by('ask'), work = by('work'), idle = by('idle');
@@ -388,8 +448,9 @@ function renderAgents() {
   if (ask.length) parts.push(group('Needs you', 'ask', ask));
   if (work.length) parts.push(group('Working', 'work', work));
   if (idle.length) parts.push(group('Idle', 'idle', idle));
+  parts.push(...threadGroups());
   // One given to the user (released) is with their sessions now.
-  const done = (all || S.workers).filter((w) => !ACTIVE.has(w.state) && !w.archived && w.state !== 'released').sort((a, b) => b.updated - a.updated);
+  const done = (all || S.workers).filter((w) => !ACTIVE.has(w.state) && !w.archived && w.state !== 'released' && standalone(w)).sort((a, b) => b.updated - a.updated);
   if (done.length) {
     const shown = showAll ? done : done.slice(0, 15);
     parts.push(group('Finished', 'done', shown.map(fromWorker)));
@@ -466,7 +527,6 @@ function syncRing(pct, onClick, hidden = false) {
 
 function head() {
   if (!P) return;
-  if (P.kind === 'thread') return threadHead();
   const x = P.kind === 'worker' ? fromWorker(P.row) : fromSession(P.row);
   P.title.textContent = x.name;
   const sub = P.sub;
@@ -502,56 +562,10 @@ function head() {
   composerState();
 }
 
-// A side thread's header: its model and state, Send while it can be sent, and why the composer is closed when it is.
-function threadHead() {
-  const r = P.row;
-  const draft = !P.id;
-  const x = fromThread({ ...r, id: P.id });
-  P.title.textContent = draft ? 'New side thread' : r.name;
-  const word = draft ? 'New' : x.state === 'work' ? 'Working' : r.shikigami ? 'Shikigami' : 'Idle';
-  P.sub.replaceChildren(el('span', x.state, [r.model && humanModel(r.model), word].filter(Boolean).join(', ')));
-  syncRing(draft ? null : x.context, () => !draft && P && threadDetails(P.row, threadChanged), draft);
-  P.hand.textContent = `Send to ${brand()}`;
-  P.hand.setAttribute('aria-label', `Send summary to ${brand()}`);
-  P.hand.hidden = draft || !!r.shikigami || !P.renderer.target.querySelector('.msg.assistant');
-  const news = hooks.seimeiNewsCount?.() || 0;
-  P.badge.hidden = !news;
-  P.badge.textContent = news > 99 ? '99+' : String(news);
-  P.banner.hidden = !r.archived && !r.shikigami;
-  if (r.shikigami) {
-    const open = el('button', 'sl', 'Open');
-    open.type = 'button';
-    open.addEventListener('click', () => openPage('worker', r.shikigami));
-    P.banner.replaceChildren(svg(ICON.check, 20), el('span', null, 'Became a shikigami'), open);
-  } else if (r.archived) {
-    const un = el('button', 'sl', 'Unarchive');
-    un.type = 'button';
-    un.addEventListener('click', () => setArchived(x, false));
-    P.banner.replaceChildren(svg(ARCH, 20), el('span', null, 'Archived. A message brings it back.'), un);
-  }
-  P.quote.hidden = !draft || !r.quote;
-  composerState();
-}
-
-// The thread's row changed on the server (a sheet's action, the stream): the page takes it.
-function threadChanged(row) {
-  if (P?.kind !== 'thread' || !row || row.id !== P.id) return;
-  P.row = { ...P.row, ...row };
-  head();
-}
-
-// The stream's threads listing: the open page takes its row.
-export function threadRows(list) {
-  if (P?.kind !== 'thread' || !P.id) return;
-  const t = list.find((x) => x.id === P.id);
-  if (t) threadChanged(t);
-}
-
 // Take over: the shikigami goes on as the user's own session (their tap is the OK).
 // Hand off: the session becomes a shikigami once the user approves the card in the chat, as when seimei adopts one.
 async function handoff() {
   if (!P) return;
-  if (P.kind === 'thread') return sendSheet(P.row);
   const { kind, id, row } = P;
   const isWorker = kind === 'worker';
   const ok = await ask({
@@ -643,6 +657,20 @@ export async function postJSON(path, body) {
   return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true } : { ok: false, error: j?.error || (r ? `Request failed (HTTP ${r.status}).` : "Can't reach server.") };
 }
 
+export async function patchJSON(path, body) {
+  const r = await fetch(path, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
+  if (r?.status === 401) toLogin();
+  const j = await r?.json().catch(() => null);
+  return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true } : { ok: false, error: j?.error || (r ? `Request failed (HTTP ${r.status}).` : "Can't reach server.") };
+}
+
+export async function deleteJSON(path) {
+  const r = await fetch(path, { method: 'DELETE' }).catch(() => null);
+  if (r?.status === 401) toLogin();
+  const j = await r?.json().catch(() => null);
+  return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true } : { ok: false, error: j?.error || (r ? `Request failed (HTTP ${r.status}).` : "Can't reach server.") };
+}
+
 function note(text, cls = 'error') {
   if (!P) return;
   P.note.textContent = text || '';
@@ -652,7 +680,6 @@ function note(text, cls = 'error') {
 
 // Why the composer cannot type into this session, if it cannot.
 function blocked() {
-  if (P.kind === 'thread') return P.row.shikigami ? 'Now a shikigami' : null;
   if (P.kind === 'worker') return null;
   const s = P.row;
   if (s.reach && (!['seimei', 'job'].includes(s.via) || P.ask)) return P.ask ? 'Answer on the server' : s.reach;
@@ -667,8 +694,7 @@ function composerState() {
   P.input.disabled = !!why;
   P.attach.disabled = !!why;
   const nm = (P.row.name || '').length > 22 ? `${P.row.name.slice(0, 21).trim()}…` : P.row.name;
-  P.input.placeholder = P.kind === 'thread' && !P.id ? 'Ask on the side'
-    : why ? (P.kind === 'thread' ? why : 'Can\'t reply from here right now') : P.ask ? 'Your answer' : `Message ${nm}`;
+  P.input.placeholder = why ? 'Can\'t reply from here right now' : P.ask ? 'Your answer' : `Message ${nm}`;
   if (P.kind === 'session') {
     if (why) note(why, 'info');
     else if (P.note.classList.contains('info')) note(null);
@@ -745,7 +771,6 @@ const sessionStoppable = (r) => r.status === 'busy' && (r.stoppable ?? (!r.reach
 
 function canStop() {
   if (!P) return false;
-  if (P.kind === 'thread') return ACTIVE.has(P.row.state);
   if (P.kind === 'worker') return ACTIVE.has(P.row.state) && P.row.state !== 'asking';
   return P.kind === 'session' && sessionStoppable(P.row);
 }
@@ -783,8 +808,7 @@ async function stopPage() {
       sendState();
     }
   }, 3000);
-  const path = p.kind === 'thread' ? `api/threads/${p.id}/stop`
-    : p.kind === 'worker' ? `api/workers/${encodeURIComponent(p.id)}/stop`
+  const path = p.kind === 'worker' ? `api/workers/${encodeURIComponent(p.id)}/stop`
     : `api/sessions/${p.id}/stop`;
   const r = await postJSON(path, {});
   if (P !== p) return;
@@ -806,7 +830,7 @@ async function submit(e) {
   autosize();
   tray();
   const answering = P.kind === 'session' && P.ask?.answerable;
-  const cid = !answering && (P.kind === 'worker' || P.kind === 'thread')
+  const cid = !answering && P.kind === 'worker'
     ? (crypto.randomUUID ? crypto.randomUUID().slice(0, 12) : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`)
     : null;
   const sent = !answering ? pend(text || files.map((a) => a.name).join(', '), !text && files.length > 0, cid) : null;
@@ -835,9 +859,7 @@ async function submit(e) {
     return;
   }
   let r;
-  if (p.kind === 'thread' && !p.id) r = await postJSON('api/threads', { text, files: ids, quote: p.row.quote?.id, cid });
-  else if (p.kind === 'thread') r = await postJSON(`api/threads/${p.id}/send`, { text, files: ids, cid });
-  else if (p.kind === 'worker') r = await postJSON(`api/workers/${encodeURIComponent(p.id)}/send`, { text, files: ids, cid });
+  if (p.kind === 'worker') r = await postJSON(`api/workers/${encodeURIComponent(p.id)}/send`, { text, files: ids, cid });
   else if (answering) r = await postJSON(`api/sessions/${p.id}/answer`, { tool_id: p.ask.tool_id, text, files: ids });
   else r = await postJSON(`api/sessions/${p.id}/send`, { text, files: ids });
   if (!r.ok) {
@@ -862,14 +884,7 @@ async function submit(e) {
   if (P !== p) return;
   // The session held a relayed message for the user's OK: say where to give it.
   note(r.held ? r.note || 'Waiting for confirmation in session.' : null, 'held');
-  // The draft is a thread now: its log so far, and the stream's events for it from here.
-  if (r.thread && !P.id) {
-    P.id = r.thread.id;
-    P.row = { ...P.row, ...r.thread };
-    hooks.threads?.();
-    const h = await getJSON(`api/threads/${P.id}`);
-    if (h && P === p) add(h.events, !!h.reset);
-  } else if (P.kind === 'worker' || P.kind === 'thread') {
+  if (P.kind === 'worker') {
     // If the stream is quiet or missed the flash, catch up over HTTP so the sent message never stalls.
     if (!S.online) refreshPage();
     else if (sent) setTimeout(() => { if (P === p && P.pending.includes(sent)) refreshPage(); }, 800);
@@ -1023,7 +1038,6 @@ function add(events, reset = false) {
     }
   }
   if (fresh.length || updated || reset) {
-    if (P.kind === 'thread' && fresh.length) seenSoon();
     P.thread.append(...P.pending);
     const p = P;
     if (p.id != null) keep.later(`${p.kind}-${p.id}`, () => ({ events: p.raw, last: p.last, next: p.next, row: p.row, shape: SHAPE }));
@@ -1136,12 +1150,11 @@ export function sheetEvent(ev) {
     if (ev.ev) openingPage.events.push(ev.ev);
     return;
   }
-  if ((P?.kind !== 'worker' && P?.kind !== 'thread') || P.id !== ev.worker) return;
+  if (P?.kind !== 'worker' || P.id !== ev.worker) return;
   const id = ev.ev?.id;
   const prev = P.last;
   const gap = typeof id === 'number' && prev > 0 && id > prev + 1 && P.gapAt !== id;
   add([ev.ev]);
-  if (P.kind === 'thread') head();
   stick();
   if (gap) {
     P.gapAt = id;
@@ -1149,32 +1162,25 @@ export function sheetEvent(ev) {
   }
 }
 
-// What the user saw of an open thread, told to the server a moment later (its unread count and push go by it).
-let seenTimer = 0;
-function seenSoon() {
-  clearTimeout(seenTimer);
-  seenTimer = setTimeout(() => {
-    if (P?.kind === 'thread' && P.id && !document.hidden && !sp.hidden) threadSeen(P.id, P.last);
-  }, 800);
-}
-document.addEventListener('visibilitychange', () => { if (!document.hidden && P?.kind === 'thread') seenSoon(); });
-
 const fmtTok = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`);
 const fmtUsd = (n) => `$${n >= 100 ? Math.round(n).toLocaleString('en-US') : n.toFixed(2)}`;
 
-function workerMetrics(m) {
+export function workerMetrics(m) {
   const t = m.tokens;
-  const by = [m.followups_by.seimei && `${m.followups_by.seimei} from ${brand()}`, m.followups_by.user && `${m.followups_by.user} from you`].filter(Boolean);
-  const times = m.followups === 1 ? 'Once' : `${m.followups} times`;
-  const rounds = [m.followups ? `${times} (${by.join(', ')})` : 'Never', m.asks && `${m.asks} ${m.asks === 1 ? 'question' : 'questions'}`]
-    .filter(Boolean).join(', ');
-  return [
+  const rows = [
     ['Cost', `${fmtUsd(m.usd)}${m.adopted ? ', with its time as your session' : ''}`],
     ['Tokens', `${fmtTok(t.input)} in, ${fmtTok(t.cache_read)} read, ${fmtTok(t.cache_write)} write, ${fmtTok(t.output)} out`],
-    ['Time', `${duration(m.wall)}, busy ${duration(m.busy)}`],
-    ['Reopened', rounds],
-    ...(m.tunes?.length ? [['Changes', m.tunes.map((x) => `${x.what} at ${clock(x.t)}`).join(', ')]] : []),
+    ['Time', m.busy > 0 ? `${duration(m.wall)}, busy ${duration(m.busy)}` : duration(m.wall)],
   ];
+  if (m.followups_by) {
+    const by = [m.followups_by.seimei && `${m.followups_by.seimei} from ${brand()}`, m.followups_by.user && `${m.followups_by.user} from you`].filter(Boolean);
+    const times = m.followups === 1 ? 'Once' : `${m.followups} times`;
+    const rounds = [m.followups ? `${times} (${by.join(', ')})` : 'Never', m.asks && `${m.asks} ${m.asks === 1 ? 'question' : 'questions'}`]
+      .filter(Boolean).join(', ');
+    rows.push(['Reopened', rounds]);
+  }
+  if (m.tunes?.length) rows.push(['Changes', m.tunes.map((x) => `${x.what} at ${clock(x.t)}`).join(', ')]);
+  return rows;
 }
 
 function details() {
@@ -1277,9 +1283,9 @@ function details() {
   showSheet('details');
 }
 
-const LOCK = 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1z';
-const MODE_LABEL = { plan: 'Plan first', default: 'Ask first', acceptEdits: 'Allow edits', auto: 'Auto', dontAsk: 'Allowed only', bypassPermissions: 'Bypass' };
-const MODE_NOTE = { plan: 'Propose a plan first', default: 'Ask before edits and commands', acceptEdits: 'Commands still ask', auto: 'Agent decides', dontAsk: 'Never asks', bypassPermissions: 'Deny rules still apply' };
+export const LOCK = 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1z';
+export const MODE_LABEL = { plan: 'Plan first', default: 'Ask first', acceptEdits: 'Allow edits', auto: 'Auto', dontAsk: 'Allowed only', bypassPermissions: 'Bypass' };
+export const MODE_NOTE = { plan: 'Propose a plan first', default: 'Ask before edits and commands', acceptEdits: 'Commands still ask', auto: 'Agent decides', dontAsk: 'Never asks', bypassPermissions: 'Deny rules still apply' };
 
 // One sheet for effort, model and permissions: only the user changes these here (seimei's tune tool does effort and model).
 function changeSheet(w) {
@@ -1413,10 +1419,6 @@ function build(kind, id, row) {
   back.setAttribute('aria-label', 'Back');
   back.append(svg('M15 5l-7 7 7 7', 22));
   back.addEventListener('click', () => history.back());
-  // News in seimei's chat while away from it, as a numeric count badge.
-  const badge = el('i', 'nbadge');
-  badge.hidden = true;
-  back.append(badge);
   const titles = el('div', 'titles');
   const title = el('h1');
   const sub = el('div', 'sub');
@@ -1468,11 +1470,7 @@ function build(kind, id, row) {
   stop.hidden = true;
   form.append(field, file, send, stop);
   const foot = el('div', 'sfoot');
-  // A draft thread about a message of seimei's shows which one
-  const quote = el('div', 'squote');
-  quote.hidden = true;
-  if (row.quote) quote.append(svg('M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11', 16), el('span', null, row.quote.text.replace(/\s+/g, ' ').trim()));
-  foot.append(noteEl, quote, trayEl, form);
+  foot.append(noteEl, trayEl, form);
   const banner = el('div', 'archbar');
   banner.hidden = true;
   sp.replaceChildren(bar, banner, main, foot);
@@ -1482,7 +1480,7 @@ function build(kind, id, row) {
     P.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   }
   P?.grow?.disconnect();
-  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, badge, quote, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
+  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, main, thread, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
     files: [], next: null, ask: null, askKey: undefined, pinned: true, renderer: new Renderer(thread), byId: new Map(), raw: [], last: 0, pending: [],
     stopping: false, stopTimer: 0 };
 
@@ -1535,9 +1533,8 @@ export async function openPage(kind, id) {
   const copy = keep.read(`${kind}-${id}`);
   const kept = kind === 'session' && copy?.shape !== SHAPE ? null : copy;
   const listedNow = () => (kind === 'worker' ? S.workers.find((x) => x.id === id)
-    : kind === 'thread' ? S.threads.find((x) => x.id === id)
     : S.sessions.find((x) => String(x.pid) === String(id)));
-  const prevList = kind === 'worker' ? S.workers : kind === 'thread' ? S.threads : null;
+  const prevList = kind === 'worker' ? S.workers : null;
   const live = listedNow();
   if (kept?.events) {
     openingPage = null;
@@ -1545,14 +1542,14 @@ export async function openPage(kind, id) {
     P.next = kept.next ?? null;
     add(kept.events);
     shown(reopen);
-  } else if (kind === 'worker' || kind === 'thread') {
+  } else if (kind === 'worker') {
     openingPage = { kind, id, events: [] };
   } else {
     openingPage = null;
   }
   const p = P;
-  const path = kind === 'worker' || kind === 'thread'
-    ? `api/${kind}s/${encodeURIComponent(id)}${kept ? `?after=${kept.last || 0}` : ''}`
+  const path = kind === 'worker'
+    ? `api/workers/${encodeURIComponent(id)}${kept ? `?after=${kept.last || 0}` : ''}`
     : `api/sessions/${id}${kept?.next != null ? `?from=${kept.next}` : ''}`;
   let gone = false;
   let r = await getJSON(path, () => { gone = true; });
@@ -1575,9 +1572,9 @@ export async function openPage(kind, id) {
     return snack(kept ? 'Offline: this is the last copy' : "Couldn't reach the server");
   }
   // Drawn anew when there was no copy; an existing page resets in place so any draft stays intact.
-  const curList = kind === 'worker' ? S.workers : kind === 'thread' ? S.threads : null;
+  const curList = kind === 'worker' ? S.workers : null;
   const freshLive = listedNow();
-  const rec = r.worker || r.thread;
+  const rec = r.worker;
   const sseNewer = prevList && curList !== prevList && freshLive;
   const mergedRow = kind !== 'session'
     ? (sseNewer ? { ...rec, ...freshLive } : { ...freshLive, ...rec })
@@ -1628,7 +1625,7 @@ function shown(reopen) {
   sp.hidden = false;
   document.body.classList.add('spage-open');
   syncAgentsTimer();
-  const pageHash = P?.id ? (P.kind === 'thread' ? `#thread=${encodeURIComponent(P.id)}` : `#${P.kind}/${encodeURIComponent(P.id)}`) : '';
+  const pageHash = P?.id ? `#${P.kind}/${encodeURIComponent(P.id)}` : '';
   if (!reopen && !history.state?.spage) history.pushState({ spage: true }, '', pageHash || location.href);
   else if (pageHash && location.hash !== pageHash) history.replaceState(history.state, '', pageHash);
   hooks.chrome();
@@ -1641,12 +1638,12 @@ export async function refreshPage(after = null) {
   if (!P) return;
   const p = P;
   if (!p.id) return;
-  const prevList = p.kind === 'worker' ? S.workers : S.threads;
-  const r = await getJSON(`api/${p.kind}s/${encodeURIComponent(p.id)}?after=${after ?? p.last}`);
+  const prevList = S.workers;
+  const r = await getJSON(`api/workers/${encodeURIComponent(p.id)}?after=${after ?? p.last}`);
   if (!r || P !== p) return;
-  const curList = p.kind === 'worker' ? S.workers : S.threads;
+  const curList = S.workers;
   const liveRow = curList.find((x) => x.id === p.id);
-  const rec = p.kind === 'thread' ? r.thread : r.worker;
+  const rec = r.worker;
   p.row = curList !== prevList && liveRow
     ? { ...p.row, ...rec, ...liveRow }
     : { ...p.row, ...liveRow, ...rec };
@@ -1656,22 +1653,12 @@ export async function refreshPage(after = null) {
 }
 
 export const openWorker = (id) => openPage('worker', id);
-// A search hit on a side thread or shikigami (search.js): its page opens at the message, when the page holds it.
+// A search hit on a shikigami (search.js): its page opens at the message, when the page holds it.
 export async function openAt(kind, id, event) {
   await openPage(kind, id);
   requestAnimationFrame(() => {
     if (P?.kind === kind && P.id === id) flash(P.thread, event);
   });
-}
-export const openThread = (id) => openPage('thread', id);
-
-// A new side thread, from the top bar or about a message of seimei's (quote: its event id and text): a page with no thread yet.
-export function openDraft(quote = null) {
-  openGen++;
-  openingPage = null;
-  build('thread', null, { name: '', model: '', state: 'new', quote });
-  shown(false);
-  requestAnimationFrame(() => P?.input.focus());
 }
 export const pageOpen = () => P !== null;
 export const activePage = () => (P ? { kind: P.kind, id: P.id } : null);
@@ -1684,7 +1671,6 @@ export function closePage() {
   pollRun++;
   reading = 0;
   again = false;
-  clearTimeout(seenTimer);
   closeSheet(true);
   if (P) {
     clearStopping(P);

@@ -53,6 +53,7 @@ function watchRow(w) {
   t.append(svg(WATCH_ICON[w.group] || WATCH_ICON.ping, 20));
   const top = el('span', 'top');
   top.append(el('b', null, w.title));
+  if (w.owner_thread_name) top.append(el('span', 'tag', w.owner_thread_name));
   // Timers show future clock + countdown; waits show explicit elapsed age ("7m ago").
   if (w.group === 'time' && w.at) {
     const wt = el('span', 'wtime');

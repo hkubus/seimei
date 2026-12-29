@@ -16,9 +16,25 @@ try { opened = JSON.parse(localStorage.getItem(OPEN) || '{}'); } catch {}
 const doneShown = new Set();
 let moreMine = false;
 let pausedShown = false;
+// Optional project filter when viewing a project thread; defaults to the thread's project with an "All" toggle.
+let projectFilter = null;
+let showAllProjects = true;
 // When Needs you last emptied on this screen: All clear says since when
 let clearSince = null;
 const root = () => $('tasks');
+
+export function setTaskProjectFilter(project) {
+  const next = project && project.trim() ? project.trim() : null;
+  if (next === projectFilter) return;
+  projectFilter = next;
+  showAllProjects = !next;
+  if (next) opened[next] = true;
+  if (!root().hidden) renderTasks();
+}
+
+const matchesProject = (p) => !projectFilter || showAllProjects || (p || '').toLowerCase() === projectFilter.toLowerCase();
+const scopedTasks = () => (projectFilter && !showAllProjects ? board.tasks.filter((t) => matchesProject(t.project)) : board.tasks);
+const scopedProjects = () => (projectFilter && !showAllProjects ? board.projects.filter((p) => matchesProject(p.name)) : board.projects);
 
 const ASK = 'M4 5h16v11H9l-5 4zM10 9.2a2 2 0 1 1 2.6 1.9c-.4.2-.6.5-.6.9M12 13.6v.1';
 const REVIEW = 'M9 4.5H6.5A1.5 1.5 0 0 0 5 6v13.5A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5V6a1.5 1.5 0 0 0-1.5-1.5H15'
@@ -57,7 +73,7 @@ const mine = (t) => t.owner === 'you' && t.state === 'open';
 // Live tasks of projects that aren't paused
 function active() {
   const held = new Set(board.projects.filter((p) => p.paused).map((p) => p.name));
-  return board.tasks.filter((t) => t.state !== 'done' && t.state !== 'paused' && !held.has(t.project));
+  return scopedTasks().filter((t) => t.state !== 'done' && t.state !== 'paused' && !held.has(t.project));
 }
 
 // Each shikigami's next: its first open task in queue order
@@ -305,10 +321,12 @@ function project(p, live, done, next) {
 }
 
 function all() {
+  const tasksList = scopedTasks();
+  const projList = scopedProjects();
   const next = new Set(nexts(active()).map((t) => t.id));
   // A project with only done items folds away into the Archived row
   const rows = (ps) => ps.map((p, i) => {
-    const ts = board.tasks.filter((t) => t.project === p.name);
+    const ts = tasksList.filter((t) => t.project === p.name);
     const live = ts.filter((t) => t.state !== 'done');
     const done = ts.filter((t) => t.state === 'done').sort((a, b) => (b.done_at || 0) - (a.done_at || 0));
     return { p, i, live, done, r: live.length ? rank(live) : 4 };
@@ -316,9 +334,9 @@ function all() {
     .sort((a, b) => a.r - b.r || a.i - b.i)
     .flatMap((x) => project(x.p, x.live, x.done, next));
   const out = [];
-  const on = rows(board.projects.filter((p) => !p.paused));
+  const on = rows(projList.filter((p) => !p.paused));
   if (on.length) out.push(group('board', on));
-  const held = board.projects.filter((p) => p.paused && board.tasks.some((t) => t.project === p.name && t.state !== 'done'));
+  const held = projList.filter((p) => p.paused && tasksList.some((t) => t.project === p.name && t.state !== 'done'));
   if (held.length) {
     const b = el('button', `tall quiet sl${pausedShown ? ' open' : ''}`);
     b.type = 'button';
@@ -331,10 +349,12 @@ function all() {
     if (pausedShown) out.push(group('board held', rows(held)));
   }
   const n = doneCount();
-  if (n) {
+  if (n && (!projectFilter || showAllProjects)) {
     // The projects folded away say where their done items went
-    const gone = board.projects.filter((p) => !board.tasks.some((x) => x.project === p.name && x.state !== 'done'));
+    const gone = projList.filter((p) => !tasksList.some((x) => x.project === p.name && x.state !== 'done'));
     out.push(arch.row(gone.length ? `${gone.map((p) => p.name).join(', ')}: all done` : `${n} done`));
+  } else if (!out.length && projectFilter && !showAllProjects) {
+    out.push(el('p', 'tasks-empty', `No open tasks in ${projectFilter}`));
   }
   return out;
 }
@@ -461,6 +481,7 @@ let switchUI = null;
 
 function ensureSwitcher() {
   if (switchUI) return switchUI;
+  const bar = el('div', 'tbar');
   const g = el('div', 'tview');
   g.setAttribute('role', 'tablist');
   g.setAttribute('aria-label', 'Tasks view');
@@ -479,7 +500,25 @@ function ensureSwitcher() {
     g.append(b);
     btns.set(k, b);
   }
-  switchUI = { el: g, btns };
+  const pf = el('div', 'tfilter');
+  pf.hidden = true;
+  const pOnly = el('button', 'sl', '');
+  pOnly.type = 'button';
+  pOnly.addEventListener('click', () => {
+    if (!showAllProjects) return;
+    showAllProjects = false;
+    renderTasks();
+  });
+  const pAll = el('button', 'sl', 'All');
+  pAll.type = 'button';
+  pAll.addEventListener('click', () => {
+    if (showAllProjects) return;
+    showAllProjects = true;
+    renderTasks();
+  });
+  pf.append(pOnly, pAll);
+  bar.append(g, pf);
+  switchUI = { el: bar, btns, pf, pOnly, pAll };
   return switchUI;
 }
 
@@ -500,6 +539,12 @@ export function renderTasks() {
     const on = k === view;
     b.classList.toggle('on', on);
     b.setAttribute('aria-selected', String(on));
+  }
+  sw.pf.hidden = !projectFilter;
+  if (projectFilter) {
+    sw.pOnly.textContent = projectFilter;
+    sw.pOnly.classList.toggle('on', !showAllProjects);
+    sw.pAll.classList.toggle('on', showAllProjects);
   }
   const nodes = view === 'now' ? now(active()) : all();
   if (box.firstElementChild !== sw.el) {

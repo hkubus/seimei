@@ -1,13 +1,13 @@
 // The page: the stream from the server, the three tabs, and the header and navigation bar around them.
 import { $, S, hooks, brand, applyBrand, clock, finePointer, viewing, closeView, keep, reduced, getJSON, setHello } from './util.js';
-import { render, onDelta, clearLive, addEvent, finishReplay, loadHistory, resetChat, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent } from './chat.js';
-import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage, openThread, openDraft } from './agents.js';
-import { setThreads, showThreads, threadsArchOpen, closeThreadsArch, openThreadsArch } from './threads.js';
+import { render, onDelta, clearLive, addEvent, finishReplay, loadHistory, resetChat, resetChatView, autosize, waitingApprovals, toBottom, showLane, following, nearBottom, goToEvent, mainComposer } from './chat.js';
+import { setWorkers, setSessions, sheetEvent, sessionEvent, agentCounts, showAgents, pageOpen, closePage, archOpen, closeArch, refreshPage, openPage } from './agents.js';
+import { setThreads, openCreateThreadSheet, threadSettingsSheet, findThread, threadSeen } from './threads.js';
 import { showWatches, showFiles } from './pages.js';
 import { showSearch } from './search.js';
 import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';
 import { setUsage, renderUsage } from './usage.js';
-import { setTasks, loadTasks, tasksArchOpen, closeTasksArch } from './tasks.js';
+import { setTasks, loadTasks, tasksArchOpen, closeTasksArch, setTaskProjectFilter } from './tasks.js';
 import { account } from './account.js';
 import './local.js';
 import './voice.js';
@@ -16,23 +16,45 @@ import { artifactOpen, closeArtifact } from './artifact.js';
 import { init as initTheme, phone as phoneTheme, applyServerTheme } from './theme.js';
 import { initLoader } from './loader.js';
 
-let lastId = 0;
 let replayingReset = false;
-// The chat's events as they came (the last KEEP_CHAT), kept in this browser for the next visit.
-let raw = [];
+let lastPresence = '';
+// Main chat and per-thread caches kept in memory and persisted to localStorage for instant switching.
 const KEEP_CHAT = 300;
 // An older copy is not drawn: a night brings about a thousand events, and drawing a copy only to reload it would flash.
 const KEPT_FOR = 4 * 3600e3;
-const saveChat = () => keep.later('chat', () => ({ events: raw.slice(-KEEP_CHAT), at: Date.now() }));
+const mainCache = { raw: [], lastId: 0, session: { connected: false, busy: false }, openApprovals: new Set() };
+const threadCache = new Map();
+const saveMainChat = () => keep.later('chat', () => ({ events: mainCache.raw.slice(-KEEP_CHAT), at: Date.now() }));
+const saveThreadChat = (id, entry) => keep.later(`thread-${id}`, () => ({ events: entry.raw.slice(-KEEP_CHAT), last: entry.lastId, at: Date.now() }));
+
+function trackMainApproval(ev) {
+  if (ev.type === 'approval' && ev.aid) mainCache.openApprovals.add(ev.aid);
+  else if (ev.type === 'approval_done' && ev.aid) mainCache.openApprovals.delete(ev.aid);
+}
+
+function rebuildMainApprovals() {
+  mainCache.openApprovals.clear();
+  for (const ev of mainCache.raw) trackMainApproval(ev);
+}
+
+function getThreadCache(id) {
+  let entry = threadCache.get(id);
+  if (entry) return entry;
+  const copy = keep.read(`thread-${id}`);
+  const kept = copy && Date.now() - (copy.at || 0) < KEPT_FOR && Array.isArray(copy.events) ? copy.events : [];
+  entry = { raw: kept, lastId: copy?.last || kept.at(-1)?.id || 0, session: { connected: false, busy: false }, loaded: false };
+  threadCache.set(id, entry);
+  return entry;
+}
 
 // ---------- pages ----------
 
-// The drawer's destinations; chat is home.
-const TABS = ['chat', 'search', 'threads', 'agents', 'watches', 'files', 'usage', 'settings'];
-const TITLES = { search: 'Search', threads: 'Side threads', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
+// The drawer's destinations; chat is home (project threads nest directly under brand).
+const TABS = ['chat', 'search', 'agents', 'watches', 'files', 'usage', 'settings'];
+const TITLES = { search: 'Search', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
 const titleFor = (tab) => (tab === 'chat' ? brand() : TITLES[tab]);
 const pages = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t)]));
-const SHOW = { search: showSearch, threads: showThreads, agents: showAgents, watches: showWatches, files: showFiles, usage: renderUsage };
+const SHOW = { search: showSearch, agents: showAgents, watches: showWatches, files: showFiles, usage: renderUsage };
 
 function show(tab) {
   if (!TABS.includes(tab)) tab = 'chat';
@@ -94,33 +116,170 @@ function thenGo(run) {
   history.back();
 }
 
+// Unified conversation switcher: null opens Main, a thread id opens that project thread in the primary chat view.
+let switchGen = 0;
+let seenTimer = 0;
+
+function threadSeenSoon(id, last) {
+  if (!id || !last) return;
+  clearTimeout(seenTimer);
+  seenTimer = setTimeout(() => {
+    if (S.tab === 'chat' && S.activeThread === id && !pageOpen() && !document.hidden) threadSeen(id, last);
+  }, 600);
+}
+
+function mergeThreadRow(row) {
+  if (!row?.id) return;
+  if (!row.archived) {
+    const exists = S.threads.some((t) => t.id === row.id);
+    S.threads = exists ? S.threads.map((t) => (t.id === row.id ? { ...t, ...row } : t)) : [row, ...S.threads];
+  }
+  if (S.threadsAll) {
+    const exists = S.threadsAll.some((t) => t.id === row.id);
+    S.threadsAll = exists ? S.threadsAll.map((t) => (t.id === row.id ? { ...t, ...row } : t)) : [row, ...S.threadsAll];
+  }
+}
+
+async function selectThread(id, { focusComposer = false, gotoLane = null, gotoEventId = null, replaceHash = false } = {}) {
+  const target = id || null;
+  const gen = ++switchGen;
+  if (pageOpen()) closePage();
+
+  if (target) {
+    const targetHash = `#thread=${encodeURIComponent(target)}`;
+    if (location.hash !== targetHash) {
+      history[replaceHash ? 'replaceState' : 'pushState']({ thread: target }, '', targetHash);
+    }
+  } else if (location.hash) {
+    history.replaceState(null, '', location.pathname);
+  }
+
+  if (S.tab !== 'chat') show('chat');
+
+  if (!target) {
+    setTaskProjectFilter(null);
+    if (S.activeThread !== null) {
+      resetChatView({ threadId: null, events: mainCache.raw, state: mainCache.session });
+    }
+    S.unread = 0;
+    chrome();
+    if (gotoEventId != null) await goToEvent(gotoLane || 'c', gotoEventId);
+    if (focusComposer) requestAnimationFrame(() => mainComposer()?.el?.focus());
+    return;
+  }
+
+  const meta = findThread(target);
+  setTaskProjectFilter(meta?.project || null);
+  const entry = getThreadCache(target);
+  if (S.activeThread !== target) {
+    resetChatView({ threadId: target, events: entry.raw, state: entry.session });
+  }
+  chrome();
+
+  const url = entry.lastId
+    ? `api/threads/${encodeURIComponent(target)}?after=${entry.lastId}`
+    : `api/threads/${encodeURIComponent(target)}?limit=200`;
+  const r = await getJSON(url);
+  if (gen !== switchGen || S.activeThread !== target) return;
+  if (r) {
+    if (r.thread) {
+      mergeThreadRow(r.thread);
+      setTaskProjectFilter(r.thread.project || null);
+    }
+    if (r.state) entry.session = r.state;
+    entry.loaded = true;
+    const evs = r.events || [];
+    if (r.reset || (entry.raw.length === 0 && evs.length > 0)) {
+      entry.raw = evs.slice(-KEEP_CHAT);
+      entry.lastId = r.last ?? entry.raw.at(-1)?.id ?? entry.lastId;
+      resetChatView({ threadId: target, events: entry.raw, state: entry.session });
+    } else {
+      let added = false;
+      for (const ev of evs) {
+        if (ev.id && ev.id <= entry.lastId) continue;
+        if (ev.id) entry.lastId = ev.id;
+        entry.raw.push(ev);
+        addEvent(ev);
+        added = true;
+      }
+      if (entry.raw.length > 2 * KEEP_CHAT) entry.raw = entry.raw.slice(-KEEP_CHAT);
+      S.session = entry.session;
+      if (!S.session.busy) clearLive();
+      if (added) renderSoon();
+      else render();
+    }
+    saveThreadChat(target, entry);
+    threadSeenSoon(target, entry.lastId);
+    chrome();
+  }
+  if (gotoEventId != null) await goToEvent(gotoLane || 'c', gotoEventId);
+  if (focusComposer) requestAnimationFrame(() => mainComposer()?.el?.focus());
+}
+
+async function refreshActiveThread() {
+  const id = S.activeThread;
+  if (!id) return;
+  const entry = getThreadCache(id);
+  const r = await getJSON(`api/threads/${encodeURIComponent(id)}?after=${entry.lastId}`);
+  if (!r || S.activeThread !== id) return;
+  if (r.thread) mergeThreadRow(r.thread);
+  if (r.state) entry.session = r.state;
+  const evs = r.events || [];
+  if (r.reset) {
+    entry.raw = evs.slice(-KEEP_CHAT);
+    entry.lastId = r.last ?? entry.raw.at(-1)?.id ?? entry.lastId;
+    resetChatView({ threadId: id, events: entry.raw, state: entry.session });
+  } else {
+    for (const ev of evs) {
+      if (ev.id && ev.id <= entry.lastId) continue;
+      if (ev.id) entry.lastId = ev.id;
+      entry.raw.push(ev);
+      addEvent(ev);
+    }
+    if (entry.raw.length > 2 * KEEP_CHAT) entry.raw = entry.raw.slice(-KEEP_CHAT);
+    S.session = entry.session;
+    if (!S.session.busy) clearLive();
+    render();
+  }
+  saveThreadChat(id, entry);
+  threadSeenSoon(id, entry.lastId);
+  chrome();
+}
+
 // Where the drawer's picks go.
 nav.go = (tab) => (pageOpen() ? thenGo(() => go(tab)) : go(tab));
-nav.thread = openThread;
-nav.agent = openPage;
-nav.threadsArchive = () => {
-  const openArch = () => {
-    go('threads');
-    openThreadsArch();
-  };
-  if (pageOpen()) thenGo(openArch);
-  else openArch();
+nav.thread = (id) => (pageOpen() ? thenGo(() => selectThread(id)) : selectThread(id));
+nav.newThread = () => openCreateThreadSheet();
+nav.threadEvent = (tid, lane, id) => {
+  const jump = () => selectThread(tid, { gotoLane: lane, gotoEventId: id });
+  if (pageOpen()) thenGo(jump);
+  else jump();
 };
-// A search hit in the chat: back to the chat, then to the message once the chat has scrolled to where it was.
+nav.agent = openPage;
+// A search hit in the chat: back to Main chat, then to the message once loaded.
 nav.chatEvent = (lane, id) => {
-  const jump = () => requestAnimationFrame(() => goToEvent(lane, id));
+  const jump = () => selectThread(null, { gotoLane: lane, gotoEventId: id });
   if (history.state?.tab) return thenGo(jump);
-  go('chat');
   jump();
 };
-// The send sheet's Show: from a thread's page back to the chat.
-hooks.home = () => (pageOpen() ? thenGo(() => go('chat')) : go('chat'));
-$('new-thread').addEventListener('click', () => openDraft());
+hooks.home = () => (pageOpen() ? thenGo(() => selectThread(null)) : selectThread(null));
+hooks.openThread = (id, opts) => selectThread(id, opts);
+hooks.mainPendingCards = () => (S.activeThread === null ? waitingApprovals().length : mainCache.openApprovals.size);
+hooks.threadsChanged = () => {
+  if (S.activeThread) {
+    const t = findThread(S.activeThread);
+    if (t) setTaskProjectFilter(t.project || null);
+  }
+};
+$('thread-settings').addEventListener('click', () => {
+  const t = findThread(S.activeThread);
+  if (t) threadSettingsSheet(t);
+});
 
 function openFromHash(hash) {
   const th = hash.match(/^#thread=(.+)$/)?.[1];
   if (th) {
-    openThread(decodeURIComponent(th));
+    selectThread(decodeURIComponent(th), { replaceHash: true });
     return true;
   }
   const wk = hash.match(/^#worker\/(.+)$/)?.[1];
@@ -149,13 +308,17 @@ window.addEventListener('popstate', () => {
     closePage();
     if (!openFromHash(location.hash)) {
       const tab = location.hash.slice(1) || 'chat';
-      if (TABS.includes(tab) && tab !== S.tab) show(tab);
+      if (tab === 'chat' && S.activeThread) selectThread(null, { replaceHash: true });
+      else if (TABS.includes(tab) && tab !== S.tab) show(tab);
     }
   } else if (pageOpen()) {}
   else if (archOpen() && !history.state?.arch) closeArch();
   else if (tasksArchOpen() && !history.state?.tarch) closeTasksArch();
-  else if (threadsArchOpen() && !history.state?.tarchive) closeThreadsArch();
-  else if (!openFromHash(location.hash)) show(location.hash.slice(1) || 'chat');
+  else if (!openFromHash(location.hash)) {
+    const tab = location.hash.slice(1) || 'chat';
+    if (tab === 'chat' && S.activeThread) selectThread(null, { replaceHash: true });
+    else show(tab);
+  }
   chrome();
   run?.();
 });
@@ -171,9 +334,9 @@ document.addEventListener('keydown', (e) => {
 
 // ---------- header and drawer ----------
 
-// News for the user in seimei's chat while it is out of view: the drawer's seimei count, and the badge on a thread page's back button.
-const chatInView = () => S.tab === 'chat' && !pageOpen() && !document.hidden;
-hooks.seimeiNewsCount = () => (chatInView() ? 0 : (S.unread || 0) + waitingApprovals().length);
+// News for the user in Main chat while it is out of view.
+const chatInView = () => S.tab === 'chat' && !S.activeThread && !pageOpen() && !document.hidden;
+hooks.seimeiNewsCount = () => (chatInView() ? 0 : (S.unread || 0) + hooks.mainPendingCards());
 hooks.seimeiNews = () => hooks.seimeiNewsCount() > 0;
 
 function chrome() {
@@ -186,26 +349,32 @@ function chrome() {
     text = `Offline since ${clock(S.awaySince / 1000)}`;
   }
   if (chatInView()) S.unread = 0;
-  $('title').textContent = titleFor(S.tab);
-  // Keep internal harness slugs out of the main header.
-  $('harness').hidden = true;
-  $('harness').textContent = '';
-  $('talk').hidden = !(S.voice && !S.onCall && S.tab === 'chat');
+  const curThread = S.tab === 'chat' && S.activeThread ? findThread(S.activeThread) : null;
+  $('title').textContent = curThread ? curThread.name : titleFor(S.tab);
+  const projBadge = curThread?.project && curThread.project !== curThread.name ? curThread.project : '';
+  $('harness').hidden = !projBadge;
+  $('harness').textContent = projBadge;
+  $('talk').hidden = !(S.voice && !S.onCall && S.tab === 'chat' && !S.activeThread);
+  $('thread-settings').hidden = !(S.tab === 'chat' && S.activeThread);
   $('status').dataset.s = s;
   $('status-text').textContent = text;
   // Idle and working go without saying in the chat (its working line shows a turn); only problems and asks show.
   $('status').hidden = !text || (S.tab === 'chat' && (s === 'idle' || s === 'working'));
 
-  // The menu icon's count badge: unread threads, agents asking, or chat news while out of view.
-  const threadUnread = S.threads.reduce((a, t) => a + (t.unread || 0), 0);
-  const chatNews = S.tab !== 'chat' ? hooks.seimeiNewsCount() : 0;
-  const newsCount = asks + threadUnread + chatNews;
+  // The menu icon's count badge: unread threads, pending cards, agents asking, or Main news while out of view.
+  const viewingThread = S.tab === 'chat' ? S.activeThread : null;
+  const threadUnread = S.threads.reduce((a, t) => a + (t.id === viewingThread ? 0 : (t.unread || 0)), 0);
+  const threadCards = S.threads.reduce((a, t) => a + (t.id === viewingThread ? 0 : (t.pending_cards || 0)), 0);
+  const mainCards = hooks.mainPendingCards();
+  const chatNews = (S.tab !== 'chat' || S.activeThread) ? (S.unread || 0) + mainCards : 0;
+  const newsCount = asks + threadCards + threadUnread + chatNews;
   const badge = $('drawer-badge');
   badge.hidden = !newsCount;
   badge.textContent = newsCount > 99 ? '99+' : String(newsCount);
-  badge.classList.toggle('attn', asks > 0);
+  badge.classList.toggle('attn', asks > 0 || threadCards > 0 || ((S.tab !== 'chat' || S.activeThread) && mainCards > 0));
   $('drawer-btn').setAttribute('aria-label', newsCount ? `Open menu, ${newsCount} new` : 'Open menu');
   renderDrawer();
+  sendPresence();
 }
 hooks.chrome = chrome;
 
@@ -229,38 +398,90 @@ if (!finePointer) {
 
 function handle(ev) {
   if (ev.id) {
-    if (ev.id <= lastId) return;
-    lastId = ev.id;
-    addEvent(ev, replayingReset);
-    raw.push(ev);
-    if (raw.length > 2 * KEEP_CHAT) raw = raw.slice(-KEEP_CHAT);
-    saveChat();
-    // seimei's count is for the conversation; the trajectory keeps its own.
-    if (!replayingReset && !chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
-      S.unread = (S.unread || 0) + 1;
+    if (ev.id <= mainCache.lastId) return;
+    mainCache.lastId = ev.id;
+    mainCache.raw.push(ev);
+    if (mainCache.raw.length > 2 * KEEP_CHAT) mainCache.raw = mainCache.raw.slice(-KEEP_CHAT);
+    trackMainApproval(ev);
+    saveMainChat();
+    if (S.activeThread === null) {
+      addEvent(ev, replayingReset);
+      // seimei's count is for the conversation; the trajectory keeps its own.
+      if (!replayingReset && !chatInView() && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
+        S.unread = (S.unread || 0) + 1;
+      }
+      renderSoon();
+    } else {
+      if (!replayingReset && ev.lane !== 't' && /^(assistant|approval|worker|image|file|artifact)$/.test(ev.type)) {
+        S.unread = (S.unread || 0) + 1;
+      }
+      chrome();
     }
-    renderSoon();
   } else if (ev.type === 'reset') {
     replayingReset = true;
-    lastId = 0;
-    raw = [];
-    resetChat();
-    saveChat();
-    render();
+    mainCache.lastId = 0;
+    mainCache.raw = [];
+    mainCache.openApprovals.clear();
+    if (S.activeThread === null) {
+      resetChat();
+      render();
+    }
+    saveMainChat();
   } else if (ev.type === 'state') {
     if (replayingReset) {
       replayingReset = false;
-      finishReplay();
+      if (S.activeThread === null) finishReplay();
     }
-    S.session = ev;
-    if (!ev.busy) clearLive();
-    render();
+    mainCache.session = ev;
+    if (S.activeThread === null) {
+      S.session = ev;
+      if (!ev.busy) clearLive();
+      render();
+    }
   } else if (ev.type === 'delta') {
-    onDelta(ev.text, ev.lane, ev.re);
+    if (S.activeThread === null) onDelta(ev.text, ev.lane, ev.re);
   } else if (ev.type === 'workers') {
     setWorkers(ev);
   } else if (ev.type === 'w') {
-    sheetEvent(ev);
+    const isThread = S.activeThread === ev.worker || Boolean(findThread(ev.worker)) || threadCache.has(ev.worker);
+    if (isThread) {
+      const inner = ev.ev;
+      if (inner) {
+        const entry = getThreadCache(ev.worker);
+        if (inner.id) {
+          if (inner.id > entry.lastId) {
+            entry.lastId = inner.id;
+            entry.raw.push(inner);
+            if (entry.raw.length > 2 * KEEP_CHAT) entry.raw = entry.raw.slice(-KEEP_CHAT);
+            saveThreadChat(ev.worker, entry);
+            if (S.activeThread === ev.worker) {
+              addEvent(inner);
+              renderSoon();
+              threadSeenSoon(ev.worker, inner.id);
+            }
+          }
+        } else if (S.activeThread === ev.worker) {
+          addEvent(inner);
+          renderSoon();
+        }
+      }
+    } else {
+      sheetEvent(ev);
+    }
+  } else if (ev.type === 'w_delta') {
+    if (S.activeThread === ev.worker) {
+      onDelta(ev.text, ev.lane || 'c', ev.re ?? null);
+    }
+  } else if (ev.type === 't_state') {
+    const entry = getThreadCache(ev.thread);
+    entry.session = ev;
+    if (S.activeThread === ev.thread) {
+      S.session = ev;
+      if (!ev.busy) clearLive();
+      render();
+    }
+  } else if (ev.type === 't_thinking') {
+    // Handled via live turn status.
   } else if (ev.type === 's') {
     sessionEvent(ev);
   } else if (ev.type === 'usage') {
@@ -372,7 +593,7 @@ function connect() {
   const gen = ++connGen;
   source?.close();
   lastSeen = Date.now();
-  const es = new EventSource(`api/stream?after=${lastId}`);
+  const es = new EventSource(`api/stream?after=${mainCache.lastId}`);
   source = es;
   resetWatchdog();
   es.onopen = () => {
@@ -383,11 +604,12 @@ function connect() {
     tasksStale = true;
     if (S.tab === 'chat' && S.lane === 'k') ensureTasks();
     refreshPage();
+    refreshActiveThread();
     S.online = true;
     S.awaySince = null;
     lastSeen = Date.now();
     resetWatchdog();
-    sendPresence();
+    sendPresence(true);
     render();
   };
   es.onmessage = (e) => {
@@ -438,8 +660,11 @@ function resume() {
     }
   }, GRACE);
 }
-function sendPresence() {
-  const view = document.hidden ? 'hidden' : (pageOpen() ? 'agents' : S.tab);
+function sendPresence(force = false) {
+  if (!S.online && !document.hidden) return;
+  const view = document.hidden ? 'hidden' : (pageOpen() ? 'agents' : (S.tab === 'chat' && S.activeThread ? `thread:${S.activeThread}` : S.tab));
+  if (!force && view === lastPresence) return;
+  lastPresence = view;
   fetch('api/presence', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -452,7 +677,7 @@ syncHidden();
 document.addEventListener('visibilitychange', () => {
   syncHidden();
   // A hidden page is away: this browser's notifications (if on) take over until it shows again.
-  sendPresence();
+  sendPresence(true);
   if (document.hidden) {
     keep.flush();
     clearWatchdog();
@@ -465,6 +690,10 @@ document.addEventListener('visibilitychange', () => {
   hideTimer = 0;
   resume();
   navigator.serviceWorker?.getRegistration().then((r) => r?.getNotifications()).then((ns) => ns?.forEach((n) => n.close())).catch(() => null);
+  if (S.activeThread) {
+    const entry = threadCache.get(S.activeThread);
+    if (entry?.lastId) threadSeenSoon(S.activeThread, entry.lastId);
+  }
 });
 window.addEventListener('pagehide', () => keep.flush());
 window.addEventListener('online', () => {
@@ -475,7 +704,7 @@ window.addEventListener('online', () => {
 });
 window.addEventListener('pageshow', (e) => { if (e.persisted) resume(); });
 // A tap on a thread's notification while the page is open (sw.js).
-navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.thread) openThread(e.data.thread); });
+navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.thread) selectThread(e.data.thread); });
 // Try now, on the away block: reconnect at once instead of waiting for the next retry.
 $('retry').addEventListener('click', () => { retryDelay = 2000; connect(); });
 
@@ -502,10 +731,13 @@ async function start() {
   const copy = keep.read('chat');
   const kept = copy && Date.now() - (copy.at || 0) < KEPT_FOR ? copy.events : null;
   if (kept?.length) {
-    raw = kept;
+    mainCache.raw = kept;
+    mainCache.lastId = kept.at(-1).id;
+    rebuildMainApprovals();
     loadHistory({ events: kept });
-    lastId = kept.at(-1).id;
-    show(location.hash.slice(1) || 'chat');
+    const hash = location.hash;
+    const isDeep = /^#(thread=|worker\/|session\/)/.test(hash);
+    if (!isDeep) show(hash.slice(1) || 'chat');
     render();
   }
   const url = kept?.length ? 'api/history?limit=0' : 'api/history?limit=200';
@@ -523,7 +755,7 @@ async function start() {
   }
   if (res?.status === 401) return location.reload();
   const r = res?.ok ? await res.json() : null;
-  if (r && kept?.length && (r.last < lastId || r.last - lastId > KEEP_CHAT)) {
+  if (r && kept?.length && (r.last < mainCache.lastId || r.last - mainCache.lastId > KEEP_CHAT)) {
     // Further behind than the chat keeps (or another server's log): the replay would replace it all, so start from the server's copy. The app does the same.
     keep.drop('chat');
     return location.reload();
@@ -533,11 +765,13 @@ async function start() {
     if (r.harnesses) setHello(r);
     applyServerTheme(r.theme || null);
     if (!kept?.length) {
+      mainCache.raw = r.events;
+      mainCache.lastId = r.last;
+      rebuildMainApprovals();
       loadHistory(r);
-      lastId = r.last;
-      raw = r.events;
-      saveChat();
+      saveMainChat();
     }
+    mainCache.session = r.state;
     S.session = r.state;
     setWorkers({ list: r.workers, total: r.workers.length });
     if (r.threads) setThreads(r.threads);

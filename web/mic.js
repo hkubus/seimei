@@ -1,7 +1,7 @@
 // Dictation in the composer (docs/asr.md): tap the mic, talk, tap the square; the text lands at the cursor.
 // seimei transcribes it with the open chat's words; nothing is sent on its own.
 // When /api/asr/ws is available, audio streams live and words appear as you talk; otherwise phrases.js falls back to POST /api/asr.
-import { $, post, snack, say, toLogin } from './util.js';
+import { $, S, post, snack, say, toLogin } from './util.js';
 import { Phrases } from './phrases.js';
 import { Down, FRAME, toPcm16 } from './pcm.js';
 
@@ -68,7 +68,7 @@ function openStream(s) {
   ws.onopen = () => {
     if (s.dropped || s.ws !== ws) return;
     const draft = input.value.slice(0, s.at).slice(-2000);
-    ws.send(JSON.stringify({ type: 'start', client: 'web', chat: 'seimei', screen: 'chat', draft }));
+    ws.send(JSON.stringify({ type: 'start', client: 'web', chat: S.activeThread || 'seimei', screen: 'chat', draft }));
   };
   ws.onmessage = (e) => {
     if (s.dropped || s.ws !== ws || typeof e.data !== 'string') return;
@@ -467,7 +467,7 @@ async function toWav(samples, rate) {
 // One phrase's text; the draft so far (with what this dictation added) is its context.
 async function ask(wav, s) {
   const draft = input.value.slice(0, s.at).slice(-2000);
-  const hint = { client: 'web', chat: 'seimei', screen: 'chat', draft };
+  const hint = { client: 'web', chat: S.activeThread || 'seimei', screen: 'chat', draft };
   // A header is ASCII: anything else in the draft goes as a JSON escape.
   const h = JSON.stringify(hint).replace(/[\u0080-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
   const go = async () => {

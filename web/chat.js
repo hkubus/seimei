@@ -1,8 +1,7 @@
 // The conversation with seimei: rendering events, live text, approval cards, and the composer.
 import { md, mdBlocks } from './md.js';
 import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash } from './util.js';
-import { openWorker, openThread, openDraft } from './agents.js';
-import { THR } from './threads.js';
+import { openWorker } from './agents.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { artifactCard } from './artifact.js';
 import { renderTasks } from './tasks.js';
@@ -399,13 +398,13 @@ function evline(ev, cls, ...parts) {
   return b;
 }
 
-// The side thread a message of the user's came from.
+// The project thread a message came from.
 function threadLine(ev) {
   const b = el('button', 'evline sl');
   b.type = 'button';
   b.dataset.thread = ev.thread;
   const text = el('span');
-  text.append(el('b', null, ev.thread_name || 'Side thread'), el('small', null, 'Side thread'));
+  text.append(el('b', null, ev.thread_name || 'Thread'), el('small', null, 'Thread'));
   b.append(text, svg(CHEV, 20));
   return b;
 }
@@ -1042,7 +1041,7 @@ function foldLabel(ev) {
 }
 
 // What the user can answer: seimei's messages and the report, question and approval cards.
-// Each gets a reply button on hover; a long press opens its menu (Reply, Ask on the side, Copy).
+// Each gets a reply button on hover; a long press opens its menu (Reply, Copy).
 // Event id -> the composer's quote and the lane it shows in.
 const quotable = new Map();
 const VERB = { done: 'finished' };
@@ -1237,23 +1236,12 @@ export class Renderer {
     return false;
   }
 
-  // seimei's offer of a side thread: a tonal button under the reply it is about.
-  offer(ev) {
-    const at = this.target.querySelector(`[data-id="${ev.re}"]`);
-    if (!at || at.nextElementSibling?.dataset.ask) return;
-    const b = el('button', 'btn tonal sl offerbtn');
-    b.type = 'button';
-    b.dataset.ask = ev.re;
-    b.append(svg(THR, 20), el('span', null, 'Ask on the side'));
-    at.after(b);
-  }
-
   add(ev) {
     if (ev.type === 'approval_done') {
       if (this.card?.aid === ev.aid) this.card.done = ev.t || Date.now() / 1000;
       return settle(ev);
     }
-    if (ev.type === 'offer') return this.offer(ev);
+    if (ev.type === 'offer') return;
     this.cur = ev.id;
     const hoist = ev.type === 'assistant' && !ev.re_pin && ev.re ? this.hoistTarget(ev.re) : null;
     if (ev.type !== 'tool_result' && !hoist) this.folded = null;
@@ -1318,9 +1306,9 @@ export class Renderer {
         capMap(said, 600);
       }
       let userStart = null;
-      // Sent from a side thread: the thread's name above the message, one tap from it
+      // Linked thread reference above a message, one tap to jump to that thread.
       if (ev.type === 'user' && ev.thread) userStart = this.put(threadLine(ev));
-      // In a side thread: what seimei wrote to it, over its message
+      // In a project thread: sender tag when Main wrote to it.
       if (ev.type === 'user' && ev.from) {
         const trig = this.put(el('div', 'trig sender', ev.from === 'seimei' ? brand() : ev.from));
         userStart ??= trig;
@@ -1429,15 +1417,24 @@ function clearStopping() {
   stopTimer = 0;
 }
 
-function updateComposer() {
+function activeThreadObj() {
+  if (!S.activeThread) return null;
+  return S.threads.find((t) => t.id === S.activeThread) || S.threadsAll?.find((t) => t.id === S.activeThread) || null;
+}
+
+export function updateComposer() {
   if (!S.session.busy && stopping) clearStopping();
   const typing = input.value.trim() !== '' || attachments.length > 0;
   const stop = !!(S.session.busy && !typing);
   // Keep Send in the composer slot so an empty double-tap never triggers a voice call.
   const send = !stop;
-  const key = `${typing}:${stop}:${send}:${stopping}`;
+  const who = activeThreadObj()?.name || brand();
+  const placeholder = S.lane === 't' ? `Message ${who} (switches to Chat)` : `Message ${who}`;
+  const key = `${typing}:${stop}:${send}:${stopping}:${S.lane}:${placeholder}`;
   if (key === lastComposer) return;
   lastComposer = key;
+  input.placeholder = placeholder;
+  input.setAttribute('aria-label', placeholder);
   stopBtn.hidden = !stop;
   stopBtn.disabled = stopping;
   stopBtn.classList.toggle('stopping', stopping);
@@ -1445,6 +1442,8 @@ function updateComposer() {
   sendBtn.hidden = !send;
   sendBtn.disabled = !typing;
 }
+
+export const mainComposer = () => ({ el: input });
 
 function syncWorking() {
   const waiting = waitingApprovals().length > 0;
@@ -1457,7 +1456,7 @@ function syncWorking() {
 
 export function render() {
   const s = !S.online ? (S.awaySince ? 'away' : 'connecting')
-    : !S.session.connected ? 'starting'
+    : (!S.activeThread && !S.session.connected) ? 'starting'
     : waitingApprovals().length ? 'waiting'
     : S.session.busy ? 'working' : 'idle';
   const text = { away: '', connecting: 'Connecting…', starting: 'Session starting…', waiting: '', working: 'Working', idle: '' }[s];
@@ -1613,8 +1612,16 @@ export function finishReplay() {
   if (pinned || nearBottom()) toBottom();
 }
 
+// Track drawn event ids so optimistic POST echoes and SSE replays never duplicate a message.
+const seenEventIds = new Set();
+
 // A logged event: draw it, keep the streaming reply last, and follow the bottom.
 export function addEvent(ev, replaying = false) {
+  if (ev.id != null) {
+    if (seenEventIds.has(ev.id)) return;
+    seenEventIds.add(ev.id);
+    capSet(seenEventIds, 2000);
+  }
   // The user's own message always comes into view, even sent while scrolled up.
   const stick = nearBottom() || ev.type === 'user';
   if (ev.id && firstId === null) {
@@ -1676,6 +1683,11 @@ function hello() {
   const connecting = $('connecting');
   const showConnecting = S.lane === 'c' && isEmpty && !S.online && !S.awaySince;
   if (connecting) connecting.hidden = !showConnecting;
+  const t = activeThreadObj();
+  const hName = $('hello-name');
+  const hDesc = $('hello')?.querySelector('p');
+  if (hName) hName.textContent = t ? t.name : brand();
+  if (hDesc) hDesc.textContent = t ? (t.cwd ? home(t.cwd) : (t.project || 'Project thread')) : 'Ask anything, or hand off a task';
   $('hello').hidden = S.lane !== 'c' || !isEmpty || showConnecting;
   $('traj-empty').hidden = !empty(traj);
 }
@@ -1788,6 +1800,7 @@ let loadingOlder = false;
 
 export function resetChat() {
   clearLive();
+  seenEventIds.clear();
   asks.clear();
   approvals.clear();
   openApprovals.clear();
@@ -1816,10 +1829,52 @@ export function resetChat() {
   hello();
 }
 
+export function resetChatView({ threadId = null, events = [], state = null } = {}) {
+  saveDraft(true);
+  clearLive();
+  clearStopping();
+  quoteOff();
+  for (const node of pending.values()) {
+    for (const img of node.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+    node.remove();
+  }
+  pending.clear();
+  unobserveClips(thread);
+  unobserveClips(traj);
+  thread.replaceChildren(older);
+  traj.replaceChildren(olderT, $('traj-empty'));
+  seenEventIds.clear();
+  asks.clear();
+  approvals.clear();
+  openApprovals.clear();
+  outcomes.clear();
+  said.clear();
+  quotable.clear();
+  main.reset();
+  trail.reset();
+  scrolls.c = null;
+  scrolls.t = null;
+  scrolls.k = 0;
+  firstId = null;
+  missed = 0;
+  older.hidden = olderT.hidden = true;
+  jumpState();
+  S.activeThread = threadId;
+  S.session = state || { connected: false, busy: false };
+  loadDraft();
+  autosize();
+  loadHistory({ events });
+  render();
+}
+
 export function loadHistory(r) {
   batching = true;
   try {
     r.events.forEach((ev) => {
+      if (ev.id != null) {
+        if (seenEventIds.has(ev.id)) return;
+        seenEventIds.add(ev.id);
+      }
       if (ev.type === 'user' && ev.cid && pending.has(ev.cid)) {
         const p = pending.get(ev.cid);
         for (const img of p.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
@@ -1840,11 +1895,15 @@ export function loadHistory(r) {
 
 async function loadOlder(limit = 200) {
   if (loadingOlder || !firstId) return;
+  const targetThread = S.activeThread;
   loadingOlder = true;
   older.disabled = olderT.disabled = true;
   try {
-    const r = await fetch(`api/history?before=${firstId}&limit=${limit}`).then((x) => x.json()).catch(() => null);
-    if (!r || !Array.isArray(r.events)) return;
+    const url = targetThread
+      ? `api/threads/${encodeURIComponent(targetThread)}?before=${firstId}&limit=${limit}`
+      : `api/history?before=${firstId}&limit=${limit}`;
+    const r = await fetch(url).then((x) => x.json()).catch(() => null);
+    if (!r || !Array.isArray(r.events) || S.activeThread !== targetThread) return;
     if (!r.events.length) {
       older.hidden = olderT.hidden = true;
       return;
@@ -1858,7 +1917,10 @@ async function loadOlder(limit = 200) {
     const pageT = new Renderer(fragT, null, { lane: 't', asks, global: true });
     batching = true;
     try {
-      r.events.forEach((ev) => route(ev, page, pageT));
+      r.events.forEach((ev) => {
+        if (ev.id != null) seenEventIds.add(ev.id);
+        route(ev, page, pageT);
+      });
     } finally {
       batching = false;
     }
@@ -1931,15 +1993,16 @@ export function autosize() {
   }
 }
 
-// The draft survives reloads; it lives only in this browser.
-const DRAFT = 'seimei.draft';
+// The draft survives reloads; each conversation keeps its own draft in this browser.
+const draftKey = () => (S.activeThread ? `seimei.draft.t.${S.activeThread}` : 'seimei.draft');
 let draftTimer = 0;
 function saveDraft(now = false) {
+  const key = draftKey();
   const flush = () => {
     draftTimer = 0;
     try {
-      if (input.value) localStorage.setItem(DRAFT, input.value);
-      else localStorage.removeItem(DRAFT);
+      if (input.value) localStorage.setItem(key, input.value);
+      else localStorage.removeItem(key);
     } catch {}
   };
   if (now) {
@@ -1949,7 +2012,10 @@ function saveDraft(now = false) {
     draftTimer = setTimeout(flush, 300);
   }
 }
-try { input.value = localStorage.getItem(DRAFT) || ''; } catch {}
+function loadDraft() {
+  try { input.value = localStorage.getItem(draftKey()) || ''; } catch { input.value = ''; }
+}
+loadDraft();
 
 $('composer').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -2009,6 +2075,7 @@ function pendingBubble(cid, text, sending, reply) {
 }
 
 async function deliver(text, sending, reply = null, retryCid = null) {
+  const targetThread = S.activeThread;
   const cid = retryCid || Math.random().toString(36).slice(2, 12);
   const node = pendingBubble(cid, text, sending, reply);
   pending.set(cid, node);
@@ -2017,14 +2084,16 @@ async function deliver(text, sending, reply = null, retryCid = null) {
   if (live?.parentNode === thread && !liveRe) thread.append(live);
   hello();
   toBottom();
+  const endpoint = targetThread ? `api/threads/${encodeURIComponent(targetThread)}/send` : 'api/send';
+  let res;
   try {
     // Files upload as soon as they are picked; wait for any still on the way.
     await Promise.all(sending.map((a) => a.upload).filter(Boolean));
     if (sending.some((a) => a.kind === 'file' && !a.id)) throw new Error('upload');
-    await post('api/send', { text, cid, reply: reply?.id, images: sending.filter((a) => a.kind === 'image').map((a) => ({ data: a.data })),
+    res = await post(endpoint, { text, cid, reply: reply?.id, images: sending.filter((a) => a.kind === 'image').map((a) => ({ data: a.data })),
       files: sending.filter((a) => a.kind === 'file').map((a) => a.id) });
   } catch {
-    if (!pending.has(cid)) return;
+    if (S.activeThread !== targetThread || !pending.has(cid)) return;
     node.classList.add('failed');
     const row = el('div', 'failed-acts');
     const msg = el('span', null, 'Failed to send.');
@@ -2060,7 +2129,11 @@ async function deliver(text, sending, reply = null, retryCid = null) {
     });
     row.append(msg, again, edit, del);
     node.append(row);
+    return;
   }
+  if (S.activeThread !== targetThread) return;
+  if (res?.event) addEvent(res.event);
+  if (res?.reply) addEvent(res.reply);
 }
 
 input.addEventListener('input', () => { autosize(); updateComposer(); saveDraft(); });
@@ -2080,8 +2153,9 @@ stopBtn.addEventListener('click', async () => {
     clearStopping();
     updateComposer();
   }, 3000);
+  const endpoint = S.activeThread ? `api/threads/${encodeURIComponent(S.activeThread)}/stop` : 'api/interrupt';
   try {
-    await post('api/interrupt', {});
+    await post(endpoint, {});
   } catch {
     if (!stopping) return;
     clearStopping();
@@ -2273,9 +2347,7 @@ function onTap(e) {
   const reply = e.target.closest('.reply-btn, .rbtn');
   if (reply) return replyIn(+reply.dataset.reply);
   const side = e.target.closest('[data-thread]');
-  if (side) return openThread(side.dataset.thread);
-  const offer = e.target.closest('[data-ask]');
-  if (offer) return askOnSide(+offer.dataset.ask);
+  if (side) return hooks.openThread?.(side.dataset.thread);
   // A picture from the host: local.js opens it, with its own full-size and save links.
   if (e.target.matches('img.local-pic')) return;
   if (e.target.matches('img.pic')) {
@@ -2303,14 +2375,8 @@ function onTap(e) {
 thread.addEventListener('click', onTap);
 traj.addEventListener('click', onTap);
 
-// Ask on the side: a new side thread about this message of seimei's.
-function askOnSide(id) {
-  const text = said.get(id) || quotable.get(id)?.text || '';
-  openDraft({ id, text });
-}
-
-// A long press (or a right click) on something answerable: Reply, Ask on the side for seimei's own words, Copy.
-const COPY = 'M10 8h8.5A1.5 1.5 0 0 1 20 9.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 8 18.5V10a2 2 0 0 1 2-2zM16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8';
+// A long press (or a right click) on something answerable: Reply, Copy.
+export const COPY = 'M10 8h8.5A1.5 1.5 0 0 1 20 9.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 8 18.5V10a2 2 0 0 1 2-2zM16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8';
 function msgMenu(id) {
   const q = quotable.get(id) || { text: said.get(id) || '' };
   const opt = (icon, label, run) => {
@@ -2321,9 +2387,10 @@ function msgMenu(id) {
     return b;
   };
   const flat = q.text.replace(/\s+/g, ' ').trim();
-  const opts = [opt(REPLY, 'Reply', () => replyIn(id))];
-  if (q.type === 'assistant') opts.push(opt(THR, 'Ask on the side', () => askOnSide(id)));
-  opts.push(opt(COPY, 'Copy', () => navigator.clipboard?.writeText(q.text).then(() => snack('Copied'), () => null)));
+  const opts = [
+    opt(REPLY, 'Reply', () => replyIn(id)),
+    opt(COPY, 'Copy', () => navigator.clipboard?.writeText(q.text).then(() => snack('Copied'), () => null)),
+  ];
   sheet.body.replaceChildren(el('div', 'mwho', flat.length > 90 ? `${flat.slice(0, 90)}…` : flat), ...opts);
   showSheet('rowmenu');
 }

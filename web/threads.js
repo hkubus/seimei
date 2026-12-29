@@ -1,249 +1,529 @@
-// Side threads: their list and archive, and the sheets of a thread's page (details, its model, send to seimei, make it a shikigami).
-// The page itself is the agent page's (agents.js, kind 'thread').
-import { $, S, hooks, brand, el, svg, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, getJSON, snack, ICON } from './util.js';
+// Project threads: setup modal, thread settings/details sheet, and quick menu.
+import { S, hooks, el, svg, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, getJSON, snack, ask, keep, ICON } from './util.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
-import { group, fromThread, postJSON, ARCH, openWorker, setArchived, threadRows, refreshRelativeTimes } from './agents.js';
+import { postJSON, patchJSON, deleteJSON, ARCH, LOCK, MODE_LABEL, MODE_NOTE, workerMetrics } from './agents.js';
 
-// Two speech bubbles: a side conversation.
+// Two speech bubbles: a project thread.
 export const THR = 'M4.5 4.5h9A1.5 1.5 0 0 1 15 6v5.5A1.5 1.5 0 0 1 13.5 13H8.5L5 16v-3h-.5A1.5 1.5 0 0 1 3 11.5V6a1.5 1.5 0 0 1 1.5-1.5zM18 8.5h1.5A1.5 1.5 0 0 1 21 10v5.5a1.5 1.5 0 0 1-1.5 1.5H19v3l-3.5-3h-4A1.5 1.5 0 0 1 10 15.5V16';
-const AGENTS = 'M6 4h3.5A1.5 1.5 0 0 1 11 5.5V9a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 9V5.5A1.5 1.5 0 0 1 6 4zM14.5 4H18a1.5 1.5 0 0 1 1.5 1.5V9A1.5 1.5 0 0 1 18 10.5h-3.5A1.5 1.5 0 0 1 13 9V5.5A1.5 1.5 0 0 1 14.5 4zM6 13.5h3.5A1.5 1.5 0 0 1 11 15v3.5A1.5 1.5 0 0 1 9.5 20H6a1.5 1.5 0 0 1-1.5-1.5V15A1.5 1.5 0 0 1 6 13.5zM14.5 13.5H18a1.5 1.5 0 0 1 1.5 1.5v3.5A1.5 1.5 0 0 1 18 20h-3.5a1.5 1.5 0 0 1-1.5-1.5V15a1.5 1.5 0 0 1 1.5-1.5z';
-const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+export const PIN = 'M15 4.5l4.5 4.5-2.5 2.5-1.5-.5-3.5 3.5.5 2.5-1.5 1.5-3.5-3.5-3.5 3.5-1-1 3.5-3.5L3 11l1.5-1.5 2.5.5 3.5-3.5-.5-1.5z';
+export const PLUS = 'M12 5v14M5 12h14';
+const FRESH = 'M4 12a8 8 0 1 0 2.3-5.6L4 8.5M4 4v4.5h4.5';
+const cap = (t) => (t ? t.charAt(0).toUpperCase() + t.slice(1) : '');
 
-const page = $('threads');
-
-// The open threads come on the stream (crates/core/src/workers/thread.rs thread_listing); all of them, archived too, from api/threads.
 S.threadsArchived = 0;
 S.threadsAll = null;
-// The folder seimei last summoned in: where a shikigami made from a thread starts.
-let cwd = '';
+let threadDefaults = null;
+let recentCwds = [];
+let projectSuggestions = [];
+
+export function findThread(id) {
+  if (!id) return null;
+  return S.threads.find((t) => t.id === id) || S.threadsAll?.find((t) => t.id === id) || null;
+}
 
 export function setThreads(ev) {
   S.threads = ev.list || [];
   S.threadsArchived = ev.archived || 0;
-  threadRows(S.threads);
-  if (S.tab === 'threads') {
-    renderThreads();
-    refreshAll();
-  }
+  hooks.threadsChanged?.();
   hooks.chrome();
 }
 
 let fetched = 0;
-async function refreshAll(force = false) {
+export async function refreshAll(force = false) {
   if (!force && Date.now() - fetched < 2000) return;
   fetched = Date.now();
   const r = await getJSON('api/threads');
   if (!r) return;
-  S.threadsAll = r.threads;
-  cwd = r.cwd || cwd;
-  if (S.tab === 'threads') renderThreads();
+  S.threadsAll = r.threads || [];
+  if (r.defaults) threadDefaults = r.defaults;
+  if (Array.isArray(r.recent_cwds)) recentCwds = r.recent_cwds;
+  else if (r.cwd && !recentCwds.includes(r.cwd)) recentCwds = [r.cwd, ...recentCwds];
+  if (Array.isArray(r.projects)) projectSuggestions = r.projects;
+  hooks.drawer?.();
 }
 
 export function threadSeen(id, last) {
-  postJSON(`api/threads/${id}/seen`, { last });
+  if (!id || !last) return;
+  postJSON(`api/threads/${encodeURIComponent(id)}/seen`, { last });
 }
 
-// ---------- the list, and its archive ----------
-
-const arch = createArchiveView({
-  stateKey: 'tarchive',
-  backLabel: 'Back to side threads',
-  searchLabel: 'Search the archived threads',
-  container: page,
-  items: () => (S.threadsAll || []).filter((t) => t.archived).map(fromThread),
-  match: (x, q) => x.find.some((f) => f && f.toLowerCase().includes(q)),
-  renderBody: (hits, q) => [hits.length ? group(q ? 'Matches' : '', 'done', hits, q)
-    : el('div', 'empty', q ? 'No matches' : 'Nothing archived. Quiet ones move here after a day.')],
-  onOpen: () => refreshAll(true),
-  onChange: renderThreads,
-});
-export const threadsArchOpen = arch.isOpen;
-export const closeThreadsArch = arch.close;
-export const openThreadsArch = arch.open;
-
-export function showThreads() {
-  arch.sync();
-  renderThreads();
-  refreshAll(true);
-}
-hooks.threads = () => { if (S.tab === 'threads') refreshAll(true); };
-
-function renderThreads() {
-  const top = page.scrollTop;
-  if (arch.isOpen()) {
-    arch.render();
-    page.scrollTop = top;
-    return;
+function deriveProject(cwd, name) {
+  const c = (cwd || '').trim().replace(/\/+$/, '');
+  if (c && c !== '~' && !/^\/home\/[^/]+$/.test(c)) {
+    const base = c.split('/').pop();
+    if (base) return base;
   }
-  const open = S.threads.map(fromThread);
-  const work = open.filter((x) => x.state === 'work');
-  const idle = open.filter((x) => x.state !== 'work');
-  const parts = [];
-  if (work.length) parts.push(group('Working', 'work', work));
-  if (idle.length) parts.push(group('Idle', 'idle', idle));
-  if (S.threadsArchived) parts.push(arch.row(`${S.threadsArchived} thread${S.threadsArchived === 1 ? '' : 's'}`));
-  if (!parts.length) {
-    const empty = el('div', 'empty');
-    empty.append(el('b', null, 'No side threads yet'), el('span', null, 'Start one with the compose button, or open a reply\'s menu.'));
-    parts.push(empty);
-  }
-  page.replaceChildren(...parts);
-  page.scrollTop = top;
-  syncThreadsTimer();
+  return (name || '').trim();
 }
 
-let threadsTimeTimer = 0;
-function syncThreadsTimer() {
-  const on = !document.hidden && S.tab === 'threads' && !arch.isOpen();
-  if (on && !threadsTimeTimer) {
-    threadsTimeTimer = setInterval(() => {
-      if (document.hidden || S.tab !== 'threads' || arch.isOpen()) return syncThreadsTimer();
-      refreshRelativeTimes(page);
-    }, 30000);
-  } else if (!on && threadsTimeTimer) {
-    clearInterval(threadsTimeTimer);
-    threadsTimeTimer = 0;
-  }
+function harnessChoices() {
+  const keys = Object.keys(S.harnesses || {});
+  if (keys.length) return keys;
+  const def = threadDefaults?.harness || S.defaultHarness || S.session?.harness;
+  return def ? [def] : [];
 }
-document.addEventListener('visibilitychange', () => {
-  syncThreadsTimer();
-  if (!document.hidden && S.tab === 'threads' && !arch.isOpen()) refreshRelativeTimes(page);
-});
 
-// ---------- a thread's sheets ----------
+function harnessLabel(h) {
+  if (!h) return 'Default';
+  return h.startsWith('acp:') ? h.slice(4) : cap(h);
+}
 
-// Details: its model (tunable), context and start; then Make this a shikigami and Archive.
-export function threadDetails(r, changed) {
+// ---------- shared thread config form (create + edit) ----------
+
+function buildConfigFields(initial, { isEdit = false } = {}) {
+  const harnesses = harnessChoices();
+  const pick = {
+    harness: initial.harness || harnesses[0] || '',
+    model: initial.model || '',
+    effort: initial.effort || '',
+    mode: initial.mode || 'default',
+  };
+  let projectTouched = !!initial.projectEdited;
+
+  const project = el('input', 'sfield');
+  project.type = 'text';
+  project.value = initial.project || '';
+  project.placeholder = 'webapp';
+  project.setAttribute('aria-label', 'Project name');
+
+  const folder = el('input', 'sfield mono');
+  folder.type = 'text';
+  folder.value = initial.cwd ? home(initial.cwd) : '';
+  folder.placeholder = '~/src/webapp';
+  folder.spellcheck = false;
+  folder.setAttribute('aria-label', 'Folder');
+  const dlId = `cwd-list-${Math.random().toString(36).slice(2, 8)}`;
+  const datalist = el('datalist');
+  datalist.id = dlId;
+  for (const c of recentCwds) {
+    const opt = el('option');
+    opt.value = home(c);
+    datalist.append(opt);
+  }
+  folder.setAttribute('list', dlId);
+
+  const name = el('input', 'sfield');
+  name.type = 'text';
+  name.value = initial.name || '';
+  name.placeholder = 'Defaults to project';
+  name.setAttribute('aria-label', 'Display name');
+
+  const projChipButtons = [];
+  const syncChipSelection = () => {
+    const cur = project.value.trim().toLowerCase();
+    for (const { btn, pname } of projChipButtons) {
+      btn.classList.toggle('on', !!cur && cur === pname.toLowerCase());
+    }
+  };
+  project.addEventListener('input', () => {
+    projectTouched = !!project.value.trim();
+    syncChipSelection();
+  });
+
+  const syncDerivedProject = () => {
+    if (!projectTouched) {
+      project.value = deriveProject(folder.value, name.value);
+      syncChipSelection();
+    }
+  };
+  name.addEventListener('input', syncDerivedProject);
+  folder.addEventListener('input', syncDerivedProject);
+
+  const projChipParts = [];
+  if (!isEdit) {
+    const avail = projectSuggestions.filter((p) => !p.has_thread).slice(0, 6);
+    if (avail.length) {
+      const chips = el('div', 'proj-chips');
+      for (const p of avail) {
+        const b = el('button', 'proj-chip sl');
+        b.type = 'button';
+        const chk = svg(ICON.check, 14);
+        chk.classList.add('pchk');
+        b.append(chk, el('span', null, p.name));
+        b.addEventListener('click', () => {
+          projectTouched = true;
+          project.value = p.name;
+          name.value = p.name;
+          if (p.cwd) folder.value = home(p.cwd);
+          project.dispatchEvent(new Event('input'));
+        });
+        projChipButtons.push({ btn: b, pname: p.name });
+        chips.append(b);
+      }
+      syncChipSelection();
+      projChipParts.push(el('p', 'lab', 'Suggestions'), chips);
+    }
+  }
+
+  const dynModelBox = el('div', 'tdyn');
+  let syncOptionsSummary = () => {};
+  const rebuildModelEffort = () => {
+    const spec = { harness: pick.harness, model: pick.model };
+    const models = harnessModels(spec, 'thread');
+    const efforts = harnessEfforts(spec, 'thread');
+    if (models.length && !models.includes(pick.model)) pick.model = models[0];
+    if (!efforts.length) pick.effort = '';
+    else if (pick.effort && !efforts.includes(pick.effort)) pick.effort = efforts.includes('high') ? 'high' : efforts[0];
+    const kids = [];
+    if (models.length) {
+      kids.push(el('p', 'lab', 'Model'), sheetSeg(models, pick.model, (v) => { pick.model = v; syncOptionsSummary(); }, humanModel));
+    }
+    if (efforts.length) {
+      kids.push(el('p', 'lab', 'Effort'), sheetSeg(efforts, pick.effort || efforts[0], (v) => { pick.effort = v; syncOptionsSummary(); }, humanEffort));
+    }
+    dynModelBox.replaceChildren(...kids);
+    syncOptionsSummary();
+  };
+
+  const harnessNode = harnesses.length > 1
+    ? [el('p', 'lab', 'Harness'), sheetSeg(harnesses, pick.harness, (v) => { pick.harness = v; pick.model = ''; rebuildModelEffort(); }, harnessLabel)]
+    : [];
+  rebuildModelEffort();
+
+  const modes = el('div', 'radios');
+  const shown = ['plan', 'default', 'acceptEdits', 'bypassPermissions'];
+  if (pick.mode && !shown.includes(pick.mode)) shown.splice(3, 0, pick.mode);
+  for (const m of shown) {
+    const b = el('button', `radio sl${pick.mode === m ? ' on' : ''}`);
+    b.type = 'button';
+    const t = el('span', 'rt');
+    t.append(el('b', null, MODE_LABEL[m] || m), el('small', null, MODE_NOTE[m] || ''));
+    b.append(el('span', 'rdot'), t);
+    b.addEventListener('click', () => {
+      pick.mode = m;
+      modes.querySelectorAll('.radio').forEach((x) => x.classList.toggle('on', x === b));
+      syncOptionsSummary();
+    });
+    modes.append(b);
+  }
+
+  const instructions = el('textarea', 'sfield');
+  instructions.rows = 3;
+  instructions.value = initial.instructions || '';
+  instructions.placeholder = 'Optional standing instructions for this project thread';
+  instructions.setAttribute('aria-label', 'Instructions');
+
+  const optsWrap = el('div', 'topts-body');
+  optsWrap.append(...harnessNode, dynModelBox, el('p', 'lab', 'Permissions'), modes, el('p', 'lab', 'Instructions'), instructions);
+
+  const parts = [
+    ...projChipParts,
+    el('p', 'lab', 'Project'), project,
+    el('p', 'lab', 'Folder'), folder, datalist,
+  ];
+  if (isEdit) {
+    parts.push(el('p', 'lab', 'Display name'), name, optsWrap);
+  } else {
+    let open = false;
+    optsWrap.hidden = true;
+    const toggle = el('button', 'topts-toggle sl');
+    toggle.type = 'button';
+    const sum = el('span', 'topts-sum');
+    const chev = svg(ICON.chev, 18);
+    chev.classList.add('chev');
+    toggle.append(el('span', 'topts-lbl', 'Options'), sum, chev);
+    syncOptionsSummary = () => {
+      const bits = [pick.model ? humanModel(pick.model) : 'Default', pick.effort && humanEffort(pick.effort), MODE_LABEL[pick.mode] || pick.mode].filter(Boolean);
+      sum.textContent = bits.join(' - ');
+    };
+    syncOptionsSummary();
+    toggle.addEventListener('click', () => {
+      open = !open;
+      toggle.classList.toggle('open', open);
+      optsWrap.hidden = !open;
+    });
+    parts.push(toggle, optsWrap);
+  }
+
+  const hasIdent = () => !!(project.value.trim() || folder.value.trim() || name.value.trim());
+  return {
+    parts,
+    name,
+    project,
+    folder,
+    hasIdent,
+    getPayload: () => {
+      const cwd = folder.value.trim();
+      const rawName = name.value.trim();
+      const proj = project.value.trim() || deriveProject(cwd, rawName);
+      return {
+        name: rawName || proj,
+        cwd,
+        project: proj,
+        harness: pick.harness || undefined,
+        model: pick.model || undefined,
+        effort: pick.effort || null,
+        mode: pick.mode,
+        instructions: instructions.value.trim() || null,
+      };
+    },
+  };
+}
+
+// ---------- New Project Thread Setup Sheet ----------
+
+export async function openCreateThreadSheet() {
+  await refreshAll(true);
+  const def = threadDefaults || {};
+  const form = buildConfigFields({
+    name: '',
+    cwd: '',
+    project: '',
+    harness: def.harness || S.defaultHarness || S.session?.harness || '',
+    model: def.model || '',
+    effort: def.effort || 'high',
+    mode: def.mode || 'default',
+    instructions: '',
+    projectEdited: false,
+  }, { isEdit: false });
+  const { ok } = sheetForm({
+    view: 'tcreate',
+    title: 'New project',
+    parts: form.parts,
+    okLabel: 'Create',
+    disabled: !form.hasIdent(),
+    canSubmit: () => form.hasIdent(),
+    onOk: async ({ fail }) => {
+      const payload = form.getPayload();
+      if (!payload.name) return fail('Project or folder is required.');
+      const res = await postJSON('api/threads', payload);
+      if (!res.ok) return fail(res.error || "Couldn't create thread");
+      const created = res.thread;
+      if (created) {
+        S.threads = [created, ...S.threads.filter((t) => t.id !== created.id)];
+        if (S.threadsAll) S.threadsAll = [created, ...S.threadsAll.filter((t) => t.id !== created.id)];
+      }
+      closeSheet();
+      hooks.chrome();
+      if (created?.id) hooks.openThread?.(created.id, { focusComposer: true });
+    },
+  });
+  const syncOk = () => { ok.disabled = !form.hasIdent(); };
+  form.project.addEventListener('input', syncOk);
+  form.folder.addEventListener('input', syncOk);
+  form.name.addEventListener('input', syncOk);
+  form.project.focus();
+}
+
+// ---------- Thread Settings / Details Sheet ----------
+
+export function threadSettingsSheet(t) {
+  const r = findThread(t?.id) || t;
+  if (!r) return;
   const titles = el('div', 'dhead');
-  titles.append(el('h2', null, r.name), el('div', 'sub', 'Side thread'));
+  const subBits = [r.project && `Project: ${r.project}`, r.spawned_by === 'main' && 'Project lead'].filter(Boolean).join(' - ') || 'Project thread';
+  titles.append(el('h2', null, r.name), el('div', 'sub', subBits));
   const parts = [titles];
-  const tunableModel = !r.shikigami && harnessModels(r, 'thread').length > 0;
-  if (tunableModel) {
-    const tunes = el('div', 'tunes m3x-seg');
+
+  if (r.card) {
+    const w = el('div', 'dwait');
+    w.append(svg(LOCK, 16), el('span', null, `Needs you: ${r.card.replace(/^wants to /, '').split(':')[0]}`));
+    parts.push(w);
+  }
+  if (r.goal) {
+    const g = el('div', 'tmeta-banner');
+    g.append(el('b', null, 'Lead goal'), el('p', null, r.goal));
+    parts.push(g);
+  }
+
+  const tunes = el('div', 'tunes m3x-seg');
+  const tuneRow = (k, v) => {
     const b = el('button', 'tune-row sl');
     b.type = 'button';
-    b.append(el('span', 'tk', 'Model'), el('span', 'tv', humanModel(r.model)), svg(ICON.chev, 18));
-    b.addEventListener('click', () => modelSheet(r, changed));
+    b.append(el('span', 'tk', k), el('span', 'tv', v || 'Default'), svg(ICON.chev, 18));
+    b.addEventListener('click', () => editThreadSheet(r));
     tunes.append(b);
-    parts.push(tunes);
-  }
+  };
+  tuneRow('Model', [humanModel(r.model), r.effort && humanEffort(r.effort)].filter(Boolean).join(', '));
+  tuneRow('Permissions', MODE_LABEL[r.mode] || r.mode || 'Ask first');
+  tuneRow('Folder & Settings', r.cwd ? home(r.cwd) : 'Default');
+  parts.push(tunes);
+
   const facts = el('dl', 'kv');
-  const fact = (k, v) => v && facts.append(el('dt', null, k), el('dd', null, v));
-  if (!tunableModel) fact('Model', humanModel(r.model));
+  const fact = (k, v, cls) => v && facts.append(el('dt', null, k), el('dd', cls, v));
+  fact('Harness', harnessLabel(r.harness));
+  if (r.worker_budget) fact('Worker budget', `${r.worker_budget} concurrent`);
   fact('Context', r.context != null && `${r.context}% used`);
-  fact('Started', cap(at(r.created).replace(/^at /, 'today at ')));
+  if (r.created) fact('Created', cap(at(r.created).replace(/^at /, 'today at ')));
+  getJSON(`api/threads/${encodeURIComponent(r.id)}/metrics`).then((m) => {
+    if (m?.metrics && facts.isConnected) for (const [k, v] of workerMetrics(m.metrics)) fact(k, v);
+  });
   parts.push(facts);
+
   const actions = el('div', 'dactions');
-  if (!r.shikigami) {
-    const make = el('button', 'dbtn sl');
-    make.type = 'button';
-    make.append(svg(AGENTS, 18), el('span', null, 'Make this a shikigami'));
-    make.addEventListener('click', () => shikigamiSheet(r, changed));
-    actions.append(make);
-  }
-  const arch = el('button', 'dbtn tonal sl');
-  arch.type = 'button';
-  arch.append(svg(ARCH, 18), el('span', null, r.archived ? 'Unarchive' : 'Archive'));
-  arch.addEventListener('click', () => { closeSheet(); setArchived(fromThread(r), !r.archived); });
-  actions.append(arch);
+  const busy = !!(r.busy || r.state === 'running' || r.state === 'starting');
+
+  const pinBtn = el('button', 'dbtn tonal sl');
+  pinBtn.type = 'button';
+  pinBtn.append(svg(PIN, 18), el('span', null, r.pinned ? 'Unpin thread' : 'Pin thread'));
+  pinBtn.addEventListener('click', async () => {
+    pinBtn.disabled = true;
+    const res = await patchThread(r.id, { pinned: !r.pinned });
+    pinBtn.disabled = false;
+    if (res) threadSettingsSheet(res);
+  });
+  actions.append(pinBtn);
+
+  const freshBtn = el('button', 'dbtn tonal sl');
+  freshBtn.type = 'button';
+  freshBtn.disabled = busy;
+  freshBtn.append(svg(FRESH, 18), el('span', null, 'Start fresh session (/new)'));
+  freshBtn.addEventListener('click', async () => {
+    freshBtn.disabled = true;
+    const res = await postJSON(`api/threads/${encodeURIComponent(r.id)}/new`, {});
+    freshBtn.disabled = false;
+    if (!res.ok) return snack(res.error || "Couldn't reset session");
+    closeSheet();
+    snack(res.text || 'Started a fresh session.');
+  });
+  actions.append(freshBtn);
+
+  const compactBtn = el('button', 'dbtn tonal sl');
+  compactBtn.type = 'button';
+  compactBtn.disabled = busy;
+  compactBtn.append(svg('M4 12h16M8 8l-4 4 4 4M16 8l4 4-4 4', 18), el('span', null, 'Compact context'));
+  compactBtn.addEventListener('click', async () => {
+    compactBtn.disabled = true;
+    const res = await postJSON(`api/threads/${encodeURIComponent(r.id)}/compact`, {});
+    compactBtn.disabled = false;
+    if (!res.ok) return snack(res.error || "Couldn't compact");
+    closeSheet();
+    snack(res.text || 'Compacting context now.');
+  });
+  actions.append(compactBtn);
+
+  const archBtn = el('button', 'dbtn tonal sl');
+  archBtn.type = 'button';
+  archBtn.append(svg(ARCH, 18), el('span', null, r.archived ? 'Unarchive' : 'Archive'));
+  archBtn.addEventListener('click', async () => {
+    closeSheet();
+    await toggleThreadArchived(r, !r.archived);
+  });
+  actions.append(archBtn);
+
+  const delBtn = el('button', 'dbtn stop sl');
+  delBtn.type = 'button';
+  delBtn.append(svg('M4 7h16M10 11v6M14 11v6M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13M9 7V4h6v3', 18), el('span', null, 'Delete thread'));
+  delBtn.addEventListener('click', () => confirmDeleteThread(r));
+  actions.append(delBtn);
+
   parts.push(actions);
   sheet.body.replaceChildren(...parts);
   showSheet('details');
 }
 
-function modelSheet(r, changed) {
-  const models = harnessModels(r, 'thread');
-  let model = r.model || models[0] || 'opus';
-  sheetForm({
-    view: 'change',
-    title: `Change ${r.name}`,
-    parts: [el('p', 'lab', 'Model'), sheetSeg(models, model, (v) => { model = v; }, humanModel),
-      el('p', 'hint', 'From its next message. A new model rebuilds the cache once.')],
-    onCancel: () => threadDetails(r, changed),
-    onOk: async ({ fail }) => {
-      if (model === r.model) return threadDetails(r, changed);
-      const res = await postJSON(`api/threads/${r.id}/tune`, { model });
-      if (!res.ok) return fail(res.error || "Couldn't change it");
-      const next = { ...r, ...res };
-      changed(next);
-      threadDetails(next, changed);
-    },
-  });
-}
-
-// Send to seimei: the thread writes a short summary, the user edits it, and it goes into the chat as their message.
-export async function sendSheet(r) {
-  const box = el('textarea', 'sfield');
-  box.placeholder = 'Writing a summary…';
-  box.disabled = true;
-  box.setAttribute('aria-label', `What goes to ${brand()}`);
-  const { ok, fail } = sheetForm({
-    view: 'tsend',
-    title: `Send to ${brand()}`,
-    parts: [box],
-    okLabel: 'Send',
-    disabled: true,
-    canSubmit: () => !!box.value.trim(),
-    onOk: async ({ fail }) => {
-      const text = box.value.trim();
-      if (!text) return;
-      const res = await postJSON(`api/threads/${r.id}/post`, { text });
-      if (!res.ok) return fail(res.error);
-      closeSheet();
-      snack(`Sent to ${brand()}`, { label: 'Show', run: () => hooks.home?.() });
-    },
-  });
-  box.addEventListener('input', () => { ok.disabled = !box.value.trim(); });
-  const res = await postJSON(`api/threads/${r.id}/summary`, {});
-  if (sheet.view !== 'tsend' || !box.isConnected) return;
-  box.disabled = false;
-  box.placeholder = `What ${brand()} should know`;
-  if (res.ok) box.value = res.text || '';
-  else fail(`Couldn't generate summary (${res.error}). Enter one below.`);
-  ok.disabled = !box.value.trim();
-  box.focus();
-}
-
-// Make this a shikigami: a summon with the thread's text as context; the thread is read-only after.
-async function shikigamiSheet(r, changed) {
-  if (!cwd) await refreshAll(true);
-  const models = harnessModels(r);
-  const efforts = harnessEfforts(r);
-  const pick = { model: r.model || models[0] || 'opus', effort: 'high' };
-  const field = (tag, cls, value, label) => {
-    const f = el(tag, cls);
-    if (tag === 'input') f.type = 'text';
-    else f.rows = 3;
-    f.value = value;
-    f.setAttribute('aria-label', label);
-    return f;
-  };
-  const name = field('input', 'sfield', r.name, 'Name');
-  const folder = field('input', 'sfield mono', home(cwd) || '~', 'Folder');
-  folder.spellcheck = false;
-  const task = field('textarea', 'sfield', '', 'Task');
-  task.placeholder = 'What it should do';
-  const parts = [el('p', 'lab', 'Name'), name, el('p', 'lab', 'Folder'), folder];
-  if (models.length) parts.push(el('p', 'lab', 'Model'), sheetSeg(models, pick.model, (v) => { pick.model = v; }, humanModel));
-  if (efforts.length) parts.push(el('p', 'lab', 'Effort'), sheetSeg(efforts, pick.effort, (v) => { pick.effort = v; }, humanEffort));
-  parts.push(el('p', 'lab', 'Task'), task);
+function editThreadSheet(r) {
+  const form = buildConfigFields({
+    name: r.name,
+    cwd: r.cwd,
+    project: r.project,
+    harness: r.harness,
+    model: r.model,
+    effort: r.effort || '',
+    mode: r.mode || 'default',
+    instructions: r.instructions || '',
+    projectEdited: true,
+  }, { isEdit: true });
   const { ok } = sheetForm({
-    view: 'tshiki',
-    title: 'Make this a shikigami',
-    parts,
-    okLabel: 'Summon',
-    disabled: true,
-    canSubmit: () => !!task.value.trim(),
-    onCancel: () => threadDetails(r, changed),
+    view: 'tedit',
+    title: `Edit ${r.name}`,
+    parts: form.parts,
+    okLabel: 'Save',
+    canSubmit: () => form.hasIdent(),
+    onCancel: () => threadSettingsSheet(r),
     onOk: async ({ fail }) => {
-      const body = { name: name.value.trim(), cwd: folder.value.trim(), model: pick.model, task: task.value.trim() };
-      if (efforts.length) body.effort = pick.effort;
-      const res = await postJSON(`api/threads/${r.id}/shikigami`, body);
-      if (!res.ok) return fail(res.error);
-      closeSheet();
-      changed(res.thread);
-      snack(`Summoned ${res.name}`, { label: 'Open', run: () => openWorker(res.worker) });
+      const payload = form.getPayload();
+      if (!payload.name) return fail('Project or folder is required.');
+      const res = await patchJSON(`api/threads/${encodeURIComponent(r.id)}`, payload);
+      if (!res.ok) return fail(res.error || "Couldn't save changes");
+      applyThreadRow(res.thread);
+      threadSettingsSheet(res.thread || r);
     },
   });
-  task.addEventListener('input', () => { ok.disabled = !task.value.trim(); });
+  const syncOk = () => { ok.disabled = !form.hasIdent(); };
+  form.project.addEventListener('input', syncOk);
+  form.folder.addEventListener('input', syncOk);
+  form.name.addEventListener('input', syncOk);
+}
+
+export async function patchThread(id, patch) {
+  const res = await patchJSON(`api/threads/${encodeURIComponent(id)}`, patch);
+  if (!res.ok) {
+    snack(res.error || "Couldn't update thread");
+    return null;
+  }
+  applyThreadRow(res.thread);
+  return res.thread;
+}
+
+function applyThreadRow(row) {
+  if (!row?.id) return;
+  const prev = findThread(row.id);
+  if (prev && !!prev.archived !== !!row.archived) {
+    S.threadsArchived = Math.max(0, (S.threadsArchived || 0) + (row.archived ? 1 : -1));
+  }
+  if (row.archived) {
+    S.threads = S.threads.filter((t) => t.id !== row.id);
+  } else {
+    const exists = S.threads.some((t) => t.id === row.id);
+    S.threads = exists ? S.threads.map((t) => (t.id === row.id ? { ...t, ...row } : t)) : [row, ...S.threads];
+  }
+  if (S.threadsAll) {
+    const exists = S.threadsAll.some((t) => t.id === row.id);
+    S.threadsAll = exists ? S.threadsAll.map((t) => (t.id === row.id ? { ...t, ...row } : t)) : [row, ...S.threadsAll];
+  }
+  hooks.threadsChanged?.();
+  hooks.chrome();
+}
+
+export async function toggleThreadArchived(r, archived, undo = true) {
+  const updated = await patchThread(r.id, { archived });
+  if (!updated) return;
+  if (archived) keep.drop(`thread-${r.id}`);
+  if (archived && S.activeThread === r.id) hooks.openThread?.(null);
+  if (undo) {
+    snack(`${archived ? 'Archived' : 'Unarchived'} ${r.name}`, {
+      label: 'Undo',
+      run: () => toggleThreadArchived(updated, !archived, false),
+    });
+  }
+}
+
+export async function confirmDeleteThread(r) {
+  const confirmed = await ask({
+    headline: `Delete ${r.name}?`,
+    body: 'Removes this thread, its history, and its notes permanently. Any running shikigami or watches move back to Main.',
+    confirm: 'Delete',
+    danger: true,
+  });
+  if (!confirmed) return;
+  const res = await deleteJSON(`api/threads/${encodeURIComponent(r.id)}`);
+  if (!res.ok) return snack(res.error || "Couldn't delete thread");
+  keep.drop(`thread-${r.id}`);
+  if (r.archived) S.threadsArchived = Math.max(0, (S.threadsArchived || 0) - 1);
+  S.threads = S.threads.filter((t) => t.id !== r.id);
+  if (S.threadsAll) S.threadsAll = S.threadsAll.filter((t) => t.id !== r.id);
+  closeSheet();
+  if (S.activeThread === r.id) hooks.openThread?.(null);
+  hooks.threadsChanged?.();
+  hooks.chrome();
+  snack(`Deleted ${r.name}`);
+}
+
+export function threadRowMenu(t) {
+  const opt = (icon, label, run) => {
+    const b = el('button', 'mopt sl');
+    b.type = 'button';
+    b.append(svg(icon, 22), el('span', null, label));
+    b.addEventListener('click', () => { closeSheet(); run(); });
+    return b;
+  };
+  sheet.body.replaceChildren(
+    el('div', 'mwho', t.name),
+    opt(PIN, t.pinned ? 'Unpin' : 'Pin to top', () => patchThread(t.id, { pinned: !t.pinned })),
+    opt('M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4z', 'Thread settings', () => threadSettingsSheet(t)),
+    opt(ARCH, t.archived ? 'Unarchive' : 'Archive', () => toggleThreadArchived(t, !t.archived)),
+    opt('M4 7h16M10 11v6M14 11v6M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13M9 7V4h6v3', 'Delete', () => confirmDeleteThread(t)),
+  );
+  showSheet('rowmenu');
 }
