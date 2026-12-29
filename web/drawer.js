@@ -125,36 +125,35 @@ const watchNodes = new Map();
 
 function ensureUI() {
   if (ui) return ui;
-  const brandRow = el('div', 'dbrand-row');
-  const brandPill = el('div', 'dbrand-pill');
   const seimei = item(glyph(), brand(), { run: () => nav.thread(null) });
   const seimeiLbl = seimei.querySelector('.lbl');
-  const toggleTree = el('button', 'dbrand-toggle sl');
-  toggleTree.type = 'button';
-  toggleTree.setAttribute('aria-label', 'Collapse projects');
-  toggleTree.title = 'Collapse projects';
-  toggleTree.append(svg(ICON.chev, 18));
-  toggleTree.addEventListener('click', () => {
+
+  const projHeadRow = el('div', 'dproj-hd-row');
+  const projHead = el('button', 'dhd dproj-hd sl');
+  projHead.type = 'button';
+  const projChev = svg(ICON.chev, 16);
+  projChev.classList.add('chev');
+  projHead.append(el('span', null, 'Projects'), projChev);
+  projHead.addEventListener('click', () => {
     threadsCollapsed = !threadsCollapsed;
     renderDrawer();
   });
-  brandPill.append(seimei, toggleTree);
-  const addThread = el('button', 'dbrand-add sl');
+  const addThread = el('button', 'dproj-add sl');
   addThread.type = 'button';
   addThread.setAttribute('aria-label', 'New project');
   addThread.title = 'New project';
-  addThread.append(svg(PLUS, 20));
+  addThread.append(svg(PLUS, 18));
   addThread.addEventListener('click', () => pick(() => nav.newThread()));
-  brandRow.append(brandPill, addThread);
+  projHeadRow.append(projHead, addThread);
 
   const threadTree = el('div', 'dthreads-tree');
 
   const darch = el('button', 'ditem sl darch-toggle');
   darch.type = 'button';
-  const darchChev = svg(ICON.chev, 15);
-  darchChev.classList.add('chev');
   const darchLbl = el('span', 'lbl', 'Archived');
-  darch.append(darchChev, darchLbl);
+  const darchChev = svg(ICON.chev, 18);
+  darchChev.classList.add('chev');
+  darch.append(darchLbl, darchChev);
   darch.addEventListener('click', () => {
     archOpenInline = !archOpenInline;
     darch.classList.toggle('open', archOpenInline);
@@ -176,7 +175,7 @@ function ensureUI() {
   const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
   foot.replaceChildren(usage, settings);
 
-  ui = { brandRow, brandPill, seimei, seimeiLbl, toggleTree, threadTree, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
+  ui = { seimei, seimeiLbl, projHeadRow, projHead, projChev, threadTree, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
   return ui;
 }
 
@@ -197,29 +196,25 @@ export function renderDrawer() {
 
   const chatOn = tab === 'chat' && !S.activeThread && !hasOpen;
   setOn(d.seimei, chatOn);
-  d.brandPill.classList.toggle('on', chatOn);
-  d.brandPill.classList.toggle('has-tree', hasTree);
-  d.toggleTree.hidden = !hasTree;
-  d.toggleTree.classList.toggle('open', !collapsed);
-  d.toggleTree.setAttribute('aria-expanded', String(!collapsed));
-  d.toggleTree.title = collapsed ? 'Expand projects' : 'Collapse projects';
-  d.toggleTree.setAttribute('aria-label', d.toggleTree.title);
-
   const mainCards = hooks.mainPendingCards?.() || 0;
-  let mainBadge = mainCards > 0 ? mainCards : (S.unread || 0);
-  let mainAttn = mainCards > 0;
+  setBadge(d.seimei, chatOn ? 0 : (mainCards > 0 ? mainCards : (S.unread || 0)), mainCards > 0);
+  parts.push(d.seimei);
+
+  // Collapsible Projects section header (matches Agents/Watches) with trailing "+".
+  d.projChev.hidden = !hasTree;
+  d.projHead.disabled = !hasTree;
+  d.projHead.classList.toggle('open', hasTree && !collapsed);
+  d.projHead.setAttribute('aria-expanded', String(!collapsed));
+  let hiddenBadge = 0;
+  let hiddenAttn = false;
   if (collapsed) {
-    const hiddenCards = openThreads.reduce((acc, t) => acc + (t.pending_cards || 0), 0);
-    const hiddenUnread = openThreads.reduce((acc, t) => acc + (S.activeThread === t.id ? 0 : (t.unread || 0)), 0);
-    if (hiddenCards > 0) {
-      mainBadge += hiddenCards;
-      mainAttn = true;
-    } else if (hiddenUnread > 0) {
-      mainBadge += hiddenUnread;
-    }
+    const hc = openThreads.reduce((acc, t) => acc + (t.pending_cards || 0), 0);
+    const hu = openThreads.reduce((acc, t) => acc + (S.activeThread === t.id ? 0 : (t.unread || 0)), 0);
+    if (hc > 0) { hiddenBadge = hc; hiddenAttn = true; }
+    else if (hu > 0) { hiddenBadge = hu; }
   }
-  setBadge(d.seimei, (chatOn && !collapsed) ? 0 : mainBadge, mainAttn);
-  parts.push(d.brandRow);
+  setBadge(d.projHead, hiddenBadge, hiddenAttn);
+  parts.push(d.projHeadRow);
 
   // Collapsible M3 Navigation Rail tree directly under the brand pill.
   const treeParts = [];

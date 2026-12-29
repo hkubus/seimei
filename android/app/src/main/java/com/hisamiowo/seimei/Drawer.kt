@@ -185,59 +185,61 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
             val hasTree = openThreads.isNotEmpty() || vm.threadsArchived > 0
             val collapsed = hasTree && vm.drawerThreadsCollapsed
             val chatOn = tab == "chat" && vm.activeThreadId == null
+            val n = vm.unread
+            Item(
+                vm.brand,
+                { Box(Modifier.size(24.dp).clip(CircleShape).background(cs.primaryContainer), contentAlignment = Alignment.Center) { Glyph(16.dp) } },
+                on = chatOn,
+                trail = if (n > 0 && !chatOn) ({
+                    Box(Modifier.clip(CircleShape).background(cs.primary).padding(horizontal = 7.dp, vertical = 2.dp)) {
+                        Text(if (n > 99) "99+" else "$n", style = numStyle, fontWeight = FontWeight.Bold, color = cs.onPrimary)
+                    }
+                }) else null,
+            ) {
+                vm.selectThread(null)
+            }
             val hiddenCards = if (collapsed) openThreads.sumOf { maxOf(0, it.optInt("pending_cards")) } else 0
             val hiddenUnread = if (collapsed) openThreads.filter { it.str("id") != vm.activeThreadId }.sumOf { maxOf(0, it.optInt("unread")) } else 0
-            val n = vm.unread + if (hiddenCards > 0) hiddenCards else hiddenUnread
-            val chevTint = if (chatOn) cs.onPrimaryContainer else x.text3
+            val hiddenBadge = if (hiddenCards > 0) hiddenCards else hiddenUnread
             Row(
-                Modifier.fillMaxWidth().padding(end = 8.dp),
+                Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, top = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Box(Modifier.weight(1f)) {
-                    Item(
-                        vm.brand,
-                        { Box(Modifier.size(24.dp).clip(CircleShape).background(cs.primaryContainer), contentAlignment = Alignment.Center) { Glyph(16.dp) } },
-                        on = chatOn,
-                        trail = if (n > 0 && (!chatOn || collapsed)) ({
-                            Box(
-                                Modifier.padding(end = if (hasTree) 36.dp else 0.dp)
-                                    .clip(CircleShape)
-                                    .background(if (hiddenCards > 0) tk.warn else cs.primary)
-                                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                            ) {
-                                Text(
-                                    if (n > 99) "99+" else "$n",
-                                    style = numStyle,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (hiddenCards > 0) tk.onWarn else cs.onPrimary,
-                                )
-                            }
-                        }) else null,
-                    ) {
-                        vm.selectThread(null)
-                    }
+                Row(
+                    Modifier.weight(1f).heightIn(min = 40.dp).clip(CircleShape)
+                        .clickable(enabled = hasTree) { vm.drawerThreadsCollapsed = !vm.drawerThreadsCollapsed }
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text("Projects", style = MaterialTheme.typography.labelMedium, color = x.text3)
                     if (hasTree) {
-                        IconButton(
-                            { vm.drawerThreadsCollapsed = !vm.drawerThreadsCollapsed },
-                            Modifier.align(Alignment.CenterEnd).padding(end = 16.dp).size(40.dp),
+                        Icon(if (collapsed) Icons.chev else Icons.expand, null, Modifier.size(16.dp), tint = x.text3)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (hiddenBadge > 0) {
+                        Box(
+                            Modifier.clip(CircleShape)
+                                .background(if (hiddenCards > 0) tk.warn else cs.primary)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
                         ) {
-                            Icon(
-                                if (collapsed) Icons.chev else Icons.expand,
-                                if (collapsed) "Expand projects" else "Collapse projects",
-                                Modifier.size(18.dp),
-                                tint = chevTint,
+                            Text(
+                                if (hiddenBadge > 99) "99+" else "$hiddenBadge",
+                                style = numStyle,
+                                fontWeight = FontWeight.Bold,
+                                color = if (hiddenCards > 0) tk.onWarn else cs.onPrimary,
                             )
                         }
                     }
                 }
-                IconButton({ pick { vm.showCreateThread = true } }, Modifier.size(44.dp)) {
-                    Icon(Icons.plus, "New project", Modifier.size(20.dp), tint = x.text3)
+                IconButton({ pick { vm.showCreateThread = true } }, Modifier.size(40.dp)) {
+                    Icon(Icons.plus, "New project", Modifier.size(18.dp), tint = x.text3)
                 }
             }
             if (hasTree && !collapsed) {
                 Column(
-                    Modifier.fillMaxWidth().padding(start = 48.dp, end = 12.dp, top = 2.dp, bottom = 4.dp),
+                    Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     for (t in openThreads) {
@@ -262,7 +264,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                                 .clip(CircleShape)
                                 .background(rowBg)
                                 .clickable { pick { vm.selectThread(tid) } }
-                                .padding(horizontal = 14.dp),
+                                .padding(horizontal = 16.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
@@ -291,17 +293,17 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                     }
                     if (vm.threadsArchived > 0) {
                         Row(
-                            Modifier.fillMaxWidth().heightIn(min = 40.dp).clip(CircleShape)
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(CircleShape)
                                 .clickable {
                                     vm.drawerArchivedThreadsOpen = !vm.drawerArchivedThreadsOpen
                                     if (vm.drawerArchivedThreadsOpen) vm.loadThreads()
                                 }
-                                .padding(horizontal = 14.dp),
+                                .padding(horizontal = 16.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Icon(if (vm.drawerArchivedThreadsOpen) Icons.expand else Icons.chev, null, Modifier.size(15.dp), tint = x.text3)
-                            Text("Archived (${vm.threadsArchived})", style = MaterialTheme.typography.labelMedium, color = x.text3, maxLines = 1)
+                            Text("Archived (${vm.threadsArchived})", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = x.text3, maxLines = 1)
+                            Icon(if (vm.drawerArchivedThreadsOpen) Icons.expand else Icons.chev, null, Modifier.size(18.dp), tint = x.text3)
                         }
                         if (vm.drawerArchivedThreadsOpen) {
                             val archived = (vm.allThreads ?: emptyList()).filter { it.optBoolean("archived") }
@@ -310,17 +312,17 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                                 val tid = t.str("id")
                                 val active = tab == "chat" && vm.activeThreadId == tid
                                 Row(
-                                    Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                                    Modifier.fillMaxWidth().heightIn(min = 48.dp)
                                         .clip(CircleShape)
                                         .background(if (active) cs.primaryContainer else cs.surfaceContainer)
                                         .clickable { pick { vm.selectThread(tid) } }
-                                        .padding(start = 28.dp, end = 14.dp),
+                                        .padding(start = 28.dp, end = 16.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
                                         t.str("name"),
                                         Modifier.weight(1f),
-                                        style = MaterialTheme.typography.labelMedium,
+                                        style = MaterialTheme.typography.labelLarge,
                                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                                         color = if (active) cs.onPrimaryContainer else x.text3,
                                         maxLines = 1,

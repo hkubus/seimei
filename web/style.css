@@ -2137,33 +2137,25 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
 
 /* ---------- project threads (drawer, tasks filter, agents groups, settings) ---------- */
 
-.dbrand-row { display: flex; align-items: center; gap: 4px; }
-.dbrand-pill { position: relative; flex: 1; min-width: 0; }
-.dbrand-pill.has-tree > .ditem { padding-right: 48px; }
-.dbrand-pill > .ditem.on { font-weight: var(--w-emph); }
-.dbrand-toggle {
-  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
-  width: 40px; height: 40px; border: 0; border-radius: 50%;
+.dproj-hd-row { display: flex; align-items: center; gap: 4px; margin-top: 4px; }
+.dproj-hd { flex: 1; min-width: 0; min-height: 40px; }
+.dproj-hd:disabled { cursor: default; }
+.dproj-hd .chev { flex: none; transition: transform var(--spring-fast-ms) var(--spring-fast); }
+.dproj-hd.open .chev { transform: rotate(90deg); }
+.dproj-hd .nbadge { position: static; flex: none; margin-left: auto; }
+.dproj-add {
+  flex: none; width: 40px; height: 40px; border: 0; border-radius: 50%;
   background: none; color: var(--text-3); display: grid; place-items: center;
   transition: background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
 }
-.dbrand-toggle:hover { color: var(--text); }
-.dbrand-pill.on .dbrand-toggle { color: var(--on-primary-container); }
-.dbrand-toggle svg { transition: transform var(--spring-fast-ms) var(--spring-fast); }
-.dbrand-toggle.open svg { transform: rotate(90deg); }
-.dbrand-add {
-  flex: none; width: 44px; height: 44px; border: 0; border-radius: 50%;
-  background: none; color: var(--text-3); display: grid; place-items: center;
-  transition: background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
-}
-.dbrand-add:hover { color: var(--text); }
+.dproj-add:hover { color: var(--text); }
 
 .dthreads-tree {
   display: flex; flex-direction: column; gap: 2px;
-  margin: 2px 0 4px; padding-left: 36px;
+  margin-bottom: 4px;
 }
 .ditem.dthread {
-  min-height: var(--target); padding: 0 14px; gap: 10px;
+  min-height: var(--target); padding: 0 16px; gap: 10px;
   border-radius: var(--shape-full); background: none; color: var(--text-2);
   font: var(--type-label-l);
   transition: background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
@@ -2178,14 +2170,14 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
 .ditem.dthread.on .tdot { background: var(--on-primary-container); }
 
 .ditem.darch-toggle {
-  min-height: 40px; padding: 0 14px; gap: 6px;
-  font: var(--type-label-m); color: var(--text-3);
+  min-height: var(--target); padding: 0 16px; gap: 10px;
+  border-radius: var(--shape-full); font: var(--type-label-l); color: var(--text-3);
 }
 .ditem.darch-toggle .chev { flex: none; transition: transform var(--spring-fast-ms) var(--spring-fast); }
 .ditem.darch-toggle.open .chev { transform: rotate(90deg); }
 .ditem.dthread-arch {
-  min-height: 44px; padding: 0 14px 0 28px; border-radius: var(--shape-full);
-  background: none; font: var(--type-label-m); color: var(--text-3);
+  min-height: var(--target); padding: 0 16px 0 28px; border-radius: var(--shape-full);
+  background: none; font: var(--type-label-l); color: var(--text-3);
   transition: background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
 }
 .ditem.dthread-arch.on { background: var(--primary-container); color: var(--on-primary-container); font-weight: var(--w-emph); }

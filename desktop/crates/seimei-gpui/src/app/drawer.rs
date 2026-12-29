@@ -246,7 +246,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         &drawer_handle,
     );
 
-    // M3 Navigation Rail tree: parent brand destination pill with trailing "+" and collapse chevron, and indented child project pills.
+    // Pure full-width M3 top-level brand destination pill, followed directly by the collapsible Projects section.
     let mut open_threads: Vec<&seimei_client::models::ThreadInfo> =
         app.state.threads.iter().filter(|x| !x.archived).collect();
     open_threads.sort_by(|a, b| {
@@ -261,26 +261,9 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
 
     let chat_on = tab == Tab::Chat && app.state.active_thread.is_none() && !has_open_page;
     let main_cards = main_pending_cards_count(&app.state);
-    let mut main_badge = if main_cards > 0 { main_cards } else { seimei_news_count(&app.state) };
-    let mut main_attn = main_cards > 0;
-    if collapsed {
-        let hidden_cards: u32 = open_threads.iter().map(|th| th.pending_cards).sum();
-        let hidden_unread: u32 = open_threads
-            .iter()
-            .filter(|th| app.state.active_thread.as_deref() != Some(th.id.as_str()))
-            .map(|th| th.unread)
-            .sum();
-        if hidden_cards > 0 {
-            main_badge = main_badge.saturating_add(hidden_cards);
-            main_attn = true;
-        } else if hidden_unread > 0 {
-            main_badge = main_badge.saturating_add(hidden_unread);
-        }
-    }
-
+    let main_badge = if main_cards > 0 { main_cards } else { seimei_news_count(&app.state) };
     let mut seimei_btn = drawer_item("nav-chat", chat_on, t)
         .font_weight(if chat_on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-        .pr(px(if has_tree { 48.0 } else { 16.0 }))
         .child(icon(Icon::Mark, 22.0, if chat_on { t.on_primary_container } else { t.text_2 }))
         .child(div().flex_1().truncate().child(app.state.brand.clone()))
         .on_click(cx.listener(|app, _, _, cx| {
@@ -291,63 +274,83 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                 app.select_thread(None, false, None, cx);
             }
         }));
-    if main_badge > 0 && (!chat_on || collapsed) {
-        seimei_btn = seimei_btn.child(count_badge(main_badge, main_attn, t));
+    if main_badge > 0 && !chat_on {
+        seimei_btn = seimei_btn.child(count_badge(main_badge, main_cards > 0, t));
     }
+    list = list.child(seimei_btn);
 
-    let mut brand_pill = div().relative().flex_1().min_w_0().child(seimei_btn);
+    // Collapsible Projects section header (matches Agents/Watches section_head style) with trailing "+" action.
+    let (hidden_badge, hidden_attn) = if collapsed {
+        let hc: u32 = open_threads.iter().map(|th| th.pending_cards).sum();
+        let hu: u32 = open_threads
+            .iter()
+            .filter(|th| app.state.active_thread.as_deref() != Some(th.id.as_str()))
+            .map(|th| th.unread)
+            .sum();
+        if hc > 0 { (hc, true) } else { (hu, false) }
+    } else {
+        (0, false)
+    };
+    let hd_hover = state_layer_hover(t.text, gpui::transparent_black());
+    let hd_press = state_layer_press(t.text, gpui::transparent_black());
+    let mut proj_hd = M3Type::LABEL_MD
+        .apply(
+            div()
+                .id("nav-threads-toggle")
+                .flex_1()
+                .min_w_0()
+                .min_h(px(40.0))
+                .px(px(16.0))
+                .rounded_full()
+                .text_color(t.text_3)
+                .flex()
+                .items_center()
+                .gap(px(4.0)),
+        )
+        .child("Projects");
     if has_tree {
-        let chev_fg = if chat_on { t.on_primary_container } else { t.text_3 };
-        let chev_sl = if chat_on { t.on_primary_container } else { t.text };
-        let chev_hover = state_layer_hover(chev_sl, gpui::transparent_black());
-        let chev_press = state_layer_press(chev_sl, gpui::transparent_black());
-        let toggle_tip = if collapsed { "Expand projects" } else { "Collapse projects" };
-        let toggle_btn = div()
-            .id("nav-threads-toggle")
-            .size(px(40.0))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
+        proj_hd = proj_hd
             .cursor_pointer()
             .focus_visible(|s| focus_ring_style(s, t))
-            .hover(move |s| s.bg(chev_hover))
-            .active(move |s| s.bg(chev_press))
-            .tooltip(tooltip_view(toggle_tip, t))
-            .child(icon(if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, 18.0, chev_fg))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .hover(move |s| s.bg(hd_hover))
+            .active(move |s| s.bg(hd_press))
+            .child(icon(
+                if collapsed { Icon::ChevronRight } else { Icon::ChevronDown },
+                16.0,
+                t.text_3.with_alpha(0.75),
+            ))
             .on_click(cx.listener(|app, _, _, cx| {
                 app.state.drawer_threads_collapsed = !app.state.drawer_threads_collapsed;
                 cx.notify();
             }));
-        brand_pill = brand_pill
-            .child(div().absolute().right(px(4.0)).top_0().bottom_0().flex().items_center().child(toggle_btn));
     }
+    if hidden_badge > 0 {
+        proj_hd = proj_hd.child(div().flex_1()).child(count_badge(hidden_badge, hidden_attn, t));
+    }
+    let proj_hd = if reduced { proj_hd } else { proj_hd.transitions(|tr| tr.bg(effects_fast())) };
 
-    let add_hover = state_layer_hover(t.text, gpui::transparent_black());
-    let add_press = state_layer_press(t.text, gpui::transparent_black());
     let add_btn = div()
         .id("nav-new-thread")
         .flex_none()
-        .size(px(44.0))
+        .size(px(40.0))
         .rounded_full()
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .focus_visible(|s| focus_ring_style(s, t))
-        .hover(move |s| s.bg(add_hover))
-        .active(move |s| s.bg(add_press))
+        .hover(move |s| s.bg(hd_hover))
+        .active(move |s| s.bg(hd_press))
         .tooltip(tooltip_view("New project", t))
-        .child(icon(Icon::Plus, 20.0, t.text_3))
+        .child(icon(Icon::Plus, 18.0, t.text_3))
         .on_click(cx.listener(|app, _, _, cx| app.open_create_thread_sheet(cx)));
     let add_btn = if reduced { add_btn } else { add_btn.transitions(|tr| tr.bg(effects_fast())) };
 
-    list = list.child(div().w_full().flex().items_center().gap(px(4.0)).child(brand_pill).child(add_btn));
+    list = list.child(div().w_full().mt(px(4.0)).flex().items_center().gap(px(4.0)).child(proj_hd).child(add_btn));
 
-    // Collapsible project list indented directly under the brand text axis (no vertical tree hairline).
+    // Uniform full-width M3 destination pills (12dp rail margins, 48dp height, 16dp horizontal inset).
     if has_tree && !collapsed {
-        let mut tree = div().w_full().pl(px(36.0)).mt(px(2.0)).mb(px(4.0)).flex().flex_col().gap(px(2.0));
+        let mut tree = div().w_full().mb(px(4.0)).flex().flex_col().gap(px(2.0));
         for th in open_threads {
             let tid = th.id.clone();
             let active =
@@ -374,7 +377,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                         .id(ElementId::Name(SharedString::from(format!("nav-thread-{}", th.id))))
                         .w_full()
                         .min_h(px(48.0))
-                        .px(px(14.0))
+                        .px(px(16.0))
                         .rounded_full()
                         .bg(base_bg)
                         .text_color(lbl_col)
@@ -427,25 +430,25 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
             let open_arch = app.state.drawer_archived_threads_open;
             let arch_hover = state_layer_hover(t.text, gpui::transparent_black());
             let arch_press = state_layer_press(t.text, gpui::transparent_black());
-            let arch_btn = M3Type::LABEL_MD
+            let arch_btn = M3Type::LABEL_LG
                 .apply(
                     div()
                         .id("nav-threads-arch")
                         .w_full()
-                        .min_h(px(40.0))
-                        .px(px(14.0))
+                        .min_h(px(48.0))
+                        .px(px(16.0))
                         .rounded_full()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(10.0))
                         .text_color(t.text_3)
                         .cursor_pointer()
                         .focus_visible(|s| focus_ring_style(s, t))
                         .hover(move |s| s.bg(arch_hover))
                         .active(move |s| s.bg(arch_press)),
                 )
-                .child(icon(if open_arch { Icon::ChevronDown } else { Icon::ChevronRight }, 15.0, t.text_3))
                 .child(div().flex_1().truncate().child(format!("Archived ({})", app.state.threads_archived_count)))
+                .child(icon(if open_arch { Icon::ChevronDown } else { Icon::ChevronRight }, 18.0, t.text_3))
                 .on_click(cx.listener(|app, _, _, cx| {
                     app.state.drawer_archived_threads_open = !app.state.drawer_archived_threads_open;
                     if app.state.drawer_archived_threads_open {
@@ -453,6 +456,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                     }
                     cx.notify();
                 }));
+            let arch_btn = if reduced { arch_btn } else { arch_btn.transitions(|tr| tr.bg(effects_fast())) };
             tree = tree.child(arch_btn);
 
             if open_arch {
@@ -478,20 +482,20 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                     };
                     let hover_bg = state_layer_hover(fg, base_bg);
                     let press_bg = state_layer_press(fg, base_bg);
-                    let mut arow = M3Type::LABEL_MD
+                    let mut arow = M3Type::LABEL_LG
                         .apply(
                             div()
                                 .id(ElementId::Name(SharedString::from(format!("nav-thread-arch-{}", th.id))))
                                 .w_full()
-                                .min_h(px(44.0))
+                                .min_h(px(48.0))
                                 .pl(px(28.0))
-                                .pr(px(14.0))
+                                .pr(px(16.0))
                                 .rounded_full()
                                 .bg(base_bg)
                                 .text_color(fg)
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(10.0))
                                 .cursor_pointer()
                                 .focus_visible(|s| focus_ring_style(s, t))
                                 .hover(move |s| s.bg(hover_bg))
