@@ -18,6 +18,7 @@ const GROUPS = [['time', 'Timers'], ['exits', 'When it exits'], ['hook', 'Webhoo
 S.watches = [];
 let watchFetch = 0;
 let watchesLoaded = false;
+let watchesFailed = false;
 export async function loadWatches(force = false) {
   if (!force && Date.now() - watchFetch < 3000) return S.watches;
   watchFetch = Date.now();
@@ -25,6 +26,9 @@ export async function loadWatches(force = false) {
   if (r) {
     S.watches = r.watches;
     watchesLoaded = true;
+    watchesFailed = false;
+  } else if (!watchesLoaded) {
+    watchesFailed = true;
   }
   if (S.tab === 'watches') renderWatches();
   hooks.drawer?.();
@@ -122,6 +126,16 @@ function watchMenu(w) {
 
 function renderWatches() {
   const page = $('watches');
+  if (watchesFailed && !watchesLoaded) {
+    // A failed fetch is not an empty list: say so and offer a retry.
+    const empty = el('div', 'empty');
+    const retry = el('button', 'btn tonal sl', 'Retry');
+    retry.type = 'button';
+    retry.addEventListener('click', () => { watchesFailed = false; renderWatches(); loadWatches(true); });
+    empty.append(el('b', null, "Couldn't load watches"), el('span', null, 'Check the connection and try again.'), retry);
+    page.replaceChildren(empty);
+    return;
+  }
   if (!watchesLoaded && !S.watches.length) {
     const empty = el('div', 'empty');
     const spin = el('span', 'loader');
@@ -154,24 +168,40 @@ export function showWatches() {
 // ---------- files (api/gallery) ----------
 
 let gallery = null;
+let galleryFailed = false;
 
 export async function showFiles() {
-  if (gallery) renderFiles();
-  else {
-    const empty = el('div', 'empty');
-    const spin = el('span', 'loader');
-    spin.append(el('i'));
-    empty.append(spin, el('span', null, 'Loading files…'));
-    $('files').replaceChildren(empty);
-  }
+  renderFiles();
   const r = await getJSON('api/gallery');
-  if (!r) return;
-  gallery = r.items;
+  if (r) {
+    gallery = r.items;
+    galleryFailed = false;
+  } else if (!gallery) {
+    galleryFailed = true;
+  }
   if (S.tab === 'files') renderFiles();
 }
 
 function renderFiles() {
   const page = $('files');
+  if (galleryFailed && !gallery) {
+    // A failed fetch is not an empty gallery: say so and offer a retry.
+    const empty = el('div', 'empty');
+    const retry = el('button', 'btn tonal sl', 'Retry');
+    retry.type = 'button';
+    retry.addEventListener('click', () => { galleryFailed = false; showFiles(); });
+    empty.append(el('b', null, "Couldn't load files"), el('span', null, 'Check the connection and try again.'), retry);
+    page.replaceChildren(empty);
+    return;
+  }
+  if (!gallery) {
+    const empty = el('div', 'empty');
+    const spin = el('span', 'loader');
+    spin.append(el('i'));
+    empty.append(spin, el('span', null, 'Loading files…'));
+    page.replaceChildren(empty);
+    return;
+  }
   const parts = [];
   // Each day: its pictures in a grid, then its files
   const days = new Map();
@@ -189,7 +219,7 @@ function renderFiles() {
         img.src = `api/files/${it.file}?w=thumb`;
         img.loading = 'lazy';
         img.alt = it.caption || '';
-        img.addEventListener('click', () => view(img.src, { full: `api/files/${it.file}`, save: `api/files/${it.file}?download=1` }));
+        img.addEventListener('click', () => view(img.src, { full: `api/files/${it.file}`, save: `api/files/${it.file}?download=1`, alt: img.alt }));
         grid.append(img);
       }
       parts.push(grid);

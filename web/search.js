@@ -1,5 +1,5 @@
 // The Search page (api/search): what was said in the chat, project threads and shikigami, newest first; a hit opens where it was said.
-import { $, brand, el, svg, clock, dayKey, dayLabel, getJSON, finePointer } from './util.js';
+import { $, brand, el, svg, clock, dayKey, dayLabel, getJSON, finePointer, snack } from './util.js';
 import { nav } from './drawer.js';
 import { THR } from './threads.js';
 import { openAt } from './agents.js';
@@ -12,6 +12,7 @@ const page = $('search');
 let query = '';
 let hits = [];
 let more = false;
+let failed = false;
 // Only the latest search draws: an answer to an older query is dropped.
 let run = 0;
 let timer = 0;
@@ -51,10 +52,21 @@ async function find(q, before = null) {
     query = '';
     hits = [];
     more = false;
+    failed = false;
     return draw();
   }
   const r = await getJSON(`api/search?q=${encodeURIComponent(q)}${before != null ? `&before=${before}` : ''}`);
-  if (!r || mine !== run) return;
+  if (mine !== run) return;
+  if (!r) {
+    // A failed search must not leave the previous query's hits under this one.
+    if (before != null) return snack("Couldn't load more matches");
+    query = q;
+    hits = [];
+    more = false;
+    failed = true;
+    return draw();
+  }
+  failed = false;
   query = q;
   hits = before != null ? hits.concat(r.hits) : r.hits;
   more = r.more;
@@ -100,6 +112,15 @@ function open(h) {
 function draw() {
   if (!list) return;
   const parts = [];
+  if (failed) {
+    const empty = el('div', 'empty');
+    const retry = el('button', 'btn tonal sl', 'Retry');
+    retry.type = 'button';
+    retry.addEventListener('click', () => find(query));
+    empty.append(el('b', null, "Couldn't search"), el('span', null, 'Check the connection and try again.'), retry);
+    list.replaceChildren(empty);
+    return;
+  }
   let day = null;
   let sec = null;
   for (const h of hits) {

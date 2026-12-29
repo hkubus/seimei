@@ -82,6 +82,76 @@ function maths(s, put) {
   return out;
 }
 
+// The url of a [label](url) link: parens balance inside it, and the paren at depth 0 closes the link.
+// Unclosed, it is not a link and the text stays as it is.
+function scanLabelUrl(s, start) {
+  let depth = 0;
+  for (let i = start; i < s.length; i++) {
+    const c = s[i];
+    if (c === '(') depth++;
+    else if (c === ')') {
+      if (depth === 0) return { url: s.slice(start, i), end: i + 1 };
+      depth--;
+    } else if (c === '<' || c === '>' || /\s/.test(c)) return null;
+  }
+  return null;
+}
+
+// A bare url: parens balance inside it, an unmatched one stays out, and trailing punctuation is left to the text.
+function scanBareUrl(s, start) {
+  const open = [];
+  let i = start;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '(') open.push(i);
+    else if (c === ')') {
+      if (!open.length) break;
+      open.pop();
+    } else if (c === '<' || c === '>' || /\s/.test(c)) break;
+    i++;
+  }
+  let url = s.slice(start, open.length ? open[0] : i);
+  while (url.length && /[.,;:!?'"]/.test(url[url.length - 1])) url = url.slice(0, -1);
+  return { url, end: start + url.length };
+}
+
+// One pass for [label](url) and bare http(s) urls, so a url with balanced parens is not cut short.
+// Sticky regexes keep the scan linear: each attempt fails on the first character.
+const LABEL_LINK = /\[([^\]\n]+)\]\((https?:\/\/)/y;
+const BARE_LINK = /https?:\/\//y;
+
+function httpLinks(s, put) {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] === '[') {
+      LABEL_LINK.lastIndex = i;
+      const m = LABEL_LINK.exec(s);
+      if (m) {
+        const r = scanLabelUrl(s, i + m[0].length - m[2].length);
+        if (r && r.url.length > m[2].length) {
+          out += put(link(r.url, esc(m[1])));
+          i = r.end;
+          continue;
+        }
+      }
+    }
+    BARE_LINK.lastIndex = i;
+    const m = BARE_LINK.exec(s);
+    if (m) {
+      const r = scanBareUrl(s, i);
+      if (r.url.length > m[0].length) {
+        out += put(link(r.url, esc(r.url)));
+        i = r.end;
+        continue;
+      }
+    }
+    out += s[i];
+    i++;
+  }
+  return out;
+}
+
 function inline(src) {
   const slots = [];
   const put = (html) => `\u0000${slots.push(html) - 1}\u0000`;
@@ -90,8 +160,7 @@ function inline(src) {
   // Links before maths: a $ in an address ("?$filter=a&$top=10") is part of it.
   s = s.replace(/!\[([^\]\n]*)\]\((file:\/\/\/[^\s)]+)\)/g, (_, a, u) => put(fileImage(a, u)));
   s = s.replace(/\[([^\]\n]+)\]\((file:\/\/\/[^\s)]+)\)/g, (_, t, u) => put(fileLink(t, u)));
-  s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, t, u) => put(link(u, esc(t))));
-  s = s.replace(/https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"]/g, (u) => put(link(u, esc(u))));
+  s = httpLinks(s, put);
   s = maths(s, put);
   s = esc(s)
     .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
@@ -166,7 +235,8 @@ function chart(src, open) {
 }
 
 function cells(row) {
-  return row.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => inline(c.trim()));
+  // An escaped pipe stays in its cell and loses the backslash.
+  return row.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => inline(c.trim().replace(/\\\|/g, '|')));
 }
 
 function list(lines, i, live) {
@@ -228,7 +298,7 @@ export function mdBlocks(src, live = false) {
       let html;
       if (m[2] === 'chart') html = chart(text, open);
       else if (m[2] === 'math' && text.trim()) html = texBlock(text);
-      else html = `<pre><code>${esc(text)}</code></pre>`;
+      else html = `<div class="code-block"><pre><code>${esc(text)}</code></pre><button class="code-copy" type="button" aria-label="Copy code">Copy</button></div>`;
       blocks.push({ html, endChar: ends[lastLine] + (i < lines.length ? 1 : 0), isList: false });
     } else if ((d = display(lines, i, live))) {
       i = d.end + 1;

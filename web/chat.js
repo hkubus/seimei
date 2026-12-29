@@ -2,7 +2,7 @@
 import { md, mdBlocks } from './md.js';
 import { drawCharts, unobserveCharts } from './chart.js';
 import { drawMaths } from './tex.js';
-import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash, scrollToBottom, cancelScrollToBottom } from './util.js';
+import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash, scrollToBottom, cancelScrollToBottom, copyText } from './util.js';
 import { openWorker } from './agents.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { artifactCard } from './artifact.js';
@@ -56,8 +56,9 @@ log.addEventListener('scroll', () => {
 }, { passive: true });
 
 // Jump to latest: while the reader is scrolled up, a button above the composer counts the rows that came in below.
-// It goes to the newest unanswered card above the view, else to the end.
-let missed = 0;
+// It goes to the newest unanswered card above the view, else to the end. The count is per lane.
+const missed = { c: 0, t: 0 };
+const laneKey = () => (S.lane === 't' ? 't' : 'c');
 const jump = el('button', 'jump sl');
 jump.type = 'button';
 jump.hidden = true;
@@ -70,7 +71,7 @@ function positionJump() {
 }
 function jumpState(sh, st, ch) {
   if (pinned) {
-    missed = 0;
+    missed[laneKey()] = 0;
     if (!jump.hidden) jump.hidden = true;
     return;
   }
@@ -88,9 +89,10 @@ function jumpState(sh, st, ch) {
   if (jump.hidden === show) jump.hidden = !show;
   if (!show) return;
   const b = jump.querySelector('b');
-  b.hidden = !missed;
-  b.textContent = String(missed);
-  jump.setAttribute('aria-label', missed ? `Jump to latest, ${missed} new` : 'Jump to latest');
+  const n = missed[laneKey()];
+  b.hidden = !n;
+  b.textContent = String(n);
+  jump.setAttribute('aria-label', n ? `Jump to latest, ${n} new` : 'Jump to latest');
   if (revealed) positionJump();
 }
 function jumpToLatest() {
@@ -828,10 +830,13 @@ const KEY = 'M14.5 3.5a6 6 0 1 1-5.6 8.1L3 17.5V21h3.5v-2h2v-2h2l1.9-1.9A6 6 0 0
 const EYE = 'M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z';
 const EYE_OFF = 'M3 3l18 18M10.6 10.6a2.5 2.5 0 0 0 2.8 2.8M9.9 5.2A10.4 10.4 0 0 1 12 5.5c6.5 0 10 6.5 10 6.5a17 17 0 0 1-3.3 4.3M6.2 6.8C3.6 8.6 2 12 2 12s3.5 6.5 10 6.5c1.5 0 2.9-.3 4.1-.9';
 
+// One expiry rule for the countdown, the button gating, and the click handlers: expires is seconds, 0 waits forever.
+const isExpired = (card) => card.expires > 0 && card.expires <= Date.now() / 1000;
+
 function formatExpiry(expires) {
   const rem = Math.ceil(expires - Date.now() / 1000);
   const tone = rem <= 10 ? 'urgent' : rem <= 30 ? 'soon' : '';
-  if (rem <= 0) return { text: 'Expiring\u2026', tone: 'urgent' };
+  if (rem <= 0) return { text: 'Expired', tone: 'urgent' };
   if (rem < 60) return { text: `${rem}s left`, tone };
   if (rem < 3600) return { text: `${Math.floor(rem / 60)}:${String(rem % 60).padStart(2, '0')} left`, tone };
   return { text: `${Math.floor(rem / 3600)}h ${Math.floor((rem % 3600) / 60)}m left`, tone };
@@ -846,6 +851,10 @@ function renderExpiry(card) {
   left.classList.add('expires');
   left.classList.toggle('soon', tone === 'soon');
   left.classList.toggle('urgent', tone === 'urgent');
+  // Expired is terminal: the controls stop acting until the settle event removes them.
+  if (isExpired(card)) {
+    card.querySelectorAll('.foot button, .choices button, .secret-value, textarea.note').forEach((n) => { n.disabled = true; });
+  }
 }
 
 function trackApproval(aid, card) {
@@ -969,8 +978,10 @@ function secretCard(ev) {
   // Typed here, the value is not spoken. A new password to the browser, and the password managers' own opt-outs:
   // none fills the seimei login into it, and none offers to save it.
   const field = el(s.multiline ? 'textarea' : 'input', 'secret-value');
-  if (s.multiline) field.rows = 4;
-  else field.type = 'password';
+  if (s.multiline) {
+    field.rows = 4;
+    field.classList.add('masked');
+  } else field.type = 'password';
   field.autocomplete = 'new-password';
   for (const [k, v] of [['data-1p-ignore', ''], ['data-lpignore', 'true'], ['data-bwignore', ''], ['data-form-type', 'other']]) field.setAttribute(k, v);
   field.spellcheck = false;
@@ -982,27 +993,24 @@ function secretCard(ev) {
   const box = el('div', 'secret-box');
   // The warning sits by the field, never below a long reason's scroll.
   if (s.replaces) box.append(el('p', 'warn', `Replaces existing secret ${s.name}.`));
-  let eye = null;
-  if (s.multiline) {
-    box.append(field);
-  } else {
-    const wrap = el('div', 'secret-field');
-    eye = el('button', 'secret-eye sl');
-    eye.type = 'button';
-    eye.setAttribute('aria-label', 'Show secret');
-    eye.setAttribute('aria-pressed', 'false');
-    eye.append(svg(EYE, 18));
-    eye.addEventListener('click', () => {
-      const reveal = field.type === 'password';
-      field.type = reveal ? 'text' : 'password';
-      eye.setAttribute('aria-label', reveal ? 'Hide secret' : 'Show secret');
-      eye.setAttribute('aria-pressed', String(reveal));
-      eye.replaceChildren(svg(reveal ? EYE_OFF : EYE, 18));
-      field.focus();
-    });
-    wrap.append(field, eye);
-    box.append(wrap);
-  }
+  // Both shapes mask by default and share one reveal eye; a textarea masks through text-security.
+  const wrap = el('div', 'secret-field');
+  const eye = el('button', 'secret-eye sl');
+  eye.type = 'button';
+  const setRevealed = (reveal) => {
+    if (s.multiline) field.classList.toggle('masked', !reveal);
+    else field.type = reveal ? 'text' : 'password';
+    eye.setAttribute('aria-label', reveal ? 'Hide secret' : 'Show secret');
+    eye.setAttribute('aria-pressed', String(reveal));
+    eye.replaceChildren(svg(reveal ? EYE_OFF : EYE, 18));
+  };
+  setRevealed(false);
+  eye.addEventListener('click', () => {
+    setRevealed(s.multiline ? field.classList.contains('masked') : field.type === 'password');
+    field.focus();
+  });
+  wrap.append(field, eye);
+  box.append(wrap);
   box.append(el('small', null, 'Stored in a private file on the server and never posted to chat.'), err);
   const foot = el('div', 'foot');
   const refuse = el('button', 'btn tonal sl morph', 'Refuse');
@@ -1018,20 +1026,27 @@ function secretCard(ev) {
   const busy = (on) => {
     inFlight = on;
     field.disabled = on;
-    if (eye) eye.disabled = on;
+    eye.disabled = on;
     buttons.forEach((b) => { b.disabled = on || (b === give && !field.value.trim()); });
   };
   field.addEventListener('input', () => { err.hidden = true; if (!inFlight) busy(false); });
   const send = async (url, body, what) => {
-    if (inFlight) return;
+    if (inFlight || isExpired(card)) return;
     busy(true);
     try {
       const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (r.status === 401) return toLogin();
-      // Saved or already settled: the page lets go of it at once, so nothing is left to save when the field goes.
-      if (r.ok || r.status === 409) {
+      if (r.ok) {
+        // Saved: the page lets go of the value at once, so nothing is left to save when the field goes.
         field.value = '';
-        if (!s.multiline) field.type = 'password';
+        setRevealed(false);
+        return;
+      }
+      if (r.status === 409) {
+        // Answered elsewhere or expired: say so, and keep the value until the settle event clears the card.
+        err.textContent = 'Already answered or expired';
+        err.hidden = false;
+        busy(false);
         return;
       }
       const said = await r.json().catch(() => ({}));
@@ -1097,6 +1112,7 @@ function approvalCard(ev) {
   const denyOpt = opts.find((o) => o.id === 'deny');
   const buttons = [];
   const answer = async (decision, option, note, btn) => {
+    if (isExpired(card)) return;
     // The others step back while the tapped one is on its way
     buttons.forEach((b) => { b.disabled = true; b.classList.toggle('held', b !== btn); });
     // Past 200 ms the tapped button shows the answer is on its way.
@@ -1108,8 +1124,11 @@ function approvalCard(ev) {
     try {
       await post(`api/approvals/${ev.aid}`, { decision, ...(perm ? { option } : {}), ...(note ? { note } : {}) });
     } catch (e) {
-      // 409: answered elsewhere, the event stream settles the card.
-      if (e.message === '409' || outcomes.has(ev.aid)) return;
+      // 409: answered elsewhere or expired; the stream settles the card, and the snack says why nothing changed.
+      if (e.message === '409' || outcomes.has(ev.aid)) {
+        if (e.message === '409' && !card.classList.contains('settled')) snack('Already answered or expired');
+        return;
+      }
       buttons.forEach((b) => { b.disabled = false; b.classList.remove('held'); });
       snack("Couldn't send your answer", { label: 'Retry', run: () => answer(decision, option, note, btn) });
     } finally {
@@ -1151,9 +1170,11 @@ function approvalCard(ev) {
       const field = el('textarea', 'note');
       field.rows = 2;
       field.placeholder = question ? `Answer ${actor}` : `Note for ${actor}`;
+      field.setAttribute('aria-label', field.placeholder);
       const cancel = el('button', 'btn text sl', 'Cancel');
       const send = el('button', 'btn filled sl', question ? 'Answer' : ev.action === 'plan' ? 'Keep planning' : 'Deny with note');
       cancel.type = send.type = 'button';
+      send.title = 'Cmd/Ctrl+Enter';
       if (question) send.disabled = true;
       const noteFoot = el('div', 'foot');
       noteFoot.append(el('span', 'left'), cancel, send);
@@ -1265,7 +1286,7 @@ function pic(name, size) {
   img.src = `api/files/${name}?w=thumb`;
   img.dataset.name = name;
   img.loading = 'lazy';
-  img.alt = '';
+  img.alt = name || '';
   return img;
 }
 
@@ -1683,6 +1704,7 @@ function message(ev) {
 function shown(ev) {
   const fig = el('figure', 'shown');
   const img = pic(ev.file, ev.w && [ev.w, ev.h]);
+  if (ev.caption) img.alt = ev.caption;
   // As wide as it fits, never upscaled, and no taller than 60vh: the same box the loaded picture gets.
   if (ev.w && ev.h) img.style.width = `min(100%, ${ev.w}px, calc(60vh * ${(ev.w / ev.h).toFixed(4)}))`;
   fig.append(...sharer(ev, 'showed you an image'), img);
@@ -3059,8 +3081,9 @@ export function render() {
     : busy ? 'working' : 'idle';
   const text = { away: '', connecting: 'Connecting…', starting: 'Session starting…', waiting: '', working: 'Working', idle: '' }[s];
   S.status = { s, text };
-  document.body.classList.toggle('offline', !S.online && !!S.awaySince);
+  // The offline look waits for the same 4s as the away card, so a short stream blip never freezes the composer.
   const away = !!(S.awaySince && Date.now() - S.awaySince > 4000 && !S.online);
+  document.body.classList.toggle('offline', away);
   if (away && $('away').hidden) requestAnimationFrame(toBottom);
   $('away').hidden = !away;
   if (S.awaySince) $('away-since').textContent = `Since ${clock(S.awaySince / 1000)}. Reconnects on its own.`;
@@ -3280,7 +3303,7 @@ export function addEvent(ev, replaying = false) {
       toBottom();
     }
     else if (!replaying && !editedInPlace && /^(user|assistant|approval|worker|image|artifact)$/.test(ev.type) && !/^(replied|settled)$/.test(ev.event) && inTraj(ev) === (S.lane === 't')) {
-      missed++;
+      missed[laneKey()]++;
       jumpState();
     }
     if (!replaying) {
@@ -3397,6 +3420,7 @@ export function showLane(lane, goto = null) {
     for (const [id, l] of [['lt-chat', 'c'], ['lt-traj', 't'], ['lt-tasks', 'k']]) {
       $(id).classList.toggle('on', l === lane);
       $(id).setAttribute('aria-selected', String(l === lane));
+      $(id).tabIndex = l === lane ? 0 : -1;
     }
     log.setAttribute('aria-label', { c: 'Chat', t: 'Trajectory', k: 'Tasks' }[lane]);
     if (lane === 'k') {
@@ -3431,6 +3455,16 @@ export function showLane(lane, goto = null) {
 $('lt-chat').addEventListener('click', () => showLane('c'));
 $('lt-traj').addEventListener('click', () => showLane('t'));
 $('lt-tasks').addEventListener('click', () => showLane('k'));
+// Arrow keys move along the tablist, Home and End jump to its ends.
+$('ltabs').addEventListener('keydown', (e) => {
+  const dir = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+  if (!dir && e.key !== 'Home' && e.key !== 'End') return;
+  e.preventDefault();
+  const i = LANES.indexOf(S.lane);
+  const next = e.key === 'Home' ? 0 : e.key === 'End' ? LANES.length - 1 : (i + dir + LANES.length) % LANES.length;
+  showLane(LANES[next]);
+  $({ c: 'lt-chat', t: 'lt-traj', k: 'lt-tasks' }[LANES[next]]).focus();
+});
 
 // ---------- history ----------
 
@@ -3470,7 +3504,7 @@ export function resetChat() {
   trail.reset();
   if (pending.size) thread.append(...pending.values());
   firstId = null;
-  missed = 0;
+  missed.c = missed.t = 0;
   older.hidden = olderT.hidden = true;
   jumpState();
   hello();
@@ -3512,7 +3546,7 @@ export function resetChatView({ threadId = null, events = [], state = null, from
   scrolls.c = null;
   scrolls.t = null;
   scrolls.k = 0;
-  missed = 0;
+  missed.c = missed.t = 0;
   S.activeThread = threadId;
   S.session = state || { connected: false, busy: false };
   loadDraft();
@@ -3697,10 +3731,12 @@ function replyIn(id) {
   $('quote').hidden = false;
   showLane('c');
   input.focus();
+  if (!jump.hidden) positionJump();
 }
 function quoteOff() {
   replyTo = null;
   $('quote').hidden = true;
+  if (!jump.hidden) positionJump();
 }
 $('quote-x').addEventListener('click', quoteOff);
 
@@ -3809,6 +3845,8 @@ async function deliver(text, sending, reply = null, retryCid = null) {
 // ---------- slash commands ----------
 
 const slashMenu = $('slash-menu');
+// Dragging the menu's own scrollbar must not blur the input, which would close the menu.
+slashMenu.addEventListener('mousedown', (e) => e.preventDefault());
 let slashCommands = [];
 let slashItems = [];
 let slashActive = 0;
@@ -3836,6 +3874,19 @@ function closeSlashMenu() {
   slashMenu.replaceChildren();
   slashItems = [];
   slashActive = 0;
+  input.setAttribute('aria-expanded', 'false');
+  input.removeAttribute('aria-activedescendant');
+}
+
+// The active row is the combobox's active descendant, however the active row moved.
+function markSlashActive() {
+  for (let i = 0; i < slashMenu.children.length; i++) {
+    slashMenu.children[i].classList.toggle('on', i === slashActive);
+    slashMenu.children[i].setAttribute('aria-selected', i === slashActive ? 'true' : 'false');
+  }
+  const row = slashMenu.children[slashActive];
+  if (row) input.setAttribute('aria-activedescendant', row.id);
+  else input.removeAttribute('aria-activedescendant');
 }
 
 function renderSlashMenu() {
@@ -3845,6 +3896,7 @@ function renderSlashMenu() {
   slashItems.forEach((cmd, idx) => {
     const row = el('button', `slash-item sl${idx === slashActive ? ' on' : ''}`);
     row.type = 'button';
+    row.id = `slash-opt-${idx}`;
     row.setAttribute('role', 'option');
     row.setAttribute('aria-selected', idx === slashActive ? 'true' : 'false');
     const head = el('span', 'slash-head');
@@ -3856,15 +3908,14 @@ function renderSlashMenu() {
     row.addEventListener('mouseenter', () => {
       if (slashActive === idx) return;
       slashActive = idx;
-      for (let i = 0; i < slashMenu.children.length; i++) {
-        slashMenu.children[i].classList.toggle('on', i === slashActive);
-        slashMenu.children[i].setAttribute('aria-selected', i === slashActive ? 'true' : 'false');
-      }
+      markSlashActive();
     });
     row.addEventListener('click', () => pickSlashCommand(cmd, true));
     slashMenu.append(row);
   });
   slashMenu.hidden = false;
+  input.setAttribute('aria-expanded', 'true');
+  markSlashActive();
   slashMenu.children[slashActive]?.scrollIntoView?.({ block: 'nearest' });
 }
 
@@ -3903,6 +3954,8 @@ function pickSlashCommand(cmd, runIfNoArgs) {
 
 input.addEventListener('input', () => { autosize(); updateComposer(); saveDraft(); updateSlashMenu(); });
 input.addEventListener('blur', () => { closeSlashMenu(); });
+// The keyboard's key must match what Enter does: send on a fine pointer, a newline on touch.
+input.enterKeyHint = finePointer ? 'send' : 'enter';
 input.addEventListener('keydown', (e) => {
   if (slashMenu && !slashMenu.hidden && slashItems.length && !e.isComposing) {
     if (e.key === 'ArrowDown') {
@@ -4148,6 +4201,32 @@ $('composer').addEventListener('drop', (e) => {
   e.preventDefault();
   addFiles([...(e.dataTransfer?.files || [])]);
 });
+// A file drop anywhere else must not navigate away from the page: the composer takes it too.
+const dragHasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+let dragDepth = 0;
+document.addEventListener('dragenter', (e) => {
+  if (!dragHasFiles(e)) return;
+  dragDepth++;
+  document.body.classList.add('dropping');
+});
+document.addEventListener('dragleave', (e) => {
+  if (!dragHasFiles(e)) return;
+  if (--dragDepth <= 0) {
+    dragDepth = 0;
+    document.body.classList.remove('dropping');
+  }
+});
+document.addEventListener('dragover', (e) => {
+  if (dragHasFiles(e)) e.preventDefault();
+});
+document.addEventListener('drop', (e) => {
+  dragDepth = 0;
+  document.body.classList.remove('dropping');
+  const files = [...(e.dataTransfer?.files || [])];
+  if (!files.length || e.defaultPrevented) return;
+  e.preventDefault();
+  addFiles(files);
+});
 
 // A tap on a message shows when it was sent; on a shikigami card opens it; on a picture zooms; on a fold line or an anchor goes to what it names.
 function onTap(e) {
@@ -4162,7 +4241,7 @@ function onTap(e) {
   if (e.target.matches('img.local-pic')) return;
   if (e.target.matches('img.pic')) {
     const n = e.target.dataset.name;
-    return view(e.target.src, n ? { full: `api/files/${n}`, save: `api/files/${n}?download=1` } : {});
+    return view(e.target.src, { full: n ? `api/files/${n}` : null, save: n ? `api/files/${n}?download=1` : null, alt: e.target.alt || n || '' });
   }
   const settle = e.target.closest('[data-settle]');
   if (settle) {
@@ -4177,7 +4256,7 @@ function onTap(e) {
     return go;
   }
   const msg = e.target.closest('.msg');
-  if (!msg || e.target.closest('a, .turn-trace, .achip') || getSelection().toString()) return;
+  if (!msg || e.target.closest('a, button, .turn-trace, .achip') || getSelection().toString()) return;
   const t = msg.querySelector(':scope > .time');
   if (t) t.remove();
   else if (msg.dataset.t) msg.append(el('span', 'time', clock(+msg.dataset.t)));
@@ -4199,11 +4278,19 @@ function msgMenu(id) {
   const flat = q.text.replace(/\s+/g, ' ').trim();
   const opts = [
     opt(REPLY, 'Reply', () => replyIn(id)),
-    opt(COPY, 'Copy', () => navigator.clipboard?.writeText(q.text).then(() => snack('Copied'), () => null)),
+    opt(COPY, 'Copy', async () => snack(await copyText(q.text) ? 'Copied' : 'Copy failed')),
   ];
   sheet.body.replaceChildren(el('div', 'mwho', flat.length > 90 ? `${flat.slice(0, 90)}…` : flat), ...opts);
   showSheet('rowmenu');
 }
+
+// One-tap copy on a code block (md.js renders the button): it reads its own block, so no code hides in an attribute.
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest?.('.code-copy');
+  if (!btn) return;
+  const code = btn.closest('.code-block')?.querySelector('code');
+  if (code) snack(await copyText(code.textContent) ? 'Copied' : 'Copy failed');
+});
 const PRESS = 450;
 let press = null;
 function pressStart(e) {

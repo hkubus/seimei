@@ -136,11 +136,18 @@ function sessionsFor(hkey, scope) {
   return scope === 'day' && todayData?.sessions ? todayData.sessions.filter((r) => r.harness === hkey) : [];
 }
 
+const failedAt = { usage: 0, today: 0, cost: 0 };
+
 async function fetchCached(key, url, force, accept) {
   if (!force && Date.now() - loadedAt[key] < 15000) return;
   loadedAt[key] = Date.now();
   const r = await getJSON(url);
-  if (r) accept(r);
+  if (r) {
+    failedAt[key] = 0;
+    accept(r);
+  } else {
+    failedAt[key] = Date.now();
+  }
 }
 
 const loadUsage = (f = false) => fetchCached('usage', 'api/usage', f, (r) => { if (r.type === 'usage') setUsage(r); });
@@ -320,7 +327,15 @@ function renderQuota(hkey) {
 
   const grp = el('div', 'ugrp');
   if (!primary.length) {
-    grp.append(h('div', 'useg uempty', el('span', null, usage ? 'No quota readings for this harness yet' : 'Loading quota…')));
+    if (!usage && failedAt.usage && !refreshing) {
+      // A failed fetch is not an empty quota: say so and offer a retry.
+      const retry = el('button', 'btn tonal sl', 'Retry');
+      retry.type = 'button';
+      retry.addEventListener('click', refreshAll);
+      grp.append(h('div', 'useg uempty', el('span', null, "Couldn't load quota"), retry));
+    } else {
+      grp.append(h('div', 'useg uempty', el('span', null, usage ? 'No quota readings for this harness yet' : 'Loading quota…')));
+    }
   } else {
     primary.forEach((w, idx) => grp.append(quotaRowEl(w, idx > 0, true)));
     for (const pool of extras) {

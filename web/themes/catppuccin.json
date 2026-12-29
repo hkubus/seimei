@@ -56,7 +56,7 @@
   "container": "#e6e9ef",
   "container-high": "#dce0e8",
   "container-highest": "#ccd0da",
-  "primary": "#8839ef",
+  "primary": "#7e35de",
   "on-primary": "#ffffff",
   "primary-container": "#dfd4f4",
   "on-primary-container": "#4b1f83",
@@ -214,7 +214,7 @@
   },
   "light": {
    "rosewater": {
-    "primary": "#9f6456",
+    "primary": "#89564a",
     "on-primary": "#ffffff",
     "primary-container": "#ece1e1",
     "on-primary-container": "#794c42",
@@ -222,7 +222,7 @@
     "tint": "#eeebed"
    },
    "flamingo": {
-    "primary": "#ad5e5e",
+    "primary": "#935050",
     "on-primary": "#ffffff",
     "primary-container": "#ecdee1",
     "on-primary-container": "#7a4242",
@@ -230,7 +230,7 @@
     "tint": "#eeeaed"
    },
    "pink": {
-    "primary": "#a95493",
+    "primary": "#934980",
     "on-primary": "#ffffff",
     "primary-container": "#eeddee",
     "on-primary-container": "#814170",
@@ -238,7 +238,7 @@
     "tint": "#efeaf2"
    },
    "mauve": {
-    "primary": "#8839ef",
+    "primary": "#7e35de",
     "on-primary": "#ffffff",
     "primary-container": "#dfd4f4",
     "on-primary-container": "#4b1f83",
@@ -246,7 +246,7 @@
     "tint": "#e9e6f5"
    },
    "red": {
-    "primary": "#d20f39",
+    "primary": "#c50e36",
     "on-primary": "#ffffff",
     "primary-container": "#eacdd7",
     "on-primary-container": "#74081f",
@@ -254,7 +254,7 @@
     "tint": "#ede3ea"
    },
    "maroon": {
-    "primary": "#d43f4d",
+    "primary": "#b23541",
     "on-primary": "#ffffff",
     "primary-container": "#eed5db",
     "on-primary-container": "#7f262e",
@@ -262,7 +262,7 @@
     "tint": "#eee7eb"
    },
    "peach": {
-    "primary": "#c74e0b",
+    "primary": "#a94209",
     "on-primary": "#ffffff",
     "primary-container": "#f1dad0",
     "on-primary-container": "#8c3706",
@@ -270,7 +270,7 @@
     "tint": "#f0e9e7"
    },
    "yellow": {
-    "primary": "#a06715",
+    "primary": "#8a5912",
     "on-primary": "#ffffff",
     "primary-container": "#ece1d2",
     "on-primary-container": "#7b4e10",
@@ -278,7 +278,7 @@
     "tint": "#eeebe8"
    },
    "green": {
-    "primary": "#358323",
+    "primary": "#2e711e",
     "on-primary": "#ffffff",
     "primary-container": "#d3e4d5",
     "on-primary-container": "#235818",
@@ -286,7 +286,7 @@
     "tint": "#e4ece9"
    },
    "teal": {
-    "primary": "#148187",
+    "primary": "#116e73",
     "on-primary": "#ffffff",
     "primary-container": "#cce2e6",
     "on-primary-container": "#0d5054",
@@ -294,7 +294,7 @@
     "tint": "#e2ebef"
    },
    "sky": {
-    "primary": "#047cad",
+    "primary": "#036993",
     "on-primary": "#ffffff",
     "primary-container": "#c9e5f2",
     "on-primary-container": "#025b7e",
@@ -302,7 +302,7 @@
     "tint": "#e1ecf4"
    },
    "sapphire": {
-    "primary": "#1a7d8e",
+    "primary": "#176d7c",
     "on-primary": "#ffffff",
     "primary-container": "#cee4eb",
     "on-primary-container": "#125764",
@@ -310,7 +310,7 @@
     "tint": "#e3ecf1"
    },
    "blue": {
-    "primary": "#1e66f5",
+    "primary": "#1a5ad8",
     "on-primary": "#ffffff",
     "primary-container": "#cedbf5",
     "on-primary-container": "#103887",
@@ -318,7 +318,7 @@
     "tint": "#e2e9f5"
    },
    "lavender": {
-    "primary": "#5d6ece",
+    "primary": "#4e5cad",
     "on-primary": "#ffffff",
     "primary-container": "#dbe0f6",
     "on-primary-container": "#3f4a8b",

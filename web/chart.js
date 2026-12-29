@@ -425,6 +425,14 @@ function draw(box, spec, width) {
 // A legend for two or more series: each name with its color, in a [shape] (key, swatch or point).
 const legendOf = (names, shape) => (names.length > 1 ? names.map((name, i) => ({ name, mark: `${shape} ${color(i)}` })) : []);
 
+// An untitled chart still says what it is: its kind and, when it has one, its x range.
+function chartLabel(s) {
+  if (s.title) return s.title;
+  const kind = { line: 'Line chart', bar: 'Bar chart', scatter: 'Scatter plot', range: 'Range chart', timeline: 'Timeline', calendar: 'Calendar', treemap: 'Treemap' }[s.type] || 'Chart';
+  const x = (s.x || []).map(String);
+  return x.length > 1 ? `${kind}, ${x[0]} to ${x[x.length - 1]}` : x.length === 1 ? `${kind}, ${x[0]}` : kind;
+}
+
 // The parts every plot has: the title, its legend, the plot with its readout, and the values as a table for screen readers.
 function frame(box, s, legend, height, width, table) {
   box.replaceChildren();
@@ -439,7 +447,7 @@ function frame(box, s, legend, height, width, table) {
     box.append(lg);
   }
   const plot = el('div', 'chart-plot');
-  const svg = svgEl('svg', { width, height, role: 'img', 'aria-label': s.title || 'Chart', tabindex: 0 });
+  const svg = svgEl('svg', { width, height, role: 'img', 'aria-label': chartLabel(s), tabindex: 0 });
   const tip = el('div', 'chart-tip');
   tip.hidden = true;
   plot.append(svg, tip);
@@ -508,6 +516,15 @@ function seriesTip(tip, s, i) {
 function place(tip, pos) {
   tip.hidden = false;
   for (const k of ['left', 'right', 'top', 'bottom']) tip.style[k] = pos[k] == null ? '' : typeof pos[k] === 'number' ? `${pos[k]}px` : pos[k];
+  // A narrow plot can push the readout past its edge: measure and pull it back inside.
+  const plot = tip.parentElement;
+  const w = tip.offsetWidth;
+  if (!plot || !w) return;
+  const x = Math.min(Math.max(tip.offsetLeft, 0), Math.max(0, plot.clientWidth - w));
+  if (x !== tip.offsetLeft) {
+    tip.style.left = `${x}px`;
+    tip.style.right = 'auto';
+  }
 }
 
 const seriesTable = (s) => ({
@@ -944,8 +961,8 @@ function range(box, s, width) {
 
 // ---------- matrix: options against criteria, each column shaded from its worst to its best ----------
 
-// The shade's strength, in % of the active accent color, from worst to best; text stays readable on both.
-const FAINT = 8, STRONG = 42;
+// The shade's strength, in % of the active accent color, from worst to best; 22 keeps cell text at 4.5:1 on every theme.
+const FAINT = 8, STRONG = 22;
 
 // A value without its unit, which its column's header carries: 1,200 under "price $".
 function bare(v, unit) {

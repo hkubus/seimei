@@ -158,6 +158,7 @@ const untouched = (days) => el('span', 'sw', `untouched ${days} days`);
 // A row: optional tile, title, supporting line, optional bar
 function row(t, kind, parts, { tile = true, run = false, cls = '', q = '' } = {}) {
   const r = el('div', `tr k-${kind}${cls}`);
+  if (t.id != null) r.dataset.task = t.id;
   const open = t.worker
     ? () => openWorker(t.worker)
     : (t.session_pid != null && t.state !== 'done' ? () => openSession(t.session_pid) : null);
@@ -578,8 +579,35 @@ function ensureSwitcher() {
   return switchUI;
 }
 
+// A snapshot rebuilds the rows; keyboard focus follows the same task or switcher button across it.
 export function renderTasks() {
   const box = root();
+  const active = document.activeElement;
+  const keep = active && active !== document.body && box.contains(active) ? focusAddress(active) : null;
+  renderTasksBoard(box);
+  if (keep) restoreFocus(box, keep);
+}
+
+function focusAddress(active) {
+  const row = active.closest?.('.tr[data-task]');
+  if (row) return { task: row.dataset.task, tick: active.classList.contains('tt') };
+  if (active.dataset?.view) return { view: active.dataset.view };
+  return null;
+}
+
+function restoreFocus(box, keep) {
+  const active = document.activeElement;
+  if (active && active !== document.body && box.contains(active)) return;
+  if (keep.view) {
+    box.querySelector(`[data-view="${keep.view}"]`)?.focus({ preventScroll: true });
+    return;
+  }
+  const row = [...box.querySelectorAll('.tr[data-task]')].find((r) => r.dataset.task === keep.task);
+  const target = row && (keep.tick ? row.querySelector('.tt') : row);
+  target?.focus?.({ preventScroll: true });
+}
+
+function renderTasksBoard(box) {
   // Back from the archive while another lane was in front
   arch.sync();
   if (arch.isOpen()) {

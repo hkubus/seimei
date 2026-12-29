@@ -115,6 +115,47 @@ export function syncChildren(parent, next) {
   }
 }
 
+// Modal focus behavior shared by the drawer, sheet, table modal, and image viewer:
+// Tab cycles inside the container while it is open, and release() returns focus to the opener.
+export function focusTrap(container) {
+  const back = document.activeElement;
+  const items = () => [...container.querySelectorAll('a[href], button, input, textarea, select, [tabindex]')]
+    .filter((n) => !n.disabled && n.tabIndex !== -1 && n.getClientRects().length);
+  const onKey = (e) => {
+    if (e.key !== 'Tab') return;
+    // A native modal dialog (ask()) owns focus while it is open.
+    if (document.querySelector('dialog[open]')) return;
+    const list = items();
+    if (!list.length) {
+      e.preventDefault();
+      return;
+    }
+    const first = list[0], last = list[list.length - 1];
+    const active = document.activeElement;
+    if (!container.contains(active)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && active === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+  document.addEventListener('keydown', onKey, true);
+  let released = false;
+  return {
+    focus(node) { (node || items()[0] || container).focus?.(); },
+    release(restore = true) {
+      if (released) return;
+      released = true;
+      document.removeEventListener('keydown', onKey, true);
+      if (restore && back?.isConnected && back.focus) back.focus();
+    },
+  };
+}
+
 export function svg(path, size = 16) {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   s.setAttribute('width', size);
@@ -404,6 +445,28 @@ export function unsnack() {
   document.body.classList.remove('snacked');
 }
 
+// Copy text to the clipboard; resolves false when neither the async clipboard nor the legacy path took it.
+export async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  // No async clipboard (plain http, an old webview): a hidden textarea and execCommand still work.
+  const ta = el('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.append(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch {}
+  ta.remove();
+  return ok;
+}
+
 export function snack(text, action = null) {
   const s = $('snack');
   if (!s) return;
@@ -449,6 +512,7 @@ const vimg = $('viewer-img');
 const vsave = $('viewer-save');
 let zoom = { s: 1, x: 0, y: 0 };
 let token = 0;
+let viewerTrap = null;
 
 function place() {
   vimg.style.transform = `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})`;
@@ -466,17 +530,23 @@ function zoomAt(f, px, py) {
   place();
 }
 
-/** src: shown at once; full: the original, swapped in once loaded; save: its download link. */
-export function view(src, { full = null, save = null } = {}) {
+/** src: shown at once; full: the original, swapped in once loaded; save: its download link; alt: its accessible name. */
+export function view(src, { full = null, save = null, alt = '' } = {}) {
   const mine = ++token;
   zoom = { s: 1, x: 0, y: 0 };
   place();
   vimg.src = src;
+  vimg.alt = alt;
   vsave.hidden = !save;
   if (save) vsave.href = save;
   // Its own step of history, so the phone's back button closes it instead of leaving the page.
-  if (viewer.hidden) history.pushState({ viewer: true }, '');
+  const wasHidden = viewer.hidden;
   viewer.hidden = false;
+  if (wasHidden) {
+    history.pushState({ viewer: true }, '');
+    viewerTrap = focusTrap(viewer);
+    viewerTrap.focus($('viewer-close'));
+  }
   if (full && full !== src) {
     const big = new Image();
     big.onload = () => { if (mine === token && !viewer.hidden) vimg.src = full; };
@@ -490,7 +560,10 @@ export function closeView(fromHistory = false) {
   if (viewer.hidden) return;
   viewer.hidden = true;
   vimg.removeAttribute('src');
+  vimg.alt = '';
   token++;
+  viewerTrap?.release();
+  viewerTrap = null;
   if (!fromHistory && history.state?.viewer) history.back();
 }
 const close = () => closeView();

@@ -1844,7 +1844,7 @@ function build(kind, id, row) {
     if (pagePress?.fired) return;
     if (e.target.matches('img.pic')) {
       const n = e.target.dataset.name;
-      return view(e.target.src, n ? { full: `api/files/${n}`, save: `api/files/${n}?download=1` } : {});
+      return view(e.target.src, { full: n ? `api/files/${n}` : null, save: n ? `api/files/${n}?download=1` : null, alt: e.target.alt || n || '' });
     }
     const msg = e.target.closest('.msg');
     if (!msg || e.target.closest('a, button, .turn-trace') || getSelection().toString()) return;

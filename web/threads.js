@@ -241,6 +241,8 @@ function buildConfigFields(initial, { isEdit = false } = {}) {
     name,
     project,
     folder,
+    instructions,
+    fields: { project, folder, name, instructions, model: dynModelBox, mode: modes },
     hasIdent,
     getPayload: () => {
       const cwd = folder.value.trim();
@@ -262,8 +264,21 @@ function buildConfigFields(initial, { isEdit = false } = {}) {
 
 // ---------- New Project Thread Setup Sheet ----------
 
-export async function openCreateThreadSheet() {
-  await refreshAll(true);
+let createForm = null;
+
+// The sheet opens at once from the cached defaults; a fresh fetch refills it while it is still untouched.
+export function openCreateThreadSheet() {
+  showCreateSheet('project');
+  refreshAll(true).then(() => {
+    const form = createForm;
+    if (!form || sheet.view !== 'tcreate' || form.hasIdent() || form.instructions.value.trim()) return;
+    const ae = document.activeElement;
+    const keep = ['project', 'folder', 'name', 'instructions'].find((k) => form.fields[k] === ae) || null;
+    showCreateSheet(keep);
+  });
+}
+
+function showCreateSheet(focusField) {
   const def = threadDefaults || {};
   const form = buildConfigFields({
     name: '',
@@ -276,6 +291,7 @@ export async function openCreateThreadSheet() {
     instructions: '',
     projectEdited: false,
   }, { isEdit: false });
+  createForm = form;
   const { ok } = sheetForm({
     view: 'tcreate',
     title: 'New project',
@@ -302,7 +318,7 @@ export async function openCreateThreadSheet() {
   form.project.addEventListener('input', syncOk);
   form.folder.addEventListener('input', syncOk);
   form.name.addEventListener('input', syncOk);
-  form.project.focus();
+  if (focusField && form.fields[focusField]) form.fields[focusField].focus();
 }
 
 // ---------- Thread Settings / Details Sheet ----------
@@ -327,16 +343,16 @@ export function threadSettingsSheet(t) {
   }
 
   const tunes = el('div', 'tunes m3x-seg');
-  const tuneRow = (k, v) => {
+  const tuneRow = (k, v, target) => {
     const b = el('button', 'tune-row sl');
     b.type = 'button';
     b.append(el('span', 'tk', k), el('span', 'tv', v || 'Default'), svg(ICON.chev, 18));
-    b.addEventListener('click', () => editThreadSheet(r));
+    b.addEventListener('click', () => editThreadSheet(r, target));
     tunes.append(b);
   };
-  tuneRow('Model', [humanModel(r.model), r.effort && humanEffort(r.effort)].filter(Boolean).join(', '));
-  tuneRow('Permissions', MODE_LABEL[r.mode] || r.mode || 'Ask first');
-  tuneRow('Folder & Settings', r.cwd ? home(r.cwd) : 'Default');
+  tuneRow('Model', [humanModel(r.model), r.effort && humanEffort(r.effort)].filter(Boolean).join(', '), 'model');
+  tuneRow('Permissions', MODE_LABEL[r.mode] || r.mode || 'Ask first', 'mode');
+  tuneRow('Folder & Settings', r.cwd ? home(r.cwd) : 'Default', 'folder');
   parts.push(tunes);
 
   const facts = el('dl', 'kv');
@@ -411,7 +427,7 @@ export function threadSettingsSheet(t) {
   showSheet('details');
 }
 
-function editThreadSheet(r) {
+function editThreadSheet(r, target = null) {
   const form = buildConfigFields({
     name: r.name,
     cwd: r.cwd,
@@ -443,6 +459,15 @@ function editThreadSheet(r) {
   form.project.addEventListener('input', syncOk);
   form.folder.addEventListener('input', syncOk);
   form.name.addEventListener('input', syncOk);
+  // The row that opened the form names its field: scroll it into view and focus it.
+  if (target && form.fields[target]) {
+    requestAnimationFrame(() => {
+      const node = form.fields[target];
+      node.scrollIntoView({ block: 'center' });
+      const focusable = node.matches('input, textarea, button') ? node : node.querySelector('button, input, textarea');
+      focusable?.focus({ preventScroll: true });
+    });
+  }
 }
 
 export async function patchThread(id, patch) {

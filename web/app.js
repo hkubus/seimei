@@ -143,14 +143,16 @@ const spageOpen = () => pageOpen() || swarmPageOpen();
 
 // Unified conversation switcher: null opens Main, a thread id opens that project thread in the primary chat view.
 let switchGen = 0;
-let seenTimer = 0;
+// One pending seen POST per thread: switching threads inside the debounce must not drop the previous thread's mark.
+const seenTimers = new Map();
 
 function threadSeenSoon(id, last) {
   if (!id || !last) return;
-  clearTimeout(seenTimer);
-  seenTimer = setTimeout(() => {
-    if (S.tab === 'chat' && S.activeThread === id && !spageOpen() && !document.hidden) threadSeen(id, last);
-  }, 600);
+  clearTimeout(seenTimers.get(id));
+  seenTimers.set(id, setTimeout(() => {
+    seenTimers.delete(id);
+    if (S.tab === 'chat' && !spageOpen() && !document.hidden) threadSeen(id, last);
+  }, 600));
 }
 
 function mergeThreadRow(row) {

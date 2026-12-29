@@ -1,5 +1,5 @@
 // Full-screen overlay, 2x PNG copy/download, and table wrapper helpers for charts and markdown tables.
-// Kept self-contained with no util.js import so node tests of chart.js run without extra stubs.
+import { say, focusTrap } from './util.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const ICON = {
@@ -52,6 +52,7 @@ function flashBtn(btn, text, ok = true) {
   btn.replaceChildren(makeIcon(ok ? ICON.check : ICON.close, 16), makeEl('span', 'card-tool-lbl', text));
   btn.setAttribute('aria-label', text);
   btn.title = text;
+  say(text);
   btn._resetTimer = setTimeout(() => {
     delete btn.dataset.state;
     btn.replaceChildren(makeIcon(ICON.copy, 18));
@@ -650,6 +651,8 @@ function ensureModal() {
 
 export const tableModalOpen = () => Boolean(modal && !modal.hidden);
 
+let modalTrap = null;
+
 export function openTableModal(source) {
   if (!source) return;
   ensureModal();
@@ -682,7 +685,12 @@ export function openTableModal(source) {
   applyZoom();
 
   modal.hidden = false;
-  if (!wasOpen && !history.state?.tableModal) history.pushState({ tableModal: true }, '');
+  if (!wasOpen) {
+    // The modal takes focus and keeps Tab inside until it closes.
+    modalTrap = focusTrap(modal);
+    modalTrap.focus(modal.querySelector('.tbl-close-btn'));
+    if (!history.state?.tableModal) history.pushState({ tableModal: true }, '');
+  }
 }
 
 export function closeTableModal(fromHistory = false) {
@@ -691,6 +699,8 @@ export function closeTableModal(fromHistory = false) {
   activeSource = null;
   if (stage) stage.replaceChildren();
   zoomBox = null;
+  modalTrap?.release();
+  modalTrap = null;
   if (!fromHistory && history.state?.tableModal) history.back();
 }
 

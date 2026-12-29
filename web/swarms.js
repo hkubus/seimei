@@ -2,7 +2,7 @@
 // The stream sends the whole list on every change; this module renders the swarm cards on the Agents
 // page, one summary card per swarm in the chat, the swarm chips on tasks, and the full-screen swarm
 // page with its roster, board and composer. Everything lives here so the daily syncs stay clean.
-import { $, S, hooks, el, svg, clock, plural, post, snack, ask, getJSON, enter, leave, wearShape, ICON } from './util.js';
+import { $, S, hooks, el, svg, clock, plural, post, snack, ask, getJSON, enter, leave, wearShape, ICON, syncChildren } from './util.js';
 import { md } from './md.js';
 import { openWorker } from './agents.js';
 
@@ -228,7 +228,8 @@ function build(row) {
   form.append(field, send);
   foot.append(form);
   sp.replaceChildren(bar, main, foot);
-  P = { id: row.id, row, h1, sub, main, rosterBox, boardBox, actionsBox, form, input, send };
+  P = { id: row.id, row, h1, sub, main, rosterBox, boardBox, actionsBox, form, input, send,
+    rosterMap: new Map(), boardMap: new Map(), actionMap: new Map() };
   head();
   roster();
   board();
@@ -306,57 +307,130 @@ function head() {
 }
 
 // The roster: one pill per member, its state as a dot; a tap opens the member's worker page.
+// Rows are kept by member and patched in place, so a snapshot never drops focus.
 function roster() {
   if (!P) return;
   const s = P.row;
   const box = P.rosterBox;
-  box.replaceChildren();
-  if (!(s.members || []).length) return;
-  box.append(el('h2', null, `Roster (${s.members.length})`));
-  const row = el('div', 'swarm-pills');
-  for (const m of s.members) {
-    const b = el('button', `swarm-member sl ${m.state}`);
-    b.type = 'button';
-    b.append(el('i', `dot ${m.state}`), el('span', null, m.name));
-    if (m.role) b.append(el('small', null, m.role));
-    b.addEventListener('click', () => {
-      // The worker page shares #spage: close the swarm page first so only one owner exists.
-      closeSwarm(true, true);
-      openWorker(m.worker_id);
-    });
-    row.append(b);
+  const members = s.members || [];
+  let h = box.querySelector(':scope > h2');
+  if (!members.length) {
+    box.replaceChildren();
+    P.rosterMap.clear();
+    return;
   }
-  box.append(row);
+  if (!h) {
+    h = el('h2');
+    box.replaceChildren(h);
+  }
+  const label = `Roster (${members.length})`;
+  if (h.textContent !== label) h.textContent = label;
+  let row = box.querySelector(':scope > .swarm-pills');
+  if (!row) {
+    row = el('div', 'swarm-pills');
+    box.append(row);
+  }
+  const live = new Set();
+  const nodes = members.map((m) => {
+    const key = m.worker_id || m.name;
+    live.add(key);
+    let rec = P.rosterMap.get(key);
+    if (!rec) {
+      const b = el('button', 'swarm-member sl');
+      b.type = 'button';
+      const dot = el('i', 'dot');
+      const name = el('span', null, m.name);
+      b.append(dot, name);
+      b.addEventListener('click', () => {
+        // The worker page shares #spage: close the swarm page first so only one owner exists.
+        closeSwarm(true, true);
+        openWorker(m.worker_id);
+      });
+      rec = { b, dot, name, role: null };
+      P.rosterMap.set(key, rec);
+    }
+    const cls = `swarm-member sl ${m.state}`;
+    if (rec.b.className !== cls) rec.b.className = cls;
+    const dotCls = `dot ${m.state}`;
+    if (rec.dot.className !== dotCls) rec.dot.className = dotCls;
+    const name = m.name || '';
+    if (rec.name.textContent !== name) rec.name.textContent = name;
+    if (m.role) {
+      if (!rec.role) {
+        rec.role = el('small');
+        rec.b.append(rec.role);
+      }
+      if (rec.role.textContent !== m.role) rec.role.textContent = m.role;
+    } else if (rec.role) {
+      rec.role.remove();
+      rec.role = null;
+    }
+    return rec.b;
+  });
+  for (const [k, rec] of P.rosterMap) if (!live.has(k)) {
+    rec.b.remove();
+    P.rosterMap.delete(k);
+  }
+  syncChildren(row, nodes);
 }
 
 // The shared board: every post with its sender, highlighted @mentions, time and markdown text.
+// Posts are kept by their key and only re-rendered when their text changed; the scroller is P.main.
 function board() {
   if (!P) return;
   const s = P.row;
   const box = P.boardBox;
-  const near = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
-  box.replaceChildren();
-  box.append(el('h2', null, `Board (${(s.board || []).length})`));
-  const feed = el('div', 'swarm-feed');
-  for (const p of s.board || []) {
-    const item = el('div', 'swarm-post');
-    const head = el('div', 'swarm-post-head');
-    head.append(el('b', null, p.from === 'coordinator' ? 'you' : p.from));
-    head.append(el('time', null, clock(p.ts)));
-    item.append(head);
-    const body = el('div', 'swarm-post-body');
-    // The markdown runs first; the @name tokens get their mark in the text nodes it made.
-    body.innerHTML = md(p.text || '');
-    for (const name of p.mentions || []) {
-      if (name === 'all' || name === 'coordinator') continue;
-      highlightMention(body, name);
-    }
-    item.append(body);
-    feed.append(item);
+  const scroller = P.main;
+  const near = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+  const posts = s.board || [];
+  let h = box.querySelector(':scope > h2');
+  if (!h) {
+    h = el('h2');
+    box.replaceChildren(h);
   }
-  if (!(s.board || []).length) feed.append(el('p', 'swarm-empty', 'No posts yet. Say hello below.'));
-  box.append(feed);
-  if (near) requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
+  const label = `Board (${posts.length})`;
+  if (h.textContent !== label) h.textContent = label;
+  let feed = box.querySelector(':scope > .swarm-feed');
+  if (!feed) {
+    feed = el('div', 'swarm-feed');
+    box.append(feed);
+  }
+  const live = new Set();
+  const nodes = posts.map((p) => {
+    const key = `${p.ts}:${p.from}:${(p.text || '').length}`;
+    live.add(key);
+    let rec = P.boardMap.get(key);
+    if (!rec) {
+      const item = el('div', 'swarm-post');
+      const head = el('div', 'swarm-post-head');
+      const who = el('b');
+      head.append(who, el('time', null, clock(p.ts)));
+      const body = el('div', 'swarm-post-body');
+      item.append(head, body);
+      rec = { item, who, body, sign: null };
+      P.boardMap.set(key, rec);
+    }
+    const from = p.from === 'coordinator' ? 'you' : (p.from || '');
+    if (rec.who.textContent !== from) rec.who.textContent = from;
+    // The markdown runs first; the @name tokens get their mark in the text nodes it made.
+    const sign = JSON.stringify([p.text || '', p.mentions || []]);
+    if (rec.sign !== sign) {
+      rec.sign = sign;
+      rec.body.innerHTML = md(p.text || '');
+      for (const name of p.mentions || []) {
+        if (name === 'all' || name === 'coordinator') continue;
+        highlightMention(rec.body, name);
+      }
+    }
+    return rec.item;
+  });
+  for (const [k, rec] of P.boardMap) if (!live.has(k)) {
+    rec.item.remove();
+    P.boardMap.delete(k);
+  }
+  syncChildren(feed, nodes);
+  if (!posts.length) feed.append(el('p', 'swarm-empty', 'No posts yet. Say hello below.'));
+  if (near) requestAnimationFrame(() => { scroller.scrollTop = scroller.scrollHeight; });
 }
 
 // Wrap @name tokens in a mark, in text nodes only, so the markup the markdown made stays intact.
@@ -381,25 +455,42 @@ function highlightMention(node, name) {
 }
 
 // Pause, Resume, Stop, Close: the swarm's controls, enabled by what its status allows.
+// The buttons are kept by label and patched, so a snapshot never drops focus.
 function actions() {
   if (!P) return;
   const s = P.row;
   const box = P.actionsBox;
-  box.replaceChildren();
-  const row = el('div', 'swarm-btns');
-  const mk = (label, cls, run, disabled = false) => {
-    const b = el('button', `btn ${cls} sl`, label);
-    b.type = 'button';
-    b.disabled = disabled;
-    b.addEventListener('click', run);
-    row.append(b);
-  };
+  let row = box.querySelector(':scope > .swarm-btns');
+  if (!row) {
+    row = el('div', 'swarm-btns');
+    box.replaceChildren(row);
+  }
   const active = s.status === 'running' || s.status === 'done';
-  mk('Pause', 'tonal', () => act('pause', 'Pause this swarm?', 'Pause'), s.status !== 'running');
-  if (s.status === 'paused') mk('Resume', 'tonal', () => act('resume', 'Resume this swarm?', 'Resume'));
-  mk('Stop', 'tonal', () => act('stop', 'Stop every running member?', 'Stop'), !active);
-  mk('Close', 'text danger', () => closeAsk());
-  box.append(row);
+  const spec = [
+    ['Pause', 'tonal', () => act('pause', 'Pause this swarm?', 'Pause'), s.status !== 'running'],
+    ...(s.status === 'paused' ? [['Resume', 'tonal', () => act('resume', 'Resume this swarm?', 'Resume'), false]] : []),
+    ['Stop', 'tonal', () => act('stop', 'Stop every running member?', 'Stop'), !active],
+    ['Close', 'text danger', () => closeAsk(), false],
+  ];
+  const live = new Set();
+  const nodes = spec.map(([label, cls, run, disabled]) => {
+    live.add(label);
+    let rec = P.actionMap.get(label);
+    if (!rec) {
+      const b = el('button', `btn ${cls} sl`, label);
+      b.type = 'button';
+      b.addEventListener('click', run);
+      rec = { b };
+      P.actionMap.set(label, rec);
+    }
+    rec.b.disabled = disabled;
+    return rec.b;
+  });
+  for (const [k, rec] of P.actionMap) if (!live.has(k)) {
+    rec.b.remove();
+    P.actionMap.delete(k);
+  }
+  syncChildren(row, nodes);
 }
 
 async function act(action, headline, confirm) {

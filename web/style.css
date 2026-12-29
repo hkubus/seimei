@@ -176,6 +176,16 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .local-note { font-size: 13px; color: var(--text-2); margin: 10px 0 0; }
 .msg.assistant pre { margin: 0 0 .7em; padding: 12px 14px; overflow-x: auto; background: var(--surface-lowest); border-radius: 16px; font: 13px/1.6 var(--mono); color: var(--text-2); }
 .msg.assistant pre code { background: none; padding: 0; font: inherit; }
+/* One-tap copy on a code block (md.js renders the button); always visible on touch. */
+.code-block { position: relative; }
+.code-copy {
+  position: absolute; top: 6px; right: 6px; z-index: 1; min-width: 44px; min-height: 30px; padding: 0 10px;
+  border: 0; border-radius: var(--shape-full); background: var(--container-highest); color: var(--text-2);
+  font: var(--type-label-m); cursor: pointer; opacity: 0; transition: opacity var(--effects-fast-ms) var(--effects-fast);
+}
+.code-copy::before { content: ""; position: absolute; inset: -9px -4px; }
+.code-block:hover .code-copy, .code-copy:focus-visible { opacity: 1; }
+@media (hover: none) { .code-copy { opacity: 1; } }
 .msg.assistant math { font-size: 1.04em; }
 .msg.assistant .math { margin: 0 0 .7em; padding: 10px 14px; overflow-x: auto; text-align: center; background: var(--surface-lowest); border-radius: 16px; }
 .msg.assistant .math math { font-size: 1.12em; }
@@ -283,10 +293,11 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
   .tbl-panel { width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; border: 0; }
   .tbl-head { padding: max(8px, env(safe-area-inset-top)) 8px 8px 14px; gap: 6px; min-height: 56px; }
   .tbl-actions { gap: 6px; }
-  .tbl-zoom-btn { min-width: 36px; height: 38px; }
-  .tbl-zoom-lbl { min-width: 44px; height: 38px; padding: 0 6px; }
-  .tbl-copy-btn { min-width: 38px; height: 38px; padding: 0 8px; }
-  .tbl-close-btn { min-width: 38px; width: 38px; height: 38px; }
+  .tbl-zoom-btn { min-width: 40px; height: 40px; }
+  .tbl-zoom-lbl { min-width: 44px; height: 40px; padding: 0 6px; }
+  .tbl-copy-btn { min-width: 40px; height: 40px; padding: 0 8px; }
+  .tbl-close-btn { min-width: 40px; width: 40px; height: 40px; }
+  .tbl-zoom-btn::before, .tbl-zoom-lbl::before, .tbl-copy-btn::before, .tbl-close-btn::before { inset: -5px -4px; }
   .tbl-stage { padding: 12px; }
 }
 
@@ -330,6 +341,9 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .chart-tip-row strong { font-weight: 600; font-variant-numeric: tabular-nums; }
 .chart-tip-row span { color: var(--text-3); }
 .chart-tip-row.total { padding-left: 18px; }
+@media (max-width: 520px) {
+  .chart-tip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+}
 .chart .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .chart-meters { display: grid; gap: 12px; }
 .chart-meter { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; font-size: 14px; }
@@ -349,10 +363,10 @@ body:not([data-tab="chat"]) .ltabs { display: none; }
 .chart text.part-value { fill: var(--text-2); }
 /* Matrix and compare: the reply's table, with each column's best marked. */
 .chart .table { margin: 0; }
-.chart th .unit { font-weight: 400; color: var(--text-3); }
-.chart td { font-variant-numeric: tabular-nums; }
+.chart th .unit { font-weight: 400; color: inherit; }
+.chart td { font-variant-numeric: tabular-nums; color: var(--text); }
 .chart td.none, .chart tr.same :is(th, td) { color: var(--text-3); }
-.chart td.best { font-weight: 600; color: var(--on-primary-container); background: color-mix(in srgb, var(--primary) 24%, transparent); }
+.chart td.best { font-weight: 600; color: var(--text); background: color-mix(in srgb, var(--primary) 22%, transparent); }
 .chart-note { font-size: 12px; color: var(--text-3); }
 
 /* Maths (tex.js): its source until KaTeX has drawn it, or when KaTeX can't read it. */
@@ -479,7 +493,7 @@ body.offline .thread { opacity: .45; transition: opacity .4s; }
 .slash-item:hover .slash-summary, .slash-item.on .slash-summary { color: var(--text); }
 @media (max-width: 520px) {
   .slash-menu { max-height: min(260px, 40dvh); }
-  .slash-item { grid-template-columns: minmax(0, 1fr); min-height: 40px; gap: 2px; padding: 8px 12px; }
+  .slash-item { grid-template-columns: minmax(0, 1fr); min-height: var(--target); gap: 2px; padding: 8px 12px; }
   .slash-summary { width: 100%; }
 }
 .composer-inner { max-width: 720px; margin: 0 auto; display: flex; align-items: flex-end; gap: 8px; }
@@ -490,6 +504,7 @@ body.offline .thread { opacity: .45; transition: opacity .4s; }
 }
 .field textarea::placeholder { color: var(--text-3); }
 .field:focus-within { box-shadow: inset 0 0 0 2px var(--primary); }
+body.dropping .composer .field { box-shadow: inset 0 0 0 2px var(--primary); }
 .fab.tonal { background: var(--primary-container); color: var(--on-primary-container); }
 .fab:disabled { background: color-mix(in srgb, var(--text) 12%, transparent); color: color-mix(in srgb, var(--text) 38%, transparent); cursor: default; }
 .fab .square { width: 14px; height: 14px; border-radius: 4px; background: currentColor; }
@@ -757,6 +772,8 @@ body:not([data-tab="chat"]) .callbar { background: var(--container); border-radi
 .wcard.approval .secret-eye:disabled { opacity: .5; cursor: default; }
 .wcard.approval .secret-value { font: 14px var(--mono); color: var(--text); background: var(--surface); border: 1.5px solid var(--container-highest); border-radius: 12px; padding: 10px 12px; outline: none; resize: vertical; }
 .wcard.approval .secret-value:focus { border-color: var(--primary); }
+/* A multiline secret masks like a password field; the reveal eye toggles this class. */
+.wcard.approval .secret-value.masked { -webkit-text-security: disc; }
 .wcard.approval .secret-box .err { min-height: 0; font-size: 13px; }
 .wcard.approval .secret-box small { font-size: 12.5px; color: var(--text-3); padding: 0 4px; }
 .tag { font: 500 11px/16px var(--sans); font-style: normal; padding: 0 6px; border-radius: 6px; background: var(--container-high); color: var(--text-2); }
@@ -829,7 +846,7 @@ body:not([data-tab="chat"]) .composer { display: none; }
 .dbtn span { display: inline; }
 .dbtn.stop { background: color-mix(in srgb, var(--error) 16%, var(--container)); color: var(--error); }
 .dbtn .square { width: 12px; height: 12px; border-radius: 3px; background: currentColor; }
-.dbtn:disabled { opacity: .5; }
+.dbtn:disabled { opacity: .5; pointer-events: none; }
 .qopt .sent { margin-left: auto; font-size: 12px; color: var(--primary); }
 .taskd { flex: none; border-radius: 16px; background: var(--container-high); overflow: hidden; }
 .taskd-head { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 8px 14px 8px 10px; border: 0; background: none; text-align: left; }
@@ -919,7 +936,7 @@ body.spage-open { overflow: hidden; }
 .asearch input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; color: var(--text); font: var(--type-body-l); }
 .asearch input::-webkit-search-cancel-button { filter: invert(.7); }
 .asearch:focus-within { box-shadow: inset 0 0 0 2px var(--primary); }
-mark { background: color-mix(in srgb, var(--primary) 30%, transparent); color: inherit; border-radius: 3px; padding: 0 1px; }
+mark { background: color-mix(in srgb, var(--primary) 22%, transparent); color: inherit; border-radius: 3px; padding: 0 1px; }
 .agent.shit { align-items: flex-start; }
 .agent.shit .sub { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow-wrap: anywhere; }
 .agent.shit .who { color: var(--text-2); font-weight: 500; }
@@ -1084,7 +1101,7 @@ mark { background: color-mix(in srgb, var(--primary) 30%, transparent); color: i
 .agroup.ask .agent .sub { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 20px; }
 .agroup.ask .agent .proj { color: var(--on-warn-container) !important; }
 .tile {
-  flex: none; border-radius: 14px; display: grid; place-items: center; color: var(--c); background: color-mix(in srgb, var(--c) 18%, transparent); width: 44px;
+  flex: none; border-radius: 14px; display: grid; place-items: center; color: color-mix(in srgb, var(--c) 50%, var(--text)); background: color-mix(in srgb, var(--c) 18%, transparent); width: 44px;
   height: 44px; transition: border-radius var(--spring-ms) var(--spring);
 }
 .tile.ask { background: var(--warn); color: var(--on-warn); border-radius: var(--shape-lg); }
@@ -1655,7 +1672,7 @@ code { font-size: 14px; }
   display: block; margin-top: 8px; padding: 0 16px; border: 0; border-radius: var(--shape-full); background: var(--tonal); color: var(--on-tonal);
   font: 500 14px/20px var(--sans); min-height: 48px;
 }
-.snack button { flex: none; border: 0; background: none; color: var(--inverse-primary); font: 600 14px var(--sans); min-height: 48px; padding: 0 16px; border-radius: 24px; }
+.snack button { flex: none; border: 0; background: color-mix(in srgb, var(--surface) 12%, transparent); color: var(--surface); font: 600 14px var(--sans); min-height: 48px; padding: 0 16px; border-radius: 24px; }
 .snack .snack-x { width: 40px; height: 40px; min-height: 40px; padding: 0; border-radius: 50%; display: grid; place-items: center; color: inherit; opacity: .8; }
 .snack:has(button) { display: flex; align-items: center; gap: 4px; min-width: min(344px, calc(100vw - 32px)); padding: 4px 4px 4px 16px; }
 .snack[hidden], .snack:has(button)[hidden] { display: none; }
@@ -1931,7 +1948,8 @@ textarea.sfield { min-height: 120px; max-height: 40dvh; overflow-y: auto; }
 }
 .squote span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .squote svg { flex: none; }
-.squote button { flex: none; width: 28px; height: 28px; margin: -6px -4px -6px 0; border: 0; border-radius: 14px; background: none; color: inherit; display: grid; place-items: center; }
+.squote button { position: relative; overflow: visible; flex: none; width: 28px; height: 28px; margin: -6px -4px -6px 0; border: 0; border-radius: 14px; background: none; color: inherit; display: grid; place-items: center; }
+.squote button::before { content: ""; position: absolute; inset: -10px; }
 .sbar .back {
   flex: none; width: 48px; height: 48px; border-radius: 24px; border: 0; background: none; display: grid; place-items: center; color: var(--text); position: relative;
   overflow: visible;
@@ -2118,10 +2136,11 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
 
 /* The "[swarm: title]" pill on a member's card or row in the chat. */
 .swarm-pill {
-  display: inline-flex; align-items: center; min-height: 24px; padding: 1px 10px; margin-left: 6px;
+  position: relative; overflow: visible; display: inline-flex; align-items: center; min-height: 24px; padding: 1px 10px; margin-left: 6px;
   border: 0; border-radius: var(--shape-full); background: var(--primary-container);
   color: var(--on-primary-container); font: var(--type-label-m); cursor: pointer; vertical-align: middle;
 }
+.swarm-pill::before { content: ""; position: absolute; inset: -12px -6px; }
 
 /* The swarm page: roster pills, the board feed, the action row, the composer. */
 .swarm-bar .sub { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
@@ -2132,7 +2151,7 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
 .swarm-roster, .swarm-board, .swarm-actions { display: flex; flex-direction: column; gap: 10px; }
 .swarm-pills { display: flex; flex-wrap: wrap; gap: 8px; }
 .swarm-member {
-  display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 14px 6px 10px;
+  display: inline-flex; align-items: center; gap: 8px; min-height: var(--target); padding: 6px 14px 6px 10px;
   border: 0; border-radius: var(--shape-full); background: var(--container); color: var(--text);
   font: var(--type-label-l); cursor: pointer;
 }
@@ -2163,10 +2182,11 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
 
 /* The compact chip on a task row that belongs to a swarm. */
 .swarm-chip {
-  display: inline-flex; align-items: center; gap: 4px; flex: none; min-height: 22px; padding: 1px 8px;
+  position: relative; overflow: visible; display: inline-flex; align-items: center; gap: 4px; flex: none; min-height: 22px; padding: 1px 8px;
   border: 0; border-radius: var(--shape-full); background: var(--primary-container);
   color: var(--on-primary-container); font: var(--type-label-m); cursor: pointer; vertical-align: middle;
 }
+.swarm-chip::before { content: ""; position: absolute; inset: -13px -6px; }
 .swarm-chip svg { flex: none; }
 
 /* A swarm sub-group header inside a project on the Tasks board. */
@@ -2187,14 +2207,16 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
 .dproj-hd-row { display: flex; align-items: center; gap: 4px; margin-top: 4px; }
 .dproj-hd { flex: 1; min-width: 0; min-height: 40px; }
 .dproj-hd:disabled { cursor: default; }
+.dproj-hd:disabled:hover::after { opacity: 0; }
 .dproj-hd .chev { flex: none; transition: transform var(--spring-fast-ms) var(--spring-fast); }
 .dproj-hd.open .chev { transform: rotate(90deg); }
 .dproj-hd .nbadge { position: static; flex: none; margin-left: auto; }
 .dproj-add {
-  flex: none; width: 40px; height: 40px; border: 0; border-radius: 50%;
+  position: relative; overflow: visible; flex: none; width: 40px; height: 40px; border: 0; border-radius: 50%;
   background: none; color: var(--text-3); display: grid; place-items: center;
   transition: background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
 }
+.dproj-add::before { content: ""; position: absolute; inset: -4px; }
 .dproj-add:hover { color: var(--text); }
 
 .dthreads-tree {
@@ -2303,3 +2325,8 @@ html.doc-hidden .ditem.dthread .tdot { animation-play-state: paused; }
 .tmeta-banner b { font: var(--type-label-m); color: var(--text-3); }
 .tmeta-banner p { margin: 0; font: var(--type-body-m); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tdyn { display: flex; flex-direction: column; gap: 8px; }
+
+/* Last so it wins the cascade over the dot's own pulse rule above. */
+@media (prefers-reduced-motion: reduce) {
+  .ditem.dthread .tdot { animation: none; }
+}

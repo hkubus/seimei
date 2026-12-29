@@ -1,5 +1,5 @@
 // The navigation drawer (M3 modal on compact, permanent rail at >=1080px): brand + nested project threads, search, agents, watches, files; usage and settings at its foot.
-import { $, S, hooks, brand, el, svg, fmtPct, short, when, reduced, ICON, syncChildren, viewing } from './util.js';
+import { $, S, hooks, brand, el, svg, fmtPct, short, when, reduced, ICON, syncChildren, viewing, focusTrap } from './util.js';
 import { fromWorker, fromSession, tile, pageOpen, activePage } from './agents.js';
 import { swarmPageOpen } from './swarms.js';
 import { PLUS, refreshAll, threadRowMenu } from './threads.js';
@@ -119,8 +119,14 @@ function recentAgents() {
 
 // Persistent drawer nodes so SSE ticks patch in place without dropping focus or restarting animations.
 let ui = null;
+// The Projects collapse and the Archived expansion survive a reload, like the tasks view does.
+const COLLAPSED_KEY = 'seimei.drawer.collapsed', ARCH_KEY = 'seimei.drawer.arch';
 let threadsCollapsed = false;
 let archOpenInline = false;
+try {
+  threadsCollapsed = localStorage.getItem(COLLAPSED_KEY) === '1';
+  archOpenInline = localStorage.getItem(ARCH_KEY) === '1';
+} catch {}
 const threadNodes = new Map();
 const archThreadNodes = new Map();
 const agentNodes = new Map();
@@ -139,6 +145,7 @@ function ensureUI() {
   projHead.append(el('span', null, 'Projects'), projChev);
   projHead.addEventListener('click', () => {
     threadsCollapsed = !threadsCollapsed;
+    try { localStorage.setItem(COLLAPSED_KEY, threadsCollapsed ? '1' : '0'); } catch {}
     renderDrawer();
   });
   const addThread = el('button', 'dproj-add sl');
@@ -159,6 +166,7 @@ function ensureUI() {
   darch.append(darchLbl, darchChev);
   darch.addEventListener('click', () => {
     archOpenInline = !archOpenInline;
+    try { localStorage.setItem(ARCH_KEY, archOpenInline ? '1' : '0'); } catch {}
     darch.classList.toggle('open', archOpenInline);
     if (archOpenInline) refreshAll(true).then(() => renderDrawer());
     renderDrawer();
@@ -418,9 +426,34 @@ function cancelClose() {
   wrap.classList.remove('closing');
 }
 
+let trap = null;
+
 function finishClose() {
   cancelClose();
   wrap.hidden = true;
+  trap?.release(false);
+  trap = null;
+  $('drawer-btn').setAttribute('aria-expanded', 'false');
+}
+
+// The rail is a landmark; only the compact drawer is a modal dialog.
+function syncModalRole() {
+  if (isRail()) {
+    panel.removeAttribute('role');
+    panel.removeAttribute('aria-modal');
+  } else {
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'true');
+  }
+}
+
+// Focus moves into the drawer and Tab stays there until it closes; drawerGone returns it.
+function focusPanel() {
+  panel.setAttribute('tabindex', '-1');
+  trap?.release(false);
+  trap = focusTrap(panel);
+  panel.focus({ preventScroll: true });
+  $('drawer-btn').setAttribute('aria-expanded', 'true');
 }
 
 function openDrawer() {
@@ -433,8 +466,7 @@ function openDrawer() {
     wrap.hidden = false;
     renderDrawer();
     loadWatches();
-    panel.setAttribute('tabindex', '-1');
-    panel.focus({ preventScroll: true });
+    focusPanel();
     return;
   }
   if (drawerOpen()) return;
@@ -444,8 +476,7 @@ function openDrawer() {
   if (!history.state?.drawer) history.pushState({ drawer: true }, '');
   renderDrawer();
   loadWatches();
-  panel.setAttribute('tabindex', '-1');
-  panel.focus({ preventScroll: true });
+  focusPanel();
 }
 
 function pick(run) {
@@ -470,6 +501,7 @@ export function closeDrawer() {
 }
 
 desktop.addEventListener('change', () => {
+  syncModalRole();
   if (isRail()) {
     const hadBack = backing;
     reopen = false;
@@ -483,6 +515,7 @@ desktop.addEventListener('change', () => {
     loadWatches();
   }
 });
+syncModalRole();
 if (isRail()) requestAnimationFrame(() => { renderDrawer(); loadWatches(); });
 
 // popstate: the drawer's entry is gone; then the pick, if any.

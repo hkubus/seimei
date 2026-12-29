@@ -1,5 +1,5 @@
 // One bottom sheet, filled with a details view, a picker, or a menu.
-import { $, el, reduced } from './util.js';
+import { $, el, reduced, focusTrap } from './util.js';
 
 export const sheet = { wrap: $('sheet-wrap'), body: $('sheet-body'), view: null, beforeClose: null };
 const panel = $('sheet');
@@ -8,8 +8,15 @@ let closeTimer = null;
 let onEnd = null;
 let backing = false;
 let reopened = false;
+let trap = null;
 
 export const sheetOpen = () => !sheet.wrap.hidden && !sheet.wrap.classList.contains('closing');
+
+// The dialog's accessible name follows its content, whichever order callers fill and show it.
+new MutationObserver(() => {
+  const name = sheet.body.querySelector('h2, .mwho, .local-name');
+  panel.setAttribute('aria-label', name ? name.textContent.slice(0, 80) : 'Dialog');
+}).observe(sheet.body, { childList: true, subtree: true, characterData: true });
 
 function cancelClose() {
   if (onEnd) {
@@ -27,6 +34,8 @@ function finishClose() {
   cancelClose();
   sheet.wrap.hidden = true;
   sheet.body.replaceChildren();
+  trap?.release();
+  trap = null;
 }
 
 export function showSheet(view) {
@@ -38,6 +47,12 @@ export function showSheet(view) {
   sheet.body.classList.add('scroll');
   sheet.wrap.hidden = false;
   if (switched) sheet.body.scrollTop = 0;
+  if (!wasOpen) {
+    // A freshly opened sheet is a modal dialog: focus moves into it and Tab stays there until it closes.
+    trap?.release(false);
+    trap = focusTrap(panel);
+    trap.focus(panel);
+  }
   if (backing) {
     // A close's history.back() is still in flight; re-push once its popstate settles.
     reopened = true;
