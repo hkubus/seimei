@@ -1392,7 +1392,8 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
         format!("{} of {}", hits.len(), all_items.len())
     };
 
-    let back_hover = state_layer_hover(t.text, gpui::transparent_black());
+    let back_base_bg = t.text.with_alpha(0.0);
+    let back_hover = state_layer_hover(t.text, back_base_bg);
     let header = div()
         .w_full()
         .min_h(px(48.0))
@@ -1404,6 +1405,7 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
                 .id("tarch-back")
                 .size(px(40.0))
                 .rounded_full()
+                .bg(back_base_bg)
                 .flex()
                 .items_center()
                 .justify_center()

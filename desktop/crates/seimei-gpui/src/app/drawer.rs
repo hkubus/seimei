@@ -291,8 +291,9 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
     } else {
         (0, false)
     };
-    let hd_hover = state_layer_hover(t.text, gpui::transparent_black());
-    let hd_press = state_layer_press(t.text, gpui::transparent_black());
+    let hd_base_bg = t.text.with_alpha(0.0);
+    let hd_hover = state_layer_hover(t.text, hd_base_bg);
+    let hd_press = state_layer_press(t.text, hd_base_bg);
     let mut proj_hd = M3Type::LABEL_MD
         .apply(
             div()
@@ -302,6 +303,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                 .min_h(px(40.0))
                 .px(px(16.0))
                 .rounded_full()
+                .bg(hd_base_bg)
                 .text_color(t.text_3)
                 .flex()
                 .items_center()
@@ -334,6 +336,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         .flex_none()
         .size(px(40.0))
         .rounded_full()
+        .bg(hd_base_bg)
         .flex()
         .items_center()
         .justify_center()
@@ -428,8 +431,9 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
 
         if app.state.threads_archived_count > 0 {
             let open_arch = app.state.drawer_archived_threads_open;
-            let arch_hover = state_layer_hover(t.text, gpui::transparent_black());
-            let arch_press = state_layer_press(t.text, gpui::transparent_black());
+            let arch_base_bg = t.text.with_alpha(0.0);
+            let arch_hover = state_layer_hover(t.text, arch_base_bg);
+            let arch_press = state_layer_press(t.text, arch_base_bg);
             let arch_btn = M3Type::LABEL_LG
                 .apply(
                     div()
@@ -438,6 +442,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                         .min_h(px(48.0))
                         .px(px(16.0))
                         .rounded_full()
+                        .bg(arch_base_bg)
                         .flex()
                         .items_center()
                         .gap(px(10.0))
