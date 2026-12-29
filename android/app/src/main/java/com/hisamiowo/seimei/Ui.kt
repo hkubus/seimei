@@ -326,7 +326,7 @@ class MainActivity : ComponentActivity() {
     /** A tapped notification names the tab it is about. */
     private fun openTab(intent: Intent?) {
         intent?.getStringExtra("tab")?.takeIf { it in TABS }?.let { vm.show(it) }
-        // A side thread's ping opens its page.
+        // A thread notification opens that thread.
         intent?.getStringExtra("thread")?.takeIf { it.isNotEmpty() }?.let { vm.openThread(it) }
         intent?.removeExtra("thread")
         // "Reply ready": the chat opens at that message.
@@ -562,14 +562,14 @@ fun status(vm: Seimei): Status = when {
     // Offline and an approval have their own cards; the header doesn't repeat them
     !vm.online && vm.awaySince != null -> Status("away", "")
     !vm.online -> Status("connecting", "Connecting…")
-    !vm.connected -> Status("starting", "Session starting…")
+    !vm.connected && vm.activeThreadId == null -> Status("starting", "Session starting…")
     vm.waiting > 0 -> Status("waiting", "")
     vm.busy -> Status("working", "Working")
     else -> Status("idle", "")
 }
 
-val TABS = listOf("chat", "search", "threads", "agents", "watches", "files", "usage", "settings")
-val TITLES = mapOf("chat" to "seimei", "search" to "Search", "threads" to "Side threads", "agents" to "Agents", "watches" to "Watches",
+val TABS = listOf("chat", "search", "agents", "watches", "files", "usage", "settings")
+val TITLES = mapOf("chat" to "seimei", "search" to "Search", "agents" to "Agents", "watches" to "Watches",
     "files" to "Files", "usage" to "Usage", "settings" to "Settings")
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
@@ -681,7 +681,6 @@ fun AppScreen(vm: Seimei) {
                 when (tab) {
                     "chat" -> Lanes(vm, still)
                     "search" -> SearchTab(vm)
-                    "threads" -> ThreadsTab(vm)
                     "agents" -> AgentsTab(vm)
                     "watches" -> WatchesTab(vm)
                     "files" -> FilesTab(vm)
@@ -745,6 +744,8 @@ fun AppScreen(vm: Seimei) {
     }
     }
     if (vm.about) AboutSheet(vm) { vm.about = false }
+    if (vm.showCreateThread) ThreadFormSheet(vm, editing = null) { vm.showCreateThread = false }
+    vm.threadSettingsId?.let { tid -> ThreadSettingsSheet(vm, tid) { vm.threadSettingsId = null } }
     vm.localPreview?.let { LocalFileSheet(vm, it) { vm.localPreview = null } }
     vm.localImageViewer?.let { LocalLightbox(vm, it) { vm.localImageViewer = null } }
     vm.openArtifact?.let { ArtifactSheet(vm, it) { vm.openArtifact = null } }
@@ -759,7 +760,10 @@ private fun Lanes(vm: Seimei, still: Boolean) {
         if (still) EnterTransition.None togetherWith ExitTransition.None
         else slideInHorizontally(ExpressiveMotion.defaultSpatial()) { it * dir } togetherWith
             slideOutHorizontally(ExpressiveMotion.defaultSpatial()) { -it * dir }
-    }, label = "lane") { l -> if (l == "k") TasksTab(vm) else ChatTab(vm, l) }
+    }, label = "lane") { l ->
+        if (l == "k") TasksTab(vm)
+        else androidx.compose.runtime.key(vm.activeThreadId) { ChatTab(vm, l) }
+    }
 }
 
 /** Predictive back for a screen: during the gesture it shrinks toward 90% and leans to the swipe edge (8dp margin, rounded corners).
@@ -826,7 +830,8 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
     Row(Modifier.background(barColor(vm)).statusBarsPadding().fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
         val count = drawerNewsCount(vm)
-        val asking = agentCounts(vm).second > 0
+        val asking = agentCounts(vm).second > 0 ||
+            vm.threads.any { it.str("id") != vm.activeThreadId && it.optInt("pending_cards") > 0 }
         val hasUpdate = vm.release != null
         val menuDesc = when {
             count > 0 -> "Open menu, $count waiting"
@@ -849,10 +854,16 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
                 Icon(Icons.menu, menuDesc, tint = if (hasUpdate) cs.primary else LocalContentColor.current)
             }
         }
+        val activeThread = vm.activeThread
+        val titleText = if (vm.tab == "chat") activeThread?.str("name")?.ifEmpty { null } ?: vm.brand else TITLES[vm.tab]!!
+        val threadSub = if (vm.tab == "chat" && activeThread != null) {
+            val proj = activeThread.str("project")
+            if (proj.isNotEmpty() && proj != titleText) proj else ""
+        } else ""
         Spacer(Modifier.width(4.dp))
         Column(Modifier.weight(1f)) {
             Text(
-                if (vm.tab == "chat") vm.brand else TITLES[vm.tab]!!,
+                titleText,
                 style = MaterialTheme.typography.titleLarge,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -864,11 +875,17 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
                 color = dotColor(dot),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+            ) else if (threadSub.isNotEmpty()) Text(
+                threadSub,
+                style = MaterialTheme.typography.bodySmall,
+                color = LocalExtra.current.text3,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
-        if (vm.tab == "chat" && vm.voiceOn && CallService.call == null) HeaderTalkButton(vm)
-        if (vm.tab == "chat" || vm.tab == "threads") IconButton({ vm.openDraft() }, Modifier.size(48.dp)) {
-            Icon(Icons.compose, "New side thread", Modifier.size(22.dp))
+        if (vm.tab == "chat" && vm.activeThreadId == null && vm.voiceOn && CallService.call == null) HeaderTalkButton(vm)
+        if (vm.tab == "chat" && vm.activeThreadId != null) IconButton({ vm.threadSettingsId = vm.activeThreadId }, Modifier.size(48.dp)) {
+            Icon(Icons.tune, "Thread settings", Modifier.size(22.dp))
         }
     }
 }

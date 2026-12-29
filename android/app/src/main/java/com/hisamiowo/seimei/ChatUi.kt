@@ -210,10 +210,11 @@ fun ChatTab(vm: Seimei, lane: String) {
         delay(1400)
         flashing = null
     }
-    // Each lane comes back where it was left; at its newest row if the reader was following then
-    LaunchedEffect(Unit) {
+    // Each lane comes back where it was left per thread; at its newest row if the reader was following then.
+    val spotKey = "${vm.activeThreadId ?: "main"}:$lane"
+    LaunchedEffect(spotKey) {
         if (vm.goto != null) return@LaunchedEffect
-        val spot = vm.laneSpot[lane]
+        val spot = vm.laneSpot[spotKey]
         if (spot == null || spot.third) {
             state.scrollToItem(0)
             follow = true
@@ -225,7 +226,7 @@ fun ChatTab(vm: Seimei, lane: String) {
     // Going away brings the reader to the end, where the away block says so (as the web does)
     val away = !vm.online && vm.awaySince != null
     LaunchedEffect(away) { if (away) state.animateScrollToItem(0) }
-    DisposableEffect(Unit) { onDispose { vm.laneSpot[lane] = Triple(state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset, follow) } }
+    DisposableEffect(spotKey) { onDispose { vm.laneSpot[spotKey] = Triple(state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset, follow) } }
     LaunchedEffect(state) { snapshotFlow { state.canScrollBackward }.collect { vm.lifted = it } }
     // Rows that came in since the reader left the end (including hoisted late replies): the jump button counts them
     var leftMaxId by remember { mutableStateOf<Long?>(null) }
@@ -279,15 +280,31 @@ fun ChatTab(vm: Seimei, lane: String) {
         Text("Nothing yet", Modifier.align(Alignment.Center).padding(horizontal = 48.dp),
             style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text3, textAlign = TextAlign.Center)
     } else if (!traj && vm.items.isEmpty() && vm.pending.isEmpty() && !vm.hasOlder && vm.online) {
+        val thread = vm.activeThread
         Column(
             Modifier.align(Alignment.Center).padding(horizontal = 40.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Mark(64)
-            Text(vm.brand, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Medium)
-            Text("Ask anything, or share a photo or file.", style = MaterialTheme.typography.bodyMedium,
-                color = LocalExtra.current.text3, textAlign = TextAlign.Center)
+            if (thread != null) {
+                Box(
+                    Modifier.size(64.dp).clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.thread, null, Modifier.size(30.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                }
+                Text(thread.str("name").ifEmpty { "Thread" }, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Medium)
+                val sub = thread.str("cwd").takeIf { it.isNotEmpty() }?.let(::home)
+                    ?: thread.str("project").takeIf { it.isNotEmpty() }
+                    ?: "Project thread"
+                Text(sub, style = MaterialTheme.typography.bodyMedium,
+                    color = LocalExtra.current.text3, textAlign = TextAlign.Center)
+            } else {
+                Mark(64)
+                Text(vm.brand, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Medium)
+                Text("Ask anything, or share a photo or file.", style = MaterialTheme.typography.bodyMedium,
+                    color = LocalExtra.current.text3, textAlign = TextAlign.Center)
+            }
         }
     }
     // Scrolled up: a way back, with how many rows came in below. An unanswered card above the view comes first.
@@ -575,9 +592,9 @@ fun UserMsg(m: Item.Msg, vm: Seimei, onPicture: (String) -> Unit) {
         }
     }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
-    // Sent from a side thread: the thread's line above, one tap from it
-    if (m.thread.isNotEmpty()) EvLine(m.threadName.ifEmpty { "Side thread" }, " · Side thread", "", modifier = Modifier.padding(bottom = 6.dp)) {
-        vm.openThread(m.thread)
+    // Origin thread link above a message when present.
+    if (m.thread.isNotEmpty()) EvLine(m.threadName.ifEmpty { "Thread" }, " · Thread", "", modifier = Modifier.padding(bottom = 6.dp)) {
+        vm.selectThread(m.thread)
     }
     // Not the user's own words: who wrote them ("seimei" in a thread)
     if (m.sender.isNotEmpty()) Text(m.sender, Modifier.padding(end = 4.dp, bottom = 4.dp), style = MaterialTheme.typography.labelMedium,
@@ -819,7 +836,7 @@ fun LocalChip(vm: Seimei, f: LocalRef, modifier: Modifier = Modifier) {
     }
 }
 
-/** A message of seimei's. In the chat ([chat]) a long press opens Reply, Ask on the side and Copy, and an offer adds Ask on the side under it. */
+/** A message of the agent's. In the chat ([chat]) a long press opens Reply and Copy. */
 @Composable
 fun AssistantMsg(m: Item.Msg, vm: Seimei, chat: Boolean = false) {
     var time by remember { mutableStateOf(false) }
@@ -852,7 +869,6 @@ fun AssistantMsg(m: Item.Msg, vm: Seimei, chat: Boolean = false) {
             }
         }
         if (m.reply > 0) TonalPill("Reply in chat") { vm.replyIn(ReplyTo(m.reply, m.text, "t")) }
-        if (m.offer && chat) TonalPill("Ask on the side") { vm.openDraft(ReplyTo(id, m.text, "c")) }
     }
     if (menu) MsgMenu(vm, m, id) { menu = false }
 }
@@ -861,7 +877,7 @@ private val WHITESPACE_RE = Regex("\\s+")
 private val SENTENCE_SPLIT_RE = Regex("(?<=[.!?])\\s")
 private val CMD_WORD_RE = Regex("[\\s'\"=]+")
 
-/** Reply, Ask on the side, Copy: a message of seimei's, held. */
+/** Reply and Copy: a message of the agent's, held. */
 @Composable
 fun MsgMenu(vm: Seimei, m: Item.Msg, id: Long, done: () -> Unit) {
     val clip = LocalClipboard.current
@@ -879,7 +895,6 @@ fun MsgMenu(vm: Seimei, m: Item.Msg, id: Long, done: () -> Unit) {
         }
         Column {
             Opt(Icons.reply, "Reply") { vm.replyIn(ReplyTo(id, m.text, "c")) }
-            Opt(Icons.thread, "Ask on the side") { vm.openDraft(ReplyTo(id, m.text, "c")) }
             Opt(Icons.copy, "Copy") {
                 scope.launch { clip.setClipEntry(ClipEntry(android.content.ClipData.newPlainText("message", m.text))) }
                 vm.snack = "Copied"
@@ -1941,10 +1956,11 @@ fun Composer(vm: Seimei) {
                         }, leadingIcon = { Icon(Icons.doc, null) })
                     }
                 }
-                DraftField(vm.draft, vm::edit, "Message ${vm.brand}", "chat", d,
+                val placeholder = vm.activeThread?.str("name")?.ifEmpty { null }?.let { "Message $it" } ?: "Message ${vm.brand}"
+                DraftField(vm.draft, vm::edit, placeholder, "chat", d,
                     Modifier.weight(1f).padding(start = 8.dp, end = if (vm.asrOn) 0.dp else 16.dp, top = 15.dp, bottom = 15.dp),
                     maxLines = 7, focus = focus, onReceiveContent = vm::attachFromKeyboard)
-                if (vm.asrOn) MicSlot(d, "chat", enabled = true) { vm.asrHint("seimei", vm.draft) }
+                if (vm.asrOn) MicSlot(d, "chat", enabled = true) { vm.asrHint(vm.activeThreadId ?: "seimei", vm.draft) }
             }
             Spacer(Modifier.width(8.dp))
             val typing = vm.draft.isNotBlank() || vm.attachments.isNotEmpty()

@@ -155,7 +155,7 @@ object Push {
                     .addRemoteInput(input).setAuthenticationRequired(true).setAllowGeneratedReplies(false).build())
             }
         }
-        // The reply ping and a side thread's: answer from the shade (RemoteInput), or open the chat or the thread
+        // The reply ping and a thread reply: answer from the shade (RemoteInput), or open the chat or thread.
         val thread = d["thread"]?.takeIf { tag.startsWith("thread:") }
         if ((tag == "reply" || thread != null) && unlocked) {
             val input = RemoteInput.Builder(Reply.KEY).setLabel(if (thread != null) "Reply to $title" else "Reply to $brand").build()
@@ -224,7 +224,7 @@ class Decide : BroadcastReceiver() {
     }
 }
 
-/** Reply on the reply ping (or a side thread's): the text goes to the chat (or the thread) through the unlocked session.
+/** Reply on the reply ping (or a project thread's): the text goes to the chat (or the thread) through the unlocked session.
  * The notification then shows what was sent.
  * On failure it keeps the text, so nothing typed is lost. */
 class Reply : BroadcastReceiver() {

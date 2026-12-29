@@ -69,8 +69,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.ui.draw.shadow
 import androidx.compose.material3.DropdownMenuItem
@@ -89,6 +87,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -124,10 +123,27 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-/** Working agents, and how many things wait on the user. */
+/** Working standalone agents, and how many wait on the user. Thread-owned workers count on their owners. */
 fun agentCounts(vm: Seimei): Pair<Int, Int> {
-    val all = (vm.workers.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) }).filter { !it.archived }
+    val all = (vm.workers.filter { it.str("owner_thread").isEmpty() }.map(::fromWorker) +
+        vm.sessions.map { fromSession(it, vm.seen) }).filter { !it.archived }
     return all.count { it.state == "work" } to all.count { it.state == "ask" }
+}
+
+private data class ThreadWorkerGroup(
+    val threadId: String,
+    val threadName: String,
+    val members: List<Agent>,
+    val asking: Int,
+    val working: Int,
+    val latest: Double,
+)
+
+private fun memberOrder(state: String): Int = when (state) {
+    "ask" -> 0
+    "work" -> 1
+    "idle" -> 2
+    else -> 3
 }
 
 // ---------- the list ----------
@@ -146,20 +162,74 @@ fun AgentsTab(vm: Seimei) {
     }
     if (vm.archOpen) return ArchiveList(vm, now)
     var showAll by remember { mutableStateOf(false) }
+    val expandedThreads = remember { mutableStateMapOf<String, Boolean>() }
     val (items, ask, work, idle) = remember(vm.workers, vm.sessions, vm.seen) {
-        val active = (vm.workers.filter { it.str("state") in ACTIVE }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
-            .filter { !it.archived }
+        // Thread-owned workers show inside their own group cards.
+        val active = (vm.workers.filter { it.str("state") in ACTIVE && it.str("owner_thread").isEmpty() }.map(::fromWorker) +
+            vm.sessions.map { fromSession(it, vm.seen) }).filter { !it.archived }
         fun by(st: String) = active.filter { it.state == st }.sortedByDescending { it.since }
         listOf(active, by("ask"), by("work"), by("idle"))
     }
     // One given to the user (released) is with their sessions now.
     val done = remember(vm.allWorkers, vm.workers) {
-        (vm.allWorkers ?: vm.workers).filter { it.str("state") !in ACTIVE && !it.optBoolean("archived") && it.str("state") != "released" }
+        (vm.allWorkers ?: vm.workers).filter {
+            it.str("state") !in ACTIVE && !it.optBoolean("archived") && it.str("state") != "released" &&
+                it.str("owner_thread").isEmpty()
+        }
             .sortedByDescending { it.optDouble("updated") }
             .map(::fromWorker)
     }
+    val threadGroups = remember(vm.workers, vm.allWorkers, vm.threads, vm.allThreads) {
+        val byId = linkedMapOf<String, JSONObject>()
+        for (w in vm.workers) {
+            val id = w.str("id")
+            if (id.isNotEmpty()) byId[id] = w
+        }
+        for (w in vm.allWorkers.orEmpty()) {
+            val id = w.str("id")
+            if (id.isNotEmpty() && id !in byId) byId[id] = w
+        }
+        val threadNames = buildMap {
+            for (t in vm.allThreads.orEmpty()) {
+                val id = t.str("id")
+                val name = t.str("name")
+                if (id.isNotEmpty() && name.isNotEmpty()) put(id, name)
+            }
+            for (t in vm.threads) {
+                val id = t.str("id")
+                val name = t.str("name")
+                if (id.isNotEmpty() && name.isNotEmpty()) put(id, name)
+            }
+        }
+        val grouped = linkedMapOf<String, MutableList<JSONObject>>()
+        for (w in byId.values) {
+            if (w.optBoolean("archived") || w.str("state") == "released") continue
+            val tid = w.str("owner_thread")
+            if (tid.isEmpty()) continue
+            grouped.getOrPut(tid) { mutableListOf() }.add(w)
+        }
+        grouped.map { (tid, rows) ->
+            val members = rows.map(::fromWorker).sortedWith(compareBy<Agent> { memberOrder(it.state) }.thenByDescending { it.since })
+            val name = threadNames[tid]
+                ?: rows.firstNotNullOfOrNull { it.str("owner_thread_name").takeIf(String::isNotEmpty) }
+                ?: tid
+            val latest = rows.maxOfOrNull { maxOf(it.optDouble("updated", 0.0), it.optDouble("created", 0.0)) } ?: 0.0
+            ThreadWorkerGroup(
+                threadId = tid,
+                threadName = name,
+                members = members,
+                asking = members.count { it.state == "ask" },
+                working = members.count { it.state == "work" },
+                latest = latest,
+            )
+        }.sortedWith(
+            compareByDescending<ThreadWorkerGroup> { it.asking > 0 }
+                .thenByDescending { it.working > 0 }
+                .thenByDescending { it.latest },
+        )
+    }
     val archived = remember(vm.allWorkers, vm.workers, vm.sessions, vm.seen) { archivedAgents(vm) }
-    if (items.isEmpty() && done.isEmpty() && archived.isEmpty()) {
+    if (items.isEmpty() && done.isEmpty() && threadGroups.isEmpty() && archived.isEmpty()) {
         EmptyState(Icons.agents, "No shikigami or sessions yet", "Ask ${vm.brand} to summon a shikigami or open a terminal session.")
         return
     }
@@ -174,6 +244,31 @@ fun AgentsTab(vm: Seimei) {
                 val shape = segment(i, list.size, if (a.state == "ask") 28.dp else 20.dp, if (a.state == "ask") 8.dp else 4.dp)
                 if (a.state == "idle") SwipeToArchive(a, vm, shape) { AgentRow(a, now, shape = shape, gap = false) { vm.open(a) } }
                 else AgentRow(a, now, shape = shape) { vm.open(a) }
+            }
+        }
+        if (threadGroups.isNotEmpty()) {
+            item("h-threads") { GroupTitle("Threads", MAUVE) }
+            for (g in threadGroups) {
+                val open = expandedThreads[g.threadId] ?: (g.asking > 0 || g.working > 0)
+                item("tg-${g.threadId}") {
+                    ThreadGroupHeader(
+                        group = g,
+                        open = open,
+                        onToggle = { expandedThreads[g.threadId] = !open },
+                        onOpenThread = { vm.selectThread(g.threadId) },
+                    )
+                }
+                if (open) {
+                    itemsIndexed(g.members, key = { _, it -> "tg-${g.threadId}-${it.id}" }) { i, a ->
+                        val shape = if (i == g.members.lastIndex) RoundedCornerShape(4.dp, 4.dp, 20.dp, 20.dp) else RoundedCornerShape(4.dp)
+                        if (a.state == "idle" || a.state == "done") {
+                            SwipeToArchive(a, vm, shape) { AgentRow(a, now, shape = shape, gap = false) { vm.open(a) } }
+                        } else {
+                            AgentRow(a, now, shape = shape) { vm.open(a) }
+                        }
+                    }
+                }
+                item("tg-gap-${g.threadId}") { Spacer(Modifier.height(6.dp)) }
             }
         }
         if (done.isNotEmpty()) {
@@ -192,6 +287,50 @@ fun AgentsTab(vm: Seimei) {
             }
         }
         if (archived.isNotEmpty()) item("archived") { ArchivedRow(archived.size) { vm.archOpen = true } }
+    }
+}
+
+@Composable
+private fun ThreadGroupHeader(group: ThreadWorkerGroup, open: Boolean, onToggle: () -> Unit, onOpenThread: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val tk = LocalTokens.current
+    val x = LocalExtra.current
+    val shape = if (open) RoundedCornerShape(20.dp, 20.dp, 4.dp, 4.dp) else RoundedCornerShape(20.dp)
+    Row(
+        Modifier.fillMaxWidth().padding(bottom = if (open) 2.dp else 0.dp).heightIn(min = 56.dp).clip(shape)
+            .background(if (group.asking > 0) tk.warnContainer else cs.surfaceContainerHigh)
+            .clickable(onClick = onToggle)
+            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(if (open) Icons.expand else Icons.chev, null, Modifier.size(18.dp),
+            tint = if (group.asking > 0) tk.onWarnContainer else x.text3)
+        Spacer(Modifier.width(8.dp))
+        Icon(Icons.thread, null, Modifier.size(18.dp),
+            tint = if (group.asking > 0) tk.onWarnContainer else cs.primary)
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                group.threadName,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = if (group.asking > 0) tk.onWarnContainer else cs.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val counts = buildList {
+                if (group.asking > 0) add("${group.asking} asking")
+                if (group.working > 0) add("${group.working} working")
+                add("${group.members.size} total")
+            }.joinToString(" · ")
+            Text(
+                counts,
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                color = if (group.asking > 0) tk.onWarnContainer.copy(alpha = .85f) else x.text3,
+                maxLines = 1,
+            )
+        }
+        TextButton(onOpenThread) { Text("Open") }
     }
 }
 
@@ -425,10 +564,14 @@ fun AgentRow(a: Agent, now: Long, query: String = "", shape: Shape = RoundedCorn
                     // Who asks has an emphasized name
                     Text(a.name, style = MaterialTheme.typography.bodyLarge, fontWeight = if (ask) FontWeight.Bold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         color = if (ask) t.onWarnContainer else if (a.state == "done" || a.archived) LocalExtra.current.text2 else Color.Unspecified, modifier = Modifier.weight(1f, fill = false))
-                    // A thread that went to seimei says so
-                    if (a.sent > 0) Text("Sent", Modifier.padding(start = 8.dp).clip(RoundedCornerShape(8.dp)).background(cs.secondaryContainer)
-                        .padding(horizontal = 6.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall,
-                        color = cs.onSecondaryContainer)
+                    if (a.pinned) Icon(Icons.pin, "Pinned", Modifier.padding(start = 6.dp).size(14.dp),
+                        tint = if (ask) t.onWarnContainer else cs.primary)
+                    if (a.pendingCards > 0) Text("${a.pendingCards}", Modifier.padding(start = 8.dp).clip(RoundedCornerShape(8.dp)).background(t.warn)
+                        .padding(horizontal = 6.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = t.onWarn, fontWeight = FontWeight.SemiBold)
+                    else if (a.unread > 0) Text("${a.unread}", Modifier.padding(start = 8.dp).clip(RoundedCornerShape(8.dp)).background(cs.primary)
+                        .padding(horizontal = 6.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = cs.onPrimary, fontWeight = FontWeight.SemiBold)
                     if (a.quiet) Text("Quiet", Modifier.padding(start = 8.dp).clip(RoundedCornerShape(8.dp)).background(cs.surfaceContainerHigh)
                         .padding(horizontal = 6.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall,
                         color = LocalExtra.current.text2)
@@ -492,7 +635,6 @@ private fun sessionStoppable(pg: Page): Boolean =
 /** Why the composer cannot type into this session, or null. */
 fun blocked(pg: Page): String? {
     if (pg.kind == "worker") return null
-    if (pg.kind == "thread") return if (pg.row.str("shikigami").isNotEmpty()) "Now a shikigami" else null
     val ask = pg.ask
     // Without the terminal a message still goes through seimei (SendMessage), an answer does not.
     pg.reach?.let { if (pg.via !in setOf("seimei", "job") || ask != null) return if (ask != null) "Answer on the server" else it }
@@ -507,17 +649,12 @@ fun AgentPage(vm: Seimei, pg: Page) {
     BackHandler(enabled = pg.details) { pg.details = false }
     val gesture = predictiveBack(!pg.details) { vm.closePage() }
     val cs = MaterialTheme.colorScheme
-    val thread = pg.kind == "thread"
-    val draft = thread && pg.id.isEmpty()
     val a = when (pg.kind) {
         "worker" -> fromWorker(pg.row)
-        "thread" -> fromThread(pg.row)
         else -> fromSession(pg.row, vm.seen)
     }
     var zoom by remember { mutableStateOf<String?>(null) }
-    var sending by remember { mutableStateOf(false) }
     var confirmHandoff by remember { mutableStateOf(false) }
-    if (sending) SendSheet(vm, pg) { sending = false }
     if (confirmHandoff) {
         val isWorker = pg.kind == "worker"
         AlertDialog(
@@ -542,28 +679,12 @@ fun AgentPage(vm: Seimei, pg: Page) {
         Column(Modifier.fillMaxSize().statusBarsPadding().imePadding().then(if (!imeVisible) Modifier.navigationBarsPadding() else Modifier)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(start = 4.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(vm::closePage, Modifier.size(48.dp)) {
-                    if (thread && vm.unread > 0) {
-                        BadgedBox(badge = {
-                            Badge(containerColor = cs.primary, contentColor = cs.onPrimary) {
-                                Text(if (vm.unread > 99) "99+" else "${vm.unread}",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"))
-                            }
-                        }) {
-                            Icon(Icons.back, "Back, ${vm.unread} unread in chat", Modifier.size(22.dp))
-                        }
-                    } else {
-                        Icon(Icons.back, "Back", Modifier.size(22.dp))
-                    }
+                    Icon(Icons.back, "Back", Modifier.size(22.dp))
                 }
                 Column(Modifier.weight(1f)) {
                     // The name at 22, then the project (text-2, medium) and the state in its colour, at 12
-                    Text(if (draft) "New side thread" else a.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (thread) {
-                        val word = if (draft) "New" else if (a.state == "work") "Working" else if (pg.row.str("shikigami").isNotEmpty()) "Shikigami" else "Idle"
-                        Text(listOf(pg.row.str("model"), word).filter { it.isNotEmpty() }.joinToString(" · "), Modifier.padding(top = 2.dp),
-                            style = MaterialTheme.typography.labelMedium, maxLines = 1,
-                            color = if (a.state == "work") cs.primary else LocalExtra.current.text3)
-                    } else Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(a.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (a.project.isNotEmpty() && a.project != a.name) {
                             Text(
                                 a.project,
@@ -593,30 +714,15 @@ fun AgentPage(vm: Seimei, pg: Page) {
                 // Confirmed handoff between seimei and the user.
                 val canHand = if (pg.kind == "worker") pg.row.optBoolean("started", true) && pg.row.str("state") !in setOf("released", "starting")
                     else pg.row.opt("adoptable") as? Boolean ?: (pg.row.str("kind") in setOf("interactive", "background"))
-                // A thread's Share: once it has said something, while it is not a shikigami
-                if (thread && !draft && pg.row.str("shikigami").isEmpty() && pg.items.any { it is Item.Msg && it.role == "assistant" })
-                    FilledTonalButton({ sending = true }, Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Send to ${vm.brand}" },
-                        contentPadding = PaddingValues(horizontal = 16.dp)) {
-                        Text("Share", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, maxLines = 1)
-                    }
-                if (!thread && canHand) FilledTonalButton({ confirmHandoff = true }, Modifier.heightIn(min = 48.dp)
+                if (canHand) FilledTonalButton({ confirmHandoff = true }, Modifier.heightIn(min = 48.dp)
                     .semantics { contentDescription = if (pg.kind == "worker") "Take over ${a.name}" else "Hand ${a.name} off to ${vm.brand}" },
                     contentPadding = PaddingValues(horizontal = 16.dp)) {
                     Text(if (pg.kind == "worker") "Take over" else "Hand off", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, maxLines = 1)
                 }
                 Spacer(Modifier.width(8.dp))
-                if (!draft) ContextRing(a.context) { pg.details = true }
+                ContextRing(a.context) { pg.details = true }
             }
-            if (thread && pg.row.str("shikigami").isNotEmpty()) Row(
-                Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 4.dp).clip(RoundedCornerShape(16.dp))
-                    .background(cs.surfaceContainer).padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.check, null, Modifier.size(20.dp), tint = LocalExtra.current.text3)
-                Spacer(Modifier.width(12.dp))
-                Text("Became a shikigami", Modifier.weight(1f).padding(vertical = 6.dp), fontSize = 14.sp, lineHeight = 19.sp, color = LocalExtra.current.text2)
-                TextButton({ vm.openWorker(pg.row.str("shikigami")) }) { Text("Open") }
-            } else if (a.archived) Row(
+            if (a.archived) Row(
                 Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 4.dp).clip(RoundedCornerShape(16.dp))
                     .background(cs.surfaceContainer).padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -645,7 +751,7 @@ fun AgentPage(vm: Seimei, pg: Page) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 LazyColumn(
                     Modifier.fillMaxSize(), state = list, reverseLayout = true,
-                    // A short thread sits on the composer, as a chat does
+                    // A short log sits on the composer, as a chat does
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
                 ) {
                     pg.ask?.let { ask -> item("ask-${ask.str("tool_id")}") { QuestionCard(vm, pg, ask) } }
@@ -654,7 +760,7 @@ fun AgentPage(vm: Seimei, pg: Page) {
                     }
                     items(pg.sent.asReversed(), key = { "p" + it.cid }) { PendingMsg(it, vm) }
                     items(rows, key = { it.key }, contentType = { it::class }) { Row(it, vm, pg.live) { f -> zoom = f } }
-                    if (rows.isEmpty() && pg.sent.isEmpty() && !draft) item("empty") { NotePill("Nothing yet", "") }
+                    if (rows.isEmpty() && pg.sent.isEmpty()) item("empty") { NotePill("Nothing yet", "") }
                 }
                 if (!follow) {
                     Row(
@@ -680,7 +786,7 @@ fun AgentPage(vm: Seimei, pg: Page) {
             PageComposer(vm, pg, a)
         }
     }
-    if (pg.details) if (thread) ThreadDetails(vm, pg) else Details(vm, pg)
+    if (pg.details) Details(vm, pg)
     zoom?.let { Zoom(vm, it) { zoom = null } }
 }
 
@@ -754,13 +860,6 @@ fun PageComposer(vm: Seimei, pg: Page, a: Agent) {
         val note = pg.note ?: why
         if (note != null) Text(note, fontSize = 13.sp, color = if (pg.note != null) cs.error else LocalExtra.current.text3,
             modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp))
-        // A draft thread about a message of seimei's shows which one
-        val quote = pg.row.optJSONObject("quote")?.str("text")?.takeIf { pg.kind == "thread" && pg.id.isEmpty() && it.isNotEmpty() }
-        if (quote != null) Row(Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.reply, null, Modifier.size(16.dp), tint = LocalExtra.current.text3)
-            Spacer(Modifier.width(8.dp))
-            Text(anchorText(quote), fontSize = 13.sp, color = LocalExtra.current.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
         if (pg.files.isNotEmpty()) Row(Modifier.padding(bottom = 8.dp).sideScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             for (d in pg.files) Box(Modifier.clip(RoundedCornerShape(12.dp))) {
@@ -814,8 +913,7 @@ fun PageComposer(vm: Seimei, pg: Page, a: Agent) {
                     }
                 }
                 val hint = when {
-                    pg.kind == "thread" && pg.id.isEmpty() -> "Ask on the side"
-                    why != null -> if (pg.kind == "thread") why else "Can't reply from here right now"
+                    why != null -> "Can't reply from here right now"
                     asking -> "Your answer"
                     else -> "Message $name"
                 }

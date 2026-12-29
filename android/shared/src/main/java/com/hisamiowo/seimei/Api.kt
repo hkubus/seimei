@@ -82,6 +82,16 @@ class Api(server: String) {
         return JSONObject(String(call(req)))
     }
 
+    suspend fun patch(path: String, body: JSONObject = JSONObject()): JSONObject {
+        val req = request(path).patch(body.toString().toRequestBody(JSON)).build()
+        return JSONObject(String(call(req)))
+    }
+
+    suspend fun delete(path: String): JSONObject {
+        val req = request(path).delete().build()
+        return JSONObject(String(call(req)))
+    }
+
     /**
      * A call as the web page makes it (the password sign-in): with the server's own Origin, keeping the session cookie it sets.
      * The server checks the Origin against its configured one, so [base] must be that address.

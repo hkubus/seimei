@@ -118,6 +118,14 @@ data class Board(val tasks: List<Task>, val projects: List<Project>, val folded:
     /** Live tasks of projects that aren't paused. */
     val active get() = projects.filter { !it.paused }.flatMap { p -> p.live.filter { it.state != "paused" } }
     val nexts get() = nextOf(active).map { it.id }.toSet()
+
+    fun filtered(project: String?): Board {
+        val target = project?.trim()?.takeIf { it.isNotEmpty() } ?: return this
+        val keptTasks = tasks.filter { it.project.equals(target, ignoreCase = true) }
+        val keptProjects = projects.filter { it.name.equals(target, ignoreCase = true) }
+        val keptFolded = folded.filter { it.equals(target, ignoreCase = true) }
+        return Board(keptTasks, keptProjects, keptFolded, 0)
+    }
 }
 
 /** Within a project, a timeline: what waits for a check, the current item, the queue, what is parked. */
@@ -184,17 +192,20 @@ fun summary(p: Project): List<Pair<String, String>> {
 @Composable
 fun TasksTab(vm: Seimei) {
     val raw = vm.board
-    val b = remember(raw) { raw?.let(::board) }
+    val full = remember(raw) { raw?.let(::board) }
+    val projFilter = vm.activeTasksProjectFilter
+    val effectiveProject = if (vm.tasksShowAllProjects) null else projFilter
+    val b = remember(full, effectiveProject) { full?.filtered(effectiveProject) }
     var view by rememberSaveable { mutableStateOf("now") }
     // Done items shown in full, per project, and the paused projects: for this visit only, like the web page
     var doneShown by rememberSaveable { mutableStateOf(listOf<String>()) }
     var pausedShown by rememberSaveable { mutableStateOf(false) }
     var moreMine by rememberSaveable { mutableStateOf(false) }
-    if (vm.taskArchOpen) return TaskArchive(vm, b)
+    if (vm.taskArchOpen) return TaskArchive(vm, full)
     Column(Modifier.fillMaxSize()) {
-        if (b == null || (b.tasks.isEmpty() && b.archived == 0)) {
+        if (full == null || (full.tasks.isEmpty() && full.archived == 0)) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                if (b == null) {
+                if (full == null) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Loader(40.dp)
                         Text("Loading tasks…", style = MaterialTheme.typography.bodyMedium, color = LocalExtra.current.text3)
@@ -205,13 +216,50 @@ fun TasksTab(vm: Seimei) {
             }
             return@Column
         }
+        val shown = b ?: full
         val list = rememberLazyListState()
-        val nowBoard = remember(b) { now(b) }
+        val nowBoard = remember(shown) { now(shown) }
         LaunchedEffect(list) { snapshotFlow { list.canScrollBackward }.collect { vm.lifted = it } }
         LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp)) {
-            item(key = "view") { ViewSwitch(view) { view = it } }
-            if (view == "now") nowItems(vm, nowBoard, moreMine) { moreMine = true }
-            else allItems(vm, b, doneShown, pausedShown,
+            item(key = "view") {
+                if (projFilter != null) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ViewSwitch(view, Modifier.weight(1f)) { view = it }
+                        val cs = MaterialTheme.colorScheme
+                        val showAll = vm.tasksShowAllProjects
+                        Box(
+                            Modifier.height(48.dp).clip(RoundedCornerShape(24.dp))
+                                .background(if (showAll) cs.surfaceContainerHigh else cs.secondaryContainer)
+                                .clickable { vm.tasksShowAllProjects = !showAll }
+                                .padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                if (showAll) "All" else projFilter,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = if (showAll) cs.onSurface else cs.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                } else {
+                    ViewSwitch(view) { view = it }
+                }
+            }
+            if (effectiveProject != null && shown.tasks.isEmpty()) {
+                item(key = "empty-proj") {
+                    Text(
+                        "No open tasks in $effectiveProject",
+                        Modifier.fillMaxWidth().padding(top = 48.dp, start = 24.dp, end = 24.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = LocalExtra.current.text3,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            } else if (view == "now") nowItems(vm, nowBoard, moreMine) { moreMine = true }
+            else allItems(vm, shown, doneShown, pausedShown, effectiveProject,
                 fold = { doneShown = if (it in doneShown) doneShown - it else doneShown + it },
                 paused = { pausedShown = !pausedShown })
         }
@@ -220,12 +268,12 @@ fun TasksTab(vm: Seimei) {
 
 /** Now / All tasks: shared M3E connected button group. */
 @Composable
-private fun ViewSwitch(view: String, pick: (String) -> Unit) {
+private fun ViewSwitch(view: String, modifier: Modifier = Modifier, pick: (String) -> Unit) {
     ConnectedButtonGroup(
         options = listOf("now" to "Now", "all" to "All tasks"),
         selected = view,
         onSelect = pick,
-        modifier = Modifier.padding(vertical = 4.dp),
+        modifier = modifier.padding(vertical = 4.dp),
     )
 }
 
@@ -268,10 +316,10 @@ private fun LazyListScope.nowItems(vm: Seimei, n: Now, moreMine: Boolean, more: 
     }
 }
 
-private fun LazyListScope.allItems(vm: Seimei, b: Board, doneShown: List<String>, pausedShown: Boolean, fold: (String) -> Unit, paused: () -> Unit) {
+private fun LazyListScope.allItems(vm: Seimei, b: Board, doneShown: List<String>, pausedShown: Boolean, filteredProject: String?, fold: (String) -> Unit, paused: () -> Unit) {
     val nexts = b.nexts
     fun rows(ps: List<Project>) = ps.flatMap { p ->
-        val open = vm.boardOpen.optBoolean(p.name)
+        val open = filteredProject != null || vm.boardOpen.optBoolean(p.name)
         buildList<Pair<String, @Composable (Shape) -> Unit>> {
             add("p:${p.name}" to { s -> ProjectRow(p, open, s) { vm.toggleProject(p.name, !open) } })
             if (!open) return@buildList
@@ -308,7 +356,7 @@ private fun LazyListScope.allItems(vm: Seimei, b: Board, doneShown: List<String>
         }
     }
     if (held.isEmpty()) {
-        if (done > 0) item(key = "archived") { archived() }
+        if (filteredProject == null && done > 0) item(key = "archived") { archived() }
         return
     }
     item(key = "paused") {
@@ -326,7 +374,7 @@ private fun LazyListScope.allItems(vm: Seimei, b: Board, doneShown: List<String>
             row(if (i == rs.size - 1) RoundedCornerShape(4.dp, 4.dp, 20.dp, 20.dp) else RoundedCornerShape(4.dp))
         }
     }
-    if (done > 0) item(key = "archived") { archived() }
+    if (filteredProject == null && done > 0) item(key = "archived") { archived() }
 }
 
 /** The archive, in the Agents archive's form: every done item (today's from the board, older from the server) by day, searchable. */

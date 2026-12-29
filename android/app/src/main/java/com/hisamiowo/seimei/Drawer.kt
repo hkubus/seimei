@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.NavigationDrawerItem
@@ -91,21 +92,32 @@ import kotlin.math.abs
 import org.json.JSONObject
 import java.time.LocalDate
 
-// The navigation drawer (M3 modal look, its own swipe): seimei and search, the recent side threads, agents and watches, files; usage and settings at its foot.
+// The navigation drawer (M3 modal look, its own swipe): Main, projects list, search, agents, watches, files; usage and settings at its foot.
 // And the drawer's quieter pages: watches, files, settings.
 
-/** How many recent rows each section shows; its header opens the rest. */
-private const val RECENT_THREADS = 3
 private const val RECENT_AGENTS = 4
 private const val RECENT_WATCHES = 3
 
-/** Total waiting items shown on the menu badge: unread threads, agents waiting on the user, and unread chat messages. */
-fun drawerNewsCount(vm: Seimei): Int =
-    vm.threads.sumOf { maxOf(0, it.optInt("unread")) } + agentCounts(vm).second + if (!vm.chatInView) vm.unread else 0
+/** Total waiting items shown on the menu badge: thread pending cards/unreads, standalone asking agents, and Main unread messages. */
+fun drawerNewsCount(vm: Seimei): Int {
+    val viewingThread = vm.viewingThreadId
+    val threadAlerts = vm.threads.filter { !it.optBoolean("archived") && it.str("id") != viewingThread }.sumOf {
+        val cards = maxOf(0, it.optInt("pending_cards"))
+        if (cards > 0) cards else maxOf(0, it.optInt("unread"))
+    }
+    return threadAlerts + agentCounts(vm).second + if (!vm.chatInView) vm.unread else 0
+}
 
-/** The agents the user last heard from: what asks and works first, then named sessions before untitled idle ones. */
+/** Open threads ordered pinned-first, then newest updated/created. */
+fun sortedOpenThreads(threads: List<JSONObject>): List<JSONObject> =
+    threads.filter { !it.optBoolean("archived") }.sortedWith(
+        compareByDescending<JSONObject> { it.optBoolean("pinned") }
+            .thenByDescending { t -> t.optDouble("updated", 0.0).let { if (it > 0 && !it.isNaN()) it else t.optDouble("created", 0.0) } },
+    )
+
+/** The agents the user last heard from: what asks and works first, then named sessions before untitled idle ones. Thread-owned workers sit in their own groups. */
 private fun recentAgents(vm: Seimei): List<Agent> {
-    val items = (vm.workers.filter { it.str("state") != "released" }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
+    val items = (vm.workers.filter { it.str("state") != "released" && it.str("owner_thread").isEmpty() }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
         .filter { !it.archived }
     val named = items.filter { !it.untitled }
     val pool = if (named.isNotEmpty()) named else items
@@ -168,28 +180,162 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
 
     ModalDrawerSheet(drawerContainerColor = cs.surfaceContainer, drawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp)) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
+            val tk = LocalTokens.current
+            val openThreads = sortedOpenThreads(vm.threads)
+            val hasTree = openThreads.isNotEmpty() || vm.threadsArchived > 0
+            val collapsed = hasTree && vm.drawerThreadsCollapsed
+            val chatOn = tab == "chat" && vm.activeThreadId == null
             val n = vm.unread
-            Item(vm.brand, { Box(Modifier.size(24.dp).clip(CircleShape).background(cs.primaryContainer), contentAlignment = Alignment.Center) { Glyph(16.dp) } },
-                on = tab == "chat", trail = if (n > 0) ({ Text(if (n > 99) "99+" else "$n", style = numStyle, fontWeight = FontWeight.SemiBold, color = cs.primary) }) else null) {
-                vm.show("chat")
+            Item(
+                vm.brand,
+                { Box(Modifier.size(24.dp).clip(CircleShape).background(cs.primaryContainer), contentAlignment = Alignment.Center) { Glyph(16.dp) } },
+                on = chatOn,
+                trail = if (n > 0 && !chatOn) ({
+                    Box(Modifier.clip(CircleShape).background(cs.primary).padding(horizontal = 7.dp, vertical = 2.dp)) {
+                        Text(if (n > 99) "99+" else "$n", style = numStyle, fontWeight = FontWeight.Bold, color = cs.onPrimary)
+                    }
+                }) else null,
+            ) {
+                vm.selectThread(null)
             }
-            Item("Search", { Ico(Icons.search) }, on = tab == "search") { vm.show("search") }
-            Rule()
-            Head("Side threads", on = tab == "threads") { vm.show("threads") }
-            for (t in vm.threads.take(RECENT_THREADS)) {
-                val tid = t.str("id")
-                val u = t.optInt("unread")
-                Item(t.str("name"), { Ico(Icons.thread) },
-                    on = vm.page?.kind == "thread" && vm.page?.id == tid,
-                    trail = if (u > 0) ({ Text(if (u > 99) "99+" else "$u", style = numStyle, fontWeight = FontWeight.SemiBold, color = cs.primary) }) else null) {
-                    vm.openThread(tid)
+            val hiddenCards = if (collapsed) openThreads.sumOf { maxOf(0, it.optInt("pending_cards")) } else 0
+            val hiddenUnread = if (collapsed) openThreads.filter { it.str("id") != vm.activeThreadId }.sumOf { maxOf(0, it.optInt("unread")) } else 0
+            val hiddenBadge = if (hiddenCards > 0) hiddenCards else hiddenUnread
+            Row(
+                Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    Modifier.weight(1f).heightIn(min = 40.dp).clip(CircleShape)
+                        .clickable(enabled = hasTree) { vm.drawerThreadsCollapsed = !vm.drawerThreadsCollapsed }
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text("Projects", style = MaterialTheme.typography.labelMedium, color = x.text3)
+                    if (hasTree) {
+                        Icon(if (collapsed) Icons.chev else Icons.expand, null, Modifier.size(16.dp), tint = x.text3)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (hiddenBadge > 0) {
+                        Box(
+                            Modifier.clip(CircleShape)
+                                .background(if (hiddenCards > 0) tk.warn else cs.primary)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                if (hiddenBadge > 99) "99+" else "$hiddenBadge",
+                                style = numStyle,
+                                fontWeight = FontWeight.Bold,
+                                color = if (hiddenCards > 0) tk.onWarn else cs.onPrimary,
+                            )
+                        }
+                    }
+                }
+                IconButton({ pick { vm.showCreateThread = true } }, Modifier.size(40.dp)) {
+                    Icon(Icons.plus, "New project", Modifier.size(18.dp), tint = x.text3)
                 }
             }
-            if (vm.threadsArchived > 0) Item("Archived", { Ico(Icons.shelf) }) {
-                vm.show("threads")
-                vm.threadArchOpen = true
-                vm.loadThreads()
+            if (hasTree && !collapsed) {
+                Column(
+                    Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    for (t in openThreads) {
+                        val tid = t.str("id")
+                        val active = tab == "chat" && vm.activeThreadId == tid
+                        val cards = maxOf(0, t.optInt("pending_cards"))
+                        val u = maxOf(0, t.optInt("unread"))
+                        val hasUnread = u > 0 && !active
+                        val working = t.optBoolean("busy") || t.str("state") in setOf("running", "starting")
+                        val rowBg = when {
+                            active -> cs.primaryContainer
+                            cards > 0 -> tk.warnContainer
+                            else -> cs.surfaceContainer
+                        }
+                        val rowFg = when {
+                            active -> cs.onPrimaryContainer
+                            cards > 0 -> tk.onWarnContainer
+                            else -> x.text2
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .clip(CircleShape)
+                                .background(rowBg)
+                                .clickable { pick { vm.selectThread(tid) } }
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                t.str("name"),
+                                Modifier.weight(1f),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                color = rowFg,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (working && cards == 0) {
+                                Box(Modifier.size(8.dp).clip(CircleShape).background(if (active) cs.onPrimaryContainer else cs.primary))
+                            }
+                            if (cards > 0) {
+                                Box(Modifier.clip(CircleShape).background(tk.warn).padding(horizontal = 7.dp, vertical = 2.dp)) {
+                                    Text(if (cards > 99) "99+" else "$cards", style = numStyle, fontWeight = FontWeight.Bold, color = tk.onWarn)
+                                }
+                            } else if (hasUnread) {
+                                Box(Modifier.clip(CircleShape).background(cs.primary).padding(horizontal = 7.dp, vertical = 2.dp)) {
+                                    Text(if (u > 99) "99+" else "$u", style = numStyle, fontWeight = FontWeight.Bold, color = cs.onPrimary)
+                                }
+                            }
+                        }
+                    }
+                    if (vm.threadsArchived > 0) {
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(CircleShape)
+                                .clickable {
+                                    vm.drawerArchivedThreadsOpen = !vm.drawerArchivedThreadsOpen
+                                    if (vm.drawerArchivedThreadsOpen) vm.loadThreads()
+                                }
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text("Archived (${vm.threadsArchived})", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = x.text3, maxLines = 1)
+                            Icon(if (vm.drawerArchivedThreadsOpen) Icons.expand else Icons.chev, null, Modifier.size(18.dp), tint = x.text3)
+                        }
+                        if (vm.drawerArchivedThreadsOpen) {
+                            val archived = (vm.allThreads ?: emptyList()).filter { it.optBoolean("archived") }
+                                .sortedByDescending { t -> t.optDouble("updated", 0.0).let { if (it > 0 && !it.isNaN()) it else t.optDouble("created", 0.0) } }
+                            for (t in archived) {
+                                val tid = t.str("id")
+                                val active = tab == "chat" && vm.activeThreadId == tid
+                                Row(
+                                    Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                        .clip(CircleShape)
+                                        .background(if (active) cs.primaryContainer else cs.surfaceContainer)
+                                        .clickable { pick { vm.selectThread(tid) } }
+                                        .padding(start = 28.dp, end = 16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        t.str("name"),
+                                        Modifier.weight(1f),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (active) cs.onPrimaryContainer else x.text3,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
+            Rule()
+            Item("Search", { Ico(Icons.search) }, on = tab == "search") { vm.show("search") }
             Rule()
             Head("Agents", on = tab == "agents") { vm.show("agents") }
             for (a in recentAgents(vm)) {
@@ -329,6 +475,12 @@ private fun WatchRow(w: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(w.str("title"), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val ownerName = w.str("owner_thread_name")
+                if (ownerName.isNotEmpty()) {
+                    Box(Modifier.padding(start = 6.dp).clip(CircleShape).background(cs.surfaceContainerHigh).padding(horizontal = 8.dp, vertical = 2.dp)) {
+                        Text(ownerName, style = MaterialTheme.typography.labelSmall, color = x.text2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
                 // A timer shows when it rings; a command and a reboot note how long ago they were set; a ping has no time of its own
                 val time = if (g == "time") due(at) else if (at > 0 && g != "ping") short(at) else ""
                 if (time.isNotEmpty()) Text(time, Modifier.padding(start = 8.dp),

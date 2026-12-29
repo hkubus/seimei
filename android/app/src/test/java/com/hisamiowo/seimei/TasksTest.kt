@@ -82,4 +82,16 @@ class TasksTest {
         // One next per shikigami, never a paused project's
         assertEquals(listOf("#4"), n.next.map { it.id })
     }
+
+    @Test
+    fun filterByProject() {
+        val b = board(raw).filtered("BUSY")
+        assertEquals(listOf("busy"), b.projects.map { it.name })
+        assertEquals(listOf("#4", "#5", "#6", "#7"), b.tasks.map { it.id })
+        assertEquals(0, b.archived)
+        val n = now(b)
+        assertEquals(listOf("#5"), n.running.map { it.id })
+        assertEquals(listOf("#4"), n.next.map { it.id })
+        assertEquals(0, n.needs)
+    }
 }

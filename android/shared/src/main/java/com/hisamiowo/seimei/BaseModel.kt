@@ -67,6 +67,10 @@ open class BasePrefs(ctx: Context, private val defaultServer: String) {
     var draft: String
         get() = str("draft", "")
         set(v) = put("draft", v)
+    fun draftFor(threadId: String?): String = if (threadId.isNullOrEmpty()) draft else str("draft_thread_$threadId", "")
+    fun setDraftFor(threadId: String?, value: String) {
+        if (threadId.isNullOrEmpty()) draft = value else put("draft_thread_$threadId", value)
+    }
     var pushToken: String?
         get() = str("pushToken")
         set(v) = put("pushToken", v)
@@ -267,9 +271,14 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     var waiting by mutableStateOf(0); protected set
     var workers by mutableStateOf<List<JSONObject>>(emptyList()); protected set
     var sessions by mutableStateOf<List<JSONObject>>(emptyList()); protected set
+    /** Active project thread id inside the primary Chat shell, or null for Main. */
+    var activeThreadId by mutableStateOf<String?>(null); protected set
     var threads by mutableStateOf<List<JSONObject>>(emptyList()); protected set
     var threadsArchived by mutableStateOf(0); protected set
     var allThreads by mutableStateOf<List<JSONObject>?>(null); protected set
+    var threadsDefaults by mutableStateOf<JSONObject?>(null); protected set
+    var recentCwds by mutableStateOf<List<String>>(emptyList()); protected set
+    var projectSuggestions by mutableStateOf<List<JSONObject>>(emptyList()); protected set
     var lastCwd by mutableStateOf(""); protected set
     var usage by mutableStateOf<JSONObject?>(null); protected set
     var cost by mutableStateOf<JSONObject?>(null); protected set
@@ -288,6 +297,51 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     override val voiceNoteMode get() = asrMode == "voice_note"
     var voiceOn by mutableStateOf(false); protected set
     var voiceSpeed by mutableStateOf(prefs.voiceSpeed); protected set
+
+    protected class ConvCache {
+        var events = ArrayList<JSONObject>()
+        var chat = Chat()
+        var trailChat = Chat(lane = "t")
+        var items: List<Item> = emptyList()
+        var trail: List<Item> = emptyList()
+        var waiting = 0
+        var lastId = 0L
+        var connected = false
+        var busy = false
+        var harness = ""
+        var live = ""
+        var liveLane = "c"
+        var liveRe = 0L
+        val pending = ArrayList<Pending>()
+
+        fun rebuildCache() {
+            val asks = Asks()
+            chat = Chat(asks = asks)
+            trailChat = Chat(lane = "t", asks = asks)
+            events.forEach { ev ->
+                if (ev.inTraj()) {
+                    trailChat.add(ev)
+                    chat.fold(ev)
+                } else chat.add(ev)
+            }
+            items = chat.items.toList()
+            trail = trailChat.items.toList()
+            waiting = chat.waiting
+        }
+
+        fun routeAndPublish(ev: JSONObject) {
+            if (ev.inTraj()) {
+                trailChat.add(ev)
+                chat.fold(ev)
+            } else chat.add(ev)
+            items = chat.items.toList()
+            trail = trailChat.items.toList()
+            waiting = chat.waiting
+        }
+    }
+
+    protected var mainCache = ConvCache()
+    protected val threadCaches = HashMap<String, ConvCache>()
 
     protected var events = ArrayList<JSONObject>()
     protected var chat = Chat()
@@ -339,6 +393,8 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     protected open fun onHistoryLoaded() = rebuild()
     protected open fun onChatReset() {}
     protected open fun onChatEvent(ev: JSONObject) {}
+    protected open fun onThreadChatEvent(tid: String, ev: JSONObject) {}
+    protected open fun onActiveThreadReconnected() {}
     protected open fun onExtraStreamEvent(type: String, ev: JSONObject) {}
     protected open fun onWorkersTaken() {}
     protected open fun onThreadsTaken(moved: Boolean) {}
@@ -433,8 +489,10 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                     prepareStream(fresh)
                     fresh = false
                     restore()
-                    if (events.isEmpty()) loadHistory() else catchUp()
-                    api.stream(lastId, onOpen = { ch.trySend(OPEN) }) { ch.trySend(it) }
+                    val mainEvs = if (activeThreadId == null) events else mainCache.events
+                    if (mainEvs.isEmpty()) loadHistory() else catchUp()
+                    val mainLast = if (activeThreadId == null) lastId else mainCache.lastId
+                    api.stream(mainLast, onOpen = { ch.trySend(OPEN) }) { ch.trySend(it) }
                 } catch (e: CancellationException) {
                     ch.close()
                     throw e
@@ -470,7 +528,9 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     }
 
     private fun applyHistoryState(r: JSONObject) {
-        r.optJSONObject("state")?.let(::setState)
+        r.optJSONObject("state")?.let { st ->
+            if (activeThreadId == null) setState(st) else applyStateToCache(st, mainCache)
+        }
         takeWorkers(r.optJSONArray("workers").objects())
         r.optJSONObject("threads")?.let(::takeThreads)
     }
@@ -479,13 +539,22 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         val r = api.get("api/history?limit=200")
         applyHistoryMeta(r)
         val evs = r.getJSONArray("events")
-        events = ArrayList(List(evs.length()) { evs.getJSONObject(it) })
-        lastId = r.getLong("last")
-        applyHistoryState(r)
-        // A send that got through while the connection was down is in the history now.
-        val echoed = events.map { it.str("cid") }.toSet()
-        pending.removeAll { it.cid in echoed }
-        onHistoryLoaded()
+        val list = ArrayList(List(evs.length()) { evs.getJSONObject(it) })
+        val last = r.getLong("last")
+        val echoed = list.map { it.str("cid") }.toSet()
+        if (activeThreadId == null) {
+            events = list
+            lastId = last
+            applyHistoryState(r)
+            pending.removeAll { it.cid in echoed }
+            onHistoryLoaded()
+        } else {
+            mainCache.events = list
+            mainCache.lastId = last
+            mainCache.pending.removeAll { it.cid in echoed }
+            mainCache.rebuildCache()
+            applyHistoryState(r)
+        }
         chatDirty = true
         saveChat()
     }
@@ -495,19 +564,27 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         restored = true
         onBeforeRestore()
         val c = storedChat.await() ?: return
-        if (events.isNotEmpty()) return
+        val mainEvs = if (activeThreadId == null) events else mainCache.events
+        if (mainEvs.isNotEmpty()) return
         val evs = c.optJSONArray("events").objects()
         if (evs.isEmpty()) return
-        events = ArrayList(evs)
-        lastId = events.last().optLong("id")
-        onHistoryLoaded()
+        if (activeThreadId == null) {
+            events = ArrayList(evs)
+            lastId = events.last().optLong("id")
+            onHistoryLoaded()
+        } else {
+            mainCache.events = ArrayList(evs)
+            mainCache.lastId = mainCache.events.last().optLong("id")
+            mainCache.rebuildCache()
+        }
     }
 
     private suspend fun catchUp() {
         val r = api.get("api/history?limit=0")
         applyHistoryMeta(r)
         val last = r.getLong("last")
-        if (last < lastId || last - lastId > Store.CHAT_KEEP) return loadHistory()
+        val curMainLast = if (activeThreadId == null) lastId else mainCache.lastId
+        if (last < curMainLast || last - curMainLast > Store.CHAT_KEEP) return loadHistory()
         applyHistoryState(r)
     }
 
@@ -520,12 +597,14 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     }
 
     protected fun saveChat(now: Boolean = false) {
-        if (!chatDirty || events.isEmpty() || prefs.device == null) return
+        val mainEvs = if (activeThreadId == null) events else mainCache.events
+        if (!chatDirty || mainEvs.isEmpty() || prefs.device == null) return
         chatSave?.cancel()
         chatSave = scheduleWrite(policy.chatSaveDelayMs, now) {
-            if (!chatDirty || events.isEmpty() || prefs.device == null) return@scheduleWrite null
+            val cur = if (activeThreadId == null) events else mainCache.events
+            if (!chatDirty || cur.isEmpty() || prefs.device == null) return@scheduleWrite null
             chatDirty = false
-            val snap = events.takeLast(Store.CHAT_KEEP)
+            val snap = cur.takeLast(Store.CHAT_KEEP)
             return@scheduleWrite { store.write(Store.CHAT, JSONObject().put("events", Store.tail(snap, Store.CHAT_KEEP)).toString()) }
         }
     }
@@ -557,10 +636,96 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         page?.let { it.poll?.cancel(); it.save?.cancel() }
         page = null
         opening++
+        activeThreadId = null
+        mainCache = ConvCache()
+        threadCaches.clear()
         events = ArrayList()
+        pending.clear()
         lastId = 0
         onChatReset()
         rebuild()
+    }
+
+    /** Swaps the active Chat/Trajectory conversation between Main (`null`) and a project thread. */
+    protected fun swapActiveThread(target: String?) {
+        if (activeThreadId == target) return
+        flushDraft()
+        flushDelta()
+        val snap = ConvCache().also {
+            it.events = events
+            it.chat = chat
+            it.trailChat = trailChat
+            it.items = items
+            it.trail = trail
+            it.waiting = waiting
+            it.lastId = lastId
+            it.connected = connected
+            it.busy = busy
+            it.harness = harness
+            it.live = live
+            it.liveLane = liveLane
+            it.liveRe = liveRe
+            it.pending.addAll(pending)
+        }
+        val prev = activeThreadId
+        if (prev == null) mainCache = snap else threadCaches[prev] = snap
+
+        val next = if (target == null) mainCache else threadCaches.remove(target) ?: ConvCache().also { c ->
+            val row = threads.firstOrNull { it.str("id") == target } ?: allThreads?.firstOrNull { it.str("id") == target }
+            if (row != null) {
+                c.connected = row.optBoolean("connected")
+                c.busy = row.optBoolean("busy") || row.str("state") in setOf("running", "starting")
+                c.harness = row.str("harness")
+            }
+        }
+        events = next.events
+        chat = next.chat
+        trailChat = next.trailChat
+        items = next.items
+        trail = next.trail
+        waiting = next.waiting
+        lastId = next.lastId
+        connected = next.connected
+        busy = next.busy
+        harness = next.harness
+        live = next.live
+        liveLane = next.liveLane
+        liveRe = next.liveRe
+        deltaRe = 0L
+        pending.clear()
+        pending.addAll(next.pending)
+        activeThreadId = target
+        draft = prefs.draftFor(target)
+    }
+
+    protected fun applyStateToCache(ev: JSONObject, cache: ConvCache) {
+        cache.connected = ev.optBoolean("connected")
+        cache.busy = ev.optBoolean("busy")
+        cache.harness = ev.optString("harness")
+        if (!cache.busy) {
+            cache.live = ""
+            cache.liveRe = 0L
+        }
+    }
+
+    private fun applyStoredToCache(ev: JSONObject, cache: ConvCache): Boolean {
+        val id = ev.optLong("id")
+        if (id > 0 && id <= cache.lastId) return false
+        if (id > 0) cache.lastId = id
+        val type = ev.str("type")
+        if (type == "assistant") {
+            cache.live = ""
+            cache.liveRe = 0L
+        }
+        if (type == "user" && ev.str("cid").isNotEmpty()) cache.pending.removeAll { it.cid == ev.str("cid") }
+        cache.events.add(ev)
+        if (cache.events.size > policy.maxChatEvents) {
+            cache.events = ArrayList(cache.events.takeLast(Store.CHAT_KEEP))
+            cache.rebuildCache()
+        } else {
+            cache.routeAndPublish(ev)
+        }
+        return true
     }
 
     // ---------- chat rendering and streaming ----------
@@ -633,11 +798,35 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         }
     }
 
-    private fun setState(ev: JSONObject) {
+    protected fun setState(ev: JSONObject) {
         connected = ev.optBoolean("connected")
         busy = ev.optBoolean("busy")
         harness = ev.optString("harness")
         if (!busy) clearLive()
+    }
+
+    private fun applyActiveEvent(ev: JSONObject, deferPublish: Boolean, isMain: Boolean): Boolean {
+        val type = ev.str("type")
+        val id = ev.optLong("id")
+        if (id > 0 && id <= lastId) return false
+        if (id > 0) lastId = id
+        if (type == "assistant") clearLive()
+        if (type == "user" && ev.str("cid").isNotEmpty()) pending.removeAll { it.cid == ev.str("cid") }
+        events.add(ev)
+        if (isMain) chatDirty = true
+        val trimmed = events.size > policy.maxChatEvents
+        if (trimmed) {
+            events = ArrayList(events.takeLast(Store.CHAT_KEEP))
+            rebuild()
+        } else {
+            route(ev)
+            if (!deferPublish) publish()
+        }
+        if (isMain) {
+            onChatEvent(ev)
+            saveChat()
+        }
+        return !trimmed
     }
 
     private fun handle(ev: JSONObject, deferPublish: Boolean = false): Boolean {
@@ -645,6 +834,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             online = true
             presence()
             refreshPage()
+            if (activeThreadId != null) onActiveThreadReconnected()
             val now = System.currentTimeMillis()
             if (now - asrCheckedAt > policy.capsRefreshMs) checkAsr()
             if (now - voiceCheckedAt > policy.capsRefreshMs) checkFlag("api/voice", { voiceOn = it }, { voiceCheckedAt = it })
@@ -653,41 +843,93 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         }
         val type = ev.str("type")
         if (ev.has("id")) {
-            val id = ev.getLong("id")
-            if (id <= lastId) return false
-            lastId = id
-            if (type == "assistant") clearLive()
-            if (type == "user" && ev.str("cid").isNotEmpty()) pending.removeAll { it.cid == ev.str("cid") }
-            events.add(ev)
-            chatDirty = true
-            val trimmed = events.size > policy.maxChatEvents
-            if (trimmed) {
-                events = ArrayList(events.takeLast(Store.CHAT_KEEP))
-                rebuild()
+            return if (activeThreadId == null) {
+                applyActiveEvent(ev, deferPublish, isMain = true)
             } else {
-                route(ev)
-                if (!deferPublish) publish()
+                if (applyStoredToCache(ev, mainCache)) {
+                    chatDirty = true
+                    onChatEvent(ev)
+                    saveChat()
+                }
+                false
             }
-            onChatEvent(ev)
-            saveChat()
-            return !trimmed
         }
         when (type) {
             "reset" -> {
-                events = ArrayList()
-                lastId = 0L
-                clearLive()
                 chatSave?.cancel()
                 chatDirty = false
                 viewModelScope.launch(Dispatchers.IO + NonCancellable) { store.drop(Store.CHAT) }
-                onChatReset()
-                rebuild()
+                if (activeThreadId == null) {
+                    events = ArrayList()
+                    lastId = 0L
+                    clearLive()
+                    onChatReset()
+                    rebuild()
+                } else {
+                    mainCache.events = ArrayList()
+                    mainCache.lastId = 0L
+                    mainCache.live = ""
+                    mainCache.liveRe = 0L
+                    mainCache.rebuildCache()
+                }
             }
-            "state" -> setState(ev)
-            "delta" -> pushDelta(ev)
+            "state" -> if (activeThreadId == null) setState(ev) else applyStateToCache(ev, mainCache)
+            "t_state" -> {
+                val tid = ev.str("thread")
+                val st = ev.optJSONObject("state") ?: ev
+                if (tid.isNotEmpty()) {
+                    if (activeThreadId == tid) setState(st)
+                    else threadCaches[tid]?.let { applyStateToCache(st, it) }
+                }
+            }
+            "delta" -> {
+                if (activeThreadId == null) pushDelta(ev)
+                else {
+                    val text = ev.str("text")
+                    if (text.isNotEmpty()) {
+                        if (mainCache.live.isEmpty()) {
+                            mainCache.liveLane = if (ev.str("lane") == "t") "t" else "c"
+                            mainCache.liveRe = ev.optLong("re")
+                        }
+                        mainCache.live += text
+                    }
+                }
+            }
             "workers" -> takeWorkers(ev.optJSONArray("list").objects())
             "sessions" -> takeSessions(ev.optJSONArray("list").objects())
-            "w" -> workerEvent(ev)
+            "w" -> {
+                val wid = ev.str("worker")
+                val inner = ev.optJSONObject("ev")
+                if (wid.isNotEmpty() && inner != null) {
+                    if (activeThreadId == wid) {
+                        val dirty = applyActiveEvent(inner, deferPublish, isMain = false)
+                        onThreadChatEvent(wid, inner)
+                        return dirty
+                    }
+                    val cached = threadCaches[wid]
+                    if (cached != null) {
+                        applyStoredToCache(inner, cached)
+                        return false
+                    }
+                }
+                workerEvent(ev)
+            }
+            "w_delta" -> {
+                val wid = ev.str("worker")
+                if (wid.isNotEmpty() && activeThreadId == wid) {
+                    pushDelta(ev)
+                } else if (wid.isNotEmpty() && threadCaches[wid] != null) {
+                    val text = ev.str("text")
+                    if (text.isNotEmpty()) {
+                        val c = threadCaches[wid]!!
+                        if (c.live.isEmpty()) {
+                            c.liveLane = if (ev.str("lane") == "t") "t" else "c"
+                            c.liveRe = ev.optLong("re")
+                        }
+                        c.live += text
+                    }
+                }
+            }
             "threads" -> takeThreads(ev)
             "s" -> pokeSession(ev.optLong("pid").toString())
             "usage" -> usage = ev
@@ -710,6 +952,13 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         threads = l.optJSONArray("list").objects()
         val moved = l.optInt("archived") != threadsArchived
         threadsArchived = l.optInt("archived")
+        l.optJSONObject("defaults")?.let { threadsDefaults = it }
+        l.optJSONArray("recent_cwds")?.let { a ->
+            recentCwds = List(a.length()) { a.optString(it) }.filter { it.isNotEmpty() }
+        }
+        l.optJSONArray("projects")?.let { a ->
+            projectSuggestions = a.objects()
+        }
         page?.takeIf { it.kind == "thread" && it.id.isNotEmpty() }?.let { pg ->
             threads.firstOrNull { it.str("id") == pg.id }?.let { pg.row = pg.row.merged(it) }
         }
@@ -1045,6 +1294,13 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         val r = api.get("api/threads")
         allThreads = r.optJSONArray("threads").objects()
         lastCwd = r.str("cwd").ifEmpty { lastCwd }
+        r.optJSONObject("defaults")?.let { threadsDefaults = it }
+        r.optJSONArray("recent_cwds")?.let { a ->
+            recentCwds = List(a.length()) { a.optString(it) }.filter { it.isNotEmpty() }
+        }
+        r.optJSONArray("projects")?.let { a ->
+            projectSuggestions = a.objects()
+        }
     }
 
     fun loadWatches() = launchIo { watches = api.get("api/watches").optJSONArray("watches").objects() }
@@ -1063,15 +1319,16 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
 
     fun edit(text: String) {
         draft = text
+        val tid = activeThreadId
         draftSave?.cancel()
-        if (text.isEmpty()) { draftSave = null; prefs.draft = ""; return }
-        draftSave = viewModelScope.launch { delay(500); prefs.draft = draft }
+        if (text.isEmpty()) { draftSave = null; prefs.setDraftFor(tid, ""); return }
+        draftSave = viewModelScope.launch { delay(500); prefs.setDraftFor(tid, draft) }
     }
 
     protected fun flushDraft() {
         draftSave?.cancel()
         draftSave = null
-        prefs.draft = draft
+        prefs.setDraftFor(activeThreadId, draft)
     }
 
     private fun checkAsr() {
@@ -1133,6 +1390,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
     }
 
     protected fun deliver(p: Pending) {
+        val targetThread = activeThreadId
         pending.add(p)
         sent++
         viewModelScope.launch {
@@ -1142,10 +1400,17 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
                 if (docs.any { it.id == null }) throw IOException("upload failed")
                 val imgs = JSONArray()
                 p.sending.filterIsInstance<Attachment.Photo>().forEach { imgs.put(JSONObject().put("data", it.data)) }
-                api.post("api/send", JSONObject().put("text", p.text).put("cid", p.cid).put("images", imgs)
-                    .put("files", JSONArray(docs.map { it.id })).apply { p.reply?.let { put("reply", it.id) } })
+                val path = if (targetThread != null) "api/threads/$targetThread/send" else "api/send"
+                val body = JSONObject().put("text", p.text).put("cid", p.cid).put("images", imgs)
+                    .put("files", JSONArray(docs.map { it.id })).apply { p.reply?.let { put("reply", it.id) } }
+                api.post(path, body)
             } catch (_: IOException) {
-                if (p in pending) p.failed = true
+                if (activeThreadId == targetThread) {
+                    if (p in pending) p.failed = true
+                } else {
+                    val cache = if (targetThread == null) mainCache else threadCaches[targetThread]
+                    if (cache != null && p in cache.pending) p.failed = true
+                }
             }
         }
     }
