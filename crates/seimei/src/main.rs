@@ -21,9 +21,8 @@ unsafe impl Sync for MallocConf {}
 #[cfg(target_os = "linux")]
 #[used]
 #[unsafe(export_name = "_rjem_malloc_conf")]
-static MALLOC_CONF: MallocConf = MallocConf(
-    c"narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false,thp:never,background_thread:false".as_ptr(),
-);
+static MALLOC_CONF: MallocConf =
+    MallocConf(c"narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false,thp:never,background_thread:false".as_ptr());
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
@@ -41,7 +40,13 @@ unsafe extern "C" {
 fn purge_jemalloc() {
     // SAFETY: arena.4096.purge takes null pointers and is thread-safe in jemalloc.
     unsafe {
-        _rjem_mallctl(c"arena.4096.purge".as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0);
+        _rjem_mallctl(
+            c"arena.4096.purge".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
     }
 }
 
@@ -523,10 +528,9 @@ fn main() {
                 // Reserve part of the close budget for shared ACP daemons so a stuck solo worker cannot skip them.
                 let sessions_budget = Duration::from_secs(7);
                 let acp_budget = AGENTS_CLOSE.saturating_sub(sessions_budget);
-                let _ = tokio::time::timeout(
-                    sessions_budget,
-                    async { tokio::join!(app.dispatcher.close(), app.threads.close_all(), app.pool.close_all()) },
-                )
+                let _ = tokio::time::timeout(sessions_budget, async {
+                    tokio::join!(app.dispatcher.close(), app.threads.close_all(), app.pool.close_all())
+                })
                 .await;
                 let _ = tokio::time::timeout(acp_budget, app.pool.acp.close_all()).await;
                 tokio::spawn(async {
@@ -721,7 +725,11 @@ async fn deploy_note(
         .unwrap_or_default();
     let file_note = seimei_core::watches::take_after_restart_note(&state);
     if let Some(note) = &file_note {
-        let msg = if deploy.is_empty() { format!("After restart: {note}") } else { format!("After restart: {note}\n{deploy}") };
+        let msg = if deploy.is_empty() {
+            format!("After restart: {note}")
+        } else {
+            format!("After restart: {note}\n{deploy}")
+        };
         dispatcher.wake(&msg);
     }
     let woken = watches.fire_after_restart(started_at, &deploy);
@@ -739,13 +747,7 @@ mod alloc_tests {
         let mut val = T::default();
         let mut len = std::mem::size_of::<T>();
         let rc = unsafe {
-            _rjem_mallctl(
-                name.as_ptr(),
-                (&mut val as *mut T).cast::<c_void>(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
+            _rjem_mallctl(name.as_ptr(), (&mut val as *mut T).cast::<c_void>(), &mut len, std::ptr::null_mut(), 0)
         };
         assert_eq!(rc, 0, "mallctl {name:?} failed: {rc}");
         val

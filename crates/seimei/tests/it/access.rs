@@ -231,8 +231,9 @@ pub(crate) fn pair_phone(p: u16, cookie: &str, name: &str) -> (String, openssl::
     use openssl::{ec, nid::Nid, pkey::PKey};
     let r = post_json(p, "/api/devices/pair", &[cookie], "{}");
     let code: Value = serde_json::from_str(&r.body).unwrap();
-    let key = PKey::from_ec_key(ec::EcKey::generate(&ec::EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap())
-        .unwrap();
+    let key =
+        PKey::from_ec_key(ec::EcKey::generate(&ec::EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap())
+            .unwrap();
     let public = seimei_core::util::b64url(&key.public_key_to_der().unwrap());
     let body = serde_json::json!({"code": code["code"], "name": name, "public_key": public});
     let r = post_json(p, "/api/devices/claim", &[], &body.to_string());
@@ -353,12 +354,9 @@ fn animated_gif_upload_and_send_keep_original_and_prepare_mp4() {
 
     // Minimal valid 2-frame 1x1 GIF89a.
     let anim_gif: Vec<u8> = vec![
-        b'G', b'I', b'F', b'8', b'9', b'a', 1, 0, 1, 0, 0x80, 0, 0, 0xff, 0, 0, 0, 0, 0xff,
-        0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00,
-        0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0x02, 0x02, 0x4c, 0x01, 0x00,
-        0x21, 0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00,
-        0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0x02, 0x02, 0x44, 0x01, 0x00,
-        0x3b,
+        b'G', b'I', b'F', b'8', b'9', b'a', 1, 0, 1, 0, 0x80, 0, 0, 0xff, 0, 0, 0, 0, 0xff, 0x21, 0xf9, 0x04, 0x00,
+        0x0a, 0x00, 0x00, 0x00, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0x02, 0x02, 0x4c, 0x01, 0x00, 0x21, 0xf9, 0x04, 0x00,
+        0x0a, 0x00, 0x00, 0x00, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
     ];
     let has_ffmpeg = std::process::Command::new("ffmpeg")
         .arg("-version")

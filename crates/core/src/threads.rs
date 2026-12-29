@@ -584,9 +584,8 @@ impl ThreadManager {
 
     fn dispatcher_config(&self, meta: &ThreadMeta) -> dispatcher::Config {
         let on_acp = meta.harness.starts_with("acp:");
-        let explicit_model = (!meta.model.is_empty()).then(|| {
-            if on_acp { meta.model.clone() } else { crate::plan::get().model_id(&meta.model) }
-        });
+        let explicit_model = (!meta.model.is_empty())
+            .then(|| if on_acp { meta.model.clone() } else { crate::plan::get().model_id(&meta.model) });
         let model = explicit_model.clone().unwrap_or_else(|| self.defaults.model.clone());
         dispatcher::Config::for_thread(
             format!("thread {}", meta.name),
@@ -806,18 +805,9 @@ impl ThreadManager {
             Some(m) => return Err(format!("unknown permission mode `{m}`")),
             None => self.defaults.mode.clone(),
         };
-        let instructions = req
-            .instructions
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| chars(s, INSTRUCTIONS_MAX));
-        let goal = req
-            .goal
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| chars(s, INSTRUCTIONS_MAX));
+        let instructions =
+            req.instructions.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| chars(s, INSTRUCTIONS_MAX));
+        let goal = req.goal.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| chars(s, INSTRUCTIONS_MAX));
         let worker_budget = req.worker_budget.map(|b| b.clamp(1, MAX_WORKER_BUDGET));
         let at = now();
         let meta = ThreadMeta {
@@ -870,10 +860,10 @@ impl ThreadManager {
         }
         if let Some(project) = patch.project {
             let trimmed = project.trim();
-            next.project =
-                if trimmed.is_empty() { derive_project(&next.cwd, &next.name) } else { chars(trimmed, 60) };
+            next.project = if trimmed.is_empty() { derive_project(&next.cwd, &next.name) } else { chars(trimmed, 60) };
         }
-        let harness_changed = patch.harness.as_deref().is_some_and(|h| !h.trim().is_empty() && h.trim() != prev.harness);
+        let harness_changed =
+            patch.harness.as_deref().is_some_and(|h| !h.trim().is_empty() && h.trim() != prev.harness);
         if patch.harness.is_some() || patch.model.is_some() || patch.effort.is_some() {
             let h_in = patch.harness.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&prev.harness);
             let m_in = match patch.model.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -900,18 +890,11 @@ impl ThreadManager {
             next.mode = m.to_string();
         }
         if let Some(instructions) = patch.instructions {
-            next.instructions = instructions
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| chars(s, INSTRUCTIONS_MAX));
+            next.instructions =
+                instructions.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| chars(s, INSTRUCTIONS_MAX));
         }
         if let Some(goal) = patch.goal {
-            next.goal = goal
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| chars(s, INSTRUCTIONS_MAX));
+            next.goal = goal.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| chars(s, INSTRUCTIONS_MAX));
         }
         if let Some(budget) = patch.worker_budget {
             next.worker_budget = budget.map(|b| b.clamp(1, MAX_WORKER_BUDGET));
@@ -923,10 +906,9 @@ impl ThreadManager {
             next.archived = archived;
         }
         if !next.archived
-            && let Some(other) = self
-                .list()
-                .into_iter()
-                .find(|other| other.id != id && !other.archived() && other.project().eq_ignore_ascii_case(&next.project))
+            && let Some(other) = self.list().into_iter().find(|other| {
+                other.id != id && !other.archived() && other.project().eq_ignore_ascii_case(&next.project)
+            })
         {
             return Err(format!("A project thread for \"{}\" already exists.", other.project()));
         }
@@ -1206,11 +1188,8 @@ impl ThreadManager {
 
     /// Closes every live project thread cleanly on server shutdown.
     pub async fn close_all(&self) {
-        let tasks: Vec<_> = self
-            .list()
-            .into_iter()
-            .map(|t| tokio::spawn(async move { t.dispatcher.close().await }))
-            .collect();
+        let tasks: Vec<_> =
+            self.list().into_iter().map(|t| tokio::spawn(async move { t.dispatcher.close().await })).collect();
         for task in tasks {
             let _ = task.await;
         }

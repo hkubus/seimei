@@ -31,19 +31,8 @@ pub const SECTIONS: [&str; 12] = [
 pub const LIVE_SECTIONS: [&str; 1] = ["theme"];
 
 /// Sections that require a server restart to take effect.
-pub const RESTART_SECTIONS: [&str; 11] = [
-    "server",
-    "host",
-    "sessions",
-    "dispatcher",
-    "models",
-    "approvals",
-    "workers",
-    "agents",
-    "plugins",
-    "asr",
-    "voice",
-];
+pub const RESTART_SECTIONS: [&str; 11] =
+    ["server", "host", "sessions", "dispatcher", "models", "approvals", "workers", "agents", "plugins", "asr", "voice"];
 
 pub const BUILTIN_PLUGINS: [&str; 6] = ["desktop", "browser", "music", "queue", "watch", "peers"];
 pub const ASR_MODES: [&str; 2] = ["transcribe", "voice_note"];
@@ -276,10 +265,7 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
             let mut obj = Map::new();
             obj.insert("command".into(), json!(str_opt(Some(sub), "command")));
             obj.insert("args".into(), json!(str_vec(Some(sub), "args")));
-            obj.insert(
-                "protocol".into(),
-                json!(sub.get("protocol").and_then(|v| v.as_str()).unwrap_or("acp")),
-            );
+            obj.insert("protocol".into(), json!(sub.get("protocol").and_then(|v| v.as_str()).unwrap_or("acp")));
             obj.insert("model".into(), json!(str_opt(Some(sub), "model")));
             obj.insert("models".into(), json!(str_vec(Some(sub), "models")));
             agents_map.insert(name.clone(), Value::Object(obj));
@@ -296,18 +282,13 @@ pub fn effective_json(sanitized: &toml::Table) -> Value {
         }
     }
 
-    let pronounce_map: Map<String, Value> =
-        voice.pronounce.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+    let pronounce_map: Map<String, Value> = voice.pronounce.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
 
     let voice_tbl = cfg.voice.as_ref().and_then(|v| v.as_table());
     let voice_raw_roots = str_vec(voice_tbl, "roots");
     let voice_raw_memory = str_opt(voice_tbl, "memory");
 
-    let disp_compact = cfg
-        .dispatcher
-        .get("compact_window")
-        .and_then(|v| v.as_integer())
-        .unwrap_or(400_000);
+    let disp_compact = cfg.dispatcher.get("compact_window").and_then(|v| v.as_integer()).unwrap_or(400_000);
 
     let asr_tbl = cfg.asr.as_ref().and_then(|v| v.as_table());
     let asr_raw_roots = str_vec(asr_tbl, "roots");
@@ -516,10 +497,7 @@ pub fn validate_table(table: &toml::Table) -> Result<Config, Vec<String>> {
             if let Some(v) = sub.get("protocol") {
                 match v.as_str() {
                     Some(p) if AGENT_PROTOCOLS.contains(&p) => {}
-                    _ => errors.push(format!(
-                        "[agents.{name}] protocol must be one of {}",
-                        AGENT_PROTOCOLS.join(", ")
-                    )),
+                    _ => errors.push(format!("[agents.{name}] protocol must be one of {}", AGENT_PROTOCOLS.join(", "))),
                 }
             }
             if let Some(v) = sub.get("model")
@@ -828,19 +806,13 @@ fn validate_voice(t: &toml::Table, errors: &mut Vec<String>) {
     if let Some(v) = t.get("intelligence_level") {
         match v.as_str() {
             Some(s) if VOICE_INTELLIGENCE.contains(&s) => {}
-            _ => errors.push(format!(
-                "[voice] intelligence_level must be one of {}",
-                VOICE_INTELLIGENCE.join(", ")
-            )),
+            _ => errors.push(format!("[voice] intelligence_level must be one of {}", VOICE_INTELLIGENCE.join(", "))),
         }
     }
     if let Some(v) = t.get("multilingual_mode") {
         match v.as_str() {
             Some(s) if VOICE_MULTILINGUAL.contains(&s) => {}
-            _ => errors.push(format!(
-                "[voice] multilingual_mode must be one of {}",
-                VOICE_MULTILINGUAL.join(", ")
-            )),
+            _ => errors.push(format!("[voice] multilingual_mode must be one of {}", VOICE_MULTILINGUAL.join(", "))),
         }
     }
     if let Some(v) = t.get("audio_speed") {
@@ -1009,8 +981,7 @@ pub fn apply_update(path: &Path, payload: &Value) -> Result<SaveResult, Vec<Stri
         // Never write patched text unless it round-trips to the exact validated table.
         let final_text = match toml::from_str::<toml::Table>(&patched) {
             Ok(reparsed) if reparsed == new_table => patched,
-            _ => toml::to_string_pretty(&new_table)
-                .map_err(|e| vec![format!("could not serialize config: {e}")])?,
+            _ => toml::to_string_pretty(&new_table).map_err(|e| vec![format!("could not serialize config: {e}")])?,
         };
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| vec![format!("could not create config directory: {e}")])?;
@@ -1021,8 +992,7 @@ pub fn apply_update(path: &Path, payload: &Value) -> Result<SaveResult, Vec<Stri
             util::write_file(Path::new(&bak), existing_text.as_bytes())
                 .map_err(|e| vec![format!("could not write config backup: {e}")])?;
         }
-        util::write_file(path, final_text.as_bytes())
-            .map_err(|e| vec![format!("could not write config.toml: {e}")])?;
+        util::write_file(path, final_text.as_bytes()).map_err(|e| vec![format!("could not write config.toml: {e}")])?;
     }
 
     let restart_required = changed.iter().any(|k| !is_live_key(k));
@@ -1032,8 +1002,7 @@ pub fn apply_update(path: &Path, payload: &Value) -> Result<SaveResult, Vec<Stri
 }
 
 fn merge_raw_toml(old_table: &toml::Table, raw_toml: &str) -> Result<toml::Table, Vec<String>> {
-    let submitted: toml::Table =
-        toml::from_str(raw_toml).map_err(|e| vec![format!("TOML syntax error: {e}")])?;
+    let submitted: toml::Table = toml::from_str(raw_toml).map_err(|e| vec![format!("TOML syntax error: {e}")])?;
     let secret_attempts = find_secret_keys(&submitted);
     if !secret_attempts.is_empty() {
         return Err(vec![format!(

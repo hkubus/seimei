@@ -305,11 +305,8 @@ impl Adopter {
             "target": format!("adopt your session \"{name}\" as a shikigami{}", if pending { " now" } else { "" }),
             "detail": format!("{moment}: {ends} and the conversation goes on in the background as a shikigami{under}. \
                 {held_text}{window}")});
-        let who = wish
-            .owner_thread
-            .as_deref()
-            .and_then(|id| self.pool.thread_name(id))
-            .unwrap_or_else(|| "seimei".into());
+        let who =
+            wish.owner_thread.as_deref().and_then(|id| self.pool.thread_name(id)).unwrap_or_else(|| "seimei".into());
         let outcome = self.approvals.hold(card, &who, wish.owner_thread.as_deref()).await;
         if outcome != "approved" {
             let still = if pending { " (it still waits for its idle)." } else { "." };
@@ -406,8 +403,11 @@ impl Adopter {
         }
         let _ = self.pool.resume_argv(w)?;
         if card {
-            let first =
-                if matches!(state.as_str(), "running" | "asking") { "Stops the active turn, then opens" } else { "Opens" };
+            let first = if matches!(state.as_str(), "running" | "asking") {
+                "Stops the active turn, then opens"
+            } else {
+                "Opens"
+            };
             let detail = format!(
                 "{first} in a terminal window on the server (in {}) as your session named {name}. It \
                  stops reporting here; tap Hand off on its session page to return it.",

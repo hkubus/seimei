@@ -389,10 +389,8 @@ pub fn repo_names(root: &Path) -> Vec<String> {
 
 fn push_shell_cmd(cmd: &str, out: &mut Vec<String>) {
     // Flags, paths and assignments are mostly noise; keep the words.
-    let kept: Vec<&str> = cmd
-        .split_whitespace()
-        .filter(|a| !a.starts_with('-') && !a.contains('/') && !a.contains('='))
-        .collect();
+    let kept: Vec<&str> =
+        cmd.split_whitespace().filter(|a| !a.starts_with('-') && !a.contains('/') && !a.contains('=')).collect();
     if !kept.is_empty() {
         out.push(kept.join(" "));
     }

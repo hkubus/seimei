@@ -84,10 +84,8 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     assert!(log(&t).is_empty(), "creating a thread does not require an initial message");
 
     // One active thread per project: creating a second thread for acme-app is rejected.
-    let dup = first.threads.create(CreateThread {
-        cwd: Some(proj_dir.display().to_string()),
-        ..CreateThread::default()
-    });
+    let dup =
+        first.threads.create(CreateThread { cwd: Some(proj_dir.display().to_string()), ..CreateThread::default() });
     assert!(dup.is_err() && dup.err().unwrap().contains("already exists"));
 
     // 2. Chat directly inside the thread: reply stays isolated from Main's events.jsonl and bumps unread until seen.
@@ -118,11 +116,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     assert_eq!(first.threads.row(&t)["mode"], "acceptEdits");
     assert_eq!(first.threads.row(&t)["archived"], true);
     assert_eq!(first.threads.listing()["archived"], 1);
-    first
-        .threads
-        .update(&t.id, UpdateThread { archived: Some(false), ..UpdateThread::default() })
-        .await
-        .unwrap();
+    first.threads.update(&t.id, UpdateThread { archived: Some(false), ..UpdateThread::default() }).await.unwrap();
     assert_eq!(first.threads.row(&t)["archived"], false);
 
     // 4. Thread slash commands: /task defaults project to thread.project(), and /new rolls over the thread session.
@@ -153,8 +147,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
         work.display()
     );
     let evs = turn(&first, &lead_call).await;
-    let lead_reply =
-        evs.iter().rev().find(|e| e["type"] == "assistant").unwrap()["text"].as_str().unwrap().to_string();
+    let lead_reply = evs.iter().rev().find(|e| e["type"] == "assistant").unwrap()["text"].as_str().unwrap().to_string();
     assert!(lead_reply.contains("Created project thread \"Infra Lead\""), "{lead_reply}");
     let lead = first.threads.find("Infra Lead").expect("project-lead thread created");
     assert_eq!(lead.worker_budget(), Some(6));
@@ -355,7 +348,10 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     }
     let aid = mirrored_aid.expect("expected SSE-mirrored approval card for ACP thread command");
     assert!(
-        t.log.after(t_before).iter().any(|e| e["type"] == "approval" && e["aid"] == json!(aid) && e["thread"] == json!(t.id)),
+        t.log
+            .after(t_before)
+            .iter()
+            .any(|e| e["type"] == "approval" && e["aid"] == json!(aid) && e["thread"] == json!(t.id)),
         "approval card should be stored in the thread log with thread tag"
     );
     assert!(
@@ -364,7 +360,9 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     );
     assert!(first.approvals.decide(&aid, true, Some("once".into()), None));
     assert!(
-        until(20, || !t.dispatcher.busy() && t.log.after(t_before).iter().any(|e| e["type"] == "approval_done" && e["aid"] == json!(aid))).await
+        until(20, || !t.dispatcher.busy()
+            && t.log.after(t_before).iter().any(|e| e["type"] == "approval_done" && e["aid"] == json!(aid)))
+        .await
     );
 
     // 4. Reads work outside denied paths, while denied paths are blocked without opening a card.

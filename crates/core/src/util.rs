@@ -159,7 +159,10 @@ pub fn write_file(path: &Path, buf: &[u8]) -> std::io::Result<()> {
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
-        if let Some(dir) = path.parent().and_then(|d| std::fs::File::open(if d.as_os_str().is_empty() { Path::new(".") } else { d }).ok()) {
+        if let Some(dir) = path
+            .parent()
+            .and_then(|d| std::fs::File::open(if d.as_os_str().is_empty() { Path::new(".") } else { d }).ok())
+        {
             let _ = dir.sync_all();
         }
         Ok(())
@@ -427,7 +430,10 @@ mod tests {
     #[test]
     fn login_error_says_where() {
         let def = crate::workers::harness::KIND;
-        assert!(turn_error("Not logged in · Please run /login", Some(def)).ends_with(&format!("run `{def}` there and type /login.")));
+        assert!(
+            turn_error("Not logged in · Please run /login", Some(def))
+                .ends_with(&format!("run `{def}` there and type /login."))
+        );
         assert!(turn_error("Not logged in", Some("codex")).ends_with("using `codex`."));
         assert!(turn_error("Not logged in", None).ends_with("Log in on the server."));
         assert_eq!(turn_error("error_max_turns", Some(def)), "error_max_turns");

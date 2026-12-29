@@ -297,7 +297,8 @@ async fn end_to_end(t: &mut T, g: &Value) {
     let approvals = Arc::new(Approvals::new(events.clone()));
     let cfg: toml::Table = "enabled = [\"desktop\"]\n[desktop]\nbackend = \"niri\"".parse().unwrap();
     let plugins = Arc::new(
-        Plugins::load_at(&cfg, &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS).about("workstation (Linux, niri)"),
+        Plugins::load_at(&cfg, &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS)
+            .about("workstation (Linux, niri)"),
     );
     let desk = plugins.get::<DesktopPlugin>("desktop").unwrap().0.clone();
     assert_eq!(desk.b.ctx().run, t.run, "the plugin's desktop is not the test's");

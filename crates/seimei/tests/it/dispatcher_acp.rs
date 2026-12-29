@@ -398,7 +398,8 @@ async fn run_steer(state: PathBuf, work: PathBuf, fake: PathBuf) {
     let first_idx = msgs.iter().position(|m| m["method"] == "session/prompt").unwrap();
     let first_id = &msgs[first_idx]["id"];
     let first_done = msgs.iter().position(|m| &m["id"] == first_id && m["result"].is_object()).unwrap();
-    let second_idx = first_idx + 1 + msgs[first_idx + 1..].iter().position(|m| m["method"] == "session/prompt").unwrap();
+    let second_idx =
+        first_idx + 1 + msgs[first_idx + 1..].iter().position(|m| m["method"] == "session/prompt").unwrap();
     assert!(second_idx < first_done, "steer prompt waited for the first prompt to end");
 
     task.abort();
@@ -509,9 +510,7 @@ async fn run_shared(state: PathBuf, work: PathBuf, wwork: PathBuf, fake: PathBuf
     assert_eq!(inits, 2);
     assert!(
         lines.iter().any(|l| {
-            l["dir"] == "in"
-                && l["msg"]["method"] == "session/close"
-                && l["msg"]["params"]["sessionId"] == worker_sid
+            l["dir"] == "in" && l["msg"]["method"] == "session/close" && l["msg"]["params"]["sessionId"] == worker_sid
         }),
         "session/close sent for the shikigami"
     );

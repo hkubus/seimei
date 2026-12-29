@@ -114,8 +114,9 @@ pub struct Swarms {
 impl Swarms {
     pub fn open(path: &Path, events: Arc<EventLog>) -> Arc<Swarms> {
         // read_state, like workers.json: a corrupt file is kept as swarms.json.bad, not silently dropped.
-        let list =
-            crate::util::read_state(path).and_then(|v| serde_json::from_value::<Vec<Swarm>>(v).ok()).unwrap_or_default();
+        let list = crate::util::read_state(path)
+            .and_then(|v| serde_json::from_value::<Vec<Swarm>>(v).ok())
+            .unwrap_or_default();
         Arc::new(Swarms { path: path.into(), events, list: Mutex::new(list), pool: OnceLock::new() })
     }
 

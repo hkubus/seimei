@@ -1117,7 +1117,9 @@ impl Dispatcher {
             let base = if path.is_empty() {
                 "[voice call]".to_string()
             } else {
-                format!("[voice call] Listen to the user's audio at {path} with read_file and answer directly in spoken style.")
+                format!(
+                    "[voice call] Listen to the user's audio at {path} with read_file and answer directly in spoken style."
+                )
             };
             let text = if extra.is_empty() { base } else { format!("{base}\n\n{extra}") };
             (text, vec![])
@@ -1394,13 +1396,7 @@ impl Dispatcher {
     pub fn available_models(&self) -> Vec<String> {
         let cfg = self.config();
         if let Some(name) = cfg.harness.strip_prefix("acp:") {
-            self.tools
-                .pool
-                .agents
-                .get()
-                .and_then(|m| m.get(name))
-                .map(|a| a.models.clone())
-                .unwrap_or_default()
+            self.tools.pool.agents.get().and_then(|m| m.get(name)).map(|a| a.models.clone()).unwrap_or_default()
         } else {
             crate::workers::MODELS.iter().map(|s| (*s).to_string()).collect()
         }
@@ -1685,11 +1681,7 @@ impl Dispatcher {
                 failures = 0;
             }
             let who = self.who_label();
-            let ceiling = self
-                .scope
-                .as_ref()
-                .map(|ts| ts.mode_ceiling.clone())
-                .unwrap_or_else(|| self.mode());
+            let ceiling = self.scope.as_ref().map(|ts| ts.mode_ceiling.clone()).unwrap_or_else(|| self.mode());
             let handler = Arc::new(Seimei {
                 approvals: self.approvals.clone(),
                 audit: self.audit.clone(),
@@ -1908,22 +1900,15 @@ impl Callbacks for Seimei {
 
     fn ask(&self, input: Value) -> Fut<'_, Permission> {
         Box::pin(async move {
-            crate::permissions::ask_for(&self.approvals, &self.who, self.thread_id.as_deref(), &input)
-                .await
-                .permission
+            crate::permissions::ask_for(&self.approvals, &self.who, self.thread_id.as_deref(), &input).await.permission
         })
     }
 }
 
 impl Handler for Seimei {
     fn can_use_tool(&self, req: PermissionRequest) -> BoxFuture<Permission> {
-        let (approvals, who, tid, mode, ceiling) = (
-            self.approvals.clone(),
-            self.who.clone(),
-            self.thread_id.clone(),
-            self.mode(),
-            self.ceiling.clone(),
-        );
+        let (approvals, who, tid, mode, ceiling) =
+            (self.approvals.clone(), self.who.clone(), self.thread_id.clone(), self.mode(), self.ceiling.clone());
         let eff_ceiling = if tid.is_some() { ceiling } else { mode.clone() };
         Box::pin(async move {
             crate::permissions::can_use(&approvals, &who, tid.as_deref(), &req, &eff_ceiling, &mode, None)
@@ -2964,9 +2949,7 @@ impl Turns {
         }
         self.notes_due = None;
         // A new turn starts with where the task board and the shikigami disagree, if they do.
-        if allow_drift
-            && let Some(drift) = self.d.drift.get().and_then(|f| f())
-        {
+        if allow_drift && let Some(drift) = self.d.drift.get().and_then(|f| f()) {
             text = if text.is_empty() { drift } else { format!("{drift}\n\n{text}") };
         }
         let (text_restored, restored) = self.restore(text);
@@ -3062,11 +3045,7 @@ impl Turns {
             return None;
         }
         let cfg = self.d.config();
-        Some(if cfg.compact_window_explicit {
-            cfg.compact_window
-        } else {
-            cfg.compact_window.min(AGY_COMPACT_WINDOW)
-        })
+        Some(if cfg.compact_window_explicit { cfg.compact_window } else { cfg.compact_window.min(AGY_COMPACT_WINDOW) })
     }
 
     /// Whether the session is completely idle and safe for an automatic fresh-session rollover.
@@ -3120,12 +3099,8 @@ impl Turns {
         let prompt = self.rollover_flush_prompt();
         self.set(None, Some(true));
         self.inputs.push(Source::Event("session rollover".into(), Class::Noise, None));
-        self.rollover = Some(Rollover {
-            reason,
-            done,
-            said: String::new(),
-            deadline: Instant::now() + self.flush_timeout,
-        });
+        self.rollover =
+            Some(Rollover { reason, done, said: String::new(), deadline: Instant::now() + self.flush_timeout });
         if let Err(e) = h.send(&prompt, &[]) {
             eprintln!("seimei: rollover flush send failed: {e}");
             self.finish_rollover(None);
@@ -3337,7 +3312,8 @@ impl Turns {
     /// Emit prompt-cache invalidation notices to the trajectory only so they never pop up in chat.
     fn emit_cache_notices(&self, notices: Vec<String>) {
         for text in notices {
-            let _ = self.events.add(json!({"type": "system", "level": "warn", "lane": "t", "quiet": true, "text": text}));
+            let _ =
+                self.events.add(json!({"type": "system", "level": "warn", "lane": "t", "quiet": true, "text": text}));
         }
     }
 
@@ -3449,8 +3425,9 @@ impl Turns {
                 self.style.on_compacted();
                 self.fired_triggers.clear();
                 self.just_compacted = true;
-                let _ =
-                    self.events.add(json!({"type": "system", "lane": "t", "quiet": true, "text": "Context compacted."}));
+                let _ = self
+                    .events
+                    .add(json!({"type": "system", "lane": "t", "quiet": true, "text": "Context compacted."}));
             }
             Ev::Usage(session, usage) => {
                 let (u, key, who) = (self.d.usage.clone(), self.d.harness_key(), self.d.who_label());
@@ -3534,7 +3511,8 @@ impl Turns {
         // On a direct user turn, require `trajectory:` on its own line so lowercase prose cannot hide a reply.
         let inline_traj_prose =
             user_turn && lanes.contains(&"trajectory:") && !lanes.contains(&"chat:") && !explicit_trajectory_line(raw);
-        let (lanes, quote, text) = if inline_traj_prose { (vec![], None, raw.to_string()) } else { (lanes, quote, body) };
+        let (lanes, quote, text) =
+            if inline_traj_prose { (vec![], None, raw.to_string()) } else { (lanes, quote, body) };
         let text = text.trim().to_string();
         // A pure no-op reply on a watch or autonomous turn ("ok" or empty) stays silent instead of bumping chat or unread.
         if self.is_quiet_turn() && is_noop_watch_reply(&text) {
@@ -3917,17 +3895,9 @@ mod tests {
 
     #[test]
     fn direct_tool_fence_and_cap_compact_triggers() {
-        for tool in [
-            "Bash",
-            "Read",
-            "Write",
-            "Edit",
-            "Grep",
-            "Glob",
-            "WebSearch",
-            "browser_read",
-            "mcp__browser__browser_open",
-        ] {
+        for tool in
+            ["Bash", "Read", "Write", "Edit", "Grep", "Glob", "WebSearch", "browser_read", "mcp__browser__browser_open"]
+        {
             assert!(super::is_direct_tool(tool), "expected direct tool: {tool}");
         }
         for tool in ["mcp__seimei__summon", "mcp__seimei__peek", "mcp__seimei__tasks"] {
@@ -4276,10 +4246,9 @@ mod tests {
         assert!(notice[0].get("episode").is_none());
         assert!(!dir.join("episodes.json").exists(), "episodes.json must not be written");
         assert!(
-            !evs.iter()
-                .any(|e| e["type"] == "assistant"
-                    && e["lane"] == "c"
-                    && e["text"].as_str().is_some_and(|s| s.contains("ship rollover"))),
+            !evs.iter().any(|e| e["type"] == "assistant"
+                && e["lane"] == "c"
+                && e["text"].as_str().is_some_and(|s| s.contains("ship rollover"))),
             "flush recap must never appear in chat lane: {evs:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -4398,7 +4367,8 @@ mod tests {
         });
 
         // Turn 1 ends above window and starts rollover flush turn.
-        let u1 = events.add(json!({"type": "user", "text": "first question", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
+        let u1 =
+            events.add(json!({"type": "user", "text": "first question", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver {
                 text: "first question".into(),
@@ -4456,7 +4426,11 @@ mod tests {
         let new_sent = handle2.await.unwrap();
         assert_eq!(new_sent.len(), 1);
         assert!(new_sent[0].contains("[seimei] After compaction"), "{}", new_sent[0]);
-        assert!(new_sent[0].contains("## Recap from previous session\n- Active: finishing migration."), "{}", new_sent[0]);
+        assert!(
+            new_sent[0].contains("## Recap from previous session\n- Active: finishing migration."),
+            "{}",
+            new_sent[0]
+        );
         assert!(new_sent[0].contains("Durable note: port 8417."), "{}", new_sent[0]);
         assert!(new_sent[0].contains("user: first question"), "{}", new_sent[0]);
         assert!(new_sent[0].contains("assistant: first answer"), "{}", new_sent[0]);
@@ -4532,9 +4506,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
         let (tx2, rx2) = tokio::sync::oneshot::channel();
-        cmd_tx
-            .send(super::Cmd::Tune { model: Some("sonnet".into()), effort: Some("high".into()), done: tx2 })
-            .unwrap();
+        cmd_tx.send(super::Cmd::Tune { model: Some("sonnet".into()), effort: Some("high".into()), done: tx2 }).unwrap();
         let res2 = rx2.await.unwrap();
         assert!(res2.is_ok(), "{res2:?}");
         assert_eq!(d.current_model(), ("sonnet".into(), Some("high".into())));
@@ -4694,7 +4666,8 @@ mod tests {
             h.sent
         });
 
-        let u1 = events.add(json!({"type": "user", "text": "deploy app", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
+        let u1 =
+            events.add(json!({"type": "user", "text": "deploy app", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver { text: "deploy app".into(), images: vec![], src: Some(super::Source::User(u1)) })
             .unwrap();
@@ -4717,10 +4690,11 @@ mod tests {
         assert_eq!(prog.recent_tools, vec!["Bash: cargo build --release"]);
 
         // Auto-steer delivers existing user_id without adding a duplicate user event.
-        let u2 =
-            events.add(json!({"type": "user", "text": "also reset stuck rows", "lane": "c", "parallel": true})).unwrap()["id"]
-                .as_i64()
-                .unwrap();
+        let u2 = events
+            .add(json!({"type": "user", "text": "also reset stuck rows", "lane": "c", "parallel": true}))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
         cmd_tx
             .send(super::Cmd::Deliver {
                 text: "also reset stuck rows".into(),
@@ -4961,7 +4935,8 @@ mod tests {
         fire_watch(&cmd_tx, &ev_tx, &wid, false, Some("Build step 2/3.")).await;
 
         // Regular user turn replying "ok" is NOT suppressed.
-        let u_id = events.add(json!({"type": "user", "text": "confirm?", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
+        let u_id =
+            events.add(json!({"type": "user", "text": "confirm?", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver { text: "confirm?".into(), images: vec![], src: Some(super::Source::User(u_id)) })
             .unwrap();
@@ -5211,7 +5186,8 @@ mod tests {
             let _ = t.session(&mut h, &mut cmd_rx).await;
         });
 
-        let u1 = events.add(json!({"type": "user", "text": "check status", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
+        let u1 =
+            events.add(json!({"type": "user", "text": "check status", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver {
                 text: "check status".into(),
@@ -5287,7 +5263,8 @@ mod tests {
         });
 
         // 1. User turn runs, invokes a tool, and emits its real reply (before Ev::End).
-        let u1 = events.add(json!({"type": "user", "text": "take down GPU", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
+        let u1 =
+            events.add(json!({"type": "user", "text": "take down GPU", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         cmd_tx
             .send(super::Cmd::Deliver {
                 text: "take down GPU".into(),
@@ -5598,7 +5575,8 @@ mod tests {
     #[tokio::test]
     async fn offline_user_and_watch_deliver_in_isolated_turns_on_reconnect() {
         let (dir, events, mut t) = test_turns("");
-        let u1 = events.add(json!({"type": "user", "text": "hello offline", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
+        let u1 =
+            events.add(json!({"type": "user", "text": "hello offline", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
         let wtext = "watch w55555 fired: ping";
 
         t.offline(super::Cmd::Deliver {

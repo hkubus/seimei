@@ -965,7 +965,11 @@ impl Handler for QuickDefaultHandler {
     fn hook(&self, callback_id: String, input: Value, tool_use_id: Option<String>) -> BoxFuture<Value> {
         let (audit, tid) = (self.audit.clone(), self.thread_id.clone());
         Box::pin(async move {
-            if callback_id == "failed" { audit.failed(tid.as_deref(), &input, tool_use_id.as_deref()) } else { json!({}) }
+            if callback_id == "failed" {
+                audit.failed(tid.as_deref(), &input, tool_use_id.as_deref())
+            } else {
+                json!({})
+            }
         })
     }
 
@@ -1268,8 +1272,13 @@ mod tests {
         assert_eq!(other["error"]["code"], json!(-32601));
 
         // ACP handler: allows double-underscore, single-underscore, and lazy MCP names in the allowlist; denies mutations and other MCP tools.
-        let acp_h =
-            QuickAcpHandler { cwd: dir.clone(), denied, plugins, token_who: "seimei-quick-test".into(), thread_id: None };
+        let acp_h = QuickAcpHandler {
+            cwd: dir.clone(),
+            denied,
+            plugins,
+            token_who: "seimei-quick-test".into(),
+            thread_id: None,
+        };
         let opts = vec![
             acp::PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
             acp::PermissionOption { id: "reject".into(), name: "Reject".into(), kind: "reject_once".into() },

@@ -351,17 +351,15 @@ async fn read(
                                 let resp = v.get("response").cloned().unwrap_or(Value::Null);
                                 let id = resp.get("request_id").and_then(Value::as_str).unwrap_or("");
                                 if let Some(tx) = pending.lock().unwrap().remove(id) {
-                                    let _ = tx.send(
-                                        if resp.get("subtype").and_then(Value::as_str) == Some("error") {
-                                            Err(resp
-                                                .get("error")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("Unknown error")
-                                                .to_string())
-                                        } else {
-                                            Ok(resp.get("response").cloned().unwrap_or_else(|| json!({})))
-                                        },
-                                    );
+                                    let _ = tx.send(if resp.get("subtype").and_then(Value::as_str) == Some("error") {
+                                        Err(resp
+                                            .get("error")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("Unknown error")
+                                            .to_string())
+                                    } else {
+                                        Ok(resp.get("response").cloned().unwrap_or_else(|| json!({})))
+                                    });
                                 }
                             }
                             Some("control_request") => {

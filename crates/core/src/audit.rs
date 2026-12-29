@@ -52,11 +52,7 @@ fn brief(inp: &Value) -> String {
     }
     w.buf.truncate(end);
     let text = String::from_utf8(w.buf).unwrap_or_default();
-    if !w.truncated && text.chars().count() <= 1500 {
-        text
-    } else {
-        format!("{}…", crate::util::chars(&text, 1500))
-    }
+    if !w.truncated && text.chars().count() <= 1500 { text } else { format!("{}…", crate::util::chars(&text, 1500)) }
 }
 
 struct LogFile {

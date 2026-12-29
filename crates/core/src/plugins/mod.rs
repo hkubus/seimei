@@ -394,9 +394,7 @@ impl Plugins {
     }
 
     fn plugin(&self, name: &str, own: &toml::Table, dir: &Path) -> Result<Plugin, String> {
-        if name.is_empty()
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
             return Err(format!("invalid plugin name {name:?}"));
         }
         let base = |mcp, prompt: String, worker_note: String, own, linked| Plugin {
@@ -780,7 +778,9 @@ impl Plugins {
         crate::tools::serve(&spec, msg, move |tool, args| async move {
             let fut = self.own.get().map(|f| f(&worker, &tool, &args));
             match fut {
-                Some(fut) => fut.await.unwrap_or_else(|| crate::tools::text("this session has no shikigami tools", true)),
+                Some(fut) => {
+                    fut.await.unwrap_or_else(|| crate::tools::text("this session has no shikigami tools", true))
+                }
                 None => crate::tools::text("this session has no shikigami tools", true),
             }
         })
@@ -1508,16 +1508,24 @@ mod tests {
         let approvals = Arc::new(Approvals::new(events));
 
         // Bad token -> Unauthorized.
-        let err = plugins.handle_http_mcp("dummy", "wrong", json!({"jsonrpc":"2.0","id":1,"method":"ping"}), &approvals).await;
+        let err = plugins
+            .handle_http_mcp("dummy", "wrong", json!({"jsonrpc":"2.0","id":1,"method":"ping"}), &approvals)
+            .await;
         assert_eq!(err, Err(McpError::Unauthorized));
 
         // Ungranted plugin -> Forbidden.
-        let err = plugins.handle_http_mcp("other", token, json!({"jsonrpc":"2.0","id":1,"method":"ping"}), &approvals).await;
+        let err =
+            plugins.handle_http_mcp("other", token, json!({"jsonrpc":"2.0","id":1,"method":"ping"}), &approvals).await;
         assert_eq!(err, Err(McpError::Forbidden));
 
         // initialize -> tools/list -> notifications/initialized -> tools/call -> ping.
         let init = plugins
-            .handle_http_mcp("dummy", token, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}), &approvals)
+            .handle_http_mcp(
+                "dummy",
+                token,
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+                &approvals,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -1537,7 +1545,12 @@ mod tests {
         assert_eq!(list["result"]["tools"][0]["name"], "echo");
 
         let call = plugins
-            .handle_http_mcp("dummy", token, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"x":"hi"}}}), &approvals)
+            .handle_http_mcp(
+                "dummy",
+                token,
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"x":"hi"}}}),
+                &approvals,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -1561,12 +1574,8 @@ mod tests {
         plugins.set_http_base("http://127.0.0.1:8417".into());
 
         let servers = plugins.servers("worker", Some("w1"), None);
-        let token = servers["dummy"]["headers"]["Authorization"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("Bearer ")
-            .unwrap()
-            .to_string();
+        let token =
+            servers["dummy"]["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
 
         let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
         let approvals = Arc::new(Approvals::new(events.clone()));
@@ -1619,12 +1628,8 @@ mod tests {
         assert_eq!(err, Err(McpError::Unauthorized));
 
         let next = plugins.servers("worker", Some("w1"), None);
-        let token2 = next["dummy"]["headers"]["Authorization"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("Bearer ")
-            .unwrap()
-            .to_string();
+        let token2 =
+            next["dummy"]["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string();
         assert_ne!(token, token2);
         let ok = plugins
             .handle_http_mcp("dummy", &token2, json!({"jsonrpc":"2.0","id":11,"method":"ping"}), &approvals)
@@ -1732,7 +1737,12 @@ mod tests {
         assert_eq!(gone, Err(McpError::Unauthorized));
 
         let disp_list = plugins
-            .handle_http_mcp("seimei", &disp_tok, json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}), &approvals)
+            .handle_http_mcp(
+                "seimei",
+                &disp_tok,
+                json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}),
+                &approvals,
+            )
             .await
             .unwrap()
             .unwrap();

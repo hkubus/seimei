@@ -430,9 +430,8 @@ impl WebPush {
         let mut k = self.key.lock().unwrap();
         if k.is_none() {
             let pem = std::fs::read(&self.key_path).ok();
-            let loaded = (pem.as_deref())
-                .and_then(|pem| PKey::private_key_from_pem(pem).ok())
-                .and_then(|p| p.ec_key().ok());
+            let loaded =
+                (pem.as_deref()).and_then(|pem| PKey::private_key_from_pem(pem).ok()).and_then(|p| p.ec_key().ok());
             if pem.is_some() && loaded.is_none() {
                 eprintln!("seimei: {} does not parse; kept as .bad, and a new key is made", self.key_path.display());
                 let _ = std::fs::rename(&self.key_path, self.key_path.with_extension("pem.bad"));
@@ -508,9 +507,8 @@ impl WebPush {
             if !self.allow_loopback && addrs.iter().any(|a| crate::voice::web::private(a.ip())) {
                 return Err(format!("push endpoint {host} resolves to a private or loopback address"));
             }
-            let mut builder = reqwest::Client::builder()
-                .timeout(PUSH_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::none());
+            let mut builder =
+                reqwest::Client::builder().timeout(PUSH_TIMEOUT).redirect(reqwest::redirect::Policy::none());
             if host.parse::<std::net::IpAddr>().is_err() {
                 builder = builder.resolve_to_addrs(&host, &addrs);
             }
@@ -583,19 +581,15 @@ impl NtfyConfig {
         {
             return Err("[ntfy] topic must be a single path segment without spaces or query characters".into());
         }
-        let token_file = Some(s("token_file"))
-            .filter(|p| !p.is_empty())
-            .map(|p| PathBuf::from(crate::paths::expand(p)));
+        let token_file =
+            Some(s("token_file")).filter(|p| !p.is_empty()).map(|p| PathBuf::from(crate::paths::expand(p)));
         let click_url = match t.get("click_url").and_then(|v| v.as_str()) {
             Some(raw) => {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
                     None
                 } else {
-                    Some(
-                        validate_http_url(trimmed)
-                            .ok_or("[ntfy] click_url must be an http:// or https:// address")?,
-                    )
+                    Some(validate_http_url(trimmed).ok_or("[ntfy] click_url must be an http:// or https:// address")?)
                 }
             }
             None => default_click_url.and_then(|u| validate_http_url(u.trim())),
@@ -776,11 +770,7 @@ fn validate_http_url(raw: &str) -> Option<String> {
         return None;
     }
     let u = url::Url::parse(raw).ok()?;
-    if matches!(u.scheme(), "http" | "https") && u.host().is_some() {
-        Some(raw.to_string())
-    } else {
-        None
-    }
+    if matches!(u.scheme(), "http" | "https") && u.host().is_some() { Some(raw.to_string()) } else { None }
 }
 
 fn single_line(s: &str) -> String {
@@ -1668,7 +1658,10 @@ mod tests {
         };
         let (here, there) = (note("run a command"), note("run a command on desk"));
         assert_eq!((&here["title"], &here["body"]), (&json!("meimei wants to run a command"), &json!("ls -la")));
-        assert_eq!((&there["title"], &there["body"]), (&json!("meimei wants to run a command on desk"), &json!("ls -la")));
+        assert_eq!(
+            (&there["title"], &there["body"]),
+            (&json!("meimei wants to run a command on desk"), &json!("ls -la"))
+        );
         let long = note("run a long command on a distant machine");
         assert_eq!(long["title"], "meimei wants to run a long command on a…");
         assert_eq!(long["body"], "run a long command on a distant machine\nls -la");
@@ -1685,7 +1678,10 @@ mod tests {
         );
         assert_eq!(
             (&custom_long["title"], &custom_long["body"]),
-            (&json!("kuro wants to run a long command on a d…"), &json!("run a long command on a distant machine\nls -la"))
+            (
+                &json!("kuro wants to run a long command on a d…"),
+                &json!("run a long command on a distant machine\nls -la")
+            )
         );
     }
 
@@ -1799,10 +1795,7 @@ mod tests {
     fn ntfy_config_parses_defaults_and_rejects_invalid_values() {
         assert_eq!(NtfyConfig::from_toml(None, Some("https://seimei.example")).unwrap(), None);
         assert_eq!(parse_ntfy("", Some("https://seimei.example")).unwrap(), None);
-        assert_eq!(
-            parse_ntfy("url = \"https://ntfy.sh\"\ntopic = \"alerts\"\nenabled = false\n", None).unwrap(),
-            None
-        );
+        assert_eq!(parse_ntfy("url = \"https://ntfy.sh\"\ntopic = \"alerts\"\nenabled = false\n", None).unwrap(), None);
 
         let cfg = parse_ntfy(
             "url = \"https://ntfy.sh/\"\ntopic = \"/my-topic/\"\ntoken_file = \"~/ntfy-token\"\n",
@@ -1877,11 +1870,17 @@ mod tests {
         });
 
         // Cancel take-backs produce no ntfy message.
-        assert_eq!(ntfy.build_message(&mk(json!({"kind": "approval", "tag": "approval:a1", "cancel": "1"})), "kuro"), None);
+        assert_eq!(
+            ntfy.build_message(&mk(json!({"kind": "approval", "tag": "approval:a1", "cancel": "1"})), "kuro"),
+            None
+        );
 
         // Title without brand gets prefixed with the configured brand.
         let m = ntfy
-            .build_message(&mk(json!({"kind": "ping", "title": "Build done", "body": "all green", "alert": "1"})), "kuro")
+            .build_message(
+                &mk(json!({"kind": "ping", "title": "Build done", "body": "all green", "alert": "1"})),
+                "kuro",
+            )
             .unwrap();
         assert_eq!(m.endpoint, "https://ntfy.example/alerts");
         assert_eq!(m.title, "kuro: Build done");
@@ -1925,7 +1924,8 @@ mod tests {
 
         let good = dir.join("ntfy-token");
         {
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&good).unwrap();
+            let mut f =
+                std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&good).unwrap();
             f.write_all(b"  tk_secret_value_123 \n").unwrap();
         }
         assert_eq!(read_ntfy_token(&good).unwrap(), "tk_secret_value_123");

@@ -350,8 +350,7 @@ impl Board {
     /// Whether the board or its archive has this id.
     pub fn knows(&self, tid: &str) -> bool {
         let id = norm(tid);
-        self.find(&id).is_some()
-            || (self.archived_count > 0 && self.load_archive().iter().any(|t| t.id == id))
+        self.find(&id).is_some() || (self.archived_count > 0 && self.load_archive().iter().any(|t| t.id == id))
     }
 
     /// A task by its id ("#55", "55" or "t3").
@@ -565,10 +564,8 @@ impl Board {
         for p in &touched_projects {
             self.trim(p);
         }
-        let emptied: Vec<String> = touched_projects
-            .into_iter()
-            .filter(|p| !self.data.projects.iter().any(|proj| &proj.name == p))
-            .collect();
+        let emptied: Vec<String> =
+            touched_projects.into_iter().filter(|p| !self.data.projects.iter().any(|proj| &proj.name == p)).collect();
         self.changed();
         Ok((removed, emptied, missing_ids))
     }

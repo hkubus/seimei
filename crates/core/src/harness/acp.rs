@@ -381,12 +381,11 @@ impl Session {
         let root = self.agy_root.clone();
         let sid = self.client.session_id.clone();
         let reply = self.reply.clone();
-        let settled = tokio::task::spawn_blocking(move || {
-            crate::agy::settled_planner_step(root.as_deref(), &sid, &reply)
-        })
-        .await
-        .ok()
-        .flatten();
+        let settled =
+            tokio::task::spawn_blocking(move || crate::agy::settled_planner_step(root.as_deref(), &sid, &reply))
+                .await
+                .ok()
+                .flatten();
         let Some(step_idx) = settled.filter(|&idx| Some(idx) != self.agy_settled_step) else {
             // Still generating or WAL not committed yet: check again after another idle interval.
             self.idle_deadline = Some(tokio::time::Instant::now() + self.idle_flush_after);
@@ -408,8 +407,7 @@ impl Session {
             self.usage = None;
             let root = self.agy_root.clone();
             let sid = session.clone();
-            let usage =
-                tokio::task::spawn_blocking(move || crate::agy::session_usage(root.as_deref(), &sid)).await;
+            let usage = tokio::task::spawn_blocking(move || crate::agy::session_usage(root.as_deref(), &sid)).await;
             if let Ok(Some(u)) = usage {
                 self.queue.push_back(Ev::Usage(session, Some(u)));
             }
@@ -556,7 +554,8 @@ impl Session {
                 }
                 // A steer-cancelled turn delivers its waiting messages; a user stop drops them.
                 let steer_cancelled = std::mem::take(&mut self.steer_cancel) && end.as_deref() == Ok("cancelled");
-                let cancelled = std::mem::take(&mut self.stopping) || (end.as_deref() == Ok("cancelled") && !steer_cancelled);
+                let cancelled =
+                    std::mem::take(&mut self.stopping) || (end.as_deref() == Ok("cancelled") && !steer_cancelled);
                 let succeeded = !cancelled && end.as_deref() == Ok("end_turn");
                 // A thought-only turn (agent_thought_chunk but no agent_message_chunk): surface the thought as the reply.
                 // Only on a cleanly finished turn: a user-cancelled turn interrupted mid-thought keeps the thought log-only.
@@ -731,9 +730,7 @@ impl Harness for Session {
         let root = self.agy_root.clone();
         let sid = self.client.session_id.clone();
         Box::pin(async move {
-            Ok(tokio::task::spawn_blocking(move || crate::agy::context_used(root.as_deref(), &sid))
-                .await
-                .unwrap_or(0))
+            Ok(tokio::task::spawn_blocking(move || crate::agy::context_used(root.as_deref(), &sid)).await.unwrap_or(0))
         })
     }
 
@@ -816,8 +813,11 @@ pub(crate) fn acp_servers(servers: Map<String, Value>) -> Vec<acp::McpServer> {
     (servers.into_iter())
         .filter_map(|(name, e)| {
             if let Some(url) = e["url"].as_str() {
-                return (e["type"].as_str().is_none_or(|t| t == "http"))
-                    .then(|| acp::McpServer::Http { name, url: url.to_string(), headers: pairs(&e["headers"]) });
+                return (e["type"].as_str().is_none_or(|t| t == "http")).then(|| acp::McpServer::Http {
+                    name,
+                    url: url.to_string(),
+                    headers: pairs(&e["headers"]),
+                });
             }
             let command = e["command"].as_str()?.to_string();
             Some(acp::McpServer::Stdio { name, command, args: strs(&e["args"]), env: pairs(&e["env"]) })
@@ -1253,24 +1253,15 @@ mod tests {
         });
         assert!(reply.is_some(), "thought-only turn produced no Ev::Reply ({n} events)");
         let reply = reply.unwrap();
-        assert!(
-            reply.contains("only thinking"),
-            "reply should carry the thought-only marker: {reply}"
-        );
-        assert!(
-            reply.contains("missing agent configuration"),
-            "reply should contain the thought text: {reply}"
-        );
+        assert!(reply.contains("only thinking"), "reply should carry the thought-only marker: {reply}");
+        assert!(reply.contains("missing agent configuration"), "reply should contain the thought text: {reply}");
         // The thought must NOT also come out as a bare Ev::Update (promoted, not duplicated).
         assert!(
             !events.iter().any(|ev| matches!(ev, Ev::Update(_))),
             "thought should not also appear as Ev::Update ({n} events)"
         );
         // The turn must end.
-        assert!(
-            events.iter().any(|ev| matches!(ev, Ev::End(_))),
-            "turn must end ({n} events)"
-        );
+        assert!(events.iter().any(|ev| matches!(ev, Ev::End(_))), "turn must end ({n} events)");
         assert!(!sess.turn);
 
         // A normal turn with both thought and text still emits them separately, no marker.
@@ -1461,7 +1452,10 @@ mod tests {
         let names: Vec<&str> = got.iter().map(|m| m.name()).collect();
         assert_eq!(names, ["deals", "queue"], "no SSE server");
         let headers = vec![("Authorization".into(), "Bearer t".into())];
-        assert_eq!(got[0], acp::McpServer::Http { name: "deals".into(), url: "https://deals.example/mcp".into(), headers });
+        assert_eq!(
+            got[0],
+            acp::McpServer::Http { name: "deals".into(), url: "https://deals.example/mcp".into(), headers }
+        );
         assert!(matches!(&got[1], acp::McpServer::Stdio { command, .. } if command == "/usr/bin/seimei"));
     }
 
@@ -1558,10 +1552,7 @@ mod tests {
             kinds.contains(&"end:continuing".to_string()),
             "expected a continuing end after steer-cancel, got {kinds:?}"
         );
-        assert!(
-            kinds.iter().any(|k| k.contains("steer message")),
-            "expected the steer to be delivered, got {kinds:?}"
-        );
+        assert!(kinds.iter().any(|k| k.contains("steer message")), "expected the steer to be delivered, got {kinds:?}");
         assert!(!sess.steer_cancel, "steer_cancel should be cleared after turn end");
         assert!(sess.waiting.is_empty(), "waiting should be empty after delivery");
 
@@ -1843,7 +1834,15 @@ mod tests {
             .collect();
         assert_eq!(
             wake_evs,
-            ["step", "thinking", "update:subagent finished", "text:subagent report ready", "reply:subagent report ready", "usage", "end:"]
+            [
+                "step",
+                "thinking",
+                "update:subagent finished",
+                "text:subagent report ready",
+                "reply:subagent report ready",
+                "usage",
+                "end:"
+            ]
         );
         assert!(!sess.turn);
 

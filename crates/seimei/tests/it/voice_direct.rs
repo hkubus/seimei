@@ -253,23 +253,31 @@ async fn run(base: PathBuf) {
         tx.send(Message::Binary(f.into())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let muted = |on: bool, from: usize| msgs()[from..].iter().position(|m| m["type"] == "mute" && m["muted"] == on).map(|i| i + from);
+    let muted = |on: bool, from: usize| {
+        msgs()[from..].iter().position(|m| m["type"] == "mute" && m["muted"] == on).map(|i| i + from)
+    };
     assert!(until(20, || muted(true, before).is_some()).await, "no mute: {:?}", &msgs()[before..]);
     let mute = muted(true, before).unwrap();
-    let spoken: Vec<String> = msgs()[before..].iter().filter(|m| m["type"] == "saying").map(|m| m["text"].to_string()).collect();
+    let spoken: Vec<String> =
+        msgs()[before..].iter().filter(|m| m["type"] == "saying").map(|m| m["text"].to_string()).collect();
     assert!(spoken.iter().any(|t| t.contains("muting you")), "the words before the mute: {spoken:?}");
     // The tone: two notes of 90 ms after the mute.
     let bytes = msgs()[mute]["_bytes"].as_u64().unwrap() as usize;
     assert!(until(5, || got.lock().unwrap().1 >= bytes + 2 * 16_000 * 18 / 100).await, "no tone");
     assert!(until(6, || muted(false, mute).is_some()).await, "the timer did not unmute: {:?}", &msgs()[mute..]);
-    let spoken: Vec<String> = msgs()[before..].iter().filter(|m| m["type"] == "saying").map(|m| m["text"].to_string()).collect();
+    let spoken: Vec<String> =
+        msgs()[before..].iter().filter(|m| m["type"] == "saying").map(|m| m["text"].to_string()).collect();
     assert!(!spoken.iter().any(|t| t.contains("Back in two")), "words after the mute were spoken: {spoken:?}");
     // The user's own button mutes, and a message they type unmutes.
     let unmuted = muted(false, mute).unwrap();
     tx.send(Message::text(json!({"type": "mute", "muted": true}).to_string())).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     app.dispatcher.send("back now", &[], vec![], &[], None, None);
-    assert!(until(10, || muted(false, unmuted + 1).is_some()).await, "the typed message did not unmute: {:?}", &msgs()[unmuted..]);
+    assert!(
+        until(10, || muted(false, unmuted + 1).is_some()).await,
+        "the typed message did not unmute: {:?}",
+        &msgs()[unmuted..]
+    );
 
     // The user says bye: the dispatcher says its goodbye, then calls end_call; the call ends once the goodbye played, and the words after it are not spoken.
     assert!(until(20, || msgs().last().is_some_and(|m| m["state"] == "listening")).await, "{:?}", msgs());
@@ -281,8 +289,14 @@ async fn run(base: PathBuf) {
     }
     assert!(until(20, || msgs().iter().any(|m| m["state"] == "ended")).await, "no hang up: {:?}", &msgs()[before..]);
     let bye: Vec<Value> = msgs()[before..].to_vec();
-    let goodbye = bye.iter().position(|m| m["type"] == "saying" && m["text"].as_str().unwrap().contains("Bye")).expect("the goodbye was spoken");
-    assert!(!bye.iter().any(|m| m["type"] == "saying" && m["text"].as_str().unwrap().contains("Hung up")), "words after end_call were spoken: {bye:?}");
+    let goodbye = bye
+        .iter()
+        .position(|m| m["type"] == "saying" && m["text"].as_str().unwrap().contains("Bye"))
+        .expect("the goodbye was spoken");
+    assert!(
+        !bye.iter().any(|m| m["type"] == "saying" && m["text"].as_str().unwrap().contains("Hung up")),
+        "words after end_call were spoken: {bye:?}"
+    );
     let ended = bye.iter().position(|m| m["state"] == "ended").unwrap();
     assert!(goodbye < ended, "the call ended before the goodbye: {bye:?}");
     assert!(tokio::time::timeout(Duration::from_secs(10), reader).await.is_ok(), "the socket stayed open");
@@ -358,9 +372,8 @@ async fn fake_google(seen_setup: Arc<Mutex<Vec<Value>>>, seen_tts: Arc<Mutex<Vec
             async move {
                 seen_tts.lock().unwrap().push(body.0);
                 // 200 ms at 24 kHz = 4800 samples -> resampled to 3200 samples (6400 bytes) at 16 kHz.
-                let pcm24: Vec<u8> = (0..4800i32)
-                    .flat_map(|i| (((f64::from(i) * 0.15).sin() * 8000.0) as i16).to_le_bytes())
-                    .collect();
+                let pcm24: Vec<u8> =
+                    (0..4800i32).flat_map(|i| (((f64::from(i) * 0.15).sin() * 8000.0) as i16).to_le_bytes()).collect();
                 let b64 = openssl::base64::encode_block(&pcm24);
                 axum::Json(json!({
                     "candidates": [{
@@ -460,9 +473,7 @@ async fn run_google(base: PathBuf) {
     // 2. Streaming dictation over GET /api/asr/ws emits ready, partial, final, done.
     let (sock, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{server}/api/asr/ws")).await.unwrap();
     let (mut tx, mut rx) = sock.split();
-    tx.send(Message::text(json!({"type": "start", "client": "web", "chat": "seimei"}).to_string()))
-        .await
-        .unwrap();
+    tx.send(Message::text(json!({"type": "start", "client": "web", "chat": "seimei"}).to_string())).await.unwrap();
     let ready: Value = serde_json::from_str(rx.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(ready["type"], "ready");
     assert_eq!(ready["model"], "gemini-transcribe-live-1");
@@ -556,8 +567,19 @@ async fn run_google(base: PathBuf) {
     );
     assert!(msgs().iter().any(|m| m["type"] == "said" && m["who"] == "user" && m["text"] == WORDS));
     assert!(until(10, || got.lock().unwrap().1 >= 6400).await, "no resampled TTS audio received");
-    assert!(seen_tts.lock().unwrap().iter().any(|b| b["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Zephyr"));
-    assert!(seen_setup.lock().unwrap().iter().any(|s| s["setup"]["inputAudioTranscription"]["customVocabulary"].as_array().is_some_and(|a| a.iter().any(|v| v == "seimei"))));
+    assert!(
+        seen_tts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"]
+                == "Zephyr")
+    );
+    assert!(seen_setup.lock().unwrap().iter().any(|s| {
+        s["setup"]["inputAudioTranscription"]["customVocabulary"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "seimei"))
+    }));
     let _ = vtx.send(Message::text(json!({"type": "end"}).to_string())).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), reader).await;
 }
@@ -581,8 +603,8 @@ fn native_audio_call_inline_acp_and_voice_notes() {
 }
 
 async fn run_native_acp(base: PathBuf) {
-    use std::collections::BTreeMap;
     use seimei_core::workers::Agent;
+    use std::collections::BTreeMap;
 
     let seen_setup: Arc<Mutex<Vec<Value>>> = Arc::default();
     let seen_tts: Arc<Mutex<Vec<Value>>> = Arc::default();
@@ -590,12 +612,8 @@ async fn run_native_acp(base: PathBuf) {
 
     std::fs::write(base.join("keys/google.key"), "gm-fake-key\n").unwrap();
     // No ASR key at all: only [asr] mode = "voice_note" and [voice] native_audio = true + google_key_file for TTS.
-    let asr_tbl: toml::Table = format!(
-        "mode = \"voice_note\"\nkey_file = \"{}/keys/missing\"\n",
-        base.display(),
-    )
-    .parse()
-    .unwrap();
+    let asr_tbl: toml::Table =
+        format!("mode = \"voice_note\"\nkey_file = \"{}/keys/missing\"\n", base.display(),).parse().unwrap();
     let asr = seimei_core::asr::Asr::new(
         seimei_core::asr::Config::from_toml(Some(&toml::Value::Table(asr_tbl))),
         &base.join("state"),
@@ -680,7 +698,9 @@ async fn run_native_acp(base: PathBuf) {
     assert!(send_resp.status().is_success());
     assert!(
         until(15, || {
-            after(&app, from).iter().any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("audio(audio/wav"))
+            after(&app, from)
+                .iter()
+                .any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("audio(audio/wav"))
         })
         .await,
         "voice note was not delivered inline: {:?}",
@@ -813,7 +833,10 @@ async fn run_native_path(base: PathBuf) {
     assert!(until(20, || msgs().iter().any(|m| m["type"] == "said" && m["who"] == "partner")).await, "{:?}", msgs());
     assert!(seen_setup.lock().unwrap().is_empty());
     let heard = std::fs::read_to_string(base.join("heard.jsonl")).unwrap_or_default();
-    assert!(heard.contains("with read_file and answer directly in spoken style") && heard.contains("voice-call.wav"), "{heard}");
+    assert!(
+        heard.contains("with read_file and answer directly in spoken style") && heard.contains("voice-call.wav"),
+        "{heard}"
+    );
     assert!(seen_tts.lock().unwrap().iter().any(|b| {
         b["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "voice_3b5ubukohd9w"
     }));

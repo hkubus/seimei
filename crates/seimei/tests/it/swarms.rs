@@ -392,12 +392,8 @@ async fn swarm_member_isolation_from_user_chat() {
     // The member's tools/list over the plugin socket, as its agent fetches it: the swarm tools are
     // there, the user-direct ones are not.
     let got = call_tool(&wa, "!tools shikigami").await;
-    let names: Vec<String> = got["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["name"].as_str().map(String::from))
-        .collect();
+    let names: Vec<String> =
+        got["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
     assert!(names.iter().any(|n| n == "swarm_post"), "{names:?}");
     assert!(names.iter().any(|n| n == "swarm_read"), "{names:?}");
     for gone in ["ask", "show_image", "send_file", "show_artifact"] {
@@ -411,14 +407,20 @@ async fn swarm_member_isolation_from_user_chat() {
     assert!(said.contains("coordinator"), "an ask goes to the coordinator: {said}");
     // The question landed on the swarm board as a @coordinator post, not as an asking card in chat.
     let s = rig.swarms.get(&id).unwrap();
-    assert!(s.board.iter().any(|p| p.text.contains("blue or green") && p.mentions.contains(&"coordinator".to_string())), "{:?}", s.board);
+    assert!(
+        s.board.iter().any(|p| p.text.contains("blue or green") && p.mentions.contains(&"coordinator".to_string())),
+        "{:?}",
+        s.board
+    );
     assert!(wa.state() != "asking", "a member never sits in the asking state for the user");
     let got = call_tool(&wa, "!call shikigami show_image {\"path\": \"/etc/hostname\"}").await;
     assert_eq!(got["isError"], true, "show_image is refused for a member: {got}");
     // No user-facing card or file event reached the chat log from any of that.
     let fresh: Vec<Value> = rig.events.after(0).into_iter().skip(before).map(|e| (*e).clone()).collect();
     assert!(
-        !fresh.iter().any(|e| e["type"] == "image" || e["type"] == "file" || e["type"] == "artifact"
+        !fresh.iter().any(|e| e["type"] == "image"
+            || e["type"] == "file"
+            || e["type"] == "artifact"
             || (e["type"] == "worker" && e["event"].as_str() == Some("asking"))),
         "no user-facing events: {fresh:?}"
     );
@@ -433,12 +435,8 @@ async fn swarm_member_isolation_from_user_chat() {
     let (_, ok) = turn(&plain, "!say again", "done").await;
     assert!(ok, "{}", plain.state());
     let got = call_tool(&plain, "!tools shikigami").await;
-    let names: Vec<String> = got["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["name"].as_str().map(String::from))
-        .collect();
+    let names: Vec<String> =
+        got["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
     assert!(names.iter().any(|n| n == "ask"), "{names:?}");
     assert!(!names.iter().any(|n| n == "swarm_post"), "{names:?}");
 
@@ -488,15 +486,21 @@ async fn start_http_mcp(plugins: Arc<Plugins>, approvals: Arc<Approvals>) -> (St
     let app = axum::Router::new()
         .route(
             "/_mcp/{plugin}",
-            post(|State((p, a)): State<(Arc<Plugins>, Arc<Approvals>)>, UrlPath(plugin): UrlPath<String>, h: HeaderMap, b: Bytes| {
-                serve_one(p, a, plugin, h, b)
-            }),
+            post(
+                |State((p, a)): State<(Arc<Plugins>, Arc<Approvals>)>,
+                 UrlPath(plugin): UrlPath<String>,
+                 h: HeaderMap,
+                 b: Bytes| { serve_one(p, a, plugin, h, b) },
+            ),
         )
         .route(
             "/_mcp/{plugin}/{scope}",
-            post(|State((p, a)): State<(Arc<Plugins>, Arc<Approvals>)>, UrlPath((plugin, _)): UrlPath<(String, String)>, h: HeaderMap, b: Bytes| {
-                serve_one(p, a, plugin, h, b)
-            }),
+            post(
+                |State((p, a)): State<(Arc<Plugins>, Arc<Approvals>)>,
+                 UrlPath((plugin, _)): UrlPath<(String, String)>,
+                 h: HeaderMap,
+                 b: Bytes| { serve_one(p, a, plugin, h, b) },
+            ),
         )
         .with_state((plugins, approvals));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -584,22 +588,13 @@ async fn swarm_mcp_urls_and_early_tools_list_isolate_caches_from_standalone_work
     let (from, ok) = turn(&plain, "!mcp", "done").await;
     assert!(ok, "{}", plain.state());
     let plain_mcp: Value = serde_json::from_str(&said(&plain, from)[0]).unwrap();
-    let plain_url = plain_mcp
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["name"] == "shikigami")
-        .unwrap()["url"]
+    let plain_url = plain_mcp.as_array().unwrap().iter().find(|m| m["name"] == "shikigami").unwrap()["url"]
         .as_str()
         .unwrap()
         .to_string();
     let plain_early = call_tool(&plain, "!early").await;
-    let plain_tools: Vec<String> = plain_early["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["name"].as_str().map(String::from))
-        .collect();
+    let plain_tools: Vec<String> =
+        plain_early["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
     assert!(plain_tools.contains(&"ask".into()), "{plain_tools:?}");
     assert!(!plain_tools.contains(&"swarm_post".into()), "{plain_tools:?}");
 
@@ -633,24 +628,14 @@ async fn swarm_mcp_urls_and_early_tools_list_isolate_caches_from_standalone_work
     let (from1, ok1) = turn(&m1, "!mcp", "done").await;
     assert!(ok1, "{}", m1.state());
     let m1_mcp: Value = serde_json::from_str(&said(&m1, from1)[0]).unwrap();
-    let m1_url = m1_mcp
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["name"] == "shikigami")
-        .unwrap()["url"]
+    let m1_url = m1_mcp.as_array().unwrap().iter().find(|m| m["name"] == "shikigami").unwrap()["url"]
         .as_str()
         .unwrap()
         .to_string();
     let (from2, ok2) = turn(&m2, "!mcp", "done").await;
     assert!(ok2, "{}", m2.state());
     let m2_mcp: Value = serde_json::from_str(&said(&m2, from2)[0]).unwrap();
-    let m2_url = m2_mcp
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["name"] == "shikigami")
-        .unwrap()["url"]
+    let m2_url = m2_mcp.as_array().unwrap().iter().find(|m| m["name"] == "shikigami").unwrap()["url"]
         .as_str()
         .unwrap()
         .to_string();
@@ -661,12 +646,8 @@ async fn swarm_mcp_urls_and_early_tools_list_isolate_caches_from_standalone_work
 
     // Early tools/list fetched during session/new returned swarm_post/swarm_read and withheld user-direct tools.
     let m1_early = call_tool(&m1, "!early").await;
-    let m1_tools: Vec<String> = m1_early["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["name"].as_str().map(String::from))
-        .collect();
+    let m1_tools: Vec<String> =
+        m1_early["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
     assert!(m1_tools.contains(&"swarm_post".into()), "{m1_tools:?}");
     assert!(m1_tools.contains(&"swarm_read".into()), "{m1_tools:?}");
     for gone in ["ask", "show_image", "send_file", "show_artifact"] {
@@ -709,10 +690,7 @@ async fn swarm_acp_config_options_propagate_model_effort_and_reasoning_events() 
     let agent = Agent {
         command: root().join("tests/fakes/acp.py").display().to_string(),
         args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_CONFIG_OPTIONS".into(), "1".into()),
-        ],
+        env: vec![("FAKE_ACP_DIR".into(), fake.display().to_string()), ("FAKE_ACP_CONFIG_OPTIONS".into(), "1".into())],
         protocol: "acp".into(),
         model: Some("model-a".into()),
         models: vec!["model-a".into(), "model-b".into(), "model-c".into()],
@@ -746,11 +724,8 @@ async fn swarm_acp_config_options_propagate_model_effort_and_reasoning_events() 
     });
 
     let mut live_sub = events.subscribe_client();
-    let r = swarm(
-        &tools,
-        json!({"action": "create", "title": "cfg", "goal": "g", "cwd": work.display().to_string()}),
-    )
-    .await;
+    let r = swarm(&tools, json!({"action": "create", "title": "cfg", "goal": "g", "cwd": work.display().to_string()}))
+        .await;
     assert_eq!(r["isError"], false, "{r}");
     let sid = swarms.all()[0].id.clone();
 
@@ -790,7 +765,9 @@ async fn swarm_acp_config_options_propagate_model_effort_and_reasoning_events() 
     // Live SSE feed received matching `{"type": "w", "worker": wid, "ev": {"type": "update", ...}}` frames.
     let mut live_updates = vec![];
     while let Ok(Some(ev)) = tokio::time::timeout(std::time::Duration::from_millis(20), live_sub.recv()).await {
-        if ev["type"] == "w" && ev["worker"] == json!(wid) && ev["ev"]["type"] == "update"
+        if ev["type"] == "w"
+            && ev["worker"] == json!(wid)
+            && ev["ev"]["type"] == "update"
             && let Some(t) = ev["ev"]["text"].as_str()
         {
             live_updates.push(t.to_string());

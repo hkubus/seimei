@@ -290,10 +290,11 @@ impl BriefState {
             // The agent CLI's own notes (an API error, an interrupt) carry the model "<synthetic>" and no real usage.
             let synthetic = msg["model"] == "<synthetic>";
             if let Some(u) = msg["usage"].as_object().filter(|u| !u.is_empty() && !synthetic) {
-                self.used_tokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]
-                    .iter()
-                    .map(|k| u.get(*k).and_then(Value::as_u64).unwrap_or(0))
-                    .sum();
+                self.used_tokens =
+                    ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]
+                        .iter()
+                        .map(|k| u.get(*k).and_then(Value::as_u64).unwrap_or(0))
+                        .sum();
                 if let Some(m) = msg.get("model") {
                     self.model = m.clone();
                 }
@@ -302,14 +303,8 @@ impl BriefState {
                 if b["type"] == "text"
                     && let Some(t) = b["text"].as_str().filter(|t| !t.trim().is_empty())
                 {
-                    self.last = t
-                        .lines()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                        .unwrap_or("")
-                        .chars()
-                        .take(200)
-                        .collect();
+                    self.last =
+                        t.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(200).collect();
                 } else if b["type"] == "tool_use" {
                     let inp = input_of(b);
                     self.votes.extend(votes(&inp));

@@ -148,11 +148,7 @@ impl Approvals {
     }
 
     fn resolve(&self, worker: Option<&str>) -> (Option<String>, Arc<EventLog>, bool) {
-        if let Some(f) = self.target.get() {
-            f(worker)
-        } else {
-            (None, self.events.clone(), false)
-        }
+        if let Some(f) = self.target.get() { f(worker) } else { (None, self.events.clone(), false) }
     }
 
     /// The user wrote in the chat while seimei's own permission card was open: that settles it as denied (seimei cannot read the message until its tool call ends).
@@ -163,14 +159,8 @@ impl Approvals {
 
     /// Settles open permission/question cards for the given owner (None for dispatcher, Some(id) for a side thread).
     pub fn chat_for(&self, worker: Option<&str>) {
-        let mine: Vec<String> = self
-            .open
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, w)| w.as_deref() == worker)
-            .map(|(a, _)| a.clone())
-            .collect();
+        let mine: Vec<String> =
+            self.open.lock().unwrap().iter().filter(|(_, w)| w.as_deref() == worker).map(|(a, _)| a.clone()).collect();
         for aid in mine {
             self.decide(&aid, false, Some("chat".into()), None);
         }
@@ -218,10 +208,10 @@ impl Approvals {
         if what.get("options").is_some() && (worker.is_none() || is_direct_thread) {
             self.open.lock().unwrap().insert(aid.clone(), target_thread.clone());
         }
-        self.pending.lock().unwrap().insert(
-            aid.clone(),
-            PendingCard { thread: target_thread.clone(), log: target_log.clone(), summary },
-        );
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(aid.clone(), PendingCard { thread: target_thread.clone(), log: target_log.clone(), summary });
         let mut ev = json!({"type": "approval", "aid": aid, "who": who, "worker": worker});
         if let Some(tid) = &target_thread {
             ev["thread"] = json!(tid);

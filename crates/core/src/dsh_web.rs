@@ -390,7 +390,8 @@ fn page_events(evs: &[Value]) -> Vec<Value> {
                 let id = as_text(&d["callId"]);
                 let inp = input(e);
                 let sum = summary(&inp);
-                let mut ev = json!({"id": id, "type": "tool", "name": d["name"], "tool_id": id, "summary": sum, "t": t});
+                let mut ev =
+                    json!({"id": id, "type": "tool", "name": d["name"], "tool_id": id, "summary": sum, "t": t});
                 if let Some(cmd) = crate::transcripts::full_command(&inp, &sum) {
                     ev["command"] = json!(cmd);
                 }
@@ -551,9 +552,7 @@ impl SessionSource for Source {
 
     fn stop(&self, row: &Live) -> BoxFuture<Result<(), String>> {
         let row = row.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || cancel(&row)).await.map_err(|e| e.to_string())?
-        })
+        Box::pin(async move { tokio::task::spawn_blocking(move || cancel(&row)).await.map_err(|e| e.to_string())? })
     }
 
     fn fingerprint(&self, row: &Live, tick: u64) -> Option<u64> {
@@ -709,10 +708,8 @@ mod tests {
             ev(7, "turn/end", json!({"reason": {"kind": "error", "error": {"message": "400"}}})),
         ];
         let rendered = page_events(&evs);
-        let kinds: Vec<(String, String)> = rendered
-            .iter()
-            .map(|e| (as_text(&e["type"]), as_text(e.get("text").unwrap_or(&e["summary"]))))
-            .collect();
+        let kinds: Vec<(String, String)> =
+            rendered.iter().map(|e| (as_text(&e["type"]), as_text(e.get("text").unwrap_or(&e["summary"])))).collect();
         let want = [
             ("user", "hi"),
             ("reasoning", "hm"),
@@ -729,7 +726,10 @@ mod tests {
             "tool/call",
             json!({"callId": "c2", "name": "bash", "arguments": "{\"command\":\"cd /tmp\\nls -la\"}"}),
         )]);
-        assert_eq!((multi[0]["summary"].as_str(), multi[0]["command"].as_str()), (Some("cd /tmp"), Some("cd /tmp\nls -la")));
+        assert_eq!(
+            (multi[0]["summary"].as_str(), multi[0]["command"].as_str()),
+            (Some("cd /tmp"), Some("cd /tmp\nls -la"))
+        );
         let b = brief(&evs[..4]);
         assert_eq!(
             (b["line"].as_str(), b["doing"]["tool"].as_str(), b["doing"]["since"].as_f64()),

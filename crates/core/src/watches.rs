@@ -21,8 +21,8 @@ use crate::boot::{BOOT_ID, boot_id};
 use crate::events::EventLog;
 use crate::hooks::{AUTHS, Delivery, Hooks};
 use crate::plugins::Plugins;
-use crate::push::Push;
 use crate::procfs;
+use crate::push::Push;
 use crate::util::{as_text, chars, hex, local_time, now, random_bytes, read_json, save_json};
 
 pub const TRIGGERS: [(&str, &str); 13] = [
@@ -753,9 +753,11 @@ impl Watches {
             }
             "session_all_idle" => {
                 if r.sessions.is_empty() {
-                    return Err("session_all_idle waits on named sessions: give their names, ids, or aliases in target, \
+                    return Err(
+                        "session_all_idle waits on named sessions: give their names, ids, or aliases in target, \
                                 comma-separated"
-                        .into());
+                            .into(),
+                    );
                 }
                 if r.note.trim().is_empty() && r.title.trim().is_empty() {
                     return Err("session_all_idle needs a note for you, or a title to ping the user".into());
@@ -1101,7 +1103,8 @@ impl Watches {
         if !as_text(&r["title"]).is_empty() {
             let key = r["key"].as_str().filter(|k| !k.is_empty());
             let level = Some(as_text(&r["level"])).filter(|l| !l.is_empty()).unwrap_or("normal".into());
-            let n = self.push.watch_ping_for(owner, &fill(&r["title"]), &fill(&r["body"]), &level, key, r["reply"] == true);
+            let n =
+                self.push.watch_ping_for(owner, &fill(&r["title"]), &fill(&r["body"]), &level, key, r["reply"] == true);
             // A delivery's detail came from outside: the dispatcher hears it only fenced, in more.
             let title = if r["trigger"] == "webhook" { as_text(&r["title"]) } else { fill(&r["title"]) };
             text += &format!("\nPinged the user \"{title}\" to {n} phone(s).");
@@ -1342,11 +1345,8 @@ impl Watches {
             taken
         };
         let brand = self.push.brand();
-        let what = if deploy.is_empty() {
-            format!("{brand} restarted.")
-        } else {
-            format!("{brand} restarted. {deploy}")
-        };
+        let what =
+            if deploy.is_empty() { format!("{brand} restarted.") } else { format!("{brand} restarted. {deploy}") };
         for r in &taken {
             self.woke(r, &as_text(&r["target"]), &what, &what, "");
         }
@@ -1402,12 +1402,7 @@ impl Watches {
                         && !target.contains(':')
                         && matches!(target.chars().last(), Some('s' | 'm' | 'h' | 'd'));
                     let fallback = if is_dur { format!("in {target}") } else { format!("at {target}") };
-                    (
-                        "time",
-                        or(&note, or(&title, or(&check_line, fallback))),
-                        or(&by, brand.into()),
-                        &r["due"],
-                    )
+                    ("time", or(&note, or(&title, or(&check_line, fallback))), or(&by, brand.into()), &r["due"])
                 }
                 "command_exits" => ("exits", crate::workers::first_line(&target, 120), note.clone(), &r["started"]),
                 "webhook" => {
@@ -1417,12 +1412,7 @@ impl Watches {
                 "after_reboot" => {
                     let session = format!("resume {}", as_text(&r["session"]["name"]));
                     let head = or(&note, if r["session"].is_object() { session } else { "After reboot".into() });
-                    (
-                        "reboot",
-                        head,
-                        if by.is_empty() { brand.into() } else { format!("left by {by}") },
-                        &r["created"],
-                    )
+                    ("reboot", head, if by.is_empty() { brand.into() } else { format!("left by {by}") }, &r["created"])
                 }
                 "after_restart" => {
                     let head = or(&note, or(&title, "After restart".into()));

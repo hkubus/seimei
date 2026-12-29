@@ -458,7 +458,8 @@ impl Desktop {
 
     /// The running waybar's height plus its vertical margins, in logical pixels, from its own config.
     fn bar_height(&self) -> Result<i64, String> {
-        static HEIGHT_RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#""height"\s*:\s*(\d+)"#).unwrap());
+        static HEIGHT_RE: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r#""height"\s*:\s*(\d+)"#).unwrap());
         static MARGIN_RE: LazyLock<regex::Regex> =
             LazyLock::new(|| regex::Regex::new(r#""margin"\s*:\s*"(\d+)(?:\s+\d+)?(?:\s+(\d+))?"#).unwrap());
         let proc = &self.b.ctx().proc;

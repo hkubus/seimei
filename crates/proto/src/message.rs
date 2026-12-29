@@ -171,9 +171,9 @@ impl Message {
                 let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("").to_string();
                 Message::System(SystemMessage { subtype, data: v })
             }
-            "rate_limit_event" => Message::RateLimit(
-                v.as_object_mut().and_then(|o| o.remove("rate_limit_info")).unwrap_or(Value::Null),
-            ),
+            "rate_limit_event" => {
+                Message::RateLimit(v.as_object_mut().and_then(|o| o.remove("rate_limit_info")).unwrap_or(Value::Null))
+            }
             _ => Message::Other(v),
         }
     }

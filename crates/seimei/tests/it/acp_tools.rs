@@ -282,8 +282,7 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
     let wa2 = wa.clone();
     assert!(until(20, || said(&wa2).len() == 1 && wa2.state() == "done").await, "{:?}", said(&wa));
     let tools_a: Value = serde_json::from_str(&said(&wa)[0]).unwrap();
-    let names_a: Vec<&str> =
-        tools_a["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    let names_a: Vec<&str> = tools_a["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(!names_a.contains(&"message_peer"), "{names_a:?}");
 
     // Summoning gate linked to builder creates a symmetric link and exposes message_peer.
@@ -291,8 +290,7 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
     let wb2 = wb.clone();
     assert!(until(20, || said(&wb2).len() == 1 && wb2.state() == "done").await, "{:?}", said(&wb));
     let tools_b: Value = serde_json::from_str(&said(&wb)[0]).unwrap();
-    let names_b: Vec<&str> =
-        tools_b["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    let names_b: Vec<&str> = tools_b["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names_b.contains(&"message_peer"), "{names_b:?}");
     assert_eq!(wa.rec().can_message, vec![wb.id.clone()]);
     assert_eq!(wb.rec().can_message, vec![wa.id.clone()]);
@@ -301,8 +299,7 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
     wa.send("!tools shikigami", None, vec![]).await.unwrap();
     assert!(until(20, || said(&wa2).len() == 2 && wa2.state() == "done").await, "{:?}", said(&wa));
     let tools_a2: Value = serde_json::from_str(&said(&wa)[1]).unwrap();
-    let names_a2: Vec<&str> =
-        tools_a2["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    let names_a2: Vec<&str> = tools_a2["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names_a2.contains(&"message_peer"), "retroactively linked peer missing message_peer: {names_a2:?}");
 
     // Wait for startup batch flush, clear wakes, and send hop 1 from gate -> builder without waking the dispatcher.
@@ -310,13 +307,7 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
     wakes.lock().unwrap().clear();
     notes.lock().unwrap().clear();
     let ev_start = events.after(0).len();
-    wb.send(
-        "!call shikigami message_peer {\"worker\": \"builder\", \"text\": \"!wait\"}",
-        None,
-        vec![],
-    )
-    .await
-    .unwrap();
+    wb.send("!call shikigami message_peer {\"worker\": \"builder\", \"text\": \"!wait\"}", None, vec![]).await.unwrap();
     assert!(until(20, || said(&wb2).len() == 2 && wb2.state() == "done").await, "{:?}", said(&wb));
     assert!(until(20, || said(&wa2).len() == 3).await, "{:?}", said(&wa));
     let hop1_res: Value = serde_json::from_str(&said(&wb)[1]).unwrap();
@@ -362,7 +353,11 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
     )
     .await
     .unwrap();
-    assert!(until(20, || said(&wa2).iter().any(|s| s.contains("gate-r2")) && wa2.state() == "done").await, "{:?}", said(&wa));
+    assert!(
+        until(20, || said(&wa2).iter().any(|s| s.contains("gate-r2")) && wa2.state() == "done").await,
+        "{:?}",
+        said(&wa)
+    );
     let gate_r2 = pool.find("gate-r2").expect("rotated gate-r2 should exist");
     let g2 = gate_r2.clone();
     assert!(until(20, || g2.state() == "done").await, "{}", gate_r2.state());

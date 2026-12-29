@@ -216,8 +216,7 @@ impl Tts {
 
     /// Direct Google Gemini TTS via `:generateContent`, decoded from WAV or 24 kHz PCM16 and resampled to 16 kHz mono.
     async fn google(&self, g: &GoogleTts, text: &str) -> Result<Vec<u8>, (String, Duration)> {
-        let key = std::fs::read_to_string(&g.key_file)
-            .map_err(|e| (format!("no Google key: {e}"), REST_REFUSED))?;
+        let key = std::fs::read_to_string(&g.key_file).map_err(|e| (format!("no Google key: {e}"), REST_REFUSED))?;
         let key = key.trim();
         if key.is_empty() {
             return Err(("empty Google key".into(), REST_REFUSED));
@@ -240,11 +239,7 @@ impl Tts {
             }
         });
         let url = format!("{}/v1beta/models/{}:generateContent", g.url.trim_end_matches('/'), g.model);
-        let send = crate::util::http_client()
-            .post(url)
-            .header("x-goog-api-key", key)
-            .json(&body)
-            .send();
+        let send = crate::util::http_client().post(url).header("x-goog-api-key", key).json(&body).send();
         let r = match tokio::time::timeout(GOOGLE_TIMEOUT, send).await {
             Err(_) => return Err((format!("no answer in {} s", GOOGLE_TIMEOUT.as_secs()), REST_DOWN)),
             Ok(Err(e)) => return Err((e.to_string(), REST_DOWN)),
@@ -905,9 +900,8 @@ mod tests {
         std::fs::write(&okey, "or-test-key\n").unwrap();
 
         // 0.25 s of 24 kHz PCM16 (6000 samples = 12000 bytes) -> should resample to 4000 samples (8000 bytes) at 16 kHz.
-        let pcm24: Vec<u8> = (0..6000i32)
-            .flat_map(|i| (((f64::from(i) * 0.1).sin() * 7000.0) as i16).to_le_bytes())
-            .collect();
+        let pcm24: Vec<u8> =
+            (0..6000i32).flat_map(|i| (((f64::from(i) * 0.1).sin() * 7000.0) as i16).to_le_bytes()).collect();
         let b64 = base64::engine::general_purpose::STANDARD.encode(&pcm24);
         let google_reply = json!({
             "candidates": [{
@@ -963,17 +957,18 @@ mod tests {
             }
         });
 
-        let tts = Tts::new("heygen/heygen-voice-1-turbo", "bram", &format!("http://127.0.0.1:{port}/api/v1"), okey, false)
-            .with_google(
-                GoogleTts {
-                    model: GOOGLE_TTS_MODEL.into(),
-                    voice: GOOGLE_TTS_VOICE.into(),
-                    instructions: "calm and concise".into(),
-                    url: format!("http://127.0.0.1:{port}"),
-                    key_file: gkey,
-                },
-                true,
-            );
+        let tts =
+            Tts::new("heygen/heygen-voice-1-turbo", "bram", &format!("http://127.0.0.1:{port}/api/v1"), okey, false)
+                .with_google(
+                    GoogleTts {
+                        model: GOOGLE_TTS_MODEL.into(),
+                        voice: GOOGLE_TTS_VOICE.into(),
+                        instructions: "calm and concise".into(),
+                        url: format!("http://127.0.0.1:{port}"),
+                        key_file: gkey,
+                    },
+                    true,
+                );
 
         let (pcm, by) = tts.speak("Build is green.").await.unwrap();
         assert_eq!(by, By::Google);
@@ -999,9 +994,8 @@ mod tests {
         let okey = dir.join("openrouter.key");
         std::fs::write(&okey, "or-test-key\n").unwrap();
 
-        let pcm24: Vec<u8> = (0..6000i32)
-            .flat_map(|i| (((f64::from(i) * 0.1).sin() * 6000.0) as i16).to_le_bytes())
-            .collect();
+        let pcm24: Vec<u8> =
+            (0..6000i32).flat_map(|i| (((f64::from(i) * 0.1).sin() * 6000.0) as i16).to_le_bytes()).collect();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = std::sync::Arc::new(Mutex::new(String::new()));

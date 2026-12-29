@@ -1332,11 +1332,8 @@ impl Watcher {
         }
         let rows = self.list.lock().unwrap();
         for x in rows.iter() {
-            let sid = if crate::util::truthy(&x["session_id"]) {
-                as_text(&x["session_id"])
-            } else {
-                as_text(&x["pid"])
-            };
+            let sid =
+                if crate::util::truthy(&x["session_id"]) { as_text(&x["session_id"]) } else { as_text(&x["pid"]) };
             if sid == id || as_text(&x["pid"]) == id {
                 let status = as_text(&x["status"]);
                 let line = as_text(&x["line"]);
@@ -1450,9 +1447,9 @@ impl Watcher {
             }
             let local_fut = tokio::task::spawn_blocking(move || probe_targets(&local, cur));
             let remote_fut = async move {
-                futures_util::future::join_all(remote.into_iter().map(|(pid, fut)| async move {
-                    fut.await.map(|fp| (pid, fp))
-                }))
+                futures_util::future::join_all(
+                    remote.into_iter().map(|(pid, fut)| async move { fut.await.map(|fp| (pid, fp)) }),
+                )
                 .await
                 .into_iter()
                 .flatten()
@@ -1542,9 +1539,8 @@ pub fn build_terminal_cmd(
     let mut argv = detach.to_vec();
     let tpl = terminal_template.trim();
     if !tpl.is_empty() {
-        let filled = tpl
-            .replace("{cwd}", &crate::util::sh_quote(cwd))
-            .replace("{title}", &crate::util::sh_quote(title));
+        let filled =
+            tpl.replace("{cwd}", &crate::util::sh_quote(cwd)).replace("{title}", &crate::util::sh_quote(title));
         let parsed = shlex::split(&filled).filter(|a| !a.is_empty()).ok_or("the terminal command does not parse")?;
         argv.extend(parsed);
     }
@@ -1580,9 +1576,11 @@ pub fn spawn_detached_argv(argv: &[String], cwd: &str) -> Result<u32, String> {
 /// Resolves the local OS pid to terminate for `session_close`, refusing invalid or self pids.
 pub fn close_target_pid(s: &Live) -> Result<i64, String> {
     let pid = match source_for(s) {
-        Some(src) => src.holder_pid(s).filter(|&p| p > 0).or((s.pid > 0).then_some(s.pid)).ok_or_else(|| {
-            format!("{} ({}) has no local process pid to close", s.name, s.kind)
-        })?,
+        Some(src) => src
+            .holder_pid(s)
+            .filter(|&p| p > 0)
+            .or((s.pid > 0).then_some(s.pid))
+            .ok_or_else(|| format!("{} ({}) has no local process pid to close", s.name, s.kind))?,
         None if s.pid > 0 => s.pid,
         None => return Err(format!("{} has no local process pid to close", s.name)),
     };
@@ -1995,7 +1993,10 @@ mod tests {
             prompt: Some("check logs".into()),
         };
         let argv = build_spawn_argv(&spec, "/usr/bin/agent", &agents).unwrap();
-        assert_eq!(argv, vec!["/usr/bin/agent", "--model", "sonnet", "--effort", "high", "--name", "dev box", "check logs"]);
+        assert_eq!(
+            argv,
+            vec!["/usr/bin/agent", "--model", "sonnet", "--effort", "high", "--name", "dev box", "check logs"]
+        );
 
         let acp_spec = SpawnSpec {
             cwd: "/tmp".into(),
@@ -2004,22 +2005,42 @@ mod tests {
             prompt: Some("hi".into()),
             ..Default::default()
         };
-        assert_eq!(build_spawn_argv(&acp_spec, "/usr/bin/agent", &agents).unwrap(), vec!["/usr/bin/agy", "--model", "gemini-pro", "hi"]);
+        assert_eq!(
+            build_spawn_argv(&acp_spec, "/usr/bin/agent", &agents).unwrap(),
+            vec!["/usr/bin/agy", "--model", "gemini-pro", "hi"]
+        );
 
         let bad_effort = SpawnSpec { effort: Some("ultra".into()), ..Default::default() };
         assert!(build_spawn_argv(&bad_effort, "/usr/bin/agent", &agents).is_err());
         let bad_harness = SpawnSpec { harness: Some("acp:nope".into()), ..Default::default() };
         assert!(build_spawn_argv(&bad_harness, "/usr/bin/agent", &agents).is_err());
-        let bad_model = SpawnSpec { harness: Some("acp:agy".into()), model: Some("wrong".into()), ..Default::default() };
+        let bad_model =
+            SpawnSpec { harness: Some("acp:agy".into()), model: Some("wrong".into()), ..Default::default() };
         assert!(build_spawn_argv(&bad_model, "/usr/bin/agent", &agents).is_err());
 
         let detach = vec!["systemd-run".into(), "--user".into(), "--scope".into(), "--".into()];
-        let full = build_terminal_cmd("term --dir {cwd} --title {title}", "/tmp/my repo", "dev box", &argv, &detach).unwrap();
+        let full =
+            build_terminal_cmd("term --dir {cwd} --title {title}", "/tmp/my repo", "dev box", &argv, &detach).unwrap();
         assert_eq!(
             full,
             vec![
-                "systemd-run", "--user", "--scope", "--", "term", "--dir", "/tmp/my repo", "--title", "dev box",
-                "/usr/bin/agent", "--model", "sonnet", "--effort", "high", "--name", "dev box", "check logs"
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--",
+                "term",
+                "--dir",
+                "/tmp/my repo",
+                "--title",
+                "dev box",
+                "/usr/bin/agent",
+                "--model",
+                "sonnet",
+                "--effort",
+                "high",
+                "--name",
+                "dev box",
+                "check logs"
             ]
         );
     }

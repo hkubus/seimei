@@ -283,7 +283,12 @@ fn model_matches_window(model: &str, wkey: &str, w: &Value) -> bool {
         w["label"].as_str().unwrap_or("").to_ascii_lowercase()
     );
     if tag.contains("gemini") {
-        return m.contains("gemini") || (!m.contains("opus") && !m.contains("sonnet") && !m.contains("haiku") && !m.contains("fable") && !m.contains("gpt"));
+        return m.contains("gemini")
+            || (!m.contains("opus")
+                && !m.contains("sonnet")
+                && !m.contains("haiku")
+                && !m.contains("fable")
+                && !m.contains("gpt"));
     }
     if tag.contains("3p") {
         return !m.contains("gemini");
@@ -2516,7 +2521,10 @@ mod tests {
         let mut wins = Map::new();
         wins.insert("five_hour".into(), json!({"label": "5-hour", "utilization": 0.60, "resets_at": at + 3600.0}));
         wins.insert("seven_day".into(), json!({"label": "Weekly", "utilization": 0.90, "resets_at": at - 60.0}));
-        wins.insert("seven_day_opus".into(), json!({"label": "Weekly (Opus)", "utilization": 0.82, "resets_at": at + 86400.0}));
+        wins.insert(
+            "seven_day_opus".into(),
+            json!({"label": "Weekly (Opus)", "utilization": 0.82, "resets_at": at + 86400.0}),
+        );
         u.set_windows(harness::KIND, wins, "allowed", "test");
 
         assert_eq!(u.quota_heads_up_at(harness::KIND, "sonnet", at), None);
@@ -2525,8 +2533,14 @@ mod tests {
 
         // Multi-pool harness filters Gemini vs 3P pools cleanly.
         let mut agy_wins = Map::new();
-        agy_wins.insert("five_hour".into(), json!({"label": "Gemini 5-hour", "group": "Gemini", "utilization": 0.88, "resets_at": at + 3600.0}));
-        agy_wins.insert("3p-5h".into(), json!({"label": "3P 5-hour", "group": "3P", "utilization": 0.40, "resets_at": at + 3600.0}));
+        agy_wins.insert(
+            "five_hour".into(),
+            json!({"label": "Gemini 5-hour", "group": "Gemini", "utilization": 0.88, "resets_at": at + 3600.0}),
+        );
+        agy_wins.insert(
+            "3p-5h".into(),
+            json!({"label": "3P 5-hour", "group": "3P", "utilization": 0.40, "resets_at": at + 3600.0}),
+        );
         u.set_windows("agy", agy_wins, "allowed", "test");
         assert!(u.quota_heads_up_at("agy", "gemini-pro", at).is_some());
         assert_eq!(u.quota_heads_up_at("agy", "opus", at), None);

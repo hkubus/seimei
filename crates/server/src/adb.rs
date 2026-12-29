@@ -168,14 +168,7 @@ mod tests {
 
     async fn setup_pipe(
         idle: Duration,
-    ) -> (
-        Arc<Relay>,
-        u64,
-        TcpStream,
-        WsClient,
-        tokio::sync::watch::Sender<bool>,
-        tokio::task::JoinHandle<String>,
-    ) {
+    ) -> (Arc<Relay>, u64, TcpStream, WsClient, tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<String>) {
         let relay = Arc::new(Relay::default());
         let r = relay.clone();
         let router = axum::Router::new().route(

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use seimei_proto::BoxFuture;
 use serde_json::{Value, json};
 
-use crate::sessions::{self, Live, OpenCall, Own, Pending, SendOutcome, SessionSource};
 pub use crate::sessions::inbox_path as inbox;
+use crate::sessions::{self, Live, OpenCall, Own, Pending, SendOutcome, SessionSource};
 use crate::transcripts::summary;
 use crate::util::{as_text, chars, stamp, text_parts};
 
@@ -157,11 +157,8 @@ fn load(dir: &Path, keep: usize) -> Result<Value, String> {
         }
         None => state["history"]["entries"].as_array().cloned().unwrap_or_default(),
     };
-    let mut by_id: std::collections::HashMap<String, usize> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(i, e)| e["id"].as_str().map(|id| (id.to_string(), i)))
-        .collect();
+    let mut by_id: std::collections::HashMap<String, usize> =
+        entries.iter().enumerate().filter_map(|(i, e)| e["id"].as_str().map(|id| (id.to_string(), i))).collect();
     let segment = as_text(&manifest["recovery_journal_segment"]["path"]);
     let segment = plain(&json!(segment.strip_prefix("journal/").unwrap_or("")))?;
     if let Ok(f) = std::fs::File::open(dir.join("journal").join(segment)) {
@@ -355,11 +352,8 @@ fn row(h: &Held) -> Option<Live> {
 /// The user's sessions open in Vibe, newest activity first; seimei's own are left out, including the
 /// sessions its own shikigami processes (vibe-acp) hold.
 pub fn live(own: &Own) -> Vec<Live> {
-    let mut out: Vec<Live> = held()
-        .iter()
-        .filter(|h| !own.contains_key(&h.sid) && !inside_seimei(h.pid))
-        .filter_map(row)
-        .collect();
+    let mut out: Vec<Live> =
+        held().iter().filter(|h| !own.contains_key(&h.sid) && !inside_seimei(h.pid)).filter_map(row).collect();
     out.sort_by(|a, b| b.active.total_cmp(&a.active));
     out
 }

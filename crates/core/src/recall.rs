@@ -69,15 +69,8 @@ fn heading_text(line: &str) -> Option<&str> {
 }
 
 fn section_label(heading: &str, date: &str) -> String {
-    let stripped = heading
-        .replace(&format!("({date})"), "")
-        .replace(&format!("[{date}]"), "")
-        .replace(date, "");
-    stripped
-        .trim()
-        .trim_end_matches(['-', ':', '|', ','])
-        .trim()
-        .to_string()
+    let stripped = heading.replace(&format!("({date})"), "").replace(&format!("[{date}]"), "").replace(date, "");
+    stripped.trim().trim_end_matches(['-', ':', '|', ',']).trim().to_string()
 }
 
 /// Parses `state.md` sections carrying `YYYY-MM-DD` dates and returns `(section, date)` pairs older than `STATE_STALE_DAYS`.
@@ -237,13 +230,7 @@ pub fn block(notes: &Path, events: &[Event], state: &str, recap: Option<&str>) -
 }
 
 /// Like `block`, reading global standing rules from `rules_dir/rules.md` alongside per-thread `notes`.
-pub fn block_with_rules(
-    rules_dir: &Path,
-    notes: &Path,
-    events: &[Event],
-    state: &str,
-    recap: Option<&str>,
-) -> String {
+pub fn block_with_rules(rules_dir: &Path, notes: &Path, events: &[Event], state: &str, recap: Option<&str>) -> String {
     block_with_rules_at_for(rules_dir, notes, events, state, recap, Local::now().date_naive(), false)
 }
 
@@ -495,17 +482,9 @@ mod tests {
 
         // Core dispatcher rules and top MCP signatures are always re-injected after compaction.
         assert!(dedup.contains("## Core dispatcher rules"), "{dedup}");
-        for tool in [
-            "summon(",
-            "message(",
-            "peek(",
-            "tasks(",
-            "send_file(",
-            "show_image(",
-            "workers(",
-            "watch(",
-            "recall(",
-        ] {
+        for tool in
+            ["summon(", "message(", "peek(", "tasks(", "send_file(", "show_image(", "workers(", "watch(", "recall("]
+        {
             assert!(dedup.contains(tool), "missing {tool} in recall block:\n{dedup}");
         }
 
@@ -528,10 +507,7 @@ mod tests {
 
         let out = block_at_for(&notes, &[], "", ymd(2026, 12, 24), true);
         assert!(out.contains(AGY_RECALL_HINT), "{out}");
-        assert!(
-            out.contains(&format!("overflow ({} > {ASSETS_MAX} chars, 37 clipped)", ASSETS_MAX + 37)),
-            "{out}"
-        );
+        assert!(out.contains(&format!("overflow ({} > {ASSETS_MAX} chars, 37 clipped)", ASSETS_MAX + 37)), "{out}");
         assert!(out.contains("## Paused board items\n#42 (demo), project:parked-proj"), "{out}");
 
         let _ = std::fs::remove_dir_all(&dir);

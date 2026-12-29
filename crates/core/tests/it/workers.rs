@@ -1,9 +1,7 @@
 //! tests/cases/workers.json: the shikigami helpers.
 
 use seimei_core::tools::{PEEK_FULL_MAX, capped, summon_problem, whole};
-use seimei_core::workers::{
-    Batch, Out, Record, first_line, flushed, queue, slug, stoppable, title_of,
-};
+use seimei_core::workers::{Batch, Out, Record, first_line, flushed, queue, slug, stoppable, title_of};
 use serde_json::{Value, json};
 
 #[test]

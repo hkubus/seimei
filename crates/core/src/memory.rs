@@ -127,7 +127,9 @@ fn open_db(api: &SqliteApi, path: &Path) -> Result<SqliteGuard, (i32, String)> {
     }
     let cpath = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| (-1, "db path contains NUL".into()))?;
     let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
-    let rc = unsafe { (api.open_v2)(cpath.as_ptr(), &mut raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, std::ptr::null()) };
+    let rc = unsafe {
+        (api.open_v2)(cpath.as_ptr(), &mut raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, std::ptr::null())
+    };
     let guard = SqliteGuard { ptr: raw, free: api.close_v2 };
     if rc != SQLITE_OK || guard.ptr.is_null() {
         let msg = api.last_error(guard.ptr);
@@ -145,9 +147,7 @@ fn open_db(api: &SqliteApi, path: &Path) -> Result<SqliteGuard, (i32, String)> {
 fn open_db_readonly(api: &SqliteApi, path: &Path) -> Result<SqliteGuard, (i32, String)> {
     let uri = ro_uri(path).ok_or_else(|| (-1, "db path is not valid UTF-8 or contains NUL".into()))?;
     let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
-    let rc = unsafe {
-        (api.open_v2)(uri.as_ptr(), &mut raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, std::ptr::null())
-    };
+    let rc = unsafe { (api.open_v2)(uri.as_ptr(), &mut raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, std::ptr::null()) };
     let guard = SqliteGuard { ptr: raw, free: api.close_v2 };
     if rc != SQLITE_OK || guard.ptr.is_null() {
         let msg = api.last_error(guard.ptr);
@@ -624,10 +624,7 @@ fn sync_inner(
     let ver = get_meta(api, conn.ptr, "schema_version")?;
     let mut stats = SyncStats::default();
     if ver.as_deref() != Some(SCHEMA_VERSION) {
-        api.exec_sql(
-            conn.ptr,
-            "DELETE FROM chunks_fts; DELETE FROM file_state; DELETE FROM meta;",
-        )?;
+        api.exec_sql(conn.ptr, "DELETE FROM chunks_fts; DELETE FROM file_state; DELETE FROM meta;")?;
         set_meta(api, conn.ptr, "schema_version", SCHEMA_VERSION)?;
         stats.rebuilt = true;
     }
@@ -888,20 +885,19 @@ fn search_with(
     let api = SQLITE.as_ref().ok_or_else(|| "libsqlite3.so.0 is not available".to_string())?;
     let path = db_path(state_dir);
     let and_expr = fts_match_expr(&tokens, false);
-    let mut hits = run_query(api, &path, &and_expr, &scopes, lim, &tokens)
-        .or_else(|(rc, msg)| {
-            if is_corrupt_err(rc, &msg) {
-                let _guard = SYNC_LOCK.lock().unwrap();
-                remove_db_files(&path);
-                sync_inner(api, &path, state_dir, extra_memory_dir)
-                    .map_err(|(r, m)| format!("memory index rebuild failed ({r}): {m}"))?;
-                drop(_guard);
-                run_query(api, &path, &and_expr, &scopes, lim, &tokens)
-                    .map_err(|(r, m)| format!("memory query failed ({r}): {m}"))
-            } else {
-                Err(format!("memory query failed ({rc}): {msg}"))
-            }
-        })?;
+    let mut hits = run_query(api, &path, &and_expr, &scopes, lim, &tokens).or_else(|(rc, msg)| {
+        if is_corrupt_err(rc, &msg) {
+            let _guard = SYNC_LOCK.lock().unwrap();
+            remove_db_files(&path);
+            sync_inner(api, &path, state_dir, extra_memory_dir)
+                .map_err(|(r, m)| format!("memory index rebuild failed ({r}): {m}"))?;
+            drop(_guard);
+            run_query(api, &path, &and_expr, &scopes, lim, &tokens)
+                .map_err(|(r, m)| format!("memory query failed ({r}): {m}"))
+        } else {
+            Err(format!("memory query failed ({rc}): {msg}"))
+        }
+    })?;
     if hits.is_empty() && tokens.len() > 1 {
         let or_expr = fts_match_expr(&tokens, true);
         hits = run_query(api, &path, &or_expr, &scopes, lim, &tokens)
@@ -1033,7 +1029,8 @@ mod tests {
 
         // Appending a conversational event indexes only the new row.
         let mut f = std::fs::OpenOptions::new().append(true).open(dir.join("events.jsonl")).unwrap();
-        writeln!(f, "{{\"id\":4,\"t\":1766500010,\"type\":\"assistant\",\"text\":\"fresh append token xyz99\"}}").unwrap();
+        writeln!(f, "{{\"id\":4,\"t\":1766500010,\"type\":\"assistant\",\"text\":\"fresh append token xyz99\"}}")
+            .unwrap();
         let third = sync_with_memory_dir(&dir, Some(&mem)).unwrap();
         assert_eq!(third.events_indexed, 1);
         let app_hits = search_with_memory_dir(&dir, Some(&mem), "xyz99", Some("events"), 5).unwrap();
@@ -1159,7 +1156,6 @@ mod markdown_index {
 
     use serde::Serialize;
 
-
     /// Maximum markdown file size indexed (2 MiB).
     const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
     /// Maximum characters in a returned snippet.
@@ -1260,7 +1256,13 @@ mod markdown_index {
         }
 
         /// Searches indexed markdown sections and returns up to `limit` (clamped to `1..=20`) ranked hits.
-        pub fn search(&self, query: &str, limit: Option<usize>, path_prefix: Option<&str>, denied: &[String]) -> Vec<DocHit> {
+        pub fn search(
+            &self,
+            query: &str,
+            limit: Option<usize>,
+            path_prefix: Option<&str>,
+            denied: &[String],
+        ) -> Vec<DocHit> {
             let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
             let q_trimmed = query.trim();
             let q_tokens = tokenize(q_trimmed);
@@ -1564,7 +1566,8 @@ mod markdown_index {
             let line_no = idx + 1;
             let trimmed = raw.trim_start();
             if let Some(f) = fence {
-                if trimmed.bytes().take_while(|&b| b == f).count() >= 3 && trimmed.trim_matches(f as char).trim().is_empty()
+                if trimmed.bytes().take_while(|&b| b == f).count() >= 3
+                    && trimmed.trim_matches(f as char).trim().is_empty()
                 {
                     fence = None;
                 }
@@ -1607,7 +1610,8 @@ mod markdown_index {
 
     /// Builds a compact snippet centered around the best-matching line in the section.
     fn make_snippet(lines: &[String], terms: &[String]) -> String {
-        let body_start = if lines.first().is_some_and(|l| parse_heading(l).is_some()) && lines.len() > 1 { 1 } else { 0 };
+        let body_start =
+            if lines.first().is_some_and(|l| parse_heading(l).is_some()) && lines.len() > 1 { 1 } else { 0 };
         let mut best_idx = body_start;
         let mut best_hits = 0usize;
         for (i, line) in lines.iter().enumerate().skip(body_start) {

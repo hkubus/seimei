@@ -37,13 +37,17 @@ fn main() {
         if !keep_raw && is_compressible(&name) {
             let raw = std::fs::read(p).expect("read web asset");
             if raw.len() >= 256 {
-                let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(raw.len() / 3), flate2::Compression::best());
+                let mut enc =
+                    flate2::write::GzEncoder::new(Vec::with_capacity(raw.len() / 3), flate2::Compression::best());
                 enc.write_all(&raw).expect("gzip web asset");
                 let gz = enc.finish().expect("finish gzip");
                 if gz.len() < raw.len() {
                     let gz_path = gz_dir.join(format!("{idx}.gz"));
                     std::fs::write(&gz_path, &gz).expect("write compressed web asset");
-                    out.push_str(&format!("    ({name:?}, include_bytes!({:?}), true),\n", gz_path.display().to_string()));
+                    out.push_str(&format!(
+                        "    ({name:?}, include_bytes!({:?}), true),\n",
+                        gz_path.display().to_string()
+                    ));
                     continue;
                 }
             }

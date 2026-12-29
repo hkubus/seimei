@@ -62,10 +62,7 @@ fn is_upstream_not_found(text: &str) -> bool {
 
 pub(crate) fn safe_worker_log(state: &Path, key: &str) -> Option<std::path::PathBuf> {
     let id = key.trim();
-    if id.is_empty()
-        || id.len() > 64
-        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return None;
     }
     let path = state.join("workers").join(format!("{id}.jsonl"));
@@ -157,11 +154,9 @@ fn format_peek_event(ev: &Value) -> Option<String> {
     let t = |k: &str, n| chars(ev[k].as_str().unwrap_or(""), n);
     match ev["type"].as_str().unwrap_or("") {
         kind @ ("user" | "assistant") => Some(format!("[{kind}] {}", t("text", 1500))),
-        "tool" => Some(format!(
-            "[tool] {}: {}",
-            ev["name"].as_str().unwrap_or(""),
-            ev["summary"].as_str().unwrap_or("")
-        )),
+        "tool" => {
+            Some(format!("[tool] {}: {}", ev["name"].as_str().unwrap_or(""), ev["summary"].as_str().unwrap_or("")))
+        }
         "tool_result" if ev["error"] == true => Some(format!("[tool error] {}", t("text", 300))),
         _ => None,
     }
@@ -423,13 +418,7 @@ fn share_with(
 }
 
 /// show_artifact for whoever calls it: validates kind, size, UTF-8, and denied paths, stores mode 0600, and emits an artifact event.
-pub fn share_artifact(
-    events: &EventLog,
-    artifacts: &Artifacts,
-    denied: &[String],
-    a: &Value,
-    from: Value,
-) -> Value {
+pub fn share_artifact(events: &EventLog, artifacts: &Artifacts, denied: &[String], a: &Value, from: Value) -> Value {
     share_artifact_with(|ev| events.add(ev).map(|_| ()), artifacts, denied, a, from)
 }
 
@@ -841,10 +830,7 @@ impl Tools {
             }
             if thread_id.is_some() {
                 tools.retain(|t| {
-                    !matches!(
-                        t["name"].as_str(),
-                        Some("voice_summary" | "end_call" | "mute_call" | "unmute_call")
-                    )
+                    !matches!(t["name"].as_str(), Some("voice_summary" | "end_call" | "mute_call" | "unmute_call"))
                 });
             }
         }
@@ -956,8 +942,7 @@ impl Tools {
                             }));
                         }
                         let mut said = format!("Sent to {}.{on}", w.name());
-                        if let Some(notice) =
-                            freshness_notice(&w.name(), &w.id, switching_task, ctx_used, compactions)
+                        if let Some(notice) = freshness_notice(&w.name(), &w.id, switching_task, ctx_used, compactions)
                         {
                             said += &format!("\n\n{notice}");
                         }
@@ -1311,7 +1296,9 @@ impl Tools {
                     }
                 }
                 match swarms.remove(&s.id) {
-                    Ok(s) => text(&format!("Swarm \"{}\" closed; its shikigami keep running outside it.", s.title), false),
+                    Ok(s) => {
+                        text(&format!("Swarm \"{}\" closed; its shikigami keep running outside it.", s.title), false)
+                    }
                     Err(e) => text(&e, true),
                 }
             }
@@ -1341,8 +1328,7 @@ impl Tools {
         if !bad.is_empty() {
             return text(&bad, true);
         }
-        let owner_thread =
-            thread_id.as_deref().and_then(|id| self.pool.threads.get().and_then(|tm| tm.get(id)));
+        let owner_thread = thread_id.as_deref().and_then(|id| self.pool.threads.get().and_then(|tm| tm.get(id)));
         let total_running = self.pool.running();
         let confirmed = a["confirmed"] == true;
         if let Some(budget) = owner_thread.as_ref().and_then(|t| t.worker_budget()) {
@@ -1607,7 +1593,8 @@ impl Tools {
                     };
                     return text(&whole(&head, last.as_deref(), &full), false);
                 }
-                let mut lines: Vec<String> = w.log.before(None, count).iter().filter_map(|ev| format_peek_event(ev)).collect();
+                let mut lines: Vec<String> =
+                    w.log.before(None, count).iter().filter_map(|ev| format_peek_event(ev)).collect();
                 if lines.is_empty() && count > 0 && log_path.is_file() {
                     lines = peek_log_recent(log_path, count);
                 }
@@ -1641,7 +1628,8 @@ impl Tools {
             "notify" => {
                 let level = Some(s("level")).filter(|l| !l.is_empty()).unwrap_or("normal".into());
                 let key = Some(s("key")).filter(|k| !k.is_empty());
-                let n = self.push.ping_for(thread_id, &s("title"), &s("body"), &level, key.as_deref(), a["reply"] == true);
+                let n =
+                    self.push.ping_for(thread_id, &s("title"), &s("body"), &level, key.as_deref(), a["reply"] == true);
                 let said = if n > 0 {
                     format!("Sent to {n} phone(s).")
                 } else {
@@ -1964,11 +1952,13 @@ impl Tools {
                 let said = if self.watches.remove(&id) { format!("Removed {id}.") } else { "No such rule.".into() };
                 text(&said, false)
             }
-            Some("after_restart") => match crate::watches::save_after_restart_note(self.pool.state(), &arg(a, "note")) {
-                Ok(true) => text("Saved one-shot after_restart note.", false),
-                Ok(false) => text("Cleared after_restart note.", false),
-                Err(e) => text(&format!("Could not save after_restart note: {e}"), true),
-            },
+            Some("after_restart") => {
+                match crate::watches::save_after_restart_note(self.pool.state(), &arg(a, "note")) {
+                    Ok(true) => text("Saved one-shot after_restart note.", false),
+                    Ok(false) => text("Cleared after_restart note.", false),
+                    Err(e) => text(&format!("Could not save after_restart note: {e}"), true),
+                }
+            }
             Some("add") => {
                 let or =
                     |k: &str, d: &str| Some(arg(a, k)).filter(|v| truthy(&a[k]) && !v.is_empty()).unwrap_or(d.into());
@@ -2466,12 +2456,9 @@ mod tests {
         let uploads = Uploads::new(&base);
         let denied = vec![format!("{}/", secrets.display())];
 
-        for (tool, path) in [
-            ("send_file", &secret),
-            ("show_image", &secret),
-            ("send_file", &link),
-            ("show_image", &link),
-        ] {
+        for (tool, path) in
+            [("send_file", &secret), ("show_image", &secret), ("send_file", &link), ("show_image", &link)]
+        {
             let res = share(&events, &files, &uploads, &denied, tool, &json!({"path": path}), json!({}));
             assert_eq!(res["isError"], true, "{tool} on {}: {res}", path.display());
             assert!(res["content"][0]["text"].as_str().unwrap().contains("denied"), "{res}");
@@ -2766,7 +2753,9 @@ mod tests {
             json!({"id": 4, "type": "tool", "name": "edit_file", "summary": "src/a.rs"}).to_string(),
         ];
         for i in 0..25 {
-            rows.push(json!({"id": 10 + i, "type": "tool", "name": "Write", "summary": format!("src/f{i}.rs")}).to_string());
+            rows.push(
+                json!({"id": 10 + i, "type": "tool", "name": "Write", "summary": format!("src/f{i}.rs")}).to_string(),
+            );
         }
         std::fs::write(&log, rows.join("\n") + "\n").unwrap();
 
@@ -2833,12 +2822,8 @@ mod tests {
     #[test]
     fn shikigami_spec_gates_message_peer_channel_swarm_tools_and_summon_lists_peer_fields() {
         let without = shikigami_spec(false, false, false);
-        let names_without: Vec<&str> = without["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
+        let names_without: Vec<&str> =
+            without["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(!names_without.contains(&"message_peer"), "{names_without:?}");
         assert!(!names_without.contains(&"broadcast_channel"), "{names_without:?}");
         assert!(!names_without.contains(&"swarm_post"), "{names_without:?}");

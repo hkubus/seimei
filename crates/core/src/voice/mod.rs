@@ -393,8 +393,8 @@ impl Voice {
             } else {
                 cfg.tts_instructions.as_str()
             };
-            let mut tts = speech::Tts::new(&cfg.tts_model, &cfg.tts_voice, api, key, zdr)
-                .with_instructions(or_instructions);
+            let mut tts =
+                speech::Tts::new(&cfg.tts_model, &cfg.tts_voice, api, key, zdr).with_instructions(or_instructions);
             if let Some(google_key) =
                 cfg.google_key_file.clone().or_else(|| asr.as_ref().and_then(|a| a.cfg.google_key_file.clone()))
             {
@@ -792,9 +792,7 @@ impl Call {
         let key = std::fs::read_to_string(&self.s.v.cfg.key_file)
             .map_err(|_| "Voice is not configured (missing API key).".to_string())?;
         let mut req = self.s.v.cfg.url.as_str().into_client_request().map_err(|e| format!("voice url: {e}"))?;
-        let auth = format!("Bearer {}", key.trim())
-            .parse()
-            .map_err(|_| "Voice API key was rejected.".to_string())?;
+        let auth = format!("Bearer {}", key.trim()).parse().map_err(|_| "Voice API key was rejected.".to_string())?;
         req.headers_mut().insert("authorization", auth);
         let (sock, _) = tokio_tungstenite::connect_async(req).await.map_err(|e| format!("Phonic: {e}"))?;
         Ok(sock)

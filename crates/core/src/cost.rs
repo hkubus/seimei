@@ -12,13 +12,11 @@ use chrono::{Datelike, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::usage_cache::{
-    BUCKET_SECS, HarnessRollup, ParsedFile, SessionInfo, TranscriptCache, collect_jsonl,
-};
+use crate::usage_cache::{BUCKET_SECS, HarnessRollup, ParsedFile, SessionInfo, TranscriptCache, collect_jsonl};
 use crate::util::{has_bytes, now, parse_rfc3339};
 
-pub use crate::workers::harness::{PRICES, PRICES_CHECKED};
 use crate::workers::harness::{FAST, LONG};
+pub use crate::workers::harness::{PRICES, PRICES_CHECKED};
 
 /// Published API prices (USD per million tokens: input, 5m write, 1h write, cache read, output) for non-default harnesses.
 pub const EXTRA_PRICES_CHECKED: &str = "2026-12-23";
@@ -359,12 +357,7 @@ pub fn pava_survival(obs: &[(u32, bool)]) -> (Option<f64>, Option<f64>, Option<f
         while let Some(last) = blocks.last() {
             if b.hits * last.count > last.hits * b.count {
                 let prev = blocks.pop().unwrap();
-                b = Block {
-                    min_t: prev.min_t,
-                    max_t: b.max_t,
-                    hits: prev.hits + b.hits,
-                    count: prev.count + b.count,
-                };
+                b = Block { min_t: prev.min_t, max_t: b.max_t, hits: prev.hits + b.hits, count: prev.count + b.count };
             } else {
                 break;
             }
@@ -485,8 +478,7 @@ fn record_turn(
         && prior_turns.len() >= 2
         && {
             let (pt2, po2) = prior_turns[prior_turns.len() - 2];
-            cur.cache_read >= pt2.saturating_sub(256)
-                && cur.cache_read <= pt2.saturating_add(po2).saturating_add(256)
+            cur.cache_read >= pt2.saturating_sub(256) && cur.cache_read <= pt2.saturating_add(po2).saturating_add(256)
         };
     let hit = cur.cache_read >= (prev_total as f64 * 0.9) as u64
         || prev_total.saturating_sub(cur.cache_read) <= 4_096
@@ -500,8 +492,7 @@ fn record_turn(
     }
 
     // A globally-hot static system prompt (matching turn-0 cold prompt) still hits after full eviction.
-    let cold_static_hit =
-        cur.cache_read <= 10_240 && turn0_cold_cr.is_some_and(|t0| cur.cache_read.abs_diff(t0) <= 64);
+    let cold_static_hit = cur.cache_read <= 10_240 && turn0_cold_cr.is_some_and(|t0| cur.cache_read.abs_diff(t0) <= 64);
     let full_miss = cur.cache_read < 1_024
         || cur.cache_read * 10 < prev_total
         || (cur.cache_read <= 10_240 && cur.cache_read * 5 < prev_total)
@@ -513,9 +504,9 @@ fn record_turn(
     });
     let low_tol = if next_rebounds { 2049 } else { 4 };
     let stale_replica = !full_miss
-        && prior_turns.iter().any(|&(pt, _)| {
-            cur.cache_read >= pt.saturating_sub(low_tol) && cur.cache_read <= pt.saturating_add(3)
-        });
+        && prior_turns
+            .iter()
+            .any(|&(pt, _)| cur.cache_read >= pt.saturating_sub(low_tol) && cur.cache_read <= pt.saturating_add(3));
 
     out.rebuilds += 1;
     if prefix_shrank {
@@ -1369,13 +1360,8 @@ mod tests {
         assert_eq!(max_hit, Some(900.0));
 
         // Bracketed crossing interpolates linearly between the last >= 0.5 block and first < 0.5 block.
-        let (med, min_miss, max_hit) = pava_survival(&[
-            (60, true),
-            (300, true),
-            (600, true),
-            (900, false),
-            (1200, false),
-        ]);
+        let (med, min_miss, max_hit) =
+            pava_survival(&[(60, true), (300, true), (600, true), (900, false), (1200, false)]);
         assert_eq!(med, Some(750.0));
         assert_eq!(min_miss, Some(900.0));
         assert_eq!(max_hit, Some(600.0));
@@ -1417,11 +1403,11 @@ mod tests {
         // Implicit LRU stream: normal hit, mid-context partial miss, short-gap eviction, idle miss, compaction.
         let lru_turns = vec![
             turn(1000.0, 50_000, 0, 0, 0, false),
-            turn(1060.0, 2_000, 50_000, 0, 0, false),      // hit (60s)
-            turn(1120.0, 20_000, 32_000, 0, 0, false),     // mid-context partial miss
-            turn(1150.0, 54_000, 0, 0, 0, false),          // eviction (30s full miss)
-            turn(1800.0, 56_000, 0, 0, 0, false),          // idle (650s full miss)
-            turn(1820.0, 12_000, 0, 0, 0, true),           // compaction (excluded from survival)
+            turn(1060.0, 2_000, 50_000, 0, 0, false),  // hit (60s)
+            turn(1120.0, 20_000, 32_000, 0, 0, false), // mid-context partial miss
+            turn(1150.0, 54_000, 0, 0, 0, false),      // eviction (30s full miss)
+            turn(1800.0, 56_000, 0, 0, 0, false),      // idle (650s full miss)
+            turn(1820.0, 12_000, 0, 0, 0, true),       // compaction (excluded from survival)
         ];
         let mut lru = CacheAgg::default();
         fold_turns_since(&lru_turns, 0.0, false, &mut lru);
@@ -1477,16 +1463,16 @@ mod tests {
 
         // Partial drops matching an earlier turn's `prior_total + 1` (within +-2) classify as eviction, not mid_context.
         let stale_turns = vec![
-            turn(1000.0, 48_681, 0, false),         // total = 48,681
-            turn(1020.0, 31_319, 48_681, false),    // total = 80,000 (hit)
-            turn(1040.0, 29_909, 80_000, false),    // total = 109,909 (hit)
-            turn(1045.0, 100_932, 48_682, false),   // exact prior_total + 1 -> eviction (stale replica)
-            turn(1055.0, 10_000, 149_614, false),   // total = 159,614 (hit)
-            turn(1060.0, 82_000, 79_999, false),    // prior_total + 1 - 2 -> eviction (within +-2)
-            turn(1070.0, 10_000, 161_999, false),   // total = 171,999 (hit)
-            turn(1075.0, 70_000, 109_912, false),   // prior_total + 1 + 2 -> eviction (within +-2)
-            turn(1085.0, 10_000, 179_912, false),   // total = 189,912 (hit)
-            turn(1090.0, 95_000, 100_000, false),   // matches no prior total -> true mid_context
+            turn(1000.0, 48_681, 0, false),       // total = 48,681
+            turn(1020.0, 31_319, 48_681, false),  // total = 80,000 (hit)
+            turn(1040.0, 29_909, 80_000, false),  // total = 109,909 (hit)
+            turn(1045.0, 100_932, 48_682, false), // exact prior_total + 1 -> eviction (stale replica)
+            turn(1055.0, 10_000, 149_614, false), // total = 159,614 (hit)
+            turn(1060.0, 82_000, 79_999, false),  // prior_total + 1 - 2 -> eviction (within +-2)
+            turn(1070.0, 10_000, 161_999, false), // total = 171,999 (hit)
+            turn(1075.0, 70_000, 109_912, false), // prior_total + 1 + 2 -> eviction (within +-2)
+            turn(1085.0, 10_000, 179_912, false), // total = 189,912 (hit)
+            turn(1090.0, 95_000, 100_000, false), // matches no prior total -> true mid_context
         ];
         let mut agg = CacheAgg::default();
         fold_turns_since(&stale_turns, 0.0, false, &mut agg);
@@ -1501,11 +1487,11 @@ mod tests {
 
         // Compaction clears the prior-totals window so pre-compaction sizes cannot mask post-compaction mid_context drops.
         let compact_turns = vec![
-            turn(2000.0, 48_681, 0, false),         // pre-compaction total = 48,681
-            turn(2010.0, 51_319, 48_681, false),    // total = 100,000 (hit)
-            turn(2020.0, 20_000, 0, true),          // compaction resets prior_totals
-            turn(2030.0, 50_000, 20_000, false),    // total = 70,000 (hit)
-            turn(2040.0, 30_000, 48_682, false),    // matches pre-compaction total only -> mid_context
+            turn(2000.0, 48_681, 0, false),      // pre-compaction total = 48,681
+            turn(2010.0, 51_319, 48_681, false), // total = 100,000 (hit)
+            turn(2020.0, 20_000, 0, true),       // compaction resets prior_totals
+            turn(2030.0, 50_000, 20_000, false), // total = 70,000 (hit)
+            turn(2040.0, 30_000, 48_682, false), // matches pre-compaction total only -> mid_context
         ];
         let mut post_compact = CacheAgg::default();
         fold_turns_since(&compact_turns, 0.0, false, &mut post_compact);
@@ -1513,9 +1499,9 @@ mod tests {
 
         // Non-compaction prompt shrink (`cur_total + 2049 < prev_total`) classifies as mid_context even on full miss.
         let shrink_turns = vec![
-            turn(3000.0, 49_273, 0, false),         // total = 49,273
-            turn(3294.0, 33_136, 0, false),         // 294s gap, prompt shrank > 2049 -> mid_context (not eviction)
-            turn(3900.0, 25_000, 0, false),         // 606s gap, prompt shrank > 2049 -> mid_context (not idle)
+            turn(3000.0, 49_273, 0, false), // total = 49,273
+            turn(3294.0, 33_136, 0, false), // 294s gap, prompt shrank > 2049 -> mid_context (not eviction)
+            turn(3900.0, 25_000, 0, false), // 606s gap, prompt shrank > 2049 -> mid_context (not idle)
         ];
         let mut shrink = CacheAgg::default();
         fold_turns_since(&shrink_turns, 0.0, false, &mut shrink);
@@ -1540,14 +1526,14 @@ mod tests {
 
         // Stale replica tolerance covers [pt - 4, pt + 3], and [pt - 2049, pt + 3] when next rebounds >= prev_total - 2049.
         let stale = vec![
-            turn(1000.0, "gemini-4-neon-high", 50_000, 0, 200, false),        // pt = 50_000
-            turn(1010.0, "gemini-4-neon-high", 40_000, 50_000, 200, false),   // pt = 90_000 (hit)
-            turn(1020.0, "gemini-4-neon-high", 50_000, 49_996, 200, false),   // pt - 4 -> eviction (stale replica)
-            turn(1030.0, "gemini-4-neon-high", 10_000, 99_996, 200, false),   // pt = 109_996 (hit)
-            turn(1040.0, "gemini-4-neon-high", 70_000, 47_951, 200, false),   // pt - 2049, next rebounds -> eviction
-            turn(1050.0, "gemini-4-neon-high", 10_000, 108_000, 200, false),  // rebounds >= 109_996 - 2049
-            turn(1060.0, "gemini-4-neon-high", 80_000, 47_951, 200, false),   // pt - 2049, no rebound -> mid_context
-            turn(1070.0, "gemini-4-neon-high", 85_000, 47_951, 200, false),   // no rebound (47_951 < 118_000 - 2049)
+            turn(1000.0, "gemini-4-neon-high", 50_000, 0, 200, false), // pt = 50_000
+            turn(1010.0, "gemini-4-neon-high", 40_000, 50_000, 200, false), // pt = 90_000 (hit)
+            turn(1020.0, "gemini-4-neon-high", 50_000, 49_996, 200, false), // pt - 4 -> eviction (stale replica)
+            turn(1030.0, "gemini-4-neon-high", 10_000, 99_996, 200, false), // pt = 109_996 (hit)
+            turn(1040.0, "gemini-4-neon-high", 70_000, 47_951, 200, false), // pt - 2049, next rebounds -> eviction
+            turn(1050.0, "gemini-4-neon-high", 10_000, 108_000, 200, false), // rebounds >= 109_996 - 2049
+            turn(1060.0, "gemini-4-neon-high", 80_000, 47_951, 200, false), // pt - 2049, no rebound -> mid_context
+            turn(1070.0, "gemini-4-neon-high", 85_000, 47_951, 200, false), // no rebound (47_951 < 118_000 - 2049)
         ];
         let mut s_agg = CacheAgg::default();
         fold_turns_since(&stale, 0.0, false, &mut s_agg);
@@ -1555,8 +1541,8 @@ mod tests {
 
         // Cold static system-prompt hit matching turn-0 (<= 10_240) counts as full_miss.
         let cold_t0 = vec![
-            turn(2000.0, "gemini-4-neon-high", 35_000, 9_500, 200, false),    // turn-0 cold prompt cr = 9_500
-            turn(2600.0, "gemini-4-neon-high", 36_000, 9_500, 200, false),    // 600s gap -> full idle miss, not mid_context
+            turn(2000.0, "gemini-4-neon-high", 35_000, 9_500, 200, false), // turn-0 cold prompt cr = 9_500
+            turn(2600.0, "gemini-4-neon-high", 36_000, 9_500, 200, false), // 600s gap -> full idle miss, not mid_context
         ];
         let mut c0 = CacheAgg::default();
         fold_turns_since(&cold_t0, 0.0, false, &mut c0);
@@ -1581,8 +1567,8 @@ mod tests {
         // Post-compaction 8192-block alignment counts as hit, not mid_context.
         let align = vec![
             turn(4000.0, "gemini-4-neon-high", 120_000, 0, 200, false),
-            turn(4020.0, "gemini-4-neon-high", 24_500, 0, 200, true),         // compacted total = 24_500
-            turn(4030.0, "gemini-4-neon-high", 10_000, 16_384, 200, false),   // (24_500 / 8192) * 8192 = 16_384 -> hit
+            turn(4020.0, "gemini-4-neon-high", 24_500, 0, 200, true), // compacted total = 24_500
+            turn(4030.0, "gemini-4-neon-high", 10_000, 16_384, 200, false), // (24_500 / 8192) * 8192 = 16_384 -> hit
         ];
         let mut al = CacheAgg::default();
         fold_turns_since(&align, 0.0, false, &mut al);
@@ -1591,9 +1577,9 @@ mod tests {
         // 1-turn breakpoint lag on explicit-breakpoint models via implicit-TTL proxy (`prior_total[-2] + prior_output[-2]`).
         let lag_model = crate::workers::harness::PRICES[0].0;
         let lag = vec![
-            turn(5000.0, lag_model, 50_000, 0, 1_200, false),                 // [-2]: total=50_000, out=1_200
-            turn(5010.0, lag_model, 30_000, 50_000, 300, false),              // [-1]: total=80_000
-            turn(5020.0, lag_model, 32_000, 51_200, 200, false),              // cur: cr = 50_000 + 1_200 -> hit
+            turn(5000.0, lag_model, 50_000, 0, 1_200, false), // [-2]: total=50_000, out=1_200
+            turn(5010.0, lag_model, 30_000, 50_000, 300, false), // [-1]: total=80_000
+            turn(5020.0, lag_model, 32_000, 51_200, 200, false), // cur: cr = 50_000 + 1_200 -> hit
         ];
         let mut lg = CacheAgg::default();
         fold_turns_since(&lag, 0.0, false, &mut lg);

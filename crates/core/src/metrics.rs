@@ -33,10 +33,8 @@ fn t(e: &Value) -> f64 {
 
 /// One shikigami's metrics. log: its own log; events: its worker events from the main log.
 pub fn worker(rec: &Record, log: &[Value], events: &[Value], spend: Option<&Spend>, now: f64) -> Value {
-    let compact: Vec<WorkerEv> = events
-        .iter()
-        .map(|e| WorkerEv { event: e["event"].as_str().unwrap_or("").into(), t: t(e) })
-        .collect();
+    let compact: Vec<WorkerEv> =
+        events.iter().map(|e| WorkerEv { event: e["event"].as_str().unwrap_or("").into(), t: t(e) }).collect();
     worker_evs(rec, log, &compact, spend, now)
 }
 
@@ -208,7 +206,10 @@ pub struct WorkerEvents {
 
 impl WorkerEvents {
     pub fn new(log: Arc<EventLog>) -> WorkerEvents {
-        WorkerEvents { log, cache: Mutex::new(WorkerEventsCache { upto: 0, by_worker: Arc::default(), last_used: None }) }
+        WorkerEvents {
+            log,
+            cache: Mutex::new(WorkerEventsCache { upto: 0, by_worker: Arc::default(), last_used: None }),
+        }
     }
 
     /// Drops the cached index after IDLE_EVICT without metrics or usage queries.
@@ -232,10 +233,9 @@ impl WorkerEvents {
                 if e["type"] == "worker"
                     && let Some(w) = e["worker"].as_str().filter(|w| !w.is_empty())
                 {
-                    map.entry(w.to_string()).or_default().push(WorkerEv {
-                        event: e["event"].as_str().unwrap_or("").into(),
-                        t: t(&e),
-                    });
+                    map.entry(w.to_string())
+                        .or_default()
+                        .push(WorkerEv { event: e["event"].as_str().unwrap_or("").into(), t: t(&e) });
                 }
             });
             c.upto = upto;

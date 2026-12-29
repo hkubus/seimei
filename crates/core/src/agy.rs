@@ -14,7 +14,9 @@ use seimei_proto::BoxFuture;
 use serde_json::{Map, Value, json};
 
 use crate::sessions::{self, Live, OpenCall, Own, Pending, SendOutcome, SessionSource};
-use crate::sqlite::{SQLITE, SQLITE_OK, SQLITE_OPEN_READONLY, SQLITE_OPEN_URI, SQLITE_ROW, SqliteApi, SqliteGuard, ro_uri};
+use crate::sqlite::{
+    SQLITE, SQLITE_OK, SQLITE_OPEN_READONLY, SQLITE_OPEN_URI, SQLITE_ROW, SqliteApi, SqliteGuard, ro_uri,
+};
 use crate::transcripts::summary;
 use crate::util::{as_text, chars, mtime, now, parse_rfc3339};
 use crate::workers::Agent;
@@ -348,9 +350,8 @@ fn db_of(row: &Live) -> Option<PathBuf> {
 fn query_steps_after(api: &SqliteApi, path: &Path, after_idx: i64) -> Option<Vec<Value>> {
     let uri = ro_uri(path)?;
     let mut raw_db: *mut std::ffi::c_void = std::ptr::null_mut();
-    let rc = unsafe {
-        (api.open_v2)(uri.as_ptr(), &mut raw_db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, std::ptr::null())
-    };
+    let rc =
+        unsafe { (api.open_v2)(uri.as_ptr(), &mut raw_db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, std::ptr::null()) };
     let conn = SqliteGuard { ptr: raw_db, free: api.close_v2 };
     if rc != SQLITE_OK || conn.ptr.is_null() {
         return None;
@@ -707,7 +708,13 @@ fn read_db_tail_cached(db: &Path, after_idx: i64) -> Arc<Vec<Value>> {
     }
     let steps = Arc::new(query_steps_after(api, db, after_idx).unwrap_or_default());
     let mut cache = SESSION_CACHE.lock().unwrap();
-    cache_put(&mut cache, db, DB_TAIL_CACHE_CAP, |e| &mut e.db_tail, CachedDbTail { db_stamp, wal_stamp, after_idx, steps: steps.clone() });
+    cache_put(
+        &mut cache,
+        db,
+        DB_TAIL_CACHE_CAP,
+        |e| &mut e.db_tail,
+        CachedDbTail { db_stamp, wal_stamp, after_idx, steps: steps.clone() },
+    );
     steps
 }
 
@@ -1396,7 +1403,9 @@ fn page_events(steps: &[Value], from: Option<u64>) -> Vec<Value> {
                 let raw = as_text(&step["content"]);
                 if let Some((sum, text, error)) = task_message(&raw) {
                     let id = format!("m{idx}");
-                    out.push(json!({"id": id, "type": "tool", "name": "output", "tool_id": id, "summary": sum, "t": t}));
+                    out.push(
+                        json!({"id": id, "type": "tool", "name": "output", "tool_id": id, "summary": sum, "t": t}),
+                    );
                     out.push(json!({"id": format!("r:{id}"), "type": "tool_result", "tool_id": id, "error": error, "text": text, "t": t}));
                 } else if let Some(txt) = system_text(&raw) {
                     out.push(json!({"id": format!("s{idx}"), "type": "system", "text": txt, "t": t}));
@@ -1506,8 +1515,7 @@ impl SessionSource for Source {
     }
 
     fn agent(&self, agents: &BTreeMap<String, Agent>) -> Result<String, String> {
-        agent_name(agents)
-            .ok_or_else(|| "Antigravity is not configured in server settings".into())
+        agent_name(agents).ok_or_else(|| "Antigravity is not configured in server settings".into())
     }
 }
 
@@ -1702,17 +1710,8 @@ struct PlannerLine<'a> {
 
 /// Parsed `PLANNER_RESPONSE` or `CHECKPOINT` line from an Antigravity transcript JSONL.
 pub(crate) enum PlannerEvent {
-    Checkpoint {
-        step_index: Option<u64>,
-    },
-    Response {
-        step_index: Option<u64>,
-        model: String,
-        created_at: String,
-        input: u64,
-        output: u64,
-        cache_read: u64,
-    },
+    Checkpoint { step_index: Option<u64> },
+    Response { step_index: Option<u64>, model: String, created_at: String, input: u64, output: u64, cache_read: u64 },
 }
 
 /// Parse one `PLANNER_RESPONSE` or `CHECKPOINT` line, skipping non-matching or zero-token lines cheaply.
@@ -1762,13 +1761,8 @@ impl TranscriptCursor {
                 }
                 if let Some(step_index) = step_index {
                     self.last_step_index = Some(self.last_step_index.map_or(step_index, |prev| prev.max(step_index)));
-                    let step = StepUsage {
-                        step_index,
-                        input_tokens: input,
-                        cache_read_tokens: cache_read,
-                        model,
-                        created_at,
-                    };
+                    let step =
+                        StepUsage { step_index, input_tokens: input, cache_read_tokens: cache_read, model, created_at };
                     if self.recent_steps.back().is_some_and(|prev| prev.step_index == step_index) {
                         *self.recent_steps.back_mut().unwrap() = step;
                     } else {
@@ -1798,11 +1792,7 @@ fn cursor_update(path: &Path) -> Option<TranscriptCursor> {
             if len == hit.val.byte_offset {
                 return Some(hit.touch().clone());
             }
-            if len > hit.val.byte_offset {
-                (hit.val.clone(), false)
-            } else {
-                (TranscriptCursor::new(dev, ino), true)
-            }
+            if len > hit.val.byte_offset { (hit.val.clone(), false) } else { (TranscriptCursor::new(dev, ino), true) }
         } else {
             (TranscriptCursor::new(dev, ino), true)
         }
@@ -2503,8 +2493,14 @@ mod tests {
         assert_eq!(evs[0]["type"], "user");
         assert_eq!(evs[0]["text"], "queued note");
         // Step 1 reminder and step 2 internal [Message] notice are filtered; step 20 folds into tool+tool_result; step 21 surfaces as system.
-        assert_eq!((evs[1]["type"].as_str(), evs[1]["tool_id"].as_str(), evs[1]["summary"].as_str()), (Some("tool"), Some("m20"), Some("task-42 exited 0")));
-        assert_eq!((evs[2]["type"].as_str(), evs[2]["tool_id"].as_str(), evs[2]["error"].as_bool()), (Some("tool_result"), Some("m20"), Some(false)));
+        assert_eq!(
+            (evs[1]["type"].as_str(), evs[1]["tool_id"].as_str(), evs[1]["summary"].as_str()),
+            (Some("tool"), Some("m20"), Some("task-42 exited 0"))
+        );
+        assert_eq!(
+            (evs[2]["type"].as_str(), evs[2]["tool_id"].as_str(), evs[2]["error"].as_bool()),
+            (Some("tool_result"), Some("m20"), Some(false))
+        );
         assert_eq!(evs[3]["type"], "system");
         assert_eq!(evs[3]["text"], "Custom system alert.");
         assert_eq!(evs[4]["type"], "system");
@@ -3274,16 +3270,16 @@ mod tests {
 
         let l1 = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
             "created_at": "2026-11-30T10:00:00Z", "input_tokens": 1000, "cache_read_tokens": 500, "output_tokens": 100})
-            .to_string()
+        .to_string()
             + "\n";
         let l2 = json!({"step_index": 2, "type": "GENERIC", "content": "tool output"}).to_string() + "\n";
         let l3 = json!({"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
             "created_at": "2026-11-30T10:00:10Z", "input_tokens": 200, "cache_read_tokens": 1500, "output_tokens": 50})
-            .to_string()
+        .to_string()
             + "\n";
         let l4 = json!({"step_index": 4, "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium",
             "created_at": "2026-11-30T10:00:20Z", "input_tokens": 300, "cache_read_tokens": 1700, "output_tokens": 75})
-            .to_string()
+        .to_string()
             + "\n";
 
         std::fs::write(&path, format!("{l1}{l2}")).unwrap();
@@ -3348,12 +3344,12 @@ mod tests {
 
         let p1 = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
             "input_tokens": 5000, "cache_read_tokens": 95000, "output_tokens": 200})
-            .to_string()
+        .to_string()
             + "\n";
         let ckpt = json!({"step_index": 2, "type": "CHECKPOINT"}).to_string() + "\n";
         let p2 = json!({"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
             "input_tokens": 12000, "cache_read_tokens": 0, "output_tokens": 100})
-            .to_string()
+        .to_string()
             + "\n";
 
         std::fs::write(&path, &p1).unwrap();
@@ -3401,7 +3397,7 @@ mod tests {
         // Truncate in place to a shorter file: cursor resets to 0 and rescans cleanly.
         let small = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
             "input_tokens": 700, "cache_read_tokens": 300, "output_tokens": 40})
-            .to_string()
+        .to_string()
             + "\n";
         std::fs::write(&path, &small).unwrap();
         assert_eq!(session_usage(Some(&dir), sid).unwrap()["gemini-4-neon-high"]["inputTokens"], 700);
@@ -3425,7 +3421,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("seimei-agy-cursor-cap-{}", crate::util::uuid4()));
         let line = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high",
             "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 10})
-            .to_string()
+        .to_string()
             + "\n";
         for i in 0..(CURSOR_CACHE_CAP + 16) {
             let sid = format!("cap-{i}");

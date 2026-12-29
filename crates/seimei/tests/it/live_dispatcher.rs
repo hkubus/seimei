@@ -106,7 +106,8 @@ async fn run(work: std::path::PathBuf, state: std::path::PathBuf) {
     )
     .parse()
     .unwrap();
-    let plugins = Arc::new(Plugins::load_at(&cfg, &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS).about("test machine"));
+    let plugins =
+        Arc::new(Plugins::load_at(&cfg, &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS).about("test machine"));
     let disp: toml::Table =
         format!("model = \"haiku\"\ncwd = \"{}\"\nname = \"seimei-live\"", work.display()).parse().unwrap();
     let app = seimei_server::App::new(seimei_server::Setup {
@@ -130,7 +131,9 @@ async fn run(work: std::path::PathBuf, state: std::path::PathBuf) {
     tokio::spawn(plugins.clone().listen(app.approvals.clone()));
     let links = state.join("links");
     std::fs::create_dir_all(&links).unwrap();
-    tokio::spawn(plugins.get::<seimei_plugin_browser::Browser>("browser").unwrap().link.clone().run(links.join("browser.sock")));
+    tokio::spawn(
+        plugins.get::<seimei_plugin_browser::Browser>("browser").unwrap().link.clone().run(links.join("browser.sock")),
+    );
     let tabs_seen = connector(links.join("browser.sock"), browser_op);
 
     // Every card is denied: none should come.
@@ -156,7 +159,9 @@ async fn run(work: std::path::PathBuf, state: std::path::PathBuf) {
     let after = |ev: &EventLog| ev.after(start).iter().map(|e| (**e).clone()).collect::<Vec<Value>>();
     let replied = |evs: &[Value]| {
         names.iter().all(|n| evs.iter().any(|e| e["type"] == "tool" && e["name"] == *n))
-            && evs.iter().any(|e| e["type"] == "assistant" && e["text"].as_str().is_some_and(|t| t.contains("Kingfisher")))
+            && evs
+                .iter()
+                .any(|e| e["type"] == "assistant" && e["text"].as_str().is_some_and(|t| t.contains("Kingfisher")))
     };
     let done = until(300, || replied(&after(&events)) && !app.dispatcher.busy()).await;
     let evs = after(&events);

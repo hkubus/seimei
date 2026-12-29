@@ -347,11 +347,8 @@ pub fn describe(tool: &str, inp: &Value, reason: Option<&str>) -> Value {
             Some(rest) => {
                 let (server, name) = rest.split_once("__").unwrap_or((rest, ""));
                 let clean_name = name.replace('_', " ");
-                let target = if clean_name.is_empty() {
-                    format!("use {server}")
-                } else {
-                    format!("use {server}: {clean_name}")
-                };
+                let target =
+                    if clean_name.is_empty() { format!("use {server}") } else { format!("use {server}: {clean_name}") };
                 card("tool", &target, pretty())
             }
             None => card("tool", &format!("use {tool}"), pretty()),

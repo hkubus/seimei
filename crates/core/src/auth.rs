@@ -426,10 +426,7 @@ impl Auth {
             );
         }
         if !now_ids.pairing.is_subset(&known.pairing) {
-            g.alarm(
-                "Pairing code created on the server",
-                "If you did not run seimei pair, run seimei lockdown.",
-            );
+            g.alarm("Pairing code created on the server", "If you did not run seimei pair, run seimei lockdown.");
         }
         if now_ids.password != known.password {
             g.alarm(
@@ -512,7 +509,8 @@ impl Auth {
                 if let Ok(digest) = tokio::task::spawn_blocking(move || scrypt(&given, &salt_for_hash, params)).await {
                     let hash = hex(&digest);
                     let mut g = self.lock();
-                    g.data.password = Some(Password { n: params.0, r: params.1, p: params.2, salt: hex(&salt), hash: hash.clone() });
+                    g.data.password =
+                        Some(Password { n: params.0, r: params.1, p: params.2, salt: hex(&salt), hash: hash.clone() });
                     g.track(|k| k.password = Some(hash));
                     self.save(&mut g);
                 }
@@ -1351,7 +1349,8 @@ mod tests {
         assert!(alarms.lock().unwrap().iter().any(|t| t.contains("unreadable")));
 
         let forged_tok = "forged-token-after-blip";
-        raw["sessions"][key(forged_tok)] = json!({"created": now(), "exp": now() + 3600.0, "how": "password", "agent": "x"});
+        raw["sessions"][key(forged_tok)] =
+            json!({"created": now(), "exp": now() + 3600.0, "how": "password", "agent": "x"});
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(dir.join("auth.json"), raw.to_string()).unwrap();
         assert!(!a.session(&headers(forged_tok)), "forged session after unreadable blip must be rejected");

@@ -471,9 +471,7 @@ impl EventLog {
         if g.cache_cap == 0 {
             g.has_older = true;
         } else {
-            while g.events.len() >= g.cache_cap
-                || (!g.events.is_empty() && g.cache_bytes + ev_bytes > CACHE_BYTES)
-            {
+            while g.events.len() >= g.cache_cap || (!g.events.is_empty() && g.cache_bytes + ev_bytes > CACHE_BYTES) {
                 if let Some((_, sz)) = g.events.pop_front() {
                     g.cache_bytes = g.cache_bytes.saturating_sub(sz);
                 }
@@ -682,7 +680,13 @@ impl EventLog {
     }
 
     /// Streams events with id > `after` (and <= `upto` when given); `needle` prefilters raw disk lines before JSON parsing.
-    pub fn for_each_matching(&self, after: i64, upto: Option<i64>, needle: Option<&[u8]>, mut visit: impl FnMut(Value)) {
+    pub fn for_each_matching(
+        &self,
+        after: i64,
+        upto: Option<i64>,
+        needle: Option<&[u8]>,
+        mut visit: impl FnMut(Value),
+    ) {
         let g = self.inner.lock().unwrap();
         if after >= g.last_id {
             return;
@@ -1045,7 +1049,10 @@ mod tests {
         assert_eq!(l.get(n).unwrap()["text"], format!("m{n}"));
         assert_eq!(l.after(0).len(), n as usize);
         assert_eq!(l.after(n - 5).len(), 5);
-        assert_eq!(l.before(Some(10), 5).iter().map(|e| e["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![5, 6, 7, 8, 9]);
+        assert_eq!(
+            l.before(Some(10), 5).iter().map(|e| e["id"].as_i64().unwrap()).collect::<Vec<_>>(),
+            vec![5, 6, 7, 8, 9]
+        );
         assert_eq!(l.before(None, 80).len(), 80);
         let reopened = EventLog::open(&p).unwrap();
         assert_eq!(reopened.inner.lock().unwrap().events.len(), CACHE);

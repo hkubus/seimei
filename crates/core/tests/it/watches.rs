@@ -800,7 +800,8 @@ async fn after_restart_wakes_on_next_start_and_keeps_newer_rules() {
         .unwrap();
     let id2 = r2["id"].as_str().unwrap().to_string();
     // Simulate r2 having been created after started_at.
-    let mut rules: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(dir.join("watches.json")).unwrap()).unwrap();
+    let mut rules: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("watches.json")).unwrap()).unwrap();
     rules.iter_mut().find(|r| r["id"] == id2).unwrap()["created"] = json!(started_at + 2.0);
     std::fs::write(dir.join("watches.json"), serde_json::to_string(&rules).unwrap()).unwrap();
     let w = make(told.clone());
@@ -810,8 +811,9 @@ async fn after_restart_wakes_on_next_start_and_keeps_newer_rules() {
     let got = std::mem::take(&mut *told.lock().unwrap());
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(
-        got[0].contains(&format!("watch {id1} fired: meimei restarted. The deploy started at 21:20 finished: deployed abc1234."))
-            && got[0].contains("Your note: confirm deploy")
+        got[0].contains(&format!(
+            "watch {id1} fired: meimei restarted. The deploy started at 21:20 finished: deployed abc1234."
+        )) && got[0].contains("Your note: confirm deploy")
             && got[0].contains("Pinged the user \"deploy: meimei restarted."),
         "{got:?}"
     );
@@ -842,10 +844,16 @@ async fn watches_use_configured_brand_in_rows_cards_and_restart_notes() {
         Apns::new(dir.join("apns")),
         "kuro",
     );
-    let w = Watches::new(&dir.join("watches.json"), push, Box::new(move |line| told_c.lock().unwrap().push(line.into())));
+    let w =
+        Watches::new(&dir.join("watches.json"), push, Box::new(move |line| told_c.lock().unwrap().push(line.into())));
 
-    w.add(NewRule { trigger: "time".into(), target: "in 10m".into(), note: "check build".into(), ..Default::default() })
-        .unwrap();
+    w.add(NewRule {
+        trigger: "time".into(),
+        target: "in 10m".into(),
+        note: "check build".into(),
+        ..Default::default()
+    })
+    .unwrap();
     let r = w
         .add(NewRule { trigger: "after_restart".into(), note: "verify".into(), hours: 1.0, ..Default::default() })
         .unwrap();
@@ -853,7 +861,12 @@ async fn watches_use_configured_brand_in_rows_cards_and_restart_notes() {
     assert_eq!(rows.iter().find(|x| x["group"] == "time").unwrap()["sub"], "kuro");
 
     let checked = w
-        .check(&NewRule { trigger: "command_exits".into(), target: "echo hi".into(), note: "done".into(), ..Default::default() })
+        .check(&NewRule {
+            trigger: "command_exits".into(),
+            target: "echo hi".into(),
+            note: "done".into(),
+            ..Default::default()
+        })
         .unwrap();
     let card = seimei_core::watches::card_for(&checked, "kuro").unwrap().unwrap();
     assert!(card["detail"].as_str().unwrap().contains("wakes kuro with its exit code"));
@@ -896,7 +909,10 @@ fn bundled_all_done_inlines_reports_and_tracks_suppression() {
             note: "summarize both".into(),
             level: "normal".into(),
             hours: 24.0,
-            shikigami: vec![("w1".into(), "alpha".into(), "running".into()), ("w2".into(), "beta".into(), "running".into())],
+            shikigami: vec![
+                ("w1".into(), "alpha".into(), "running".into()),
+                ("w2".into(), "beta".into(), "running".into()),
+            ],
             bundle: true,
             ..Default::default()
         })
@@ -933,10 +949,7 @@ fn one_shot_after_restart_file_saves_and_consumes_atomically() {
 
     assert!(seimei_core::watches::save_after_restart_note(&dir, "  verify deploy & run smoke  ").unwrap());
     assert!(dir.join("after_restart").exists());
-    assert_eq!(
-        seimei_core::watches::take_after_restart_note(&dir).as_deref(),
-        Some("verify deploy & run smoke")
-    );
+    assert_eq!(seimei_core::watches::take_after_restart_note(&dir).as_deref(), Some("verify deploy & run smoke"));
     assert!(!dir.join("after_restart").exists());
     assert_eq!(seimei_core::watches::take_after_restart_note(&dir), None);
 

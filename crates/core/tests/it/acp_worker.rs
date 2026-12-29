@@ -298,7 +298,11 @@ async fn acp_shikigami() {
     );
 
     // 10. What only the default harness can do.
-    for e in [w.tune(Some("high"), None, None, None, None, "the user").await.err(), w.hand_over().await.err(), w.release().await.err()] {
+    for e in [
+        w.tune(Some("high"), None, None, None, None, "the user").await.err(),
+        w.hand_over().await.err(),
+        w.release().await.err(),
+    ] {
         assert!(e.as_deref().is_some_and(|e| e.contains("runs on the ACP agent fake")), "{e:?}");
     }
 
@@ -334,7 +338,8 @@ async fn acp_shikigami() {
     w.set_mode("dontAsk").await.unwrap();
     let (from, _) = turn(&w, "!dsh echo quiet", "done").await;
     assert_eq!((said(&w, from), n()), (vec!["Did not run it (reject-once).".to_string()], before + 3));
-    let refused = log(&w)[from..].iter().any(|e| e["text"] == "Blocked Bash: allowed-only mode permits pre-approved tools only.");
+    let refused =
+        log(&w)[from..].iter().any(|e| e["text"] == "Blocked Bash: allowed-only mode permits pre-approved tools only.");
     assert!(refused, "{:?}", &log(&w)[from..]);
     w.set_mode("default").await.unwrap();
 
@@ -399,7 +404,8 @@ async fn acp_shikigami() {
     assert_eq!(w.rec().summary, "Failed: the agent exited");
 
     // 14. An agent that supports mid-turn steering gets the prompt at once without a premature done report.
-    let w = pool.summon(Summon { name: "steery".into(), task: "!steertool".into(), ..summon("acp:steer") }).await.unwrap();
+    let w =
+        pool.summon(Summon { name: "steery".into(), task: "!steertool".into(), ..summon("acp:steer") }).await.unwrap();
     let w2 = w.clone();
     assert!(
         until(20, || log(&w2).iter().any(|e| e["type"] == "tool" && e["tool_id"] == "call_s1")).await,
@@ -551,7 +557,9 @@ async fn acp_multiplexed_shikigami() {
     let pids: std::collections::HashSet<i64> = lines.iter().filter_map(|l| l["pid"].as_i64()).collect();
     assert_eq!(pids.len(), 1, "closing worker A kept the shared process alive for worker B");
     assert!(
-        lines.iter().any(|l| l["dir"] == "in" && l["msg"]["method"] == "session/close" && l["msg"]["params"]["sessionId"] == sid_a),
+        lines.iter().any(|l| l["dir"] == "in"
+            && l["msg"]["method"] == "session/close"
+            && l["msg"]["params"]["sessionId"] == sid_a),
         "session/close sent for worker A"
     );
 

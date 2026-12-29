@@ -2,9 +2,9 @@
 
 mod acp_worker;
 mod adopt;
+mod approvals;
 mod boot;
 mod builtin;
-mod approvals;
 mod cases;
 mod codex_worker;
 mod env;

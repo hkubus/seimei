@@ -64,17 +64,8 @@ impl std::error::Error for Error {}
 /// An MCP server the agent connects to for the session: stdio or Streamable HTTP.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpServer {
-    Stdio {
-        name: String,
-        command: String,
-        args: Vec<String>,
-        env: Vec<(String, String)>,
-    },
-    Http {
-        name: String,
-        url: String,
-        headers: Vec<(String, String)>,
-    },
+    Stdio { name: String, command: String, args: Vec<String>, env: Vec<(String, String)> },
+    Http { name: String, url: String, headers: Vec<(String, String)> },
 }
 
 impl McpServer {
@@ -253,7 +244,10 @@ pub(crate) enum Waiter {
     /// A Codex turn (`turn/start`): its reader ends or names the turn by its answer.
     Turn,
     /// An ACP `session/new`: registers the session slot in the reader before any later line is read.
-    NewSession { slot: Arc<SessionSlot>, tx: oneshot::Sender<Result<Value, String>> },
+    NewSession {
+        slot: Arc<SessionSlot>,
+        tx: oneshot::Sender<Result<Value, String>>,
+    },
     /// A timed-out shared `session/new`: a late reply must send `session/close` so the daemon does not leak it.
     OrphanSession,
     /// An ACP `session/prompt`: carries its session slot so steering and turn ends stay per session.
@@ -904,8 +898,7 @@ async fn open_session(
     timeout: Duration,
 ) -> Result<Client, Error> {
     let http_ok = supports_http_mcp_init(init);
-    let servers =
-        if !opts.mcp_http_servers.is_empty() && http_ok { &opts.mcp_http_servers } else { &opts.mcp_servers };
+    let servers = if !opts.mcp_http_servers.is_empty() && http_ok { &opts.mcp_http_servers } else { &opts.mcp_servers };
     // ACP lets a client send an HTTP server only to an agent that says it takes them.
     let (mcp, left): (Vec<&McpServer>, Vec<&McpServer>) =
         servers.iter().partition(|s| http_ok || matches!(s, McpServer::Stdio { .. }));
@@ -926,7 +919,9 @@ async fn open_session(
                 "session/resume"
             } else {
                 slot.close_events();
-                return Err(fail_owner(owner, Error::Unsupported("the agent cannot load or resume a session".into())).await);
+                return Err(
+                    fail_owner(owner, Error::Unsupported("the agent cannot load or resume a session".into())).await
+                );
             };
             params["sessionId"] = json!(id);
             // Register before sending so history updates replayed during session/load reach this slot.
@@ -943,23 +938,21 @@ async fn open_session(
         None => {
             let s_slot = slot.clone();
             let orphan_on_timeout = matches!(owner, Owner::Shared { .. });
-            match rpc_request_with(
-                rpc,
-                "session/new",
-                params,
-                timeout,
-                orphan_on_timeout,
-                |tx| Waiter::NewSession { slot: s_slot, tx },
-            )
+            match rpc_request_with(rpc, "session/new", params, timeout, orphan_on_timeout, |tx| Waiter::NewSession {
+                slot: s_slot,
+                tx,
+            })
             .await
             {
                 Ok(r) => {
                     let sid = s(&r["sessionId"]);
                     if sid.is_empty() {
                         slot.close_events();
-                        return Err(
-                            fail_owner(owner, Error::Refused("session/new returned an empty sessionId".into())).await,
-                        );
+                        return Err(fail_owner(
+                            owner,
+                            Error::Refused("session/new returned an empty sessionId".into()),
+                        )
+                        .await);
                     }
                     (sid, r)
                 }
@@ -1677,15 +1670,23 @@ mod tests {
     #[test]
     fn supports_steer_checks_name_and_meta_capability() {
         // Antigravity ACP Server by name.
-        assert!(supports_steer_init(&json!({"agentInfo": {"name": "Antigravity ACP Server"}, "agentCapabilities": {}})));
+        assert!(supports_steer_init(
+            &json!({"agentInfo": {"name": "Antigravity ACP Server"}, "agentCapabilities": {}})
+        ));
         // Explicit capability via agentCapabilities._meta.steer == true.
-        assert!(supports_steer_init(&json!({"agentInfo": {"name": "vibe-ptc-acp"}, "agentCapabilities": {"_meta": {"steer": true}}})));
+        assert!(supports_steer_init(
+            &json!({"agentInfo": {"name": "vibe-ptc-acp"}, "agentCapabilities": {"_meta": {"steer": true}}})
+        ));
         // No steer capability.
         assert!(!supports_steer_init(&json!({"agentInfo": {"name": "fake-acp"}, "agentCapabilities": {}})));
         // _meta.steer explicitly false.
-        assert!(!supports_steer_init(&json!({"agentInfo": {"name": "vibe-ptc-acp"}, "agentCapabilities": {"_meta": {"steer": false}}})));
+        assert!(!supports_steer_init(
+            &json!({"agentInfo": {"name": "vibe-ptc-acp"}, "agentCapabilities": {"_meta": {"steer": false}}})
+        ));
         // _meta present but steer missing.
-        assert!(!supports_steer_init(&json!({"agentInfo": {"name": "vibe-ptc-acp"}, "agentCapabilities": {"_meta": {}}})));
+        assert!(!supports_steer_init(
+            &json!({"agentInfo": {"name": "vibe-ptc-acp"}, "agentCapabilities": {"_meta": {}}})
+        ));
     }
 
     #[test]
@@ -1724,8 +1725,7 @@ mod tests {
         let opts = Options { program: "agy".into(), args: vec!["acp".into()], ..Options::default() };
         assert!(supports_multiplex(&with_close, &opts));
         assert!(!supports_multiplex(&without_close, &opts));
-        let opt_out =
-            Options { args: vec!["acp".into(), "--process-per-session".into()], ..opts };
+        let opt_out = Options { args: vec!["acp".into(), "--process-per-session".into()], ..opts };
         assert!(!supports_multiplex(&with_close, &opt_out));
     }
 

@@ -63,7 +63,9 @@ impl SessionInfo {
     }
 
     fn merge(&mut self, other: &SessionInfo) {
-        for (dst, src) in [(&mut self.title, &other.title), (&mut self.model, &other.model), (&mut self.effort, &other.effort)] {
+        for (dst, src) in
+            [(&mut self.title, &other.title), (&mut self.model, &other.model), (&mut self.effort, &other.effort)]
+        {
             if !src.is_empty() {
                 *dst = src.clone();
             }
@@ -638,11 +640,19 @@ pub struct HarnessCache {
 
 impl HarnessCache {
     pub fn agy(path: PathBuf) -> HarnessCache {
-        HarnessCache { inner: TranscriptCache::open(Some(path), false, false), collect: collect_agy, parse: parse_agy_transcript }
+        HarnessCache {
+            inner: TranscriptCache::open(Some(path), false, false),
+            collect: collect_agy,
+            parse: parse_agy_transcript,
+        }
     }
 
     pub fn codex(path: PathBuf) -> HarnessCache {
-        HarnessCache { inner: TranscriptCache::open(Some(path), false, false), collect: collect_codex, parse: parse_codex_transcript }
+        HarnessCache {
+            inner: TranscriptCache::open(Some(path), false, false),
+            collect: collect_codex,
+            parse: parse_codex_transcript,
+        }
     }
 
     pub fn evict_idle(&mut self) {
@@ -726,7 +736,8 @@ fn parse_agy_transcript(path: &Path, sid: &str) -> ParsedFile {
         prev_key = Some(key);
         turns.push(turn);
     }
-    let effort = turns.iter().rev().find(|t| !t.model.is_empty()).map(|t| agy_effort_from_model(&t.model)).unwrap_or_default();
+    let effort =
+        turns.iter().rev().find(|t| !t.model.is_empty()).map(|t| agy_effort_from_model(&t.model)).unwrap_or_default();
     let mut sessions = HashMap::new();
     if !effort.is_empty() {
         sessions.insert(sid.to_string(), SessionInfo { effort, ..SessionInfo::default() });
@@ -758,7 +769,8 @@ fn parse_codex_transcript(path: &Path, fallback_sid: &str) -> ParsedFile {
         return ParsedFile { sid: fallback_sid.to_string(), sessions: HashMap::new(), turns: vec![] };
     };
     let (mut reader, mut buf) = (BufReader::new(file), Vec::new());
-    let (mut sid, mut model, mut effort, mut cwd) = (fallback_sid.to_string(), String::new(), String::new(), String::new());
+    let (mut sid, mut model, mut effort, mut cwd) =
+        (fallback_sid.to_string(), String::new(), String::new(), String::new());
     let (mut turns, mut prev_tot, mut compacted) = (Vec::new(), None::<(u64, [u64; 4])>, false);
 
     loop {
@@ -766,9 +778,15 @@ fn parse_codex_transcript(path: &Path, fallback_sid: &str) -> ParsedFile {
         if reader.read_until(b'\n', &mut buf).unwrap_or(0) == 0 {
             break;
         }
-        if ![b"\"token_count\"".as_slice(), b"\"turn_context\"", b"\"session_meta\"", b"\"compacted\"", b"\"context_compacted\""]
-            .into_iter()
-            .any(|needle| has_bytes(&buf, needle))
+        if ![
+            b"\"token_count\"".as_slice(),
+            b"\"turn_context\"",
+            b"\"session_meta\"",
+            b"\"compacted\"",
+            b"\"context_compacted\"",
+        ]
+        .into_iter()
+        .any(|needle| has_bytes(&buf, needle))
         {
             continue;
         }
@@ -878,7 +896,10 @@ mod tests {
         let mut c = HarnessCache::agy(cache_path.clone());
         let r = c.rollup(&root, day, day);
         assert_eq!(r.sessions_day.len(), 1);
-        assert_eq!((r.sessions_day[0].spend.calls, r.sessions_day[0].spend.output, r.sessions_day[0].spend.cache_read), (1, 50, 500));
+        assert_eq!(
+            (r.sessions_day[0].spend.calls, r.sessions_day[0].spend.output, r.sessions_day[0].spend.cache_read),
+            (1, 50, 500)
+        );
         assert!(r.sessions_day[0].spend.usd > 0.0);
         assert_eq!(c.inner.scans, 1);
         assert_eq!(std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777, 0o600);

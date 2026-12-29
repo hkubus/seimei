@@ -497,10 +497,7 @@ impl Browser {
             };
             reads.insert(tab, (t, Arc::new(r)));
             while reads.len() > READ_CAP {
-                let Some(oldest) = reads
-                    .iter()
-                    .min_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b))
-                    .map(|(k, _)| *k)
+                let Some(oldest) = reads.iter().min_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b)).map(|(k, _)| *k)
                 else {
                     break;
                 };
@@ -603,7 +600,8 @@ impl Browser {
                 if ["selector", "text", "gone"].contains(&what.as_str()) && !truthy(&a["value"]) {
                     return Err(format!("waiting for {what} needs a value"));
                 }
-                let timeout = if truthy(&a["timeout"]) { opt_f64(a, "timeout").unwrap_or(0.0).clamp(1.0, 60.0) } else { 10.0 };
+                let timeout =
+                    if truthy(&a["timeout"]) { opt_f64(a, "timeout").unwrap_or(0.0).clamp(1.0, 60.0) } else { 10.0 };
                 let mut args = json!({"tab": tab, "for": what, "timeout": timeout});
                 if truthy(&a["value"]) {
                     args["value"] = a["value"].clone();

@@ -234,7 +234,10 @@ async fn run(state: PathBuf, work: PathBuf) {
     let (got, error) = call(&app, "peek", json!({"worker": "deadbeef", "full": true})).await;
     assert!(!error && got.contains("Recovered full report from local jsonl."), "{got}");
     let (got, error) = call(&app, "peek", json!({"worker": "deadbeef"})).await;
-    assert!(!error && got.contains("[user] check status") && got.contains("[assistant] Recovered full report"), "{got}");
+    assert!(
+        !error && got.contains("[user] check status") && got.contains("[assistant] Recovered full report"),
+        "{got}"
+    );
 
     // If a known worker's latest assistant entry is an upstream 404 stub, peek(full=true) recovers the prior report.
     let _ = w.log.add(json!({"type": "assistant", "text": "⚠ NOT_FOUND (code 404)"}));
@@ -293,8 +296,16 @@ async fn run(state: PathBuf, work: PathBuf) {
     assert!(said.contains("Quota heads-up: 5-hour window 84.00% used"), "{said}");
     let fu = app.pool.find("followup").unwrap();
     let fu_rec = fu.rec();
-    assert!(fu_rec.task.starts_with("## Handoff from feedface (feedface)\nFinal summary:\nImplemented step 1"), "{}", fu_rec.task);
-    assert!(fu_rec.task.contains("- crates/core/src/tasks.rs") && !fu_rec.task.contains("README.md"), "{}", fu_rec.task);
+    assert!(
+        fu_rec.task.starts_with("## Handoff from feedface (feedface)\nFinal summary:\nImplemented step 1"),
+        "{}",
+        fu_rec.task
+    );
+    assert!(
+        fu_rec.task.contains("- crates/core/src/tasks.rs") && !fu_rec.task.contains("README.md"),
+        "{}",
+        fu_rec.task
+    );
     assert_eq!(app.pool.current(&fu.id).map(|(_, t)| t).as_deref(), Some("Finish integration checks"));
     let fu2 = fu.clone();
     assert!(until(20, || fu2.state() == "done").await, "{}", fu.state());
@@ -315,7 +326,10 @@ async fn run(state: PathBuf, work: PathBuf) {
     assert!(until(10, || tw2.state() == "stopped").await, "{}", tw.state());
     assert_eq!(tw.rec().summary, "Stopped (time budget reached).");
     assert!(
-        tw.log.after(0).iter().any(|e| e["type"] == "system" && e["text"] == "Time budget reached; nudging to wrap up."),
+        tw.log
+            .after(0)
+            .iter()
+            .any(|e| e["type"] == "system" && e["text"] == "Time budget reached; nudging to wrap up."),
         "{:?}",
         tw.log.after(0)
     );
