@@ -22,7 +22,7 @@ self.addEventListener('notificationclick', (e) => {
   e.waitUntil((async () => {
     const open = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const page = open.find((c) => new URL(c.url).origin === self.location.origin);
-    // A side thread's answer opens that thread.
+    // A thread notification opens that thread.
     const thread = e.notification.data?.thread;
     if (page) {
       if (thread) page.postMessage({ thread });

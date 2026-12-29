@@ -78,7 +78,7 @@ async function openLocalFile(path, start = 0, end = 0) {
   downloadFile(info.path, info.name);
 }
 
-// One listener handles chat, trajectory, shikigami logs, and side threads.
+// One listener handles chat, trajectory, shikigami logs, and project threads.
 document.addEventListener('click', (e) => {
   const link = e.target.closest('a.file-link');
   if (link) {

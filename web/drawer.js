@@ -1,8 +1,8 @@
-// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei, search, side threads, agents, watches, files; usage and settings at its foot.
+// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): seimei, search, full scrollable Threads list, agents, watches, files; usage and settings at its foot.
 import { $, S, hooks, brand, el, svg, fmtPct, short, when, reduced, ICON, syncChildren } from './util.js';
 import { fromWorker, fromSession, tile, pageOpen, activePage } from './agents.js';
 import { swarmPageOpen } from './swarms.js';
-import { THR } from './threads.js';
+import { THR, PIN, PLUS, threadRowMenu } from './threads.js';
 import { WATCH_ICON, due, loadWatches } from './pages.js';
 import { tone } from './usage.js';
 import { sheetOpen } from './sheet.js';
@@ -18,11 +18,11 @@ const CLOSE_FALLBACK_MS = 220;
 const ARCH = 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4';
 const FILES = 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 16l4.5-4.5 4 4 2.5-2.5L20 18M15.5 8.5v.01';
 const TUNE = 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4z';
-// How many recent rows each section shows; its header opens the rest.
-const RECENT = { threads: 3, agents: 4, watches: 3 };
+// How many recent rows Agents/Watches show; Threads lists every open project thread.
+const RECENT = { agents: 4, watches: 3 };
 
-// Set by app.js: where a pick goes (a page, a thread, the threads archive, a search hit in the chat).
-export const nav = { go: () => {}, thread: () => {}, agent: () => {}, threadsArchive: () => {}, chatEvent: () => {} };
+// Set by app.js: where a pick goes (a page, a thread, new thread modal, threads archive, search hit).
+export const nav = { go: () => {}, thread: () => {}, newThread: () => {}, threadEvent: () => {}, agent: () => {}, threadsArchive: () => {}, chatEvent: () => {} };
 
 // What a pick does once the drawer's history entry is gone (app.js runs it from popstate).
 let after = null;
@@ -52,7 +52,7 @@ function setOn(b, on) {
   else b.removeAttribute('aria-current');
 }
 
-function setBadge(b, n) {
+function setBadge(b, n, attn = false) {
   let badge = b.querySelector(':scope > .nbadge');
   if (!n) {
     badge?.remove();
@@ -60,10 +60,11 @@ function setBadge(b, n) {
   }
   const text = n > 99 ? '99+' : String(n);
   if (!badge) {
-    badge = el('i', 'nbadge', text);
+    badge = el('i', `nbadge${attn ? ' attn' : ''}`, text);
     b.append(badge);
-  } else if (badge.textContent !== text) {
-    badge.textContent = text;
+  } else {
+    if (badge.textContent !== text) badge.textContent = text;
+    badge.classList.toggle('attn', attn);
   }
 }
 
@@ -122,12 +123,21 @@ const watchNodes = new Map();
 
 function ensureUI() {
   if (ui) return ui;
-  const seimei = item(glyph(), brand(), { run: () => nav.go('chat') });
+  const seimei = item(glyph(), brand(), { run: () => nav.thread(null) });
   const seimeiLbl = seimei.querySelector('.lbl');
   const search = item(svg(SEARCH, 22), 'Search', { run: () => nav.go('search') });
   const hrs = [el('hr'), el('hr'), el('hr'), el('hr')];
-  const hdThreads = head('Side threads', () => nav.go('threads'));
+  const hdThreadsRow = el('div', 'dhd-row');
+  const hdThreads = head('Threads', () => nav.go('threads'));
+  const addThread = el('button', 'dhd-add sl');
+  addThread.type = 'button';
+  addThread.setAttribute('aria-label', 'New project thread');
+  addThread.title = 'New project thread';
+  addThread.append(svg(PLUS, 18));
+  addThread.addEventListener('click', () => pick(() => nav.newThread()));
+  hdThreadsRow.append(hdThreads, addThread);
   const darch = item(svg(ARCH, 22), 'Archived', { cls: 'darch', run: () => nav.threadsArchive() });
+  const darchLbl = darch.querySelector('.lbl');
   const hdAgents = head('Agents', () => nav.go('agents'));
   const hdWatches = head('Watches', () => nav.go('watches'));
   const files = item(svg(FILES, 22), 'Files', { run: () => nav.go('files') });
@@ -140,7 +150,7 @@ function ensureUI() {
   const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
   foot.replaceChildren(usage, settings);
 
-  ui = { seimei, seimeiLbl, search, hrs, hdThreads, darch, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
+  ui = { seimei, seimeiLbl, search, hrs, hdThreadsRow, hdThreads, darch, darchLbl, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
   return ui;
 }
 
@@ -153,28 +163,52 @@ export function renderDrawer() {
   const parts = [];
   const b = brand();
   if (d.seimeiLbl && d.seimeiLbl.textContent !== b) d.seimeiLbl.textContent = b;
-  setOn(d.seimei, tab === 'chat' && !hasOpen);
-  setBadge(d.seimei, S.unread || 0);
+  setOn(d.seimei, tab === 'chat' && !S.activeThread && !hasOpen);
+  const mainCards = hooks.mainPendingCards?.() || 0;
+  setBadge(d.seimei, mainCards > 0 ? mainCards : (S.unread || 0), mainCards > 0);
   setOn(d.search, tab === 'search' && !hasOpen);
   setOn(d.hdThreads, tab === 'threads' && !hasOpen);
-  parts.push(d.seimei, d.search, d.hrs[0], d.hdThreads);
+  parts.push(d.seimei, d.search, d.hrs[0], d.hdThreadsRow);
 
   const liveThreads = new Set();
-  for (const t of S.threads.slice(0, RECENT.threads)) {
+  for (const t of S.threads) {
     liveThreads.add(t.id);
     let rec = threadNodes.get(t.id);
     if (!rec) {
-      const node = item(svg(THR, 22), t.name, { run: () => nav.thread(t.id) });
-      rec = { el: node, lbl: node.querySelector('.lbl') };
+      const ico = svg(THR, 20);
+      const pinEl = svg(PIN, 13);
+      pinEl.classList.add('tpin');
+      pinEl.hidden = !t.pinned;
+      const dotEl = el('i', 'tdot');
+      dotEl.hidden = true;
+      const node = item(ico, t.name, { cls: 'dthread', run: () => nav.thread(t.id) });
+      const lbl = node.querySelector('.lbl');
+      lbl.after(pinEl, dotEl);
+      node.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        const cur = S.threads.find((x) => x.id === t.id) || t;
+        pick(() => threadRowMenu(cur));
+      });
+      rec = { el: node, lbl, pinEl, dotEl };
       threadNodes.set(t.id, rec);
     }
     if (rec.lbl.textContent !== t.name) rec.lbl.textContent = t.name;
-    setOn(rec.el, open?.kind === 'thread' && open.id === t.id);
-    setBadge(rec.el, t.unread || 0);
+    rec.pinEl.hidden = !t.pinned;
+    const isWorking = !!(t.busy || t.state === 'running');
+    const hasCards = (t.pending_cards || 0) > 0;
+    rec.dotEl.hidden = !isWorking || hasCards;
+    rec.el.classList.toggle('working', isWorking);
+    rec.el.classList.toggle('asking', hasCards);
+    setOn(rec.el, tab === 'chat' && S.activeThread === t.id && !hasOpen);
+    setBadge(rec.el, hasCards ? t.pending_cards : (t.unread || 0), hasCards);
     parts.push(rec.el);
   }
   for (const k of [...threadNodes.keys()]) if (!liveThreads.has(k)) threadNodes.delete(k);
-  if (S.threadsArchived) parts.push(d.darch);
+  if (S.threadsArchived) {
+    const archTxt = `Archived (${S.threadsArchived})`;
+    if (d.darchLbl.textContent !== archTxt) d.darchLbl.textContent = archTxt;
+    parts.push(d.darch);
+  }
   setOn(d.hdAgents, tab === 'agents' && !hasOpen);
   parts.push(d.hrs[1], d.hdAgents);
 

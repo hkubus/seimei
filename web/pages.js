@@ -54,6 +54,7 @@ function watchRow(w) {
   t.append(svg(WATCH_ICON[w.group] || WATCH_ICON.ping, 20));
   const top = el('span', 'top');
   top.append(el('b', null, w.title));
+  if (w.owner_thread_name) top.append(el('span', 'tag', w.owner_thread_name));
   // A timer shows when it rings and how soon; a command and a reboot note how long ago they were set, a webhook its last delivery; a ping has no time of its own.
   if (w.group === 'time' && w.at) {
     const wt = el('span', 'wtime');

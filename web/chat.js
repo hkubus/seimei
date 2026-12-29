@@ -3,8 +3,7 @@ import { md, mdBlocks } from './md.js';
 import { drawCharts, unobserveCharts } from './chart.js';
 import { drawMaths } from './tex.js';
 import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash, scrollToBottom, cancelScrollToBottom } from './util.js';
-import { openWorker, openThread, openDraft } from './agents.js';
-import { THR } from './threads.js';
+import { openWorker } from './agents.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { artifactCard } from './artifact.js';
 import { renderTasks } from './tasks.js';
@@ -665,13 +664,13 @@ function evline(ev, cls, ...parts) {
   return b;
 }
 
-// The side thread a message of the user's came from.
+// The project thread a message came from.
 function threadLine(ev) {
   const b = el('button', 'evline sl');
   b.type = 'button';
   b.dataset.thread = ev.thread;
   const text = el('span');
-  text.append(el('b', null, ev.thread_name || 'Side thread'), el('small', null, 'Side thread'));
+  text.append(el('b', null, ev.thread_name || 'Thread'), el('small', null, 'Thread'));
   b.append(text, svg(CHEV, 20));
   return b;
 }
@@ -1727,7 +1726,7 @@ function foldLabel(ev) {
 }
 
 // What the user can answer: seimei's messages and the report, question and approval cards.
-// Each gets a reply button on hover; a long press opens its menu (Reply, Ask on the side, Copy).
+// Each gets a reply button on hover; a long press opens its menu (Reply, Copy).
 // Event id -> the composer's quote and the lane it shows in.
 const quotable = new Map();
 const VERB = { done: 'finished' };
@@ -1819,6 +1818,34 @@ export class Renderer {
     this.cur = null;
     // The user's spoken messages in a voice call, by event id: seimei's replies to them carry the voice mark too.
     this.spoken = new Set();
+  }
+
+  reset() {
+    this.watchByMsgId.clear();
+    this.turnWatchId.clear();
+    this.turnWhy.clear();
+    this.turns.clear();
+    this.liveActivities.clear();
+    this.seenFrom.clear();
+    this.handoffNotes.clear();
+    this.userNodes.clear();
+    this.legacy = null;
+    this.day = null;
+    this.activity = null;
+    this.tools.clear();
+    this.notes.clear();
+    this.byId.clear();
+    this.seenIds.clear();
+    this.folded = null;
+    this.betweenFold = null;
+    this.lastUser = null;
+    this.between = false;
+    this.turn = null;
+    this.cur = null;
+    this.spoken.clear();
+    this.card = null;
+    this.said = null;
+    this.liveAct = null;
   }
 
   trackTurn(turnId, item) {
@@ -2432,17 +2459,6 @@ export class Renderer {
     return false;
   }
 
-  // seimei's offer of a side thread: a tonal button under the reply it is about.
-  offer(ev) {
-    const at = this.target.querySelector(`[data-id="${ev.re}"]`);
-    if (!at || at.nextElementSibling?.dataset.ask) return;
-    const b = el('button', 'btn tonal sl offerbtn');
-    b.type = 'button';
-    b.dataset.ask = ev.re;
-    b.append(svg(THR, 20), el('span', null, 'Ask on the side'));
-    at.after(b);
-  }
-
   hasSeen(id) {
     return id != null && this.seenIds.has(String(id));
   }
@@ -2459,7 +2475,7 @@ export class Renderer {
       if (this.card?.aid === ev.aid) this.card.done = ev.t || Date.now() / 1000;
       return settle(ev);
     }
-    if (ev.type === 'offer') return this.offer(ev);
+    if (ev.type === 'offer') return;
     if (ev.type === 'turn_done') {
       this.compactTurn(ev);
       return;
@@ -2681,9 +2697,9 @@ export class Renderer {
           return;
         }
       }
-      // Sent from a side thread: the thread's name above the message, one tap from it
+      // Linked thread reference above a message, one tap to jump to that thread.
       if (ev.type === 'user' && ev.thread) this.put(threadLine(ev));
-      // In a side thread: what seimei wrote to it, over its message
+      // In a project thread: sender tag when Main wrote to it.
       if (ev.type === 'user' && ev.from) this.put(el('div', 'trig sender', ev.from === 'seimei' ? brand() : ev.from));
       const node = this.put(message(ev));
       if (ev.type === 'user' && ev.id != null) {
@@ -2873,6 +2889,11 @@ function clearStopping() {
   stopTimer = 0;
 }
 
+function activeThreadObj() {
+  if (!S.activeThread) return null;
+  return S.threads.find((t) => t.id === S.activeThread) || S.threadsAll?.find((t) => t.id === S.activeThread) || null;
+}
+
 export function updateComposer() {
   if (!S.session.busy) {
     if (stopping) clearStopping();
@@ -2883,8 +2904,9 @@ export function updateComposer() {
   const stop = !!(S.session.busy && !typing);
   // Keep Send in the composer slot so an empty double-tap never triggers a voice call.
   const send = !stop;
+  const who = activeThreadObj()?.name || brand();
   const placeholder = parallelBusy ? 'Send alongside or follow up\u2026'
-    : S.lane === 't' ? `Message ${brand()} (switches to Chat)` : `Message ${brand()}`;
+    : S.lane === 't' ? `Message ${who} (switches to Chat)` : `Message ${who}`;
   const key = `${typing}:${stop}:${send}:${stopping}:${parallelBusy}:${S.lane}:${placeholder}`;
   if (key === lastComposer) return;
   lastComposer = key;
@@ -2920,7 +2942,7 @@ function syncWorking() {
 export function render() {
   const busy = !!(S.session.busy || (S.session.quick_busy > 0));
   const s = !S.online ? (S.awaySince ? 'away' : 'connecting')
-    : !S.session.connected ? 'starting'
+    : (!S.activeThread && !S.session.connected) ? 'starting'
     : waitingApprovals().length ? 'waiting'
     : busy ? 'working' : 'idle';
   const text = { away: '', connecting: 'Connecting…', starting: 'Session starting…', waiting: '', working: 'Working', idle: '' }[s];
@@ -3159,6 +3181,11 @@ function hello() {
   const connecting = $('connecting');
   const showConnecting = S.lane === 'c' && isEmpty && !S.online && !S.awaySince;
   if (connecting) connecting.hidden = !showConnecting;
+  const t = activeThreadObj();
+  const hName = $('hello-name');
+  const hDesc = $('hello')?.querySelector('p');
+  if (hName) hName.textContent = t ? t.name : brand();
+  if (hDesc) hDesc.textContent = t ? (t.cwd ? home(t.cwd) : (t.project || 'Project thread')) : 'Ask anything, or hand off a task';
   $('hello').hidden = S.lane !== 'c' || !isEmpty || showConnecting;
   $('traj-empty').hidden = !empty(traj);
 }
@@ -3272,6 +3299,51 @@ $('lt-tasks').addEventListener('click', () => showLane('k'));
 let firstId = null;
 let loadingOlder = false;
 
+export function resetChatView({ threadId = null, events = [], state = null, fromCache = false } = {}) {
+  saveDraft(true);
+  clearLive();
+  clearStopping();
+  closeSlashMenu();
+  quoteOff();
+  for (const node of pending.values()) {
+    for (const img of node.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(img.src);
+    node.remove();
+  }
+  pending.clear();
+  offscreenPing.clear?.();
+  unobserveCharts(thread);
+  unobserveCharts(traj);
+  unobserveClips(thread);
+  unobserveClips(traj);
+  thread.replaceChildren(older);
+  traj.replaceChildren(olderT, $('traj-empty'));
+  asks.clear();
+  completedTurns.clear();
+  pendingDoneTurns.clear();
+  watchMessages.clear();
+  replacedMessages.clear();
+  chatRepliedTo.clear();
+  replyFolds.clear();
+  said.clear();
+  quotable.clear();
+  approvals.clear();
+  outcomes.clear();
+  openApprovals.clear();
+  syncExpiryTimer();
+  main.reset();
+  trail.reset();
+  scrolls.c = null;
+  scrolls.t = null;
+  scrolls.k = 0;
+  missed = 0;
+  S.activeThread = threadId;
+  S.session = state || { connected: false, busy: false };
+  loadDraft();
+  autosize();
+  loadHistory({ events, state: S.session, fromCache });
+  render();
+}
+
 export function loadHistory(r) {
   batching = true;
   try {
@@ -3288,11 +3360,15 @@ export function loadHistory(r) {
 
 async function loadOlder(limit = 200) {
   if (loadingOlder || !firstId) return;
+  const targetThread = S.activeThread;
   loadingOlder = true;
   older.disabled = olderT.disabled = true;
   try {
-    const r = await fetch(`api/history?before=${firstId}&limit=${limit}`).then((x) => x.json()).catch(() => null);
-    if (!r || !r.events.length) return;
+    const url = targetThread
+      ? `api/threads/${encodeURIComponent(targetThread)}?before=${firstId}&limit=${limit}`
+      : `api/history?before=${firstId}&limit=${limit}`;
+    const r = await fetch(url).then((x) => x.json()).catch(() => null);
+    if (!r || !r.events.length || S.activeThread !== targetThread) return;
     const height = log.scrollHeight;
     const anchor = older.nextSibling;
     const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
@@ -3377,15 +3453,16 @@ export function autosize() {
   }
 }
 
-// The draft survives reloads; it lives only in this browser.
-const DRAFT = 'seimei.draft';
+// The draft survives reloads; each conversation keeps its own draft in this browser.
+const draftKey = () => (S.activeThread ? `seimei.draft.t.${S.activeThread}` : 'seimei.draft');
 let draftTimer = 0;
 function saveDraft(now = false) {
+  const key = draftKey();
   const flush = () => {
     draftTimer = 0;
     try {
-      if (input.value) localStorage.setItem(DRAFT, input.value);
-      else localStorage.removeItem(DRAFT);
+      if (input.value) localStorage.setItem(key, input.value);
+      else localStorage.removeItem(key);
     } catch {}
   };
   if (now) {
@@ -3395,7 +3472,10 @@ function saveDraft(now = false) {
     draftTimer = setTimeout(flush, 300);
   }
 }
-try { input.value = localStorage.getItem(DRAFT) || ''; } catch {}
+function loadDraft() {
+  try { input.value = localStorage.getItem(draftKey()) || ''; } catch { input.value = ''; }
+}
+loadDraft();
 
 $('composer').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -3464,6 +3544,7 @@ function pendingBubble(cid, text, sending, reply, mode = null) {
 }
 
 async function deliver(text, sending, reply = null) {
+  const targetThread = S.activeThread;
   const cid = Math.random().toString(36).slice(2, 12);
   const isCmd = !sending.length && isKnownCommand(text);
   const mode = (S.session.busy && waitingApprovals().length === 0) ? 'parallel' : 'steer';
@@ -3479,11 +3560,12 @@ async function deliver(text, sending, reply = null) {
   toBottom();
   requestAnimationFrame(toBottom);
   let res;
+  const endpoint = targetThread ? `api/threads/${encodeURIComponent(targetThread)}/send` : 'api/send';
   try {
     // Files upload as soon as they are picked; wait for any still on the way.
     await Promise.all(sending.map((a) => a.upload).filter(Boolean));
     if (sending.some((a) => a.kind === 'file' && !a.id)) throw new Error('upload');
-    res = await post('api/send', {
+    res = await post(endpoint, {
       text, cid, reply: reply?.id,
       ...(S.session.busy ? { mode } : {}),
       images: sending.filter((a) => a.kind === 'image').map((a) => ({ data: a.data })),
@@ -3528,6 +3610,7 @@ async function deliver(text, sending, reply = null) {
     node.append(row);
     return;
   }
+  if (S.activeThread !== targetThread) return;
   if (res?.event) addEvent(res.event);
   if (res?.reply) addEvent(res.reply);
 }
@@ -3540,11 +3623,7 @@ let slashItems = [];
 let slashActive = 0;
 let slashDismissed = null;
 
-export function getCommands() {
-  return slashCommands;
-}
-
-export { richLive, prepare as prepareImage, isAnimatedGif, toBase64, PICTURE, isGifFile, MAX_MODEL_BYTES };
+export { richLive };
 
 export function setCommands(list) {
   slashCommands = Array.isArray(list)
@@ -3688,8 +3767,9 @@ async function requestStop() {
     clearStopping();
     updateComposer();
   }, 3000);
+  const endpoint = S.activeThread ? `api/threads/${encodeURIComponent(S.activeThread)}/stop` : 'api/interrupt';
   try {
-    await post('api/interrupt', {});
+    await post(endpoint, {});
   } catch {
     if (!stopping) return;
     clearStopping();
@@ -3886,9 +3966,7 @@ function onTap(e) {
   const reply = e.target.closest('.reply-btn, .rbtn');
   if (reply) return replyIn(+reply.dataset.reply);
   const side = e.target.closest('[data-thread]');
-  if (side) return openThread(side.dataset.thread);
-  const offer = e.target.closest('[data-ask]');
-  if (offer) return askOnSide(+offer.dataset.ask);
+  if (side) return hooks.openThread?.(side.dataset.thread);
   // A picture from the host: local.js opens it, with its own full-size and save links.
   if (e.target.matches('img.local-pic')) return;
   if (e.target.matches('img.pic')) {
@@ -3916,13 +3994,7 @@ function onTap(e) {
 thread.addEventListener('click', onTap);
 traj.addEventListener('click', onTap);
 
-// Ask on the side: a new side thread about this message of seimei's.
-function askOnSide(id) {
-  const text = said.get(id) || quotable.get(id)?.text || '';
-  openDraft({ id, text });
-}
-
-// A long press (or a right click) on something answerable: Reply, Ask on the side for seimei's own words, Copy.
+// A long press (or a right click) on something answerable: Reply, Copy.
 export const COPY = 'M10 8h8.5A1.5 1.5 0 0 1 20 9.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 8 18.5V10a2 2 0 0 1 2-2zM16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8';
 function msgMenu(id) {
   const q = quotable.get(id) || { text: said.get(id) || '' };
@@ -3934,9 +4006,10 @@ function msgMenu(id) {
     return b;
   };
   const flat = q.text.replace(/\s+/g, ' ').trim();
-  const opts = [opt(REPLY, 'Reply', () => replyIn(id))];
-  if (q.type === 'assistant') opts.push(opt(THR, 'Ask on the side', () => askOnSide(id)));
-  opts.push(opt(COPY, 'Copy', () => navigator.clipboard?.writeText(q.text).then(() => snack('Copied'), () => null)));
+  const opts = [
+    opt(REPLY, 'Reply', () => replyIn(id)),
+    opt(COPY, 'Copy', () => navigator.clipboard?.writeText(q.text).then(() => snack('Copied'), () => null)),
+  ];
   sheet.body.replaceChildren(el('div', 'mwho', flat.length > 90 ? `${flat.slice(0, 90)}…` : flat), ...opts);
   showSheet('rowmenu');
 }

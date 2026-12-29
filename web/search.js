@@ -1,4 +1,4 @@
-// The Search page (api/search): what was said in the chat, the side threads and the shikigami, newest first; a hit opens where it was said.
+// The Search page (api/search): what was said in the chat, project threads and shikigami, newest first; a hit opens where it was said.
 import { $, brand, el, svg, clock, dayKey, dayLabel, getJSON, finePointer } from './util.js';
 import { nav } from './drawer.js';
 import { THR } from './threads.js';
@@ -23,7 +23,7 @@ function build() {
   input = el('input');
   input.type = 'search';
   input.placeholder = 'Search';
-  input.setAttribute('aria-label', 'Search the chat, side threads and shikigami');
+  input.setAttribute('aria-label', 'Search the chat, threads and shikigami');
   input.addEventListener('input', () => {
     clearTimeout(timer);
     timer = setTimeout(() => find(input.value.trim()), WAIT);
@@ -68,7 +68,7 @@ function place(h) {
     g.setAttribute('aria-hidden', 'true');
     return { icon: g, name: brand(), tag: h.lane === 't' ? 'Trajectory' : '' };
   }
-  return { icon: svg(h.in === 'thread' ? THR : BOT, 20), name: h.name, tag: h.in === 'thread' ? 'Side thread' : 'Shikigami' };
+  return { icon: svg(h.in === 'thread' ? THR : BOT, 20), name: h.name, tag: h.in === 'thread' ? 'Thread' : 'Shikigami' };
 }
 
 function row(h) {
@@ -93,6 +93,7 @@ function row(h) {
 
 function open(h) {
   if (h.in === 'chat') nav.chatEvent(h.lane === 't' ? 't' : 'c', h.id);
+  else if (h.in === 'thread') nav.threadEvent(h.log, h.lane === 't' ? 't' : 'c', h.id);
   else openAt(h.in, h.log, h.id);
 }
 
@@ -121,7 +122,7 @@ function draw() {
   if (!hits.length) {
     const empty = el('div', 'empty');
     if (query) empty.append(el('b', null, 'No matches'), el('span', null, 'All search terms must appear in the same message.'));
-    else empty.append(el('b', null, 'Search your history'), el('span', null, 'Search messages, side threads, and agents'));
+    else empty.append(el('b', null, 'Search your history'), el('span', null, 'Search messages, threads, and agents'));
     parts.push(empty);
   }
   list.replaceChildren(...parts);

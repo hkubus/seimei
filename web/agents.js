@@ -1,11 +1,11 @@
 // Shikigami and the user's own agent sessions: the Agents list, and the full-screen page of one of them.
-import { $, S, hooks, brand, el, svg, clock, dayLabel, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, view, snack, ask, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash, scrollToBottom, cancelScrollToBottom } from './util.js';
-import { Renderer, COPY, doing as doingPhrase, elapsed, unobserveClips, richLive, getCommands, prepareImage, isAnimatedGif, toBase64, PICTURE, isGifFile, MAX_MODEL_BYTES } from './chat.js';
-import { createMic, sentDictated } from './mic.js';
+import { $, S, hooks, brand, el, svg, clock, dayLabel, at as atTime, duration, home, humanEffort, humanModel, harnessModels, harnessEfforts, createArchiveView, short, when, getJSON, view, snack, ask, finePointer, toLogin, ICON, keep, wearShape, enter, leave, flash, plural, scrollToBottom, cancelScrollToBottom } from './util.js';
+import { Renderer, COPY, doing as doingPhrase, elapsed, unobserveClips, richLive } from './chat.js';
+import { sentDictated } from './mic.js';
 import { unobserveCharts } from './chart.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
 import { current as themeNow } from './theme.js';
-import { THR, threadDetails, sendSheet, threadSeen } from './threads.js';
+import { THR } from './threads.js';
 import { swarmCards } from './swarms.js';
 
 const page = $('agents');
@@ -138,18 +138,6 @@ export function fromSession(s) {
       : state === 'work' ? sessionLine(s.doing) : (s.line || ''),
     fresh: state === 'idle' && s.active > (seen[s.session_id] || 0) + 1,
     archived: !!s.archived, find: [s.name, s.project, s.line],
-  };
-}
-
-// A side thread as a row of the lists and the page's header: the agents' idle tile wearing the thread icon.
-export function fromThread(t) {
-  const askCard = !!t.card;
-  const work = t.state === 'running' || t.state === 'starting';
-  const state = askCard ? 'ask' : work ? 'work' : 'idle';
-  const line = askCard ? t.card : work ? (t.doing ? workerLine({ doing: t.doing }) : 'Working') : t.shikigami ? 'Became a shikigami' : (t.last || '');
-  return {
-    kind: 'thread', id: t.id, name: t.name, context: t.context, state, since: t.updated, line,
-    icon: THR, archived: !!t.archived, unread: t.unread || 0, fresh: t.unread > 0, sent: t.sent, find: [t.name, t.last, t.quote],
   };
 }
 
@@ -318,8 +306,7 @@ export const archOpen = arch.isOpen;
 export const closeArch = arch.close;
 
 export async function setArchived(x, on, undo = true) {
-  const path = x.kind === 'worker' ? `api/workers/${encodeURIComponent(x.id)}/archive`
-    : x.kind === 'thread' ? `api/threads/${x.id}/archive` : `api/sessions/${x.id}/archive`;
+  const path = x.kind === 'worker' ? `api/workers/${encodeURIComponent(x.id)}/archive` : `api/sessions/${x.id}/archive`;
   const r = await postJSON(path, { archived: on });
   if (!r.ok) return snack(r.error);
   // An archived conversation is not kept in this browser.
@@ -328,9 +315,6 @@ export async function setArchived(x, on, undo = true) {
   if (x.kind === 'worker') {
     S.workers = S.workers.map((w) => (w.id === x.id ? { ...w, archived: on } : w));
     if (all) all = all.map((w) => (w.id === x.id ? { ...w, archived: on } : w));
-  } else if (x.kind === 'thread') {
-    S.threads = S.threads.map((t) => (t.id === x.id ? { ...t, archived: on } : t));
-    if (S.threadsAll) S.threadsAll = S.threadsAll.map((t) => (t.id === x.id ? { ...t, archived: on } : t));
   } else {
     S.sessions = S.sessions.map((s) => (s.pid === x.id ? { ...s, archived: on } : s));
   }
@@ -339,7 +323,6 @@ export async function setArchived(x, on, undo = true) {
     head();
   }
   changed();
-  hooks.threads?.();
   if (undo) snack(`${on ? 'Archived' : 'Unarchived'} ${x.name}`, { label: 'Undo', run: () => setArchived(x, !on, false) });
 }
 
@@ -366,6 +349,79 @@ function archived() {
     ...S.sessions.filter((s) => s.archived).map(fromSession)].sort((a, b) => b.since - a.since);
 }
 
+const TGROUPS_KEY = 'seimei.ag.tgroups';
+let tgroupOpen = {};
+try { tgroupOpen = JSON.parse(localStorage.getItem(TGROUPS_KEY) || '{}'); } catch {}
+const saveTgroups = () => { try { localStorage.setItem(TGROUPS_KEY, JSON.stringify(tgroupOpen)); } catch {} };
+
+// Collapsible per-thread groups for shikigami owned by project threads.
+function threadGroups() {
+  const byId = new Map();
+  for (const w of all || []) {
+    if (!w.archived && w.state !== 'released' && !w.swarm_id && w.owner_thread) byId.set(w.id, w);
+  }
+  for (const w of S.workers) {
+    if (!w.archived && w.state !== 'released' && !w.swarm_id && w.owner_thread) byId.set(w.id, w);
+  }
+  const byThread = new Map();
+  for (const w of byId.values()) {
+    const tid = w.owner_thread;
+    let g = byThread.get(tid);
+    if (!g) {
+      const th = S.threads.find((t) => t.id === tid) || S.threadsAll?.find((t) => t.id === tid);
+      g = { tid, name: w.owner_thread_name || th?.name || tid, workers: [], latest: 0 };
+      byThread.set(tid, g);
+    }
+    g.workers.push(w);
+    if ((w.updated || 0) > g.latest) g.latest = w.updated || 0;
+  }
+  const rank = { ask: 0, work: 1, done: 2 };
+  const groups = [...byThread.values()].map((g) => {
+    const items = g.workers.map(fromWorker).sort((a, b) => (rank[a.state] ?? 3) - (rank[b.state] ?? 3) || b.since - a.since);
+    const asking = items.filter((x) => x.state === 'ask').length;
+    const working = items.filter((x) => x.state === 'work').length;
+    return { ...g, items, asking, working };
+  });
+  groups.sort((a, b) => (b.asking > 0 ? 1 : 0) - (a.asking > 0 ? 1 : 0)
+    || (b.working > 0 ? 1 : 0) - (a.working > 0 ? 1 : 0)
+    || b.latest - a.latest);
+
+  return groups.map((g) => {
+    const open = g.tid in tgroupOpen ? !!tgroupOpen[g.tid] : (g.asking > 0 || g.working > 0);
+    const sec = el('section', `agroup ag-tgroup${open ? ' open' : ''}${g.asking > 0 ? ' has-ask' : ''}`);
+    const headRow = el('div', 'ag-thead-row');
+    const toggle = el('button', 'ag-thead sl');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', String(open));
+    const sum = el('span', 'ag-tsum');
+    if (g.asking > 0) sum.append(el('span', 'ag-pill ask', `${g.asking} asking`));
+    if (g.working > 0) sum.append(el('span', 'ag-pill work', `${g.working} working`));
+    sum.append(el('span', 'ag-pill', String(g.items.length)));
+    const chev = svg(ICON.down, 18);
+    chev.classList.add('chev');
+    toggle.append(svg(THR, 18), el('b', 'ag-tname', g.name), sum, chev);
+    toggle.addEventListener('click', () => {
+      tgroupOpen[g.tid] = !open;
+      saveTgroups();
+      renderAgents();
+    });
+    const goBtn = el('button', 'ag-tgo sl');
+    goBtn.type = 'button';
+    goBtn.setAttribute('aria-label', `Open thread ${g.name}`);
+    goBtn.title = `Open thread ${g.name}`;
+    goBtn.append(svg('M5 12h14M13 6l6 6-6 6', 18));
+    goBtn.addEventListener('click', () => hooks.openThread?.(g.tid));
+    headRow.append(toggle, goBtn);
+    sec.append(headRow);
+    if (open) {
+      const body = el('div', 'ag-tbody');
+      body.append(...g.items.map((x) => row(x)));
+      sec.append(body);
+    }
+    return sec;
+  });
+}
+
 function renderAgents() {
   if (arch.isOpen()) {
     const top = page.scrollTop;
@@ -373,8 +429,8 @@ function renderAgents() {
     page.scrollTop = top;
     return;
   }
-  // Swarm members sit in their swarm's card; the standalone lists below keep the rest.
-  const standalone = (w) => !w.swarm_id;
+  // Swarm members sit in their swarm's card; thread-owned shikigami fold into per-thread groups below.
+  const standalone = (w) => !w.swarm_id && !w.owner_thread;
   const items = [...S.workers.filter((w) => ACTIVE.has(w.state) && standalone(w)).map(fromWorker), ...S.sessions.map(fromSession)]
     .filter((x) => !x.archived);
   const by = (st) => items.filter((x) => x.state === st).sort((a, b) => b.since - a.since);
@@ -383,6 +439,7 @@ function renderAgents() {
   if (ask.length) parts.push(group('Needs you', 'ask', ask));
   if (work.length) parts.push(group('Working', 'work', work));
   if (idle.length) parts.push(group('Idle', 'idle', idle));
+  parts.push(...threadGroups());
   // One given to the user (released) is with their sessions now.
   const done = (all || S.workers).filter((w) => !ACTIVE.has(w.state) && !w.archived && w.state !== 'released' && standalone(w)).sort((a, b) => b.updated - a.updated);
   if (done.length) {
@@ -461,7 +518,6 @@ function syncRing(pct, onClick, hidden = false) {
 
 function head() {
   if (!P) return;
-  if (P.kind === 'thread') return threadHead();
   const x = P.kind === 'worker' ? fromWorker(P.row) : fromSession(P.row);
   P.title.textContent = x.name;
   const sub = P.sub;
@@ -540,58 +596,10 @@ function renderDiffBar() {
   P.diffbar.open = wasOpen;
 }
 
-// A side thread's header: its model and state, Send while it can be sent, and why the composer is closed when it is.
-function threadHead() {
-  const r = P.row;
-  const draft = !P.id;
-  const x = fromThread({ ...r, id: P.id });
-  P.title.textContent = draft ? 'New side thread' : r.name;
-  const word = draft ? 'New' : x.state === 'ask' ? 'Needs you' : x.state === 'work' ? 'Working' : r.shikigami ? 'Shikigami' : 'Idle';
-  const parts = [r.model && humanModel(r.model), r.effort && humanEffort(r.effort), word].filter(Boolean);
-  P.sub.replaceChildren(el('span', x.state, parts.join(', ')));
-  syncRing(draft ? null : x.context, () => !draft && P && threadDetails(P.row, threadChanged), draft);
-  P.hand.textContent = `Send to ${brand()}`;
-  P.hand.setAttribute('aria-label', `Send summary to ${brand()}`);
-  P.hand.hidden = draft || !!r.shikigami || !P.renderer.target.querySelector('.msg.assistant');
-  const news = hooks.seimeiNewsCount?.() || 0;
-  P.badge.hidden = !news;
-  P.badge.textContent = news > 99 ? '99+' : String(news);
-  P.banner.hidden = !r.archived && !r.shikigami;
-  if (r.shikigami) {
-    const open = el('button', 'sl', 'Open');
-    open.type = 'button';
-    open.addEventListener('click', () => openPage('worker', r.shikigami));
-    P.banner.replaceChildren(svg(ICON.check, 20), el('span', null, 'Became a shikigami'), open);
-  } else if (r.archived) {
-    const un = el('button', 'sl', 'Unarchive');
-    un.type = 'button';
-    un.addEventListener('click', () => setArchived(x, false));
-    P.banner.replaceChildren(svg(ARCH, 20), el('span', null, 'Archived. A message brings it back.'), un);
-  }
-  syncPageQuote();
-  composerState();
-}
-
-// The thread's row changed on the server (a sheet's action, the stream): the page takes it.
-function threadChanged(row) {
-  if (P?.kind !== 'thread' || !row || row.id !== P.id) return;
-  P.row = { ...P.row, ...row };
-  if (!ACTIVE.has(P.row.state)) clearPageLive();
-  head();
-}
-
-// The stream's threads listing: the open page takes its row.
-export function threadRows(list) {
-  if (P?.kind !== 'thread' || !P.id) return;
-  const t = list.find((x) => x.id === P.id);
-  if (t) threadChanged(t);
-}
-
 // Take over: the shikigami goes on as the user's own session (their tap is the OK).
 // Hand off: the session becomes a shikigami once the user approves the card in the chat, as when seimei adopts one.
 async function handoff() {
   if (!P) return;
-  if (P.kind === 'thread') return sendSheet(P.row);
   const { kind, id, row } = P;
   const isWorker = kind === 'worker';
   const ok = await ask({
@@ -683,6 +691,13 @@ export async function postJSON(path, body) {
   return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true } : { ok: false, error: j?.error || (r ? `Request failed (HTTP ${r.status}).` : "Can't reach server.") };
 }
 
+export async function patchJSON(path, body) {
+  const r = await fetch(path, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
+  if (r?.status === 401) toLogin();
+  const j = await r?.json().catch(() => null);
+  return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true } : { ok: false, error: j?.error || (r ? `Request failed (HTTP ${r.status}).` : "Can't reach server.") };
+}
+
 export async function deleteJSON(path) {
   const r = await fetch(path, { method: 'DELETE' }).catch(() => null);
   if (r?.status === 401) toLogin();
@@ -699,7 +714,6 @@ function note(text, cls = 'error') {
 
 // Why the composer cannot type into this session, if it cannot.
 function blocked() {
-  if (P.kind === 'thread') return P.row.shikigami ? 'Now a shikigami' : null;
   if (P.kind === 'worker') return null;
   const s = P.row;
   if (s.reach && (!['seimei', 'job'].includes(s.via) || P.ask)) return P.ask ? 'Answer on the server' : s.reach;
@@ -714,8 +728,7 @@ function composerState() {
   P.input.disabled = !!why;
   P.attach.disabled = !!why;
   const nm = (P.row.name || '').length > 22 ? `${P.row.name.slice(0, 21).trim()}…` : P.row.name;
-  P.input.placeholder = P.kind === 'thread' && !P.id ? 'Ask on the side'
-    : why ? (P.kind === 'thread' ? why : 'Can\'t reply from here right now') : P.ask ? 'Your answer' : `Message ${nm}`;
+  P.input.placeholder = why ? 'Can\'t reply from here right now' : P.ask ? 'Your answer' : `Message ${nm}`;
   if (P.kind === 'session') {
     if (why) note(why, 'info');
     else if (P.note.classList.contains('info')) note(null);
@@ -732,30 +745,7 @@ async function addFiles(list) {
   if (!p) return;
   for (const f of list) {
     if (P !== p) return;
-    const pics = p.files.filter((a) => a.kind === 'image').length;
-    const uploads = p.files.length - pics;
-    if (p.kind === 'thread') {
-      const gif = isGifFile(f);
-      if (gif) {
-        try {
-          if (isAnimatedGif(new Uint8Array(await f.arrayBuffer())) && f.size <= MAX_MODEL_BYTES && pics < 6) {
-            p.files.push({ kind: 'image', name: f.name || 'image.gif', data: await toBase64(f), url: URL.createObjectURL(f) });
-            tray();
-            continue;
-          }
-        } catch {}
-      }
-      if ((PICTURE.test(f.type) || gif) && pics < 6) {
-        try {
-          const img = await prepareImage(f);
-          if (P !== p) { URL.revokeObjectURL(img.url); return; }
-          p.files.push({ ...img, name: f.name || 'photo.jpg' });
-          tray();
-          continue;
-        } catch {}
-      }
-    }
-    if (uploads >= 10) break;
+    if (p.files.length >= 10) break;
     if (f.size > MAX_FILE) {
       note(`${f.name} is larger than 50 MB.`);
       continue;
@@ -816,7 +806,6 @@ const sessionStoppable = (r) => r.status === 'busy' && (r.stoppable ?? (!r.reach
 
 function canStop() {
   if (!P) return false;
-  if (P.kind === 'thread') return ACTIVE.has(P.row.state);
   if (P.kind === 'worker') return ACTIVE.has(P.row.state) && P.row.state !== 'asking';
   return P.kind === 'session' && sessionStoppable(P.row);
 }
@@ -854,8 +843,7 @@ async function stopPage() {
       sendState();
     }
   }, 3000);
-  const path = p.kind === 'thread' ? `api/threads/${p.id}/stop`
-    : p.kind === 'worker' ? `api/workers/${encodeURIComponent(p.id)}/stop`
+  const path = p.kind === 'worker' ? `api/workers/${encodeURIComponent(p.id)}/stop`
     : `api/sessions/${p.id}/stop`;
   const r = await postJSON(path, {});
   if (P !== p) return;
@@ -868,12 +856,11 @@ async function stopPage() {
   }
 }
 
-async function sendPagePayload(p, { text, files, replyTo, sent, cid }) {
+async function sendPagePayload(p, { text, files, sent, cid }) {
   await Promise.all(files.map((a) => a.upload).filter(Boolean));
   const ids = files.filter((a) => a.kind !== 'image' && a.id).map((a) => a.id);
-  const imgs = files.filter((a) => a.kind === 'image' && a.data).map((a) => ({ data: a.data }));
   const answering = p.kind === 'session' && p.ask?.answerable;
-  if (!text && !ids.length && !imgs.length) {
+  if (!text && !ids.length) {
     files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
     if (sent) unpend(sent);
     if (P === p) {
@@ -883,14 +870,7 @@ async function sendPagePayload(p, { text, files, replyTo, sent, cid }) {
     return;
   }
   let r;
-  if (p.kind === 'thread' && !p.id) {
-    r = await postJSON('api/threads', { text, files: ids, ...(imgs.length ? { images: imgs } : {}), quote: p.row.quote?.id });
-  } else if (p.kind === 'thread') {
-    r = await postJSON(`api/threads/${p.id}/send`, {
-      text, files: ids, ...(imgs.length ? { images: imgs } : {}), cid,
-      ...(replyTo ? { reply: replyTo.id } : {}),
-    });
-  } else if (p.kind === 'worker') {
+  if (p.kind === 'worker') {
     r = await postJSON(`api/workers/${encodeURIComponent(p.id)}/send`, { text, files: ids });
   } else if (answering) {
     r = await postJSON(`api/sessions/${p.id}/answer`, { tool_id: p.ask.tool_id, text, files: ids });
@@ -898,8 +878,8 @@ async function sendPagePayload(p, { text, files, replyTo, sent, cid }) {
     r = await postJSON(`api/sessions/${p.id}/send`, { text, files: ids });
   }
   if (!r.ok) {
-    if (sent && P === p && (p.kind === 'thread' || p.kind === 'worker')) {
-      markPageFailed(sent, p, { text, files, replyTo, cid }, r.error);
+    if (sent && P === p && p.kind === 'worker') {
+      markPageFailed(sent, p, { text, files, cid }, r.error);
       return;
     }
     if (sent) unpend(sent);
@@ -907,7 +887,7 @@ async function sendPagePayload(p, { text, files, replyTo, sent, cid }) {
       if (!P.input.value) P.input.value = text;
       const kept = [];
       for (const a of files) {
-        if (a.id || a.data) kept.push(a);
+        if (a.id) kept.push(a);
         else if (a.url) URL.revokeObjectURL(a.url);
       }
       P.files.unshift(...kept);
@@ -923,14 +903,7 @@ async function sendPagePayload(p, { text, files, replyTo, sent, cid }) {
   sentDictated(text);
   if (P !== p) return;
   note(r.held ? r.note || 'Waiting for confirmation in session.' : null, 'held');
-  if (r.thread && !P.id) {
-    try { localStorage.removeItem(pageDraftKey('thread', null)); } catch {}
-    P.id = r.thread.id;
-    P.row = { ...P.row, ...r.thread };
-    hooks.threads?.();
-    const h = await getJSON(`api/threads/${P.id}`);
-    if (h && P === p) add(h.events, !!h.reset);
-  } else if (P.kind === 'worker' || P.kind === 'thread') {
+  if (P.kind === 'worker') {
     if (!S.online) refreshPage();
     else if (sent) setTimeout(() => { if (P === p && P.pending.includes(sent) && !sent.classList.contains('failed')) refreshPage(); }, 800);
   }
@@ -957,12 +930,8 @@ function markPageFailed(node, p, payload, errText) {
     unpend(node);
     if (P !== p) return;
     P.input.value = payload.text;
-    const kept = payload.files.filter((a) => a.id || a.data);
+    const kept = payload.files.filter((a) => a.id);
     P.files.unshift(...kept);
-    if (payload.replyTo) {
-      P.replyTo = payload.replyTo;
-      syncPageQuote();
-    }
     tray();
     autosize();
     sendState();
@@ -981,14 +950,10 @@ function markPageFailed(node, p, payload, errText) {
 
 async function submit(e) {
   e.preventDefault();
-  closePageSlash();
   const text = P.input.value.trim();
   const files = P.files.splice(0);
-  const replyTo = P.replyTo;
   if (!text && !files.length) return;
   P.input.value = '';
-  P.replyTo = null;
-  syncPageQuote();
   savePageDraft(true);
   autosize();
   tray();
@@ -996,7 +961,7 @@ async function submit(e) {
   const cid = Math.random().toString(36).slice(2, 10);
   const sent = !answering ? pend(text || files.map((a) => a.name).join(', '), cid) : null;
   stick(true);
-  await sendPagePayload(P, { text, files, replyTo, sent, cid });
+  await sendPagePayload(P, { text, files, sent, cid });
 }
 
 // A sent message shows dimmed at the end until the transcript has it.
@@ -1079,7 +1044,7 @@ function restorePageDraft() {
 
 function syncPageOlder() {
   if (!P?.older) return;
-  P.older.hidden = !((P.kind === 'worker' || P.kind === 'thread') && P.id && P.firstId > 1);
+  P.older.hidden = !(P.kind === 'worker' && P.id && P.firstId > 1);
 }
 
 function syncPageJump() {
@@ -1101,12 +1066,12 @@ function syncPageJump() {
 }
 
 async function loadPageEarlier() {
-  if (!P || P.loadingOlder || !(P.firstId > 1) || (P.kind !== 'worker' && P.kind !== 'thread') || !P.id) return;
+  if (!P || P.loadingOlder || !(P.firstId > 1) || P.kind !== 'worker' || !P.id) return;
   const p = P;
   p.loadingOlder = true;
   p.older.disabled = true;
   try {
-    const r = await getJSON(`api/${p.kind}s/${encodeURIComponent(p.id)}?before=${p.firstId}`);
+    const r = await getJSON(`api/workers/${encodeURIComponent(p.id)}?before=${p.firstId}`);
     if (P !== p) return;
     const earlier = (r?.events || []).filter((ev) => ev.id == null || !p.byId.has(String(ev.id)));
     if (!earlier.length) {
@@ -1148,47 +1113,10 @@ function pageMessageText(msg) {
   return clone.textContent.trim();
 }
 
-function syncPageQuote() {
-  if (!P?.quote) return;
-  const draftQuote = P.kind === 'thread' && !P.id && P.row.quote;
-  const active = P.replyTo || (draftQuote ? P.row.quote : null);
-  P.quote.hidden = !active;
-  if (!active) return;
-  const text = (active.text || '').replace(/\s+/g, ' ').trim();
-  const items = [svg('M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11', 16), el('span', null, text)];
-  if (P.replyTo) {
-    const x = el('button', 'sl');
-    x.type = 'button';
-    x.setAttribute('aria-label', 'Cancel reply');
-    x.append(svg('M6 6l12 12M18 6 6 18', 16));
-    x.addEventListener('click', () => {
-      if (!P) return;
-      P.replyTo = null;
-      syncPageQuote();
-    });
-    items.push(x);
-  }
-  P.quote.replaceChildren(...items);
-}
-
 function openPageMsgMenu(msg) {
   const text = pageMessageText(msg);
   if (!text) return;
   const flat = text.replace(/\s+/g, ' ').trim();
-  const opts = [];
-  if (P?.kind === 'thread' && P.id && msg.dataset.id && !P.row.shikigami) {
-    const replyBtn = el('button', 'mopt sl');
-    replyBtn.type = 'button';
-    replyBtn.append(svg('M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11', 22), el('span', null, 'Reply'));
-    replyBtn.addEventListener('click', () => {
-      closeSheet();
-      if (!P) return;
-      P.replyTo = { id: Number(msg.dataset.id), text: flat };
-      syncPageQuote();
-      P.input.focus();
-    });
-    opts.push(replyBtn);
-  }
   const copyBtn = el('button', 'mopt sl');
   copyBtn.type = 'button';
   copyBtn.append(svg(COPY, 22), el('span', null, 'Copy'));
@@ -1196,85 +1124,8 @@ function openPageMsgMenu(msg) {
     closeSheet();
     navigator.clipboard?.writeText(text).then(() => snack('Copied'), () => null);
   });
-  opts.push(copyBtn);
-  sheet.body.replaceChildren(el('div', 'mwho', flat.length > 90 ? `${flat.slice(0, 90)}\u2026` : flat), ...opts);
+  sheet.body.replaceChildren(el('div', 'mwho', flat.length > 90 ? `${flat.slice(0, 90)}\u2026` : flat), copyBtn);
   showSheet('rowmenu');
-}
-
-// ---------- slash menu on #spage (side threads) ----------
-
-function closePageSlash() {
-  if (!P?.slashMenu) return;
-  P.slashMenu.hidden = true;
-  P.slashMenu.replaceChildren();
-  P.slashItems = [];
-  P.slashActive = 0;
-}
-
-function renderPageSlash() {
-  if (!P?.slashMenu) return;
-  if (!P.slashItems.length) return closePageSlash();
-  P.slashMenu.replaceChildren();
-  P.slashItems.forEach((cmd, idx) => {
-    const item = el('button', `slash-item sl${idx === P.slashActive ? ' on' : ''}`);
-    item.type = 'button';
-    item.setAttribute('role', 'option');
-    item.setAttribute('aria-selected', idx === P.slashActive ? 'true' : 'false');
-    const h = el('span', 'slash-head');
-    h.append(el('span', 'slash-name', `/${cmd.name}`));
-    if (cmd.args) h.append(el('span', 'slash-args', cmd.args));
-    item.append(h);
-    if (cmd.summary) item.append(el('span', 'slash-summary', cmd.summary));
-    item.addEventListener('mousedown', (e) => e.preventDefault());
-    item.addEventListener('mouseenter', () => {
-      if (!P || P.slashActive === idx) return;
-      P.slashActive = idx;
-      for (let i = 0; i < P.slashMenu.children.length; i++) {
-        P.slashMenu.children[i].classList.toggle('on', i === P.slashActive);
-        P.slashMenu.children[i].setAttribute('aria-selected', i === P.slashActive ? 'true' : 'false');
-      }
-    });
-    item.addEventListener('click', () => pickPageSlash(cmd, true));
-    P.slashMenu.append(item);
-  });
-  P.slashMenu.hidden = false;
-  P.slashMenu.children[P.slashActive]?.scrollIntoView?.({ block: 'nearest' });
-}
-
-function updatePageSlash() {
-  if (!P?.slashMenu || P.kind !== 'thread' || !P.id) return closePageSlash();
-  const cmds = getCommands();
-  if (!cmds.length) return closePageSlash();
-  const val = P.input.value;
-  if (P.slashDismissed != null && val !== P.slashDismissed) P.slashDismissed = null;
-  if (P.slashDismissed != null || !/^\/[^\s]*$/.test(val)) return closePageSlash();
-  const prefix = val.slice(1).toLowerCase();
-  const prevName = P.slashItems[P.slashActive]?.name;
-  P.slashItems = cmds.filter((c) => c.name.toLowerCase().startsWith(prefix));
-  if (!P.slashItems.length) return closePageSlash();
-  const kept = prevName ? P.slashItems.findIndex((c) => c.name === prevName) : -1;
-  P.slashActive = kept >= 0 ? kept : 0;
-  renderPageSlash();
-}
-
-function pickPageSlash(cmd, runIfNoArgs) {
-  if (!P) return;
-  closePageSlash();
-  P.slashDismissed = null;
-  if (!cmd.args && runIfNoArgs) {
-    P.input.value = `/${cmd.name}`;
-    autosize();
-    sendState();
-    savePageDraft();
-    P.form.requestSubmit();
-    return;
-  }
-  P.input.value = `/${cmd.name}${cmd.args ? ' ' : ''}`;
-  autosize();
-  sendState();
-  savePageDraft();
-  P.input.focus();
-  P.input.setSelectionRange?.(P.input.value.length, P.input.value.length);
 }
 
 // ---------- live token streaming on #spage ----------
@@ -1287,7 +1138,7 @@ function clearPageLive() {
 }
 
 export function sheetDelta(ev) {
-  if (!P || (P.kind !== 'thread' && P.kind !== 'worker') || P.id !== ev.worker || !ev.text) return;
+  if (!P || P.kind !== 'worker' || P.id !== ev.worker || !ev.text) return;
   if (!P.live.node) {
     P.empty?.remove();
     P.live.node = el('div', 'msg assistant live');
@@ -1434,7 +1285,6 @@ function add(events, reset = false) {
   }
   syncPageOlder();
   if (fresh.length || updated || reset) {
-    if (P.kind === 'thread' && fresh.length) seenSoon();
     if (P.live?.node) P.thread.append(P.live.node);
     P.thread.append(...P.pending);
     const p = P;
@@ -1544,12 +1394,11 @@ export function sessionEvent(ev) {
 }
 
 export function sheetEvent(ev) {
-  if ((P?.kind !== 'worker' && P?.kind !== 'thread') || P.id !== ev.worker) return;
+  if (P?.kind !== 'worker' || P.id !== ev.worker) return;
   const id = ev.ev?.id;
   const prev = P.last;
   const gap = typeof id === 'number' && prev > 0 && id > prev + 1 && P.gapAt !== id;
   add([ev.ev]);
-  if (P.kind === 'thread') head();
   stick();
   if (gap) {
     P.gapAt = id;
@@ -1557,32 +1406,25 @@ export function sheetEvent(ev) {
   }
 }
 
-// What the user saw of an open thread, told to the server a moment later (its unread count and push go by it).
-let seenTimer = 0;
-function seenSoon() {
-  clearTimeout(seenTimer);
-  seenTimer = setTimeout(() => {
-    if (P?.kind === 'thread' && P.id && !document.hidden && !sp.hidden) threadSeen(P.id, P.last);
-  }, 800);
-}
-document.addEventListener('visibilitychange', () => { if (!document.hidden && P?.kind === 'thread') seenSoon(); });
-
 const fmtTok = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`);
 const fmtUsd = (n) => `$${n >= 100 ? Math.round(n).toLocaleString('en-US') : n.toFixed(2)}`;
 
 export function workerMetrics(m) {
   const t = m.tokens;
-  const by = [m.followups_by.seimei && `${m.followups_by.seimei} from ${brand()}`, m.followups_by.user && `${m.followups_by.user} from you`].filter(Boolean);
-  const times = m.followups === 1 ? 'Once' : `${m.followups} times`;
-  const rounds = [m.followups ? `${times} (${by.join(', ')})` : 'Never', m.asks && `${m.asks} ${m.asks === 1 ? 'question' : 'questions'}`]
-    .filter(Boolean).join(', ');
-  return [
+  const rows = [
     ['Cost', `${fmtUsd(m.usd)}${m.adopted ? ', with its time as your session' : ''}`],
     ['Tokens', `${fmtTok(t.input)} in, ${fmtTok(t.cache_read)} read, ${fmtTok(t.cache_write)} write, ${fmtTok(t.output)} out`],
-    ['Time', `${duration(m.wall)}, busy ${duration(m.busy)}`],
-    ['Reopened', rounds],
-    ...(m.tunes?.length ? [['Changes', m.tunes.map((x) => `${x.what} at ${clock(x.t)}`).join(', ')]] : []),
+    ['Time', m.busy > 0 ? `${duration(m.wall)}, busy ${duration(m.busy)}` : duration(m.wall)],
   ];
+  if (m.followups_by) {
+    const by = [m.followups_by.seimei && `${m.followups_by.seimei} from ${brand()}`, m.followups_by.user && `${m.followups_by.user} from you`].filter(Boolean);
+    const times = m.followups === 1 ? 'Once' : `${m.followups} times`;
+    const rounds = [m.followups ? `${times} (${by.join(', ')})` : 'Never', m.asks && `${m.asks} ${m.asks === 1 ? 'question' : 'questions'}`]
+      .filter(Boolean).join(', ');
+    rows.push(['Reopened', rounds]);
+  }
+  if (m.tunes?.length) rows.push(['Changes', m.tunes.map((x) => `${x.what} at ${clock(x.t)}`).join(', ')]);
+  return rows;
 }
 
 function details() {
@@ -1829,10 +1671,6 @@ function build(kind, id, row) {
   back.setAttribute('aria-label', 'Back');
   back.append(svg('M15 5l-7 7 7 7', 22));
   back.addEventListener('click', () => history.back());
-  // News in seimei's chat while away from it, as a numeric count badge.
-  const badge = el('i', 'nbadge');
-  badge.hidden = true;
-  back.append(badge);
   const titles = el('div', 'titles');
   const title = el('h1');
   const sub = el('div', 'sub');
@@ -1902,46 +1740,7 @@ function build(kind, id, row) {
   file.type = 'file';
   file.multiple = true;
   file.hidden = true;
-  let micInst = null;
-  if (kind === 'thread') {
-    const micLive = el('div', 'live');
-    micLive.hidden = true;
-    const micDrop = el('button', 'attach sl');
-    micDrop.type = 'button';
-    micDrop.hidden = true;
-    micDrop.setAttribute('aria-label', 'Discard recording');
-    micDrop.append(svg('M6 6l12 12M18 6 6 18', 20));
-    const micLevel = el('div', 'level');
-    micLevel.setAttribute('aria-hidden', 'true');
-    micLevel.hidden = true;
-    const micTime = el('span', 'time');
-    micTime.hidden = true;
-    const micBtn = el('button', 'mic sl');
-    micBtn.type = 'button';
-    micBtn.hidden = true;
-    micBtn.setAttribute('aria-label', 'Dictate');
-    const micSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    micSvg.setAttribute('width', '22');
-    micSvg.setAttribute('height', '22');
-    micSvg.setAttribute('viewBox', '0 0 24 24');
-    micSvg.setAttribute('fill', 'none');
-    micSvg.setAttribute('stroke', 'currentColor');
-    micSvg.setAttribute('stroke-width', '1.8');
-    micSvg.setAttribute('stroke-linecap', 'round');
-    micSvg.setAttribute('stroke-linejoin', 'round');
-    micSvg.setAttribute('aria-hidden', 'true');
-    micSvg.innerHTML = '<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"/>';
-    const spin = el('span', 'loader small bare');
-    spin.append(document.createElement('i'));
-    micBtn.append(micSvg, el('span', 'square'), spin);
-    field.append(attach, micLive, micDrop, input, micLevel, micTime, micBtn);
-    micInst = createMic({
-      input, field, attach, mic: micBtn, drop: micDrop, level: micLevel, time: micTime, live: micLive,
-      chat: () => P?.id || 'thread', screen: 'thread', onVoiceNote: (f) => addFiles([f]),
-    });
-  } else {
-    field.append(attach, input);
-  }
+  field.append(attach, input);
   const send = el('button', 'fab sl');
   send.type = 'submit';
   send.setAttribute('aria-label', 'Send');
@@ -1953,14 +1752,7 @@ function build(kind, id, row) {
   stop.hidden = true;
   form.append(field, file, send, stop);
   const foot = el('div', 'sfoot');
-  const slashMenu = el('div', 'slash-menu');
-  slashMenu.setAttribute('role', 'listbox');
-  slashMenu.setAttribute('aria-label', 'Slash commands');
-  slashMenu.hidden = true;
-  // A draft thread about a message of seimei's shows which one; an open thread shows an in-thread reply quote.
-  const quote = el('div', 'squote');
-  quote.hidden = true;
-  foot.append(slashMenu, noteEl, quote, trayEl, form);
+  foot.append(noteEl, trayEl, form);
   const banner = el('div', 'archbar');
   banner.hidden = true;
   const diffbar = el('details', 'diffbar');
@@ -1969,14 +1761,13 @@ function build(kind, id, row) {
 
   if (P) {
     clearPageLive();
-    P.mic?.destroy();
     cancelScrollToBottom(P.main);
     savePageDraft(true);
     clearStopping(P);
     P.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   }
   P?.grow?.disconnect();
-  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, diffbar, diffKey: '', badge, quote, main, thread, older, jump: jumpBtn, foot, form, slashMenu, slashItems: [], slashActive: 0, slashDismissed: null, mic: micInst, replyTo: null, live: { node: null, text: '', frozenAt: 0, frozenNodes: 0, raf: 0 }, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
+  P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, diffbar, diffKey: '', main, thread, older, jump: jumpBtn, foot, form, live: { node: null, text: '', frozenAt: 0, frozenNodes: 0, raf: 0 }, empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
     files: [], next: null, ask: null, askKey: undefined, pinned: true, jumping: false, missed: 0, renderer: new Renderer(thread), byId: new Map(), raw: [], last: 0, firstId: 0, loadedEarlier: false, loadingOlder: false, pending: [],
     stopping: false, stopTimer: 0, draftTimer: 0 };
 
@@ -2043,51 +1834,11 @@ function build(kind, id, row) {
   P.grow.observe(thread);
   attach.addEventListener('click', () => file.click());
   file.addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
-  input.addEventListener('input', () => { autosize(); sendState(); savePageDraft(); updatePageSlash(); });
-  input.addEventListener('blur', () => closePageSlash());
+  input.addEventListener('input', () => { autosize(); sendState(); savePageDraft(); });
   input.addEventListener('paste', (e) => {
     if (pasteFiles(e.clipboardData?.files)) e.preventDefault();
   });
   input.addEventListener('keydown', (e) => {
-    if (P?.slashMenu && !P.slashMenu.hidden && P.slashItems.length && !e.isComposing) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        P.slashActive = (P.slashActive + 1) % P.slashItems.length;
-        renderPageSlash();
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        P.slashActive = (P.slashActive - 1 + P.slashItems.length) % P.slashItems.length;
-        renderPageSlash();
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        P.slashDismissed = input.value;
-        closePageSlash();
-        return;
-      }
-      if (e.key === 'Tab') {
-        e.preventDefault();
-        pickPageSlash(P.slashItems[P.slashActive], false);
-        return;
-      }
-      if (e.key === 'Enter' && !e.shiftKey) {
-        const active = P.slashItems[P.slashActive];
-        const exact = input.value.toLowerCase() === `/${active.name.toLowerCase()}`;
-        if (!exact || active.args.startsWith('<')) {
-          e.preventDefault();
-          pickPageSlash(active, true);
-          return;
-        }
-        closePageSlash();
-        e.preventDefault();
-        form.requestSubmit();
-        return;
-      }
-    }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && finePointer) {
       e.preventDefault();
       form.requestSubmit();
@@ -2110,7 +1861,6 @@ export async function openPage(kind, id) {
   const copy = keep.read(`${kind}-${id}`);
   const kept = kind === 'session' && copy?.shape !== SHAPE ? null : copy;
   const listedNow = () => (kind === 'worker' ? S.workers.find((x) => x.id === id)
-    : kind === 'thread' ? S.threads.find((x) => x.id === id)
     : S.sessions.find((x) => String(x.pid) === String(id)));
   const live = listedNow();
   if (kept?.events) {
@@ -2120,8 +1870,8 @@ export async function openPage(kind, id) {
     shown(reopen);
   }
   const p = P;
-  const path = kind === 'worker' || kind === 'thread'
-    ? `api/${kind}s/${encodeURIComponent(id)}${kept ? `?after=${kept.last || 0}` : ''}`
+  const path = kind === 'worker'
+    ? `api/workers/${encodeURIComponent(id)}${kept ? `?after=${kept.last || 0}` : ''}`
     : `api/sessions/${id}${kept?.next != null ? `?from=${kept.next}` : ''}`;
   let gone = false;
   let r = await getJSON(path, () => { gone = true; });
@@ -2143,7 +1893,7 @@ export async function openPage(kind, id) {
   }
   // Drawn anew when there was no copy; an existing page resets in place so any draft stays intact.
   const freshLive = listedNow();
-  const rec = r.worker || r.thread;
+  const rec = r.worker;
   if (!kept) build(kind, id, kind !== 'session' ? { ...freshLive, ...rec } : { ...freshLive, ...r.session, reach: r.reach, via: r.via });
   else P.row = kind !== 'session' ? { ...P.row, ...freshLive, ...rec } : { ...P.row, ...freshLive, ...r.session, reach: r.reach, via: r.via };
   if (kind !== 'session') add(r.events, !!r.reset);
@@ -2188,7 +1938,7 @@ function shown(reopen) {
   sp.hidden = false;
   document.body.classList.add('spage-open');
   syncAgentsTimer();
-  const pageHash = P?.id ? (P.kind === 'thread' ? `#thread=${encodeURIComponent(P.id)}` : `#${P.kind}/${encodeURIComponent(P.id)}`) : '';
+  const pageHash = P?.id ? `#${P.kind}/${encodeURIComponent(P.id)}` : '';
   if (!reopen && !history.state?.spage) history.pushState({ spage: true }, '', pageHash || location.href);
   else if (pageHash && location.hash !== pageHash) history.replaceState(history.state, '', pageHash);
   hooks.chrome();
@@ -2207,11 +1957,9 @@ export async function refreshPage(after = null) {
   if (!P) return;
   const p = P;
   if (!p.id) return;
-  const r = await getJSON(`api/${p.kind}s/${encodeURIComponent(p.id)}?after=${after ?? p.last}`);
+  const r = await getJSON(`api/workers/${encodeURIComponent(p.id)}?after=${after ?? p.last}`);
   if (!r || P !== p) return;
-  p.row = p.kind === 'thread'
-    ? { ...p.row, ...r.thread }
-    : { ...p.row, ...S.workers.find((x) => x.id === p.id), ...r.worker };
+  p.row = { ...p.row, ...S.workers.find((x) => x.id === p.id), ...r.worker };
   add(r.events, !!r.reset);
   head();
   stick();
@@ -2219,21 +1967,12 @@ export async function refreshPage(after = null) {
 
 export const openWorker = (id) => openPage('worker', id);
 export const openSession = (pid) => openPage('session', pid);
-// A search hit on a side thread or shikigami (search.js): its page opens at the message, when the page holds it.
+// A search hit on a shikigami (search.js): its page opens at the message, when the page holds it.
 export async function openAt(kind, id, event) {
   await openPage(kind, id);
   requestAnimationFrame(() => {
     if (P?.kind === kind && P.id === id) flash(P.thread, event);
   });
-}
-export const openThread = (id) => openPage('thread', id);
-
-// A new side thread, from the top bar or about a message of seimei's (quote: its event id and text): a page with no thread yet.
-export function openDraft(quote = null) {
-  openGen++;
-  build('thread', null, { name: '', model: '', state: 'new', quote });
-  shown(false);
-  requestAnimationFrame(() => P?.input.focus());
 }
 function pasteFiles(files) {
   const fs = [...(files || [])];
@@ -2257,11 +1996,9 @@ export function closePage(swift = false) {
   pollRun++;
   reading = 0;
   again = false;
-  clearTimeout(seenTimer);
   closeSheet(true);
   if (P) {
     clearPageLive();
-    P.mic?.destroy();
     cancelScrollToBottom(P.main);
     savePageDraft(true);
     clearStopping(P);

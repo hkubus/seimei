@@ -1,7 +1,7 @@
 // Dictation in the composer (docs/asr.md): tap the mic, talk, tap the square; the text lands at the cursor.
 // seimei transcribes it with the open chat's words; nothing is sent on its own.
 // When /api/asr/ws is available, audio streams live and words appear as you talk; otherwise phrases.js falls back to POST /api/asr.
-import { $, post, snack, say, toLogin } from './util.js';
+import { $, S, post, snack, say, toLogin } from './util.js';
 import { Phrases } from './phrases.js';
 import { Down, FRAME, toPcm16 } from './pcm.js';
 
@@ -37,7 +37,7 @@ async function toWav(samples, rate) {
   return v.buffer;
 }
 
-// Binds dictation to one composer's controls (main chat or a side thread's page).
+// Binds dictation to one composer's controls.
 export function createMic({ input, field, attach, mic, drop, level, time, live, chat = 'seimei', screen = 'chat', onVoiceNote = null }) {
   let rec = null, busy = false, starting = false, destroyed = false, fadeTimer = 0;
 
@@ -549,7 +549,7 @@ if (mainInput) {
     level: $('mic-level'),
     time: $('mic-time'),
     live: $('mic-live'),
-    chat: 'seimei',
+    chat: () => S.activeThread || 'seimei',
     screen: 'chat',
   });
 }

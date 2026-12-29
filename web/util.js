@@ -60,6 +60,7 @@ export const S = {
   session: { connected: false, busy: false },
   status: { s: 'connecting', text: 'connecting' },
   tab: 'chat',
+  activeThread: null,
   unread: 0,
   threads: [],
   workers: [],
@@ -555,7 +556,7 @@ export const ICON = {
   search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5',
 };
 
-// Searchable archive sub-view shared by Agents, Tasks, and Side threads.
+// Searchable archive sub-view shared by Agents, Tasks, and Threads.
 export function createArchiveView({ stateKey, backLabel, searchLabel = 'Search the archive', container, scrollEl, items, match, renderBody, onOpen, onChange }) {
   let open = false;
   let query = '';
