@@ -3342,6 +3342,7 @@ export function resetChatView({ threadId = null, events = [], state = null, from
   autosize();
   loadHistory({ events, state: S.session, fromCache });
   render();
+  hooks.renderChatSwarms?.();
 }
 
 export function loadHistory(r) {

@@ -32,6 +32,7 @@ function memberRoll(members) {
 
 const byId = (id) => S.swarms.find((s) => s.id === id) || null;
 const titleOf = (id) => byId(id)?.title || null;
+const matchesActiveThread = (s) => (s?.owner_thread || null) === (S.activeThread || null);
 
 // ---------- state ----------
 
@@ -59,11 +60,25 @@ export function setSwarms(ev) {
 }
 
 // A persisted swarm event (created, post, paused, stopped, done, closed): make sure its chat card
-// exists. The list snapshot that follows carries the whole row and updates the card in place.
+// exists in the owning conversation. The list snapshot that follows updates the card in place.
 export function swarmEvent(ev) {
   if (ev.event === 'closed') return;
-  if (!chatCards.has(ev.swarm) && !byId(ev.swarm)) {
-    const card = swarmCard({ id: ev.swarm, title: ev.title || 'Swarm', status: 'running', members: [], hop_count: 0, max_hops: 0, cost_usd: 0, tokens: 0 }, { chat: true });
+  const known = byId(ev.swarm);
+  if (known && !matchesActiveThread(known)) return;
+  if (!known && !matchesActiveThread(ev)) return;
+  if (!chatCards.has(ev.swarm) && !known) {
+    const card = swarmCard({
+      id: ev.swarm,
+      title: ev.title || 'Swarm',
+      status: 'running',
+      members: [],
+      hop_count: 0,
+      max_hops: 0,
+      cost_usd: 0,
+      tokens: 0,
+      owner_thread: ev.owner_thread || null,
+      owner_thread_name: ev.owner_thread_name || null,
+    }, { chat: true });
     chatCards.set(ev.swarm, card);
     $('thread').append(card);
   }
@@ -86,6 +101,7 @@ function swarmCard(s, { chat = false } = {}) {
   const badge = el('span', `swarm-badge ${s.status}`, s.status);
   top.append(tile, titles, badge);
   const meta = el('div', 'swarm-meta');
+  if (!chat && s.owner_thread_name) meta.append(el('span', 'swarm-owner', s.owner_thread_name));
   const roll = memberRoll(s.members || []);
   if (roll) meta.append(el('span', 'swarm-roll', roll));
   if (s.max_hops) meta.append(el('span', 'swarm-hops', `hops ${s.hop_count || 0}/${s.max_hops}`));
@@ -117,21 +133,30 @@ export function swarmCards() {
 
 // ---------- chat summary cards ----------
 
-// One card per swarm in the chat, updated in place from every snapshot: no per-member spam.
+// One card per swarm owned by the active conversation, updated in place from every snapshot.
 function renderChatCards() {
   const thread = $('thread');
   if (!thread) return;
+  for (const [id, card] of chatCards) {
+    const row = byId(id);
+    if (!row || !matchesActiveThread(row) || !card.isConnected) {
+      card.remove();
+      chatCards.delete(id);
+    }
+  }
   for (const s of S.swarms) {
+    if (!matchesActiveThread(s)) continue;
     const sign = cardSign(s);
     const cur = chatCards.get(s.id);
-    if (cur?.dataset.sign === sign) continue;
+    if (cur?.isConnected && cur.dataset.sign === sign) continue;
     const fresh = swarmCard(s, { chat: true });
     fresh.dataset.sign = sign;
-    if (cur) cur.replaceWith(fresh);
+    if (cur?.isConnected) cur.replaceWith(fresh);
     else thread.append(fresh);
     chatCards.set(s.id, fresh);
   }
 }
+hooks.renderChatSwarms = renderChatCards;
 
 // A "[swarm: title]" pill for a card or row that comes from a swarm member; a tap opens the swarm.
 // Returns null when the event carries no swarm, so call sites can append it unconditionally.
