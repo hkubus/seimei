@@ -41,6 +41,7 @@ pub mod t3_code;
 pub mod tasks;
 pub mod terminal;
 pub mod theme;
+pub mod threads;
 pub mod tools;
 pub mod transcripts;
 pub mod uploads;

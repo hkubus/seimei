@@ -98,6 +98,7 @@ async fn acp_own_tools() {
             max_peer_turns: None,
             swarm: None,
             swarm_member: None,
+            owner_thread: None,
         })
         .await
         .unwrap();
@@ -267,6 +268,7 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
         max_peer_turns,
         swarm: None,
         swarm_member: None,
+        owner_thread: None,
     };
 
     // Unlinked worker does not see message_peer in tools/list over stdio MCP.

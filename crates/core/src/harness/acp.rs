@@ -10,7 +10,10 @@ use serde_json::{Map, Value, json};
 
 use super::{Callbacks, Ev, Fut, Harness, Role, Spec, TurnEnd};
 use crate::util::sh_quote;
-use crate::workers::{THREAD_TOOLS, first_line};
+use crate::workers::first_line;
+
+/// Read-only lookup tool set used by the concurrent quick-answer lane.
+pub const QUICK_TOOLS: [&str; 5] = ["WebSearch", "WebFetch", "Read", "Grep", "Glob"];
 
 pub struct Session {
     client: acp::Client,
@@ -50,9 +53,8 @@ impl Session {
     pub async fn connect(spec: Spec) -> Result<Session, String> {
         let a = spec.agent.clone().expect("an ACP agent");
         let is_dispatcher = matches!(spec.role, Role::Dispatcher { .. });
-        let is_thread = matches!(spec.role, Role::Thread);
         let own_name = match spec.role {
-            Role::Dispatcher { .. } | Role::Thread => Some("seimei"),
+            Role::Dispatcher { .. } => Some("seimei"),
             Role::Worker => Some("shikigami"),
         };
         let mut http = Map::new();
@@ -89,7 +91,7 @@ impl Session {
             model: model.clone(),
             effort: spec.effort.clone(),
             // Codex takes the system prompt as developer instructions, on resumed threads too.
-            instructions: (a.protocol == "codex" && (is_dispatcher || is_thread)).then(|| spec.prompt.clone()),
+            instructions: (a.protocol == "codex" && is_dispatcher).then(|| spec.prompt.clone()),
         };
         let mut own = spec.allowed_tools.clone();
         if let Some(name) = own_name {
@@ -676,10 +678,10 @@ fn path_denied(input: &Value, cwd: &Path, denied: &[String]) -> bool {
     false
 }
 
-/// Side-thread permission check for ACP agents: look-up tools only, denied paths blocked, never a card.
+/// Quick-lane permission check for ACP agents: look-up tools only, denied paths blocked, never a card.
 pub fn acp_thread_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String]) -> Mode {
-    if !THREAD_TOOLS.contains(&tool) {
-        return Mode::Deny("side threads are read-only".into());
+    if !QUICK_TOOLS.contains(&tool) {
+        return Mode::Deny("quick replies are read-only".into());
     }
     if path_denied(input, cwd, denied) {
         return Mode::Deny("that path is denied".into());

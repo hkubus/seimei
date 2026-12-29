@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use axum::response::Response;
 use seimei_core::tasks::{self, NewTask};
+use seimei_core::threads::{CreateThread, ProjectThread, UpdateThread};
 use seimei_core::util::{as_text, chars, now};
-use seimei_core::workers::{EFFORTS, MODELS, NewThread, Worker, first_line};
+use seimei_core::workers::first_line;
 use serde_json::{Value, json};
 
 use crate::{App, ok};
@@ -25,7 +26,7 @@ pub const COMMANDS: &[Spec] = &[
     Spec { name: "stop", args: "[worker]", summary: "Stop the active turn, or a named shikigami" },
     Spec { name: "model", args: "[name]", summary: "Show or switch the dispatcher model or effort" },
     Spec { name: "task", args: "<title>", summary: "Add an open task to the Tasks board" },
-    Spec { name: "thread", args: "<topic>", summary: "Start a side thread" },
+    Spec { name: "thread", args: "<name>", summary: "Create a project thread" },
     Spec { name: "usage", args: "", summary: "Show today's usage, quota, and cache hit rate" },
     Spec { name: "workers", args: "", summary: "List active and recent shikigami" },
     Spec { name: "watches", args: "", summary: "List active watch rules" },
@@ -74,12 +75,14 @@ pub async fn run(app: &Arc<App>, name: &'static str, arg: &str) -> String {
     }
 }
 
-/// Runs a parsed slash command inside a side thread, scoping `/compact`, `/stop`, and `/model` to it.
-pub async fn run_thread(app: &Arc<App>, w: &Arc<Worker>, name: &'static str, arg: &str) -> String {
+/// Runs a parsed slash command inside a project thread, scoping `/new`, `/compact`, `/stop`, `/model`, and `/task` to it.
+pub async fn run_thread(app: &Arc<App>, t: &Arc<ProjectThread>, name: &'static str, arg: &str) -> String {
     match name {
-        "new" => "Side threads keep their own session. Start a new one with `/thread <topic>` or archive this thread."
-            .into(),
-        "compact" => match w.compact().await {
+        "new" => match t.dispatcher.rollover().await {
+            Ok(msg) => msg,
+            Err(why) => format!("Could not start a fresh session: {why}."),
+        },
+        "compact" => match t.dispatcher.compact().await {
             Ok(msg) => msg,
             Err(why) => format!("Could not compact: {why}."),
         },
@@ -87,31 +90,29 @@ pub async fn run_thread(app: &Arc<App>, w: &Arc<Worker>, name: &'static str, arg
             if !arg.trim().is_empty() {
                 return cmd_stop(app, arg).await;
             }
-            if matches!(w.state().as_str(), "starting" | "running" | "asking") {
-                w.stop().await;
-                "Stopping the active turn.".into()
-            } else {
-                "Thread is already idle.".into()
-            }
+            let was_busy = t.dispatcher.busy();
+            let queued = t.dispatcher.queued_count.load(std::sync::atomic::Ordering::Relaxed);
+            t.dispatcher.interrupt();
+            if was_busy || queued > 0 { "Stopping the active turn.".into() } else { "Thread is already idle.".into() }
         }
-        "model" => cmd_thread_model(app, w, arg).await,
+        "model" => cmd_thread_model(app, t, arg).await,
+        "task" => cmd_task_in(app, arg, &t.project()),
+        "thread" => "Create project threads from Main or the sidebar `+` button (hierarchy depth <= 2).".into(),
         _ => run(app, name, arg).await,
     }
 }
 
-async fn cmd_thread_model(app: &Arc<App>, w: &Arc<Worker>, arg: &str) -> String {
-    let rec = w.rec();
-    let harness_key = rec.harness.as_deref().unwrap_or(seimei_core::workers::harness::KIND);
-    let (models, efforts): (Vec<String>, &'static [&'static str]) =
-        match rec.harness.as_deref().and_then(|h| app.pool.agent(h)) {
-            Some(a) => (a.models.clone(), &[]),
-            None => (MODELS.iter().map(|s| (*s).to_string()).collect(), &EFFORTS),
-        };
-    let current_effort = rec.effort_next.as_deref().or(rec.effort.as_deref()).unwrap_or("default");
+async fn cmd_thread_model(app: &Arc<App>, t: &Arc<ProjectThread>, arg: &str) -> String {
+    let (current_model, current_effort) = t.dispatcher.current_model();
+    let models = t.dispatcher.available_models();
+    let efforts = t.dispatcher.available_efforts();
+    let harness = t.dispatcher.config().harness;
+
     let arg = arg.trim();
     if arg.is_empty() {
+        let effort_shown = current_effort.as_deref().unwrap_or("default");
         let mut lines =
-            vec![format!("Thread model: `{}` | effort: `{current_effort}` (harness: `{harness_key}`)", rec.model)];
+            vec![format!("Thread model: `{current_model}` | effort: `{effort_shown}` (harness: `{harness}`)")];
         if !models.is_empty() {
             let list: Vec<String> = models.iter().map(|m| format!("`{m}`")).collect();
             lines.push(format!("Models: {}", list.join(", ")));
@@ -158,9 +159,16 @@ async fn cmd_thread_model(app: &Arc<App>, w: &Arc<Worker>, arg: &str) -> String 
         }
         return format!("Unknown model or effort `{raw}`.\n{}", model_usage(&models, efforts));
     }
-    match w.tune(chosen_effort.as_deref(), chosen_model.as_deref(), None, "the user").await {
-        Ok(changed) if changed.is_empty() => "Already set to that model and effort.".into(),
-        Ok(changed) => format!("Updated thread: {}.", changed.join(", ")),
+    let patch = UpdateThread {
+        model: chosen_model.clone(),
+        effort: chosen_effort.clone().map(Some),
+        ..UpdateThread::default()
+    };
+    match app.threads.update(&t.id, patch).await {
+        Ok(updated) => {
+            let (m, e) = updated.dispatcher.current_model();
+            format!("Updated thread: model `{m}`, effort `{}`.", e.as_deref().unwrap_or("default"))
+        }
         Err(why) => format!("Could not switch model: {why}."),
     }
 }
@@ -286,32 +294,39 @@ fn model_usage(models: &[String], efforts: &[&str]) -> String {
 }
 
 fn cmd_task(app: &Arc<App>, arg: &str) -> String {
+    cmd_task_in(app, arg, "general")
+}
+
+fn cmd_task_in(app: &Arc<App>, arg: &str, project: &str) -> String {
     let title = arg.trim();
     if title.is_empty() {
         return "Usage: `/task <title>` - add an open task to the Tasks board.".into();
     }
+    let proj = if project.trim().is_empty() { "general" } else { project.trim() };
     let mut board = app.board.lock().unwrap();
-    match board.add(NewTask::new(title, "general", tasks::YOU)) {
+    match board.add(NewTask::new(title, proj, tasks::YOU)) {
         Ok(t) => format!("Added task **{}**: {} (project: `{}`)", t.id, t.title, t.project),
         Err(e) => format!("Could not add task: {e}"),
     }
 }
 
 async fn cmd_thread(app: &Arc<App>, arg: &str) -> String {
-    let topic = arg.trim();
-    if topic.is_empty() {
-        return "Usage: `/thread <topic>` - start a side thread.".into();
+    let name = arg.trim();
+    if name.is_empty() {
+        return "Usage: `/thread <name>` - create a project thread.".into();
     }
-    let req = NewThread {
-        text: topic.to_string(),
-        shown: Some(topic.to_string()),
-        ..NewThread::default()
-    };
-    match app.pool.start_thread(req).await {
-        Ok(w) => {
-            format!("Started side thread **{}** (`{}`)\nOpen in Side threads or `#thread={}`.", w.name(), w.id, w.id)
+    let req = CreateThread { name: name.to_string(), ..CreateThread::default() };
+    match app.threads.create(req) {
+        Ok(t) => {
+            format!(
+                "Created project thread **{}** (`{}`, project `{}`)\nOpen from the sidebar or `#thread={}`.",
+                t.name(),
+                t.id,
+                t.project(),
+                t.id
+            )
         }
-        Err(e) => format!("Could not start side thread: {e}"),
+        Err(e) => format!("Could not create project thread: {e}"),
     }
 }
 

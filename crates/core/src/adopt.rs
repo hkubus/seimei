@@ -128,12 +128,14 @@ pub struct Wish {
     pub close_window: bool,
     pub project: String,
     pub task_id: String,
+    pub owner_thread: Option<String>,
 }
 
 impl Wish {
     fn json(&self) -> Value {
         json!({"name": self.name, "model": self.model, "effort": self.effort, "context": self.context,
-            "close_window": self.close_window, "project": self.project, "task_id": self.task_id})
+            "close_window": self.close_window, "project": self.project, "task_id": self.task_id,
+            "owner_thread": self.owner_thread})
     }
 
     fn of(v: &Value) -> Wish {
@@ -145,6 +147,7 @@ impl Wish {
             close_window: v["close_window"] == true,
             project: as_text(&v["project"]),
             task_id: as_text(&v["task_id"]),
+            owner_thread: v["owner_thread"].as_str().filter(|s| !s.is_empty()).map(String::from),
         }
     }
 }
@@ -302,7 +305,12 @@ impl Adopter {
             "target": format!("adopt your session \"{name}\" as a shikigami{}", if pending { " now" } else { "" }),
             "detail": format!("{moment}: {ends} and the conversation goes on in the background as a shikigami{under}. \
                 {held_text}{window}")});
-        let outcome = self.approvals.hold(card, "seimei", None).await;
+        let who = wish
+            .owner_thread
+            .as_deref()
+            .and_then(|id| self.pool.thread_name(id))
+            .unwrap_or_else(|| "seimei".into());
+        let outcome = self.approvals.hold(card, &who, wish.owner_thread.as_deref()).await;
         if outcome != "approved" {
             let still = if pending { " (it still waits for its idle)." } else { "." };
             return Ok(format!("The user {outcome} it; nothing changed{still}"));
@@ -337,7 +345,8 @@ impl Adopter {
     async fn at_idle(self: Arc<Self>, n: u64, s: Value, wish: Wish, end: f64) {
         let (name, pid) = (as_text(&s["name"]), s["pid"].as_i64().unwrap_or(0));
         let (mut shell, mut told): (Option<f64>, bool) = (None, false);
-        let notify = |line: &str, urgent: bool| self.pool.notify(line, urgent, None);
+        let owner = wish.owner_thread.clone();
+        let notify = |line: &str, urgent: bool| self.pool.notify_for(owner.as_deref(), line, urgent, None);
         let mut finished = false;
         while now() < end {
             tokio::time::sleep(Duration::from_secs(4)).await;
@@ -406,14 +415,17 @@ impl Adopter {
             );
             let what = json!({"action": "command", "target": format!("hand {name} over to your terminal"),
                 "detail": detail});
-            let outcome = self.approvals.hold(what, "seimei", None).await;
+            let owner = w.rec().owner_thread.clone();
+            let who = owner.as_deref().and_then(|id| self.pool.thread_name(id)).unwrap_or_else(|| "seimei".into());
+            let outcome = self.approvals.hold(what, &who, owner.as_deref()).await;
             if outcome != "approved" {
                 return Ok(format!("The user {outcome} it; {name} stays a shikigami."));
             }
         }
         let win = w.release().await?;
+        let owner = w.rec().owner_thread.clone();
         self.pool
-            .events
+            .events_for(owner.as_deref())
             .add(json!({"type": "system", "text": format!("You took over {name}.")}));
         let place =
             if win.is_some() { " in a terminal window on the server" } else { " in the window it was already open in" };
@@ -557,6 +569,7 @@ async fn adoption(s: &Value, wish: &Wish, on: Option<&(String, Agent)>) -> Resul
         origin: name,
         project: Some(wish.project.clone()).filter(|p| !p.is_empty()),
         link: Some(wish.task_id.clone()).filter(|t| !t.is_empty()),
+        owner_thread: wish.owner_thread.clone(),
     })
 }
 

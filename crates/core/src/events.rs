@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, mpsc};
@@ -30,6 +30,8 @@ const REV_CHUNK: u64 = 64 * 1024;
 /// Binary search stops once the byte window is at or below this size.
 const SEEK_WINDOW: u64 = 16 * 1024;
 
+type OnAdd = Box<dyn Fn(&Event) + Send + Sync>;
+
 /// The append-only event log (events.jsonl): everything the pages show, with rising ids.
 /// They start at 1, or where a cleared log took over the old one's last id, so clients that resume from that id miss nothing.
 /// Only the recent tail stays parsed in memory; older scrollback and replays read from the file.
@@ -39,6 +41,7 @@ pub struct EventLog {
     path: PathBuf,
     clients: Arc<AtomicUsize>,
     sub_wake: Notify,
+    on_add: OnceLock<OnAdd>,
 }
 
 /// An external UI client's event stream handle; decrements the live client count when dropped.
@@ -385,7 +388,13 @@ impl EventLog {
             path: path.into(),
             clients: Arc::new(AtomicUsize::new(0)),
             sub_wake: Notify::new(),
+            on_add: OnceLock::new(),
         })
+    }
+
+    /// Registers a hook called in rising id order whenever an event is persisted to this log.
+    pub fn set_on_add(&self, f: impl Fn(&Event) + Send + Sync + 'static) {
+        let _ = self.on_add.set(Box::new(f));
     }
 
     /// Adjust the in-memory cache cap, evicting older entries when lowered.
@@ -474,6 +483,9 @@ impl EventLog {
         }
         // Hold inner across fanout (strict inner -> subs lock order) so concurrent adds deliver rising ids.
         self.fanout(&ev);
+        if let Some(f) = self.on_add.get() {
+            f(&ev);
+        }
         ev
     }
 

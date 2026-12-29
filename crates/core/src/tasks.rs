@@ -1067,6 +1067,103 @@ impl Board {
         Some(format!("[seimei] Board drift: {}{more}.", out[..out.len().min(6)].join("; ")))
     }
 
+    /// Scoped recall block of open board items for one project (or all projects when `project` is None).
+    pub fn recall_for(&self, project: Option<&str>) -> String {
+        let items: Vec<&Task> = self
+            .data
+            .tasks
+            .iter()
+            .filter(|t| t.state != "done")
+            .filter(|t| project.is_none_or(|p| t.project.eq_ignore_ascii_case(p)))
+            .collect();
+        if items.is_empty() {
+            return String::new();
+        }
+        let mut lines = vec!["## Open board items".to_string()];
+        for t in items.iter().take(40) {
+            let note = t.note.as_deref().map(|n| format!(" [{n}]")).unwrap_or_default();
+            lines.push(format!("- {} ({}, {}, {}): {}{note}", t.id, t.project, t.owner, t.state, t.title));
+        }
+        if items.len() > 40 {
+            lines.push(format!("(+{} more)", items.len() - 40));
+        }
+        lines.join("\n")
+    }
+
+    /// Scoped drift check for a project thread: inspects only that thread's workers and project tasks.
+    pub fn drift_for(
+        &mut self,
+        pool: &crate::workers::Pool,
+        project: Option<&str>,
+        owner_thread: Option<&str>,
+    ) -> Option<String> {
+        let at = now();
+        let workers: Vec<(String, String, String)> = pool
+            .all()
+            .into_iter()
+            .filter(|w| {
+                let r = w.rec();
+                !r.ephemeral && r.swarm.is_none() && r.owner_thread.as_deref() == owner_thread
+            })
+            .map(|w| (w.id.clone(), w.name(), w.state()))
+            .collect();
+        let worker_map: std::collections::HashMap<&str, (&str, &str)> =
+            workers.iter().map(|(id, name, st)| (id.as_str(), (name.as_str(), st.as_str()))).collect();
+        let active_workers: std::collections::HashSet<&str> = self
+            .data
+            .tasks
+            .iter()
+            .filter(|t| matches!(t.state.as_str(), "running" | "asks" | "open"))
+            .filter_map(|t| t.worker.as_deref())
+            .collect();
+        let mut out = vec![];
+        for (wid, name, state) in &workers {
+            if LIVE.contains(&state.as_str()) && state != "laptop" && !active_workers.contains(wid.as_str()) {
+                let due = match self.worker_drift.get(wid) {
+                    Some((prev, last)) => prev != state || at - *last >= DRIFT_REMIND,
+                    None => true,
+                };
+                if due {
+                    let does = if state == "asking" { "asks" } else { "works" };
+                    out.push(format!("shikigami {name} ({wid}) {does} with no open task"));
+                    self.worker_drift.insert(wid.clone(), (state.clone(), at));
+                }
+            }
+        }
+        let mut reminded = false;
+        for t in &mut self.data.tasks {
+            if let Some(p) = project
+                && !t.project.eq_ignore_ascii_case(p)
+            {
+                continue;
+            }
+            if let Some(w) = t.worker.as_deref().filter(|_| t.state == "running" || t.state == "asks")
+                && let Some(&(name, state)) = worker_map.get(w)
+                && !LIVE.contains(&state)
+            {
+                out.push(format!("{} linked to {name} ({state})", t.id));
+            }
+            let since = t.since.unwrap_or(t.updated);
+            if t.source.is_none() && t.state == "review" && at - since > REVIEW_STALE {
+                let due = t.drift_reminded.is_none_or(|r| at - r >= DRIFT_REMIND);
+                if due {
+                    let note = t.note.as_deref().map(|n| format!(" [{n}]")).unwrap_or_default();
+                    out.push(format!("{} has waited for review {:.0} h{note}", t.id, (at - since) / 3600.0));
+                    t.drift_reminded = Some(at);
+                    reminded = true;
+                }
+            }
+        }
+        if reminded {
+            self.save();
+        }
+        if out.is_empty() {
+            return None;
+        }
+        let more = if out.len() > 6 { format!(" (+{} more)", out.len() - 6) } else { String::new() };
+        Some(format!("[seimei] Board drift: {}{more}.", out[..out.len().min(6)].join("; ")))
+    }
+
     /// Paused items nobody touched for PAUSED_STALE (paused ones, and the live ones of a paused project), as one line for seimei to ask the user whether they are dead; each once, and not after the user kept it (both mark it asked).
     /// None when there are none.
     pub fn stale_note(&mut self, at: f64) -> Option<String> {

@@ -20,7 +20,6 @@ pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum Role {
     Dispatcher { name: String, checklist: PathBuf, compact_window: i64 },
     Worker,
-    Thread,
 }
 
 /// How a turn ended.

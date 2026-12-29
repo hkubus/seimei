@@ -21,6 +21,8 @@ enum Part {
     Rotated,
     /// A folder of JSON Lines logs, each as a Log.
     Logs,
+    /// Per-thread `notes.md` files inside `threads/<id>/notes.md`.
+    ThreadNotes,
     /// JSON, whole.
     Json,
     /// Text, whole.
@@ -30,16 +32,19 @@ enum Part {
 }
 
 /// Everything an export holds, in order; seimei's secrets, the MCP configs and the rest of the state folder stay out.
-const PARTS: [(&str, Part); 14] = [
+const PARTS: [(&str, Part); 17] = [
     ("events.jsonl", Part::Log),
     ("threads.json", Part::Json),
     ("threads", Part::Logs),
+    ("threads", Part::ThreadNotes),
     ("workers.json", Part::Json),
     ("workers", Part::Logs),
     ("tasks.json", Part::Json),
     ("tasks-archive.json", Part::Json),
     ("watches.json", Part::Json),
     ("notes.md", Part::Text),
+    ("rules.md", Part::Text),
+    ("state.md", Part::Text),
     ("style.md", Part::Text),
     ("audit-", Part::Rotated),
     ("audit.jsonl", Part::Log),
@@ -91,6 +96,26 @@ pub fn write(state: &Path, deny: &[String], secrets: &[String], out: &mut impl W
                 for (file, path) in x.files(&path) {
                     if file.ends_with(".jsonl") {
                         x.log(out, &path, &format!("{name}/{file}"))?;
+                    }
+                }
+            }
+            Part::ThreadNotes => {
+                if let Ok(entries) = std::fs::read_dir(&path) {
+                    let mut dirs: Vec<(String, PathBuf)> = entries
+                        .flatten()
+                        .filter_map(|e| {
+                            let p = e.path();
+                            let meta = std::fs::symlink_metadata(&p).ok()?;
+                            (meta.is_dir() && !meta.file_type().is_symlink())
+                                .then(|| (e.file_name().to_string_lossy().into_owned(), p))
+                        })
+                        .collect();
+                    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (sub, sub_path) in dirs {
+                        let notes = sub_path.join("notes.md");
+                        if let Some(text) = x.read(&notes).and_then(|b| String::from_utf8(b).ok()) {
+                            line(out, &json!({"file": format!("{name}/{sub}/notes.md"), "text": x.hidden(&text)}))?;
+                        }
                     }
                 }
             }

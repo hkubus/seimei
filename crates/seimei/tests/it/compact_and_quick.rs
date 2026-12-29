@@ -259,7 +259,7 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
     );
     send_api(
         port,
-        json!({"text": r#"!quickcall threads {"action":"start","text":"check the docs"}"#, "mode": "parallel"}),
+        json!({"text": r#"!quickcall threads {"action":"create","name":"docs","text":"check the docs"}"#, "mode": "parallel"}),
     )
     .await;
     send_api(port, json!({"text": r#"!quickcall archive {"worker":"w1"}"#, "mode": "parallel"})).await;
@@ -271,7 +271,7 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
                 && evs.iter().any(|e| {
                     e["type"] == "assistant"
                         && e["quick"] == json!(true)
-                        && e["text"].as_str().unwrap_or("").contains("Started the side thread")
+                        && e["text"].as_str().unwrap_or("").contains("Created project thread")
                 })
                 && evs.iter().any(|e| {
                     e["type"] == "assistant"
@@ -283,7 +283,7 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
         "{:?}",
         after(&srv, from)
     );
-    assert!(!srv.pool.threads().is_empty(), "alongside threads start should create a side thread");
+    assert!(!srv.threads.list().is_empty(), "alongside threads create should create a project thread");
     let _ = turn(&srv, "sync after quick action").await;
     assert!(
         heard(&log).iter().any(|m| m.contains("Actions taken alongside:")
@@ -756,7 +756,7 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     );
     send_api(
         port,
-        json!({"text": r#"!call seimei threads {"action":"start","text":"check acp thread"}"#, "mode": "parallel"}),
+        json!({"text": r#"!call seimei threads {"action":"create","name":"acp-docs","text":"check acp thread"}"#, "mode": "parallel"}),
     )
     .await;
     send_api(port, json!({"text": r#"!call seimei archive {"worker":"w1"}"#, "mode": "parallel"})).await;
@@ -776,9 +776,9 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
         evs.iter().any(|e| {
             e["type"] == "assistant"
                 && e["quick"] == json!(true)
-                && e["text"].as_str().unwrap_or("").contains("Started the side thread")
+                && e["text"].as_str().unwrap_or("").contains("Created project thread")
         }),
-        "ACP quick call should start a side thread via scoped seimei MCP: {evs:?}"
+        "ACP quick call should create a project thread via scoped seimei MCP: {evs:?}"
     );
     assert!(
         evs.iter().any(|e| {
@@ -788,7 +788,7 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
         }),
         "ACP quick scoped seimei MCP must reject disallowed tools: {evs:?}"
     );
-    assert!(!srv.pool.threads().is_empty(), "ACP quick call should create a side thread");
+    assert!(!srv.threads.list().is_empty(), "ACP quick call should create a project thread");
 
     // ACP quick-lane handoff: streams "handoff: ..." suppressed and queues onto main dispatcher cleanly.
     let from = srv.events.last_id();

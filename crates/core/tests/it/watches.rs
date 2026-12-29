@@ -69,6 +69,7 @@ fn watch_cases() {
                 shikigami: vec![],
                 sessions: vec![],
                 bundle: false,
+                owner_thread: None,
             };
             match w.add(rule) {
                 Ok(r) => {

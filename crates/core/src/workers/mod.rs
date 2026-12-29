@@ -40,12 +40,10 @@ use crate::usage::Usage;
 use crate::util::{as_text, chars, far, hex, now, random_bytes, read_state, save_json, sh_quote, uuid4};
 
 pub mod claude; // lint: allow scoped-name
-mod thread;
 pub mod worktree;
 pub use crate::harness::acp::{Mode, acp_mode, acp_thread_mode, shaped};
 pub use claude as harness; // lint: allow scoped-name
 use harness::transcript;
-pub use thread::{NewThread, Quote, THREAD_AUTO, THREAD_TOOLS, Thread, split_title, thread_name};
 pub use worktree::Worktree;
 
 const PROMPT: &str = "\
@@ -313,11 +311,6 @@ enum Cmd {
     EvictIdleWait {
         done: oneshot::Sender<()>,
     },
-    /// A side thread's turn that only answers the caller: nothing of it shows in its log.
-    Quiet {
-        text: String,
-        done: oneshot::Sender<Result<String, String>>,
-    },
 }
 
 /// A shikigami's record in workers.json; Pool::info makes its row for the lists.
@@ -400,9 +393,9 @@ pub struct Record {
     pub adopted: Option<String>,
     /// The git worktree summon made for it; cwd is in it.
     pub worktree: Option<Worktree>,
-    /// A side thread's own fields; None for a shikigami.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thread: Option<Thread>,
+    /// Owning project thread id; None for shikigami summoned from Main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_thread: Option<String>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -504,11 +497,6 @@ impl Worker {
         self.rec.lock().unwrap().state.clone()
     }
 
-    /// A side thread, not a shikigami.
-    pub fn is_thread(&self) -> bool {
-        self.rec.lock().unwrap().thread.is_some()
-    }
-
     fn edit<R>(&self, f: impl FnOnce(&mut Record) -> R) -> R {
         f(&mut self.rec.lock().unwrap())
     }
@@ -553,19 +541,13 @@ impl Worker {
         }
     }
 
-    /// Its permission mode: what summon or the user set, else the configured one (dispatcher's for threads).
+    /// Its permission mode: what summon or the user set, else the configured one.
     pub fn mode(&self) -> String {
         let m = self.rec.lock().unwrap().mode.clone();
         if let Some(m) = m.filter(|m| !m.is_empty()) {
             return m;
         }
-        let pool = self.pool();
-        if self.is_thread()
-            && let Some(m) = pool.thread_mode.get()
-        {
-            return m.clone();
-        }
-        pool.mode.clone()
+        self.pool().mode.clone()
     }
 
     /// A new state, with what else f changes; its board task follows.
@@ -583,20 +565,16 @@ impl Worker {
             }
         });
         let pool = self.pool();
-        if self.is_thread() {
-            pool.changed_threads();
-        } else {
-            pool.changed_workers();
-            pool.board.lock().unwrap().follow_with_note(&self.id, state, auto_note.as_deref());
-            pool.swarm_member_state(self, state);
-        }
+        pool.changed_workers();
+        pool.board.lock().unwrap().follow_with_note(&self.id, state, auto_note.as_deref());
+        pool.swarm_member_state(self, state);
     }
 
     pub(crate) fn add(&self, ev: Value) {
         self.add_event(ev);
     }
 
-    /// Appends an event to this worker or thread log and notifies live subscribers.
+    /// Appends an event to this worker log and notifies live subscribers.
     pub fn add_event(&self, ev: Value) -> crate::events::Event {
         let ev = self.log.add(ev);
         self.pool().events.flash(json!({"type": "w", "worker": self.id, "ev": &*ev}));
@@ -607,7 +585,7 @@ impl Worker {
     fn doing(&self, what: Value) {
         self.edit(|r| r.doing = what);
         let pool = self.pool();
-        pool.events.flash(if self.is_thread() { pool.thread_listing() } else { pool.listing() });
+        pool.events.flash(pool.listing());
     }
 
     /// The user picked a mode on one of its cards (Allow edits for this session, Go ahead on a plan).
@@ -621,10 +599,6 @@ impl Worker {
         let Some(card) = open_card(&mut self.cards.lock().unwrap(), seq, text.clone()) else { return };
         self.edit(|r| r.card = card.clone());
         let pool = self.pool();
-        if self.is_thread() {
-            pool.changed_threads();
-            return;
-        }
         pool.changed();
         let state = if card.is_some() { "asking".to_string() } else { self.state() };
         let card_note = card.as_deref().map(|t| format!("permission card: {t}"));
@@ -640,25 +614,10 @@ impl Worker {
         self.rec.lock().unwrap().tools.iter().filter(|g| enabled.contains(g)).cloned().collect()
     }
 
-    /// Its system prompt: dispatcher-grade for side threads, or shikigami prompt with plugins' notes filled in.
+    /// Its system prompt with plugins' notes filled in.
     pub fn prompt(&self) -> String {
         let r = self.rec();
         let pool = self.pool();
-        if r.thread.is_some() {
-            let notes_path = pool.state.join("notes.md").display().to_string();
-            let ask = if self.agent().is_some() { "mcp__seimei__ask" } else { "AskUserQuestion" };
-            let groups = pool.plugins.names();
-            let grants = if groups.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "- summon's tools option grants a shikigami plugin tool groups ({}); it gets none unless you grant \
-                     them, and they come with the same cards and rules as yours.\n",
-                    groups.join(", ")
-                )
-            };
-            return thread::prompt(&pool.about, &notes_path, ask, &grants, &pool.plugins.prompt(None));
-        }
         let subagents = if r.subagents.is_empty() { &crate::plan::get().quick } else { &r.subagents };
         let (subagents_line, steps_line) = if self.agent().is_some() {
             (
@@ -784,7 +743,6 @@ impl Worker {
     fn spec(self: &Arc<Self>) -> Result<Spec, String> {
         let r = self.rec();
         let pool = self.pool();
-        let thread = self.is_thread();
         let agent = match self.agent() {
             None => None,
             Some(name) => Some(
@@ -792,49 +750,31 @@ impl Worker {
                     .ok_or_else(|| format!("no ACP agent {name} in config [agents]"))?,
             ),
         };
-        let (mcp_servers, mcp_stdio_servers, mcp_config_file, own_server, own_stdio_server, allowed_tools) = if thread {
-            let plugins = &pool.plugins;
-            (
-                plugins.servers(&r.name, Some(&self.id), None),
-                plugins.stdio_servers(&r.name, Some(&self.id), None),
-                Some(plugins.config_file(&self.id)),
-                plugins.own_seimei_server(&r.name, &self.id),
-                plugins.own_seimei_stdio_server(&r.name, &self.id),
-                plugins.allowed(None),
-            )
-        } else {
-            let (plugins, groups) = (&pool.plugins, self.granted());
-            (
-                plugins.servers(&r.name, Some(&self.id), Some(&groups)),
-                plugins.stdio_servers(&r.name, Some(&self.id), Some(&groups)),
-                Some(plugins.config_file(&self.id)),
-                plugins.own_server(&r.name, Some(&self.id)),
-                plugins.own_stdio_server(&r.name, Some(&self.id)),
-                plugins.allowed(Some(&groups)),
-            )
-        };
-        let mut env = match (&agent, thread) {
+        let (plugins, groups) = (&pool.plugins, self.granted());
+        let (mcp_servers, mcp_stdio_servers, mcp_config_file, own_server, own_stdio_server, allowed_tools) = (
+            plugins.servers(&r.name, Some(&self.id), Some(&groups)),
+            plugins.stdio_servers(&r.name, Some(&self.id), Some(&groups)),
+            Some(plugins.config_file(&self.id)),
+            plugins.own_server(&r.name, Some(&self.id)),
+            plugins.own_stdio_server(&r.name, Some(&self.id)),
+            plugins.allowed(Some(&groups)),
+        );
+        let mut env = match &agent {
             // ACP sessions share one process per agent config, so generic ACP env stays session-neutral.
-            (Some(a), _) => pool.plugins.env(if a.protocol == "codex" { &r.name } else { "seimei" }),
-            (None, true) => {
-                let mut e = pool.plugins.env(&r.name);
-                e.extend(harness::worker_env(&crate::plan::get().quick, None));
-                e
-            }
-            (None, false) => self.env(),
+            Some(a) => pool.plugins.env(if a.protocol == "codex" { &r.name } else { "seimei" }),
+            None => self.env(),
         };
-        // Mark shikigami worker subprocesses (never dispatcher or side threads) so native agent hooks can scope to workers.
-        if !thread
-            && (agent.is_none()
-                || agent
-                    .as_ref()
-                    .is_some_and(|a| a.protocol == "codex" || crate::agy::is_binary(Path::new(&a.command))))
+        // Mark shikigami worker subprocesses so native agent hooks can scope to workers.
+        if agent.is_none()
+            || agent
+                .as_ref()
+                .is_some_and(|a| a.protocol == "codex" || crate::agy::is_binary(Path::new(&a.command)))
         {
             env.push(("SEIMEI_WORKER".into(), "1".into()));
         }
         let explicit_model = Some(r.model.clone()).filter(|m| !m.is_empty() && !m.starts_with("acp:"));
         Ok(Spec {
-            role: if thread { Role::Thread } else { Role::Worker },
+            role: Role::Worker,
             label: r.name,
             cwd: PathBuf::from(&r.cwd),
             model: crate::plan::get().model_id(&r.model),
@@ -1245,9 +1185,6 @@ impl Worker {
         if target.id == self.id {
             return Err("cannot message yourself with message_peer.".into());
         }
-        if target.is_thread() {
-            return Err("side threads cannot receive peer messages.".into());
-        }
         let target_rec = target.rec();
         if pool.archive.worker(&target_rec) {
             return Err(format!("{} is archived and cannot receive peer messages.", target_rec.name));
@@ -1311,9 +1248,6 @@ impl Worker {
     /// escalates to the coordinator when the hop budget runs out instead of looping.
     async fn swarm_post(self: &Arc<Self>, a: &Value) -> Value {
         let text = crate::tools::text;
-        if self.is_thread() {
-            return text("side threads cannot post to a swarm.", true);
-        }
         let (swarms, s) = match self.swarm() {
             Ok(got) => got,
             Err(e) => return text(&e, true),
@@ -1384,7 +1318,8 @@ impl Worker {
             } else {
                 format!("{} posted: {}", from, chars(&body, 500))
             };
-            pool.notify(
+            pool.notify_for(
+                swarm.owner_thread.as_deref(),
                 &format!("Swarm \"{}\" ({}): {why}.", swarm.title, swarm.id),
                 true,
                 Some(&format!("swarm:{}", swarm.id)),
@@ -1404,9 +1339,6 @@ impl Worker {
 
     async fn message_peer(self: &Arc<Self>, a: &Value) -> Value {
         let text = crate::tools::text;
-        if self.is_thread() {
-            return text("side threads cannot send peer messages.", true);
-        }
         let target_key = as_text(&a["worker"]).trim().to_string();
         let msg_text = as_text(&a["text"]).trim().to_string();
         if msg_text.is_empty() {
@@ -1442,10 +1374,17 @@ impl Worker {
                     "hit max_peer_turns ({used}/{cap}) messaging {target_name_before} ({target_id_before}) - escalating to seimei"
                 );
                 self.add(json!({"type": "system", "level": "warn", "text": notice}));
-                pool.events.add(json!({"type": "system", "level": "warn", "text": format!("{sender_name} {notice}")}));
+                let owner = self.rec().owner_thread.clone();
+                pool.events_for(owner.as_deref())
+                    .add(json!({"type": "system", "level": "warn", "text": format!("{sender_name} {notice}")}));
                 let wake_line = format!("shikigami {sender_name} ({}) {notice}", self.id);
-                // Always wake the dispatcher on circuit-breaker escalation, even for quiet workers.
-                pool.notify(&wake_line, true, Some(&format!("peer_cap:{}:{}", self.id, target_id_before)));
+                // Always wake the owning dispatcher on circuit-breaker escalation, even for quiet workers.
+                pool.notify_for(
+                    owner.as_deref(),
+                    &wake_line,
+                    true,
+                    Some(&format!("peer_cap:{}:{}", self.id, target_id_before)),
+                );
                 return text(
                     &format!(
                         "Peer turn limit reached ({used}/{cap} with {target_name_before}); escalated to seimei. End your turn now."
@@ -1479,7 +1418,8 @@ impl Worker {
             extra.insert("peer_cap".into(), json!(cap));
             target.send_with(&body, Some(&shown), vec![], extra).await.map(|()| {
                 if asked {
-                    pool.events.add(json!({
+                    let owner = target.rec().owner_thread.clone();
+                    pool.events_for(owner.as_deref()).add(json!({
                         "type": "worker",
                         "event": "settled",
                         "worker": target.id,
@@ -1498,7 +1438,8 @@ impl Worker {
                     "type": "system",
                     "text": format!("Sent peer message to {target_name} ({target_id}), hop {hop}/{cap}{suffix}"),
                 }));
-                pool.events.add(json!({
+                let owner = self.rec().owner_thread.clone();
+                pool.events_for(owner.as_deref()).add(json!({
                     "type": "system",
                     "text": format!(
                         "peer {sender_name} -> {target_name}{suffix} (hop {hop}/{cap}): {}",
@@ -1537,8 +1478,10 @@ impl Worker {
         match name {
             "show_image" | "send_file" => {
                 let pool = self.pool();
+                let owner = self.rec().owner_thread.clone();
+                let target_log = pool.events_for(owner.as_deref());
                 let from = json!({"from": self.name(), "worker": self.id, "lane": "c"});
-                let r = crate::tools::share(&pool.events, &pool.files, &pool.uploads, &pool.denied(), name, a, from);
+                let r = crate::tools::share(&target_log, &pool.files, &pool.uploads, &pool.denied(), name, a, from);
                 if r["isError"] != true {
                     let what = if name == "show_image" { "an image" } else { "a file" };
                     let caption = as_text(&a["caption"]);
@@ -1550,8 +1493,10 @@ impl Worker {
             }
             "show_artifact" => {
                 let pool = self.pool();
+                let owner = self.rec().owner_thread.clone();
+                let target_log = pool.events_for(owner.as_deref());
                 let from = json!({"from": self.name(), "worker": self.id, "lane": "c"});
-                let r = crate::tools::share_artifact(&pool.events, &pool.artifacts, &pool.denied(), a, from);
+                let r = crate::tools::share_artifact(&target_log, &pool.artifacts, &pool.denied(), a, from);
                 if r["isError"] != true {
                     let title = chars(as_text(&a["title"]).trim(), 200);
                     let suffix = if title.is_empty() { String::new() } else { format!(": {title}") };
@@ -1645,8 +1590,6 @@ struct Session {
     timeout_due: Option<Instant>,
     timeout_nudged: bool,
     timed_out: bool,
-    /// A side thread's quiet turn runs: its answer goes here, not to the log.
-    aside: Option<oneshot::Sender<Result<String, String>>>,
     /// Tracks consecutive `manage_task`/`schedule`-only tool rounds to steer reactive waiting once.
     polling: PollingDetector,
     /// True while a turn-boundary cap compaction `/compact` runs on an Antigravity worker.
@@ -1655,10 +1598,6 @@ struct Session {
     just_compacted: bool,
     /// Context size recorded at the last compaction (or post-compact trough) to prevent repeat re-compaction loops.
     last_compact_ctx: Option<i64>,
-    /// Buffered opening delta text while an unnamed side thread's first line may still be `title: ...`.
-    delta_buf: String,
-    /// True once the opening `title:` check passed for the current streaming turn.
-    delta_head_done: bool,
     /// Follow-up sends deferred while `compacting_cap` runs so they execute cleanly after compaction ends.
     deferred_sends: VecDeque<DeferredSend>,
     /// True after a compaction so the next follow-up message re-injects the concise worker closing contract.
@@ -1840,13 +1779,10 @@ impl Session {
             timeout_due,
             timeout_nudged: false,
             timed_out: false,
-            aside: None,
             polling: PollingDetector::default(),
             compacting_cap: false,
             just_compacted: false,
             last_compact_ctx: None,
-            delta_buf: String::new(),
-            delta_head_done: false,
             deferred_sends: VecDeque::new(),
             contract_due: false,
         }
@@ -1882,7 +1818,7 @@ impl Session {
 
     async fn on_timeout(&mut self) {
         self.timeout_due = None;
-        if self.w.is_thread() || !stoppable(&self.w.state()) {
+        if !stoppable(&self.w.state()) {
             return;
         }
         if !self.timeout_nudged {
@@ -1915,8 +1851,6 @@ impl Session {
         self.chunk.clear();
         self.chunk_until = None;
         self.streamed = false;
-        self.delta_buf.clear();
-        self.delta_head_done = false;
         self.shells.clear();
         self.shell_wait = false;
         self.timeout_due = None;
@@ -1944,15 +1878,9 @@ impl Session {
         let stopping = self.stopping;
         let dropped = self.session.as_mut().map_or(0, |h| h.clear_queued());
         self.close().await;
-        if let Some(done) = self.aside.take() {
-            let _ = done.send(Err("its process exited".into()));
-        }
         self.note_dropped(dropped);
         if stopping && stoppable(&self.w.state()) {
             self.stopped();
-        } else if self.w.is_thread() && stoppable(&self.w.state()) {
-            self.w.add(json!({"type": "system", "level": "error", "text": "Its process exited mid-turn"}));
-            self.w.set("idle", |_| {});
         } else if stoppable(&self.w.state()) {
             self.w.set("failed", |r| r.summary = "The session's process exited.".into());
             self.pool.report(&self.w, "failed", "The session's process exited mid-turn (crashed or killed).");
@@ -1988,7 +1916,6 @@ impl Session {
             Cmd::Compact { done } => {
                 let _ = done.send(self.compact_now().await);
             }
-            Cmd::Quiet { text, done } => self.quiet_turn(&text, done).await,
             Cmd::Stop { done } => {
                 self.stop().await;
                 let _ = done.send(());
@@ -2026,11 +1953,6 @@ impl Session {
             self.idle = None;
             self.close().await;
         }
-    }
-
-    /// Sends `text` to the connected harness, reconnecting once if a previously connected child died before the write.
-    pub(super) async fn write_prompt(&mut self, text: &str) -> Result<(), String> {
-        self.write_prompt_with(text, &[]).await
     }
 
     /// Sends `text` and optional inline images to the connected harness, reconnecting once on a stale child.
@@ -2098,7 +2020,7 @@ impl Session {
         for (k, v) in extra {
             ev[k] = v;
         }
-        let body = if std::mem::take(&mut self.contract_due) && !self.w.is_thread() {
+        let body = if std::mem::take(&mut self.contract_due) {
             format!("{COMPACT_CONTRACT}\n\n{text}")
         } else {
             text.to_string()
@@ -2115,8 +2037,6 @@ impl Session {
         self.stopping = false;
         self.stop_due = None;
         self.grace = None;
-        self.delta_buf.clear();
-        self.delta_head_done = false;
         if !was_turn {
             self.last_text.clear();
             self.message.clear();
@@ -2270,21 +2190,8 @@ impl Session {
         if text.trim().is_empty() {
             return;
         }
-        if self.aside.is_some() {
-            if append {
-                self.message.push_str(&text);
-                self.last_text = self.message.clone();
-            } else {
-                self.last_text = text;
-            }
-            return;
-        }
         if !append && !TRIVIAL.contains(&text.trim()) {
             self.turn_goes_on();
-        }
-        let text = self.w.titled(&text);
-        if text.trim().is_empty() {
-            return;
         }
         self.w.add(json!({"type": "assistant", "text": text}));
         if !append && TRIVIAL.contains(&text.trim()) {
@@ -2303,31 +2210,13 @@ impl Session {
     /// Flushes streamed text chunks as one assistant event.
     fn flush_chunk(&mut self) {
         self.chunk_until = None;
-        self.delta_buf.clear();
-        self.delta_head_done = false;
         let text = std::mem::take(&mut self.chunk);
         self.emit_reply(text, true);
     }
 
-    /// Streams a live token delta to subscribed clients, holding back an unnamed thread's opening `title:` line.
+    /// Streams a live token delta to subscribed clients.
     fn flash_delta(&mut self, t: &str) {
-        if t.is_empty() || self.aside.is_some() || self.compacting_cap {
-            return;
-        }
-        let unnamed = !self.delta_head_done && self.w.rec().thread.is_some_and(|th| !th.named);
-        if unnamed {
-            self.delta_buf.push_str(t);
-            let trimmed = self.delta_buf.trim_start();
-            let may_be_title = "title:".starts_with(&trimmed.to_ascii_lowercase())
-                || trimmed.to_ascii_lowercase().starts_with("title:");
-            if self.delta_buf.contains('\n') || (!may_be_title && self.delta_buf.len() >= 6) {
-                self.delta_head_done = true;
-                let body = split_title(&self.delta_buf).1.to_string();
-                self.delta_buf.clear();
-                if !body.is_empty() {
-                    self.pool.events.flash(json!({"type": "w_delta", "worker": self.w.id, "text": body}));
-                }
-            }
+        if t.is_empty() || self.compacting_cap {
             return;
         }
         self.pool.events.flash(json!({"type": "w_delta", "worker": self.w.id, "text": t}));
@@ -2362,9 +2251,7 @@ impl Session {
                 if self.compacting_cap {
                     return;
                 }
-                if self.aside.is_none() {
-                    self.turn_goes_on();
-                }
+                self.turn_goes_on();
                 self.streamed = true;
                 self.chunk.push_str(&t);
                 self.chunk_until = Some(Instant::now() + CHUNK_PAUSE);
@@ -2389,7 +2276,7 @@ impl Session {
                     r.compactions
                 });
                 self.w.add(json!({"type": "system", "text": "Context compacted."}));
-                if n >= 3 && !self.w.is_thread() {
+                if n >= 3 {
                     let note = format!(
                         "has compacted {n} times; context quality degrades past 3 compactions - rotate to a fresh \
                          shikigami with handoff_from=\"{}\" (or message with rotate=true)",
@@ -2404,7 +2291,7 @@ impl Session {
                 }
                 self.flush_chunk();
                 self.message.clear();
-                if self.aside.is_none() && !text.trim().is_empty() {
+                if !text.trim().is_empty() {
                     self.w.add(json!({"type": "update", "text": text.trim()}));
                 }
             }
@@ -2413,7 +2300,7 @@ impl Session {
                 let (who, worker, session) = (&r.name, Some(self.w.id.as_str()), &r.session_id);
                 let call = Call { who, worker, session, agent: agent.as_deref(), id: &id, tool: &name, input: &input };
                 self.pool.audit.call(call);
-                if agent.is_some() || self.aside.is_some() {
+                if agent.is_some() {
                     return;
                 }
                 self.flush_chunk();
@@ -2430,9 +2317,6 @@ impl Session {
                 self.w.doing(json!({"name": shown_name, "summary": summary}));
             }
             Ev::Result { id, text, error } => {
-                if self.aside.is_some() {
-                    return;
-                }
                 if let Some(subject) = self.steps.remove(&id)
                     && !error
                     && let Some(m) = STEP.captures(&text)
@@ -2440,8 +2324,7 @@ impl Session {
                     self.pool.board.lock().unwrap().step(&self.w.id, &m[1], Some(&subject), None);
                 }
                 self.w.add(json!({"type": "tool_result", "tool_id": id, "error": error, "text": text}));
-                if !self.w.is_thread()
-                    && let Some(steer) = self.polling.on_result()
+                if let Some(steer) = self.polling.on_result()
                     && let Some(h) = self.session.as_mut()
                     && h.can_steer()
                     && let Err(e) = h.send(steer, &[])
@@ -2452,11 +2335,9 @@ impl Session {
             Ev::Plan(entries) => {
                 self.flush_chunk();
                 self.message.clear();
-                if !self.w.is_thread() && self.aside.is_none() {
-                    let pairs: Vec<(&str, &str)> =
-                        entries.iter().map(|e| (e.content.as_str(), e.status.as_str())).collect();
-                    self.pool.board.lock().unwrap().set_plan_steps(&self.w.id, &pairs);
-                }
+                let pairs: Vec<(&str, &str)> =
+                    entries.iter().map(|e| (e.content.as_str(), e.status.as_str())).collect();
+                self.pool.board.lock().unwrap().set_plan_steps(&self.w.id, &pairs);
             }
             Ev::TaskStarted { id, shell, description } => {
                 if shell {
@@ -2483,7 +2364,7 @@ impl Session {
                 });
                 self.turn_counted = true;
                 let r = self.w.rec();
-                let label = format!("{} {}", if self.w.is_thread() { "side thread" } else { "shikigami" }, r.name);
+                let label = format!("shikigami {}", r.name);
                 let (u, key) = (self.pool.usage.clone(), self.pool.harness_key(r.harness.as_deref()));
                 let _ =
                     tokio::task::spawn_blocking(move || u.turn(&label, &key, &session, usage.as_ref(), fresh)).await;
@@ -2562,13 +2443,11 @@ impl Session {
             self.w.edit(|r| r.turns += 1);
         }
         let r = self.w.rec();
-        if self.aside.is_none() {
-            let (u, key, sid) = (self.pool.usage.clone(), self.pool.harness_key(r.harness.as_deref()), r.session_id);
-            let notices =
-                tokio::task::spawn_blocking(move || u.check_prompt_cache(&key, &sid)).await.unwrap_or_default();
-            for text in notices {
-                eprintln!("seimei: {}: {text}", self.w.name());
-            }
+        let (u, key, sid) = (self.pool.usage.clone(), self.pool.harness_key(r.harness.as_deref()), r.session_id);
+        let notices =
+            tokio::task::spawn_blocking(move || u.check_prompt_cache(&key, &sid)).await.unwrap_or_default();
+        for text in notices {
+            eprintln!("seimei: {}: {text}", self.w.name());
         }
         self.pool.usage.nudge();
         let agent_cmd = self
@@ -2578,19 +2457,6 @@ impl Session {
             .or_else(|| self.w.agent())
             .unwrap_or_else(|| harness::KIND.into());
         let said = end.result.as_deref().unwrap_or("").trim().to_string();
-        if let Some(done) = self.aside.take() {
-            let raw = if said.is_empty() { &self.last_text } else { &said };
-            let reply = split_title(raw).1.trim().to_string();
-            let res = match end.error {
-                None => Ok(reply),
-                Some(why) => {
-                    Err(crate::util::turn_error(if reply.is_empty() { &why } else { &reply }, Some(&agent_cmd)))
-                }
-            };
-            let _ = done.send(res);
-            self.go_idle();
-            return;
-        }
         if end.continuing {
             self.w.peer_handed_off.store(false, Ordering::SeqCst);
             self.last_text.clear();
@@ -2600,24 +2466,6 @@ impl Session {
         }
         let unsent = self.note_dropped(end.dropped);
         let stopped = std::mem::take(&mut self.stopping) || end.error.as_deref() == Some("cancelled");
-        if self.w.is_thread() {
-            self.record_context(&r.context_cap).await;
-            let raw = if said.is_empty() { &self.last_text } else { &said };
-            let text = split_title(raw).1.trim().to_string();
-            let error = end.error.map(|reason| {
-                crate::harness::acp::stop_reason(&reason)
-                    .filter(|_| end.result.is_none())
-                    .map(String::from)
-                    .unwrap_or_else(|| {
-                        crate::util::turn_error(if text.is_empty() { &reason } else { &text }, Some(&agent_cmd))
-                    })
-            });
-            self.thread_finish(text, error, stopped);
-            if !self.maybe_cap_compact(&r.context_cap, stopped).await {
-                self.go_idle();
-            }
-            return;
-        }
         let trivial = end.result.is_some() && (said == "No response requested." || said.is_empty() && !self.turn_text);
         self.turn_text = false;
         if !trivial && !said.is_empty() {
@@ -2737,10 +2585,6 @@ impl Session {
 
     /// Stopped: its record and its report.
     fn stopped(&self) {
-        if self.w.is_thread() {
-            self.w.set("idle", |_| {});
-            return;
-        }
         let summary = if self.timed_out { "Stopped (time budget reached)." } else { "Stopped." };
         self.w.set("stopped", |r| {
             r.summary = summary.into();
@@ -2790,7 +2634,7 @@ impl Session {
     }
 }
 
-/// What a shikigami or side thread's harness asks of seimei: permission cards, the audit's hooks, its own tools.
+/// What a shikigami's harness asks of seimei: permission cards, the audit's hooks, its own tools.
 struct Side {
     w: Arc<Worker>,
 }
@@ -2803,23 +2647,12 @@ impl Side {
             let pool = w.pool();
             let waiting = |t: Option<String>| w.waiting_card(seq, t);
             let name = w.name();
-            if w.is_thread() && req.tool_name == "AskUserQuestion" {
-                waiting(Some("has a question".into()));
-                let d = crate::permissions::ask_for(&pool.approvals, &name, Some(&w.id), &req.input).await;
-                waiting(None);
-                return d.permission;
-            }
-            let ceiling = if w.is_thread() {
-                pool.thread_mode.get().map(String::as_str).unwrap_or(&pool.mode)
-            } else {
-                pool.mode.as_str()
-            };
             let d = crate::permissions::can_use(
                 &pool.approvals,
                 &name,
                 Some(&w.id),
                 &req,
-                ceiling,
+                &pool.mode,
                 &mode,
                 Some(&waiting),
             )
@@ -2893,12 +2726,6 @@ impl Handler for Side {
     fn mcp(&self, server: String, message: Value) -> BoxFuture<Option<Value>> {
         let w = self.w.clone();
         Box::pin(async move {
-            if w.is_thread() && server == "seimei" {
-                let tools = w.pool().tools.get().and_then(|t| t.upgrade());
-                if let Some(tools) = tools {
-                    return tools.handle_for(message, Some(w)).await;
-                }
-            }
             if server != "shikigami" {
                 let id = message.get("id").cloned().unwrap_or(Value::Null);
                 let error = json!({"code": -32601, "message": format!("Server '{server}' not found")});
@@ -2951,6 +2778,8 @@ pub struct Summon {
     /// The member's roster entry, registered in the swarm before the session starts so its first
     /// tools/list and system prompt already carry the swarm context; None outside the swarm tool's add.
     pub swarm_member: Option<crate::swarm::SwarmMember>,
+    /// Owning project thread id; None when summoned from Main.
+    pub owner_thread: Option<String>,
 }
 
 /// Lines for the dispatcher not sent yet: (key, line, urgent, repeats), oldest first.
@@ -3028,6 +2857,7 @@ pub struct Adoption {
     pub origin: String,
     pub project: Option<String>,
     pub link: Option<String>,
+    pub owner_thread: Option<String>,
 }
 
 /// Start a command on its own, outside seimei (it opens wherever seimei's environment points it).
@@ -3063,13 +2893,11 @@ pub trait Listener: Send + Sync {
     fn rate_limit(&self, info: &Value, harness: &str, from: &str, session: &str);
 }
 
-/// All shikigami, workers.json and the line of events they send the dispatcher.
+/// All shikigami, workers.json and the line of events they send their owning dispatcher.
 pub struct Pool {
     me: Weak<Pool>,
     /// In workers.json's order.
     workers: Mutex<Vec<Arc<Worker>>>,
-    /// The side threads, in threads.json's order.
-    threads: Mutex<Vec<Arc<Worker>>>,
     pub archive: Archive,
     /// The dispatcher's own names for sessions.
     pub aliases: Aliases,
@@ -3090,29 +2918,29 @@ pub struct Pool {
     pub uploads: Arc<Uploads>,
     pub artifacts: Arc<Artifacts>,
     pub dispatcher: OnceLock<Arc<dyn Listener>>,
+    /// Per-project threads manager, set by wiring once both exist.
+    pub threads: OnceLock<Arc<crate::threads::ThreadManager>>,
     /// The watch rules, for a shikigami's after_reboot note; set by the wiring.
     pub watches: OnceLock<Arc<crate::watches::Watches>>,
-    /// The phones, for a side thread's answer; set by the wiring.
+    /// The phones, for push notifications; set by the wiring.
     pub push: OnceLock<Arc<crate::push::Push>>,
     terminal: String,
     /// The enabled plugins: their env, the groups summon grants, and how a session opens in a terminal.
     pub plugins: Arc<Plugins>,
-    /// Shared ACP process pool for the dispatcher, the shikigami and the side threads: one process per folder on a multiplexing agent.
+    /// Shared ACP process pool for Main, project threads, and shikigami: one process per folder on a multiplexing agent.
     pub acp: Arc<acp::Pool>,
     /// The ACP agents a shikigami can run on (config [agents]), set once at startup.
     pub agents: OnceLock<BTreeMap<String, Agent>>,
     /// The default harness for shikigami when summon names none (config [workers] harness), set once at startup.
     pub default_harness: OnceLock<String>,
-    /// The dispatcher's ACP harness, explicit model, permission mode, and cwd, for side threads; set once at startup.
-    pub thread_harness: OnceLock<String>,
-    pub thread_model: OnceLock<String>,
-    pub thread_mode: OnceLock<String>,
-    pub thread_cwd: OnceLock<PathBuf>,
-    /// The dispatcher's own MCP tools, shared with side threads; set once at startup.
+    /// Main's configured harness (used in `/api/history` harness defaults), set once at startup.
+    pub main_harness: OnceLock<String>,
+    /// The dispatcher's own MCP tools, set once at startup.
     pub tools: OnceLock<Weak<crate::tools::Tools>>,
     /// The paths no agent may read or edit (config [approvals] deny_paths), set once at startup.
     pub deny_paths: OnceLock<Vec<String>>,
-    batch: Mutex<Batch>,
+    /// Per-owner event batches: None for Main, Some(thread_id) for a project thread.
+    batches: Mutex<HashMap<Option<String>, Batch>>,
     flushing: AtomicBool,
     hidden: Mutex<HashSet<String>>,
     /// Warm LRU pool of finished Antigravity worker ids kept connected for up to `WARM_IDLE_DISCONNECT`.
@@ -3133,15 +2961,11 @@ impl Pool {
         let path = state.join("workers.json");
         let archive = Archive::new(&state.join("archive.json"));
         let logs = load_records(state, "workers", |r| crate::archive::ENDED.contains(&r.state.as_str()))?;
-        let threads =
-            load_records(state, "threads", |r| crate::archive::ENDED.contains(&r.state.as_str()) || archive.thread(r))?;
         let pool = Arc::new_cyclic(|me: &Weak<Pool>| {
             let workers = logs.into_iter().map(|(rec, log)| Worker::new(rec, log, me.clone())).collect();
-            let threads = threads.into_iter().map(|(rec, log)| Worker::new(rec, log, me.clone())).collect();
             Pool {
                 me: me.clone(),
                 workers: Mutex::new(workers),
-                threads: Mutex::new(threads),
                 archive,
                 aliases: Aliases::new(&state.join("aliases.json")),
                 mode: mode.into(),
@@ -3158,6 +2982,7 @@ impl Pool {
                 uploads: Arc::new(Uploads::new(state)),
                 artifacts: Arc::new(Artifacts::new(state)),
                 dispatcher: OnceLock::new(),
+                threads: OnceLock::new(),
                 watches: OnceLock::new(),
                 push: OnceLock::new(),
                 terminal: parts.terminal,
@@ -3165,13 +2990,10 @@ impl Pool {
                 acp: Arc::new(acp::Pool::new()),
                 agents: OnceLock::new(),
                 default_harness: OnceLock::new(),
-                thread_harness: OnceLock::new(),
-                thread_model: OnceLock::new(),
-                thread_mode: OnceLock::new(),
-                thread_cwd: OnceLock::new(),
+                main_harness: OnceLock::new(),
                 tools: OnceLock::new(),
                 deny_paths: OnceLock::new(),
-                batch: Mutex::new(vec![]),
+                batches: Mutex::default(),
                 flushing: AtomicBool::new(false),
                 hidden: Mutex::new(HashSet::new()),
                 warm_idle: Mutex::new(WarmPool::default()),
@@ -3203,15 +3025,72 @@ impl Pool {
             Some(pool) => pool.share_for(pid, tool, args),
             None => crate::tools::text("seimei is shutting down", true),
         }));
-        let me = Arc::downgrade(&pool);
-        let _ = pool.approvals.mirror.set(Box::new(move |id, ev| {
-            if let Some(pool) = me.upgrade()
-                && let Some(t) = pool.thread(id).filter(|t| t.id == id)
-            {
-                t.add(ev.clone());
-            }
-        }));
         Ok(pool)
+    }
+
+    /// Resolves the target event log for an owning project thread, falling back to Main.
+    pub fn events_for(&self, owner: Option<&str>) -> Arc<EventLog> {
+        if let Some(tid) = owner
+            && let Some(mgr) = self.threads.get()
+            && let Some(t) = mgr.get(tid)
+        {
+            return t.log.clone();
+        }
+        self.events.clone()
+    }
+
+    /// Display name of a project thread by id, if it exists.
+    pub fn thread_name(&self, id: &str) -> Option<String> {
+        self.threads.get()?.name_of(id)
+    }
+
+    /// Reassigns workers owned by a deleted thread back to Main so live work still reports cleanly.
+    pub fn reassign_owner(&self, deleted_thread: &str) {
+        let mut changed = false;
+        for w in self.all() {
+            let hit = w.edit(|r| {
+                if r.owner_thread.as_deref() == Some(deleted_thread) {
+                    r.owner_thread = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            changed |= hit;
+        }
+        if changed {
+            self.changed_workers();
+        }
+    }
+
+    /// Active shikigami count owned by `owner_thread` (None for Main).
+    pub fn running_for(&self, owner: Option<&str>) -> usize {
+        self.all()
+            .iter()
+            .filter(|w| {
+                let r = w.rec();
+                r.owner_thread.as_deref() == owner && ACTIVE.contains(&r.state.as_str())
+            })
+            .count()
+    }
+
+    /// Running/asking shikigami summary scoped to `owner_thread` for post-compaction recall.
+    pub fn recall_for(&self, owner: Option<&str>) -> String {
+        let mut lines = vec![];
+        for w in self.all() {
+            let r = w.rec();
+            if r.owner_thread.as_deref() != owner || !ACTIVE.contains(&r.state.as_str()) {
+                continue;
+            }
+            let detail = r.question.as_deref().unwrap_or(&r.summary);
+            let suffix = if detail.is_empty() { String::new() } else { format!(": {}", first_line(detail, 120)) };
+            lines.push(format!("- {} ({}, {}){suffix}", r.name, r.id, r.state));
+        }
+        if lines.is_empty() {
+            String::new()
+        } else {
+            format!("## Running shikigami\n{}", lines.join("\n"))
+        }
     }
 
     /// The paths no agent may read or edit: config's, or seimei's own secrets when it was not read.
@@ -3224,9 +3103,9 @@ impl Pool {
         self.default_harness.get().map(String::as_str).filter(|h| h.starts_with("acp:"))
     }
 
-    /// The ACP harness side threads run on: the dispatcher's when it is an ACP agent, else the workers' default.
+    /// Default harness for new project threads: Main's harness when configured, else default harness.
     pub fn thread_harness(&self) -> Option<&str> {
-        self.thread_harness
+        self.main_harness
             .get()
             .map(String::as_str)
             .filter(|h| h.starts_with("acp:"))
@@ -3338,10 +3217,9 @@ impl Pool {
         &self.terminal
     }
 
-    /// seimei stops: every shikigami's and thread's process closes as after an idle spell (its transcript complete); the records stay for the restart.
+    /// seimei stops: every shikigami's process closes as after an idle spell (its transcript complete); records stay.
     pub async fn close_all(&self) {
-        let all = self.all().into_iter().chain(self.threads());
-        let closing: Vec<_> = all.map(|w| tokio::spawn(async move { w.close().await })).collect();
+        let closing: Vec<_> = self.all().into_iter().map(|w| tokio::spawn(async move { w.close().await })).collect();
         for c in closing {
             let _ = c.await;
         }
@@ -3373,6 +3251,12 @@ impl Pool {
         {
             out["swarm_id"] = json!(s.id);
             out["swarm_title"] = json!(s.title);
+        }
+        if let Some(tid) = r.owner_thread.as_deref() {
+            out["owner_thread"] = json!(tid);
+            if let Some(tname) = self.thread_name(tid) {
+                out["owner_thread_name"] = json!(tname);
+            }
         }
         // What it works on now, from the board: the summon text is only its first task.
         if let Some((id, title)) = self.current(&r.id) {
@@ -3422,25 +3306,9 @@ impl Pool {
         self.events.flash(self.listing());
     }
 
-    /// Saves threads.json and flashes the threads list.
-    pub fn changed_threads(&self) {
-        let saving = self.saving.lock().unwrap();
-        let recs: Vec<Record> = self.threads.lock().unwrap().iter().map(|w| w.rec()).collect();
-        save_json(&self.state.join("threads.json"), &recs);
-        drop(saving);
-        self.events.flash(self.thread_listing());
-    }
-
-    /// Saves workers.json and threads.json and sends the pages the new lists; call it after any change affecting both.
+    /// Saves workers.json and sends the pages the new list.
     pub fn changed(&self) {
-        let saving = self.saving.lock().unwrap();
-        let recs: Vec<Record> = self.all().iter().map(|w| w.rec()).collect();
-        save_json(&self.path, &recs);
-        let recs: Vec<Record> = self.threads.lock().unwrap().iter().map(|w| w.rec()).collect();
-        save_json(&self.state.join("threads.json"), &recs);
-        drop(saving);
-        self.events.flash(self.listing());
-        self.events.flash(self.thread_listing());
+        self.changed_workers();
     }
 
     pub fn set_archived(&self, w: &Worker, on: bool) -> std::io::Result<()> {
@@ -3501,24 +3369,14 @@ impl Pool {
         Ok(format!("removed its worktree {}; the branch {} stays in {}", wt.path, wt.branch, wt.repo))
     }
 
-    /// Auto-archiving needs no event: tell the pages when a shikigami's 12 hours or a thread's 24 run out.
-    /// Also drops in-memory log caches on ended or auto-archived workers and threads so long uptimes stay lean.
+    /// Auto-archiving needs no event: tell the pages when a shikigami's 12 hours run out.
+    /// Also drops in-memory log caches on ended or auto-archived workers so long uptimes stay lean.
     pub async fn sweep(self: Arc<Self>) {
         loop {
             let mut hidden: HashSet<String> = HashSet::new();
             for w in self.all() {
                 let rec = w.rec();
                 let archived = self.archive.worker(&rec);
-                if archived {
-                    hidden.insert(w.id.clone());
-                }
-                if archived || crate::archive::ENDED.contains(&rec.state.as_str()) {
-                    w.log.set_cache(0);
-                }
-            }
-            for w in self.threads() {
-                let rec = w.rec();
-                let archived = self.archive.thread(&rec);
                 if archived {
                     hidden.insert(w.id.clone());
                 }
@@ -3534,7 +3392,6 @@ impl Pool {
             };
             if changed {
                 self.events.flash(self.listing());
-                self.events.flash(self.thread_listing());
             }
             tokio::time::sleep(Duration::from_secs(300)).await;
         }
@@ -3563,35 +3420,15 @@ impl Pool {
         out
     }
 
-    /// Metrics for one side thread, matching `metrics()`'s shape for the Thread Details sheet.
-    pub fn thread_metrics(&self, cost: &Cost, events: &WorkerEvents, id: &str) -> Option<Value> {
-        let w = self.thread(id).filter(|w| w.id == id)?;
-        cost.refresh();
-        let mut spend = cost.sessions(0.0, f64::INFINITY);
-        let extra = self.usage.extra_sessions(&crate::agy::default_root(), &crate::usage_cache::default_codex_root());
-        for (sid, s) in extra {
-            spend.entry(sid).or_default().merge(&s);
-        }
-        let by_worker = events.get();
-        let at = now();
-        let rec = w.rec();
-        let log = w.log.scan_user_events();
-        let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
-        let s = spend.get(&rec.session_id);
-        let mut m = metrics::worker_evs(&rec, &log, evs, s, at);
-        m["harness"] = json!(self.harness_key(rec.harness.as_deref()));
-        Some(m)
-    }
-
-    /// Per-session metadata for all shikigami and side threads, keyed by session id, for Usage enrichment.
+    /// Per-session metadata for all shikigami and project threads, keyed by session id, for Usage enrichment.
     pub fn session_meta(&self, events: &WorkerEvents) -> HashMap<String, crate::usage::SessionMeta> {
         let by_worker = events.get();
         let at = now();
         let mut out = HashMap::new();
-        let mut add = |w: Arc<Worker>, is_thread: bool| {
+        for w in self.all() {
             let rec = w.rec();
-            if (!is_thread && rec.state == "released") || rec.session_id.is_empty() {
-                return;
+            if rec.state == "released" || rec.session_id.is_empty() {
+                continue;
             }
             let log = w.log.scan_user_events();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
@@ -3599,8 +3436,8 @@ impl Pool {
             out.insert(
                 rec.session_id,
                 crate::usage::SessionMeta {
-                    worker_id: (!is_thread).then(|| rec.id.clone()),
-                    thread_id: is_thread.then_some(rec.id),
+                    worker_id: Some(rec.id.clone()),
+                    thread_id: None,
                     state: rec.state,
                     model: rec.model,
                     effort: rec.effort.unwrap_or_default(),
@@ -3608,27 +3445,18 @@ impl Pool {
                     cwd: rec.cwd,
                     wall_sec: m["wall"].as_f64().unwrap_or(0.0),
                     busy_sec: m["busy"].as_f64().unwrap_or(0.0),
-                    reopened: !is_thread && m["reopened"] == true,
-                    followups: if is_thread { 0 } else { m["followups"].as_u64().unwrap_or(0) as usize },
-                    followups_seimei: if is_thread {
-                        0
-                    } else {
-                        m["followups_by"]["seimei"].as_u64().unwrap_or(0) as usize
-                    },
-                    followups_user: if is_thread {
-                        0
-                    } else {
-                        m["followups_by"]["user"].as_u64().unwrap_or(0) as usize
-                    },
-                    asks: if is_thread { 0 } else { m["asks"].as_u64().unwrap_or(0) as usize },
+                    reopened: m["reopened"] == true,
+                    followups: m["followups"].as_u64().unwrap_or(0) as usize,
+                    followups_seimei: m["followups_by"]["seimei"].as_u64().unwrap_or(0) as usize,
+                    followups_user: m["followups_by"]["user"].as_u64().unwrap_or(0) as usize,
+                    asks: m["asks"].as_u64().unwrap_or(0) as usize,
                 },
             );
-        };
-        for w in self.all() {
-            add(w, false);
         }
-        for w in self.threads() {
-            add(w, true);
+        if let Some(mgr) = self.threads.get() {
+            for (sid, meta) in mgr.session_meta() {
+                out.insert(sid, meta);
+            }
         }
         out
     }
@@ -3641,9 +3469,8 @@ impl Pool {
             .filter(|r| r.state != "released")
             .map(|r| (r.session_id, format!("shikigami {}", r.name)))
             .collect();
-        for w in self.threads() {
-            let r = w.rec();
-            labels.insert(r.session_id, format!("side thread {}", r.name));
+        if let Some(mgr) = self.threads.get() {
+            labels.extend(mgr.own_sessions());
         }
         if let Some(sid) = self.dispatcher.get().and_then(|d| d.session_id()) {
             labels.insert(sid, "seimei (you)".into());
@@ -3697,20 +3524,28 @@ impl Pool {
         r
     }
 
-    /// An event line about one shikigami for the dispatcher. Lines with the same key replace each other; an empty line takes one back.
+    /// An event line about one shikigami for its owning dispatcher. Lines with the same key replace each other.
     /// A quiet shikigami's events still become notes, never urgent wakeups.
     pub fn tell(&self, worker: &str, line: &str, urgent: bool, key: Option<&str>) {
-        let (line, quiet) = match self.get(worker) {
-            Some(w) => (format!("shikigami {} ({}) {line}", w.name(), w.id), w.rec().quiet),
-            None => (line.into(), false),
+        let (line, quiet, owner) = match self.get(worker) {
+            Some(w) => {
+                let r = w.rec();
+                (format!("shikigami {} ({}) {line}", r.name, w.id), r.quiet, r.owner_thread)
+            }
+            None => (line.into(), false, None),
         };
-        self.notify(&line, urgent && !quiet, key);
+        self.notify_for(owner.as_deref(), &line, urgent && !quiet, key);
     }
 
-    /// An event line for the dispatcher: lines close together go as one message, repeats collapse.
-    /// Urgent ones go now; the rest wait for its next turn (Dispatcher::note, at most HOLD).
+    /// An event line for Main: lines close together go as one message, repeats collapse.
     pub fn notify(&self, line: &str, urgent: bool, key: Option<&str>) {
-        queue(&mut self.batch.lock().unwrap(), line, urgent, key);
+        self.notify_for(None, line, urgent, key);
+    }
+
+    /// An event line for a specific project thread (or Main when `owner` is None).
+    pub fn notify_for(&self, owner: Option<&str>, line: &str, urgent: bool, key: Option<&str>) {
+        let target = owner.map(String::from);
+        queue(self.batches.lock().unwrap().entry(target).or_default(), line, urgent, key);
         if !self.flushing.swap(true, Ordering::SeqCst) {
             let me = self.me.clone();
             tokio::spawn(async move {
@@ -3722,7 +3557,7 @@ impl Pool {
         }
     }
 
-    /// A member's state changed: the swarm's roll-up moves, and when every member has ended the coordinator hears it once.
+    /// A member's state changed: the swarm's roll-up moves, and when every member has ended its coordinator hears it once.
     fn swarm_member_state(&self, w: &Worker, state: &str) {
         let Some(swarms) = self.swarms.get() else { return };
         let Some(sid) = w.rec().swarm.clone() else { return };
@@ -3732,8 +3567,10 @@ impl Pool {
             return;
         }
         if crate::swarm::all_ended(&s, self) && swarms.mark_settled(&sid, Some(now())) {
-            self.events.add(json!({"type": "swarm", "event": "done", "swarm": s.id, "title": s.title}));
-            self.notify(
+            let owner = s.owner_thread.as_deref();
+            self.events_for(owner).add(json!({"type": "swarm", "event": "done", "swarm": s.id, "title": s.title}));
+            self.notify_for(
+                owner,
                 &format!("Swarm \"{}\" ({}) has finished: every member has ended. Review the board and close it.", s.title, s.id),
                 true,
                 Some(&format!("swarm:{}", s.id)),
@@ -3759,12 +3596,22 @@ impl Pool {
 
     fn flush(&self) {
         self.flushing.store(false, Ordering::SeqCst);
-        let batch = std::mem::take(&mut *self.batch.lock().unwrap());
-        let Some(d) = self.dispatcher.get() else { return };
-        for out in flushed(&batch) {
-            match out {
-                Out::Wake(text) => d.wake(&text),
-                Out::Note(text, key) => d.note(&text, Some(&key)),
+        let batches = std::mem::take(&mut *self.batches.lock().unwrap());
+        for (owner, batch) in batches {
+            let thread = owner.as_deref().and_then(|id| self.threads.get()?.get(id));
+            let main = self.dispatcher.get();
+            for out in flushed(&batch) {
+                if let Some(t) = &thread {
+                    match out {
+                        Out::Wake(text) => t.dispatcher.wake(&text),
+                        Out::Note(text, key) => t.dispatcher.note(&text, Some(&key)),
+                    }
+                } else if let Some(d) = main {
+                    match out {
+                        Out::Wake(text) => d.wake(&text),
+                        Out::Note(text, key) => d.note(&text, Some(&key)),
+                    }
+                }
             }
         }
     }
@@ -3789,12 +3636,13 @@ impl Pool {
     /// A swarm member gets no chat card: its progress shows on the swarm board and its roll-up, and the
     /// coordinator is woken once when every member has ended (swarm_member_state).
     pub fn report(&self, w: &Worker, event: &str, text: &str) {
-        if w.is_thread() || w.rec().swarm.is_some() {
+        let rec = w.rec();
+        if rec.swarm.is_some() {
             return;
         }
-        let name = w.name();
+        let name = rec.name;
         let ev = json!({"type": "worker", "worker": w.id, "name": name, "event": event, "text": chars(text, 4000)});
-        self.events.add(ev);
+        self.events_for(rec.owner_thread.as_deref()).add(ev);
         let line = match event {
             "done" => format_end_wakeup("finished", text, w.log.path()),
             "failed" => format_end_wakeup("failed", text, w.log.path()),
@@ -3804,15 +3652,12 @@ impl Pool {
         };
         let bundled = matches!(event, "done" | "failed" | "stopped" | "interrupted")
             && self.watches.get().is_some_and(|ws| ws.bundles_worker(&w.id));
-        // Everything but a stop the user asked for (or an end covered by a bundled watch) wakes the dispatcher.
+        // Everything but a stop the user asked for (or an end covered by a bundled watch) wakes the owning dispatcher.
         self.tell(&w.id, &line, event != "stopped" && !bundled, Some(&format!("report:{}", w.id)));
     }
 
     /// Passive note after a worker finishes a turn that handed off to a linked peer (no full report card, no wakeup).
     pub fn report_peer_handoff(&self, w: &Worker, text: &str) {
-        if w.is_thread() {
-            return;
-        }
         let summary = first_line(text, 160);
         let note = if summary.is_empty() {
             "handed off to peer".into()
@@ -3852,9 +3697,6 @@ impl Pool {
         max_running: usize,
         confirmed: bool,
     ) -> Result<Arc<Worker>, String> {
-        if prev.is_thread() {
-            return Err("side threads cannot be rotated".into());
-        }
         let check_state = |st: &str| {
             if matches!(st, "done" | "failed" | "stopped" | "interrupted" | "asking") {
                 Ok(())
@@ -3877,7 +3719,8 @@ impl Pool {
         check_archived()?;
         if state == "asking" {
             prev.stop().await;
-            self.events.add(json!({
+            let owner = prev.rec().owner_thread.clone();
+            self.events_for(owner.as_deref()).add(json!({
                 "type": "worker",
                 "event": "settled",
                 "worker": prev.id,
@@ -3922,6 +3765,7 @@ impl Pool {
             max_peer_turns: rec.max_peer_turns,
             swarm: rec.swarm.clone(),
             swarm_member: None,
+            owner_thread: rec.owner_thread.clone(),
         };
         let inherited_peers = (!rec.can_message.is_empty() || !rec.peer_turns.is_empty())
             .then(|| (prev.id.clone(), rec.can_message.clone(), rec.peer_turns.clone()));
@@ -4080,9 +3924,6 @@ impl Pool {
                     let Some(peer) = self.find(key) else {
                         return Err(format!("no shikigami \"{key}\" to link"));
                     };
-                    if peer.is_thread() {
-                        return Err(format!("cannot link side thread \"{key}\""));
-                    }
                     let peer_rec = peer.rec();
                     if self.archive.worker(&peer_rec) {
                         return Err(format!("cannot link archived shikigami \"{}\"", peer_rec.name));
@@ -4142,6 +3983,7 @@ impl Pool {
             tools,
             worktree: tree.clone(),
             swarm: s.swarm.clone(),
+            owner_thread: s.owner_thread.clone(),
             ..Record::default()
         };
         // Never started: no record and no newly created worktree stay behind.
@@ -4268,7 +4110,8 @@ impl Pool {
                 }
             });
             if w.rec().swarm.is_none() {
-                self.events.add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
+                let owner = w.rec().owner_thread.clone();
+                self.events_for(owner.as_deref()).add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
                     "text": chars(&e, 4000)}));
             }
             return Err(e);
@@ -4282,7 +4125,7 @@ impl Pool {
         if r.swarm.is_some() {
             return;
         }
-        self.events.add(json!({"type": "worker", "worker": w.id, "name": r.name, "event": "summoned", "text": text,
+        self.events_for(r.owner_thread.as_deref()).add(json!({"type": "worker", "worker": w.id, "name": r.name, "event": "summoned", "text": text,
             "cwd": r.cwd, "model": r.model, "effort": r.effort, "context_cap": r.context_cap,
             "subagents": r.subagents}));
     }
@@ -4370,6 +4213,9 @@ impl Pool {
                     rec.server_window = Value::Null;
                     rec.adopted = Some(a.origin.clone());
                     rec.question = None;
+                    if a.owner_thread.is_some() {
+                        rec.owner_thread = a.owner_thread.clone();
+                    }
                 });
                 w.set("starting", |r| r.summary.clear());
                 (w, Some(r))
@@ -4393,6 +4239,7 @@ impl Pool {
                     updated: at,
                     adopted: Some(a.origin.clone()),
                     harness: a.harness.clone(),
+                    owner_thread: a.owner_thread.clone(),
                     ..Record::default()
                 };
                 (self.add_worker(rec)?, None)
@@ -4489,14 +4336,6 @@ impl Pool {
     /// Returns the names resumed.
     pub fn startup(self: &Arc<Self>) -> Vec<String> {
         let at = now();
-        // A thread cut off mid-answer is not resumed: the user asks again when they want.
-        for w in self.threads() {
-            if ACTIVE.contains(&w.state().as_str()) || w.state() == "starting" {
-                w.log.close_open_tools("Interrupted by a restart");
-                w.add(json!({"type": "system", "text": "Interrupted by a restart"}));
-                w.set("idle", |_| {});
-            }
-        }
         let mut resumed = vec![];
         for w in self.all() {
             if !matches!(w.state().as_str(), "running" | "starting") {
@@ -4819,9 +4658,9 @@ mod tests {
 
         // Quiet worker events record UI cards and passive notes, never urgent wakeups.
         for (ev, msg) in [("done", "finished work"), ("failed", "hit error"), ("asking", "which option?")] {
-            pool.batch.lock().unwrap().clear();
+            pool.batches.lock().unwrap().clear();
             pool.report(&w, ev, msg);
-            let outs = flushed(&pool.batch.lock().unwrap());
+            let outs = flushed(pool.batches.lock().unwrap().entry(None).or_default());
             assert!(!outs.is_empty(), "expected passive note for {ev}");
             assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "unexpected wake for {ev}: {outs:?}");
         }
@@ -4838,9 +4677,9 @@ mod tests {
         assert_eq!(changed, vec!["wakeups unmuted".to_string()]);
         assert!(!w.rec().quiet);
         assert_eq!(pool.info(&w.rec())["quiet"], false);
-        pool.batch.lock().unwrap().clear();
+        pool.batches.lock().unwrap().clear();
         pool.report(&w, "done", "now loud");
-        let outs = flushed(&pool.batch.lock().unwrap());
+        let outs = flushed(pool.batches.lock().unwrap().entry(None).or_default());
         assert!(outs.iter().any(|o| matches!(o, Out::Wake(_))), "expected wake after unmute: {outs:?}");
 
         // Toggling quiet on a finished worker works and survives a pool reload.
@@ -4993,15 +4832,15 @@ mod tests {
 
         let w1 = pool.get("w1").unwrap();
         for (ev, msg) in [("done", "alpha done"), ("failed", "alpha failed")] {
-            pool.batch.lock().unwrap().clear();
+            pool.batches.lock().unwrap().clear();
             pool.report(&w1, ev, msg);
-            let outs = flushed(&pool.batch.lock().unwrap());
+            let outs = flushed(pool.batches.lock().unwrap().entry(None).or_default());
             assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "expected note for {ev}: {outs:?}");
         }
         // Questions still wake immediately even under a bundled watch.
-        pool.batch.lock().unwrap().clear();
+        pool.batches.lock().unwrap().clear();
         pool.report(&w1, "asking", "Need input?");
-        let outs = flushed(&pool.batch.lock().unwrap());
+        let outs = flushed(pool.batches.lock().unwrap().entry(None).or_default());
         assert!(outs.iter().any(|o| matches!(o, Out::Wake(_))), "expected wake for asking: {outs:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -5166,15 +5005,11 @@ mod tests {
         let s2 = w2.spec().unwrap();
         assert!(s2.env.iter().any(|(k, v)| k == "SEIMEI_WORKER" && v == "1"), "{:?}", s2.env);
 
-        let t1 = pool.thread("t1").unwrap();
-        let st1 = t1.spec().unwrap();
-        assert!(!st1.env.iter().any(|(k, _)| k == "SEIMEI_WORKER"), "{:?}", st1.env);
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn rotate_rejects_threads_active_workers_and_max_running_and_evicts_on_archive() {
+    async fn rotate_rejects_active_workers_and_max_running_and_evicts_on_archive() {
         let dir = std::env::temp_dir().join(format!("seimei-rotate-guards-{}", uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
         let recs = json!([
@@ -5204,21 +5039,6 @@ mod tests {
             }
         ]);
         std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
-        let threads = json!([
-            {
-                "id": "t1",
-                "name": "side",
-                "state": "idle",
-                "task": "q",
-                "cwd": dir.display().to_string(),
-                "model": "sonnet",
-                "session_id": "s3",
-                "thread": {"parent": "seimei"},
-                "created": now(),
-                "updated": now()
-            }
-        ]);
-        std::fs::write(dir.join("threads.json"), threads.to_string()).unwrap();
         let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
         let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
         let usage = Arc::new(Usage::new(&dir, None));
@@ -5227,10 +5047,6 @@ mod tests {
         let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
         let parts = Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins };
         let pool = Pool::new(&dir, "default", "test", parts).unwrap();
-
-        let t1 = pool.thread("t1").unwrap();
-        let err = pool.rotate(&t1, "next".into(), None, 5, false).await.err().unwrap();
-        assert!(err.contains("side threads"), "{err}");
 
         let w1 = pool.get("w1").unwrap();
         let err = pool.rotate(&w1, "next".into(), None, 5, false).await.err().unwrap();
@@ -5397,12 +5213,12 @@ mod tests {
         wb.edit(|r| {
             r.peer_turns.insert("wa".into(), 1);
         });
-        pool.batch.lock().unwrap().clear();
+        pool.batches.lock().unwrap().clear();
         let tripped = wa.call_async("message_peer", &json!({"worker": "gate", "text": "round 3"})).await;
         assert_eq!(tripped["isError"], true);
         assert!(tripped["content"][0]["text"].as_str().unwrap().contains("limit reached (2/2"), "{tripped}");
         assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
-        let outs = flushed(&pool.batch.lock().unwrap());
+        let outs = flushed(pool.batches.lock().unwrap().entry(None).or_default());
         assert!(
             outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("max_peer_turns"))),
             "expected urgent escalation wake: {outs:?}"
@@ -5461,6 +5277,7 @@ mod tests {
                 max_peer_turns: None,
                 swarm: None,
                 swarm_member: None,
+                owner_thread: None,
             })
             .await
             .err()
@@ -5469,18 +5286,18 @@ mod tests {
         pool.set_archived(&wb, false).unwrap();
 
         // Peer handoff suppresses dispatcher wakeup and full done card; normal done still wakes.
-        pool.batch.lock().unwrap().clear();
+        pool.batches.lock().unwrap().clear();
         let ev_before = events.after(0).len();
         pool.report_peer_handoff(&wb, "handed off to builder");
-        let outs = flushed(&pool.batch.lock().unwrap());
+        let outs = flushed(pool.batches.lock().unwrap().entry(None).or_default());
         assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "unexpected wake on handoff: {outs:?}");
         assert!(
             events.after(0)[ev_before..].iter().all(|e| !(e["type"] == "worker" && e["event"] == "done")),
             "handoff must not emit a full worker/done card"
         );
-        pool.batch.lock().unwrap().clear();
+        pool.batches.lock().unwrap().clear();
         pool.report(&wb, "done", "all done");
-        let outs = flushed(&pool.batch.lock().unwrap());
+        let outs = flushed(pool.batches.lock().unwrap().entry(None).or_default());
         assert!(outs.iter().any(|o| matches!(o, Out::Wake(t) if t.contains("finished: all done"))), "{outs:?}");
 
         // Silent peer handoff bypasses TRIVIAL_GRACE and clears peer_handed_off only on finalization.
@@ -5489,12 +5306,12 @@ mod tests {
         let mut sess = Session::new(wa.clone());
         sess.turn = true;
         sess.turn_text = false;
-        pool.batch.lock().unwrap().clear();
+        pool.batches.lock().unwrap().clear();
         sess.finish(TurnEnd { result: Some("".into()), error: None, continuing: false, dropped: 0 }).await;
         assert_eq!(wa.state(), "done");
         assert!(sess.grace.is_none(), "silent handoff must bypass TRIVIAL_GRACE");
         assert!(!wa.peer_handed_off.load(Ordering::SeqCst));
-        let outs = flushed(&pool.batch.lock().unwrap());
+        let outs = flushed(pool.batches.lock().unwrap().entry(None).or_default());
         assert!(outs.iter().all(|o| matches!(o, Out::Note(_, _))), "silent handoff must stay quiet: {outs:?}");
 
         // end.continuing clears stale peer_handed_off so a following turn reports normally.

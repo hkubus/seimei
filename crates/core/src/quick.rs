@@ -16,12 +16,12 @@ use tokio::sync::Semaphore;
 use crate::audit::{Audit, Call};
 use crate::dispatcher::{Dispatcher, FORMAT, human, quoted, result_text, summarize};
 use crate::events::{Event, EventLog};
-use crate::harness::acp::acp_servers;
+use crate::harness::acp::{QUICK_TOOLS, acp_servers};
 use crate::paths::home;
 use crate::plugins::Plugins;
 use crate::tools::Tools;
 use crate::util::{chars, local_time, now, uuid4};
-use crate::workers::{Mode, Pool, THREAD_TOOLS, acp_thread_mode, harness, shaped};
+use crate::workers::{Mode, Pool, acp_thread_mode, harness, shaped};
 
 /// Maximum concurrent quick-answer turns running at once.
 const MAX_CONCURRENT: usize = 3;
@@ -75,7 +75,7 @@ pub fn quick_tool_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String])
 }
 
 fn quick_allowed_tools() -> Vec<String> {
-    THREAD_TOOLS
+    QUICK_TOOLS
         .iter()
         .map(|t| (*t).to_string())
         .chain(QUICK_SEIMEI_TOOLS.iter().map(|t| format!("mcp__seimei__{t}")))
@@ -199,6 +199,18 @@ impl QuickLane {
         Arc::new(QuickLane { brand, dispatcher, events, pool, audit, slots: Arc::new(Semaphore::new(MAX_CONCURRENT)) })
     }
 
+    /// Creates a quick lane targeting a project thread while sharing the global concurrency cap.
+    pub fn for_dispatcher(&self, dispatcher: Arc<Dispatcher>, events: Arc<EventLog>) -> Arc<QuickLane> {
+        Arc::new(QuickLane {
+            brand: self.brand.clone(),
+            dispatcher,
+            events,
+            pool: self.pool.clone(),
+            audit: self.audit.clone(),
+            slots: self.slots.clone(),
+        })
+    }
+
     /// Logs the user's message in chat immediately and spawns an independent quick-answer turn.
     pub fn send(self: &Arc<Self>, req: QuickRequest) -> Event {
         let (shown, said) = req.reply.as_ref().map(quoted).unwrap_or_default();
@@ -234,7 +246,7 @@ impl QuickLane {
     }
 
     async fn run_one(self: Arc<Self>, user_id: i64, req: QuickRequest, reply_quote: String, re_text: String) {
-        let _guard = QuickBusyGuard::enter(&self.dispatcher, &self.events);
+        let _guard = QuickBusyGuard::enter(&self.dispatcher);
         let Ok(_permit) = self.slots.acquire().await else { return };
         let started = now();
         let prompt = self.system_prompt();
@@ -345,7 +357,7 @@ impl QuickLane {
         if !recent.is_empty() {
             parts.push(format!("[Recent chat context, oldest first:]\n{recent}"));
         }
-        let notes = std::fs::read_to_string(self.dispatcher.state_dir().join("notes.md")).unwrap_or_default();
+        let notes = std::fs::read_to_string(self.dispatcher.notes_path()).unwrap_or_default();
         let notes = notes.trim();
         if !notes.is_empty() {
             parts.push(format!("[Notes:]\n{}", chars(notes, NOTES_CHARS)));
@@ -379,7 +391,7 @@ impl QuickLane {
         }
         parts.push(body);
         let combined = parts.join("\n\n");
-        crate::style::with(&combined, &crate::style::text(self.dispatcher.state_dir()))
+        crate::style::with(&combined, &crate::style::text(self.dispatcher.global_state_dir()))
     }
 
     /// Compact recent chat turns so a concurrent quick reply knows what was just discussed.
@@ -418,13 +430,7 @@ impl QuickLane {
         if text.is_empty() {
             return;
         }
-        self.events.flash(json!({
-            "type": "delta",
-            "text": text,
-            "lane": "c",
-            "re": user_id,
-            "stream": format!("q:{user_id}"),
-        }));
+        self.dispatcher.flash_delta(text, json!("c"), json!(user_id), Some(&format!("q:{user_id}")));
     }
 
     fn emit_reply(&self, user_id: i64, text: &str, re_text: &str, replies: &mut Vec<i64>) {
@@ -499,7 +505,7 @@ impl QuickLane {
             env: harness::worker_env(&plan.quick, None),
             extra_args: vec![
                 ("name".into(), Some("seimei-quick".into())),
-                ("tools".into(), Some(THREAD_TOOLS.join(","))),
+                ("tools".into(), Some(QUICK_TOOLS.join(","))),
                 ("strict-mcp-config".into(), None),
             ],
             hooks: harness::hooks(&["failed"]),
@@ -510,6 +516,7 @@ impl QuickLane {
         let handler = Arc::new(QuickDefaultHandler {
             audit: self.audit.clone(),
             tools: self.dispatcher.tools().clone(),
+            thread_id: self.dispatcher.thread_id().map(String::from),
             cwd,
             denied: self.pool.denied(),
         });
@@ -559,7 +566,7 @@ impl QuickLane {
                             ContentBlock::ToolUse { id, name, input } => {
                                 self.audit.call(Call {
                                     who: "seimei-quick",
-                                    worker: None,
+                                    worker: self.dispatcher.thread_id(),
                                     session: &sid,
                                     agent: agent.as_deref(),
                                     id: &id,
@@ -697,9 +704,12 @@ impl QuickLane {
         env.extend(a.env);
         let cwd = if cfg.cwd.as_os_str().is_empty() { home() } else { cfg.cwd.clone() };
         let token_who = format!("seimei-quick-{}", uuid4());
+        let thread_id = self.dispatcher.thread_id().map(String::from);
         let allowed: Vec<String> = QUICK_SEIMEI_TOOLS.iter().map(|t| (*t).to_string()).collect();
-        let (http_entry, stdio_entry) = self.pool.plugins.scoped_seimei_server(&token_who, &allowed);
-        let _token_guard = QuickTokenGuard { plugins: self.pool.plugins.clone(), who: token_who.clone() };
+        let (http_entry, stdio_entry) =
+            self.pool.plugins.scoped_seimei_server_for(&token_who, thread_id.as_deref(), &allowed);
+        let _token_guard =
+            QuickTokenGuard { plugins: self.pool.plugins.clone(), who: token_who.clone(), thread: thread_id.clone() };
         let http = Map::from_iter([("seimei".into(), Value::Object(http_entry))]);
         let stdio = Map::from_iter([("seimei".into(), Value::Object(stdio_entry))]);
         let opts = acp::Options {
@@ -720,6 +730,7 @@ impl QuickLane {
             denied: self.pool.denied(),
             plugins: self.pool.plugins.clone(),
             token_who,
+            thread_id,
         });
         let mut client = match a.protocol.as_str() {
             "codex" => codex::connect(opts, handler).await,
@@ -819,7 +830,7 @@ impl QuickLane {
                     }
                     self.audit.call(Call {
                         who: "seimei-quick",
-                        worker: None,
+                        worker: self.dispatcher.thread_id(),
                         session: &sid,
                         agent: None,
                         id: &t.id,
@@ -891,32 +902,32 @@ impl QuickLane {
 struct QuickTokenGuard {
     plugins: Arc<Plugins>,
     who: String,
+    thread: Option<String>,
 }
 
 impl Drop for QuickTokenGuard {
     fn drop(&mut self) {
-        self.plugins.forget(&self.who, None);
+        self.plugins.forget(&self.who, self.thread.as_deref());
     }
 }
 
 /// Increments `dispatcher.quick_busy` for the lifetime of a concurrent quick turn and flashes state transitions.
 struct QuickBusyGuard {
     dispatcher: Arc<Dispatcher>,
-    events: Arc<EventLog>,
 }
 
 impl QuickBusyGuard {
-    fn enter(dispatcher: &Arc<Dispatcher>, events: &Arc<EventLog>) -> QuickBusyGuard {
+    fn enter(dispatcher: &Arc<Dispatcher>) -> QuickBusyGuard {
         dispatcher.quick_busy.fetch_add(1, Ordering::AcqRel);
-        events.flash(dispatcher.state());
-        QuickBusyGuard { dispatcher: dispatcher.clone(), events: events.clone() }
+        dispatcher.flash_state();
+        QuickBusyGuard { dispatcher: dispatcher.clone() }
     }
 }
 
 impl Drop for QuickBusyGuard {
     fn drop(&mut self) {
         self.dispatcher.quick_busy.fetch_sub(1, Ordering::AcqRel);
-        self.events.flash(self.dispatcher.state());
+        self.dispatcher.flash_state();
     }
 }
 
@@ -924,6 +935,7 @@ impl Drop for QuickBusyGuard {
 struct QuickDefaultHandler {
     audit: Arc<Audit>,
     tools: Arc<Tools>,
+    thread_id: Option<String>,
     cwd: PathBuf,
     denied: Vec<String>,
 }
@@ -943,21 +955,21 @@ impl Handler for QuickDefaultHandler {
     }
 
     fn hook(&self, callback_id: String, input: Value, tool_use_id: Option<String>) -> BoxFuture<Value> {
-        let audit = self.audit.clone();
+        let (audit, tid) = (self.audit.clone(), self.thread_id.clone());
         Box::pin(async move {
-            if callback_id == "failed" { audit.failed(None, &input, tool_use_id.as_deref()) } else { json!({}) }
+            if callback_id == "failed" { audit.failed(tid.as_deref(), &input, tool_use_id.as_deref()) } else { json!({}) }
         })
     }
 
     fn mcp(&self, server: String, message: Value) -> BoxFuture<Option<Value>> {
-        let tools = self.tools.clone();
+        let (tools, tid) = (self.tools.clone(), self.thread_id.clone());
         Box::pin(async move {
             if server != "seimei" {
                 let id = message.get("id").cloned().unwrap_or(Value::Null);
                 let error = json!({"code": -32601, "message": format!("Server '{server}' not found")});
                 return Some(json!({"jsonrpc": "2.0", "id": id, "error": error}));
             }
-            tools.handle_allowed(message, &QUICK_SEIMEI_TOOLS).await
+            tools.handle_allowed_for(message, &QUICK_SEIMEI_TOOLS, tid).await
         })
     }
 }
@@ -968,6 +980,7 @@ struct QuickAcpHandler {
     denied: Vec<String>,
     plugins: Arc<Plugins>,
     token_who: String,
+    thread_id: Option<String>,
 }
 
 impl acp::Handler for QuickAcpHandler {
@@ -986,7 +999,7 @@ impl acp::Handler for QuickAcpHandler {
     }
 
     fn spawned(&self, pid: u32) {
-        self.plugins.root(&self.token_who, None, Some(pid));
+        self.plugins.root(&self.token_who, self.thread_id.as_deref(), Some(pid));
     }
 }
 
@@ -1038,7 +1051,8 @@ mod tests {
         HandoffGate, HandoffKind, QUICK_SEIMEI_TOOLS, QuickAcpHandler, QuickDefaultHandler, is_quick_seimei_tool,
         parse_handoff, quick_tool_mode,
     };
-    use crate::workers::{Mode, THREAD_TOOLS};
+    use crate::harness::acp::QUICK_TOOLS;
+    use crate::workers::Mode;
 
     #[test]
     fn parse_handoff_extracts_steer_and_queue_markers_and_ignores_normal_text() {
@@ -1100,7 +1114,7 @@ mod tests {
             assert!(is_quick_seimei_tool(&full), "{full}");
             assert_eq!(quick_tool_mode(&full, &json!({}), &cwd, &denied), Mode::Allow, "{full}");
         }
-        for t in THREAD_TOOLS {
+        for t in QUICK_TOOLS {
             assert_eq!(quick_tool_mode(t, &json!({"file_path": "/etc/hostname"}), &cwd, &denied), Mode::Allow, "{t}");
         }
         assert!(matches!(
@@ -1186,7 +1200,6 @@ mod tests {
             secrets: Arc::new(crate::secrets::Secrets::new(dir, events, approvals)),
             memory: Arc::new(crate::memory::MemoryIndex::new(dir.join("memory"), dir.join("notes.md"))),
             ask: true,
-            offer: Default::default(),
         });
         (audit, plugins, tools)
     }
@@ -1199,7 +1212,7 @@ mod tests {
         let denied = vec!["/srv/secrets/".to_string()];
 
         // Default handler: can_use_tool allows lookups and allowlisted seimei tools, denies Bash/Write/Edit and disallowed MCP tools.
-        let def = QuickDefaultHandler { audit, tools, cwd: dir.clone(), denied: denied.clone() };
+        let def = QuickDefaultHandler { audit, tools, thread_id: None, cwd: dir.clone(), denied: denied.clone() };
         let ask_def = |name: &str, input: Value| {
             def.can_use_tool(PermissionRequest { tool_name: name.into(), input, ..PermissionRequest::default() })
         };
@@ -1247,7 +1260,8 @@ mod tests {
         assert_eq!(other["error"]["code"], json!(-32601));
 
         // ACP handler: allows double-underscore, single-underscore, and lazy MCP names in the allowlist; denies mutations and other MCP tools.
-        let acp_h = QuickAcpHandler { cwd: dir.clone(), denied, plugins, token_who: "seimei-quick-test".into() };
+        let acp_h =
+            QuickAcpHandler { cwd: dir.clone(), denied, plugins, token_who: "seimei-quick-test".into(), thread_id: None };
         let opts = vec![
             acp::PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
             acp::PermissionOption { id: "reject".into(), name: "Reject".into(), kind: "reject_once".into() },

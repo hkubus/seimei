@@ -916,8 +916,8 @@ impl State {
         !streams.is_empty() && self.view.get(dev).is_none_or(|v| v != "hidden") && !self.unfocused.contains(dev)
     }
 
-    fn on_chat(&mut self, dev: &str) -> bool {
-        self.is_open(dev) && self.view.get(dev).map(String::as_str).unwrap_or("chat") == "chat"
+    fn on_view(&mut self, dev: &str, want: &str) -> bool {
+        self.is_open(dev) && self.view.get(dev).map(String::as_str).unwrap_or("chat") == want
     }
 
     fn any_open(&mut self) -> bool {
@@ -931,11 +931,11 @@ impl State {
         any
     }
 
-    fn any_on_chat(&mut self) -> bool {
+    fn any_on_view(&mut self, want: &str) -> bool {
         let devs: Vec<String> = self.open.keys().cloned().collect();
         let mut any = false;
         for d in devs {
-            if self.on_chat(&d) {
+            if self.on_view(&d, want) {
                 any = true;
             }
         }
@@ -943,12 +943,12 @@ impl State {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Only {
     /// Phones without the app open.
     Closed,
-    /// Phones not showing the chat.
-    OffChat,
+    /// Phones not showing the given view ("chat" or "thread:<id>").
+    OffView(String),
     All,
 }
 
@@ -1066,7 +1066,7 @@ impl Push {
     }
 
     /// Phones to push to, and whether ntfy should also receive this notification.
-    fn targets(&self, data: &Data, only: Only) -> (Vec<(String, Value)>, bool) {
+    fn targets(&self, data: &Data, only: &Only) -> (Vec<(String, Value)>, bool) {
         let devices = self.auth.as_ref().map(|a| a.push_devices()).unwrap_or_default();
         let mut s = self.st.lock().unwrap();
         let phones = devices
@@ -1075,7 +1075,7 @@ impl Push {
                 let id = d["id"].as_str()?.to_string();
                 let keep = match only {
                     Only::Closed => !s.is_open(&id),
-                    Only::OffChat => !s.on_chat(&id),
+                    Only::OffView(v) => !s.on_view(&id, v),
                     Only::All => true,
                 };
                 keep.then(|| (id, d["push"].clone()))
@@ -1085,14 +1085,14 @@ impl Push {
             && !data.contains_key("cancel")
             && match only {
                 Only::All => true,
-                Only::OffChat => !s.any_on_chat(),
+                Only::OffView(v) => !s.any_on_view(v),
                 Only::Closed => !s.any_open(),
             };
         (phones, send_ntfy)
     }
 
     /// Phones to push to.
-    fn phones(&self, only: Only) -> Vec<(String, Value)> {
+    fn phones(&self, only: &Only) -> Vec<(String, Value)> {
         let Some(auth) = &self.auth else { return vec![] };
         let devices = auth.push_devices();
         let mut s = self.st.lock().unwrap();
@@ -1102,7 +1102,7 @@ impl Push {
                 let id = d["id"].as_str()?.to_string();
                 let keep = match only {
                     Only::Closed => !s.is_open(&id),
-                    Only::OffChat => !s.on_chat(&id),
+                    Only::OffView(v) => !s.on_view(&id, v),
                     Only::All => true,
                 };
                 keep.then(|| (id, d["push"].clone()))
@@ -1191,7 +1191,7 @@ impl Push {
 
     fn fire(self: &Arc<Self>, data: Value, ttl: u64, only: Only) -> usize {
         let Value::Object(data) = data else { return 0 };
-        let (phones, send_ntfy) = self.targets(&data, only);
+        let (phones, send_ntfy) = self.targets(&data, &only);
         let n = phones.len() + usize::from(send_ntfy);
         tokio::spawn(self.clone().send(data, ttl, phones, send_ntfy));
         n
@@ -1199,7 +1199,7 @@ impl Push {
 
     /// A push to these phones only, whatever they show: the watch's adb relay wakes its app this way. Returns how many it went to.
     pub fn to(self: &Arc<Self>, devices: &[String], data: Value, ttl: u64) -> usize {
-        let phones: Vec<_> = self.phones(Only::All).into_iter().filter(|(d, _)| devices.contains(d)).collect();
+        let phones: Vec<_> = self.phones(&Only::All).into_iter().filter(|(d, _)| devices.contains(d)).collect();
         let n = phones.len();
         let Value::Object(data) = data else { return 0 };
         tokio::spawn(self.clone().send(data, ttl, phones, false));
@@ -1208,7 +1208,7 @@ impl Push {
 
     /// A test notification to one phone (and ntfy, if configured), shown even with the app open.
     pub fn test(self: &Arc<Self>, device: &str) {
-        let phones: Vec<_> = self.phones(Only::All).into_iter().filter(|(d, _)| d == device).collect();
+        let phones: Vec<_> = self.phones(&Only::All).into_iter().filter(|(d, _)| d == device).collect();
         let data = json!({"kind": "ping", "tag": "test", "title": self.brand, "body": "Notifications work.", "alert": 1,
                           "test": 1, "tab": "chat"});
         let Value::Object(data) = data else { unreachable!() };
@@ -1230,6 +1230,19 @@ impl Push {
 
     /// Turns one event into pushes or take-backs. Public for tests.
     pub fn handle(self: &Arc<Self>, ev: &Value) {
+        if ev["type"] == "w"
+            && let Some(inner) = ev.get("ev").filter(|v| v.is_object())
+            && matches!(inner["type"].as_str(), Some("approval" | "approval_done"))
+        {
+            let mut mirrored = inner.clone();
+            if mirrored.get("thread").is_none_or(Value::is_null)
+                && let Some(tid) = ev["worker"].as_str().filter(|s| !s.is_empty())
+            {
+                mirrored["thread"] = json!(tid);
+            }
+            self.handle(&mirrored);
+            return;
+        }
         let aid = ev["aid"].as_str().map(String::from);
         match ev["type"].as_str() {
             Some("assistant") if ev.get("id").is_some() => self.st.lock().unwrap().last_reply = ev["id"].as_i64(),
@@ -1301,16 +1314,53 @@ impl Push {
 
     /// A ping the dispatcher chose to send. Returns how many phones it goes to.
     pub fn ping(self: &Arc<Self>, title: &str, body: &str, level: &str, key: Option<&str>, reply: bool) -> usize {
-        self.ping_with(title, body, level, key, reply, if reply { Only::OffChat } else { Only::Closed })
+        self.ping_for(None, title, body, level, key, reply)
+    }
+
+    /// A ping scoped to a project thread (or Main when None). Returns how many phones it goes to.
+    pub fn ping_for(
+        self: &Arc<Self>,
+        thread: Option<&str>,
+        title: &str,
+        body: &str,
+        level: &str,
+        key: Option<&str>,
+        reply: bool,
+    ) -> usize {
+        let only = if reply {
+            let view = match thread {
+                Some(tid) => format!("thread:{tid}"),
+                None => "chat".into(),
+            };
+            Only::OffView(view)
+        } else {
+            Only::Closed
+        };
+        self.ping_with(thread, title, body, level, key, reply, only)
     }
 
     /// A watch rule's ping: reaches every paired device even when open on chat, and flashes an in-app notice on open streams.
     pub fn watch_ping(self: &Arc<Self>, title: &str, body: &str, level: &str, key: Option<&str>, reply: bool) -> usize {
-        self.ping_with(title, body, level, key, reply, Only::All)
+        self.ping_with(None, title, body, level, key, reply, Only::All)
     }
 
+    /// A watch rule's ping carrying the owning project thread id so tapping opens that thread.
+    pub fn watch_ping_for(
+        self: &Arc<Self>,
+        thread: Option<&str>,
+        title: &str,
+        body: &str,
+        level: &str,
+        key: Option<&str>,
+        reply: bool,
+    ) -> usize {
+        self.ping_with(thread, title, body, level, key, reply, Only::All)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn ping_with(
         self: &Arc<Self>,
+        thread: Option<&str>,
         title: &str,
         body: &str,
         level: &str,
@@ -1323,15 +1373,25 @@ impl Push {
         let title = if title.is_empty() { self.brand.clone() } else { title };
         let body = chars(body.trim(), 600);
         if matches!(only, Only::All) {
-            self.events.flash(json!({"type": "notify", "title": title, "body": body, "level": level}));
+            let mut note = json!({"type": "notify", "title": title, "body": body, "level": level});
+            if let Some(tid) = thread {
+                note["thread"] = json!(tid);
+            }
+            self.events.flash(note);
         }
         let sound = level != "silent";
         let (tag, mut data) = if reply {
             let mut d = json!({"title": title, "body": body, "alert": sound as i32});
-            if let Some(id) = self.st.lock().unwrap().last_reply {
+            if thread.is_none()
+                && let Some(id) = self.st.lock().unwrap().last_reply
+            {
                 d["event"] = json!(id);
             }
-            ("reply".to_string(), d)
+            let tag = match thread {
+                Some(tid) => format!("thread:{tid}"),
+                None => "reply".to_string(),
+            };
+            (tag, d)
         } else if let Some(key) = key {
             let tag = format!("k:{}", chars(key.trim(), 60));
             let n = {
@@ -1370,10 +1430,13 @@ impl Push {
         data["kind"] = json!(level_channel(level));
         data["tag"] = json!(tag);
         data["tab"] = json!("chat");
+        if let Some(tid) = thread {
+            data["thread"] = json!(tid);
+        }
         self.fire(data, 3600, only)
     }
 
-    /// A side thread's answer, titled with its name, to the phones without the app open; Reply answers in the thread.
+    /// A project thread's answer, titled with its name, to phones without the app open; Reply answers in the thread.
     pub fn thread(self: &Arc<Self>, id: &str, name: &str, text: &str) -> usize {
         let data = json!({"kind": level_channel("normal"), "tag": format!("thread:{id}"), "thread": id,
                           "title": chars(name, 120), "body": chars(text.trim(), 600), "alert": 1, "tab": "chat"});
@@ -1398,17 +1461,26 @@ impl Push {
 fn approval_note(a: &Value, brand: &str) -> Value {
     let who = crate::brand::who(a["who"].as_str(), brand);
     let aid = a["aid"].as_str().unwrap_or("");
+    let thread = a["thread"].as_str().filter(|s| !s.is_empty());
     if a["action"] == "question" {
         // Answered in the app, where the options are: no Allow or Deny in the shade
         let q = a["detail"].as_str().unwrap_or("");
-        return json!({"kind": "approval", "tag": format!("approval:{aid}"), "group": "approvals", "alert": 1, "tab": "chat",
+        let mut data = json!({"kind": "approval", "tag": format!("approval:{aid}"), "group": "approvals", "alert": 1, "tab": "chat",
                       "title": format!("{who} asked a question"), "body": chars(q, 300), "plain": 1});
+        if let Some(tid) = thread {
+            data["thread"] = json!(tid);
+        }
+        return data;
     }
     if a["action"] == "secret" {
         // No aid, so no actions: a secret is typed in the open app, never in the shade, on a lock screen or the watch.
         let label = a["secret"]["label"].as_str().unwrap_or("");
-        return json!({"kind": "approval", "tag": format!("approval:{aid}"), "group": "approvals", "alert": 1, "tab": "chat",
+        let mut data = json!({"kind": "approval", "tag": format!("approval:{aid}"), "group": "approvals", "alert": 1, "tab": "chat",
                       "title": format!("{who} requested a secret"), "body": chars(label, 120), "plain": 1});
+        if let Some(tid) = thread {
+            data["thread"] = json!(tid);
+        }
+        return data;
     }
     let target = a["target"].as_str().unwrap_or("");
     let detail = a["detail"].as_str().unwrap_or("");
@@ -1429,6 +1501,9 @@ fn approval_note(a: &Value, brand: &str) -> Value {
     };
     let mut data = json!({"kind": "approval", "tag": format!("approval:{aid}"), "group": "approvals", "alert": 1, "tab": "chat",
                           "title": chars(&title, 120), "body": chars(&body, 300), "aid": aid});
+    if let Some(tid) = thread {
+        data["thread"] = json!(tid);
+    }
     if let Some(opts) = a.get("options").and_then(Value::as_array) {
         data["perm"] = json!(1);
         // A rule to remember gives the notification its third action, Always allow

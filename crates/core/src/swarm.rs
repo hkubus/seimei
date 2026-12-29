@@ -58,6 +58,9 @@ pub struct Swarm {
     pub timeout_mins: Option<u32>,
     pub created_at: f64,
     pub updated_at: f64,
+    /// Owning project thread id; None for swarms created from Main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_thread: Option<String>,
     /// Set when every member has ended and the coordinator was told; cleared by the next post or member.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settled_at: Option<f64>,
@@ -142,6 +145,11 @@ impl Swarms {
         list.iter().find(|s| s.id == key).or_else(|| list.iter().find(|s| s.title == key)).cloned()
     }
 
+    fn emit_for(&self, owner: Option<&str>, ev: Value) {
+        let log = self.pool().map(|p| p.events_for(owner)).unwrap_or_else(|| self.events.clone());
+        log.add(ev);
+    }
+
     pub fn create(
         &self,
         title: &str,
@@ -149,6 +157,18 @@ impl Swarms {
         cwd: &str,
         max_hops: Option<u32>,
         timeout_mins: Option<u32>,
+    ) -> Result<Swarm, String> {
+        self.create_for(title, goal, cwd, max_hops, timeout_mins, None)
+    }
+
+    pub fn create_for(
+        &self,
+        title: &str,
+        goal: &str,
+        cwd: &str,
+        max_hops: Option<u32>,
+        timeout_mins: Option<u32>,
+        owner_thread: Option<String>,
     ) -> Result<Swarm, String> {
         let title = title.trim();
         if title.is_empty() {
@@ -170,13 +190,35 @@ impl Swarms {
             timeout_mins: timeout_mins.filter(|&m| m >= 1),
             created_at: at,
             updated_at: at,
+            owner_thread,
             ..Swarm::default()
         };
         self.list.lock().unwrap().push(swarm.clone());
         self.save();
-        self.events.add(json!({"type": "swarm", "event": "created", "swarm": swarm.id, "title": swarm.title}));
+        self.emit_for(
+            swarm.owner_thread.as_deref(),
+            json!({"type": "swarm", "event": "created", "swarm": swarm.id, "title": swarm.title}),
+        );
         self.changed();
         Ok(swarm)
+    }
+
+    /// Reassigns swarms owned by a deleted thread back to Main so future events still land cleanly.
+    pub fn reassign_owner(&self, deleted_thread: &str) {
+        let mut changed = false;
+        {
+            let mut list = self.list.lock().unwrap();
+            for s in list.iter_mut() {
+                if s.owner_thread.as_deref() == Some(deleted_thread) {
+                    s.owner_thread = None;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.save();
+            self.changed();
+        }
     }
 
     /// Adds a member; Err when the worker already sits in this swarm.
@@ -224,8 +266,11 @@ impl Swarms {
         let swarm = s.clone();
         drop(list);
         self.save();
-        self.events.add(json!({"type": "swarm", "event": "post", "swarm": id, "post": post.id,
-            "from": post.from, "text": post.text, "mentions": post.mentions, "hop": swarm.hop_count}));
+        self.emit_for(
+            swarm.owner_thread.as_deref(),
+            json!({"type": "swarm", "event": "post", "swarm": id, "post": post.id,
+                "from": post.from, "text": post.text, "mentions": post.mentions, "hop": swarm.hop_count}),
+        );
         self.changed();
         Ok((swarm, capped))
     }
@@ -238,7 +283,10 @@ impl Swarms {
         let swarm = s.clone();
         drop(list);
         self.save();
-        self.events.add(json!({"type": "swarm", "event": status, "swarm": id, "title": swarm.title}));
+        self.emit_for(
+            swarm.owner_thread.as_deref(),
+            json!({"type": "swarm", "event": status, "swarm": id, "title": swarm.title}),
+        );
         self.changed();
         Ok(swarm)
     }
@@ -255,7 +303,10 @@ impl Swarms {
         let swarm = s.clone();
         drop(list);
         self.save();
-        self.events.add(json!({"type": "swarm", "event": "resumed", "swarm": id, "title": swarm.title}));
+        self.emit_for(
+            swarm.owner_thread.as_deref(),
+            json!({"type": "swarm", "event": "resumed", "swarm": id, "title": swarm.title}),
+        );
         self.changed();
         Ok(swarm)
     }
@@ -267,7 +318,10 @@ impl Swarms {
         let swarm = list.remove(i);
         drop(list);
         self.save();
-        self.events.add(json!({"type": "swarm", "event": "closed", "swarm": id, "title": swarm.title}));
+        self.emit_for(
+            swarm.owner_thread.as_deref(),
+            json!({"type": "swarm", "event": "closed", "swarm": id, "title": swarm.title}),
+        );
         self.changed();
         Ok(swarm)
     }
@@ -319,10 +373,12 @@ pub fn row(s: &Swarm, pool: &Pool) -> Value {
         })
         .collect();
     let (cost, tokens) = pool.swarm_cost(&s.members.iter().map(|m| m.worker_id.as_str()).collect::<Vec<_>>());
+    let owner_thread_name = s.owner_thread.as_deref().and_then(|id| pool.thread_name(id));
     json!({"id": s.id, "title": s.title, "goal": s.goal, "cwd": s.cwd, "status": s.status,
         "members": members, "board": s.board, "hop_count": s.hop_count, "max_hops": s.max_hops,
         "timeout_mins": s.timeout_mins, "created_at": s.created_at, "updated_at": s.updated_at,
-        "settled_at": s.settled_at, "capped_at": s.capped_at, "cost_usd": cost, "tokens": tokens})
+        "settled_at": s.settled_at, "capped_at": s.capped_at, "cost_usd": cost, "tokens": tokens,
+        "owner_thread": s.owner_thread, "owner_thread_name": owner_thread_name})
 }
 
 /// Whether every member has ended: no member is starting, running or asking.

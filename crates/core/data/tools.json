@@ -995,7 +995,7 @@
    "name": "secret"
   },
   {
-   "description": "Side threads: parallel chats with their own context and the same tools, plugins and permissions as the dispatcher, so tangents and parallel conversations stay out of your main context. The user starts them from your messages or the top bar, and sends you a summary when one matters: it arrives as their message, tagged with the thread. action: list | read | send | start | offer. list: open and archived threads, with unread answers and last activity. read: thread, its whole text. send: thread and text, shown there as from seimei; its answer comes back to you as a [seimei] line. start: text, its first message (from seimei), and an optional quote: 5-60 words copied exactly from a message in the chat, which the thread gets as context; its answer comes back to you. offer: an \"Ask on the side\" chip under one of your chat replies, which opens a thread on that reply when the user taps it; no quote: your reply of this turn, else the reply holding the quote. Offer one when a side question or tangent does not need to clutter the main chat.",
+   "description": "Project threads: persistent, per-project chats backed by their own dispatcher, notes and worker ownership. Main (depth 0) can spawn optional project-lead threads (depth 1) with a goal and worker_budget and retains full root override across all threads and workers; project threads can summon shikigami and swarms (depth 2) and wake Main only on verified milestones or blockers via notify_main. action: list | read | send | create | stop | notify_main. list: open and archived threads with project, harness, model, state, unread count, pending cards, budget and goal. read: thread, its recent chat transcript. send: thread and text, sent as from you; its reply comes back to you as a [seimei] line. create (Main only): name, optional project, cwd, harness, model, effort, mode, instructions, goal, worker_budget (1-12), pinned, and optional opening text. stop (Main or self): interrupt a running thread turn. notify_main (project threads only): text and optional kind ('milestone' or 'blocker') to wake Main.",
    "inputSchema": {
     "properties": {
      "action": {
@@ -1004,21 +1004,88 @@
        "list",
        "read",
        "send",
-       "start",
-       "offer"
+       "create",
+       "stop",
+       "notify_main"
       ]
      },
      "thread": {
       "type": "string",
-      "description": "read, send: its id or name"
+      "description": "read, send, stop: its id, name or project"
      },
      "text": {
       "type": "string",
-      "description": "send, start: the message"
+      "description": "send, notify_main, optional create opening prompt: the message"
      },
-     "quote": {
+     "name": {
       "type": "string",
-      "description": "start, offer: words copied exactly from a chat message"
+      "description": "create: display name for the project thread"
+     },
+     "project": {
+      "type": "string",
+      "description": "create: task board project key (defaults from cwd or name)"
+     },
+     "cwd": {
+      "type": "string",
+      "description": "create: default working folder for the thread"
+     },
+     "harness": {
+      "type": "string",
+      "description": "create: harness name (default harness or configured acp:<name>)"
+     },
+     "model": {
+      "type": "string",
+      "description": "create: model choice for the thread"
+     },
+     "effort": {
+      "type": "string",
+      "enum": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "description": "create: reasoning effort"
+     },
+     "mode": {
+      "type": "string",
+      "enum": [
+       "default",
+       "acceptEdits",
+       "plan",
+       "auto",
+       "dontAsk",
+       "bypassPermissions"
+      ],
+      "description": "create: permission mode"
+     },
+     "instructions": {
+      "type": "string",
+      "description": "create: optional standing instructions appended to the thread prompt"
+     },
+     "goal": {
+      "type": "string",
+      "description": "create: optional project-lead goal for an autonomous subswarm lead"
+     },
+     "worker_budget": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 12,
+      "description": "create: optional concurrent shikigami budget for this project lead (1-12, bounded by global daemon cap)"
+     },
+     "pinned": {
+      "type": "boolean",
+      "description": "create: pin the thread at the top of the sidebar"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "milestone",
+       "blocker"
+      ],
+      "default": "milestone",
+      "description": "notify_main: whether this is a verified milestone or a blocker"
      }
     },
     "required": [
@@ -1032,7 +1099,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Fast local search across markdown files in the memory directory ([memory] dir, default ~/memory) and notes.md. Splits files by markdown headings and ranks sections by BM25, heading boost, and recency. Returns JSON results with path, heading, start_line, end_line, score, and a compact snippet.",
+   "description": "Fast local search across markdown files in the memory directory ([memory] dir, default ~/memory), notes.md, rules.md, state.md, and per-thread notes.md files. Splits files by markdown headings and ranks sections by BM25, heading boost, and recency. Returns JSON results with path, heading, start_line, end_line, score, and a compact snippet.",
    "inputSchema": {
     "properties": {
      "query": {

@@ -271,6 +271,7 @@ async fn slash_commands_execute_inline_and_unknown_paths_pass_through() {
         shikigami: vec![],
         sessions: vec![],
         bundle: false,
+        owner_thread: None,
     };
     app.watches.add(rule).unwrap();
     let r_w1 = send_cmd(port, "/watches", "c-watches-1").await;
@@ -309,9 +310,12 @@ async fn slash_commands_execute_inline_and_unknown_paths_pass_through() {
     assert!(notice.get("level").is_none(), "rollover notice must not be a warn popup: {notice}");
     assert!(app.events.after(0).iter().any(|e| e["type"] == "user" && e["text"] == "/help"));
 
-    // 9. /thread (empty arg returns usage)
+    // 9. /thread (empty arg returns usage; named arg creates a project thread)
     let r_thread0 = send_cmd(port, "/thread", "c-thread-0").await;
-    assert!(r_thread0["reply"]["text"].as_str().unwrap().contains("Usage: `/thread <topic>`"));
+    assert!(r_thread0["reply"]["text"].as_str().unwrap().contains("Usage: `/thread <name>`"));
+    let r_thread1 = send_cmd(port, "/thread acme", "c-thread-1").await;
+    assert!(r_thread1["reply"]["text"].as_str().unwrap().contains("Created project thread **acme**"));
+    assert_eq!(app.threads.list().len(), 1);
 
     // 10. Non-command paths like /root/seimei and unknown /foo pass through to dispatcher normally.
     let r_path = send_cmd(port, "/root/seimei", "c-path").await;

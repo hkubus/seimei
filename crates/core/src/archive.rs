@@ -1,8 +1,7 @@
 //! Which agents the Agents list hides: archiving never stops, kills or deletes anything.
 //!
 //! An ended shikigami or an idle user session archives itself AUTO seconds after its last activity; the user can archive and unarchive by hand, and new activity brings an item back.
-//! A side thread archives itself a day after its last activity, and keeps its full text.
-//! Marks live in archive.json: {"w:<worker id>" | "t:<thread id>" | "s:<session id>": {"at": archived by hand} | {"kept": unarchived}}.
+//! Marks live in archive.json: {"w:<worker id>" | "s:<session id>": {"at": archived by hand} | {"kept": unarchived}}.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -60,10 +59,9 @@ impl Archive {
         hidden(&self.mark(&format!("w:{}", rec.id)), rec.updated, !ENDED.contains(&rec.state.as_str()), now())
     }
 
-    /// Whether a side thread is archived now: by hand, or a day after its last activity.
-    pub fn thread(&self, rec: &Record) -> bool {
-        let active = crate::workers::ACTIVE.contains(&rec.state.as_str()) || rec.state == "starting";
-        hidden_after(&self.mark(&format!("t:{}", rec.id)), rec.updated, active, now(), crate::workers::THREAD_AUTO)
+    /// One-time migration helper for legacy side-thread marks in archive.json (24h auto-archive).
+    pub fn legacy_thread_archived(&self, id: &str, updated: f64) -> bool {
+        hidden_after(&self.mark(&format!("t:{id}")), updated, false, now(), 24.0 * 3600.0)
     }
 
     /// Whether one of the user's own sessions is hidden now.

@@ -188,12 +188,37 @@ pub fn block(notes: &Path, events: &[Event], state: &str, recap: Option<&str>) -
     block_at(notes, events, state, recap, Local::now().date_naive())
 }
 
+/// Like `block`, reading global standing rules from `rules_dir/rules.md` alongside per-thread `notes`.
+pub fn block_with_rules(
+    rules_dir: &Path,
+    notes: &Path,
+    events: &[Event],
+    state: &str,
+    recap: Option<&str>,
+) -> String {
+    block_with_rules_at(rules_dir, notes, events, state, recap, Local::now().date_naive())
+}
+
 /// Like `block`, with an explicit `today` date for deterministic stale-state detection.
 pub fn block_at(notes: &Path, events: &[Event], state: &str, recap: Option<&str>, today: NaiveDate) -> String {
     let dir = notes.parent().unwrap_or(Path::new("."));
-    let rules_path = dir.join("rules.md");
-    let state_path = dir.join("state.md");
-    let has_split = rules_path.is_file() || state_path.is_file();
+    block_with_rules_at(dir, notes, events, state, recap, today)
+}
+
+/// Like `block_with_rules`, with an explicit `today` date for deterministic stale-state detection.
+pub fn block_with_rules_at(
+    rules_dir: &Path,
+    notes: &Path,
+    events: &[Event],
+    state: &str,
+    recap: Option<&str>,
+    today: NaiveDate,
+) -> String {
+    let notes_dir = notes.parent().unwrap_or(Path::new("."));
+    let same_dir = notes_dir == rules_dir;
+    let rules_path = rules_dir.join("rules.md");
+    let state_path = notes_dir.join("state.md");
+    let has_split = rules_path.is_file() || (same_dir && state_path.is_file());
     let notes_text = read_trimmed(notes);
     let mut parts = vec![
         "[seimei] After compaction: what must survive it, put back by seimei (no need to re-read these now)."
@@ -212,7 +237,7 @@ pub fn block_at(notes: &Path, events: &[Event], state: &str, recap: Option<&str>
         parts.push(format!("## {}\n{shown}", notes.display()));
     } else {
         let rules_text = if rules_path.is_file() { read_trimmed(&rules_path) } else { String::new() };
-        let state_text = if state_path.is_file() { read_trimmed(&state_path) } else { String::new() };
+        let state_text = if same_dir && state_path.is_file() { read_trimmed(&state_path) } else { String::new() };
         let mut added = false;
         if !rules_text.is_empty() {
             let shown = clip(&rules_text, NOTES_MAX, &format!("the rest is in {}", rules_path.display()));

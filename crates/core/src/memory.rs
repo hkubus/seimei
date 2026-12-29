@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
@@ -84,16 +84,24 @@ struct CachedFile {
     sections: Vec<Section>,
 }
 
-/// Incremental in-memory markdown index backed by `[memory] dir` and `notes.md`.
+type ExtraFiles = Box<dyn Fn() -> Vec<(PathBuf, String)> + Send + Sync>;
+
+/// Incremental in-memory markdown index backed by `[memory] dir`, `notes.md`, standing rules, and per-thread notes.
 pub struct MemoryIndex {
     dir: PathBuf,
     notes: PathBuf,
+    extra_files: OnceLock<ExtraFiles>,
     cache: Mutex<HashMap<PathBuf, CachedFile>>,
 }
 
 impl MemoryIndex {
     pub fn new(dir: PathBuf, notes: PathBuf) -> Self {
-        Self { dir, notes, cache: Mutex::default() }
+        Self { dir, notes, extra_files: OnceLock::new(), cache: Mutex::default() }
+    }
+
+    /// Registers a provider returning extra `(path, label)` markdown files to index (such as per-thread notes).
+    pub fn set_extra_files(&self, f: impl Fn() -> Vec<(PathBuf, String)> + Send + Sync + 'static) {
+        let _ = self.extra_files.set(Box::new(f));
     }
 
     pub fn dir(&self) -> &Path {
@@ -233,13 +241,28 @@ impl MemoryIndex {
             }
         }
 
-        if self.notes.is_file() && !crate::permissions::path_denied(&self.notes, denied) {
-            let ok = match std::fs::canonicalize(&self.notes) {
+        let mut add_file = |path: PathBuf, label: String| {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { return };
+            if meta.file_type().is_symlink() || !meta.is_file() || crate::permissions::path_denied(&path, denied) {
+                return;
+            }
+            let ok = match std::fs::canonicalize(&path) {
                 Ok(canon) => !crate::permissions::path_denied(&canon, denied) && seen.insert(canon),
                 Err(_) => true,
             };
             if ok {
-                out.push((self.notes.clone(), "notes.md".into()));
+                out.push((path, label));
+            }
+        };
+
+        add_file(self.notes.clone(), "notes.md".into());
+        if let Some(state_dir) = self.notes.parent() {
+            add_file(state_dir.join("rules.md"), "rules.md".into());
+            add_file(state_dir.join("state.md"), "state.md".into());
+        }
+        if let Some(extra) = self.extra_files.get() {
+            for (path, label) in extra() {
+                add_file(path, label);
             }
         }
 

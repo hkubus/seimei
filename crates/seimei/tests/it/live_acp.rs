@@ -126,6 +126,7 @@ async fn dsh_shikigami_live() {
             max_peer_turns: None,
             swarm: None,
             swarm_member: None,
+            owner_thread: None,
         })
         .await
         .unwrap();

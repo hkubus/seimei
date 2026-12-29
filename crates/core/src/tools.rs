@@ -3,7 +3,6 @@
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use seimei_proto::Permission;
@@ -20,20 +19,23 @@ use crate::paths::home;
 use crate::push::Push;
 use crate::sessions;
 use crate::tasks::Board;
+use crate::threads::{CreateThread, MAX_WORKER_BUDGET};
 use crate::transcripts::project_of;
 use crate::uploads::Uploads;
 use crate::usage::Usage;
 use crate::util::{as_text, chars, flag, now, truthy};
 use crate::watches::{self, DEFAULT_HOURS, NOTE_TRIGGERS, NewRule, TRIGGERS, WAKES, Watches, mins};
 use crate::workers::harness::transcript;
-use crate::workers::{ACTIVE, EFFORTS, MODELS, NewThread, Pool, Quote, Summon, Worker, slug};
+use crate::workers::{ACTIVE, EFFORTS, MODELS, Pool, Summon, Worker, slug};
 
 /// data/tools.json: the dispatcher's server, "shikigami" (ask, board, show_image, send_file, show_artifact, after_reboot, message_peer), and "session" (`seimei mcp`).
 pub(crate) static SERVER: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(include_str!("../data/tools.json")).expect("tools.json"));
 
-/// More running shikigami than this need the user's OK.
+/// More running shikigami than this need the user's OK when no thread budget applies.
 pub(crate) const MAX_RUNNING: usize = 5;
+/// Global daemon ceiling across Main and all project threads before asking the user.
+pub(crate) const GLOBAL_WORKER_CAP: usize = MAX_WORKER_BUDGET as usize;
 /// A peek's text, at most: it lands in the dispatcher's context and stays there until a compaction.
 const PEEK_MAX: usize = 4000;
 /// A full peek's last message, at most: a whole report, still bounded.
@@ -250,8 +252,6 @@ pub struct Tools {
     pub watches: Arc<Watches>,
     /// The dispatcher's harness has no question cards of its own: the ask tool stands in.
     pub ask: bool,
-    /// A side-thread offer waits for the end of the turn, to go under its reply.
-    pub offer: AtomicBool,
     /// The direct voice calls that are on, for end_call.
     pub line: Arc<crate::voice::Line>,
     /// The secrets the user gave on a card, for the secret tool.
@@ -733,20 +733,30 @@ impl Tools {
         self.handle_for(message, None).await
     }
 
-    /// One JSON-RPC message, optionally scoped to a side thread (media, artifacts, and cards emit into that thread).
-    pub async fn handle_for(self: Arc<Self>, message: Value, thread: Option<Arc<Worker>>) -> Option<Value> {
+    /// One JSON-RPC message, optionally scoped to a project thread id.
+    pub async fn handle_for(self: Arc<Self>, message: Value, thread_id: Option<String>) -> Option<Value> {
         let needs_spec = matches!(message["method"].as_str(), Some("initialize" | "tools/list"));
-        let spec = if needs_spec { self.spec() } else { Value::Null };
+        let spec = if needs_spec { self.spec_for(thread_id.as_deref()) } else { Value::Null };
         serve(&spec, message, |name, args| {
             let me = self.clone();
-            let thread = thread.clone();
-            async move { me.call_for(&name, &args, thread).await }
+            let tid = thread_id.clone();
+            async move { me.call_for(&name, &args, tid).await }
         })
         .await
     }
 
     /// One JSON-RPC message restricted to `allowed` tool names; None for a notification.
     pub async fn handle_allowed(self: Arc<Self>, message: Value, allowed: &[&str]) -> Option<Value> {
+        self.handle_allowed_for(message, allowed, None).await
+    }
+
+    /// One JSON-RPC message restricted to `allowed` tool names, optionally scoped to a project thread id.
+    pub async fn handle_allowed_for(
+        self: Arc<Self>,
+        message: Value,
+        allowed: &[&str],
+        thread_id: Option<String>,
+    ) -> Option<Value> {
         if message["method"] == "tools/call" {
             let name = message["params"]["name"].as_str().unwrap_or("");
             if !allowed.contains(&name) {
@@ -756,20 +766,28 @@ impl Tools {
             }
         }
         let needs_spec = matches!(message["method"].as_str(), Some("initialize" | "tools/list"));
-        let mut spec = if needs_spec { self.spec() } else { Value::Null };
+        let mut spec = if needs_spec { self.spec_for(thread_id.as_deref()) } else { Value::Null };
         if let Some(tools) = spec["tools"].as_array_mut() {
             tools.retain(|t| t["name"].as_str().is_some_and(|n| allowed.contains(&n)));
         }
-        serve(&spec, message, |name, args| async move { self.call_for(&name, &args, None).await }).await
+        serve(&spec, message, |name, args| async move { self.call_for(&name, &args, thread_id).await }).await
     }
 
-    /// The server as the harness sees it: summon offers the plugins' tool groups and config `[agents]`, and the watch tool lists the plugins' triggers too.
-    fn spec(&self) -> Value {
+    /// The server as the harness sees it: summon offers plugins and agents, watch includes plugin triggers, and thread callers omit Main-only voice tools.
+    fn spec_for(&self, thread_id: Option<&str>) -> Value {
         let mut spec = SERVER.clone();
-        if !self.ask
-            && let Some(tools) = spec["tools"].as_array_mut()
-        {
-            tools.retain(|t| t["name"] != "ask");
+        if let Some(tools) = spec["tools"].as_array_mut() {
+            if !self.ask {
+                tools.retain(|t| t["name"] != "ask");
+            }
+            if thread_id.is_some() {
+                tools.retain(|t| {
+                    !matches!(
+                        t["name"].as_str(),
+                        Some("voice_summary" | "end_call" | "mute_call" | "unmute_call")
+                    )
+                });
+            }
         }
         let empty = std::collections::BTreeMap::new();
         let agents = self.pool.agents.get().unwrap_or(&empty);
@@ -813,16 +831,19 @@ impl Tools {
         spec
     }
 
-    async fn call_for(self: Arc<Self>, name: &str, a: &Value, thread: Option<Arc<Worker>>) -> Value {
+    async fn call_for(self: Arc<Self>, name: &str, a: &Value, thread_id: Option<String>) -> Value {
         match name {
-            "summon" => self.summon(a).await,
-            "ask" => self.ask(a, thread.as_deref()).await,
-            "secret" => match thread.as_deref() {
-                Some(w) => self.secrets.tool_for(a, &w.name(), Some(&w.id)).await,
+            "summon" => self.summon(a, thread_id).await,
+            "ask" => self.ask(a, thread_id.as_deref()).await,
+            "secret" => match thread_id.as_deref() {
+                Some(tid) => {
+                    let who = self.pool.thread_name(tid).unwrap_or_else(|| "seimei".into());
+                    self.secrets.tool_for(a, &who, Some(tid)).await
+                }
                 None => self.secrets.tool(a).await,
             },
-            "threads" => self.threads(a).await,
-            "swarm" => self.swarm(a).await,
+            "threads" => self.threads(a, thread_id.as_deref()).await,
+            "swarm" => self.swarm(a, thread_id).await,
             "message" => {
                 let Some(w) = self.pool.find(&arg(a, "worker")) else { return text("No such shikigami.", true) };
                 let tid = arg(a, "task_id");
@@ -862,11 +883,18 @@ impl Tools {
                 let (ctx_used, compactions) =
                     tokio::task::spawn_blocking(move || w_stats.freshness_stats()).await.unwrap_or((0, 0));
                 let asked = w.state() == "asking";
+                let owner_thread = w.rec().owner_thread;
                 match w.send(&msg_text, None, vec![]).await {
                     Ok(()) => {
-                        // A message to a shikigami that asks answers it: its open card in the chat settles.
+                        // A message to a shikigami that asks answers it: its open card settles in its owning thread.
                         if asked {
-                            self.events.add(json!({"type": "worker", "event": "settled", "worker": w.id, "name": w.name(), "by": "seimei"}));
+                            self.pool.events_for(owner_thread.as_deref()).add(json!({
+                                "type": "worker",
+                                "event": "settled",
+                                "worker": w.id,
+                                "name": w.name(),
+                                "by": "seimei"
+                            }));
                         }
                         let mut said = format!("Sent to {}.{on}", w.name());
                         if let Some(notice) =
@@ -894,14 +922,22 @@ impl Tools {
                     return text(&format!("Adopting failed: context is one of {}", contexts.join(", ")), true);
                 }
                 let when = Some(arg(a, "when")).filter(|w| !w.is_empty()).unwrap_or_else(|| "idle".into());
+                let mut project = arg(a, "project");
+                if project.trim().is_empty()
+                    && let Some(tid) = thread_id.as_deref()
+                    && let Some(t) = self.pool.threads.get().and_then(|tm| tm.get(tid))
+                {
+                    project = t.project();
+                }
                 let wish = Wish {
                     name: arg(a, "name"),
                     model: arg(a, "model"),
                     effort: arg(a, "effort"),
                     context: arg(a, "context"),
                     close_window: flag(&a["close_window"]),
-                    project: arg(a, "project"),
+                    project,
                     task_id: arg(a, "task_id"),
+                    owner_thread: thread_id,
                 };
                 match self.adopter.request(&arg(a, "session"), &when, wish).await {
                     Ok(said) => text(&upper_first(&said), false),
@@ -961,8 +997,8 @@ impl Tools {
                 .unwrap_or_else(|e| text(&format!("The tool failed: {e}"), true))
             }
             _ => {
-                let (me, name, a, thread) = (self.clone(), name.to_string(), a.clone(), thread);
-                tokio::task::spawn_blocking(move || me.blocking_for(&name, &a, thread.as_deref()))
+                let (me, name, a) = (self.clone(), name.to_string(), a.clone());
+                tokio::task::spawn_blocking(move || me.blocking_for(&name, &a, thread_id.as_deref()))
                     .await
                     .unwrap_or_else(|e| text(&format!("The tool failed: {e}"), true))
             }
@@ -970,7 +1006,7 @@ impl Tools {
     }
 
     /// The swarm tool: create, add, status, post, pause, stop and close a swarm of shikigami.
-    async fn swarm(&self, a: &Value) -> Value {
+    async fn swarm(&self, a: &Value, thread_id: Option<String>) -> Value {
         let Some(swarms) = self.pool.swarms.get().cloned() else {
             return text("seimei cannot reach the swarms now", true);
         };
@@ -991,7 +1027,14 @@ impl Tools {
                         None => return text("Could not create the swarm: timeout_mins must be an integer.", true),
                     },
                 };
-                match swarms.create(&arg(a, "title"), &arg(a, "goal"), &arg(a, "cwd"), max_hops, timeout_mins) {
+                match swarms.create_for(
+                    &arg(a, "title"),
+                    &arg(a, "goal"),
+                    &arg(a, "cwd"),
+                    max_hops,
+                    timeout_mins,
+                    thread_id,
+                ) {
                     Ok(s) => text(
                         &format!(
                             "Swarm \"{}\" ({}) created. Add members with action=add; they see the goal and the board.",
@@ -1026,6 +1069,11 @@ impl Tools {
                 }
                 let quiet = a["quiet"].as_bool().unwrap_or(true);
                 let role = arg(a, "role");
+                let owner_project = s
+                    .owner_thread
+                    .as_deref()
+                    .and_then(|tid| self.pool.threads.get().and_then(|tm| tm.get(tid)))
+                    .map(|t| t.project());
                 let mut added: Vec<String> = vec![];
                 for (i, task) in tasks.iter().enumerate() {
                     let name = if tasks.len() > 1 { format!("{base}-{}", i + 1) } else { base.clone() };
@@ -1038,7 +1086,7 @@ impl Tools {
                         effort: Some(arg(a, "effort")).filter(|e| !e.is_empty()),
                         context: if arg(a, "context").is_empty() { "256k".into() } else { arg(a, "context") },
                         subagents: String::new(),
-                        project: None,
+                        project: owner_project.clone(),
                         link: None,
                         tools: (a["tools"].as_array().into_iter().flatten()).map(as_text).collect(),
                         mode: None,
@@ -1052,6 +1100,7 @@ impl Tools {
                         can_message: vec![],
                         max_peer_turns: None,
                         swarm: Some(s.id.clone()),
+                        owner_thread: s.owner_thread.clone(),
                         // The roster entry is registered inside summon, before the session starts, so the
                         // member's first tools/list and prompt already carry the swarm context.
                         swarm_member: Some(crate::swarm::SwarmMember {
@@ -1190,13 +1239,10 @@ impl Tools {
     }
 
     /// The question card AskUserQuestion raises, for a harness without one: the user's pick, or why there is none.
-    async fn ask(&self, a: &Value, thread: Option<&Worker>) -> Value {
+    async fn ask(&self, a: &Value, thread_id: Option<&str>) -> Value {
         let input = json!({"questions": [{"question": a["question"], "header": a["header"], "options": a["options"]}]});
-        let (who, wid) = match thread {
-            Some(w) => (w.name(), Some(w.id.as_str())),
-            None => ("seimei".into(), None),
-        };
-        match crate::permissions::ask_for(&self.pool.approvals, &who, wid, &input).await.permission {
+        let who = thread_id.and_then(|id| self.pool.thread_name(id)).unwrap_or_else(|| "seimei".into());
+        match crate::permissions::ask_for(&self.pool.approvals, &who, thread_id, &input).await.permission {
             Permission::Allow { updated_input, .. } => {
                 let answers = updated_input.map(|u| u["answers"].clone()).unwrap_or_default();
                 let picked = answers.as_object().into_iter().flatten().map(|(_, v)| as_text(v)).next();
@@ -1206,7 +1252,7 @@ impl Tools {
         }
     }
 
-    async fn summon(&self, a: &Value) -> Value {
+    async fn summon(&self, a: &Value, thread_id: Option<String>) -> Value {
         let opt = |k: &str| Some(arg(a, k)).filter(|s| !s.is_empty());
         let harness = opt("harness").or_else(|| self.pool.default_harness().map(String::from));
         let agent_models = harness.as_deref().and_then(|h| self.pool.agent(h)).filter(|a| !a.models.is_empty());
@@ -1214,12 +1260,35 @@ impl Tools {
         if !bad.is_empty() {
             return text(&bad, true);
         }
-        let running = self.pool.running();
-        if running >= MAX_RUNNING && a["confirmed"] != true {
+        let owner_thread =
+            thread_id.as_deref().and_then(|id| self.pool.threads.get().and_then(|tm| tm.get(id)));
+        let total_running = self.pool.running();
+        let confirmed = a["confirmed"] == true;
+        if let Some(budget) = owner_thread.as_ref().and_then(|t| t.worker_budget()) {
+            let own_running = self.pool.running_for(thread_id.as_deref());
+            if total_running >= GLOBAL_WORKER_CAP && !confirmed {
+                return text(
+                    &format!(
+                        "{total_running} shikigami are already running globally (daemon cap {GLOBAL_WORKER_CAP}). \
+                         Ask the user before starting more, then call again with confirmed=true."
+                    ),
+                    true,
+                );
+            }
+            if own_running >= budget as usize && !confirmed {
+                return text(
+                    &format!(
+                        "This thread already has {own_running} running shikigami (worker budget {budget}). Wait for \
+                         one to finish or ask the user before starting more, then call again with confirmed=true."
+                    ),
+                    true,
+                );
+            }
+        } else if total_running >= MAX_RUNNING && !confirmed {
             return text(
                 &format!(
-                    "{running} shikigami are already running. Ask the user before starting more, then call again with \
-                     confirmed=true."
+                    "{total_running} shikigami are already running. Ask the user before starting more, then call again \
+                     with confirmed=true."
                 ),
                 true,
             );
@@ -1260,6 +1329,7 @@ impl Tools {
             opt("context").unwrap_or_else(|| crate::plan::get().contexts().last().copied().unwrap_or("256k").into());
         let task_brief = arg(a, "task");
         let brief_len = task_brief.chars().count();
+        let project = opt("project").or_else(|| owner_thread.as_ref().map(|t| t.project()).filter(|p| !p.is_empty()));
         let s = Summon {
             name: arg(a, "name"),
             task: task_brief,
@@ -1268,7 +1338,7 @@ impl Tools {
             effort: opt("effort"),
             context,
             subagents: opt("subagent_model").unwrap_or_default(),
-            project: opt("project"),
+            project,
             link: opt("task_id"),
             tools,
             mode: opt("mode"),
@@ -1283,6 +1353,7 @@ impl Tools {
             max_peer_turns,
             swarm: opt("swarm_id"),
             swarm_member: None,
+            owner_thread: thread_id,
         };
         let w = match self.pool.summon(s).await {
             Ok(w) => w,
@@ -1389,7 +1460,7 @@ impl Tools {
         self.blocking_for(name, a, None)
     }
 
-    fn blocking_for(&self, name: &str, a: &Value, thread: Option<&Worker>) -> Value {
+    fn blocking_for(&self, name: &str, a: &Value, thread_id: Option<&str>) -> Value {
         let s = |k: &str| arg(a, k);
         match name {
             "workers" => self.workers(a),
@@ -1445,22 +1516,35 @@ impl Tools {
                 }
                 text(&capped(&head, &lines, &full), false)
             }
-            "show_image" | "send_file" => match thread {
-                Some(w) => share_with(|ev| w.add(ev), &self.files, &self.uploads, &self.pool.denied(), name, a, json!({})),
-                None => share(&self.events, &self.files, &self.uploads, &self.pool.denied(), name, a, json!({})),
-            },
-            "show_artifact" => match thread {
-                Some(w) => share_artifact_with(|ev| w.add(ev), &self.artifacts, &self.pool.denied(), a, json!({})),
-                None => share_artifact(&self.events, &self.artifacts, &self.pool.denied(), a, json!({})),
-            },
+            "show_image" | "send_file" => {
+                let log = self.pool.events_for(thread_id);
+                share(&log, &self.files, &self.uploads, &self.pool.denied(), name, a, json!({}))
+            }
+            "show_artifact" => {
+                let log = self.pool.events_for(thread_id);
+                share_artifact(&log, &self.artifacts, &self.pool.denied(), a, json!({}))
+            }
             "tasks" => {
-                let (t, error) = self.board.lock().unwrap().tool(a);
+                let mut patched = None;
+                if a["action"] == "add"
+                    && arg(a, "project").trim().is_empty()
+                    && let Some(tid) = thread_id
+                    && let Some(t) = self.pool.threads.get().and_then(|tm| tm.get(tid))
+                {
+                    let proj = t.project();
+                    if !proj.is_empty() {
+                        let mut v = a.clone();
+                        v["project"] = json!(proj);
+                        patched = Some(v);
+                    }
+                }
+                let (t, error) = self.board.lock().unwrap().tool(patched.as_ref().unwrap_or(a));
                 text(&t, error)
             }
             "notify" => {
                 let level = Some(s("level")).filter(|l| !l.is_empty()).unwrap_or("normal".into());
                 let key = Some(s("key")).filter(|k| !k.is_empty());
-                let n = self.push.ping(&s("title"), &s("body"), &level, key.as_deref(), a["reply"] == true);
+                let n = self.push.ping_for(thread_id, &s("title"), &s("body"), &level, key.as_deref(), a["reply"] == true);
                 let said = if n > 0 {
                     format!("Sent to {n} phone(s).")
                 } else {
@@ -1564,7 +1648,7 @@ impl Tools {
                 text(&lines.join("\n"), false)
             }
             "alias" => self.alias(a),
-            "watch" => self.watch(a),
+            "watch" => self.watch(a, thread_id),
             "memory_search" => self.memory_search(a),
             "session_peek" => self.session_peek(a),
             "session_message" => self.session_message(a),
@@ -1574,84 +1658,175 @@ impl Tools {
         }
     }
 
-    /// Side threads: list, read, send, start, offer.
-    async fn threads(&self, a: &Value) -> Value {
-        let found = self.pool.thread(&arg(a, "thread"));
+    /// Project threads: list, read, send, create (Main-only), stop, notify_main (thread-only).
+    async fn threads(&self, a: &Value, caller_thread: Option<&str>) -> Value {
+        let Some(tm) = self.pool.threads.get().cloned() else {
+            return text("seimei cannot reach project threads now.", true);
+        };
         let said = arg(a, "text").trim().to_string();
-        match (a["action"].as_str(), found) {
-            (Some("list"), _) => text(&self.thread_lines(), false),
-            (Some("read" | "send"), None) => text("No such side thread.", true),
-            (Some("read"), Some(w)) => {
-                let r = w.rec();
-                let head = format!("side thread \"{}\" ({}), {}, started {}:", r.name, w.id, r.state, since(r.created));
-                text(&format!("{head}\n{}", self.pool.thread_transcript(&w)), false)
+        match a["action"].as_str() {
+            Some("list") => text(&self.thread_lines(&tm), false),
+            Some("read") => {
+                let Some(t) = tm.find(&arg(a, "thread")) else { return text("No such thread.", true) };
+                let m = t.meta();
+                let row = tm.row(&t);
+                let head = format!(
+                    "thread \"{}\" ({}) [project {}], {}, cwd {}, started {}:",
+                    m.name,
+                    t.id,
+                    m.project,
+                    as_text(&row["state"]),
+                    m.cwd,
+                    since(m.created)
+                );
+                text(&format!("{head}\n{}", tm.transcript(&t)), false)
             }
-            (Some("send"), Some(w)) if !said.is_empty() => {
-                match self.pool.thread_say(&w, &said, None, vec![], true, Default::default()).await {
-                    Ok(()) => text(&format!("Sent to \"{}\"; its answer comes back to you.", w.name()), false),
-                    Err(e) => text(&e, true),
+            Some("send") => {
+                let Some(t) = tm.find(&arg(a, "thread")) else { return text("No such thread.", true) };
+                if said.is_empty() {
+                    return text("text is required.", true);
                 }
-            }
-            (Some("start"), _) if !said.is_empty() => {
-                let q = arg(a, "quote");
-                let quote = match self.chat_message(&q, false) {
-                    Some(ev) => Some(Quote { id: ev["id"].as_i64().unwrap_or(0), text: as_text(&ev["text"]) }),
-                    None if q.trim().is_empty() => None,
-                    None => return text("No message in the chat holds those words.", true),
+                if caller_thread == Some(t.id.as_str()) {
+                    return text("Cannot send a cross-thread message to yourself.", true);
+                }
+                let from = match caller_thread {
+                    Some(cid) => tm
+                        .name_of(cid)
+                        .map(|n| format!("thread \"{n}\" ({cid})"))
+                        .unwrap_or_else(|| format!("thread ({cid})")),
+                    None => "seimei".into(),
                 };
-                let t = NewThread { text: said, quote, by_seimei: true, ..NewThread::default() };
-                match self.pool.start_thread(t).await {
-                    Ok(w) => text(
-                        &format!("Started the side thread \"{}\" ({}); its answer comes back to you.", w.name(), w.id),
-                        false,
-                    ),
-                    Err(e) => text(&e, true),
-                }
+                t.set_reply_to(caller_thread.map(String::from));
+                t.dispatcher.send_peer(&from, &said);
+                text(&format!("Sent to thread \"{}\" ({}); its answer comes back to you.", t.name(), t.id), false)
             }
-            (Some("send" | "start"), _) => text("text is the message.", true),
-            (Some("offer"), _) => {
-                let q = arg(a, "quote");
-                if q.trim().is_empty() {
-                    self.offer.store(true, Ordering::SeqCst);
-                    return text("The chip goes under your reply when this turn ends.", false);
+            Some("create") => {
+                // Enforce hierarchy depth <= 2: only Main (depth 0) can spawn project threads (depth 1).
+                if caller_thread.is_some() {
+                    return text("Only Main can create project threads (hierarchy depth <= 2).", true);
                 }
-                match self.offer_on(Some(&q)) {
-                    Ok(()) => text("Offered under that reply.", false),
-                    Err(e) => text(&e, true),
+                let opt = |k: &str| Some(arg(a, k)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                let name = opt("name").unwrap_or_default();
+                if name.is_empty() {
+                    return text("create needs name.", true);
                 }
+                let worker_budget = match a.get("worker_budget") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let parsed = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+                        match parsed.and_then(|n| u32::try_from(n).ok()).filter(|&n| n >= 1) {
+                            Some(n) => Some(n.min(MAX_WORKER_BUDGET)),
+                            None => {
+                                return text(
+                                    &format!("worker_budget must be an integer between 1 and {MAX_WORKER_BUDGET}."),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                };
+                let req = CreateThread {
+                    name,
+                    project: opt("project"),
+                    cwd: opt("cwd"),
+                    harness: opt("harness"),
+                    model: opt("model"),
+                    effort: opt("effort"),
+                    mode: opt("mode"),
+                    instructions: opt("instructions"),
+                    goal: opt("goal"),
+                    worker_budget,
+                    spawned_by: Some("main".into()),
+                    pinned: flag(&a["pinned"]),
+                };
+                let t = match tm.create(req) {
+                    Ok(t) => t,
+                    Err(e) => return text(&format!("Could not create thread: {e}"), true),
+                };
+                let mut msg = format!("Created project thread \"{}\" ({}) [project {}].", t.name(), t.id, t.project());
+                if let Some(b) = t.worker_budget() {
+                    msg += &format!(" Worker budget: {b}.");
+                }
+                if !said.is_empty() {
+                    t.set_reply_to(None);
+                    t.dispatcher.send_peer("seimei", &said);
+                    msg += " Sent your opening message; its reply comes back to you.";
+                }
+                text(&msg, false)
             }
-            _ => text("action is list, read, send, start or offer.", true),
+            Some("stop") => {
+                let Some(t) = tm.find(&arg(a, "thread")) else { return text("No such thread.", true) };
+                if caller_thread.is_some_and(|cid| cid != t.id) {
+                    return text("Only Main can stop another project thread.", true);
+                }
+                t.dispatcher.interrupt();
+                text(&format!("Interrupted thread \"{}\" ({}).", t.name(), t.id), false)
+            }
+            Some("notify_main") => {
+                let Some(cid) = caller_thread else {
+                    return text("notify_main is only for project threads.", true);
+                };
+                if said.is_empty() {
+                    return text("text is required.", true);
+                }
+                let kind_raw = arg(a, "kind");
+                let kind = match kind_raw.trim() {
+                    "" | "milestone" => "milestone",
+                    "blocker" => "blocker",
+                    other => {
+                        return text(&format!("kind must be 'milestone' or 'blocker', not '{other}'."), true);
+                    }
+                };
+                let name = tm.name_of(cid).unwrap_or_else(|| cid.to_string());
+                let line = format!("thread \"{name}\" ({cid}) {kind}: {said}");
+                self.pool.notify_for(None, &line, true, Some(&format!("thread:{cid}:{kind}")));
+                text(&format!("Notified Main ({kind})."), false)
+            }
+            _ => text("action is list, read, send, create, stop or notify_main.", true),
         }
     }
 
-    /// The threads for the dispatcher, newest first: open ones, then the newest archived.
-    fn thread_lines(&self) -> String {
+    /// Project threads for agents, pinned and newest first: open ones, then up to 20 archived.
+    fn thread_lines(&self, tm: &crate::threads::ThreadManager) -> String {
         let mut lines = vec![];
         let mut archived = 0;
-        for w in self.pool.threads() {
-            let row = self.pool.thread_row(&w);
+        for t in tm.list() {
+            let row = tm.row(&t);
             if row["archived"] == true {
                 archived += 1;
                 if archived > 20 {
                     continue;
                 }
             }
-            let mut line = format!("{} \"{}\": {}", w.id, as_text(&row["name"]), as_text(&row["state"]));
-            let n = row["unread"].as_u64().unwrap_or(0);
-            if n > 0 {
-                line += &format!(", {n} unread");
+            let mut line = format!(
+                "{} \"{}\" [project {}]: {}, {}/{}, cwd {}",
+                t.id,
+                as_text(&row["name"]),
+                as_text(&row["project"]),
+                as_text(&row["state"]),
+                as_text(&row["harness"]),
+                as_text(&row["model"]),
+                as_text(&row["cwd"]),
+            );
+            if row["pinned"] == true {
+                line += ", pinned";
             }
             if row["archived"] == true {
                 line += ", archived";
             }
-            if row["sent"].as_u64().unwrap_or(0) > 0 {
-                line += &format!(", sent to you {}x", row["sent"]);
+            let n = row["unread"].as_u64().unwrap_or(0);
+            if n > 0 {
+                line += &format!(", {n} unread");
             }
-            if let Some(s) = row["shikigami"].as_str() {
-                line += &format!(", became shikigami {s}");
+            let cards = row["pending_cards"].as_u64().unwrap_or(0);
+            if cards > 0 {
+                line += &format!(", {cards} open card(s)");
             }
-            if row["by"] == "seimei" {
-                line += ", started by you";
+            if let Some(b) = row["worker_budget"].as_u64() {
+                line += &format!(", budget {b}");
+            }
+            if let Some(g) = row["goal"].as_str().filter(|g| !g.is_empty()) {
+                line += &format!(", goal: {}", chars(g, 120));
             }
             line += &format!(", last activity {}", since(row["updated"].as_f64().unwrap_or(0.0)));
             let last = as_text(&row["last"]);
@@ -1660,39 +1835,11 @@ impl Tools {
             }
             lines.push(line);
         }
-        if lines.is_empty() { "No side threads.".into() } else { lines.join("\n") }
-    }
-
-    /// The newest chat message (only seimei's, or the user's too) holding these words.
-    fn chat_message(&self, quote: &str, only_seimei: bool) -> Option<crate::events::Event> {
-        let flat = |t: &str| t.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
-        let q = flat(quote.trim_matches(['"', '\'', ' ']).trim_end_matches(['…', '.']));
-        if q.chars().count() < 3 {
-            return None;
-        }
-        let kinds: &[&str] = if only_seimei { &["assistant"] } else { &["assistant", "user"] };
-        let recent = self.events.before(None, 3000);
-        recent.into_iter().rev().find(|e| {
-            kinds.contains(&e["type"].as_str().unwrap_or(""))
-                && e["lane"] != "t"
-                && flat(&as_text(&e["text"])).contains(&q)
-        })
-    }
-
-    /// An "Ask on the side" chip under one of the dispatcher's chat replies: the one holding the quote, else its newest.
-    pub fn offer_on(&self, quote: Option<&str>) -> Result<(), String> {
-        let ev = match quote {
-            Some(q) => self.chat_message(q, true).ok_or("No reply of yours in the chat holds those words.")?,
-            None => (self.events.before(None, 200).into_iter().rev())
-                .find(|e| e["type"] == "assistant" && e["lane"] != "t")
-                .ok_or("No reply of yours in the chat yet.")?,
-        };
-        self.events.add(json!({"type": "offer", "re": ev["id"], "lane": "c"}));
-        Ok(())
+        if lines.is_empty() { "No project threads.".into() } else { lines.join("\n") }
     }
 
     /// Watch rules: add, list, remove.
-    fn watch(&self, a: &Value) -> Value {
+    fn watch(&self, a: &Value, thread_id: Option<&str>) -> Value {
         match a["action"].as_str() {
             Some("list") => text(&self.watches.listing(), false),
             Some("remove") => {
@@ -1776,6 +1923,7 @@ impl Tools {
                     shikigami: vec![],
                     sessions: vec![],
                     bundle: flag(&a["bundle"]),
+                    owner_thread: thread_id.map(String::from),
                 };
                 let wakes = WAKES.contains(&rule.trigger.as_str());
                 let hook = rule.trigger == "webhook";
@@ -1830,8 +1978,9 @@ impl Tools {
                 // A shell command or a door to the internet waits for the user's card, whatever the permission mode, as seimei's other cards do.
                 if let Some(card) = card {
                     // A blocking thread: it may wait on the runtime.
+                    let who = thread_id.and_then(|id| self.pool.thread_name(id)).unwrap_or_else(|| "seimei".into());
                     let outcome =
-                        tokio::runtime::Handle::current().block_on(self.pool.approvals.hold(card, "seimei", None));
+                        tokio::runtime::Handle::current().block_on(self.pool.approvals.hold(card, &who, thread_id));
                     if outcome != "approved" {
                         return text(&format!("Not added: the user {outcome} the card."), false);
                     }
@@ -2151,6 +2300,9 @@ impl Tools {
                 if let Some(t) = w["worktree"].as_object().filter(|t| t["removed"] != true) {
                     line += &format!(" (worktree on {} of {})", as_text(&t["branch"]), as_text(&t["repo"]));
                 }
+                if let Some(tn) = w["owner_thread_name"].as_str().filter(|s| !s.is_empty()) {
+                    line += &format!(" [thread {tn}]");
+                }
                 if w["quiet"] == true {
                     line += ", quiet";
                 }
@@ -2257,7 +2409,6 @@ mod tests {
             secrets: Arc::new(crate::secrets::Secrets::new(&dir, events.clone(), approvals.clone())),
             memory: Arc::new(crate::memory::MemoryIndex::new(dir.join("memory"), dir.join("notes.md"))),
             ask: false,
-            offer: Default::default(),
         });
 
         let mut sub = events.subscribe();

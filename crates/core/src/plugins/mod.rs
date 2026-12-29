@@ -479,17 +479,23 @@ impl Plugins {
         t
     }
 
-    /// A session token scoped strictly to `seimei` with an explicit tool allowlist.
-    fn scoped_token(&self, who: &str, allowed: &[String]) -> String {
+    /// A session token scoped strictly to `seimei` with an explicit tool allowlist and optional owning thread id.
+    fn scoped_token(&self, who: &str, worker: Option<&str>, allowed: &[String]) -> String {
         let mut tokens = self.tokens.lock().unwrap();
         let plugins = vec!["seimei".into()];
-        if let Some((t, g)) = tokens.iter_mut().find(|(_, g)| g.who == who && g.worker.is_none()) {
+        if let Some((t, g)) = tokens.iter_mut().find(|(_, g)| g.who == who && g.worker.as_deref() == worker) {
             g.plugins = plugins;
             g.seimei_tools = Some(allowed.to_vec());
             return t.clone();
         }
         let t = token_urlsafe(24);
-        let g = Grant { who: who.into(), worker: None, plugins, seimei_tools: Some(allowed.to_vec()), root: None };
+        let g = Grant {
+            who: who.into(),
+            worker: worker.map(String::from),
+            plugins,
+            seimei_tools: Some(allowed.to_vec()),
+            root: None,
+        };
         tokens.insert(t.clone(), g);
         t
     }
@@ -695,7 +701,17 @@ impl Plugins {
 
     /// Scoped `seimei` MCP server entries (HTTP when available, plus stdio fallback) carrying an allowlist of tool names.
     pub fn scoped_seimei_server(&self, who: &str, allowed: &[String]) -> (Map<String, Value>, Map<String, Value>) {
-        let token = self.scoped_token(who, allowed);
+        self.scoped_seimei_server_for(who, None, allowed)
+    }
+
+    /// Scoped `seimei` MCP server entries attributed to an optional owning thread id.
+    pub fn scoped_seimei_server_for(
+        &self,
+        who: &str,
+        thread: Option<&str>,
+        allowed: &[String],
+    ) -> (Map<String, Value>, Map<String, Value>) {
+        let token = self.scoped_token(who, thread, allowed);
         let scope = Self::toolset_scope(allowed.iter().map(String::as_str));
         let stdio = Map::from_iter([
             ("command".into(), json!(self.exe)),

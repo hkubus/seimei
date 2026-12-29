@@ -106,7 +106,6 @@ fn rig(name: &str) -> Rig {
         secrets: Arc::new(seimei_core::secrets::Secrets::new(&state, events.clone(), approvals.clone())),
         memory: Arc::new(seimei_core::memory::MemoryIndex::new(state.join("memory"), state.join("notes.md"))),
         ask: false,
-        offer: Default::default(),
     });
     // The plugin socket serves the shikigami server the fake agent starts for its own tools.
     tokio::spawn(plugins.listen(approvals));
@@ -155,6 +154,7 @@ fn summon(work: &Path, name: &str, task: &str, swarm: Option<String>) -> Summon 
         max_peer_turns: None,
         swarm,
         swarm_member: None,
+        owner_thread: None,
     }
 }
 
@@ -572,7 +572,6 @@ async fn swarm_mcp_urls_and_early_tools_list_isolate_caches_from_standalone_work
         secrets: Arc::new(seimei_core::secrets::Secrets::new(&state, events.clone(), approvals.clone())),
         memory: Arc::new(seimei_core::memory::MemoryIndex::new(state.join("memory"), state.join("notes.md"))),
         ask: false,
-        offer: Default::default(),
     });
 
     // 1. Summon a standalone worker first (simulates priming a client descriptor cache).
@@ -740,7 +739,6 @@ async fn swarm_acp_config_options_propagate_model_effort_and_reasoning_events() 
         secrets: Arc::new(seimei_core::secrets::Secrets::new(&state, events.clone(), approvals.clone())),
         memory: Arc::new(seimei_core::memory::MemoryIndex::new(state.join("memory"), state.join("notes.md"))),
         ask: false,
-        offer: Default::default(),
     });
 
     let mut live_sub = events.subscribe_client();

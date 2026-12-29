@@ -312,20 +312,6 @@ fn options(spec: Spec) -> Options {
             opts.settings = Some(harness::settings(&spec.deny, None));
             opts.extra_args = vec![("name".into(), Some(format!("shikigami {}", spec.label)))];
         }
-        Role::Thread => {
-            opts.permission_mode = Some(spec.mode);
-            opts.can_use_tool = true;
-            opts.allowed_tools = [vec!["mcp__seimei".into()], spec.allowed_tools].concat();
-            opts.include_partial_messages = true;
-            opts.system_prompt = SystemPrompt::Preset { append: Some(spec.prompt) };
-            opts.disallowed_tools =
-                harness::OFF_TOOLS.iter().chain(&harness::DISPATCHER_OFF).map(|t| t.to_string()).collect();
-            opts.skills = Some(vec![]);
-            opts.sdk_mcp_servers = vec!["seimei".into()];
-            opts.hooks = harness::hooks(&["done", "style"]);
-            opts.settings = Some(harness::settings(&spec.deny, None));
-            opts.extra_args = vec![("name".into(), Some(format!("side thread {}", spec.label)))];
-        }
     }
     opts.env = env;
     opts
