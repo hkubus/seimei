@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::app::header::spage_back_badge;
 use crate::app::{SeimeiApp, local_image_api_path};
 use crate::assets::{Icon, icon};
-use crate::components::markdown::render_markdown;
+use crate::components::markdown::{render_markdown, render_selectable_text};
 use crate::components::widgets::{
     apply_stateful_group_radii, count_badge, empty_state, icon_btn, icon_btn_titled, tonal_pill,
 };
@@ -2128,7 +2128,11 @@ pub fn render_detail_page_responsive(
                                 bubble = bubble.child(frow);
                             }
                             if !text.is_empty() {
-                                bubble = bubble.child(text.to_string());
+                                bubble = bubble.child(render_selectable_text(
+                                    text.to_string(),
+                                    format!("det-ubub-txt-{ev_key}"),
+                                    t.on_primary_container.with_alpha(0.24),
+                                ));
                             }
 
                             let mut wrap = div().w_full().flex().flex_col().items_end().gap(px(3.0));
@@ -2229,7 +2233,13 @@ pub fn render_detail_page_responsive(
                             }
                         }
                         "question" | "asking" => {
-                            timeline = timeline.child(render_question_card(&title, text, t, app.freeze_motion));
+                            timeline = timeline.child(render_question_card(
+                                &title,
+                                text,
+                                &format!("det-q-{ev_key}"),
+                                t,
+                                app.freeze_motion,
+                            ));
                         }
                         "assistant" if !text.is_empty() => {
                             let k_ts = ev_key.clone();
@@ -2380,7 +2390,7 @@ pub fn render_detail_page_responsive(
                         .font(mono_font())
                         .text_size(px(11.5))
                         .text_color(t.text_3)
-                        .child(tail.join("\n")),
+                        .child(render_selectable_text(tail.join("\n"), "det-live-tail", t.primary.with_alpha(0.30))),
                 );
             }
             timeline = timeline.child(live_box);
@@ -2403,7 +2413,7 @@ pub fn render_detail_page_responsive(
             && let Some(q) = &w.question
             && !q.is_empty()
         {
-            timeline = timeline.child(render_question_card(&w.name, q, t, app.freeze_motion));
+            timeline = timeline.child(render_question_card(&w.name, q, &format!("det-wq-{id}"), t, app.freeze_motion));
         }
 
         // Interactive session AskUserQuestion `.qcard` (`P2-F05`, `P0-A02`).
@@ -2861,7 +2871,7 @@ pub fn render_detail_page_responsive(
     div().absolute().inset_0().occlude().child(page)
 }
 
-fn render_question_card(name: &str, question: &str, t: &SeimeiTheme, freeze_motion: bool) -> Div {
+fn render_question_card(name: &str, question: &str, key: &str, t: &SeimeiTheme, freeze_motion: bool) -> Div {
     div()
         .w_full()
         .p(px(16.0))
@@ -2888,7 +2898,11 @@ fn render_question_card(name: &str, question: &str, t: &SeimeiTheme, freeze_moti
                 .line_height(px(24.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.on_warn_container)
-                .child(question.to_string()),
+                .child(render_selectable_text(
+                    question.to_string(),
+                    key.to_string(),
+                    t.on_warn_container.with_alpha(0.24),
+                )),
         )
 }
 

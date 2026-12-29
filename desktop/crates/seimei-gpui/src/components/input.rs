@@ -511,26 +511,34 @@ impl TextInput {
             cx.stop_propagation();
             return;
         }
-        if cmd && (key == "c" || key == "x") {
+        if cmd && !mods.alt && (key.eq_ignore_ascii_case("c") || key.eq_ignore_ascii_case("x")) {
             let range = self.selected_byte_range();
-            if !range.is_empty() && !self.masked {
-                crate::app::chat_actions::write_clipboard_text(self.value[range.clone()].to_string(), cx);
-                if key == "x" {
-                    self.history.record(&self.value, self.cursor, self.selection_anchor, EditKind::Other, false);
-                    self.value.replace_range(range.clone(), "");
-                    self.cursor = range.start;
-                    self.selection_anchor = None;
-                    self.marked_range = None;
-                    self.last_shaped = None;
-                    self.vertical_nav_x = None;
-                    self.logical_nav_col = None;
-                    self.ensure_caret_visible = true;
-                    self.history.finish_edit(EditKind::Other, self.cursor, false);
-                    self.emit_change(window, cx);
-                    cx.notify();
+            if !range.is_empty() {
+                if !self.masked {
+                    crate::app::chat_actions::write_clipboard_text(self.value[range.clone()].to_string(), cx);
+                    if key.eq_ignore_ascii_case("x") {
+                        self.history.record(&self.value, self.cursor, self.selection_anchor, EditKind::Other, false);
+                        self.value.replace_range(range.clone(), "");
+                        self.cursor = range.start;
+                        self.selection_anchor = None;
+                        self.marked_range = None;
+                        self.last_shaped = None;
+                        self.vertical_nav_x = None;
+                        self.logical_nav_col = None;
+                        self.ensure_caret_visible = true;
+                        self.history.finish_edit(EditKind::Other, self.cursor, false);
+                        self.emit_change(window, cx);
+                        cx.notify();
+                    }
                 }
+                cx.stop_propagation();
+                return;
             }
-            cx.stop_propagation();
+            if key.eq_ignore_ascii_case("x") {
+                cx.stop_propagation();
+                return;
+            }
+            // Empty selection on Ctrl/Cmd+C: let it bubble to root so selected message text can copy.
             return;
         }
         if cmd && key == "v" {

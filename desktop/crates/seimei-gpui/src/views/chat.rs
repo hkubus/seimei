@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::app::{SeimeiApp, local_image_api_path};
 use crate::assets::{Icon, icon};
-use crate::components::markdown::render_markdown;
+use crate::components::markdown::{render_markdown, render_selectable_styled, render_selectable_text};
 use crate::components::widgets::{
     apply_stateful_group_radii, count_badge, filled_pill, icon_btn, text_btn, tonal_pill,
 };
@@ -1551,6 +1551,8 @@ fn render_user_bubble(
     }
 
     if !text.is_empty() {
+        let sel_col = t.on_primary_container.with_alpha(0.24);
+        let sel_el = render_selectable_text(text.to_string(), format!("u-msg-txt-{}", ev.id), sel_col);
         if voiced {
             let text_row = div()
                 .max_w_full()
@@ -1559,10 +1561,10 @@ fn render_user_bubble(
                 .items_start()
                 .gap(px(6.0))
                 .child(div().pt(px(3.0)).flex_shrink_0().child(icon(Icon::Voice, 15.0, t.on_primary_container)))
-                .child(div().min_w_0().flex_shrink(1.0).child(text.to_string()));
+                .child(div().min_w_0().flex_shrink(1.0).child(sel_el));
             bubble = bubble.child(text_row);
         } else {
-            bubble = bubble.child(text.to_string());
+            bubble = bubble.child(sel_el);
         }
     } else if voiced {
         bubble = bubble.child(icon(Icon::Voice, 16.0, t.on_primary_container));
@@ -1654,7 +1656,11 @@ fn render_pending_bubble(app: &SeimeiApp, pm: &PendingMessage, cx: &mut Context<
     }
 
     if !pm.text.is_empty() {
-        bubble = bubble.child(pm.text.clone());
+        bubble = bubble.child(render_selectable_text(
+            pm.text.clone(),
+            format!("pm-txt-{}", pm.cid),
+            t.on_primary_container.with_alpha(0.24),
+        ));
     }
 
     if is_failed {
@@ -1935,9 +1941,13 @@ fn render_turn_trace(
                     body = body.child(render_call_row(app, &format!("tr-{event_id}-{idx}"), row, t, cx));
                 }
                 TraceEntry::Thought(txt) => {
-                    body = body.child(
-                        div().px(px(8.0)).py(px(4.0)).text_size(px(12.5)).text_color(t.text_3).child(txt.clone()),
-                    );
+                    body = body.child(div().px(px(8.0)).py(px(4.0)).text_size(px(12.5)).text_color(t.text_3).child(
+                        render_selectable_text(
+                            txt.clone(),
+                            format!("tr-thought-{event_id}-{idx}"),
+                            t.primary.with_alpha(0.30),
+                        ),
+                    ));
                 }
                 TraceEntry::Interim { text, .. } => {
                     body = body.child(
@@ -1948,7 +1958,11 @@ fn render_turn_trace(
                             .bg(t.container)
                             .text_size(px(12.5))
                             .text_color(t.text_2)
-                            .child(text.clone()),
+                            .child(render_selectable_text(
+                                text.clone(),
+                                format!("tr-interim-{event_id}-{idx}"),
+                                t.primary.with_alpha(0.30),
+                            )),
                     );
                 }
             }
@@ -2039,14 +2053,19 @@ fn render_call_row(app: &SeimeiApp, key: &str, row: &ToolCallRow, t: &SeimeiThem
             .flex_col()
             .gap(px(6.0));
         if let Some(cmd) = &row.command {
-            det = det.child(div().text_color(t.text).child(format!("$ {cmd}")));
+            det = det.child(div().text_color(t.text).child(render_selectable_text(
+                format!("$ {cmd}"),
+                format!("call-cmd-{key}"),
+                t.primary.with_alpha(0.30),
+            )));
         }
         if let Some(out) = &row.output {
-            det = det.child(
-                div()
-                    .text_color(if row.failed { t.error } else { t.text_2 })
-                    .child(out.chars().take(2000).collect::<String>()),
-            );
+            det =
+                det.child(div().text_color(if row.failed { t.error } else { t.text_2 }).child(render_selectable_text(
+                    out.chars().take(2000).collect::<String>(),
+                    format!("call-out-{key}"),
+                    t.primary.with_alpha(0.30),
+                )));
         }
         wrap = wrap.child(det);
     }
@@ -2169,7 +2188,11 @@ fn render_activity_group(app: &SeimeiApp, group: &ActivityGroup, cx: &mut Contex
                             .text_size(px(12.5))
                             .line_height(px(18.0))
                             .text_color(t.text_3)
-                            .child(txt.clone()),
+                            .child(render_selectable_text(
+                                txt.clone(),
+                                format!("ag-thought-{gid}-{idx}"),
+                                t.primary.with_alpha(0.30),
+                            )),
                     );
                 }
             }
@@ -2258,7 +2281,7 @@ fn format_expiry(expires: f64, now: f64) -> (String, &'static str) {
     (format!("{}h {}m left", rem / 3600, (rem % 3600) / 60), tone)
 }
 
-fn render_diff_body(detail: &str, expanded: bool, t: &SeimeiTheme) -> (Div, bool) {
+fn render_diff_body(detail: &str, expanded: bool, key: &str, t: &SeimeiTheme) -> (Div, bool) {
     let mut lines = detail.lines();
     let path = shorten_home(lines.next().unwrap_or(""));
     let mut rest: Vec<&str> = lines.collect();
@@ -2279,33 +2302,55 @@ fn render_diff_body(detail: &str, expanded: bool, t: &SeimeiTheme) -> (Div, bool
         .line_height(px(19.0))
         .flex()
         .flex_col()
-        .gap(px(1.0));
+        .gap(px(4.0));
 
     if !path.is_empty() {
-        box_el = box_el.child(div().mb(px(4.0)).text_color(t.text_3).child(path));
+        box_el = box_el.child(div().text_color(t.text_3).child(render_selectable_text(
+            path,
+            format!("{key}-path"),
+            t.primary.with_alpha(0.30),
+        )));
     }
-    for line in shown {
-        if line.starts_with('-') {
-            box_el = box_el.child(
-                div()
-                    .px(px(4.0))
-                    .rounded(px(3.0))
-                    .bg(t.error_container.with_alpha(0.35))
-                    .text_color(t.error)
-                    .child((*line).to_string()),
-            );
-        } else if line.starts_with('+') {
-            box_el = box_el.child(
-                div()
-                    .px(px(4.0))
-                    .rounded(px(3.0))
-                    .bg(t.ok_container.with_alpha(0.35))
-                    .text_color(t.ok)
-                    .child((*line).to_string()),
-            );
-        } else {
-            box_el = box_el.child(div().px(px(4.0)).text_color(t.text).child((*line).to_string()));
+    if !shown.is_empty() {
+        let mut raw = String::new();
+        let mut highlights = Vec::new();
+        for (idx, line) in shown.iter().enumerate() {
+            if idx > 0 {
+                raw.push('\n');
+            }
+            let start = raw.len();
+            raw.push_str(line);
+            let end = raw.len();
+            if start < end {
+                if line.starts_with('-') {
+                    highlights.push((
+                        start..end,
+                        gpui::HighlightStyle {
+                            color: Some(t.error),
+                            background_color: Some(t.error_container.with_alpha(0.35)),
+                            ..Default::default()
+                        },
+                    ));
+                } else if line.starts_with('+') {
+                    highlights.push((
+                        start..end,
+                        gpui::HighlightStyle {
+                            color: Some(t.ok),
+                            background_color: Some(t.ok_container.with_alpha(0.35)),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
         }
+        let shared = SharedString::from(raw);
+        let styled = gpui::StyledText::new(shared.clone()).with_highlights(highlights);
+        box_el = box_el.child(div().text_color(t.text).child(render_selectable_styled(
+            shared,
+            styled,
+            format!("{key}-body"),
+            t.primary.with_alpha(0.30),
+        )));
     }
     (box_el, is_long)
 }
@@ -2765,7 +2810,7 @@ pub(crate) fn render_approval_card_with_prefix(
         let eid_exp = ev.id;
         let is_long: bool;
         if is_perm && is_edit {
-            let (diff_el, long) = render_diff_body(detail, expanded, t);
+            let (diff_el, long) = render_diff_body(detail, expanded, &format!("{prefix}-diff-{}", ev.id), t);
             is_long = long;
             card = card.child(diff_el);
         } else if is_perm && is_plan {
@@ -2802,7 +2847,11 @@ pub(crate) fn render_approval_card_with_prefix(
                     .text_size(px(13.5))
                     .line_height(px(20.0))
                     .text_color(t.text)
-                    .child(display_cmd),
+                    .child(render_selectable_text(
+                        display_cmd,
+                        format!("{prefix}-appr-det-{}", ev.id),
+                        t.primary.with_alpha(0.30),
+                    )),
             );
         }
         if is_long {

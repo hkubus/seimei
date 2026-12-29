@@ -2189,10 +2189,24 @@ impl SeimeiApp {
         cx.notify();
     }
 
+    fn handle_root_capture_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Copy non-input selections even inside overlays that stop key propagation in bubble phase.
+        if crate::components::markdown::is_copy_shortcut(ev)
+            && !self.is_editable_focused(window, cx)
+            && crate::components::markdown::copy_active_selection(cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+
     fn handle_root_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if is_emergency_stop_key(ev) {
             self.host.emergency_stop();
             self.show_snack("Emergency stop sent; computer input blocked 60s".into(), None, cx);
+            return;
+        }
+        if crate::components::markdown::is_copy_shortcut(ev) && crate::components::markdown::copy_active_selection(cx) {
+            cx.stop_propagation();
             return;
         }
         if self.handle_chat_slash_key(ev, window, cx) {
@@ -2205,6 +2219,11 @@ impl SeimeiApp {
                 || self.state.agent_row_menu.take().is_some()
                 || self.state.detail.as_mut().and_then(|d| d.detail_context_menu.take()).is_some()
             {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if crate::components::markdown::clear_active_selection() {
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -2351,6 +2370,8 @@ impl Render for SeimeiApp {
         );
         self.overlay_focus.sync(overlay_layer, &self.root_focus, window, cx);
 
+        crate::components::markdown::set_root_focus(self.root_focus.clone());
+
         let mut root = div()
             .id("seimei-root")
             .relative()
@@ -2360,6 +2381,7 @@ impl Render for SeimeiApp {
             .font(sans_font())
             .text_size(px(14.0))
             .track_focus(&self.root_focus)
+            .capture_key_down(cx.listener(Self::handle_root_capture_key_down))
             .on_key_down(cx.listener(Self::handle_root_key_down));
 
         if !self.state.authenticated {
@@ -3228,6 +3250,224 @@ mod tests {
             (max_end + off_end).abs() <= 2.0,
             "expected animate_to_bottom to settle at bottom, max={max_end} off={off_end}"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn drag_select_and_ctrl_c_copy_works_in_chat_and_detail_views() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-copytest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            app.state.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 1,
+                    "t": 1700000001.0,
+                    "type": "user",
+                    "text": "User selectable message alpha beta"
+                }))
+                .unwrap(),
+            );
+            app.state.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 2,
+                    "t": 1700000002.0,
+                    "type": "assistant",
+                    "text": "Assistant paragraph hello world\n\n```rust\nlet answer = 42;\n```"
+                }))
+                .unwrap(),
+            );
+            app.state.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 3,
+                    "t": 1700000003.0,
+                    "type": "approval",
+                    "aid": "a-copy-1",
+                    "action": "command",
+                    "title": "Run check",
+                    "detail": "cargo test --workspace"
+                }))
+                .unwrap(),
+            );
+            app.state.events_rev = 1;
+            app
+        });
+
+        let drag_and_copy = |win: &mut gpui::TestAppWindow<SeimeiApp>,
+                             key: &str,
+                             focus_composer: bool,
+                             shortcut: &str|
+         -> String {
+            win.draw();
+            let bounds = crate::components::markdown::test_text_bounds(key)
+                .unwrap_or_else(|| panic!("expected selectable text bounds for key '{key}'"));
+            assert!(bounds.size.width > px(10.0) && bounds.size.height > px(10.0));
+            let start = point(bounds.origin.x + px(4.0), bounds.origin.y + px(8.0));
+            let end = point(bounds.origin.x + bounds.size.width.min(px(160.0)), bounds.origin.y + px(8.0));
+
+            win.update(|app, window, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+                if focus_composer {
+                    let fh = app.composer_input.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                } else {
+                    window.focus(&app.root_focus, cx);
+                }
+            });
+            win.draw();
+
+            win.simulate_event(gpui::MouseMoveEvent {
+                position: start,
+                pressed_button: None,
+                modifiers: Default::default(),
+            });
+            win.simulate_event(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Left,
+                position: start,
+                modifiers: Default::default(),
+                click_count: 1,
+                first_mouse: false,
+            });
+            win.simulate_event(gpui::MouseMoveEvent {
+                position: end,
+                pressed_button: Some(gpui::MouseButton::Left),
+                modifiers: Default::default(),
+            });
+            win.simulate_event(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Left,
+                position: end,
+                modifiers: Default::default(),
+                click_count: 1,
+            });
+            win.draw();
+
+            let (owner, selected) = crate::components::markdown::test_active_selection()
+                .unwrap_or_else(|| panic!("expected non-empty selection for key '{key}'"));
+            assert_eq!(owner, key);
+            assert!(!selected.is_empty(), "selection text must be non-empty for '{key}'");
+
+            // Mouse-down in selectable text must move focus out of the composer to root_focus.
+            let root_focused = win.update(|app, window, _| app.root_focus.is_focused(window));
+            assert!(root_focused, "drag selection should blur composer to root_focus for '{key}'");
+
+            if focus_composer {
+                win.update(|app, window, cx| {
+                    let fh = app.composer_input.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                });
+                win.draw();
+            }
+
+            win.simulate_keystroke(shortcut);
+            let clip = win.read(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).unwrap_or_default();
+            assert_eq!(
+                clip, selected,
+                "{shortcut} failed for key '{key}' (focus_composer={focus_composer}): selected={selected:?}, clip={clip:?}"
+            );
+            clip
+        };
+
+        // Assistant paragraph (unfocused + focused composer + ctrl-shift-c).
+        let a_unfocused = drag_and_copy(&mut win, "ev-2-b0", false, "ctrl-c");
+        assert!(a_unfocused.contains("Assistant"), "unexpected assistant slice: {a_unfocused:?}");
+        assert!(!win.read(|app, _| app.is_timestamp_expanded(2)), "drag selection must not toggle message timestamp");
+        let a_focused = drag_and_copy(&mut win, "ev-2-b0", true, "ctrl-c");
+        assert_eq!(a_focused, a_unfocused);
+        let a_shift = drag_and_copy(&mut win, "ev-2-b0", false, "ctrl-shift-c");
+        assert_eq!(a_shift, a_unfocused);
+
+        // Code block (unfocused + focused composer).
+        let c_unfocused = drag_and_copy(&mut win, "code-txt-ev-2-b1", false, "ctrl-c");
+        assert!(
+            c_unfocused.contains("answer") || c_unfocused.contains("let"),
+            "unexpected code slice: {c_unfocused:?}"
+        );
+        let c_focused = drag_and_copy(&mut win, "code-txt-ev-2-b1", true, "ctrl-c");
+        assert_eq!(c_focused, c_unfocused);
+
+        // User bubble text (unfocused + focused composer).
+        let u_unfocused = drag_and_copy(&mut win, "u-msg-txt-1", false, "ctrl-c");
+        assert!(u_unfocused.contains("User"), "unexpected user slice: {u_unfocused:?}");
+        assert!(
+            !win.read(|app, _| app.is_timestamp_expanded(1)),
+            "drag selection must not toggle user bubble timestamp"
+        );
+        let u_focused = drag_and_copy(&mut win, "u-msg-txt-1", true, "ctrl-c");
+        assert_eq!(u_focused, u_unfocused);
+
+        // Approval card detail body (scroll to bottom first so it clears the composer dock).
+        win.update(|app, _, _| app.chat_scroll.scroll_to_bottom());
+        win.draw();
+        let appr_copy = drag_and_copy(&mut win, "chat-appr-det-3", false, "ctrl-c");
+        assert!(appr_copy.contains("cargo"), "unexpected approval slice: {appr_copy:?}");
+
+        // Escape clears the active selection.
+        win.simulate_keystroke("escape");
+        win.draw();
+        assert!(crate::components::markdown::test_active_selection().is_none());
+
+        // Composer with its own selection still copies its own selection on Ctrl+C.
+        win.update(|app, window, cx| {
+            app.composer_input.update(cx, |inp, cx| {
+                inp.set_value("composer text", cx);
+                inp.select_all(cx);
+            });
+            let fh = app.composer_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        win.draw();
+        win.simulate_keystroke("ctrl-c");
+        let comp_clip = win.read(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).unwrap_or_default();
+        assert_eq!(comp_clip, "composer text");
+
+        // Detail view user bubble + assistant message.
+        win.update(|app, window, cx| {
+            let mut d = DetailPageState::new(
+                DetailKind::Worker("w-copy".into()),
+                false,
+                serde_json::json!({ "name": "CopyWorker", "state": "idle" }),
+            );
+            d.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 10,
+                    "t": 1700000010.0,
+                    "type": "user",
+                    "text": "Detail user prompt text"
+                }))
+                .unwrap(),
+            );
+            d.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 11,
+                    "t": 1700000011.0,
+                    "type": "assistant",
+                    "text": "Detail assistant reply text"
+                }))
+                .unwrap(),
+            );
+            app.state.detail = Some(d);
+            window.focus(&app.root_focus, cx);
+            cx.notify();
+        });
+        let du = drag_and_copy(&mut win, "det-ubub-txt-10", false, "ctrl-c");
+        assert!(du.contains("Detail"), "unexpected detail user slice: {du:?}");
+        let da = drag_and_copy(&mut win, "det-11-b0", false, "ctrl-c");
+        assert!(da.contains("Detail"), "unexpected detail assistant slice: {da:?}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

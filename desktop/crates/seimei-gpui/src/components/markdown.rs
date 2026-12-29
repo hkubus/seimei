@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Div, Element, ElementId, Entity, FontStyle,
-    FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
-    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, RenderImage,
-    SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window, div, px,
+    AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Div, Element, ElementId, Entity, FocusHandle,
+    FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
+    RenderImage, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, Window, div, px,
 };
 use seimei_client::markdown::{Block, Inline, parse_markdown};
 use seimei_client::tex::{format_latex, needs_2d_layout, render_latex_svg};
@@ -35,6 +35,22 @@ struct ActiveTextSelection {
 
 static ACTIVE_SELECTION: OnceLock<Mutex<Option<ActiveTextSelection>>> = OnceLock::new();
 static LOCAL_IMG_PREFETCHED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+#[cfg(test)]
+static TEST_TEXT_BOUNDS: OnceLock<Mutex<HashMap<String, Bounds<Pixels>>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn test_text_bounds(key: &str) -> Option<Bounds<Pixels>> {
+    TEST_TEXT_BOUNDS.get()?.lock().ok()?.get(key).copied()
+}
+
+#[cfg(test)]
+pub(crate) fn test_active_selection() -> Option<(String, String)> {
+    let g = ACTIVE_SELECTION.get()?.lock().ok()?;
+    let sel = g.as_ref()?;
+    let a = floor_char_boundary(&sel.text, sel.anchor.min(sel.focus));
+    let b = floor_char_boundary(&sel.text, sel.anchor.max(sel.focus));
+    (a < b).then(|| (sel.owner.clone(), sel.text[a..b].to_string()))
+}
 
 /// Removes a path from the prefetch cache so a failed prefetch can be retried.
 /// P1 fix: called when a media prefetch fails.
@@ -54,6 +70,81 @@ thread_local! {
     static MD_PARSE_CACHE: RefCell<MdParseCache> = RefCell::new(HashMap::new());
     static MATH_IMG_CACHE: RefCell<HashMap<(u64, String), MathImgEntry>> = RefCell::new(HashMap::new());
     static INLINE_RUNS_CACHE: RefCell<InlineRunsCache> = RefCell::new(HashMap::new());
+    static ROOT_FOCUS: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
+}
+
+/// Records the root window focus handle so starting a text drag blurs focused inputs without dropping root key routing.
+pub(crate) fn set_root_focus(handle: FocusHandle) {
+    ROOT_FOCUS.with(|slot| *slot.borrow_mut() = Some(handle));
+}
+
+pub(crate) fn is_copy_shortcut(ev: &KeyDownEvent) -> bool {
+    let m = ev.keystroke.modifiers;
+    !m.alt && (m.control || m.platform) && ev.keystroke.key.eq_ignore_ascii_case("c")
+}
+
+/// Copies the active non-input selection to the OS clipboard and returns true if text was copied.
+pub(crate) fn copy_active_selection(cx: &App) -> bool {
+    let copied = ACTIVE_SELECTION.get().and_then(|slot| {
+        let g = slot.lock().ok()?;
+        let sel = g.as_ref()?;
+        let a = floor_char_boundary(&sel.text, sel.anchor.min(sel.focus));
+        let b = floor_char_boundary(&sel.text, sel.anchor.max(sel.focus));
+        (a < b).then(|| sel.text[a..b].to_string())
+    });
+    if let Some(txt) = copied {
+        crate::app::chat_actions::write_clipboard_text(txt, cx);
+        true
+    } else {
+        false
+    }
+}
+
+/// Clears any active non-input selection and returns true if one was cleared.
+pub(crate) fn clear_active_selection() -> bool {
+    if let Some(slot) = ACTIVE_SELECTION.get()
+        && let Ok(mut g) = slot.lock()
+        && g.take().is_some()
+    {
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn render_selectable_text(
+    text: impl Into<SharedString>,
+    key: impl Into<String>,
+    selection_color: Hsla,
+) -> AnyElement {
+    let raw_text: SharedString = text.into();
+    let styled = StyledText::new(raw_text.clone());
+    render_selectable_styled(raw_text, styled, key, selection_color)
+}
+
+pub(crate) fn render_selectable_styled(
+    raw_text: SharedString,
+    text: StyledText,
+    key: impl Into<String>,
+    selection_color: Hsla,
+) -> AnyElement {
+    // Wrap in a flex-col container so Taffy always invokes StyledText layout measurement before paint.
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(SelectableStyledText {
+            key: key.into(),
+            raw_text,
+            text,
+            links: Vec::new(),
+            code_ranges: Vec::new(),
+            code_bg: gpui::transparent_black(),
+            app_entity: None,
+            selection_color,
+        })
+        .into_any_element()
 }
 
 /// Clears markdown parse, inline-run, prefetch, and math raster caches and returns evicted math `RenderImage`s.
@@ -736,6 +827,10 @@ impl Element for SelectableStyledText {
         window: &mut Window,
         cx: &mut App,
     ) -> Hitbox {
+        #[cfg(test)]
+        if let Ok(mut map) = TEST_TEXT_BOUNDS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            map.insert(self.key.clone(), bounds);
+        }
         self.text.prepaint(None, inspector_id, bounds, state, window, cx);
         window.insert_hitbox(bounds, HitboxBehavior::Normal)
     }
@@ -814,6 +909,7 @@ impl Element for SelectableStyledText {
         window.set_cursor_style(if over_link { CursorStyle::PointingHand } else { CursorStyle::IBeam }, hitbox);
 
         // Clear our selection when the user clicks outside this element (Capture phase runs before target Bubble).
+        // Copy (Ctrl/Cmd+C) and Escape are handled at the root view because non-focusable elements are not on dispatch_path.
         if sel_range.is_some() {
             let key_clear = self.key.clone();
             let hitbox_clear = hitbox.clone();
@@ -823,38 +919,6 @@ impl Element for SelectableStyledText {
                     && !hitbox_clear.is_hovered(window)
                     && let Ok(mut g) = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None)).lock()
                     && g.as_ref().is_some_and(|s| s.owner == key_clear)
-                {
-                    *g = None;
-                    cx.notify(current_view);
-                }
-            });
-
-            // Copy active selection on Ctrl/Cmd+C.
-            let key_copy = self.key.clone();
-            window.on_key_event(move |event: &KeyDownEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Capture {
-                    return;
-                }
-                let key = event.keystroke.key.as_str();
-                let mods = &event.keystroke.modifiers;
-                let cmd = mods.control || mods.platform;
-                if cmd && key == "c" {
-                    let copied = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None)).lock().ok().and_then(|g| {
-                        let sel = g.as_ref()?;
-                        if sel.owner != key_copy {
-                            return None;
-                        }
-                        let a = floor_char_boundary(&sel.text, sel.anchor.min(sel.focus));
-                        let b = floor_char_boundary(&sel.text, sel.anchor.max(sel.focus));
-                        (a < b).then(|| sel.text[a..b].to_string())
-                    });
-                    if let Some(txt) = copied {
-                        crate::app::chat_actions::write_clipboard_text(txt, cx);
-                        cx.stop_propagation();
-                    }
-                } else if key == "escape"
-                    && let Ok(mut g) = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None)).lock()
-                    && g.as_ref().is_some_and(|s| s.owner == key_copy)
                 {
                     *g = None;
                     cx.notify(current_view);
@@ -870,6 +934,9 @@ impl Element for SelectableStyledText {
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || !hitbox_down.is_hovered(window) {
                 return;
+            }
+            if let Some(rf) = ROOT_FOCUS.with(|slot| slot.borrow().clone()) {
+                window.focus(&rf, cx);
             }
             let idx = layout_down.index_for_position(event.position).unwrap_or_else(|i| i);
             let idx = floor_char_boundary(&raw_down, idx);
@@ -953,26 +1020,33 @@ impl Element for SelectableStyledText {
         // Finish selection; if no drag occurred inside a link range, open the link.
         let key_up = self.key.clone();
         let layout_up = text_layout;
+        let hitbox_up = hitbox.clone();
         let links_up = std::mem::take(&mut self.links);
         let app_up = self.app_entity.clone();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                 return;
             }
             let slot = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None));
             let mut click_anchor = None;
             let mut changed = false;
+            let mut suppress_parent_click = false;
             if let Ok(mut g) = slot.lock()
                 && let Some(sel) = g.as_mut()
                 && sel.owner == key_up
-                && sel.dragging
             {
-                sel.dragging = false;
-                if !sel.drag_moved && sel.anchor == sel.focus {
-                    click_anchor = Some(sel.anchor);
-                    *g = None;
+                if sel.dragging {
+                    sel.dragging = false;
+                    if !sel.drag_moved && sel.anchor == sel.focus {
+                        click_anchor = Some(sel.anchor);
+                        *g = None;
+                    } else {
+                        suppress_parent_click = true;
+                    }
+                    changed = true;
+                } else if event.click_count >= 2 && sel.anchor != sel.focus && hitbox_up.is_hovered(window) {
+                    suppress_parent_click = true;
                 }
-                changed = true;
             }
             if let Some(down_ix) = click_anchor
                 && !links_up.is_empty()
@@ -980,6 +1054,7 @@ impl Element for SelectableStyledText {
             {
                 for (range, action) in &links_up {
                     if range.contains(&down_ix) && range.contains(&up_ix) {
+                        suppress_parent_click = true;
                         match action {
                             LinkAction::Web(url) => {
                                 if let Some(link) = crate::views::parse_seimei_deep_link(url) {
@@ -1005,6 +1080,9 @@ impl Element for SelectableStyledText {
                         break;
                     }
                 }
+            }
+            if suppress_parent_click {
+                cx.stop_propagation();
             }
             if changed {
                 cx.notify(current_view);
