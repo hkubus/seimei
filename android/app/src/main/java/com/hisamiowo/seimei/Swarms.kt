@@ -116,8 +116,10 @@ fun SwarmCard(s: Swarm, onClick: () -> Unit) {
             Column(Modifier.weight(1f)) {
                 Text(s.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(swarmStatusText(s) + " · ${s.members.size} ${if (s.members.size == 1) "member" else "members"}",
-                    style = MaterialTheme.typography.labelMedium, color = swarmStatusColor(s), maxLines = 1)
+                val sub = swarmStatusText(s) +
+                    " · ${s.members.size} ${if (s.members.size == 1) "member" else "members"}" +
+                    if (s.ownerThreadName.isNotEmpty()) " · ${s.ownerThreadName}" else ""
+                Text(sub, style = MaterialTheme.typography.labelMedium, color = swarmStatusColor(s), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             // Hops spent of the budget, then the cost when the server has priced it.
             Column(horizontalAlignment = Alignment.End) {

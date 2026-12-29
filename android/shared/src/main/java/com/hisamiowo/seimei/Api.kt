@@ -82,6 +82,11 @@ class Api(server: String) {
         return JSONObject(String(call(req)))
     }
 
+    suspend fun patch(path: String, body: JSONObject = JSONObject()): JSONObject {
+        val req = request(path).patch(body.toString().toRequestBody(JSON)).build()
+        return JSONObject(String(call(req)))
+    }
+
     suspend fun delete(path: String): JSONObject {
         val req = request(path).delete().build()
         return JSONObject(String(call(req)))

@@ -149,7 +149,7 @@ fun Drawer(vm: Model) {
             ListRow(vm.brand, spec, bg = t.primaryContainer, color = t.onPrimaryContainer, lead = { Glyph(20.dp) }) { vm.go(Screen.Home) }
         }
         item("r1") { Rule() }
-        item("h-threads") { Head("Side threads", spec, Screen.Threads) }
+        item("h-threads") { Head("Threads", spec, Screen.Threads) }
         items(vm.threads.take(3), key = { "t" + it.str("id") }) { th ->
             val u = th.optInt("unread")
             ListRow(th.str("name"), spec, lead = { Ico(Icons.thread, 18.dp) }, trail = if (u > 0) ({ CountBadge(u) }) else null) {
@@ -459,8 +459,8 @@ fun Threads(vm: Model) {
     val all = vm.allThreads ?: vm.threads
     val (archived, open) = all.partition { it.optBoolean("archived") }
     Screen { spec ->
-        item("h") { Label("Side threads", t.text2) }
-        if (all.isEmpty()) item("none") { T("No side threads", Modifier.padding(top = 30.dp), BODY, t.text3, align = TextAlign.Center) }
+        item("h") { Label("Threads", t.text2) }
+        if (all.isEmpty()) item("none") { T("No threads", Modifier.padding(top = 30.dp), BODY, t.text3, align = TextAlign.Center) }
         items(open, key = { "o" + it.str("id") }) { th -> ThreadRow(vm, th, spec) }
         if (archived.isNotEmpty()) item("ha") { Label("Archived", t.text3) }
         items(archived, key = { "a" + it.str("id") }) { th -> ThreadRow(vm, th, spec) }

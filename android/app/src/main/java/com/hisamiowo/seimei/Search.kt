@@ -43,7 +43,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
-// The Search tab (api/search): what was said in the chat, the side threads and the shikigami, newest first; a hit opens where it was said.
+// The Search tab (api/search): what was said in the chat, project threads, and shikigami, newest first; a hit opens where it was said.
 
 /** How long typing pauses before it searches. */
 private const val WAIT_MS = 250L
@@ -85,7 +85,7 @@ fun SearchTab(vm: Seimei) {
                     Loader(36.dp, contained = false)
                 } else {
                     Text(if (first) "Search your history" else "No matches", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-                    Text(if (first) "Search messages, side threads, and agents" else "All search terms must appear in the same message.",
+                    Text(if (first) "Search messages, threads, and agents" else "All search terms must appear in the same message.",
                         Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium, color = x.text3, textAlign = TextAlign.Center)
                 }
             }
@@ -114,7 +114,7 @@ private fun HitRow(h: JSONObject, i: Int, n: Int, brand: String, onClick: () -> 
                     Text(if (where == "chat") brand else h.str("name"), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyLarge,
                         fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val tag = when (where) {
-                        "thread" -> "Side thread"
+                        "thread" -> "Thread"
                         "worker" -> "Shikigami"
                         else -> if (h.str("lane") == "t") "Trajectory" else ""
                     }

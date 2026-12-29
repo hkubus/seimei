@@ -93,9 +93,13 @@ data class Agent(
     /** When true, its events do not wake the dispatcher. */
     val quiet: Boolean = false,
     val find: List<String> = emptyList(),
-    /** A side thread's tile wears the thread icon; sent: how often it went to seimei. */
     val icon: ImageVector? = null,
     val sent: Int = 0,
+    val pinned: Boolean = false,
+    val pendingCards: Int = 0,
+    val unread: Int = 0,
+    val ownerThread: String = "",
+    val ownerThreadName: String = "",
 )
 
 fun JSONObject.context(): Int? = if (has("context") && !isNull("context")) optInt("context") else null
@@ -113,6 +117,7 @@ fun fromWorker(w: JSONObject): Agent {
         bad = st == "failed", end = st, archived = w.optBoolean("archived"), quiet = w.optBoolean("quiet"),
         find = listOf(w.str("name"), w.str("task"), w.str("summary"),
             w.optJSONObject("now")?.let { "${it.str("id")} ${it.str("title")}" } ?: ""),
+        ownerThread = w.str("owner_thread"), ownerThreadName = w.str("owner_thread_name"),
     )
 }
 
@@ -133,22 +138,31 @@ fun fromSession(s: JSONObject, seen: JSONObject): Agent {
     )
 }
 
-/** A side thread as a row of the lists and the page's header: the agents' idle tile wearing the thread icon. */
+/** A project thread as a row of the lists. */
 fun fromThread(t: JSONObject): Agent {
     val card = t.str("card")
-    val work = t.str("state") in setOf("running", "starting")
+    val cards = maxOf(0, t.optInt("pending_cards"))
+    val isAsk = cards > 0 || card.isNotEmpty()
+    val work = t.optBoolean("busy") || t.str("state") in setOf("running", "starting")
     val state = when {
-        card.isNotEmpty() -> "ask"
+        isAsk -> "ask"
         work -> "work"
         else -> "idle"
     }
     val line = when {
-        card.isNotEmpty() -> card
-        work -> t.optJSONObject("doing")?.let { workerLine(JSONObject().put("doing", it)) }?.ifEmpty { null } ?: "Working"
-        t.str("shikigami").isNotEmpty() -> "Became a shikigami"
-        else -> t.str("last")
+        isAsk -> card.ifEmpty { "${maxOf(1, cards)} waiting" }
+        work -> t.optJSONObject("doing")?.let { workerLine(JSONObject().put("doing", it)) }?.ifEmpty { null }
+            ?: t.str("turn_doing").ifEmpty { "Working" }
+        t.str("last").isNotEmpty() -> t.str("last")
+        t.str("cwd").isNotEmpty() -> t.str("cwd")
+        else -> "Ready to chat"
     }
-    return Agent("thread", t.str("id"), t.str("name"), "", t.context(), state, t.optDouble("updated", 0.0), line,
-        fresh = t.optInt("unread") > 0, archived = t.optBoolean("archived"),
-        find = listOf(t.str("name"), t.str("last"), t.str("quote")), icon = Icons.thread, sent = t.optInt("sent"))
+    val ts = t.optDouble("updated", 0.0).let { if (it > 0 && !it.isNaN()) it else t.optDouble("created", 0.0) }
+    val u = maxOf(0, t.optInt("unread"))
+    return Agent(
+        "thread", t.str("id"), t.str("name"), t.str("project"), t.context(), state, ts, line,
+        fresh = u > 0, archived = t.optBoolean("archived"),
+        find = listOf(t.str("name"), t.str("project"), t.str("cwd"), t.str("last")),
+        icon = Icons.thread, pinned = t.optBoolean("pinned"), pendingCards = cards, unread = u,
+    )
 }

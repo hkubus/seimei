@@ -180,33 +180,62 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     var threadArchOpen by mutableStateOf(false)
     var threadArchQuery by mutableStateOf("")
-    /** Whether the chat itself is in front of the user: its tab, no page over it, the app on screen. */
-    val chatInView get() = tab == "chat" && page == null && foreground
+    var showCreateThread by mutableStateOf(false)
+    var threadSettingsId by mutableStateOf<String?>(null)
+    var threadMetrics by mutableStateOf<JSONObject?>(null)
+        private set
+    var tasksShowAllProjects by mutableStateOf(false)
+
+    val activeThread: JSONObject?
+        get() = activeThreadId?.let { id ->
+            threads.firstOrNull { it.str("id") == id } ?: allThreads?.firstOrNull { it.str("id") == id }
+        }
+
+    val activeTasksProjectFilter: String?
+        get() = activeThread?.str("project")?.trim()?.ifEmpty { null }
+
+    /** Whether Main chat itself is in front of the user: its tab, Main active, no page over it, the app on screen. */
+    val chatInView get() = tab == "chat" && activeThreadId == null && page == null && foreground
     var attachments by mutableStateOf<List<Attachment>>(emptyList())
         private set
 
     private var firstId = 0L
+    private var threadSwitchGen = 0
     private var backgroundSince = 0L
     private val images = LruCache<String, ImageBitmap>(48)
     private var allFetched = 0L
 
     override val isReady get() = phase == Phase.Ready
     override val clientName = "phone"
-    override fun currentView() = if (page != null) "page" else tab
+    override fun currentView(): String = when {
+        page != null -> "page"
+        tab == "chat" && activeThreadId != null -> "thread:$activeThreadId"
+        else -> tab
+    }
     override fun asrScreen() = if (page != null) "agents" else tab
-    override fun onPresenceView(view: String) { Push.onChat = view == "chat"; if (view == "chat") Push.cancel(getApplication(), "reply") }
+    override fun onPresenceView(view: String) {
+        Push.onChat = view == "chat"
+        if (view == "chat") Push.cancel(getApplication(), "reply")
+        else if (view.startsWith("thread:")) Push.cancel(getApplication(), view)
+    }
     override fun onBrandChanged(brand: String) = Push.syncChannels(getApplication())
     override fun onServerThemeChanged() { themeMode = prefs.themeMode; accent = prefs.accent }
     override fun onSpeedChanged(speed: Double) { CallService.call?.changeSpeed(speed) }
     override fun onStreamOpen() { awaySince = null; loadBoard() }
+    override fun onActiveThreadReconnected() { activeThreadId?.let { refreshActiveThread(it) } }
     override suspend fun onBeforeRestore() { if (board == null) board = storedBoard.await() }
     override fun onHistoryMeta(r: JSONObject) { if (r.has("harnesses")) applyHello(r) }
     override fun onHistoryLoaded() = shown()
     override fun onExtraStreamEvent(type: String, ev: JSONObject) { if (type == "tasks") takeBoard(ev) }
     override fun onWorkersTaken() { if (tab == "agents") refreshAll() }
     override fun onThreadsTaken(moved: Boolean) { if (tab == "threads" && (threadArchOpen || moved)) loadThreads() }
-    override fun onThreadViewed(pg: Page) = seenSoon(pg)
-    override fun onPageClosed() { if (tab == "chat") unread = 0; presence() }
+    override fun onThreadViewed(pg: Page) = seenThreadSoon(pg.id, pg.last)
+    override fun onThreadChatEvent(tid: String, ev: JSONObject) {
+        if (ev.str("type") == "approval_done") Push.settled(getApplication(), ev.str("aid"))
+        if (System.currentTimeMillis() / 1000.0 - ev.optDouble("t", 0.0) < 60) spoken(ev)?.let { said = it }
+        if (lastId > 0) seenThreadSoon(tid, lastId)
+    }
+    override fun onPageClosed() { if (tab == "chat" && activeThreadId == null) unread = 0; presence() }
 
     override fun onConnectStart(scope: CoroutineScope, began: Long): Job {
         awaySince = null
@@ -577,12 +606,17 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         }
     }
 
-    /** Up to `limit` more of the chat, from before its first event. Caller holds `olderLock`. */
+    /** Up to `limit` more of the chat or active project thread, from before its first event. Caller holds `olderLock`. */
     private suspend fun olderPage(limit: Int) {
         if (!hasOlder) return
+        val targetThread = activeThreadId
+        val beforeId = firstId
         loadingOlder = true
         try {
-            val evs = api.get("api/history?before=$firstId&limit=$limit").getJSONArray("events")
+            val path = if (targetThread != null) "api/threads/$targetThread?before=$beforeId&limit=$limit"
+                else "api/history?before=$beforeId&limit=$limit"
+            val evs = api.get(path).getJSONArray("events")
+            if (activeThreadId != targetThread) return
             if (evs.length() > 0) {
                 events.addAll(0, List(evs.length()) { evs.getJSONObject(it) })
                 firstId = events[0].optLong("id")
@@ -591,7 +625,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             hasOlder = evs.length() > 0 && firstId > 1
         } catch (_: IOException) {
         } finally {
-            loadingOlder = false
+            if (activeThreadId == targetThread) loadingOlder = false
         }
     }
 
@@ -679,7 +713,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         tab = t
         when (t) {
             "chat" -> {
-                if (page == null) unread = 0
+                if (page == null && activeThreadId == null) unread = 0
             }
             "agents" -> refreshAll(force = true)
             "threads" -> {
@@ -709,7 +743,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     fun openWorker(id: String) = openPage("worker", id)
 
-    fun openThread(id: String) = openPage("thread", id)
+    fun openThread(id: String) = selectThread(id)
 
     fun openSession(pid: Long) = openPage("session", pid.toString())
 
@@ -795,75 +829,136 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         if (pg.kind == "worker") launchIo { pg.metrics = api.get("api/workers/${pg.id}/metrics").optJSONObject("metrics") }
     }
 
-    // ---------- side threads ----------
+    // ---------- project threads ----------
 
-    /** A new side thread, from the top bar or about a message of seimei's: a page with no thread yet, until the first send. */
-    fun openDraft(quote: ReplyTo? = null) {
-        opening++
-        stopPagePoll()
-        val row = JSONObject().put("name", "").put("state", "new")
-        if (quote != null) row.put("quote", JSONObject().put("id", quote.id).put("text", quote.text))
-        page = Page("thread", "").also { it.row = row }
+    /** Switches the unified Chat/Trajectory/Tasks shell between Main (`null`) and a project thread. */
+    fun selectThread(target: String?, targetLane: String? = null, gotoKey: String? = null) {
+        if (page != null) closePage()
+        if (swarmOpen != null) closeSwarm()
+        tab = "chat"
+        if (targetLane != null) lane = targetLane
+        if (activeThreadId != target) {
+            swapActiveThread(target)
+            attachments = emptyList()
+            replyTo = null
+            tasksShowAllProjects = false
+            loadingOlder = false
+            firstId = events.firstOrNull()?.optLong("id") ?: 0L
+            hasOlder = firstId > 1
+        }
+        if (target == null) {
+            unread = 0
+            if (gotoKey != null) goto = gotoKey
+        }
         presence()
+        if (target != null) {
+            val pendingGoto = if (gotoKey != null && events.any { "e${it.optLong("id")}" == gotoKey }) {
+                goto = gotoKey
+                null
+            } else gotoKey
+            refreshActiveThread(target, pendingGoto)
+        }
+    }
+
+    private fun refreshActiveThread(tid: String, gotoKey: String? = null) {
+        val gen = ++threadSwitchGen
+        val cursor = lastId
+        val path = if (cursor > 0) "api/threads/$tid?after=$cursor" else "api/threads/$tid?limit=200"
+        launchIo {
+            val r = api.get(path)
+            if (gen != threadSwitchGen || activeThreadId != tid) return@launchIo
+            r.optJSONObject("thread")?.let(::threadRow)
+            r.optJSONObject("state")?.let(::setState)
+            val evs = r.optJSONArray("events").objects()
+            if (cursor == 0L) {
+                events = ArrayList(evs)
+                val maxEv = events.maxOfOrNull { it.optLong("id") } ?: 0L
+                lastId = maxOf(r.optLong("last"), maxEv)
+                firstId = events.firstOrNull()?.optLong("id") ?: 0L
+                hasOlder = firstId > 1
+                val echoed = events.map { it.str("cid") }.toSet()
+                pending.removeAll { it.cid in echoed }
+                rebuild()
+            } else if (evs.isNotEmpty()) {
+                var added = false
+                for (e in evs) {
+                    val id = e.optLong("id")
+                    if (id > 0 && id <= lastId) continue
+                    if (id > 0) lastId = id
+                    if (e.str("type") == "user" && e.str("cid").isNotEmpty()) pending.removeAll { it.cid == e.str("cid") }
+                    events.add(e)
+                    route(e)
+                    added = true
+                }
+                if (added) publish()
+            }
+            if (gotoKey != null) goto = gotoKey
+            if (lastId > 0) seenThreadSoon(tid, lastId)
+        }
     }
 
     private var seenJob: Job? = null
 
     /** What the user saw of an open thread, told to the server a moment later: its unread count and its pushes go by it. */
-    private fun seenSoon(pg: Page) {
+    private fun seenThreadSoon(id: String, last: Long) {
+        if (id.isEmpty() || last <= 0) return
         seenJob?.cancel()
         seenJob = viewModelScope.launch {
             delay(800)
-            if (page !== pg || !foreground || pg.id.isEmpty()) return@launch
+            if (!foreground || activeThreadId != id) return@launch
             try {
-                api.post("api/threads/${pg.id}/seen", JSONObject().put("last", pg.last))
+                api.post("api/threads/$id/seen", JSONObject().put("last", last))
             } catch (_: IOException) {
             }
         }
     }
 
-    /** The thread's row after an action of the user's: its page and the lists take it. */
+    /** The thread's row after an action of the user's: the lists take it. */
     fun threadRow(row: JSONObject) {
         val id = row.str("id")
-        fun put(list: List<JSONObject>) = list.map { if (it.str("id") == id) it.merged(row) else it }
-        threads = put(threads)
-        allThreads = allThreads?.let(::put)
-        page?.takeIf { it.kind == "thread" && it.id == id }?.let {
-            it.row = it.row.merged(row)
-            markPageDirty(it)
+        if (id.isEmpty()) return
+        val arch = row.optBoolean("archived")
+        threads = if (arch) {
+            threads.filter { it.str("id") != id }
+        } else if (threads.any { it.str("id") == id }) {
+            threads.map { if (it.str("id") == id) it.merged(row) else it }
+        } else {
+            listOf(row) + threads
+        }
+        allThreads = allThreads?.let { list ->
+            if (list.any { it.str("id") == id }) list.map { if (it.str("id") == id) it.merged(row) else it }
+            else listOf(row) + list
         }
     }
 
-    /** The send sheet's draft: the thread's summary of itself. */
-    suspend fun threadSummary(id: String): Result<String> = try {
-        Result.success(api.post("api/threads/$id/summary").str("text"))
+    suspend fun createProjectThread(body: JSONObject): Result<JSONObject> = try {
+        val r = api.post("api/threads", body)
+        val row = r.optJSONObject("thread") ?: r
+        threadRow(row)
+        selectThread(row.str("id"))
+        Result.success(row)
     } catch (e: IOException) {
         Result.failure(IOException(errorOf(e)))
     }
 
-    /** Send to seimei: the text goes into the chat as the user's message, tagged with the thread; null when it went. */
-    suspend fun threadPost(id: String, text: String): String? = try {
-        api.post("api/threads/$id/post", JSONObject().put("text", text))
-        undo = { closePage(); show("chat") }
-        snackAction = "Show"
-        snack = "Sent to $brand"
+    suspend fun updateProjectThread(id: String, body: JSONObject): String? = try {
+        val r = api.patch("api/threads/$id", body)
+        threadRow(r.optJSONObject("thread") ?: r)
         null
     } catch (e: IOException) {
         errorOf(e)
     }
 
-    suspend fun threadTune(id: String, model: String? = null, effort: String? = null): String? = try {
-        val body = JSONObject()
-        if (!model.isNullOrEmpty()) body.put("model", model)
-        if (!effort.isNullOrEmpty()) body.put("effort", effort)
-        threadRow(api.post("api/threads/$id/tune", body))
-        null
-    } catch (e: IOException) {
-        errorOf(e)
+    fun toggleThreadPinned(id: String, pinned: Boolean) {
+        viewModelScope.launch {
+            val err = updateProjectThread(id, JSONObject().put("pinned", pinned))
+            if (err != null) snack = err
+        }
     }
 
-    suspend fun threadMode(id: String, mode: String): String? = try {
-        threadRow(api.post("api/threads/$id/mode", JSONObject().put("mode", mode)))
+    suspend fun rolloverThread(id: String): String? = try {
+        val r = api.post("api/threads/$id/new")
+        snack = r.str("text").ifEmpty { "Started a fresh session." }
         null
     } catch (e: IOException) {
         errorOf(e)
@@ -877,32 +972,21 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         errorOf(e)
     }
 
-    suspend fun threadRename(id: String, name: String): String? = try {
-        threadRow(api.post("api/threads/$id/rename", JSONObject().put("name", name)))
-        null
-    } catch (e: IOException) {
-        errorOf(e)
+    fun loadThreadMetrics(id: String) {
+        threadMetrics = null
+        launchIo {
+            val r = api.get("api/threads/$id/metrics")
+            threadMetrics = r.optJSONObject("metrics") ?: r
+        }
     }
 
     suspend fun threadDelete(id: String): String? = try {
         api.delete("api/threads/$id")
         threads = threads.filter { it.str("id") != id }
         allThreads = allThreads?.filter { it.str("id") != id }
-        if (page?.kind == "thread" && page?.id == id) closePage()
+        threadCaches.remove(id)
+        if (activeThreadId == id) selectThread(null)
         snack = "Deleted thread"
-        null
-    } catch (e: IOException) {
-        errorOf(e)
-    }
-
-    /** Make this a shikigami: a summon with the thread's text as context; the thread is read-only after. */
-    suspend fun threadShikigami(id: String, body: JSONObject): String? = try {
-        val r = api.post("api/threads/$id/shikigami", body)
-        r.optJSONObject("thread")?.let(::threadRow)
-        val worker = r.str("worker")
-        undo = { openWorker(worker) }
-        snackAction = "Open"
-        snack = "Summoned ${r.str("name")}"
         null
     } catch (e: IOException) {
         errorOf(e)
@@ -966,13 +1050,15 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         }
     }
 
-    /** A search hit: the chat at its message (earlier pages load until it is in), or the page of its side thread or shikigami. */
+    /** A search hit: Main or a project thread at its message, or a shikigami's page. */
     fun openHit(h: JSONObject) {
+        val targetLane = if (h.str("lane") == "t") "t" else "c"
+        val id = h.optLong("id")
         when (h.str("in")) {
-            "thread" -> openThread(h.str("log"))
+            "thread" -> selectThread(h.str("log"), targetLane, "e$id")
             "worker" -> openWorker(h.str("log"))
             else -> viewModelScope.launch {
-                val id = h.optLong("id")
+                selectThread(null, targetLane)
                 olderLock.withLock {
                     while (hasOlder && firstId > id) {
                         val was = firstId
@@ -980,8 +1066,7 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
                         if (firstId == was) break
                     }
                 }
-                show("chat")
-                showLane(if (h.str("lane") == "t") "t" else "c", "e$id")
+                showLane(targetLane, "e$id")
             }
         }
     }
@@ -1090,11 +1175,11 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         }
     }
 
-    /** Hides a finished shikigami or an idle session from the list, or brings it back; nothing is stopped. */
+    /** Hides a finished shikigami, idle session, or project thread from the list, or brings it back. */
     fun setArchived(a: Agent, on: Boolean, offerUndo: Boolean = true) {
-        val path = "api/${a.kind}s/${a.id}/archive"
         // Shown at once; the server's listing follows.
         showArchived(a, on)
+        if (on && a.kind == "thread" && activeThreadId == a.id) selectThread(null)
         if (on && page?.let { it.kind == a.kind && it.id == a.id } != true) viewModelScope.launch(Dispatchers.IO) { store.drop(Store.pageKey(a.kind, a.id)) }
         if (offerUndo) {
             undo = { setArchived(a, !on, false) }
@@ -1103,7 +1188,12 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
         viewModelScope.launch {
             // Refused or unreachable: the list goes back to what the server has, as the page's does.
             val failed = try {
-                api.post(path, JSONObject().put("archived", on))
+                if (a.kind == "thread") {
+                    val r = api.patch("api/threads/${a.id}", JSONObject().put("archived", on))
+                    r.optJSONObject("thread")?.let(::threadRow)
+                } else {
+                    api.post("api/${a.kind}s/${a.id}/archive", JSONObject().put("archived", on))
+                }
                 null
             } catch (e: HttpError) {
                 runCatching { JSONObject(e.body).optString("error") }.getOrNull()?.ifEmpty { null } ?: "Couldn't ${if (on) "archive" else "unarchive"} ${a.name}"
@@ -1217,9 +1307,10 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
     }
 
     fun interrupt(onFail: () -> Unit = {}) {
+        val tid = activeThreadId
         viewModelScope.launch {
             try {
-                api.post("api/interrupt")
+                api.post(if (tid != null) "api/threads/$tid/stop" else "api/interrupt")
             } catch (e: IOException) {
                 snack = errorOf(e)
                 onFail()

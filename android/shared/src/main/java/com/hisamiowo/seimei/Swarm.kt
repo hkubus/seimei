@@ -20,6 +20,7 @@ data class Swarm(
     val createdAt: Double, val updatedAt: Double,
     val settledAt: Double?, val cappedAt: Double?,
     val costUsd: Double, val tokens: Long,
+    val ownerThread: String = "", val ownerThreadName: String = "",
 ) {
     /** Members still working: starting, running or asking. */
     val busy get() = members.count { it.state in ACTIVE }
@@ -50,6 +51,7 @@ fun JSONObject.swarm() = Swarm(
     optDouble("capped_at", 0.0).let { if (it.isNaN() || it == 0.0) null else it },
     optDouble("cost_usd", 0.0).let { if (it.isNaN()) 0.0 else it },
     optLong("tokens", 0L),
+    str("owner_thread"), str("owner_thread_name"),
 )
 
 /** The swarm states, as swarm.rs set_status() writes them. */

@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.NavigationDrawerItem
@@ -93,21 +94,32 @@ import kotlin.math.abs
 import org.json.JSONObject
 import java.time.LocalDate
 
-// The navigation drawer (M3 modal look, its own swipe): seimei and search, the recent side threads, agents and watches, files; usage and settings at its foot.
+// The navigation drawer (M3 modal look, its own swipe): Main, search, full scrollable Threads list, agents, watches, files; usage and settings at its foot.
 // And the drawer's quieter pages: watches, files, settings.
 
-/** How many recent rows each section shows; its header opens the rest. */
-private const val RECENT_THREADS = 3
 private const val RECENT_AGENTS = 4
 private const val RECENT_WATCHES = 3
 
-/** Total waiting items shown on the menu badge: unread threads, agents waiting on the user, and unread chat messages. */
-fun drawerNewsCount(vm: Seimei): Int =
-    vm.threads.sumOf { maxOf(0, it.optInt("unread")) } + agentCounts(vm).second + if (!vm.chatInView) vm.unread else 0
+/** Total waiting items shown on the menu badge: thread pending cards/unreads, standalone asking agents, and Main unread messages. */
+fun drawerNewsCount(vm: Seimei): Int {
+    val viewingThread = if (vm.tab == "chat" && vm.page == null && vm.foreground) vm.activeThreadId else null
+    val threadAlerts = vm.threads.filter { !it.optBoolean("archived") && it.str("id") != viewingThread }.sumOf {
+        val cards = maxOf(0, it.optInt("pending_cards"))
+        if (cards > 0) cards else maxOf(0, it.optInt("unread"))
+    }
+    return threadAlerts + agentCounts(vm).second + if (!vm.chatInView) vm.unread else 0
+}
 
-/** The agents the user last heard from: what asks and works first, then the newest. Swarm members sit on their swarm's card. */
+/** Open threads ordered pinned-first, then newest updated/created. */
+fun sortedOpenThreads(threads: List<JSONObject>): List<JSONObject> =
+    threads.filter { !it.optBoolean("archived") }.sortedWith(
+        compareByDescending<JSONObject> { it.optBoolean("pinned") }
+            .thenByDescending { t -> t.optDouble("updated", 0.0).let { if (it > 0 && !it.isNaN()) it else t.optDouble("created", 0.0) } },
+    )
+
+/** The agents the user last heard from: what asks and works first, then the newest. Swarm members and thread-owned workers sit in their own groups. */
 private fun recentAgents(vm: Seimei): List<Agent> {
-    val items = (vm.workers.filter { it.str("state") != "released" && it.swarmId() == null }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
+    val items = (vm.workers.filter { it.str("state") != "released" && it.swarmId() == null && it.str("owner_thread").isEmpty() }.map(::fromWorker) + vm.sessions.map { fromSession(it, vm.seen) })
         .filter { !it.archived }
     val rank = mapOf("ask" to 0, "work" to 1)
     return items.sortedWith(compareBy<Agent> { rank[it.state] ?: 2 }.thenByDescending { it.since }).take(RECENT_AGENTS)
@@ -170,22 +182,57 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
             val n = vm.unread
             Item(vm.brand, { Box(Modifier.size(24.dp).clip(CircleShape).background(cs.primaryContainer), contentAlignment = Alignment.Center) { Glyph(16.dp) } },
-                on = tab == "chat", trail = if (n > 0) ({ Text(if (n > 99) "99+" else "$n", style = numStyle, fontWeight = FontWeight.SemiBold, color = cs.primary) }) else null) {
-                vm.show("chat")
+                on = tab == "chat" && vm.activeThreadId == null,
+                trail = if (n > 0) ({ Text(if (n > 99) "99+" else "$n", style = numStyle, fontWeight = FontWeight.SemiBold, color = cs.primary) }) else null) {
+                vm.selectThread(null)
             }
             Item("Search", { Ico(Icons.search) }, on = tab == "search") { vm.show("search") }
             Rule()
-            Head("Side threads", on = tab == "threads") { vm.show("threads") }
-            for (t in vm.threads.take(RECENT_THREADS)) {
-                val tid = t.str("id")
-                val u = t.optInt("unread")
-                Item(t.str("name"), { Ico(Icons.thread) },
-                    on = vm.page?.kind == "thread" && vm.page?.id == tid,
-                    trail = if (u > 0) ({ Text(if (u > 99) "99+" else "$u", style = numStyle, fontWeight = FontWeight.SemiBold, color = cs.primary) }) else null) {
-                    vm.openThread(tid)
+            Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(24.dp))
+                        .background(if (tab == "threads") cs.primaryContainer else cs.surfaceContainer)
+                        .clickable { pick { vm.show("threads") } }
+                        .padding(start = 16.dp, end = 12.dp).semantics { heading() },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Threads", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                        color = if (tab == "threads") cs.onPrimaryContainer else x.text2)
+                    Icon(Icons.chev, null, Modifier.size(18.dp), tint = if (tab == "threads") cs.onPrimaryContainer else x.text3)
+                }
+                IconButton({ pick { vm.showCreateThread = true } }, Modifier.size(40.dp)) {
+                    Icon(Icons.plus, "New project thread", Modifier.size(18.dp), tint = x.text2)
                 }
             }
-            if (vm.threadsArchived > 0) Item("Archived", { Ico(Icons.shelf) }) {
+            val tk = LocalTokens.current
+            for (t in sortedOpenThreads(vm.threads)) {
+                val tid = t.str("id")
+                val pinned = t.optBoolean("pinned")
+                val cards = maxOf(0, t.optInt("pending_cards"))
+                val u = maxOf(0, t.optInt("unread"))
+                val working = t.optBoolean("busy") || t.str("state") in setOf("running", "starting")
+                val proj = t.str("project").takeIf { it.isNotEmpty() && it != t.str("name") }.orEmpty()
+                val trail: (@Composable () -> Unit)? = when {
+                    cards > 0 -> ({
+                        Box(Modifier.clip(CircleShape).background(tk.warn).padding(horizontal = 7.dp, vertical = 2.dp)) {
+                            Text(if (cards > 99) "99+" else "$cards", style = numStyle, fontWeight = FontWeight.Bold, color = tk.onWarn)
+                        }
+                    })
+                    working -> ({ Box(Modifier.size(8.dp).clip(CircleShape).background(cs.primary)) })
+                    u > 0 -> ({ Text(if (u > 99) "99+" else "$u", style = numStyle, fontWeight = FontWeight.SemiBold, color = cs.primary) })
+                    else -> null
+                }
+                Item(
+                    t.str("name"),
+                    { Ico(if (pinned) Icons.pin else Icons.thread) },
+                    on = tab == "chat" && vm.activeThreadId == tid,
+                    sub = proj,
+                    trail = trail,
+                ) {
+                    vm.selectThread(tid)
+                }
+            }
+            if (vm.threadsArchived > 0) Item("Archived (${vm.threadsArchived})", { Ico(Icons.shelf) }) {
                 vm.show("threads")
                 vm.threadArchOpen = true
                 vm.loadThreads()
@@ -358,6 +405,12 @@ private fun WatchRow(w: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(w.str("title"), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val ownerName = w.str("owner_thread_name")
+                if (ownerName.isNotEmpty()) {
+                    Box(Modifier.padding(start = 6.dp).clip(CircleShape).background(cs.surfaceContainerHigh).padding(horizontal = 8.dp, vertical = 2.dp)) {
+                        Text(ownerName, style = MaterialTheme.typography.labelSmall, color = x.text2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
                 // A timer shows when it rings; a command and a reboot note how long ago they were set, a webhook its last delivery; a ping has no time of its own
                 val time = if (g == "time") due(at) else if (at > 0 && g != "ping") short(at) else ""
                 if (time.isNotEmpty()) Text(time, Modifier.padding(start = 8.dp),
