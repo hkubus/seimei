@@ -12,7 +12,7 @@ use seimei_client::format::{now_ms, now_secs, phase_ms, reset_clock_local, shape
 use crate::app::SeimeiApp;
 use crate::app::header::{main_pending_cards_count, seimei_news_count};
 use crate::assets::{Icon, icon};
-use crate::components::widgets::{count_badge, focus_ring_style, is_emergency_stop_key};
+use crate::components::widgets::{count_badge, focus_ring_style, is_emergency_stop_key, tooltip_view};
 use crate::motion::{drawer_enter_animation, effects_fast, is_reduced_motion, scrim_fade_animation};
 use crate::shapes::{circular_ring_animated, shaped_badge};
 use crate::state::{ChatLane, DetailKind, RowContextMenu, RowMenuKind, Tab, UiState};
@@ -265,7 +265,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
     }
     list = list.child(seimei_btn);
 
-    // Per-project threads nested directly under the brand row with project badges, subtitles, and a "+ New project" row.
+    // Per-project threads nested directly under the brand row: clean name cards with path tooltip on hover.
     let mut open_threads: Vec<&seimei_client::models::ThreadInfo> =
         app.state.threads.iter().filter(|x| !x.archived).collect();
     open_threads.sort_by(|a, b| {
@@ -296,48 +296,6 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         } else {
             t.text
         };
-        let (sub_txt, sub_col, sub_bold) = if has_cards {
-            ("Needs approval".to_string(), if active { t.on_primary_container } else { t.warn }, true)
-        } else if is_working {
-            ("Working...".to_string(), if active { t.on_primary_container } else { t.primary }, true)
-        } else {
-            (thread_subtitle(th), if active { t.on_primary_container.with_alpha(0.75) } else { t.text_3 }, false)
-        };
-        let badge = if has_cards {
-            div()
-                .flex_none()
-                .size(px(30.0))
-                .rounded(px(10.0))
-                .bg(t.warn)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(Icon::Question, 16.0, t.on_warn))
-        } else if is_working {
-            div()
-                .flex_none()
-                .size(px(30.0))
-                .rounded(px(10.0))
-                .bg(t.primary)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(Icon::Spark, 16.0, t.on_primary))
-        } else {
-            let (badge_bg, badge_fg) = if active { (t.primary, t.on_primary) } else { (t.tonal, t.on_tonal) };
-            div()
-                .flex_none()
-                .size(px(30.0))
-                .rounded(px(10.0))
-                .bg(badge_bg)
-                .text_color(badge_fg)
-                .text_size(px(13.5))
-                .font_weight(FontWeight::BOLD)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(thread_initial(&th.name, th.project.as_deref().unwrap_or("")))
-        };
         let ctx_id = th.id.clone();
         let ctx_title = th.name.clone();
         let ctx_pinned = th.pinned;
@@ -352,53 +310,36 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         } else {
             state_layer_press(t.text, base_bg)
         };
-        let mut title_line = div().w_full().min_w_0().flex().items_center().gap(px(5.0)).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(14.0))
-                .line_height(px(18.0))
-                .font_weight(if active || has_unread || has_cards { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                .text_color(lbl_col)
-                .truncate()
-                .child(th.name.clone()),
-        );
-        if th.pinned {
-            title_line = title_line.child(icon(
-                Icon::Pin,
-                11.0,
-                if active { t.on_primary_container.with_alpha(0.8) } else { t.text_3 },
-            ));
-        }
-        let body_col = div().flex_1().min_w_0().flex().flex_col().gap(px(1.0)).child(title_line).child(
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(px(12.0))
-                .line_height(px(15.0))
-                .font_weight(if sub_bold { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                .text_color(sub_col)
-                .truncate()
-                .child(sub_txt),
-        );
-        let ts = if th.updated > 0.0 { th.updated } else { th.created };
         let mut row = div()
             .id(ElementId::Name(SharedString::from(format!("nav-thread-{}", th.id))))
             .w_full()
-            .min_h(px(50.0))
-            .px(px(10.0))
-            .py(px(7.0))
+            .min_h(px(44.0))
+            .px(px(14.0))
+            .py(px(10.0))
             .rounded(px(14.0))
             .bg(base_bg)
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .cursor_pointer()
             .focus_visible(|s| focus_ring_style(s, t))
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(press_bg))
-            .child(badge)
-            .child(body_col)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(14.0))
+                    .line_height(px(18.0))
+                    .font_weight(if active || has_unread || has_cards {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(lbl_col)
+                    .truncate()
+                    .child(th.name.clone()),
+            )
             .on_click(cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)))
             .on_mouse_down(
                 gpui::MouseButton::Right,
@@ -415,14 +356,20 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                     cx.notify();
                 }),
             );
+        if let Some(cwd) = th.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            row = row.tooltip(tooltip_view(cwd.to_string(), t));
+        }
+        if is_working && !has_cards {
+            row = row.child(div().flex_none().size(px(7.0)).rounded_full().bg(if active {
+                t.on_primary_container
+            } else {
+                t.primary
+            }));
+        }
         if has_cards {
             row = row.child(count_badge(th.pending_cards, true, t));
         } else if has_unread {
             row = row.child(count_badge(th.unread, false, t));
-        } else if ts > 0.0 {
-            let time_txt = if is_working { short_elapsed(ts, now) } else { when_local(ts, now) };
-            let time_col = if active { t.on_primary_container.with_alpha(0.75) } else { t.text_3 };
-            row = row.child(trailing_meta(time_txt, time_col));
         }
         nested = nested.child(row);
     }
@@ -435,33 +382,23 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
             .id("nav-new-thread")
             .w_full()
             .min_h(px(40.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(12.0))
+            .px(px(14.0))
+            .py(px(8.0))
+            .rounded(px(14.0))
             .border_1()
             .border_color(t.outline_variant.with_alpha(0.55))
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .cursor_pointer()
             .focus_visible(|s| focus_ring_style(s, t))
             .hover(move |s| s.bg(new_hover))
             .active(move |s| s.bg(new_press))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(24.0))
-                    .rounded(px(7.0))
-                    .bg(t.tonal.with_alpha(0.8))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(Icon::Plus, 14.0, t.on_tonal)),
-            )
+            .child(icon(Icon::Plus, 15.0, t.text_3))
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(13.0))
+                    .text_size(px(13.5))
                     .line_height(px(18.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.text_2)
@@ -877,47 +814,9 @@ fn mini_agent_tile(ag: &DrawerAgent, t: &SeimeiTheme, freeze_motion: bool) -> An
         .into_any_element()
 }
 
-fn thread_initial(name: &str, project: &str) -> String {
-    let pick = |s: &str| s.chars().find(|c| c.is_alphanumeric());
-    pick(name).or_else(|| pick(project)).unwrap_or('P').to_uppercase().to_string()
-}
-
-fn short_thread_cwd(cwd: &str) -> String {
-    let parts: Vec<&str> = cwd.trim_end_matches('/').split('/').filter(|s| !s.is_empty()).collect();
-    match parts.as_slice() {
-        [] => String::new(),
-        [only] => format!("/{only}"),
-        [root, _] if matches!(*root, "home" | "Users") => "~".to_string(),
-        many => format!("{}/{}", many[many.len() - 2], many[many.len() - 1]),
-    }
-}
-
-fn thread_subtitle(th: &seimei_client::models::ThreadInfo) -> String {
-    let cwd_short = short_thread_cwd(th.cwd.as_deref().unwrap_or(""));
-    let proj = th.project.as_deref().unwrap_or("").trim();
-    let differs = !proj.is_empty() && !proj.eq_ignore_ascii_case(th.name.trim());
-    match (differs, cwd_short.is_empty()) {
-        (true, false) => format!("{proj} - {cwd_short}"),
-        (true, true) => proj.to_string(),
-        (false, false) => cwd_short,
-        (false, true) => "Project thread".to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn thread_initial_and_cwd_formatting() {
-        assert_eq!(thread_initial("seimei", "seimei"), "S");
-        assert_eq!(thread_initial("discord tiled", "discord tiled"), "D");
-        assert_eq!(thread_initial("   ", "alpha"), "A");
-        assert_eq!(short_thread_cwd("/home/alice/src/seimei"), "src/seimei");
-        assert_eq!(short_thread_cwd("/home/alice"), "~");
-        assert_eq!(short_thread_cwd("/srv"), "/srv");
-        assert_eq!(short_thread_cwd(""), "");
-    }
 
     #[test]
     fn finished_agent_icons_distinguish_end_states() {

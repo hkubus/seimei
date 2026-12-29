@@ -700,32 +700,6 @@ struct DrawerSheet: View {
 
     // MARK: - Sections
 
-    private func threadInitial(_ name: String, _ project: String) -> String {
-        let pick: (String) -> Character? = { $0.first(where: { $0.isLetter || $0.isNumber }) }
-        if let ch = pick(name) ?? pick(project) {
-            return String(ch).uppercased()
-        }
-        return "P"
-    }
-
-    private func shortThreadCwd(_ cwd: String) -> String {
-        let parts = cwd.split(separator: "/").map(String.init).filter { !$0.isEmpty }
-        if parts.isEmpty { return "" }
-        if parts.count == 1 { return "/\(parts[0])" }
-        if parts.count == 2 && (parts[0] == "home" || parts[0] == "Users") { return "~" }
-        return "\(parts[parts.count - 2])/\(parts[parts.count - 1])"
-    }
-
-    private func threadSubtitle(_ th: ThreadInfo) -> String {
-        let cwdShort = shortThreadCwd(th.cwd)
-        let proj = th.project.trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = th.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let differs = !proj.isEmpty && proj.caseInsensitiveCompare(name) != .orderedSame
-        if differs && !cwdShort.isEmpty { return "\(proj) - \(cwdShort)" }
-        if differs { return proj }
-        return cwdShort.isEmpty ? "Project thread" : cwdShort
-    }
-
     @ViewBuilder
     private var brandAndThreadsSection: some View {
         let chatBadge = model.unreadChat
@@ -754,62 +728,21 @@ struct DrawerSheet: View {
                     if hasUnread { return th.unreadCount > 99 ? "99+" : "\(th.unreadCount)" }
                     return nil
                 }()
-                let subText = isAsk ? "Needs approval" : (isWorking ? "Working..." : threadSubtitle(th))
-                let subColor: Color = {
-                    if isSelected { return isAsk || isWorking ? t.onPrimaryContainer : t.onPrimaryContainer.opacity(0.78) }
-                    if isAsk { return t.warn }
-                    if isWorking { return t.primary }
-                    return t.text3
-                }()
-                let ts = th.updated > 0 ? th.updated : th.created
-                let timeText: String = {
-                    guard badgeText == nil, ts > 0 else { return "" }
-                    return isWorking ? shortAge(ts) : whenText(ts)
-                }()
                 Button {
                     withAnimation(Motion.snappy) { model.selectThread(th.id) }
                     close()
                 } label: {
-                    HStack(spacing: 10) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(isAsk ? t.warn : (isWorking || isSelected ? t.primary : t.tonal))
-                                .frame(width: 30, height: 30)
-                            if isAsk {
-                                Image(systemName: "questionmark")
-                                    .font(.system(size: 14, weight: .bold))
-                                    .foregroundStyle(t.onWarn)
-                            } else if isWorking {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(t.onPrimary)
-                            } else {
-                                Text(threadInitial(th.name, th.project))
-                                    .font(.system(size: 13.5, weight: .bold))
-                                    .foregroundStyle(isSelected ? t.onPrimary : t.onTonal)
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 1) {
-                            HStack(spacing: 5) {
-                                Text(th.name)
-                                    .font(.system(size: 14, weight: (isSelected || hasUnread || isAsk) ? .semibold : .medium))
-                                    .foregroundStyle(isSelected ? t.onPrimaryContainer : (isAsk ? t.warn : t.text))
-                                    .lineLimit(1)
-                                if th.pinned {
-                                    Image(systemName: "pin.fill")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(isSelected ? t.onPrimaryContainer.opacity(0.8) : t.text3)
-                                }
-                            }
-                            Text(subText)
-                                .font(.system(size: 12, weight: (isAsk || isWorking) ? .medium : .regular))
-                                .foregroundStyle(subColor)
-                                .lineLimit(1)
-                        }
-
+                    HStack(spacing: 8) {
+                        Text(th.name)
+                            .font(.system(size: 14, weight: (isSelected || hasUnread || isAsk) ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? t.onPrimaryContainer : (isAsk ? t.warn : t.text))
+                            .lineLimit(1)
                         Spacer(minLength: 4)
-
+                        if isWorking && !isAsk {
+                            Circle()
+                                .fill(isSelected ? t.onPrimaryContainer : t.primary)
+                                .frame(width: 7, height: 7)
+                        }
                         if let badgeText {
                             Text(badgeText)
                                 .font(.system(size: 11, weight: .bold).monospacedDigit())
@@ -817,15 +750,11 @@ struct DrawerSheet: View {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(isAsk ? t.warn : t.primary, in: Capsule())
-                        } else if !timeText.isEmpty {
-                            Text(timeText)
-                                .font(.system(size: 11.5).monospacedDigit())
-                                .foregroundStyle(isSelected ? t.onPrimaryContainer.opacity(0.75) : t.text3)
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .frame(minHeight: 50)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         isSelected ? t.primaryContainer : t.containerHigh.opacity(0.45),
@@ -858,29 +787,24 @@ struct DrawerSheet: View {
                 close()
                 model.showCreateThreadSheet = true
             } label: {
-                HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(t.tonal.opacity(0.8))
-                            .frame(width: 24, height: 24)
-                        Image(systemName: "plus")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(t.onTonal)
-                    }
+                HStack(spacing: 8) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(t.text3)
                     Text("New project")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(t.text2)
                     Spacer()
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
                 .frame(minHeight: 40)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .stroke(t.outlineVariant.opacity(0.55), lineWidth: 1)
                 }
-                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("New project")
