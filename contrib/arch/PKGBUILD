@@ -10,8 +10,6 @@ depends=(
   'alsa-lib'
   'dbus'
   'fontconfig'
-  'gtk3'
-  'libayatana-appindicator'
   'libxcb'
   'libxkbcommon'
   'libxkbcommon-x11'

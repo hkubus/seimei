@@ -998,6 +998,14 @@ thread_local! {
     static CHEVRON_ANIM_STATES: RefCell<HashMap<String, RingAnimState>> = RefCell::new(HashMap::new());
 }
 
+/// Clears cached shape spring and arrival animation states when closing the window.
+pub(crate) fn clear_caches() {
+    ARRIVE_ANIM_STARTS.with(|m| m.borrow_mut().clear());
+    RING_ANIM_STATES.with(|m| m.borrow_mut().clear());
+    QUOTA_BAR_STATES.with(|m| m.borrow_mut().clear());
+    CHEVRON_ANIM_STATES.with(|m| m.borrow_mut().clear());
+}
+
 fn step_spring_state(
     table: &'static std::thread::LocalKey<RefCell<HashMap<String, RingAnimState>>>,
     key: &str,

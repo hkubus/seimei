@@ -56,6 +56,31 @@ thread_local! {
     static INLINE_RUNS_CACHE: RefCell<InlineRunsCache> = RefCell::new(HashMap::new());
 }
 
+/// Clears markdown parse, inline-run, prefetch, and math raster caches and returns evicted math `RenderImage`s.
+pub(crate) fn clear_caches() -> Vec<Arc<RenderImage>> {
+    MD_PARSE_CACHE.with(|c| c.borrow_mut().clear());
+    INLINE_RUNS_CACHE.with(|c| c.borrow_mut().clear());
+    let mut images = Vec::new();
+    MATH_IMG_CACHE.with(|c| {
+        for (_, entry) in c.borrow_mut().drain() {
+            if let Some((img, _, _)) = entry {
+                images.push(img);
+            }
+        }
+    });
+    if let Some(set) = LOCAL_IMG_PREFETCHED.get()
+        && let Ok(mut s) = set.lock()
+    {
+        s.clear();
+    }
+    if let Some(sel) = ACTIVE_SELECTION.get()
+        && let Ok(mut s) = sel.lock()
+    {
+        *s = None;
+    }
+    images
+}
+
 fn hsla_bits(c: Hsla) -> u32 {
     let ra = gpui::hsla_to_rgba(c);
     let mut h = DefaultHasher::new();
@@ -196,7 +221,9 @@ fn render_display_math(tex: &str, key: &str, color: Hsla, t: &SeimeiTheme) -> gp
         }
         let img = render_latex_svg(tex, true, &hex, 18.0).and_then(|ms| charts::rasterize_svg(&ms.svg, 2.0));
         if map.len() >= 64 {
-            map.clear();
+            let evicted: Vec<Arc<RenderImage>> =
+                map.drain().filter_map(|(_, entry)| entry.map(|(image, _, _)| image)).collect();
+            crate::memory::queue_drop_render_images(evicted);
         }
         map.insert(cache_key, img.clone());
         img

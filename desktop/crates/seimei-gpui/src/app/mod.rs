@@ -240,6 +240,7 @@ pub struct SeimeiApp {
     rail_view: Entity<RailView>,
     screen_view: Entity<ActiveScreenView>,
     scroll_pump_view: Entity<ScrollPumpView>,
+    pub image_cache: Entity<crate::memory::LruImageCache>,
 
     pub login_server_input: Entity<TextInput>,
     pub login_password_input: Entity<TextInput>,
@@ -561,6 +562,7 @@ impl SeimeiApp {
             rail_view,
             screen_view,
             scroll_pump_view,
+            image_cache: crate::memory::LruImageCache::new(cx),
             login_server_input,
             login_password_input,
             login_code_input,
@@ -2290,10 +2292,17 @@ impl SeimeiApp {
         self.state.scrolled =
             header::compute_scrolled(self.state.tab, self.state.lane, chat_near_bottom, page_scroll_top_px);
     }
+    pub(crate) fn clear_before_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
+        self.state.thread_caches.clear();
+        self.media_inflight.clear();
+        crate::memory::clear_window_caches(window, cx);
+    }
 }
 
 impl Render for SeimeiApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::memory::drain_dropped_render_images(window, cx);
         if crate::smooth_scroll::has_active() {
             crate::smooth_scroll::wake_pump(cx);
         }
@@ -2354,7 +2363,9 @@ impl Render for SeimeiApp {
             .on_key_down(cx.listener(Self::handle_root_key_down));
 
         if !self.state.authenticated {
-            return root.child(views::login::render_login_with_window(self, window, cx));
+            return gpui::image_cache(self.image_cache.clone())
+                .size_full()
+                .child(root.child(views::login::render_login_with_window(self, window, cx)));
         }
 
         let voice_call_active = self.state.voice_call.as_ref().is_some_and(|v| v.active);
@@ -2521,7 +2532,7 @@ impl Render for SeimeiApp {
             ));
         }
 
-        root.child(crate::smooth_scroll::capture_layer())
+        gpui::image_cache(self.image_cache.clone()).size_full().child(root.child(crate::smooth_scroll::capture_layer()))
     }
 }
 

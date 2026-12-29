@@ -1244,6 +1244,15 @@ type DetailTimelineEntry = (DetailTimelineKey, Arc<Vec<DetailTimelineItem>>);
 
 static DETAIL_TIMELINE_CACHE: OnceLock<Mutex<Option<DetailTimelineEntry>>> = OnceLock::new();
 
+/// Clears cached worker/session detail timeline data when hiding the window.
+pub(crate) fn clear_caches() {
+    if let Some(slot) = DETAIL_TIMELINE_CACHE.get()
+        && let Ok(mut guard) = slot.lock()
+    {
+        *guard = None;
+    }
+}
+
 fn cached_build_detail_timeline(events: &[EventRecord], now: f64) -> Arc<Vec<DetailTimelineItem>> {
     let key = DetailTimelineKey {
         len: events.len(),

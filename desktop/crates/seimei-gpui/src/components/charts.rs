@@ -97,16 +97,61 @@ impl SvgLruCache {
         Some(entry.1.clone())
     }
 
-    fn insert(&mut self, key: u64, val: CachedImage, cap: usize) {
+    fn insert(&mut self, key: u64, val: CachedImage, cap: usize) -> Option<Arc<RenderImage>> {
         self.clock = self.clock.wrapping_add(1);
+        let mut evicted = None;
         if !self.entries.contains_key(&key)
             && self.entries.len() >= cap.max(1)
             && let Some(oldest_key) = self.entries.iter().min_by_key(|(_, (stamp, _))| *stamp).map(|(k, _)| *k)
+            && let Some((_, old)) = self.entries.remove(&oldest_key)
         {
-            self.entries.remove(&oldest_key);
+            evicted = Some(old.image);
         }
-        self.entries.insert(key, (self.clock, val));
+        if let Some((_, prev)) = self.entries.insert(key, (self.clock, val)) {
+            evicted = Some(prev.image);
+        }
+        evicted
     }
+}
+
+/// Clears all chart and SVG caches and returns any retained `RenderImage`s so their GPU atlas tiles can be dropped.
+pub(crate) fn clear_caches() -> Vec<Arc<RenderImage>> {
+    let mut images = Vec::new();
+    if let Some(cache) = SVG_CACHE.get()
+        && let Ok(mut g) = cache.lock()
+    {
+        for (_, (_, cached)) in std::mem::take(&mut g.entries) {
+            images.push(cached.image);
+        }
+    }
+    if let Some(cache) = PLOT_CACHE.get()
+        && let Ok(mut g) = cache.lock()
+    {
+        for (_, plot) in std::mem::take(&mut *g) {
+            images.push(plot.image);
+        }
+    }
+    if let Some(cache) = CHART_SPEC_CACHE.get()
+        && let Ok(mut g) = cache.lock()
+    {
+        g.clear();
+    }
+    if let Some(cache) = CHART_UI_STATE.get()
+        && let Ok(mut g) = cache.lock()
+    {
+        g.clear();
+    }
+    if let Some(slot) = RICH_TABLE_OVERLAY.get()
+        && let Ok(mut g) = slot.lock()
+    {
+        *g = None;
+    }
+    if let Some(slot) = FLASH_STATES.get()
+        && let Ok(mut g) = slot.lock()
+    {
+        g.clear();
+    }
+    images
 }
 
 #[derive(Clone)]
@@ -283,12 +328,14 @@ pub fn rasterize_svg(svg: &str, scale: f32) -> Option<(Arc<RenderImage>, f32, f3
     let buf = RgbaImage::from_raw(w_px, h_px, bytes)?;
     let image = Arc::new(RenderImage::new(vec![Frame::new(buf)]));
 
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(
+    if let Ok(mut guard) = cache.lock()
+        && let Some(evicted) = guard.insert(
             key,
             CachedImage { image: image.clone(), width: size.width(), height: size.height() },
             SVG_CACHE_CAP,
-        );
+        )
+    {
+        crate::memory::queue_drop_render_image(evicted);
     }
     Some((image, size.width(), size.height()))
 }
@@ -1388,7 +1435,8 @@ fn render_chart_card(
                 let entry = CachedPlot { image, w, h, plot_h, hit: Arc::new(hit_model) };
                 if let Ok(mut g) = PLOT_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
                     if g.len() >= PLOT_CACHE_CAP {
-                        g.clear();
+                        let evicted: Vec<Arc<RenderImage>> = g.drain().map(|(_, p)| p.image).collect();
+                        crate::memory::queue_drop_render_images(evicted);
                     }
                     g.insert(plot_key, entry.clone());
                 }

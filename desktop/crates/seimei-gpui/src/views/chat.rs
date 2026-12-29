@@ -188,6 +188,19 @@ thread_local! {
     static TRAJ_VIRT: RefCell<VirtHeightCache> = RefCell::new(VirtHeightCache::default());
 }
 
+/// Clears cached timeline reductions and layout height maps when hiding the window.
+pub(crate) fn clear_caches() {
+    if let Some(slot) = TIMELINE_CACHE.get()
+        && let Ok(mut guard) = slot.lock()
+    {
+        *guard = None;
+    }
+    CHAT_ITEM_BOUNDS.with(|m| m.borrow_mut().clear());
+    TRAJ_ITEM_BOUNDS.with(|m| m.borrow_mut().clear());
+    CHAT_VIRT.with(|m| *m.borrow_mut() = VirtHeightCache::default());
+    TRAJ_VIRT.with(|m| *m.borrow_mut() = VirtHeightCache::default());
+}
+
 /// Returns the last prepainted `(top, bottom)` Y span in scroll-content coordinates for `event_id`.
 pub(crate) fn item_content_bounds(is_traj: bool, event_id: u64) -> Option<(f32, f32)> {
     let slot = if is_traj { &TRAJ_ITEM_BOUNDS } else { &CHAT_ITEM_BOUNDS };

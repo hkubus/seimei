@@ -60,6 +60,15 @@ thread_local! {
     static PUMP_ENTITY: RefCell<Option<EntityId>> = const { RefCell::new(None) };
 }
 
+/// Clears retained smooth-scroll animations and handles when closing the window.
+pub(crate) fn clear_caches() {
+    SCROLL_ANIMS.with(|m| m.borrow_mut().clear());
+    STATIC_HANDLES.with(|m| m.borrow_mut().clear());
+    TRACKED_HANDLES.with(|m| m.borrow_mut().clear());
+    PRE_WHEEL_Y.with(|m| m.borrow_mut().clear());
+    PUMP_ENTITY.with(|slot| *slot.borrow_mut() = None);
+}
+
 /// Registers the isolated scroll-pump view entity so smooth-scroll ticks do not dirty `SeimeiApp`.
 pub fn register_pump(entity_id: EntityId) {
     PUMP_ENTITY.with(|slot| *slot.borrow_mut() = Some(entity_id));
