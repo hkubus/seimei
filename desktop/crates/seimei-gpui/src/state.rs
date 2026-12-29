@@ -108,6 +108,7 @@ pub struct ThreadFormState {
     pub effort: String,
     pub mode: String,
     pub project_touched: bool,
+    pub options_open: bool,
     pub submitting: bool,
     pub error: Option<String>,
 }

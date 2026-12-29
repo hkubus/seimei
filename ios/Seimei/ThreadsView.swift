@@ -479,6 +479,7 @@ struct ThreadFormSheet: View {
     @State private var selectedEffort: String
     @State private var selectedMode: String
     @State private var instructions: String
+    @State private var optionsOpen: Bool
     @State private var submitting = false
     @State private var error: String?
 
@@ -495,10 +496,11 @@ struct ThreadFormSheet: View {
             _selectedEffort = State(initialValue: th.effort)
             _selectedMode = State(initialValue: th.mode.isEmpty ? "default" : th.mode)
             _instructions = State(initialValue: th.instructions)
+            _optionsOpen = State(initialValue: true)
         } else {
             let def = model.threadsDefaults
             _name = State(initialValue: "")
-            _cwd = State(initialValue: jsonStr(def, "cwd"))
+            _cwd = State(initialValue: "")
             _project = State(initialValue: "")
             _projectTouched = State(initialValue: false)
             let h = jsonStr(def, "harness")
@@ -509,6 +511,7 @@ struct ThreadFormSheet: View {
             let md = jsonStr(def, "mode")
             _selectedMode = State(initialValue: md.isEmpty ? "default" : md)
             _instructions = State(initialValue: "")
+            _optionsOpen = State(initialValue: false)
         }
     }
 
@@ -546,6 +549,15 @@ struct ThreadFormSheet: View {
             || !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var optionsSummary: String {
+        let m = selectedModel.isEmpty ? (activeModels.first ?? "Default") : selectedModel
+        let modeLbl = threadModeOptions.first(where: { $0.id == selectedMode })?.label ?? selectedMode
+        var parts = [m.capitalized]
+        if !selectedEffort.isEmpty && !activeEfforts.isEmpty { parts.append(selectedEffort.capitalized) }
+        parts.append(modeLbl)
+        return parts.joined(separator: " - ")
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -553,22 +565,38 @@ struct ThreadFormSheet: View {
                     if editing == nil {
                         let available = model.projectSuggestions.filter { !$0.hasThread }
                         if !available.isEmpty {
-                            fieldLabel("Projects")
+                            fieldLabel("Suggestions")
                             ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    ForEach(Array(available.prefix(8))) { proj in
+                                HStack(spacing: 8) {
+                                    ForEach(Array(available.prefix(6))) { proj in
+                                        let sel = !project.isEmpty && project.caseInsensitiveCompare(proj.name) == .orderedSame
                                         Button {
                                             projectTouched = true
                                             project = proj.name
                                             name = proj.name
                                             if !proj.cwd.isEmpty { cwd = proj.cwd }
                                         } label: {
-                                            Text(proj.name)
-                                                .font(.system(size: 13, weight: .medium))
-                                                .foregroundStyle(t.onPrimaryContainer)
-                                                .padding(.horizontal, 12)
-                                                .padding(.vertical, 6)
-                                                .background(t.primaryContainer, in: Capsule())
+                                            HStack(spacing: 6) {
+                                                if sel {
+                                                    Image(systemName: "checkmark")
+                                                        .font(.system(size: 11, weight: .bold))
+                                                }
+                                                Text(proj.name)
+                                                    .font(.system(size: 12.5, weight: .medium))
+                                            }
+                                            .foregroundStyle(sel ? t.onPrimaryContainer : t.text2)
+                                            .padding(.horizontal, 12)
+                                            .frame(height: 32)
+                                            .background(
+                                                sel ? t.primaryContainer : t.containerHigh,
+                                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            )
+                                            .overlay {
+                                                if !sel {
+                                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                        .stroke(t.outlineVariant, lineWidth: 1)
+                                                }
+                                            }
                                         }
                                         .buttonStyle(.plain)
                                     }
@@ -578,10 +606,11 @@ struct ThreadFormSheet: View {
                     }
 
                     fieldLabel("Project")
-                    TextField("e.g. webapp, infra", text: $project)
+                    TextField("webapp", text: $project)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .padding(12)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
                         .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .onChange(of: project) { _, next in
                             if next != deriveProjectKey(cwd: cwd, name: name) {
@@ -594,129 +623,147 @@ struct ThreadFormSheet: View {
                         .font(.system(size: 14, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .padding(12)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
                         .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .onChange(of: cwd) { _, _ in syncDerivedProject() }
 
-                    if !model.recentCwds.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
+                    if editing != nil {
+                        fieldLabel("Display name")
+                        TextField("Defaults to project", text: $name)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .onChange(of: name) { _, _ in syncDerivedProject() }
+                    } else {
+                        Button {
+                            withAnimation(Motion.snappy) { optionsOpen.toggle() }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Text("Options")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(t.text)
+                                Spacer(minLength: 8)
+                                Text(optionsSummary)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(t.text3)
+                                    .lineLimit(1)
+                                Image(systemName: optionsOpen ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(t.text3)
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 52)
+                            .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if editing != nil || optionsOpen {
+                        if harnessEntries.count > 1 {
+                            fieldLabel("Harness")
                             HStack(spacing: 6) {
-                                ForEach(Array(model.recentCwds.prefix(6)), id: \.self) { path in
+                                ForEach(harnessEntries, id: \.key) { h in
+                                    let sel = selectedHarness == h.key
                                     Button {
-                                        cwd = path
-                                        syncDerivedProject()
+                                        selectedHarness = h.key
+                                        if !h.models.isEmpty && !h.models.contains(selectedModel) {
+                                            selectedModel = h.models[0]
+                                        }
+                                        if h.efforts.isEmpty {
+                                            selectedEffort = ""
+                                        } else if !h.efforts.contains(selectedEffort) {
+                                            selectedEffort = h.efforts.contains("high") ? "high" : h.efforts[0]
+                                        }
                                     } label: {
-                                        Text(path)
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(t.text2)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background(t.containerHigh, in: Capsule())
+                                        Text(h.label)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(sel ? t.onPrimary : t.text2)
+                                            .frame(maxWidth: .infinity).frame(height: 36)
+                                            .background(sel ? t.primary : t.containerHigh, in: Capsule())
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
                         }
-                    }
 
-                    fieldLabel("Display name (optional)")
-                    TextField("Defaults to project", text: $name)
-                        .padding(12)
-                        .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .onChange(of: name) { _, _ in syncDerivedProject() }
+                        if !activeModels.isEmpty {
+                            fieldLabel("Model")
+                            HStack(spacing: 6) {
+                                ForEach(activeModels, id: \.self) { m in
+                                    let sel = selectedModel == m || (selectedModel.isEmpty && m == activeModels.first)
+                                    Button { selectedModel = m } label: {
+                                        Text(m)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(sel ? t.onPrimary : t.text2)
+                                            .frame(maxWidth: .infinity).frame(height: 36)
+                                            .background(sel ? t.primary : t.containerHigh, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
 
-                    if harnessEntries.count > 1 {
-                        fieldLabel("Harness")
-                        HStack(spacing: 6) {
-                            ForEach(harnessEntries, id: \.key) { h in
-                                let sel = selectedHarness == h.key
-                                Button {
-                                    selectedHarness = h.key
-                                    if !h.models.isEmpty && !h.models.contains(selectedModel) {
-                                        selectedModel = h.models[0]
+                        if !activeEfforts.isEmpty {
+                            fieldLabel("Effort")
+                            HStack(spacing: 6) {
+                                ForEach(activeEfforts, id: \.self) { ef in
+                                    let sel = selectedEffort == ef
+                                    Button { selectedEffort = ef } label: {
+                                        Text(ef)
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(sel ? t.onPrimary : t.text2)
+                                            .frame(maxWidth: .infinity).frame(height: 34)
+                                            .background(sel ? t.primary : t.containerHigh, in: Capsule())
                                     }
-                                    if h.efforts.isEmpty {
-                                        selectedEffort = ""
-                                    } else if !h.efforts.contains(selectedEffort) {
-                                        selectedEffort = h.efforts.contains("high") ? "high" : h.efforts[0]
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        fieldLabel("Permissions")
+                        VStack(spacing: 2) {
+                            let mcount = threadModeOptions.count
+                            ForEach(Array(threadModeOptions.enumerated()), id: \.element.id) { idx, opt in
+                                let sel = selectedMode == opt.id
+                                let top: CGFloat = idx == 0 ? 16 : 4
+                                let bot: CGFloat = idx + 1 >= mcount ? 16 : 4
+                                let mshape = UnevenRoundedRectangle(
+                                    topLeadingRadius: top,
+                                    bottomLeadingRadius: bot,
+                                    bottomTrailingRadius: bot,
+                                    topTrailingRadius: top,
+                                    style: .continuous
+                                )
+                                Button { selectedMode = opt.id } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: sel ? "largecircle.fill.circle" : "circle")
+                                            .foregroundStyle(sel ? t.primary : t.text3)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(opt.label)
+                                                .font(.system(size: 14, weight: .medium))
+                                                .foregroundStyle(sel ? t.onPrimaryContainer : t.text)
+                                            Text(opt.note)
+                                                .font(.caption)
+                                                .foregroundStyle(sel ? t.onPrimaryContainer.opacity(0.8) : t.text3)
+                                        }
+                                        Spacer()
                                     }
-                                } label: {
-                                    Text(h.label)
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(sel ? t.onPrimary : t.text2)
-                                        .frame(maxWidth: .infinity).frame(height: 36)
-                                        .background(sel ? t.primary : t.containerHigh, in: Capsule())
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 10)
+                                    .background(sel ? t.primaryContainer : t.containerHigh, in: mshape)
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
-                    }
 
-                    if !activeModels.isEmpty {
-                        fieldLabel("Model")
-                        HStack(spacing: 6) {
-                            ForEach(activeModels, id: \.self) { m in
-                                let sel = selectedModel == m || (selectedModel.isEmpty && m == activeModels.first)
-                                Button { selectedModel = m } label: {
-                                    Text(m)
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(sel ? t.onPrimary : t.text2)
-                                        .frame(maxWidth: .infinity).frame(height: 36)
-                                        .background(sel ? t.primary : t.containerHigh, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
+                        fieldLabel("Instructions")
+                        TextField("Extra project context or conventions", text: $instructions, axis: .vertical)
+                            .lineLimit(3...6)
+                            .padding(12)
+                            .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-
-                    if !activeEfforts.isEmpty {
-                        fieldLabel("Effort")
-                        HStack(spacing: 6) {
-                            ForEach(activeEfforts, id: \.self) { ef in
-                                let sel = selectedEffort == ef
-                                Button { selectedEffort = ef } label: {
-                                    Text(ef)
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(sel ? t.onPrimary : t.text2)
-                                        .frame(maxWidth: .infinity).frame(height: 34)
-                                        .background(sel ? t.primary : t.containerHigh, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    fieldLabel("Permissions")
-                    VStack(spacing: 6) {
-                        ForEach(threadModeOptions, id: \.id) { opt in
-                            let sel = selectedMode == opt.id
-                            Button { selectedMode = opt.id } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: sel ? "largecircle.fill.circle" : "circle")
-                                        .foregroundStyle(sel ? t.primary : t.text3)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(opt.label)
-                                            .font(.system(size: 14, weight: .medium))
-                                            .foregroundStyle(sel ? t.onPrimaryContainer : t.text)
-                                        Text(opt.note)
-                                            .font(.caption)
-                                            .foregroundStyle(sel ? t.onPrimaryContainer.opacity(0.8) : t.text3)
-                                    }
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(sel ? t.primaryContainer : t.containerHigh, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    fieldLabel("Instructions (optional)")
-                    TextField("Extra project context or conventions", text: $instructions, axis: .vertical)
-                        .lineLimit(3...6)
-                        .padding(12)
-                        .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                     if let error {
                         Text(error).font(.caption).foregroundStyle(t.error)
@@ -725,7 +772,7 @@ struct ThreadFormSheet: View {
                 .padding(20)
             }
             .background(t.container.ignoresSafeArea())
-            .navigationTitle(editing == nil ? "Add project thread" : "Edit \(editing?.name ?? "thread")")
+            .navigationTitle(editing == nil ? "New project" : "Edit \(editing?.name ?? "thread")")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -740,12 +787,9 @@ struct ThreadFormSheet: View {
                 }
             }
         }
-        .presentationDetents([.large])
+        .presentationDetents([.medium, .large])
         .task {
             await model.refreshThreads(includeArchived: false)
-            if editing == nil && cwd.isEmpty {
-                cwd = jsonStr(model.threadsDefaults, "cwd")
-            }
         }
     }
 

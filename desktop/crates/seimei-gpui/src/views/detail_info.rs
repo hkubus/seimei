@@ -11,8 +11,10 @@ use serde_json::{Value, json};
 use crate::app::SeimeiApp;
 use crate::assets::{Icon, icon};
 use crate::components::widgets::{
-    apply_stateful_group_radii, connected_segmented_button, filled_pill, m3_switch, modal_sheet, tonal_pill,
+    apply_stateful_group_radii, connected_segmented_button, filled_pill, focus_ring_style, m3_switch, modal_sheet,
+    text_btn, tonal_pill,
 };
+use crate::motion::{effects_fast, is_reduced_motion, spatial_fast};
 use crate::state::{ActiveSheet, ConfirmAction, ConfirmDialog, DetailKind, RowMenuKind};
 use crate::theme::{
     AlphaExt, M3Shape, M3Type, SeimeiTheme, mix_hsla, mono_font, state_layer_hover, state_layer_press, tabular_font,
@@ -335,11 +337,7 @@ enum ActionBtnTone {
 
 fn format_when_started(ts: f64, now: f64) -> String {
     let raw_at = at_local(ts, now);
-    if let Some(rest) = raw_at.strip_prefix("at ") {
-        format!("Today at {rest}")
-    } else {
-        capitalize_first(&raw_at)
-    }
+    if let Some(rest) = raw_at.strip_prefix("at ") { format!("Today at {rest}") } else { capitalize_first(&raw_at) }
 }
 
 pub fn render_detail_info_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
@@ -1157,11 +1155,12 @@ pub fn render_thread_form_sheet(app: &SeimeiApp, editing_id: Option<&str>, cx: &
     let form = &app.state.thread_form;
     let is_edit = editing_id.is_some();
     let edit_tid = editing_id.map(String::from);
+    let reduced = is_reduced_motion();
     let title = if let Some(tid) = editing_id {
         let name = app.state.find_thread(tid).map(|th| th.name.as_str()).filter(|s| !s.is_empty()).unwrap_or("thread");
         format!("Edit {name}")
     } else {
-        "Add project thread".into()
+        "New project".into()
     };
 
     let row_probe = json!({
@@ -1172,253 +1171,303 @@ pub fn render_thread_form_sheet(app: &SeimeiApp, editing_id: Option<&str>, cx: &
         harness_options(app.state.harnesses.as_ref(), &row_probe, true, app.state.session.harness.as_deref());
     let harnesses = harness_choices(app.state.harnesses.as_ref());
 
-    let has_ident = !app.thread_project_input.read(cx).value().trim().is_empty()
+    let cur_project = app.thread_project_input.read(cx).value().trim().to_string();
+    let has_ident = !cur_project.is_empty()
         || !app.thread_cwd_input.read(cx).value().trim().is_empty()
         || !app.thread_name_input.read(cx).value().trim().is_empty();
     let can_submit = has_ident && !form.submitting;
 
-    let mut body = div()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(M3Type::TITLE_LG.apply(div().text_color(t.text)).child(title));
+    let mut body =
+        div().flex().flex_col().gap(px(14.0)).child(M3Type::TITLE_LG.apply(div().text_color(t.text)).child(title));
 
     if !is_edit {
-        let open_projects: Vec<_> = app.state.threads_projects.iter().filter(|p| !p.has_thread).take(8).collect();
+        let open_projects: Vec<_> = app.state.threads_projects.iter().filter(|p| !p.has_thread).take(6).collect();
         if !open_projects.is_empty() {
-            let mut chips = div().w_full().flex().flex_wrap().gap(px(6.0));
+            let mut chips = div().w_full().flex().flex_wrap().gap(px(8.0));
             for (i, proj) in open_projects.into_iter().enumerate() {
                 let pname = proj.name.clone();
                 let pcwd = proj.cwd.as_deref().map(home_path);
-                let hover = state_layer_hover(t.on_primary_container, t.primary_container);
-                chips = chips.child(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!("tf-proj-chip-{i}"))))
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded_full()
-                        .bg(t.primary_container)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.on_primary_container)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.state.thread_form.project_touched = true;
-                            app.thread_project_input.update(cx, |inp, cx| inp.set_value(pname.clone(), cx));
-                            app.thread_name_input.update(cx, |inp, cx| inp.set_value(pname.clone(), cx));
-                            if let Some(c) = &pcwd {
-                                app.thread_cwd_input.update(cx, |inp, cx| inp.set_value(c.clone(), cx));
-                            }
-                            cx.notify();
-                        }))
-                        .child(proj.name.clone()),
-                );
-            }
-            body = body.child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Projects")).child(chips);
-        }
-    }
-
-    body = body
-        .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Project"))
-        .child(
-            div()
-                .w_full()
-                .min_h(px(44.0))
-                .px(px(14.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.surface_lowest)
-                .border_1()
-                .border_color(t.outline_variant)
-                .flex()
-                .items_center()
-                .child(app.thread_project_input.clone()),
-        )
-        .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Folder"))
-        .child(
-            div()
-                .w_full()
-                .min_h(px(44.0))
-                .px(px(14.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.surface_lowest)
-                .border_1()
-                .border_color(t.outline_variant)
-                .flex()
-                .items_center()
-                .child(app.thread_cwd_input.clone()),
-        );
-
-    if !app.state.threads_recent_cwds.is_empty() {
-        let mut chips = div().w_full().flex().flex_wrap().gap(px(6.0));
-        for (i, path) in app.state.threads_recent_cwds.iter().take(6).enumerate() {
-            let shown = home_path(path);
-            let pick = shown.clone();
-            let hover = state_layer_hover(t.text, t.surface_low);
-            chips = chips.child(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!("tf-cwd-chip-{i}"))))
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded_full()
-                    .bg(t.surface_low)
-                    .font(mono_font())
-                    .text_size(px(11.5))
-                    .text_color(t.text_2)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
+                let selected = !cur_project.is_empty() && cur_project.eq_ignore_ascii_case(&proj.name);
+                let (bg, fg, border_col) = if selected {
+                    (t.primary_container, t.on_primary_container, t.primary_container)
+                } else {
+                    (t.surface_low, t.text_2, t.outline_variant)
+                };
+                let hover = state_layer_hover(fg, bg);
+                let press = state_layer_press(fg, bg);
+                let mut chip = M3Type::LABEL_MD
+                    .apply(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!("tf-proj-chip-{i}"))))
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded(px(M3Shape::SM))
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .text_color(fg)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .focus_visible(|s| focus_ring_style(s, t))
+                            .hover(move |s| s.bg(hover))
+                            .active(move |s| s.bg(press)),
+                    )
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.thread_cwd_input.update(cx, |inp, cx| inp.set_value(pick.clone(), cx));
-                        app.sync_derived_thread_project(cx);
+                        app.state.thread_form.project_touched = true;
+                        app.thread_project_input.update(cx, |inp, cx| inp.set_value(pname.clone(), cx));
+                        app.thread_name_input.update(cx, |inp, cx| inp.set_value(pname.clone(), cx));
+                        if let Some(c) = &pcwd {
+                            app.thread_cwd_input.update(cx, |inp, cx| inp.set_value(c.clone(), cx));
+                        }
                         cx.notify();
-                    }))
-                    .child(shown),
+                    }));
+                if selected {
+                    chip = chip.child(icon(Icon::Check, 14.0, fg));
+                }
+                chip = chip.child(proj.name.clone());
+                let chip = if reduced { chip } else { chip.transitions(|tr| tr.bg(effects_fast())) };
+                chips = chips.child(chip);
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Suggestions"))
+                    .child(chips),
             );
         }
-        body = body.child(chips);
     }
+
+    let field_box = |label: &'static str, input: gpui::Entity<crate::components::input::TextInput>| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child(label))
+            .child(
+                div()
+                    .w_full()
+                    .min_h(px(48.0))
+                    .px(px(16.0))
+                    .rounded(px(M3Shape::MD))
+                    .bg(t.surface_low)
+                    .border_1()
+                    .border_color(t.outline_variant)
+                    .flex()
+                    .items_center()
+                    .child(input),
+            )
+    };
 
     body = body
-        .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Display name (optional)"))
-        .child(
-            div()
-                .w_full()
-                .min_h(px(44.0))
-                .px(px(14.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.surface_lowest)
-                .border_1()
-                .border_color(t.outline_variant)
-                .flex()
-                .items_center()
-                .child(app.thread_name_input.clone()),
-        );
+        .child(field_box("Project", app.thread_project_input.clone()))
+        .child(field_box("Folder", app.thread_cwd_input.clone()));
 
-    if harnesses.len() > 1 {
-        let n = harnesses.len();
-        let mut row = div().w_full().flex().gap(px(2.0));
-        for (i, (key, label)) in harnesses.into_iter().enumerate() {
-            let sel = form.harness == key || (form.harness.is_empty() && i == 0);
-            let pick = key.clone();
-            row = row.child(
-                connected_segmented_button(
-                    ElementId::Name(SharedString::from(format!("tf-har-{i}"))),
-                    label,
-                    i,
-                    n,
-                    sel,
-                    false,
-                    t.surface_low,
-                    t,
-                )
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.state.thread_form.harness = pick.clone();
-                    let probe = json!({ "harness": pick });
-                    let (ms, es) = harness_options(
-                        app.state.harnesses.as_ref(),
-                        &probe,
-                        true,
-                        app.state.session.harness.as_deref(),
-                    );
-                    if !ms.iter().any(|m| m == &app.state.thread_form.model) {
-                        app.state.thread_form.model = ms.into_iter().next().unwrap_or_default();
-                    }
-                    if es.is_empty() {
-                        app.state.thread_form.effort.clear();
-                    } else if !es.iter().any(|e| e == &app.state.thread_form.effort) {
-                        app.state.thread_form.effort = es.into_iter().next().unwrap_or_default();
-                    }
-                    cx.notify();
-                })),
-            );
+    if is_edit {
+        body = body.child(field_box("Display name", app.thread_name_input.clone()));
+    } else {
+        let model_lbl = if !form.model.is_empty() {
+            human_model(&form.model)
+        } else if let Some(first) = models.first() {
+            human_model(first)
+        } else {
+            "Default".into()
+        };
+        let mut summary_parts = vec![model_lbl];
+        if !form.effort.is_empty() && !efforts.is_empty() {
+            summary_parts.push(human_effort(&form.effort));
         }
-        body = body.child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Harness")).child(row);
-    }
-
-    if !models.is_empty() {
-        let n = models.len();
-        let mut row = div().w_full().flex().gap(px(2.0));
-        for (i, m) in models.into_iter().enumerate() {
-            let sel = form.model == m || (form.model.is_empty() && i == 0);
-            let pick = m.clone();
-            row = row.child(
-                connected_segmented_button(
-                    ElementId::Name(SharedString::from(format!("tf-mod-{i}"))),
-                    human_model(&m),
-                    i,
-                    n,
-                    sel,
-                    false,
-                    t.surface_low,
-                    t,
-                )
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.state.thread_form.model = pick.clone();
-                    cx.notify();
-                })),
-            );
-        }
-        body = body.child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Model")).child(row);
-    }
-
-    if !efforts.is_empty() {
-        let n = efforts.len();
-        let mut row = div().w_full().flex().gap(px(2.0));
-        for (i, ef) in efforts.into_iter().enumerate() {
-            let sel = form.effort == ef;
-            let pick = ef.clone();
-            row = row.child(
-                connected_segmented_button(
-                    ElementId::Name(SharedString::from(format!("tf-ef-{i}"))),
-                    human_effort(&ef),
-                    i,
-                    n,
-                    sel,
-                    false,
-                    t.surface_low,
-                    t,
-                )
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.state.thread_form.effort = pick.clone();
-                    cx.notify();
-                })),
-            );
-        }
-        body = body.child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Effort")).child(row);
-    }
-
-    let mut shown_modes: Vec<String> =
-        vec!["plan".into(), "default".into(), "acceptEdits".into(), "bypassPermissions".into()];
-    if !form.mode.is_empty() && !shown_modes.iter().any(|m| m == &form.mode) {
-        shown_modes.insert(3, form.mode.clone());
-    }
-    let n_modes = shown_modes.len();
-    let mut mlist = div().w_full().flex().flex_col().gap(px(2.0));
-    for (i, m) in shown_modes.into_iter().enumerate() {
-        let selected = form.mode == m || (form.mode.is_empty() && m == "default");
-        let pick = m.clone();
-        let bg = if selected { t.primary_container } else { t.surface_low };
-        let fg = if selected { t.on_primary_container } else { t.text };
-        let sub = if selected { t.on_primary_container.with_alpha(0.8) } else { t.text_3 };
-        let note = mode_note(&m);
-        let dot = div()
-            .size(px(18.0))
-            .flex_none()
-            .rounded_full()
-            .border_2()
-            .border_color(if selected { t.primary } else { t.outline })
+        summary_parts.push(mode_label(&form.mode).to_string());
+        let summary = summary_parts.join(" - ");
+        let open = form.options_open;
+        let opt_bg = t.surface_low;
+        let opt_hover = state_layer_hover(t.text, opt_bg);
+        let opt_press = state_layer_press(t.text, opt_bg);
+        let opt_row = div()
+            .id("tf-options-toggle")
+            .w_full()
+            .min_h(px(52.0))
+            .px(px(16.0))
+            .rounded(px(M3Shape::LG))
+            .bg(opt_bg)
             .flex()
             .items_center()
-            .justify_center()
-            .when(selected, |el| el.child(div().size(px(8.0)).rounded_full().bg(t.primary)));
-        mlist = mlist.child(
-            apply_stateful_group_radii(
+            .gap(px(12.0))
+            .cursor_pointer()
+            .focus_visible(|s| focus_ring_style(s, t))
+            .hover(move |s| s.bg(opt_hover))
+            .active(move |s| {
+                let s = s.bg(opt_press);
+                if reduced { s } else { s.rounded(px(M3Shape::MD)) }
+            })
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.state.thread_form.options_open = !app.state.thread_form.options_open;
+                cx.notify();
+            }))
+            .child(M3Type::LABEL_LG.apply(div().text_color(t.text)).child("Options"))
+            .child(
+                M3Type::BODY_SM
+                    .apply(div().flex_1().min_w_0().text_color(t.text_3).text_right().truncate())
+                    .child(summary),
+            )
+            .child(icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, 18.0, t.text_3));
+        let opt_row =
+            if reduced { opt_row } else { opt_row.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast())) };
+        body = body.child(opt_row);
+    }
+
+    if is_edit || form.options_open {
+        let mut opts = div().flex().flex_col().gap(px(12.0));
+        if harnesses.len() > 1 {
+            let n = harnesses.len();
+            let mut row = div().w_full().flex().gap(px(2.0));
+            for (i, (key, label)) in harnesses.into_iter().enumerate() {
+                let sel = form.harness == key || (form.harness.is_empty() && i == 0);
+                let pick = key.clone();
+                row = row.child(
+                    connected_segmented_button(
+                        ElementId::Name(SharedString::from(format!("tf-har-{i}"))),
+                        label,
+                        i,
+                        n,
+                        sel,
+                        false,
+                        t.surface_low,
+                        t,
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.state.thread_form.harness = pick.clone();
+                        let probe = json!({ "harness": pick });
+                        let (ms, es) = harness_options(
+                            app.state.harnesses.as_ref(),
+                            &probe,
+                            true,
+                            app.state.session.harness.as_deref(),
+                        );
+                        if !ms.iter().any(|m| m == &app.state.thread_form.model) {
+                            app.state.thread_form.model = ms.into_iter().next().unwrap_or_default();
+                        }
+                        if es.is_empty() {
+                            app.state.thread_form.effort.clear();
+                        } else if !es.iter().any(|e| e == &app.state.thread_form.effort) {
+                            app.state.thread_form.effort = es.into_iter().next().unwrap_or_default();
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
+            opts = opts.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Harness"))
+                    .child(row),
+            );
+        }
+
+        if !models.is_empty() {
+            let n = models.len();
+            let mut row = div().w_full().flex().gap(px(2.0));
+            for (i, m) in models.into_iter().enumerate() {
+                let sel = form.model == m || (form.model.is_empty() && i == 0);
+                let pick = m.clone();
+                row = row.child(
+                    connected_segmented_button(
+                        ElementId::Name(SharedString::from(format!("tf-mod-{i}"))),
+                        human_model(&m),
+                        i,
+                        n,
+                        sel,
+                        false,
+                        t.surface_low,
+                        t,
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.state.thread_form.model = pick.clone();
+                        cx.notify();
+                    })),
+                );
+            }
+            opts = opts.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Model"))
+                    .child(row),
+            );
+        }
+
+        if !efforts.is_empty() {
+            let n = efforts.len();
+            let mut row = div().w_full().flex().gap(px(2.0));
+            for (i, ef) in efforts.into_iter().enumerate() {
+                let sel = form.effort == ef;
+                let pick = ef.clone();
+                row = row.child(
+                    connected_segmented_button(
+                        ElementId::Name(SharedString::from(format!("tf-ef-{i}"))),
+                        human_effort(&ef),
+                        i,
+                        n,
+                        sel,
+                        false,
+                        t.surface_low,
+                        t,
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.state.thread_form.effort = pick.clone();
+                        cx.notify();
+                    })),
+                );
+            }
+            opts = opts.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Effort"))
+                    .child(row),
+            );
+        }
+
+        let mut shown_modes: Vec<String> =
+            vec!["plan".into(), "default".into(), "acceptEdits".into(), "bypassPermissions".into()];
+        if !form.mode.is_empty() && !shown_modes.iter().any(|m| m == &form.mode) {
+            shown_modes.insert(3, form.mode.clone());
+        }
+        let n_modes = shown_modes.len();
+        let mut mlist = div().w_full().flex().flex_col().gap(px(2.0));
+        for (i, m) in shown_modes.into_iter().enumerate() {
+            let selected = form.mode == m || (form.mode.is_empty() && m == "default");
+            let pick = m.clone();
+            let bg = if selected { t.primary_container } else { t.surface_low };
+            let fg = if selected { t.on_primary_container } else { t.text };
+            let sub = if selected { t.on_primary_container.with_alpha(0.8) } else { t.text_3 };
+            let hover = state_layer_hover(fg, bg);
+            let press = state_layer_press(fg, bg);
+            let note = mode_note(&m);
+            let dot = div()
+                .size(px(18.0))
+                .flex_none()
+                .rounded_full()
+                .border_2()
+                .border_color(if selected { t.primary } else { t.outline })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |el| el.child(div().size(px(8.0)).rounded_full().bg(t.primary)));
+            let mrow = apply_stateful_group_radii(
                 div()
                     .id(ElementId::Name(SharedString::from(format!("tf-mode-{i}"))))
                     .w_full()
                     .min_h(px(48.0))
-                    .px(px(14.0))
-                    .py(px(6.0))
+                    .px(px(16.0))
+                    .py(px(8.0))
                     .bg(bg),
                 i,
                 n_modes,
@@ -1429,6 +1478,11 @@ pub fn render_thread_form_sheet(app: &SeimeiApp, editing_id: Option<&str>, cx: &
             .items_center()
             .gap(px(12.0))
             .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .active(move |s| {
+                let s = s.bg(press);
+                if reduced { s } else { s.rounded(px(M3Shape::MD)) }
+            })
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.state.thread_form.mode = pick.clone();
                 cx.notify();
@@ -1448,24 +1502,40 @@ pub fn render_thread_form_sheet(app: &SeimeiApp, editing_id: Option<&str>, cx: &
                     .when(!note.is_empty(), |el| {
                         el.child(M3Type::BODY_SM.apply(div().text_color(sub)).child(note.to_string()))
                     }),
-            ),
-        );
+            );
+            let mrow =
+                if reduced { mrow } else { mrow.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast())) };
+            mlist = mlist.child(mrow);
+        }
+        opts = opts
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Permissions"))
+                    .child(mlist),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Instructions"))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_h(px(72.0))
+                            .p(px(14.0))
+                            .rounded(px(M3Shape::MD))
+                            .bg(t.surface_low)
+                            .border_1()
+                            .border_color(t.outline_variant)
+                            .child(app.thread_instructions_input.clone()),
+                    ),
+            );
+        body = body.child(opts);
     }
-    body = body
-        .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Permissions"))
-        .child(mlist)
-        .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Instructions (optional)"))
-        .child(
-            div()
-                .w_full()
-                .min_h(px(72.0))
-                .p(px(12.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.surface_lowest)
-                .border_1()
-                .border_color(t.outline_variant)
-                .child(app.thread_instructions_input.clone()),
-        );
 
     if let Some(err) = &form.error {
         body = body.child(M3Type::BODY_SM.apply(div().text_color(t.error)).child(err.clone()));
@@ -1506,7 +1576,7 @@ pub fn render_thread_form_sheet(app: &SeimeiApp, editing_id: Option<&str>, cx: &
             .justify_end()
             .gap(px(8.0))
             .pt(px(4.0))
-            .child(tonal_pill("tf-cancel", "Cancel", t).h(px(40.0)).on_click(cx.listener(move |app, _, _, cx| {
+            .child(text_btn("tf-cancel", "Cancel", false, t).h(px(40.0)).on_click(cx.listener(move |app, _, _, cx| {
                 app.state.thread_form.error = None;
                 app.state.sheet = cancel_tid.clone().map(|thread_id| ActiveSheet::ThreadSettings { thread_id });
                 cx.notify();
@@ -1516,7 +1586,7 @@ pub fn render_thread_form_sheet(app: &SeimeiApp, editing_id: Option<&str>, cx: &
 
     modal_sheet(
         "sec-sheet-scrim",
-        720.0,
+        520.0,
         t,
         cx.listener(move |app, _, _, cx| {
             app.state.thread_form.error = None;

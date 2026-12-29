@@ -2197,12 +2197,27 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
 .ditem.dthread-arch:active { border-radius: var(--shape-md); }
 .ditem.dthread-arch.on { border-radius: var(--shape-full); background: var(--primary-container); color: var(--on-primary-container); }
 .ditem.dthread-arch .lbl { color: inherit; }
-.proj-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
+.proj-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; }
 .proj-chip {
-  padding: 5px 12px; border: 0; border-radius: var(--shape-full);
-  background: var(--primary-container); color: var(--on-primary-container);
-  font: 500 12.5px/18px var(--sans);
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
+  border: 1px solid var(--outline-variant); border-radius: var(--shape-sm);
+  background: var(--surface-low); color: var(--text-2); font: var(--type-label-m);
+  transition: background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast), border-color var(--effects-fast-ms) var(--effects-fast);
 }
+.proj-chip .pchk { display: none; flex: none; }
+.proj-chip.on { background: var(--primary-container); color: var(--on-primary-container); border-color: transparent; }
+.proj-chip.on .pchk { display: block; }
+.topts-toggle {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; margin-top: 14px; padding: 0 16px;
+  border: 0; border-radius: var(--shape-lg); background: var(--surface-low); color: var(--text); text-align: left;
+  transition: border-radius var(--spring-fast-ms) var(--spring-fast), background-color var(--effects-fast-ms) var(--effects-fast);
+}
+.topts-toggle:active { border-radius: var(--shape-md); }
+.topts-lbl { font: var(--type-label-l); }
+.topts-sum { flex: 1; min-width: 0; text-align: right; font: var(--type-body-s); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topts-toggle .chev { flex: none; color: var(--text-3); transition: transform var(--spring-fast-ms) var(--spring-fast); }
+.topts-toggle.open .chev { transform: rotate(90deg); }
+.topts-body { display: flex; flex-direction: column; }
 html.doc-hidden .ditem.dthread .tdot { animation-play-state: paused; }
 
 .tbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0; }

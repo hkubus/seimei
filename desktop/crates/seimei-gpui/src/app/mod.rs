@@ -410,28 +410,23 @@ impl SeimeiApp {
         });
         let deny_note_input = cx.new(|cx| TextInput::new("Reason (optional)", cx).font_size(14.0, 20.0));
         let thread_name_input = cx.new(|cx| {
-            TextInput::new("Optional display name (defaults to project)", cx)
-                .font_size(14.0, 20.0)
-                .on_change(move |_, _, cx| {
-                    let _ = weak_th_name.update(cx, |app, cx| {
-                        app.sync_derived_thread_project(cx);
-                        cx.notify();
-                    });
-                })
+            TextInput::new("Defaults to project", cx).font_size(14.0, 20.0).on_change(move |_, _, cx| {
+                let _ = weak_th_name.update(cx, |app, cx| {
+                    app.sync_derived_thread_project(cx);
+                    cx.notify();
+                });
+            })
         });
         let thread_cwd_input = cx.new(|cx| {
-            TextInput::new("Project folder, e.g. ~/src/webapp", cx)
-                .monospace(true)
-                .font_size(13.0, 19.0)
-                .on_change(move |_, _, cx| {
-                    let _ = weak_th_cwd.update(cx, |app, cx| {
-                        app.sync_derived_thread_project(cx);
-                        cx.notify();
-                    });
-                })
+            TextInput::new("~/src/webapp", cx).monospace(true).font_size(13.0, 19.0).on_change(move |_, _, cx| {
+                let _ = weak_th_cwd.update(cx, |app, cx| {
+                    app.sync_derived_thread_project(cx);
+                    cx.notify();
+                });
+            })
         });
         let thread_project_input = cx.new(|cx| {
-            TextInput::new("Project name, e.g. webapp", cx).font_size(14.0, 20.0).on_change(move |v, _, cx| {
+            TextInput::new("webapp", cx).font_size(14.0, 20.0).on_change(move |v, _, cx| {
                 let touched = !v.trim().is_empty();
                 let _ = weak_th_proj.update(cx, |app, cx| {
                     app.state.thread_form.project_touched = touched;

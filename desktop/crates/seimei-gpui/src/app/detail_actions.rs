@@ -743,7 +743,8 @@ impl SeimeiApp {
 
     fn write_thread_disk_cache(&self, tid: &str, events: &[EventRecord]) {
         let key = format!("thread:{tid}");
-        let evs: Vec<EventRecord> = events.iter().rev().take(300).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+        let evs: Vec<EventRecord> =
+            events.iter().rev().take(300).cloned().collect::<Vec<_>>().into_iter().rev().collect();
         let dir = self.data_dir.clone();
         self.runtime.spawn(async move {
             cache::write_cached_page_async(dir, key, Value::Null, evs).await;
@@ -754,12 +755,8 @@ impl SeimeiApp {
     pub fn open_create_thread_sheet(&mut self, cx: &mut Context<Self>) {
         self.refresh_threads(cx);
         let def = self.state.threads_defaults.as_ref();
-        let cwd = def.and_then(|d| d["cwd"].as_str()).map(home_path).unwrap_or_default();
-        let harness = def
-            .and_then(|d| d["harness"].as_str())
-            .or(self.state.session.harness.as_deref())
-            .unwrap_or("")
-            .to_string();
+        let harness =
+            def.and_then(|d| d["harness"].as_str()).or(self.state.session.harness.as_deref()).unwrap_or("").to_string();
         let model = def.and_then(|d| d["model"].as_str()).unwrap_or("").to_string();
         let effort = def.and_then(|d| d["effort"].as_str()).unwrap_or("high").to_string();
         let mode = def.and_then(|d| d["mode"].as_str()).unwrap_or("default").to_string();
@@ -771,11 +768,12 @@ impl SeimeiApp {
             effort,
             mode,
             project_touched: false,
+            options_open: false,
             submitting: false,
             error: None,
         };
         self.thread_name_input.update(cx, |i, cx| i.clear(cx));
-        self.thread_cwd_input.update(cx, |i, cx| i.set_value(cwd, cx));
+        self.thread_cwd_input.update(cx, |i, cx| i.clear(cx));
         self.thread_project_input.update(cx, |i, cx| i.clear(cx));
         self.thread_instructions_input.update(cx, |i, cx| i.clear(cx));
         self.state.drawer_open = false;
@@ -796,6 +794,7 @@ impl SeimeiApp {
             effort: th.effort.unwrap_or_default(),
             mode: th.mode.unwrap_or_else(|| "default".into()),
             project_touched: true,
+            options_open: true,
             submitting: false,
             error: None,
         };
@@ -844,9 +843,8 @@ impl SeimeiApp {
 
         if let Some(tid) = form.editing_id {
             let tid_req = tid.clone();
-            let rx = self
-                .runtime
-                .dispatch(async move { c.thread_update(&tid_req, body).await.map_err(|e| e.to_string()) });
+            let rx =
+                self.runtime.dispatch(async move { c.thread_update(&tid_req, body).await.map_err(|e| e.to_string()) });
             self.spawn_bg(rx, cx, move |app, res, cx| {
                 app.state.thread_form.submitting = false;
                 match res {
@@ -891,9 +889,9 @@ impl SeimeiApp {
         let Some(c) = self.client.clone() else { return };
         self.state.agent_row_menu = None;
         let tid_req = tid.clone();
-        let rx = self
-            .runtime
-            .dispatch(async move { c.thread_update(&tid_req, json!({ "pinned": pinned })).await.map_err(|e| e.to_string()) });
+        let rx = self.runtime.dispatch(async move {
+            c.thread_update(&tid_req, json!({ "pinned": pinned })).await.map_err(|e| e.to_string())
+        });
         self.spawn_bg(rx, cx, move |app, res, cx| match res {
             Ok(v) => {
                 let row = if v["thread"].is_object() { v["thread"].clone() } else { v };
@@ -1279,23 +1277,22 @@ impl SeimeiApp {
         }
         self.thread_seen_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor().timer(Duration::from_millis(THREAD_SEEN_DEBOUNCE_MS)).await;
-            let _ = weak.update(cx, |app, _| {
-                if !app.host.current_presence().focused
-                    || app.state.tab != Tab::Chat
-                    || app.state.has_open_page()
-                    || app.state.active_thread.as_deref() != Some(tid.as_str())
-                {
-                    return;
-                }
-                if let Some(c) = app.client.clone() {
-                    let tid_send = tid.clone();
-                    drop(
-                        app.runtime.dispatch(async move {
+            let _ =
+                weak.update(cx, |app, _| {
+                    if !app.host.current_presence().focused
+                        || app.state.tab != Tab::Chat
+                        || app.state.has_open_page()
+                        || app.state.active_thread.as_deref() != Some(tid.as_str())
+                    {
+                        return;
+                    }
+                    if let Some(c) = app.client.clone() {
+                        let tid_send = tid.clone();
+                        drop(app.runtime.dispatch(async move {
                             c.thread_seen(&tid_send, last_ev).await.map_err(|e| e.to_string())
-                        }),
-                    );
-                }
-            });
+                        }));
+                    }
+                });
         }));
     }
 
@@ -2174,10 +2171,8 @@ impl SeimeiApp {
                 if bytes.len() > MAX_FILE_BYTES {
                     return Err(format!("{name_bg} exceeds the 50 MB limit"));
                 }
-                let up = client
-                    .upload_file(&name_bg, bytes)
-                    .await
-                    .map_err(|e| format!("Upload {name_bg} failed: {e}"))?;
+                let up =
+                    client.upload_file(&name_bg, bytes).await.map_err(|e| format!("Upload {name_bg} failed: {e}"))?;
                 Ok(PendingAttachment { name: up.name, upload_id: Some(up.id), image_b64: None })
             });
             self.spawn_bg(rx, cx, |app, res, cx| match res {
@@ -2296,7 +2291,10 @@ impl SeimeiApp {
         self.state.agent_row_menu = None;
 
         self.set_local_archived(&kind, archived);
-        if archived && let RowMenuKind::Thread(ref id) = kind && self.state.active_thread.as_deref() == Some(id.as_str()) {
+        if archived
+            && let RowMenuKind::Thread(ref id) = kind
+            && self.state.active_thread.as_deref() == Some(id.as_str())
+        {
             self.select_thread(None, false, None, cx);
         }
         cx.notify();
@@ -2307,7 +2305,9 @@ impl SeimeiApp {
             match kind_req {
                 RowMenuKind::Worker(id) => c.worker_archive(&id, archived).await.map_err(|e| e.to_string()),
                 RowMenuKind::Session(pid) => c.session_archive(pid, archived).await.map_err(|e| e.to_string()),
-                RowMenuKind::Thread(id) => c.thread_update(&id, json!({ "archived": archived })).await.map_err(|e| e.to_string()),
+                RowMenuKind::Thread(id) => {
+                    c.thread_update(&id, json!({ "archived": archived })).await.map_err(|e| e.to_string())
+                }
             }
         });
         self.spawn_bg(rx, cx, move |app, res, cx| match res {

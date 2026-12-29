@@ -83,14 +83,13 @@ function buildConfigFields(initial, { isEdit = false } = {}) {
   const project = el('input', 'sfield');
   project.type = 'text';
   project.value = initial.project || '';
-  project.placeholder = 'Project name, e.g. webapp';
+  project.placeholder = 'webapp';
   project.setAttribute('aria-label', 'Project name');
-  project.addEventListener('input', () => { projectTouched = !!project.value.trim(); });
 
   const folder = el('input', 'sfield mono');
   folder.type = 'text';
   folder.value = initial.cwd ? home(initial.cwd) : '';
-  folder.placeholder = 'Project folder, e.g. ~/src/webapp';
+  folder.placeholder = '~/src/webapp';
   folder.spellcheck = false;
   folder.setAttribute('aria-label', 'Folder');
   const dlId = `cwd-list-${Math.random().toString(36).slice(2, 8)}`;
@@ -106,23 +105,41 @@ function buildConfigFields(initial, { isEdit = false } = {}) {
   const name = el('input', 'sfield');
   name.type = 'text';
   name.value = initial.name || '';
-  name.placeholder = 'Optional display name (defaults to project)';
+  name.placeholder = 'Defaults to project';
   name.setAttribute('aria-label', 'Display name');
 
+  const projChipButtons = [];
+  const syncChipSelection = () => {
+    const cur = project.value.trim().toLowerCase();
+    for (const { btn, pname } of projChipButtons) {
+      btn.classList.toggle('on', !!cur && cur === pname.toLowerCase());
+    }
+  };
+  project.addEventListener('input', () => {
+    projectTouched = !!project.value.trim();
+    syncChipSelection();
+  });
+
   const syncDerivedProject = () => {
-    if (!projectTouched) project.value = deriveProject(folder.value, name.value);
+    if (!projectTouched) {
+      project.value = deriveProject(folder.value, name.value);
+      syncChipSelection();
+    }
   };
   name.addEventListener('input', syncDerivedProject);
   folder.addEventListener('input', syncDerivedProject);
 
   const projChipParts = [];
   if (!isEdit) {
-    const avail = projectSuggestions.filter((p) => !p.has_thread).slice(0, 8);
+    const avail = projectSuggestions.filter((p) => !p.has_thread).slice(0, 6);
     if (avail.length) {
       const chips = el('div', 'proj-chips');
       for (const p of avail) {
-        const b = el('button', 'proj-chip sl', p.name);
+        const b = el('button', 'proj-chip sl');
         b.type = 'button';
+        const chk = svg(ICON.check, 14);
+        chk.classList.add('pchk');
+        b.append(chk, el('span', null, p.name));
         b.addEventListener('click', () => {
           projectTouched = true;
           project.value = p.name;
@@ -130,13 +147,16 @@ function buildConfigFields(initial, { isEdit = false } = {}) {
           if (p.cwd) folder.value = home(p.cwd);
           project.dispatchEvent(new Event('input'));
         });
+        projChipButtons.push({ btn: b, pname: p.name });
         chips.append(b);
       }
-      projChipParts.push(el('p', 'lab', 'Projects'), chips);
+      syncChipSelection();
+      projChipParts.push(el('p', 'lab', 'Suggestions'), chips);
     }
   }
 
   const dynModelBox = el('div', 'tdyn');
+  let syncOptionsSummary = () => {};
   const rebuildModelEffort = () => {
     const spec = { harness: pick.harness, model: pick.model };
     const models = harnessModels(spec, 'thread');
@@ -146,12 +166,13 @@ function buildConfigFields(initial, { isEdit = false } = {}) {
     else if (pick.effort && !efforts.includes(pick.effort)) pick.effort = efforts.includes('high') ? 'high' : efforts[0];
     const kids = [];
     if (models.length) {
-      kids.push(el('p', 'lab', 'Model'), sheetSeg(models, pick.model, (v) => { pick.model = v; }, humanModel));
+      kids.push(el('p', 'lab', 'Model'), sheetSeg(models, pick.model, (v) => { pick.model = v; syncOptionsSummary(); }, humanModel));
     }
     if (efforts.length) {
-      kids.push(el('p', 'lab', 'Effort'), sheetSeg(efforts, pick.effort || efforts[0], (v) => { pick.effort = v; }, humanEffort));
+      kids.push(el('p', 'lab', 'Effort'), sheetSeg(efforts, pick.effort || efforts[0], (v) => { pick.effort = v; syncOptionsSummary(); }, humanEffort));
     }
     dynModelBox.replaceChildren(...kids);
+    syncOptionsSummary();
   };
 
   const harnessNode = harnesses.length > 1
@@ -171,6 +192,7 @@ function buildConfigFields(initial, { isEdit = false } = {}) {
     b.addEventListener('click', () => {
       pick.mode = m;
       modes.querySelectorAll('.radio').forEach((x) => x.classList.toggle('on', x === b));
+      syncOptionsSummary();
     });
     modes.append(b);
   }
@@ -181,16 +203,37 @@ function buildConfigFields(initial, { isEdit = false } = {}) {
   instructions.placeholder = 'Optional standing instructions for this project thread';
   instructions.setAttribute('aria-label', 'Instructions');
 
+  const optsWrap = el('div', 'topts-body');
+  optsWrap.append(...harnessNode, dynModelBox, el('p', 'lab', 'Permissions'), modes, el('p', 'lab', 'Instructions'), instructions);
+
   const parts = [
     ...projChipParts,
     el('p', 'lab', 'Project'), project,
     el('p', 'lab', 'Folder'), folder, datalist,
-    el('p', 'lab', 'Display name (optional)'), name,
-    ...harnessNode,
-    dynModelBox,
-    el('p', 'lab', 'Permissions'), modes,
-    el('p', 'lab', 'Instructions (optional)'), instructions,
   ];
+  if (isEdit) {
+    parts.push(el('p', 'lab', 'Display name'), name, optsWrap);
+  } else {
+    let open = false;
+    optsWrap.hidden = true;
+    const toggle = el('button', 'topts-toggle sl');
+    toggle.type = 'button';
+    const sum = el('span', 'topts-sum');
+    const chev = svg(ICON.chev, 18);
+    chev.classList.add('chev');
+    toggle.append(el('span', 'topts-lbl', 'Options'), sum, chev);
+    syncOptionsSummary = () => {
+      const bits = [pick.model ? humanModel(pick.model) : 'Default', pick.effort && humanEffort(pick.effort), MODE_LABEL[pick.mode] || pick.mode].filter(Boolean);
+      sum.textContent = bits.join(' - ');
+    };
+    syncOptionsSummary();
+    toggle.addEventListener('click', () => {
+      open = !open;
+      toggle.classList.toggle('open', open);
+      optsWrap.hidden = !open;
+    });
+    parts.push(toggle, optsWrap);
+  }
 
   const hasIdent = () => !!(project.value.trim() || folder.value.trim() || name.value.trim());
   return {
@@ -224,7 +267,7 @@ export async function openCreateThreadSheet() {
   const def = threadDefaults || {};
   const form = buildConfigFields({
     name: '',
-    cwd: def.cwd || '',
+    cwd: '',
     project: '',
     harness: def.harness || S.defaultHarness || S.session?.harness || '',
     model: def.model || '',
@@ -235,7 +278,7 @@ export async function openCreateThreadSheet() {
   }, { isEdit: false });
   const { ok } = sheetForm({
     view: 'tcreate',
-    title: 'Add project thread',
+    title: 'New project',
     parts: form.parts,
     okLabel: 'Create',
     disabled: !form.hasIdent(),

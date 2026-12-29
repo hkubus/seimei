@@ -1,6 +1,7 @@
 package com.hisamiowo.seimei
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -246,9 +247,10 @@ fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
     val def = vm.threadsDefaults
 
     var name by remember { mutableStateOf(editing?.str("name").orEmpty()) }
-    var cwd by remember { mutableStateOf(home(editing?.str("cwd") ?: def?.str("cwd")?.ifEmpty { null } ?: vm.lastCwd)) }
+    var cwd by remember { mutableStateOf(if (editing != null) home(editing.str("cwd")) else "") }
     var project by remember { mutableStateOf(editing?.str("project").orEmpty()) }
     var projectTouched by remember { mutableStateOf(isEdit) }
+    var optionsOpen by remember { mutableStateOf(isEdit) }
     var harness by remember { mutableStateOf(editing?.str("harness") ?: def?.str("harness")?.ifEmpty { null } ?: vm.threadHarness.ifEmpty { vm.defaultHarness }) }
     val probe = remember(harness) { JSONObject().put("harness", harness) }
     val models = vm.modelsFor(probe, thread = true)
@@ -263,7 +265,6 @@ fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
 
     LaunchedEffect(def) {
         if (editing == null && def != null) {
-            if (cwd.isEmpty() && def.str("cwd").isNotEmpty()) cwd = home(def.str("cwd"))
             if (harness.isEmpty() && def.str("harness").isNotEmpty()) harness = def.str("harness")
             if (model.isEmpty() && def.str("model").isNotEmpty()) model = def.str("model")
             if (effort.isEmpty() && def.str("effort").isNotEmpty()) effort = def.str("effort")
@@ -281,7 +282,7 @@ fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
         if (mode !in this) add(3, mode)
     }
 
-    Sheet(close, if (editing != null) "Edit ${editing.str("name")}" else "Add project thread") {
+    Sheet(close, if (editing != null) "Edit ${editing.str("name")}" else "New project") {
         @Composable
         fun ColumnScope.field(
             label: String,
@@ -297,20 +298,24 @@ fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
                 singleLine = lines == 1, minLines = lines,
                 placeholder = if (hint.isEmpty()) null else ({ Text(hint) }),
                 textStyle = if (mono) MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace) else MaterialTheme.typography.bodyLarge,
-                shape = RoundedCornerShape(16.dp), colors = fieldColors(),
+                shape = RoundedCornerShape(12.dp), colors = fieldColors(),
             )
         }
 
         if (!isEdit) {
-            val available = vm.projectSuggestions.filter { !it.optBoolean("has_thread") }.take(8)
+            val available = vm.projectSuggestions.filter { !it.optBoolean("has_thread") }.take(6)
             if (available.isNotEmpty()) {
-                Label("Projects")
-                Row(Modifier.fillMaxWidth().sideScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Label("Suggestions")
+                Row(Modifier.fillMaxWidth().sideScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (p in available) {
                         val pname = p.str("name")
                         val pcwd = p.str("cwd")
-                        Box(
-                            Modifier.clip(CircleShape).background(cs.primaryContainer)
+                        val sel = project.trim().equals(pname, ignoreCase = true)
+                        val chipShape = RoundedCornerShape(8.dp)
+                        Row(
+                            Modifier.heightIn(min = 32.dp).clip(chipShape)
+                                .background(if (sel) cs.primaryContainer else cs.surfaceContainerHigh)
+                                .then(if (sel) Modifier else Modifier.border(1.dp, cs.outlineVariant, chipShape))
                                 .clickable {
                                     project = pname
                                     projectTouched = true
@@ -318,75 +323,100 @@ fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
                                     if (pcwd.isNotEmpty()) cwd = home(pcwd)
                                 }
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Text(pname, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = cs.onPrimaryContainer, maxLines = 1)
+                            if (sel) Icon(Icons.check, null, Modifier.size(14.dp), tint = cs.onPrimaryContainer)
+                            Text(
+                                pname,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (sel) cs.onPrimaryContainer else LocalExtra.current.text2,
+                                maxLines = 1,
+                            )
                         }
                     }
                 }
             }
         }
 
-        field("Project", project, { project = it; projectTouched = true }, hint = "e.g. webapp, infra")
+        field("Project", project, { project = it; projectTouched = true }, hint = "webapp")
         field("Folder", cwd, { cwd = it; syncProject(it, name) }, mono = true, hint = "~/src/webapp")
-        if (vm.recentCwds.isNotEmpty()) {
-            Row(Modifier.fillMaxWidth().sideScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (path in vm.recentCwds.take(6)) {
-                    val shown = home(path)
-                    Box(
-                        Modifier.clip(CircleShape).background(cs.surfaceContainerHigh)
-                            .clickable { cwd = shown; syncProject(shown, name) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Text(shown, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = LocalExtra.current.text2, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
-        }
-        field("Display name (optional)", name, { name = it; syncProject(cwd, it) }, hint = "Defaults to project")
 
-        if (harnessKeys.size > 1) {
-            Label("Harness")
-            Pills(harnessKeys, harness) { picked ->
-                harness = picked
-                val nextProbe = JSONObject().put("harness", picked)
-                val ms = vm.modelsFor(nextProbe, thread = true)
-                val es = vm.effortsFor(nextProbe, thread = true)
-                if (ms.isNotEmpty() && model !in ms) model = ms.first()
-                effort = if (es.isEmpty()) "" else if (effort in es) effort else es.firstOrNull { it == "high" } ?: es.first()
+        if (isEdit) {
+            field("Display name", name, { name = it; syncProject(cwd, it) }, hint = "Defaults to project")
+        } else {
+            val summary = listOfNotNull(
+                model.ifEmpty { models.firstOrNull().orEmpty() }.ifEmpty { "Default" }.replaceFirstChar { it.uppercase() },
+                effort.takeIf { it.isNotEmpty() && efforts.isNotEmpty() }?.replaceFirstChar { it.uppercase() },
+                MODE_LABEL[mode] ?: mode,
+            ).joinToString(" - ")
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 52.dp).clip(RoundedCornerShape(16.dp))
+                    .background(cs.surfaceContainerHigh)
+                    .clickable { optionsOpen = !optionsOpen }
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("Options", style = MaterialTheme.typography.labelLarge, color = cs.onSurface)
+                Text(
+                    summary,
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = LocalExtra.current.text3,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Icon(if (optionsOpen) Icons.expand else Icons.chev, null, Modifier.size(18.dp), tint = LocalExtra.current.text3)
             }
         }
-        if (models.isNotEmpty()) {
-            Label("Model")
-            Pills(models, model.ifEmpty { models.first() }) { model = it }
-        }
-        if (efforts.isNotEmpty()) {
-            Label("Effort")
-            Pills(efforts, effort) { effort = it }
-        }
-        Label("Permissions")
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            shownModes.forEachIndexed { i, m ->
-                val picked = m == mode
-                val note = MODE_NOTE[m].orEmpty()
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(segment(i, shownModes.size))
-                        .background(if (picked) cs.primaryContainer else cs.surfaceContainerHigh)
-                        .selectable(selected = picked, role = Role.RadioButton) { mode = m }
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RadioButton(selected = picked, onClick = null)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(MODE_LABEL[m] ?: m, style = MaterialTheme.typography.bodyLarge,
-                            color = if (picked) cs.onPrimaryContainer else cs.onSurface)
-                        if (note.isNotEmpty()) Text(note, style = MaterialTheme.typography.bodySmall,
-                            color = if (picked) cs.onPrimaryContainer.copy(alpha = .8f) else LocalExtra.current.text3)
+
+        if (isEdit || optionsOpen) {
+            if (harnessKeys.size > 1) {
+                Label("Harness")
+                Pills(harnessKeys, harness) { picked ->
+                    harness = picked
+                    val nextProbe = JSONObject().put("harness", picked)
+                    val ms = vm.modelsFor(nextProbe, thread = true)
+                    val es = vm.effortsFor(nextProbe, thread = true)
+                    if (ms.isNotEmpty() && model !in ms) model = ms.first()
+                    effort = if (es.isEmpty()) "" else if (effort in es) effort else es.firstOrNull { it == "high" } ?: es.first()
+                }
+            }
+            if (models.isNotEmpty()) {
+                Label("Model")
+                Pills(models, model.ifEmpty { models.first() }) { model = it }
+            }
+            if (efforts.isNotEmpty()) {
+                Label("Effort")
+                Pills(efforts, effort) { effort = it }
+            }
+            Label("Permissions")
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                shownModes.forEachIndexed { i, m ->
+                    val picked = m == mode
+                    val note = MODE_NOTE[m].orEmpty()
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(segment(i, shownModes.size))
+                            .background(if (picked) cs.primaryContainer else cs.surfaceContainerHigh)
+                            .selectable(selected = picked, role = Role.RadioButton) { mode = m }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = picked, onClick = null)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(MODE_LABEL[m] ?: m, style = MaterialTheme.typography.bodyLarge,
+                                color = if (picked) cs.onPrimaryContainer else cs.onSurface)
+                            if (note.isNotEmpty()) Text(note, style = MaterialTheme.typography.bodySmall,
+                                color = if (picked) cs.onPrimaryContainer.copy(alpha = .8f) else LocalExtra.current.text3)
+                        }
                     }
                 }
             }
+            field("Instructions", instructions, { instructions = it }, hint = "Extra project context or conventions", lines = 3)
         }
-        field("Instructions (optional)", instructions, { instructions = it }, hint = "Extra project context or conventions", lines = 3)
         error?.let { Text(it, fontSize = 13.sp, color = cs.error) }
 
         val hasIdent = project.isNotBlank() || cwd.isNotBlank() || name.isNotBlank()

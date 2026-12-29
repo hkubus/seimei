@@ -50,13 +50,28 @@ fn opt_u32(v: &Value) -> Result<Option<u32>, Response> {
     }
 }
 
+fn norm_project_key(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+}
+
 /// Every project thread (open and archived, pinned and newest first), plus defaults, folders, and known projects.
 pub async fn list(State(app): Shared) -> Response {
     let list = app.threads.list();
     let rows: Vec<Value> = list.iter().take(500).map(|t| app.threads.row(t)).collect();
+    let mut active_keys: Vec<String> = vec![];
+    let mut active_cwds: Vec<String> = vec![];
     let mut cwds: Vec<String> = vec![];
     for t in &list {
         let c = t.cwd();
+        if !t.archived() {
+            let pk = norm_project_key(&t.project());
+            if !pk.is_empty() && !active_keys.contains(&pk) {
+                active_keys.push(pk);
+            }
+            if !c.is_empty() && !active_cwds.contains(&c) {
+                active_cwds.push(c.clone());
+            }
+        }
         if !c.is_empty() && !cwds.contains(&c) {
             cwds.push(c);
         }
@@ -71,38 +86,62 @@ pub async fn list(State(app): Shared) -> Response {
     if !def_cwd.is_empty() && !cwds.contains(&def_cwd) {
         cwds.push(def_cwd.clone());
     }
-    // Suggest projects from the task board and recent worker folders so creating a thread is one click.
-    let mut seen_proj: Vec<String> = vec![];
+    // Suggest projects from the task board and recent worker folders, deduped by normalized name and folder.
+    let mut seen_keys: Vec<String> = vec![];
+    let mut seen_cwds: Vec<String> = vec![];
     let mut projects: Vec<Value> = vec![];
     let mut push_proj = |name: String, cwd: Option<String>| {
         let clean = name.trim().to_string();
-        if clean.is_empty() || seen_proj.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
+        let key = norm_project_key(&clean);
+        if key.is_empty() || seen_keys.contains(&key) {
             return;
         }
-        let has_thread = app.threads.find_by_project(&clean).is_some();
-        seen_proj.push(clean.clone());
+        if let Some(c) = cwd.as_deref()
+            && !c.is_empty()
+            && seen_cwds.iter().any(|x| x == c)
+        {
+            return;
+        }
+        let has_thread = app.threads.find_by_project(&clean).is_some()
+            || active_keys.contains(&key)
+            || cwd.as_deref().is_some_and(|c| !c.is_empty() && active_cwds.iter().any(|x| x == c));
+        seen_keys.push(key);
+        if let Some(c) = cwd.as_deref()
+            && !c.is_empty()
+        {
+            seen_cwds.push(c.to_string());
+        }
         projects.push(json!({"name": clean, "cwd": cwd, "has_thread": has_thread}));
     };
-    let board_projects: Vec<String> = app
-        .board
-        .lock()
-        .unwrap()
-        .snapshot()["projects"]
+    let board_projects: Vec<String> = app.board.lock().unwrap().snapshot()["projects"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|p| p["name"].as_str().map(String::from))
         .collect();
     for pname in board_projects {
-        let matched_cwd = cwds.iter().find(|c| {
-            std::path::Path::new(c)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|b| b.eq_ignore_ascii_case(&pname))
-        });
-        push_proj(pname, matched_cwd.cloned());
+        let pkey = norm_project_key(&pname);
+        let matched_cwd = list
+            .iter()
+            .find(|t| norm_project_key(&t.project()) == pkey)
+            .map(|t| t.cwd())
+            .filter(|c| !c.is_empty())
+            .or_else(|| {
+                cwds.iter()
+                    .find(|c| {
+                        std::path::Path::new(c)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|b| norm_project_key(b) == pkey)
+                    })
+                    .cloned()
+            });
+        push_proj(pname, matched_cwd);
     }
     for c in &cwds {
+        if *c == def_cwd {
+            continue;
+        }
         let derived = seimei_core::threads::derive_project(c, "");
         if !derived.is_empty() {
             push_proj(derived, Some(c.clone()));
@@ -164,11 +203,7 @@ pub async fn history(
     let parse_id = |k: &str| {
         q.get(k).filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<i64>().ok())
     };
-    let limit = q
-        .get("limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(200)
-        .clamp(1, 1000);
+    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).clamp(1, 1000);
     let (events, reset) = event_log_page(t.log.clone(), parse_id("before"), parse_id("after"), limit).await;
     let mut row = app.threads.row(&t);
     let t_ctx = t.clone();
@@ -274,10 +309,7 @@ async fn send_to_thread(app: &Arc<App>, t: &Arc<ProjectThread>, b: &mut Value) -
     let ids: Vec<String> = attached.iter().map(id_of).collect();
     let uploads = app.uploads.clone();
     let infos: Option<Vec<Value>> =
-        tokio::task::spawn_blocking(move || ids.iter().map(|i| uploads.model_info(i)).collect())
-            .await
-            .ok()
-            .flatten();
+        tokio::task::spawn_blocking(move || ids.iter().map(|i| uploads.model_info(i)).collect()).await.ok().flatten();
     let Some(mut infos) = infos else { return Err(text(StatusCode::BAD_REQUEST, "unknown file")) };
     let (names, saved) = decode_images(app, images, &mut infos).await?;
     let cid = Some(chars(&as_text(&b["cid"]), 40)).filter(|c| !c.is_empty());
@@ -431,10 +463,7 @@ pub async fn metrics(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiRes
 /// Permanently deletes a project thread and its log, reassigning live owned work to Main.
 pub async fn delete(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
     let _ = thread_of(&app, &id)?;
-    app.threads
-        .delete(&id)
-        .await
-        .map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    app.threads.delete(&id).await.map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     Ok(ok(json!({"ok": true})))
 }
 
