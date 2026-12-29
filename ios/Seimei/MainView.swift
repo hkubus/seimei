@@ -694,54 +694,41 @@ struct DrawerSheet: View {
         let hiddenCards = collapsed ? openThreads.reduce(0) { $0 + $1.pendingCards } : 0
         let hiddenUnread = collapsed ? openThreads.filter { $0.id != model.activeThreadId }.reduce(0) { $0 + $1.unreadCount } : 0
         let chatBadge = model.unreadChat + (hiddenCards > 0 ? hiddenCards : hiddenUnread)
-        let ctrlFg = chatOn ? t.onPrimaryContainer : t.text3
+        let chevFg = chatOn ? t.onPrimaryContainer : t.text3
 
-        ZStack(alignment: .trailing) {
-            Button {
-                withAnimation(Motion.snappy) { model.selectThread(nil) }
-                close()
-            } label: {
-                HStack(spacing: 12) {
-                    ZStack {
-                        Circle().fill(t.primaryContainer).frame(width: 26, height: 26)
-                        SeimanGlyph(size: 16, color: t.onPrimaryContainer)
-                    }
-                    Text(model.brand)
-                        .font(.system(size: 14, weight: chatOn ? .semibold : .medium))
-                        .foregroundStyle(chatOn ? t.onPrimaryContainer : t.text2)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if chatBadge > 0 && (!chatOn || collapsed) {
-                        Text(chatBadge > 99 ? "99+" : "\(chatBadge)")
-                            .font(.system(size: 11, weight: .bold).monospacedDigit())
-                            .foregroundStyle(hiddenCards > 0 ? t.onWarn : t.onPrimary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(hiddenCards > 0 ? t.warn : t.primary, in: Capsule())
-                    }
-                }
-                .padding(.leading, 16)
-                .padding(.trailing, hasTree ? 80 : 48)
-                .frame(minHeight: 52)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(chatOn ? t.primaryContainer : Color.clear, in: Capsule())
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-
-            HStack(spacing: 2) {
+        HStack(spacing: 4) {
+            ZStack(alignment: .trailing) {
                 Button {
+                    withAnimation(Motion.snappy) { model.selectThread(nil) }
                     close()
-                    model.showCreateThreadSheet = true
                 } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(ctrlFg)
-                        .frame(width: 34, height: 34)
-                        .contentShape(Circle())
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle().fill(t.primaryContainer).frame(width: 26, height: 26)
+                            SeimanGlyph(size: 16, color: t.onPrimaryContainer)
+                        }
+                        Text(model.brand)
+                            .font(.system(size: 14, weight: chatOn ? .semibold : .medium))
+                            .foregroundStyle(chatOn ? t.onPrimaryContainer : t.text2)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if chatBadge > 0 && (!chatOn || collapsed) {
+                            Text(chatBadge > 99 ? "99+" : "\(chatBadge)")
+                                .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                .foregroundStyle(hiddenCards > 0 ? t.onWarn : t.onPrimary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(hiddenCards > 0 ? t.warn : t.primary, in: Capsule())
+                        }
+                    }
+                    .padding(.leading, 16)
+                    .padding(.trailing, hasTree ? 48 : 16)
+                    .frame(minHeight: 52)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(chatOn ? t.primaryContainer : Color.clear, in: Capsule())
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("New project")
 
                 if hasTree {
                     Button {
@@ -749,15 +736,28 @@ struct DrawerSheet: View {
                     } label: {
                         Image(systemName: collapsed ? "chevron.right" : "chevron.down")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(ctrlFg)
-                            .frame(width: 34, height: 34)
+                            .foregroundStyle(chevFg)
+                            .frame(width: 40, height: 40)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .padding(.trailing, 4)
                     .accessibilityLabel(collapsed ? "Expand projects" : "Collapse projects")
                 }
             }
-            .padding(.trailing, 6)
+
+            Button {
+                close()
+                model.showCreateThreadSheet = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(t.text3)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("New project")
         }
 
         if hasTree && !collapsed {
@@ -773,14 +773,14 @@ struct DrawerSheet: View {
                         return nil
                     }()
                     let rowBg: Color = isSelected ? t.primaryContainer : (isAsk ? t.warnContainer : Color.clear)
-                    let rowFg: Color = isSelected ? t.onPrimaryContainer : (isAsk ? t.onWarnContainer : t.text)
+                    let rowFg: Color = isSelected ? t.onPrimaryContainer : (isAsk ? t.onWarnContainer : t.text2)
                     Button {
                         withAnimation(Motion.snappy) { model.selectThread(th.id) }
                         close()
                     } label: {
                         HStack(spacing: 10) {
                             Text(th.name)
-                                .font(.system(size: 14, weight: (isSelected || hasUnread || isAsk) ? .semibold : .medium))
+                                .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
                                 .foregroundStyle(rowFg)
                                 .lineLimit(1)
                             Spacer(minLength: 4)
@@ -798,7 +798,7 @@ struct DrawerSheet: View {
                                     .background(isAsk ? t.warn : t.primary, in: Capsule())
                             }
                         }
-                        .padding(.horizontal, 13)
+                        .padding(.horizontal, 14)
                         .frame(minHeight: 48)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(rowBg, in: Capsule())
@@ -841,8 +841,8 @@ struct DrawerSheet: View {
                                 .foregroundStyle(t.text3)
                             Spacer()
                         }
-                        .padding(.horizontal, 13)
-                        .frame(minHeight: 36)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -856,12 +856,12 @@ struct DrawerSheet: View {
                                 close()
                             } label: {
                                 Text(th.name)
-                                    .font(.system(size: 12, weight: .medium))
+                                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                                     .foregroundStyle(isSelected ? t.onPrimaryContainer : t.text3)
                                     .lineLimit(1)
-                                    .padding(.leading, 26)
-                                    .padding(.trailing, 13)
-                                    .frame(minHeight: 40)
+                                    .padding(.leading, 28)
+                                    .padding(.trailing, 14)
+                                    .frame(minHeight: 44)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .background(isSelected ? t.primaryContainer : Color.clear, in: Capsule())
                                     .contentShape(Capsule())
@@ -878,13 +878,7 @@ struct DrawerSheet: View {
                     }
                 }
             }
-            .padding(.leading, 10)
-            .overlay(alignment: .leading) {
-                Rectangle()
-                    .fill(t.outlineVariant.opacity(0.6))
-                    .frame(width: 1)
-            }
-            .padding(.leading, 28)
+            .padding(.leading, 40)
             .padding(.top, 2)
             .padding(.bottom, 4)
         }

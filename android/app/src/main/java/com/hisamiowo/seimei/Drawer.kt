@@ -45,7 +45,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -189,58 +188,56 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
             val hiddenCards = if (collapsed) openThreads.sumOf { maxOf(0, it.optInt("pending_cards")) } else 0
             val hiddenUnread = if (collapsed) openThreads.filter { it.str("id") != vm.activeThreadId }.sumOf { maxOf(0, it.optInt("unread")) } else 0
             val n = vm.unread + if (hiddenCards > 0) hiddenCards else hiddenUnread
-            val ctrlTint = if (chatOn) cs.onPrimaryContainer else x.text3
-            Box(Modifier.fillMaxWidth()) {
-                Item(
-                    vm.brand,
-                    { Box(Modifier.size(24.dp).clip(CircleShape).background(cs.primaryContainer), contentAlignment = Alignment.Center) { Glyph(16.dp) } },
-                    on = chatOn,
-                    trail = if (n > 0 && (!chatOn || collapsed)) ({
-                        Box(
-                            Modifier.padding(end = if (hasTree) 72.dp else 36.dp)
-                                .clip(CircleShape)
-                                .background(if (hiddenCards > 0) tk.warn else cs.primary)
-                                .padding(horizontal = 7.dp, vertical = 2.dp),
-                        ) {
-                            Text(
-                                if (n > 99) "99+" else "$n",
-                                style = numStyle,
-                                fontWeight = FontWeight.Bold,
-                                color = if (hiddenCards > 0) tk.onWarn else cs.onPrimary,
-                            )
-                        }
-                    }) else null,
-                ) {
-                    vm.selectThread(null)
-                }
-                Row(
-                    Modifier.align(Alignment.CenterEnd).padding(end = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    IconButton({ pick { vm.showCreateThread = true } }, Modifier.size(36.dp)) {
-                        Icon(Icons.plus, "New project", Modifier.size(18.dp), tint = ctrlTint)
+            val chevTint = if (chatOn) cs.onPrimaryContainer else x.text3
+            Row(
+                Modifier.fillMaxWidth().padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Box(Modifier.weight(1f)) {
+                    Item(
+                        vm.brand,
+                        { Box(Modifier.size(24.dp).clip(CircleShape).background(cs.primaryContainer), contentAlignment = Alignment.Center) { Glyph(16.dp) } },
+                        on = chatOn,
+                        trail = if (n > 0 && (!chatOn || collapsed)) ({
+                            Box(
+                                Modifier.padding(end = if (hasTree) 36.dp else 0.dp)
+                                    .clip(CircleShape)
+                                    .background(if (hiddenCards > 0) tk.warn else cs.primary)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    if (n > 99) "99+" else "$n",
+                                    style = numStyle,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (hiddenCards > 0) tk.onWarn else cs.onPrimary,
+                                )
+                            }
+                        }) else null,
+                    ) {
+                        vm.selectThread(null)
                     }
                     if (hasTree) {
-                        IconButton({ vm.drawerThreadsCollapsed = !vm.drawerThreadsCollapsed }, Modifier.size(36.dp)) {
+                        IconButton(
+                            { vm.drawerThreadsCollapsed = !vm.drawerThreadsCollapsed },
+                            Modifier.align(Alignment.CenterEnd).padding(end = 16.dp).size(40.dp),
+                        ) {
                             Icon(
                                 if (collapsed) Icons.chev else Icons.expand,
                                 if (collapsed) "Expand projects" else "Collapse projects",
                                 Modifier.size(18.dp),
-                                tint = ctrlTint,
+                                tint = chevTint,
                             )
                         }
                     }
                 }
+                IconButton({ pick { vm.showCreateThread = true } }, Modifier.size(44.dp)) {
+                    Icon(Icons.plus, "New project", Modifier.size(20.dp), tint = x.text3)
+                }
             }
             if (hasTree && !collapsed) {
-                val guide = cs.outlineVariant.copy(alpha = 0.6f)
                 Column(
-                    Modifier.fillMaxWidth().padding(start = 38.dp, end = 12.dp, top = 2.dp, bottom = 4.dp)
-                        .drawBehind {
-                            drawLine(guide, Offset(0f, 0f), Offset(0f, size.height), strokeWidth = 1.dp.toPx())
-                        }
-                        .padding(start = 10.dp),
+                    Modifier.fillMaxWidth().padding(start = 48.dp, end = 12.dp, top = 2.dp, bottom = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     for (t in openThreads) {
@@ -258,7 +255,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                         val rowFg = when {
                             active -> cs.onPrimaryContainer
                             cards > 0 -> tk.onWarnContainer
-                            else -> cs.onSurface
+                            else -> x.text2
                         }
                         Row(
                             Modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -273,7 +270,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                                 t.str("name"),
                                 Modifier.weight(1f),
                                 style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (active || hasUnread || cards > 0) FontWeight.SemiBold else FontWeight.Medium,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                                 color = rowFg,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -294,7 +291,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                     }
                     if (vm.threadsArchived > 0) {
                         Row(
-                            Modifier.fillMaxWidth().heightIn(min = 36.dp).clip(CircleShape)
+                            Modifier.fillMaxWidth().heightIn(min = 40.dp).clip(CircleShape)
                                 .clickable {
                                     vm.drawerArchivedThreadsOpen = !vm.drawerArchivedThreadsOpen
                                     if (vm.drawerArchivedThreadsOpen) vm.loadThreads()
@@ -313,17 +310,18 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                                 val tid = t.str("id")
                                 val active = tab == "chat" && vm.activeThreadId == tid
                                 Row(
-                                    Modifier.fillMaxWidth().heightIn(min = 40.dp)
+                                    Modifier.fillMaxWidth().heightIn(min = 44.dp)
                                         .clip(CircleShape)
                                         .background(if (active) cs.primaryContainer else cs.surfaceContainer)
                                         .clickable { pick { vm.selectThread(tid) } }
-                                        .padding(start = 26.dp, end = 14.dp),
+                                        .padding(start = 28.dp, end = 14.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
                                         t.str("name"),
                                         Modifier.weight(1f),
                                         style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                                         color = if (active) cs.onPrimaryContainer else x.text3,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,

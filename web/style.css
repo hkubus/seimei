@@ -2137,37 +2137,39 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
 
 /* ---------- project threads (drawer, tasks filter, agents groups, settings) ---------- */
 
-.dbrand-row { position: relative; }
-.dbrand-row > .ditem { padding-right: 48px; }
-.dbrand-row.has-tree > .ditem { padding-right: 80px; }
-.dbrand-ctrls {
-  position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
-  display: flex; align-items: center; gap: 2px;
-}
-.dbrand-btn {
-  width: 34px; height: 34px; border: 0; border-radius: 50%;
+.dbrand-row { display: flex; align-items: center; gap: 4px; }
+.dbrand-pill { position: relative; flex: 1; min-width: 0; }
+.dbrand-pill.has-tree > .ditem { padding-right: 48px; }
+.dbrand-pill > .ditem.on { font-weight: var(--w-emph); }
+.dbrand-toggle {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+  width: 40px; height: 40px; border: 0; border-radius: 50%;
   background: none; color: var(--text-3); display: grid; place-items: center;
   transition: background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
 }
-.dbrand-btn:hover { color: var(--text); }
-.dbrand-row.on .dbrand-btn { color: var(--on-primary-container); }
+.dbrand-toggle:hover { color: var(--text); }
+.dbrand-pill.on .dbrand-toggle { color: var(--on-primary-container); }
 .dbrand-toggle svg { transition: transform var(--spring-fast-ms) var(--spring-fast); }
 .dbrand-toggle.open svg { transform: rotate(90deg); }
+.dbrand-add {
+  flex: none; width: 44px; height: 44px; border: 0; border-radius: 50%;
+  background: none; color: var(--text-3); display: grid; place-items: center;
+  transition: background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
+}
+.dbrand-add:hover { color: var(--text); }
 
 .dthreads-tree {
   display: flex; flex-direction: column; gap: 2px;
-  margin: 2px 0 4px 26px; padding-left: 10px;
-  border-left: 1px solid color-mix(in srgb, var(--outline-variant) 60%, transparent);
+  margin: 2px 0 4px; padding-left: 36px;
 }
 .ditem.dthread {
-  min-height: var(--target); padding: 0 13px; gap: 10px;
-  border-radius: var(--shape-full); background: none; color: var(--text);
+  min-height: var(--target); padding: 0 14px; gap: 10px;
+  border-radius: var(--shape-full); background: none; color: var(--text-2);
   font: var(--type-label-l);
   transition: background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
 }
 .ditem.dthread.on { background: var(--primary-container); color: var(--on-primary-container); font-weight: var(--w-emph); }
-.ditem.dthread.asking:not(.on) { background: var(--warn-container); color: var(--on-warn-container); font-weight: var(--w-emph); }
-.ditem.dthread.unread .lbl { font-weight: var(--w-emph); }
+.ditem.dthread.asking:not(.on) { background: var(--warn-container); color: var(--on-warn-container); }
 .ditem.dthread .lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ditem.dthread .tdot {
   flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--primary);
@@ -2176,17 +2178,17 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body[data-la
 .ditem.dthread.on .tdot { background: var(--on-primary-container); }
 
 .ditem.darch-toggle {
-  min-height: 36px; padding: 0 13px; gap: 6px;
+  min-height: 40px; padding: 0 14px; gap: 6px;
   font: var(--type-label-m); color: var(--text-3);
 }
 .ditem.darch-toggle .chev { flex: none; transition: transform var(--spring-fast-ms) var(--spring-fast); }
 .ditem.darch-toggle.open .chev { transform: rotate(90deg); }
 .ditem.dthread-arch {
-  min-height: 40px; padding: 0 13px 0 26px; border-radius: var(--shape-full);
+  min-height: 44px; padding: 0 14px 0 28px; border-radius: var(--shape-full);
   background: none; font: var(--type-label-m); color: var(--text-3);
   transition: background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
 }
-.ditem.dthread-arch.on { background: var(--primary-container); color: var(--on-primary-container); }
+.ditem.dthread-arch.on { background: var(--primary-container); color: var(--on-primary-container); font-weight: var(--w-emph); }
 .ditem.dthread-arch .lbl { color: inherit; }
 .proj-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; }
 .proj-chip {

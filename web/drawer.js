@@ -126,26 +126,26 @@ const watchNodes = new Map();
 function ensureUI() {
   if (ui) return ui;
   const brandRow = el('div', 'dbrand-row');
+  const brandPill = el('div', 'dbrand-pill');
   const seimei = item(glyph(), brand(), { run: () => nav.thread(null) });
   const seimeiLbl = seimei.querySelector('.lbl');
-  const brandCtrls = el('div', 'dbrand-ctrls');
-  const addThread = el('button', 'dbrand-btn sl');
-  addThread.type = 'button';
-  addThread.setAttribute('aria-label', 'New project');
-  addThread.title = 'New project';
-  addThread.append(svg(PLUS, 17));
-  addThread.addEventListener('click', () => pick(() => nav.newThread()));
-  const toggleTree = el('button', 'dbrand-btn dbrand-toggle sl');
+  const toggleTree = el('button', 'dbrand-toggle sl');
   toggleTree.type = 'button';
   toggleTree.setAttribute('aria-label', 'Collapse projects');
   toggleTree.title = 'Collapse projects';
-  toggleTree.append(svg(ICON.chev, 17));
+  toggleTree.append(svg(ICON.chev, 18));
   toggleTree.addEventListener('click', () => {
     threadsCollapsed = !threadsCollapsed;
     renderDrawer();
   });
-  brandCtrls.append(addThread, toggleTree);
-  brandRow.append(seimei, brandCtrls);
+  brandPill.append(seimei, toggleTree);
+  const addThread = el('button', 'dbrand-add sl');
+  addThread.type = 'button';
+  addThread.setAttribute('aria-label', 'New project');
+  addThread.title = 'New project';
+  addThread.append(svg(PLUS, 20));
+  addThread.addEventListener('click', () => pick(() => nav.newThread()));
+  brandRow.append(brandPill, addThread);
 
   const threadTree = el('div', 'dthreads-tree');
 
@@ -176,7 +176,7 @@ function ensureUI() {
   const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
   foot.replaceChildren(usage, settings);
 
-  ui = { brandRow, seimei, seimeiLbl, toggleTree, threadTree, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
+  ui = { brandRow, brandPill, seimei, seimeiLbl, toggleTree, threadTree, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
   return ui;
 }
 
@@ -197,8 +197,8 @@ export function renderDrawer() {
 
   const chatOn = tab === 'chat' && !S.activeThread && !hasOpen;
   setOn(d.seimei, chatOn);
-  d.brandRow.classList.toggle('on', chatOn);
-  d.brandRow.classList.toggle('has-tree', hasTree);
+  d.brandPill.classList.toggle('on', chatOn);
+  d.brandPill.classList.toggle('has-tree', hasTree);
   d.toggleTree.hidden = !hasTree;
   d.toggleTree.classList.toggle('open', !collapsed);
   d.toggleTree.setAttribute('aria-expanded', String(!collapsed));

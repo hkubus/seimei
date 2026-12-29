@@ -279,7 +279,8 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
     }
 
     let mut seimei_btn = drawer_item("nav-chat", chat_on, t)
-        .pr(px(if has_tree { 80.0 } else { 48.0 }))
+        .font_weight(if chat_on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+        .pr(px(if has_tree { 48.0 } else { 16.0 }))
         .child(icon(Icon::Mark, 22.0, if chat_on { t.on_primary_container } else { t.text_2 }))
         .child(div().flex_1().truncate().child(app.state.brand.clone()))
         .on_click(cx.listener(|app, _, _, cx| {
@@ -294,61 +295,59 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         seimei_btn = seimei_btn.child(count_badge(main_badge, main_attn, t));
     }
 
-    let ctrl_fg = if chat_on { t.on_primary_container } else { t.text_3 };
-    let ctrl_sl = if chat_on { t.on_primary_container } else { t.text };
-    let ctrl_hover = state_layer_hover(ctrl_sl, gpui::transparent_black());
-    let ctrl_press = state_layer_press(ctrl_sl, gpui::transparent_black());
-    let add_btn = div()
-        .id("nav-new-thread")
-        .size(px(34.0))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .focus_visible(|s| focus_ring_style(s, t))
-        .hover(move |s| s.bg(ctrl_hover))
-        .active(move |s| s.bg(ctrl_press))
-        .tooltip(tooltip_view("New project", t))
-        .child(icon(Icon::Plus, 17.0, ctrl_fg))
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|app, _, _, cx| app.open_create_thread_sheet(cx)));
-    let mut ctrls =
-        div().absolute().right(px(6.0)).top_0().bottom_0().flex().items_center().gap(px(2.0)).child(add_btn);
+    let mut brand_pill = div().relative().flex_1().min_w_0().child(seimei_btn);
     if has_tree {
+        let chev_fg = if chat_on { t.on_primary_container } else { t.text_3 };
+        let chev_sl = if chat_on { t.on_primary_container } else { t.text };
+        let chev_hover = state_layer_hover(chev_sl, gpui::transparent_black());
+        let chev_press = state_layer_press(chev_sl, gpui::transparent_black());
         let toggle_tip = if collapsed { "Expand projects" } else { "Collapse projects" };
         let toggle_btn = div()
             .id("nav-threads-toggle")
-            .size(px(34.0))
+            .size(px(40.0))
             .rounded_full()
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
             .focus_visible(|s| focus_ring_style(s, t))
-            .hover(move |s| s.bg(ctrl_hover))
-            .active(move |s| s.bg(ctrl_press))
+            .hover(move |s| s.bg(chev_hover))
+            .active(move |s| s.bg(chev_press))
             .tooltip(tooltip_view(toggle_tip, t))
-            .child(icon(if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, 17.0, ctrl_fg))
+            .child(icon(if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, 18.0, chev_fg))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|app, _, _, cx| {
                 app.state.drawer_threads_collapsed = !app.state.drawer_threads_collapsed;
                 cx.notify();
             }));
-        ctrls = ctrls.child(toggle_btn);
+        brand_pill = brand_pill
+            .child(div().absolute().right(px(4.0)).top_0().bottom_0().flex().items_center().child(toggle_btn));
     }
-    list = list.child(div().relative().w_full().child(seimei_btn).child(ctrls));
 
-    // Collapsible project tree directly beneath the brand mark (connector at x=26.5px, text aligned at x=50px).
+    let add_hover = state_layer_hover(t.text, gpui::transparent_black());
+    let add_press = state_layer_press(t.text, gpui::transparent_black());
+    let add_btn = div()
+        .id("nav-new-thread")
+        .flex_none()
+        .size(px(44.0))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .focus_visible(|s| focus_ring_style(s, t))
+        .hover(move |s| s.bg(add_hover))
+        .active(move |s| s.bg(add_press))
+        .tooltip(tooltip_view("New project", t))
+        .child(icon(Icon::Plus, 20.0, t.text_3))
+        .on_click(cx.listener(|app, _, _, cx| app.open_create_thread_sheet(cx)));
+    let add_btn = if reduced { add_btn } else { add_btn.transitions(|tr| tr.bg(effects_fast())) };
+
+    list = list.child(div().w_full().flex().items_center().gap(px(4.0)).child(brand_pill).child(add_btn));
+
+    // Collapsible project list indented directly under the brand text axis (no vertical tree hairline).
     if has_tree && !collapsed {
-        let mut tree = div()
-            .w_full()
-            .pl(px(10.0))
-            .border_l_1()
-            .border_color(t.outline_variant.with_alpha(0.6))
-            .flex()
-            .flex_col()
-            .gap(px(2.0));
+        let mut tree = div().w_full().pl(px(36.0)).mt(px(2.0)).mb(px(4.0)).flex().flex_col().gap(px(2.0));
         for th in open_threads {
             let tid = th.id.clone();
             let active =
@@ -361,7 +360,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
             } else if has_cards {
                 (t.warn_container, t.on_warn_container)
             } else {
-                (t.text.with_alpha(0.0), t.text)
+                (t.text.with_alpha(0.0), t.text_2)
             };
             let hover_bg = state_layer_hover(lbl_col, base_bg);
             let press_bg = state_layer_press(lbl_col, base_bg);
@@ -375,7 +374,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                         .id(ElementId::Name(SharedString::from(format!("nav-thread-{}", th.id))))
                         .w_full()
                         .min_h(px(48.0))
-                        .px(px(13.0))
+                        .px(px(14.0))
                         .rounded_full()
                         .bg(base_bg)
                         .text_color(lbl_col)
@@ -387,7 +386,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                         .hover(move |s| s.bg(hover_bg))
                         .active(move |s| s.bg(press_bg)),
                 )
-                .font_weight(if active || has_unread || has_cards { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                 .child(div().flex_1().min_w_0().truncate().child(th.name.clone()))
                 .on_click(cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)))
                 .on_mouse_down(
@@ -433,8 +432,8 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                     div()
                         .id("nav-threads-arch")
                         .w_full()
-                        .min_h(px(36.0))
-                        .px(px(13.0))
+                        .min_h(px(40.0))
+                        .px(px(14.0))
                         .rounded_full()
                         .flex()
                         .items_center()
@@ -484,9 +483,9 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                             div()
                                 .id(ElementId::Name(SharedString::from(format!("nav-thread-arch-{}", th.id))))
                                 .w_full()
-                                .min_h(px(40.0))
-                                .pl(px(26.0))
-                                .pr(px(13.0))
+                                .min_h(px(44.0))
+                                .pl(px(28.0))
+                                .pr(px(14.0))
                                 .rounded_full()
                                 .bg(base_bg)
                                 .text_color(fg)
@@ -498,6 +497,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                                 .hover(move |s| s.bg(hover_bg))
                                 .active(move |s| s.bg(press_bg)),
                         )
+                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                         .child(div().flex_1().min_w_0().truncate().child(th.name.clone()))
                         .on_click(
                             cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)),
@@ -525,7 +525,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                 }
             }
         }
-        list = list.child(div().w_full().pl(px(26.0)).mt(px(2.0)).mb(px(4.0)).child(tree));
+        list = list.child(tree);
     }
 
     // Search item.
