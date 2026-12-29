@@ -1707,8 +1707,10 @@ impl Tools {
                 }
                 let opt = |k: &str| Some(arg(a, k)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
                 let name = opt("name").unwrap_or_default();
-                if name.is_empty() {
-                    return text("create needs name.", true);
+                let project = opt("project");
+                let cwd = opt("cwd");
+                if name.is_empty() && project.is_none() && cwd.is_none() {
+                    return text("create needs project, cwd, or name.", true);
                 }
                 let worker_budget = match a.get("worker_budget") {
                     None | Some(Value::Null) => None,
@@ -1727,8 +1729,8 @@ impl Tools {
                 };
                 let req = CreateThread {
                     name,
-                    project: opt("project"),
-                    cwd: opt("cwd"),
+                    project,
+                    cwd,
                     harness: opt("harness"),
                     model: opt("model"),
                     effort: opt("effort"),

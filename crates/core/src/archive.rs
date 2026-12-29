@@ -59,11 +59,6 @@ impl Archive {
         hidden(&self.mark(&format!("w:{}", rec.id)), rec.updated, !ENDED.contains(&rec.state.as_str()), now())
     }
 
-    /// One-time migration helper for legacy side-thread marks in archive.json (24h auto-archive).
-    pub fn legacy_thread_archived(&self, id: &str, updated: f64) -> bool {
-        hidden_after(&self.mark(&format!("t:{id}")), updated, false, now(), 24.0 * 3600.0)
-    }
-
     /// Whether one of the user's own sessions is hidden now.
     pub fn session(&self, s: &Value) -> bool {
         // The status time, not the transcript's mtime: the harness touches an idle session's file without a turn.

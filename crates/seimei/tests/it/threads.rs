@@ -83,6 +83,13 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     assert_eq!(first.threads.row(&t)["state"], "idle");
     assert!(log(&t).is_empty(), "creating a thread does not require an initial message");
 
+    // One active thread per project: creating a second thread for acme-app is rejected.
+    let dup = first.threads.create(CreateThread {
+        cwd: Some(proj_dir.display().to_string()),
+        ..CreateThread::default()
+    });
+    assert!(dup.is_err() && dup.err().unwrap().contains("already exists"));
+
     // 2. Chat directly inside the thread: reply stays isolated from Main's events.jsonl and bumps unread until seen.
     let main_before = first.events.last_id();
     let evs = thread_turn(&t, "check the router").await;
@@ -233,12 +240,34 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     first.threads.close_all().await;
     first.pool.close_all().await;
     drop(first);
+
+    // Inject a legacy side-thread entry alongside the real project thread to verify migration auto-archives it.
+    let threads_file = state.join("threads.json");
+    let mut saved: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&threads_file).unwrap()).unwrap();
+    saved.push(json!({
+        "id": "oldside1",
+        "name": "random side question",
+        "cwd": work.display().to_string(),
+        "model": "sonnet",
+        "session_id": "legacy-sid",
+        "state": "idle",
+        "created": 1700000000.0,
+        "updated": 1700000000.0,
+        "summary": "old answer",
+        "started": true,
+        "thread": {"quote": null, "by": "", "named": true, "seen": 0, "sent": 0}
+    }));
+    std::fs::write(&threads_file, serde_json::to_string_pretty(&saved).unwrap()).unwrap();
+
     let second = app(&state, &work);
     let again = second.threads.get(&lead.id).expect("lead thread survives restart");
     assert_eq!(again.name(), "Infra Lead");
     assert_eq!(again.worker_budget(), Some(6));
     assert_eq!(again.meta().goal.as_deref(), Some("upgrade cluster"));
-    assert_eq!(second.threads.list().len(), 1);
+    let legacy = second.threads.get("oldside1").expect("legacy side-thread preserved on disk");
+    assert!(legacy.archived(), "legacy side-threads auto-archive during migration");
+    assert_eq!(second.threads.listing()["list"].as_array().unwrap().len(), 1);
+    assert_eq!(second.threads.listing()["archived"], 1);
 }
 
 #[test]

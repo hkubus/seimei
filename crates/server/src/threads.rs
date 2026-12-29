@@ -50,7 +50,7 @@ fn opt_u32(v: &Value) -> Result<Option<u32>, Response> {
     }
 }
 
-/// Every project thread (open and archived, pinned and newest first), plus creation defaults and recent folders.
+/// Every project thread (open and archived, pinned and newest first), plus defaults, folders, and known projects.
 pub async fn list(State(app): Shared) -> Response {
     let list = app.threads.list();
     let rows: Vec<Value> = list.iter().take(500).map(|t| app.threads.row(t)).collect();
@@ -71,11 +71,49 @@ pub async fn list(State(app): Shared) -> Response {
     if !def_cwd.is_empty() && !cwds.contains(&def_cwd) {
         cwds.push(def_cwd.clone());
     }
+    // Suggest projects from the task board and recent worker folders so creating a thread is one click.
+    let mut seen_proj: Vec<String> = vec![];
+    let mut projects: Vec<Value> = vec![];
+    let mut push_proj = |name: String, cwd: Option<String>| {
+        let clean = name.trim().to_string();
+        if clean.is_empty() || seen_proj.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
+            return;
+        }
+        let has_thread = app.threads.find_by_project(&clean).is_some();
+        seen_proj.push(clean.clone());
+        projects.push(json!({"name": clean, "cwd": cwd, "has_thread": has_thread}));
+    };
+    let board_projects: Vec<String> = app
+        .board
+        .lock()
+        .unwrap()
+        .snapshot()["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["name"].as_str().map(String::from))
+        .collect();
+    for pname in board_projects {
+        let matched_cwd = cwds.iter().find(|c| {
+            std::path::Path::new(c)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|b| b.eq_ignore_ascii_case(&pname))
+        });
+        push_proj(pname, matched_cwd.cloned());
+    }
+    for c in &cwds {
+        let derived = seimei_core::threads::derive_project(c, "");
+        if !derived.is_empty() {
+            push_proj(derived, Some(c.clone()));
+        }
+    }
     ok(json!({
         "threads": rows,
         "defaults": app.threads.defaults().json(),
         "cwd": cwds.first().cloned().unwrap_or(def_cwd),
         "recent_cwds": cwds,
+        "projects": projects,
     }))
 }
 
@@ -83,14 +121,16 @@ pub async fn list(State(app): Shared) -> Response {
 pub async fn create(State(app): Shared, bytes: Bytes) -> ApiResult {
     let mut b = body(&bytes)?;
     let name = opt_str(&b, "name").unwrap_or_default();
-    if name.is_empty() {
-        return Err(text(StatusCode::BAD_REQUEST, "name is required"));
+    let project = opt_str(&b, "project");
+    let cwd = opt_str(&b, "cwd");
+    if name.is_empty() && project.is_none() && cwd.is_none() {
+        return Err(text(StatusCode::BAD_REQUEST, "project, cwd, or name is required"));
     }
     let worker_budget = if b.get("worker_budget").is_some() { opt_u32(&b["worker_budget"])? } else { None };
     let req = CreateThread {
         name,
-        project: opt_str(&b, "project"),
-        cwd: opt_str(&b, "cwd"),
+        project,
+        cwd,
         harness: opt_str(&b, "harness"),
         model: opt_str(&b, "model"),
         effort: opt_str(&b, "effort"),
@@ -101,7 +141,10 @@ pub async fn create(State(app): Shared, bytes: Bytes) -> ApiResult {
         spawned_by: None,
         pinned: flag(&b["pinned"]),
     };
-    let t = app.threads.create(req).map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
+    let t = app.threads.create(req).map_err(|e| {
+        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        text(code, &e)
+    })?;
     let has_text = !as_text(&b["text"]).trim().is_empty();
     let has_images = b["images"].as_array().is_some_and(|a| !a.is_empty());
     let has_files = b["files"].as_array().is_some_and(|a| !a.is_empty());
@@ -189,7 +232,10 @@ pub async fn update(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Byt
     if let Some(v) = obj.get("archived") {
         patch.archived = Some(flag(v));
     }
-    let t = app.threads.update(&id, patch).await.map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
+    let t = app.threads.update(&id, patch).await.map_err(|e| {
+        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        text(code, &e)
+    })?;
     Ok(ok(json!({"thread": app.threads.row(&t)})))
 }
 
@@ -342,7 +388,10 @@ pub async fn tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes
         return Err(text(StatusCode::BAD_REQUEST, "model or effort"));
     }
     let patch = UpdateThread { model, effort: effort.map(Some), ..UpdateThread::default() };
-    let t = app.threads.update(&id, patch).await.map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
+    let t = app.threads.update(&id, patch).await.map_err(|e| {
+        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        text(code, &e)
+    })?;
     Ok(ok(app.threads.row(&t)))
 }
 
@@ -352,7 +401,10 @@ pub async fn mode(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes
     let b = body(&bytes)?;
     let m = as_text(&b["mode"]).trim().to_string();
     let patch = UpdateThread { mode: Some(m), ..UpdateThread::default() };
-    let t = app.threads.update(&id, patch).await.map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
+    let t = app.threads.update(&id, patch).await.map_err(|e| {
+        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        text(code, &e)
+    })?;
     Ok(ok(app.threads.row(&t)))
 }
 
@@ -390,7 +442,10 @@ pub async fn rename(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Byt
     let _ = thread_of(&app, &id)?;
     let b = body(&bytes)?;
     let patch = UpdateThread { name: Some(as_text(&b["name"])), ..UpdateThread::default() };
-    let t = app.threads.update(&id, patch).await.map_err(|e| text(StatusCode::BAD_REQUEST, &e))?;
+    let t = app.threads.update(&id, patch).await.map_err(|e| {
+        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        text(code, &e)
+    })?;
     Ok(ok(app.threads.row(&t)))
 }
 

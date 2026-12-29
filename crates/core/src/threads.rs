@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::approvals::Approvals;
-use crate::archive::Archive;
 use crate::audit::Audit;
 use crate::cost::Cost;
 use crate::dispatcher::{self, Dispatcher, ThreadScope};
@@ -221,12 +220,8 @@ pub fn derive_project(cwd: &str, name: &str) -> String {
 }
 
 /// Parses one JSON entry from `threads.json`, migrating legacy side-thread `Record` entries idempotently.
-fn parse_or_migrate(
-    v: &Value,
-    state: &Path,
-    archive: &Archive,
-    defaults: &ThreadDefaults,
-) -> Option<(ThreadMeta, bool)> {
+/// Legacy side-threads are auto-archived so project threads under the dispatcher start clean.
+fn parse_or_migrate(v: &Value, state: &Path, defaults: &ThreadDefaults) -> Option<(ThreadMeta, bool)> {
     let obj = v.as_object()?;
     let id = as_text(obj.get("id")?).trim().to_string();
     if id.is_empty() {
@@ -294,7 +289,7 @@ fn parse_or_migrate(
     let updated = obj.get("updated").and_then(Value::as_f64).unwrap_or(created);
     let summary = obj.get("summary").map(as_text).unwrap_or_default();
     let seen = obj.get("thread").and_then(|t| t["seen"].as_i64()).unwrap_or(0);
-    let archived = archive.legacy_thread_archived(&id, updated);
+    let archived = true;
     let project = derive_project(&cwd, &name);
 
     // Carry over an active resumable harness session id into threads/<id>/session.json once.
@@ -377,9 +372,7 @@ impl ThreadManager {
         let mut metas = Vec::new();
         if let Some(arr) = raw.and_then(|v| v.as_array().cloned()) {
             for entry in &arr {
-                if let Some((meta, was_legacy)) =
-                    parse_or_migrate(entry, &parts.state, &parts.pool.archive, &parts.defaults)
-                {
+                if let Some((meta, was_legacy)) = parse_or_migrate(entry, &parts.state, &parts.defaults) {
                     migrated |= was_legacy;
                     metas.push(meta);
                 }
@@ -786,26 +779,25 @@ impl ThreadManager {
         }
     }
 
-    /// Creates a new project thread immediately ready to chat.
+    /// Creates a new project thread immediately ready to chat (one active thread per project).
     pub fn create(&self, req: CreateThread) -> Result<Arc<ProjectThread>, String> {
-        let name = chars(req.name.trim(), 60);
-        if name.is_empty() {
-            return Err("Name is required.".into());
-        }
-        let cwd = req
-            .cwd
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .map(expand)
-            .unwrap_or_else(|| self.defaults.cwd.display().to_string());
+        let cwd_raw = req.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty());
+        let cwd = cwd_raw.map(expand).unwrap_or_else(|| self.defaults.cwd.display().to_string());
+        let name_in = chars(req.name.trim(), 60);
         let project = req
             .project
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .map(|p| chars(p, 60))
-            .unwrap_or_else(|| derive_project(&cwd, &name));
+            .unwrap_or_else(|| derive_project(&cwd, &name_in));
+        let name = if name_in.is_empty() { project.clone() } else { name_in };
+        if name.is_empty() || project.is_empty() {
+            return Err("Project or folder is required.".into());
+        }
+        if let Some(existing) = self.find_by_project(&project) {
+            return Err(format!("A project thread for \"{}\" already exists.", existing.project()));
+        }
         let harness_in = req.harness.as_deref().unwrap_or(&self.defaults.harness);
         let (harness, model, effort) =
             self.validate_harness_model(harness_in, req.model.as_deref(), req.effort.as_deref())?;
@@ -929,6 +921,16 @@ impl ThreadManager {
         }
         if let Some(archived) = patch.archived {
             next.archived = archived;
+        }
+        if !next.archived
+            && let Some(other) = self
+                .list()
+                .into_iter()
+                .find(|other| other.id != id && !other.archived() && other.project().eq_ignore_ascii_case(&next.project))
+        {
+            return Err(format!("A project thread for \"{}\" already exists.", other.project()));
+        }
+        if let Some(archived) = patch.archived {
             if archived {
                 t.dispatcher.evict_idle();
                 t.log.set_cache(0);
@@ -1257,7 +1259,6 @@ mod tests {
     fn parse_or_migrate_converts_legacy_side_thread_record() {
         let dir = std::env::temp_dir().join(format!("seimei-thread-mig-{}", crate::util::uuid4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let archive = Archive::new(&dir.join("archive.json"));
         let recent = now() - 60.0;
         let legacy = json!({
             "id": "abcd1234",
@@ -1274,7 +1275,7 @@ mod tests {
             "summary": "checked routes",
             "thread": {"seen": 12, "by": "", "named": true, "sent": 1}
         });
-        let (meta, migrated) = parse_or_migrate(&legacy, &dir, &archive, &defaults()).unwrap();
+        let (meta, migrated) = parse_or_migrate(&legacy, &dir, &defaults()).unwrap();
         assert!(migrated);
         assert_eq!(meta.id, "abcd1234");
         assert_eq!(meta.name, "API notes");
@@ -1283,27 +1284,18 @@ mod tests {
         assert_eq!(meta.effort.as_deref(), Some("medium"));
         assert_eq!(meta.mode, "acceptEdits");
         assert_eq!(meta.seen, 12);
-        assert!(!meta.archived);
+        assert!(meta.archived, "legacy side-threads auto-archive so project threads start clean");
         let sess = crate::util::read_json(&dir.join("threads/abcd1234/session.json")).unwrap();
         assert_eq!(sess["session"], "sess-old-1");
 
-        // Second pass on serialized ThreadMeta is not marked migrated.
-        let v = serde_json::to_value(&meta).unwrap();
-        let (again, migrated2) = parse_or_migrate(&v, &dir, &archive, &defaults()).unwrap();
+        // Second pass on serialized ThreadMeta is not marked migrated and keeps archived state.
+        let mut active_meta = meta.clone();
+        active_meta.archived = false;
+        let v = serde_json::to_value(&active_meta).unwrap();
+        let (again, migrated2) = parse_or_migrate(&v, &dir, &defaults()).unwrap();
         assert!(!migrated2);
         assert_eq!(again.project, "acme");
-
-        // Legacy thread older than 24h migrates as archived = true so old tangents stay out of the sidebar.
-        let old = json!({
-            "id": "old12345",
-            "name": "Old tangent",
-            "cwd": "/tmp/acme",
-            "updated": now() - 48.0 * 3600.0,
-            "thread": {"seen": 1}
-        });
-        let (old_meta, old_mig) = parse_or_migrate(&old, &dir, &archive, &defaults()).unwrap();
-        assert!(old_mig);
-        assert!(old_meta.archived);
+        assert!(!again.archived);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
