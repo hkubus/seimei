@@ -175,9 +175,9 @@ class ChartTest {
         val s = md.inline("so \$x^2\$ and \\(a\\)")
         assertEquals("so x2 and a", s.text)
         assertTrue(s.spanStyles.any { it.item.baselineShift == BaselineShift.Superscript })
-        assertEquals("(a + b)/2", tex("\\frac{a+b}{2}").text)
-        assertEquals("(1 0; 0 1)", tex("\\begin{pmatrix} 1 & 0 \\\\ 0 & 1 \\end{pmatrix}").text)
-        assertEquals("\u221ax \u00b7 sin\u2009x", tex("\\sqrt{x} \\cdot \\sin x").text)
+        assertEquals("(a + b)/2", renderInlineMath("\\frac{a+b}{2}").text)
+        assertEquals("(1, 0; 0, 1)", renderInlineMath("\\begin{pmatrix} 1 & 0 \\\\ 0 & 1 \\end{pmatrix}").text)
+        assertEquals("\u221ax \u00b7 sinx", renderInlineMath("\\sqrt{x} \\cdot \\sin x").text)
     }
 
     @Test fun mathsOnLinesOfItsOwn() {
@@ -201,9 +201,10 @@ class ChartTest {
     }
 
     @Test fun deepFormulasStayText() {
-        // Past the nesting the renderer takes, the rest is written as it is, with no stack overflow.
+        // Past the nesting the parser takes, the rest stays literal text with no stack overflow.
         val deep = "{".repeat(10_000) + "x" + "}".repeat(10_000)
-        assertTrue(tex(deep).text.contains("{"))
-        assertEquals("x2", tex("{{{x^2}}}").text)
+        assertTrue(renderInlineMath(deep).text.contains("{"))
+        assertTrue(renderInlineMath("\\frac".repeat(5_000) + "1").text.contains("\\frac"))
+        assertEquals("x2", renderInlineMath("{{{x^2}}}").text)
     }
 }

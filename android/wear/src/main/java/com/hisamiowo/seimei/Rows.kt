@@ -163,7 +163,7 @@ private fun workerWord(w: Item.Worker): String = when (w.event) {
 fun ItemRow(it: Item, vm: Model, lane: String) {
     val t = LocalT.current
     when (it) {
-        is Item.Day -> T(dayLabel(it.t), Modifier.fillMaxWidth().padding(top = 4.dp), LABEL, t.text3, FontWeight.Medium, 1, align = TextAlign.Center)
+        is Item.Day -> T(dayLabel(it.t, FMT_DAY_SHORT), Modifier.fillMaxWidth().padding(top = 4.dp), LABEL, t.text3, FontWeight.Medium, 1, align = TextAlign.Center)
         is Item.Msg -> if (it.role == "user") Bubble(it.text + if (it.images.isNotEmpty()) "  [${plural(it.images.size, "photo", "photos")}]" else "")
             else Md(it.text)
         is Item.Trig -> T(it.text, size = LABEL, color = t.text3, lines = 1)
@@ -192,18 +192,6 @@ fun ItemRow(it: Item, vm: Model, lane: String) {
             T("${it.from} -> ${it.to}", size = LABEL, color = t.text3, weight = FontWeight.Medium, lines = 1)
             if (it.text.isNotEmpty()) T(it.text, size = SMALL, color = t.text2, lines = 3)
         }
-    }
-}
-
-private val DAY_LABEL_FMT = java.time.format.DateTimeFormatter.ofPattern("EEE d MMM")
-
-private fun dayLabel(t: Double): String {
-    val d = dayOf(t)
-    val today = java.time.LocalDate.now()
-    return when (d) {
-        today -> "Today"
-        today.minusDays(1) -> "Yesterday"
-        else -> d.format(DAY_LABEL_FMT)
     }
 }
 

@@ -4,7 +4,7 @@ import org.json.JSONObject
 
 /** One shikigami in a swarm: its worker id and the name it answers to on the board. */
 data class SwarmMember(
-    val workerId: String, val name: String, val role: String, val workspace: String, val branch: String,
+    val workerId: String, val name: String, val role: String,
     /** The member's live state, rolled up from its worker row; "gone" when the worker is no more. */
     val state: String = "", val summary: String = "",
 )
@@ -14,11 +14,9 @@ data class SwarmPost(val id: Long, val from: String, val text: String, val menti
 
 /** A swarm as the server's row sees it: its state plus the live roll-up of its members. */
 data class Swarm(
-    val id: String, val title: String, val goal: String, val cwd: String, val status: String,
+    val id: String, val title: String, val goal: String, val status: String,
     val members: List<SwarmMember>, val board: List<SwarmPost>,
-    val hopCount: Int, val maxHops: Int, val timeoutMins: Int?,
-    val createdAt: Double, val updatedAt: Double,
-    val settledAt: Double?, val cappedAt: Double?,
+    val hopCount: Int, val maxHops: Int,
     val costUsd: Double, val tokens: Long,
     val ownerThread: String = "", val ownerThreadName: String = "",
 ) {
@@ -30,7 +28,7 @@ data class Swarm(
 }
 
 fun JSONObject.swarmMember() = SwarmMember(
-    str("worker_id"), str("name"), str("role"), str("workspace"), str("branch"),
+    str("worker_id"), str("name"), str("role"),
     str("state"), str("summary"),
 )
 
@@ -42,26 +40,17 @@ fun JSONObject.swarmPost() = SwarmPost(
 
 /** A swarm row from the list snapshot or the get call (crates/core/src/swarm.rs row()). */
 fun JSONObject.swarm() = Swarm(
-    str("id"), str("title"), str("goal"), str("cwd"), str("status"),
+    str("id"), str("title"), str("goal"), str("status"),
     optJSONArray("members").objects().map { it.swarmMember() },
     optJSONArray("board").objects().map { it.swarmPost() },
     optInt("hop_count"), optInt("max_hops"),
-    if (has("timeout_mins") && !isNull("timeout_mins")) optInt("timeout_mins") else null,
-    optDouble("created_at", 0.0).let { if (it.isNaN()) 0.0 else it },
-    optDouble("updated_at", 0.0).let { if (it.isNaN()) 0.0 else it },
-    optDouble("settled_at", 0.0).let { if (it.isNaN() || it == 0.0) null else it },
-    optDouble("capped_at", 0.0).let { if (it.isNaN() || it == 0.0) null else it },
     optDouble("cost_usd", 0.0).let { if (it.isNaN()) 0.0 else it },
     optLong("tokens", 0L),
     str("owner_thread"), str("owner_thread_name"),
 )
 
-/** The swarm states, as swarm.rs set_status() writes them. */
-val SWARM_STATES = setOf("running", "paused", "done", "stopped")
-
-/** A worker row's swarm, when it sits in one: the id and title the server tags it with. */
+/** A worker row's swarm id, when it sits in one. */
 fun JSONObject.swarmId() = str("swarm_id").ifEmpty { null }
-fun JSONObject.swarmTitle() = str("swarm_title").ifEmpty { null }
 
 /** What a swarm event says happened, as a short line (swarm.rs events.add). */
 fun swarmEventText(event: String, from: String): String = when (event) {

@@ -68,7 +68,6 @@ import com.hisamiowo.seimei.shared.R
 import com.hisamiowo.seimei.wear.BuildConfig
 import kotlinx.coroutines.delay
 import org.json.JSONObject
-import java.time.LocalDate
 
 /** Wear M3E list screen backed by ScreenScaffold + TransformingLazyColumn for native curved scroll scaling. */
 @Composable
@@ -187,13 +186,6 @@ fun Glyph(size: Dp) {
     Box(Modifier.size(size).clip(CircleShape).background(t.primaryContainer), contentAlignment = Alignment.Center) {
         Icon(painterResource(R.drawable.ic_seimei_monochrome), null, Modifier.requiredSize(size * 1.2f), tint = t.onPrimaryContainer)
     }
-}
-
-/** A timer's time: its clock today, the weekday and clock after. */
-fun due(t: Double): String {
-    if (t <= 0 || t.isNaN()) return ""
-    if (dayOf(t) == LocalDate.now()) return clock(t)
-    return dayOf(t).dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.getDefault()) + " " + clock(t)
 }
 
 @Composable

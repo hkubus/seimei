@@ -5,6 +5,7 @@ import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 /** One row of the chat, built from logged events (a port of the web page's Renderer). */
 sealed interface Item {
@@ -159,6 +160,9 @@ fun dayOf(t: Double, zone: ZoneId = ZoneId.systemDefault()): LocalDate =
 fun JSONObject.str(k: String) = optString(k, "").let { if (it == "null") "" else it }
 
 fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else List(length()) { getJSONObject(it) }
+
+fun JSONArray?.strList(): List<String> =
+    if (this == null) emptyList() else (0 until length()).mapNotNull { optString(it).takeIf(String::isNotEmpty) }
 
 /** Numeric event id encoded in an item key (`"e123"` -> `123L`), or `0L` for synthetic/string keys. */
 fun eventIdOf(item: Item): Long =
@@ -550,8 +554,28 @@ fun noteText(ev: JSONObject): String {
 // The locale's short time, as the web page shows it ("6:13 PM" in English)
 
 fun clock(t: Double): String =
-    java.time.format.DateTimeFormatter.ofLocalizedTime(java.time.format.FormatStyle.SHORT)
+    DateTimeFormatter.ofLocalizedTime(java.time.format.FormatStyle.SHORT)
         .format(Instant.ofEpochMilli((t * 1000).toLong()).atZone(ZoneId.systemDefault())).replace('\u202f', ' ')
+
+/** A timer's time: its clock today, the weekday and clock after. */
+fun due(t: Double): String {
+    if (t <= 0 || t.isNaN()) return ""
+    if (dayOf(t) == LocalDate.now()) return clock(t)
+    return dayOf(t).dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.getDefault()) + " " + clock(t)
+}
+
+val FMT_DAY: DateTimeFormatter = DateTimeFormatter.ofPattern("EEEE, d MMMM")
+val FMT_DAY_SHORT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE d MMM")
+
+fun dayLabel(t: Double, fmt: DateTimeFormatter = FMT_DAY): String {
+    val d = dayOf(t)
+    val today = LocalDate.now()
+    return when (d) {
+        today -> "Today"
+        today.minusDays(1) -> "Yesterday"
+        else -> d.format(fmt)
+    }
+}
 
 fun plural(n: Int, one: String, many: String) = if (n == 1) one else "$n $many"
 

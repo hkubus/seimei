@@ -122,11 +122,6 @@ private val PERM_MODES = listOf("default", "acceptEdits", "plan", "auto", "dontA
 private val MODEL_TIERS = listOf("opus", "sonnet", "haiku", "fable")
 private val CONTEXT_SIZES = listOf("200k", "256k", "400k", "1m")
 
-private fun JSONArray?.stringList(): List<String> {
-    if (this == null) return emptyList()
-    return (0 until length()).mapNotNull { i -> optString(i).takeIf { it.isNotEmpty() } }
-}
-
 private fun parseDraft(cfg: JSONObject): ConfigDraft {
     val srv = cfg.optJSONObject("server") ?: JSONObject()
     val host = cfg.optJSONObject("host") ?: JSONObject()
@@ -149,15 +144,15 @@ private fun parseDraft(cfg: JSONObject): ConfigDraft {
                 AgentEntry(
                     name = name,
                     command = a.optString("command", ""),
-                    args = a.optJSONArray("args").stringList().joinToString(" "),
+                    args = a.optJSONArray("args").strList().joinToString(" "),
                     protocol = a.optString("protocol", "acp"),
                     model = a.optString("model", ""),
-                    models = a.optJSONArray("models").stringList().joinToString(", "),
+                    models = a.optJSONArray("models").strList().joinToString(", "),
                 ),
             )
         }
     }
-    val allPlugins = pluginsObj.optJSONArray("enabled").stringList()
+    val allPlugins = pluginsObj.optJSONArray("enabled").strList()
     val builtinSet = allPlugins.filter { it in BUILTIN_PLUGINS }.toSet()
     val extras = allPlugins.filter { it !in BUILTIN_PLUGINS }.joinToString(", ")
 
@@ -336,237 +331,6 @@ private fun buildPayload(d: ConfigDraft): Result<JSONObject> {
     return Result.success(JSONObject().put("config", root))
 }
 
-private fun tomlStr(s: String): String =
-    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") + "\""
-
-private fun draftToToml(d: ConfigDraft): String = buildString {
-    appendLine("[server]")
-    appendLine("port = ${d.serverPort.trim().ifEmpty { "8417" }}")
-    if (d.serverOrigin.isNotBlank()) appendLine("origin = ${tomlStr(d.serverOrigin.trim())}")
-    if (d.serverName.isNotBlank()) appendLine("name = ${tomlStr(d.serverName.trim())}")
-    appendLine("web = ${d.serverWeb}")
-    appendLine("adb = ${d.serverAdb.trim().ifEmpty { "0" }}")
-    appendLine()
-    appendLine("[host]")
-    appendLine("about = ${tomlStr(d.hostAbout.trim())}")
-    if (d.sessionsTerminal.isNotBlank()) {
-        appendLine()
-        appendLine("[sessions]")
-        appendLine("terminal = ${tomlStr(d.sessionsTerminal.trim())}")
-    }
-    appendLine()
-    appendLine("[theme]")
-    appendLine("preset = ${tomlStr(d.themePreset)}")
-    appendLine("mode = ${tomlStr(d.themeMode)}")
-    if (d.themeAccent.isNotBlank()) appendLine("accent = ${tomlStr(d.themeAccent.trim())}")
-    if (d.themePrimary.isNotBlank()) appendLine("primary = ${tomlStr(d.themePrimary.trim())}")
-    if (d.themeSeed.isNotBlank()) appendLine("seed = ${tomlStr(d.themeSeed.trim())}")
-    if (d.themeName.isNotBlank()) appendLine("name = ${tomlStr(d.themeName.trim())}")
-    appendLine()
-    appendLine("[dispatcher]")
-    if (d.dispHarness.isNotBlank()) appendLine("harness = ${tomlStr(d.dispHarness.trim())}")
-    if (d.dispModel.isNotBlank()) appendLine("model = ${tomlStr(d.dispModel.trim())}")
-    if (d.dispEffort.isNotBlank()) appendLine("effort = ${tomlStr(d.dispEffort)}")
-    appendLine("cwd = ${tomlStr(d.dispCwd.trim().ifEmpty { "~" })}")
-    appendLine("compact_window = ${d.dispCompactWindow.trim().ifEmpty { "400000" }}")
-    appendLine()
-    appendLine("[models]")
-    appendLine("work = ${tomlStr(d.modelWork)}")
-    appendLine("routine = ${tomlStr(d.modelRoutine)}")
-    appendLine("quick = ${tomlStr(d.modelQuick)}")
-    appendLine("context = ${tomlStr(d.modelContext)}")
-    appendLine()
-    appendLine("[approvals]")
-    appendLine("dispatcher = ${tomlStr(d.approvalDispatcher)}")
-    appendLine("shikigami = ${tomlStr(d.approvalShikigami)}")
-    if (d.workerHarness.isNotBlank()) {
-        appendLine()
-        appendLine("[workers]")
-        appendLine("harness = ${tomlStr(d.workerHarness.trim())}")
-    }
-    for (a in d.agents) {
-        val name = a.name.trim()
-        if (name.isEmpty()) continue
-        appendLine()
-        appendLine("[agents.$name]")
-        appendLine("command = ${tomlStr(a.command.trim())}")
-        val args = a.args.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-        appendLine("args = [${args.joinToString(", ") { tomlStr(it) }}]")
-        appendLine("protocol = ${tomlStr(a.protocol.trim().ifEmpty { "acp" })}")
-        if (a.model.isNotBlank()) appendLine("model = ${tomlStr(a.model.trim())}")
-        val ms = a.models.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-        if (ms.isNotEmpty()) appendLine("models = [${ms.joinToString(", ") { tomlStr(it) }}]")
-    }
-    val enabled = buildList {
-        for (p in BUILTIN_PLUGINS) if (p in d.pluginsEnabled) add(p)
-        for (extra in d.extraPlugins.split(",").map { it.trim() }.filter { it.isNotEmpty() }) if (extra !in this) add(extra)
-    }
-    appendLine()
-    appendLine("[plugins]")
-    appendLine("enabled = [${enabled.joinToString(", ") { tomlStr(it) }}]")
-    appendLine()
-    appendLine("[asr]")
-    if (d.asrModel.isNotBlank()) appendLine("model = ${tomlStr(d.asrModel.trim())}")
-    if (d.asrFallback.isNotBlank()) appendLine("fallback = ${tomlStr(d.asrFallback.trim())}")
-    appendLine("language = ${tomlStr(d.asrLanguage.trim())}")
-    appendLine("vocab_max = ${d.asrVocabMax.trim().ifEmpty { "100" }}")
-    appendLine("zdr = ${d.asrZdr}")
-    appendLine()
-    appendLine("[asr.sources]")
-    appendLine("chat = ${d.asrSrcChat}")
-    appendLine("names = ${d.asrSrcNames}")
-    appendLine("board = ${d.asrSrcBoard}")
-    appendLine("window = ${d.asrSrcWindow}")
-    appendLine("draft = ${d.asrSrcDraft}")
-    appendLine("auto = ${d.asrSrcAuto}")
-    appendLine()
-    appendLine("[voice]")
-    appendLine("on = ${d.voiceOn}")
-    appendLine("engine = ${tomlStr(d.voiceEngine)}")
-    if (d.voiceId.isNotBlank()) appendLine("voice = ${tomlStr(d.voiceId.trim())}")
-    appendLine("turn_taking = ${tomlStr(d.voiceTurnTaking)}")
-    appendLine("intelligence_level = ${tomlStr(d.voiceIntelligence)}")
-    appendLine("audio_speed = ${d.voiceSpeed.trim().ifEmpty { "1.0" }}")
-    appendLine("default_language = ${tomlStr(d.voiceLanguage.trim())}")
-    appendLine("idle = ${d.voiceIdle.trim().ifEmpty { "300" }}")
-    if (d.voiceTtsModel.isNotBlank()) appendLine("tts_model = ${tomlStr(d.voiceTtsModel.trim())}")
-    if (d.voiceTtsVoice.isNotBlank()) appendLine("tts_voice = ${tomlStr(d.voiceTtsVoice.trim())}")
-    if (d.voiceHeygenVoice.isNotBlank()) appendLine("heygen_voice = ${tomlStr(d.voiceHeygenVoice.trim())}")
-    appendLine("tts_fallback = ${d.voiceTtsFallback}")
-}
-
-private fun unquoteToml(v: String): String {
-    val s = v.trim()
-    if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
-        return s.substring(1, s.length - 1).replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\")
-    }
-    if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) return s.substring(1, s.length - 1)
-    return s
-}
-
-private fun parseTomlStringList(v: String): List<String> {
-    val inner = v.trim().removePrefix("[").removeSuffix("]").trim()
-    if (inner.isEmpty()) return emptyList()
-    return inner.split(",").map { unquoteToml(it) }.filter { it.isNotEmpty() }
-}
-
-/** Applies edited Raw TOML key-value pairs back onto [base] so switching to Form preserves edits. */
-private fun applyTomlToDraft(toml: String, base: ConfigDraft): ConfigDraft {
-    var d = base
-    var sec = ""
-    val agentMap = linkedMapOf<String, AgentEntry>()
-    for (a in base.agents) if (a.name.isNotBlank()) agentMap[a.name] = a
-    var sawAgentSection = false
-    for (raw in toml.lines()) {
-        val line = raw.substringBefore('#').trim()
-        if (line.isEmpty()) continue
-        if (line.startsWith("[") && line.endsWith("]")) {
-            sec = line.substring(1, line.length - 1).trim()
-            if (sec.startsWith("agents.")) {
-                if (!sawAgentSection) {
-                    agentMap.clear()
-                    sawAgentSection = true
-                }
-                val name = sec.removePrefix("agents.").trim()
-                if (name.isNotEmpty() && name !in agentMap) agentMap[name] = AgentEntry(name, "", "", "acp", "", "")
-            }
-            continue
-        }
-        val eq = line.indexOf('=')
-        if (eq <= 0) continue
-        val k = line.substring(0, eq).trim()
-        val v = line.substring(eq + 1).trim()
-        val s = unquoteToml(v)
-        val b = v.equals("true", ignoreCase = true)
-        when (sec) {
-            "server" -> when (k) {
-                "name" -> d = d.copy(serverName = s)
-                "port" -> d = d.copy(serverPort = s)
-                "origin" -> d = d.copy(serverOrigin = s)
-                "adb" -> d = d.copy(serverAdb = s)
-                "web" -> d = d.copy(serverWeb = b)
-            }
-            "host" -> if (k == "about") d = d.copy(hostAbout = s)
-            "sessions" -> if (k == "terminal") d = d.copy(sessionsTerminal = s)
-            "theme" -> when (k) {
-                "preset" -> d = d.copy(themePreset = s)
-                "mode" -> d = d.copy(themeMode = s)
-                "accent" -> d = d.copy(themeAccent = s)
-                "primary" -> d = d.copy(themePrimary = s)
-                "seed" -> d = d.copy(themeSeed = s)
-                "name" -> d = d.copy(themeName = s)
-            }
-            "dispatcher" -> when (k) {
-                "harness" -> d = d.copy(dispHarness = s)
-                "model" -> d = d.copy(dispModel = s)
-                "effort" -> d = d.copy(dispEffort = s)
-                "cwd" -> d = d.copy(dispCwd = s)
-                "compact_window" -> d = d.copy(dispCompactWindow = s)
-            }
-            "models" -> when (k) {
-                "work" -> d = d.copy(modelWork = s)
-                "routine" -> d = d.copy(modelRoutine = s)
-                "quick" -> d = d.copy(modelQuick = s)
-                "context" -> d = d.copy(modelContext = s)
-            }
-            "approvals" -> when (k) {
-                "dispatcher" -> d = d.copy(approvalDispatcher = s)
-                "shikigami" -> d = d.copy(approvalShikigami = s)
-            }
-            "workers" -> if (k == "harness") d = d.copy(workerHarness = s)
-            "plugins" -> if (k == "enabled") {
-                val all = parseTomlStringList(v)
-                d = d.copy(pluginsEnabled = all.filter { it in BUILTIN_PLUGINS }.toSet(),
-                    extraPlugins = all.filter { it !in BUILTIN_PLUGINS }.joinToString(", "))
-            }
-            "asr" -> when (k) {
-                "model" -> d = d.copy(asrModel = s)
-                "fallback" -> d = d.copy(asrFallback = s)
-                "language" -> d = d.copy(asrLanguage = s)
-                "vocab_max" -> d = d.copy(asrVocabMax = s)
-                "zdr" -> d = d.copy(asrZdr = b)
-            }
-            "asr.sources" -> when (k) {
-                "chat" -> d = d.copy(asrSrcChat = b)
-                "names" -> d = d.copy(asrSrcNames = b)
-                "board" -> d = d.copy(asrSrcBoard = b)
-                "window" -> d = d.copy(asrSrcWindow = b)
-                "draft" -> d = d.copy(asrSrcDraft = b)
-                "auto" -> d = d.copy(asrSrcAuto = b)
-            }
-            "voice" -> when (k) {
-                "on" -> d = d.copy(voiceOn = b)
-                "engine" -> d = d.copy(voiceEngine = s)
-                "voice" -> d = d.copy(voiceId = s)
-                "turn_taking" -> d = d.copy(voiceTurnTaking = s)
-                "intelligence_level" -> d = d.copy(voiceIntelligence = s)
-                "audio_speed" -> d = d.copy(voiceSpeed = s)
-                "default_language" -> d = d.copy(voiceLanguage = s)
-                "idle" -> d = d.copy(voiceIdle = s)
-                "tts_model" -> d = d.copy(voiceTtsModel = s)
-                "tts_voice" -> d = d.copy(voiceTtsVoice = s)
-                "heygen_voice" -> d = d.copy(voiceHeygenVoice = s)
-                "tts_fallback" -> d = d.copy(voiceTtsFallback = b)
-            }
-            else -> if (sec.startsWith("agents.")) {
-                val name = sec.removePrefix("agents.").trim()
-                val cur = agentMap[name]
-                if (cur != null) {
-                    agentMap[name] = when (k) {
-                        "command" -> cur.copy(command = s)
-                        "args" -> cur.copy(args = parseTomlStringList(v).joinToString(" "))
-                        "protocol" -> cur.copy(protocol = s)
-                        "model" -> cur.copy(model = s)
-                        "models" -> cur.copy(models = parseTomlStringList(v).joinToString(", "))
-                        else -> cur
-                    }
-                }
-            }
-        }
-    }
-    return if (sawAgentSection) d.copy(agents = agentMap.values.toList()) else d
-}
-
 private fun serverError(e: Throwable): String {
     if (e is HttpError) {
         val msg = runCatching { JSONObject(e.body).optString("error") }.getOrNull()
@@ -591,17 +355,14 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
     var restartRequired by remember { mutableStateOf(false) }
     var changedKeys by remember { mutableStateOf<List<String>>(emptyList()) }
 
-    var mode by remember { mutableStateOf("form") }
     var draft by remember { mutableStateOf(ConfigDraft()) }
     var loadedDraft by remember { mutableStateOf(ConfigDraft()) }
-    var rawToml by remember { mutableStateOf("") }
-    var loadedToml by remember { mutableStateOf("") }
     var configPath by remember { mutableStateOf("") }
     var redactedCount by remember { mutableIntStateOf(0) }
     var openSection by remember { mutableStateOf("server") }
     var confirmDiscard by remember { mutableStateOf(false) }
 
-    val dirty = !loading && loadError == null && (if (mode == "toml") rawToml != loadedToml else draft != loadedDraft)
+    val dirty = !loading && loadError == null && draft != loadedDraft
     val requestDismiss = {
         if (dirty) confirmDiscard = true else done()
     }
@@ -612,11 +373,8 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
         try {
             val res = vm.api.get("api/config")
             val parsed = parseDraft(res.optJSONObject("config") ?: JSONObject())
-            val toml = res.optString("toml", "")
             draft = parsed
             loadedDraft = parsed
-            rawToml = toml
-            loadedToml = toml
             val meta = res.optJSONObject("meta") ?: JSONObject()
             configPath = meta.optString("config_path", "")
             redactedCount = meta.optJSONArray("redacted")?.length() ?: 0
@@ -630,30 +388,23 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
     fun save() {
         saveError = null
         savedLive = false
-        val body = if (mode == "toml") {
-            JSONObject().put("toml", rawToml)
-        } else {
-            val built = buildPayload(draft)
-            if (built.isFailure) {
-                saveError = built.exceptionOrNull()?.message ?: "Invalid configuration"
-                return
-            }
-            built.getOrThrow()
+        val built = buildPayload(draft)
+        if (built.isFailure) {
+            saveError = built.exceptionOrNull()?.message ?: "Invalid configuration"
+            return
         }
+        val body = built.getOrThrow()
         scope.launch {
             saving = true
             try {
                 val res = vm.api.put("api/config", body)
                 val parsed = parseDraft(res.optJSONObject("config") ?: JSONObject())
-                val toml = res.optString("toml", "")
                 draft = parsed
                 loadedDraft = parsed
-                rawToml = toml
-                loadedToml = toml
                 val meta = res.optJSONObject("meta") ?: JSONObject()
                 configPath = meta.optString("config_path", configPath)
                 redactedCount = meta.optJSONArray("redacted")?.length() ?: redactedCount
-                val changed = res.optJSONArray("changed").stringList()
+                val changed = res.optJSONArray("changed").strList()
                 changedKeys = changed
                 val needsRestart = res.optBoolean("restart_required", false)
                 if (needsRestart) {
@@ -727,153 +478,128 @@ fun ServerConfigSheet(vm: Seimei, done: () -> Unit) {
             Text(loadError ?: "Could not load config", style = MaterialTheme.typography.bodyMedium, color = tk.error)
             OutlinedButton({ reloadRound++ }) { Text("Retry") }
         } else {
-            ConnectedButtonGroup(listOf("form" to "Form", "toml" to "Raw TOML"), mode, { next ->
-                if (next == mode) return@ConnectedButtonGroup
-                if (next == "toml" && draft != loadedDraft) {
-                    rawToml = draftToToml(draft)
-                } else if (next == "form" && rawToml != loadedToml) {
-                    draft = applyTomlToDraft(rawToml, draft)
-                }
-                mode = next
-            })
+            ConfigSection("Server & branding", openSection == "server", { openSection = if (openSection == "server") "" else "server" }) {
+                Field("Brand name", draft.serverName, { draft = draft.copy(serverName = it) }, "seimei")
+                Field("Port", draft.serverPort, { draft = draft.copy(serverPort = it) }, "8417")
+                Field("Origin", draft.serverOrigin, { draft = draft.copy(serverOrigin = it) }, "https://...")
+                Field("Watch ADB port (0 to disable)", draft.serverAdb, { draft = draft.copy(serverAdb = it) }, "5590")
+                Field("Host description", draft.hostAbout, { draft = draft.copy(hostAbout = it) }, "computer")
+                Field("Session terminal command", draft.sessionsTerminal, { draft = draft.copy(sessionsTerminal = it) }, "auto")
+                ToggleRow("Serve web & phone API", draft.serverWeb) { draft = draft.copy(serverWeb = it) }
+            }
 
-            if (mode == "toml") {
-                Text(
-                    "Non-secret sections only. Comments and secret fields on disk are preserved.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tk.text3,
-                )
-                OutlinedTextField(
-                    value = rawToml,
-                    onValueChange = { rawToml = it },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp),
-                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    label = { Text("Configuration (TOML)") },
-                )
-            } else {
-                ConfigSection("Server & branding", openSection == "server", { openSection = if (openSection == "server") "" else "server" }) {
-                    Field("Brand name", draft.serverName, { draft = draft.copy(serverName = it) }, "seimei")
-                    Field("Port", draft.serverPort, { draft = draft.copy(serverPort = it) }, "8417")
-                    Field("Origin", draft.serverOrigin, { draft = draft.copy(serverOrigin = it) }, "https://...")
-                    Field("Watch ADB port (0 to disable)", draft.serverAdb, { draft = draft.copy(serverAdb = it) }, "5590")
-                    Field("Host description", draft.hostAbout, { draft = draft.copy(hostAbout = it) }, "computer")
-                    Field("Session terminal command", draft.sessionsTerminal, { draft = draft.copy(sessionsTerminal = it) }, "auto")
-                    ToggleRow("Serve web & phone API", draft.serverWeb) { draft = draft.copy(serverWeb = it) }
-                }
+            ConfigSection("Theme (applies live)", openSection == "theme", { openSection = if (openSection == "theme") "" else "theme" }) {
+                ChipRow("Preset", THEME_PRESETS, draft.themePreset) { draft = draft.copy(themePreset = it) }
+                ChipRow("Default mode", THEME_MODES, draft.themeMode) { draft = draft.copy(themeMode = it) }
+                Field("Accent (name or #RRGGBB)", draft.themeAccent, { draft = draft.copy(themeAccent = it) }, "mauve")
+                Field("Primary hex (#RRGGBB)", draft.themePrimary, { draft = draft.copy(themePrimary = it) }, "#cba6f7")
+                Field("Material You seed (#RRGGBB)", draft.themeSeed, { draft = draft.copy(themeSeed = it) }, "#6750a4")
+                Field("Custom theme name", draft.themeName, { draft = draft.copy(themeName = it) }, "Custom")
+            }
 
-                ConfigSection("Theme (applies live)", openSection == "theme", { openSection = if (openSection == "theme") "" else "theme" }) {
-                    ChipRow("Preset", THEME_PRESETS, draft.themePreset) { draft = draft.copy(themePreset = it) }
-                    ChipRow("Default mode", THEME_MODES, draft.themeMode) { draft = draft.copy(themeMode = it) }
-                    Field("Accent (name or #RRGGBB)", draft.themeAccent, { draft = draft.copy(themeAccent = it) }, "mauve")
-                    Field("Primary hex (#RRGGBB)", draft.themePrimary, { draft = draft.copy(themePrimary = it) }, "#cba6f7")
-                    Field("Material You seed (#RRGGBB)", draft.themeSeed, { draft = draft.copy(themeSeed = it) }, "#6750a4")
-                    Field("Custom theme name", draft.themeName, { draft = draft.copy(themeName = it) }, "Custom")
+            ConfigSection("Dispatcher & models", openSection == "dispatcher", { openSection = if (openSection == "dispatcher") "" else "dispatcher" }) {
+                Field("Dispatcher harness", draft.dispHarness, { draft = draft.copy(dispHarness = it) }, "default or acp:<name>")
+                Field("Dispatcher model", draft.dispModel, { draft = draft.copy(dispModel = it) }, "Uses work model")
+                ChipRow("Reasoning effort", CONFIG_EFFORTS, draft.dispEffort, labelOf = { it.ifEmpty { "Default" } }) {
+                    draft = draft.copy(dispEffort = it)
                 }
-
-                ConfigSection("Dispatcher & models", openSection == "dispatcher", { openSection = if (openSection == "dispatcher") "" else "dispatcher" }) {
-                    Field("Dispatcher harness", draft.dispHarness, { draft = draft.copy(dispHarness = it) }, "default or acp:<name>")
-                    Field("Dispatcher model", draft.dispModel, { draft = draft.copy(dispModel = it) }, "Uses work model")
-                    ChipRow("Reasoning effort", CONFIG_EFFORTS, draft.dispEffort, labelOf = { it.ifEmpty { "Default" } }) {
-                        draft = draft.copy(dispEffort = it)
-                    }
-                    Field("Working directory", draft.dispCwd, { draft = draft.copy(dispCwd = it) }, "~")
-                    Field("Compact window (tokens)", draft.dispCompactWindow, { draft = draft.copy(dispCompactWindow = it) }, "400000")
-                    ChipRow("Work model", MODEL_TIERS, draft.modelWork) { draft = draft.copy(modelWork = it) }
-                    ChipRow("Routine model", MODEL_TIERS, draft.modelRoutine) { draft = draft.copy(modelRoutine = it) }
-                    ChipRow("Quick model", MODEL_TIERS, draft.modelQuick) { draft = draft.copy(modelQuick = it) }
-                    ChipRow("Max context", CONTEXT_SIZES, draft.modelContext) { draft = draft.copy(modelContext = it) }
-                    ChipRow("Dispatcher approvals", PERM_MODES, draft.approvalDispatcher, labelOf = { MODE_LABEL[it] ?: it }) {
-                        draft = draft.copy(approvalDispatcher = it)
-                    }
-                    ChipRow("Shikigami ceiling", PERM_MODES, draft.approvalShikigami, labelOf = { MODE_LABEL[it] ?: it }) {
-                        draft = draft.copy(approvalShikigami = it)
-                    }
+                Field("Working directory", draft.dispCwd, { draft = draft.copy(dispCwd = it) }, "~")
+                Field("Compact window (tokens)", draft.dispCompactWindow, { draft = draft.copy(dispCompactWindow = it) }, "400000")
+                ChipRow("Work model", MODEL_TIERS, draft.modelWork) { draft = draft.copy(modelWork = it) }
+                ChipRow("Routine model", MODEL_TIERS, draft.modelRoutine) { draft = draft.copy(modelRoutine = it) }
+                ChipRow("Quick model", MODEL_TIERS, draft.modelQuick) { draft = draft.copy(modelQuick = it) }
+                ChipRow("Max context", CONTEXT_SIZES, draft.modelContext) { draft = draft.copy(modelContext = it) }
+                ChipRow("Dispatcher approvals", PERM_MODES, draft.approvalDispatcher, labelOf = { MODE_LABEL[it] ?: it }) {
+                    draft = draft.copy(approvalDispatcher = it)
                 }
+                ChipRow("Shikigami ceiling", PERM_MODES, draft.approvalShikigami, labelOf = { MODE_LABEL[it] ?: it }) {
+                    draft = draft.copy(approvalShikigami = it)
+                }
+            }
 
-                ConfigSection("Agents & workers", openSection == "agents", { openSection = if (openSection == "agents") "" else "agents" }) {
-                    Field("Default worker harness", draft.workerHarness, { draft = draft.copy(workerHarness = it) }, "default or acp:<name>")
-                    for ((idx, agent) in draft.agents.withIndex()) {
-                        Column(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(tk.container)
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Text(agent.name.ifEmpty { "New agent" }, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
-                                TextButton({
-                                    draft = draft.copy(agents = draft.agents.filterIndexed { i, _ -> i != idx })
-                                }) { Text("Remove") }
-                            }
-                            Field("Name", agent.name, { v ->
-                                draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(name = v) else a })
-                            }, "agent")
-                            Field("Command", agent.command, { v ->
-                                draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(command = v) else a })
-                            }, "dsh")
-                            Field("Arguments (space-separated)", agent.args, { v ->
-                                draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(args = v) else a })
-                            }, "--profile acp")
-                            ChipRow("Protocol", listOf("acp", "codex"), agent.protocol) { v ->
-                                draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(protocol = v) else a })
-                            }
-                            Field("Default model", agent.model, { v ->
-                                draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(model = v) else a })
-                            }, "")
-                            Field("Models (comma-separated)", agent.models, { v ->
-                                draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(models = v) else a })
-                            }, "")
+            ConfigSection("Agents & workers", openSection == "agents", { openSection = if (openSection == "agents") "" else "agents" }) {
+                Field("Default worker harness", draft.workerHarness, { draft = draft.copy(workerHarness = it) }, "default or acp:<name>")
+                for ((idx, agent) in draft.agents.withIndex()) {
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(tk.container)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(agent.name.ifEmpty { "New agent" }, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
+                            TextButton({
+                                draft = draft.copy(agents = draft.agents.filterIndexed { i, _ -> i != idx })
+                            }) { Text("Remove") }
                         }
-                    }
-                    OutlinedButton({
-                        draft = draft.copy(agents = draft.agents + AgentEntry("", "", "", "acp", "", ""))
-                    }) { Text("Add agent") }
-                }
-
-                ConfigSection("Plugins", openSection == "plugins", { openSection = if (openSection == "plugins") "" else "plugins" }) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        for (p in BUILTIN_PLUGINS) {
-                            val selected = p in draft.pluginsEnabled
-                            FilterChip(
-                                selected = selected,
-                                onClick = {
-                                    val next = if (selected) draft.pluginsEnabled - p else draft.pluginsEnabled + p
-                                    draft = draft.copy(pluginsEnabled = next)
-                                },
-                                label = { Text(p) },
-                            )
+                        Field("Name", agent.name, { v ->
+                            draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(name = v) else a })
+                        }, "agent")
+                        Field("Command", agent.command, { v ->
+                            draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(command = v) else a })
+                        }, "dsh")
+                        Field("Arguments (space-separated)", agent.args, { v ->
+                            draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(args = v) else a })
+                        }, "--profile acp")
+                        ChipRow("Protocol", listOf("acp", "codex"), agent.protocol) { v ->
+                            draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(protocol = v) else a })
                         }
+                        Field("Default model", agent.model, { v ->
+                            draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(model = v) else a })
+                        }, "")
+                        Field("Models (comma-separated)", agent.models, { v ->
+                            draft = draft.copy(agents = draft.agents.mapIndexed { i, a -> if (i == idx) a.copy(models = v) else a })
+                        }, "")
                     }
-                    Field("Extra external plugins (comma-separated)", draft.extraPlugins, { draft = draft.copy(extraPlugins = it) }, "")
                 }
+                OutlinedButton({
+                    draft = draft.copy(agents = draft.agents + AgentEntry("", "", "", "acp", "", ""))
+                }) { Text("Add agent") }
+            }
 
-                ConfigSection("Dictation & voice", openSection == "asr_voice", { openSection = if (openSection == "asr_voice") "" else "asr_voice" }) {
-                    Text("Dictation", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = tk.text2)
-                    Field("Transcription model", draft.asrModel, { draft = draft.copy(asrModel = it) }, "microsoft/mai-transcribe-2")
-                    Field("Fallback model", draft.asrFallback, { draft = draft.copy(asrFallback = it) }, "")
-                    Field("Language", draft.asrLanguage, { draft = draft.copy(asrLanguage = it) }, "en")
-                    Field("Max vocabulary (0-400)", draft.asrVocabMax, { draft = draft.copy(asrVocabMax = it) }, "100")
-                    ToggleRow("Zero-data-retention providers only", draft.asrZdr) { draft = draft.copy(asrZdr = it) }
-                    ToggleRow("Context: chat", draft.asrSrcChat) { draft = draft.copy(asrSrcChat = it) }
-                    ToggleRow("Context: names", draft.asrSrcNames) { draft = draft.copy(asrSrcNames = it) }
-                    ToggleRow("Context: board", draft.asrSrcBoard) { draft = draft.copy(asrSrcBoard = it) }
-                    ToggleRow("Context: window", draft.asrSrcWindow) { draft = draft.copy(asrSrcWindow = it) }
-                    ToggleRow("Context: draft", draft.asrSrcDraft) { draft = draft.copy(asrSrcDraft = it) }
-                    ToggleRow("Context: auto", draft.asrSrcAuto) { draft = draft.copy(asrSrcAuto = it) }
-
-                    Text("Voice calls", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = tk.text2)
-                    ToggleRow("Enable voice mode", draft.voiceOn) { draft = draft.copy(voiceOn = it) }
-                    ChipRow("Engine", listOf("phonic", "direct"), draft.voiceEngine) { draft = draft.copy(voiceEngine = it) }
-                    Field("Voice ID", draft.voiceId, { draft = draft.copy(voiceId = it) }, "")
-                    ChipRow("Turn taking", listOf("eager", "patient"), draft.voiceTurnTaking) { draft = draft.copy(voiceTurnTaking = it) }
-                    ChipRow("Intelligence", listOf("standard", "high"), draft.voiceIntelligence) { draft = draft.copy(voiceIntelligence = it) }
-                    Field("Audio speed (0.5-1.5)", draft.voiceSpeed, { draft = draft.copy(voiceSpeed = it) }, "1.0")
-                    Field("Default language", draft.voiceLanguage, { draft = draft.copy(voiceLanguage = it) }, "en")
-                    Field("Idle timeout (s)", draft.voiceIdle, { draft = draft.copy(voiceIdle = it) }, "300")
-                    Field("Direct TTS model", draft.voiceTtsModel, { draft = draft.copy(voiceTtsModel = it) }, "")
-                    Field("Direct TTS voice", draft.voiceTtsVoice, { draft = draft.copy(voiceTtsVoice = it) }, "bram")
-                    Field("HeyGen voice", draft.voiceHeygenVoice, { draft = draft.copy(voiceHeygenVoice = it) }, "")
-                    ToggleRow("TTS fallback on OpenRouter", draft.voiceTtsFallback) { draft = draft.copy(voiceTtsFallback = it) }
+            ConfigSection("Plugins", openSection == "plugins", { openSection = if (openSection == "plugins") "" else "plugins" }) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (p in BUILTIN_PLUGINS) {
+                        val selected = p in draft.pluginsEnabled
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                val next = if (selected) draft.pluginsEnabled - p else draft.pluginsEnabled + p
+                                draft = draft.copy(pluginsEnabled = next)
+                            },
+                            label = { Text(p) },
+                        )
+                    }
                 }
+                Field("Extra external plugins (comma-separated)", draft.extraPlugins, { draft = draft.copy(extraPlugins = it) }, "")
+            }
+
+            ConfigSection("Dictation & voice", openSection == "asr_voice", { openSection = if (openSection == "asr_voice") "" else "asr_voice" }) {
+                Text("Dictation", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = tk.text2)
+                Field("Transcription model", draft.asrModel, { draft = draft.copy(asrModel = it) }, "microsoft/mai-transcribe-2")
+                Field("Fallback model", draft.asrFallback, { draft = draft.copy(asrFallback = it) }, "")
+                Field("Language", draft.asrLanguage, { draft = draft.copy(asrLanguage = it) }, "en")
+                Field("Max vocabulary (0-400)", draft.asrVocabMax, { draft = draft.copy(asrVocabMax = it) }, "100")
+                ToggleRow("Zero-data-retention providers only", draft.asrZdr) { draft = draft.copy(asrZdr = it) }
+                ToggleRow("Context: chat", draft.asrSrcChat) { draft = draft.copy(asrSrcChat = it) }
+                ToggleRow("Context: names", draft.asrSrcNames) { draft = draft.copy(asrSrcNames = it) }
+                ToggleRow("Context: board", draft.asrSrcBoard) { draft = draft.copy(asrSrcBoard = it) }
+                ToggleRow("Context: window", draft.asrSrcWindow) { draft = draft.copy(asrSrcWindow = it) }
+                ToggleRow("Context: draft", draft.asrSrcDraft) { draft = draft.copy(asrSrcDraft = it) }
+                ToggleRow("Context: auto", draft.asrSrcAuto) { draft = draft.copy(asrSrcAuto = it) }
+
+                Text("Voice calls", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = tk.text2)
+                ToggleRow("Enable voice mode", draft.voiceOn) { draft = draft.copy(voiceOn = it) }
+                ChipRow("Engine", listOf("phonic", "direct"), draft.voiceEngine) { draft = draft.copy(voiceEngine = it) }
+                Field("Voice ID", draft.voiceId, { draft = draft.copy(voiceId = it) }, "")
+                ChipRow("Turn taking", listOf("eager", "patient"), draft.voiceTurnTaking) { draft = draft.copy(voiceTurnTaking = it) }
+                ChipRow("Intelligence", listOf("standard", "high"), draft.voiceIntelligence) { draft = draft.copy(voiceIntelligence = it) }
+                Field("Audio speed (0.5-1.5)", draft.voiceSpeed, { draft = draft.copy(voiceSpeed = it) }, "1.0")
+                Field("Default language", draft.voiceLanguage, { draft = draft.copy(voiceLanguage = it) }, "en")
+                Field("Idle timeout (s)", draft.voiceIdle, { draft = draft.copy(voiceIdle = it) }, "300")
+                Field("Direct TTS model", draft.voiceTtsModel, { draft = draft.copy(voiceTtsModel = it) }, "")
+                Field("Direct TTS voice", draft.voiceTtsVoice, { draft = draft.copy(voiceTtsVoice = it) }, "bram")
+                Field("HeyGen voice", draft.voiceHeygenVoice, { draft = draft.copy(voiceHeygenVoice = it) }, "")
+                ToggleRow("TTS fallback on OpenRouter", draft.voiceTtsFallback) { draft = draft.copy(voiceTtsFallback = it) }
             }
 
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {

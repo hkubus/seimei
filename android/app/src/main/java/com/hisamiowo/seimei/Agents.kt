@@ -1066,9 +1066,6 @@ data class ParsedHarnesses(
     val thread: String = default,
 )
 
-private fun org.json.JSONArray?.strList(): List<String> =
-    if (this == null) emptyList() else (0 until length()).mapNotNull { optString(it).takeIf(String::isNotEmpty) }
-
 fun parseHarnesses(hello: JSONObject?): ParsedHarnesses {
     if (hello == null) return ParsedHarnesses(emptyMap(), "", "")
     val raw = hello.optJSONObject("harnesses")

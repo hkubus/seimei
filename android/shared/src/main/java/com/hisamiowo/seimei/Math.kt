@@ -189,8 +189,11 @@ private fun tokenize(src: String): List<Tok> {
     return toks
 }
 
+private const val MAX_DEPTH = 32
+
 private class TeXParser(private val toks: List<Tok>, private val display: Boolean) {
     private var i = 0
+    private var depth = 0
     private fun peek(): Tok? = toks.getOrNull(i)
     private fun next(): Tok? = toks.getOrNull(i++)
 
@@ -228,26 +231,56 @@ private class TeXParser(private val toks: List<Tok>, private val display: Boolea
         return t.v
     }
 
+    private fun rawSeq(stop: ((Tok) -> Boolean)?): MathNode {
+        var nest = 0
+        val text = buildString {
+            while (i < toks.size) {
+                val k = peek()!!
+                if (nest == 0 && stop != null && stop(k)) break
+                next()
+                when (k.t) {
+                    TokKind.OPEN -> { nest++; append('{') }
+                    TokKind.CLOSE -> { if (nest > 0) nest--; append('}') }
+                    TokKind.CMD -> append("\\").append(k.v)
+                    else -> append(k.v)
+                }
+            }
+        }
+        return MathNode.Text(text)
+    }
+
     fun seq(stop: ((Tok) -> Boolean)? = null): MathNode {
+        if (depth >= MAX_DEPTH) return rawSeq(stop)
+        depth++
         val items = ArrayList<MathNode>()
-        while (i < toks.size) {
-            val t = peek()!!
-            if (stop != null && stop(t)) break
-            val n = scripted(items.lastOrNull())
-            if (n != null) items.add(n)
+        try {
+            while (i < toks.size) {
+                val t = peek()!!
+                if (stop != null && stop(t)) break
+                val n = scripted(items.lastOrNull())
+                if (n != null) items.add(n)
+            }
+        } finally {
+            depth--
         }
         return if (items.size == 1) items[0] else MathNode.Row(items)
     }
 
     private fun arg(): MathNode {
         val t = peek() ?: return MathNode.Row(emptyList())
+        if (depth >= MAX_DEPTH) return MathNode.Text(rawArg())
         if (t.t == TokKind.OPEN) {
             next()
             val inner = seq { it.t == TokKind.CLOSE }
             if (peek()?.t == TokKind.CLOSE) next()
             return inner
         }
-        return atom(null) ?: MathNode.Row(emptyList())
+        depth++
+        return try {
+            atom(null) ?: MathNode.Row(emptyList())
+        } finally {
+            depth--
+        }
     }
 
     private fun optArg(): MathNode? {

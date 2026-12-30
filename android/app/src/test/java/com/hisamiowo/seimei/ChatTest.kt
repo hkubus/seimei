@@ -566,10 +566,9 @@ class ChatTest {
 
     @Test fun swarmFinishedClassification() {
         fun mk(status: String, memberState: String = "done") = Swarm(
-            id = "s1", title = "t", goal = "g", cwd = "", status = status,
-            members = listOf(SwarmMember("w1", "m", "", "", "", memberState)),
-            board = emptyList(), hopCount = 0, maxHops = 10, timeoutMins = null,
-            createdAt = 0.0, updatedAt = 0.0, settledAt = null, cappedAt = null, costUsd = 0.0, tokens = 0L,
+            id = "s1", title = "t", goal = "g", status = status,
+            members = listOf(SwarmMember("w1", "m", "", memberState)),
+            board = emptyList(), hopCount = 0, maxHops = 10, costUsd = 0.0, tokens = 0L,
         )
         assertFalse(mk("running", "running").isFinished)
         assertFalse(mk("paused", "done").isFinished)

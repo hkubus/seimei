@@ -92,7 +92,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import org.json.JSONObject
-import java.time.LocalDate
 
 // The navigation drawer (M3 modal look, its own swipe): Main, Projects, search, tasks, agents, watches, files; usage and settings at its foot.
 // And the drawer's quieter pages: watches, files, settings.
@@ -461,13 +460,6 @@ private fun MiniTile(a: Agent) {
 
 // ---------- watches (crates/core/src/watches.rs rows) ----------
 
-/** A timer's time: its clock today, the weekday and clock after. */
-fun due(t: Double): String {
-    if (t <= 0 || t.isNaN()) return ""
-    if (dayOf(t) == LocalDate.now()) return clock(t)
-    return dayOf(t).dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.getDefault()) + " " + clock(t)
-}
-
 /** "in 28m" for a time to come. */
 private fun ahead(t: Double): String {
     val s = t - System.currentTimeMillis() / 1000.0
@@ -681,7 +673,7 @@ fun SettingsTab(vm: Seimei) {
     var confirmLogout by remember { mutableStateOf(false) }
     val x = LocalTokens.current
     val cs = MaterialTheme.colorScheme
-    data class SettingItem(val label: String, val icon: ImageVector, val badge: String? = null, val danger: Boolean = false, val run: () -> Unit)
+    data class SettingItem(val label: String, val icon: ImageVector, val badge: String? = null, val run: () -> Unit)
     val r = vm.release
     val sections = listOf(
         "Appearance" to listOf(

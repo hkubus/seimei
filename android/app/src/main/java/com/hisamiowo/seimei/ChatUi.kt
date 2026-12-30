@@ -118,8 +118,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import java.time.LocalDate
-import java.time.format.DateTimeFormatter
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -425,18 +423,6 @@ fun Row(item: Item, vm: Seimei, live: JSONObject? = null, chat: Boolean = false,
                 ratio = if (item.w > 0 && item.h > 0) item.w.toFloat() / item.h else null)
             if (item.caption.isNotEmpty()) Text(item.caption, fontSize = 13.sp, color = LocalExtra.current.text3, modifier = Modifier.padding(top = 6.dp))
         }
-    }
-}
-
-private val FMT_DAY = DateTimeFormatter.ofPattern("EEEE, d MMMM")
-
-fun dayLabel(t: Double): String {
-    val d = dayOf(t)
-    val today = LocalDate.now()
-    return when (d) {
-        today -> "Today"
-        today.minusDays(1) -> "Yesterday"
-        else -> d.format(FMT_DAY)
     }
 }
 
