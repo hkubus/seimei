@@ -1109,26 +1109,13 @@ impl Push {
 
     /// Phones to push to, and whether ntfy should also receive this notification.
     fn targets(&self, data: &Data, only: &Only) -> (Vec<(String, Value)>, bool) {
-        let devices = self.auth.as_ref().map(|a| a.push_devices()).unwrap_or_default();
-        let mut s = self.st.lock().unwrap();
-        let phones = devices
-            .into_iter()
-            .filter_map(|d| {
-                let id = d["id"].as_str()?.to_string();
-                let keep = match only {
-                    Only::Closed => !s.is_open(&id),
-                    Only::OffView(v) => !s.on_view(&id, v),
-                    Only::All => true,
-                };
-                keep.then(|| (id, d["push"].clone()))
-            })
-            .collect();
+        let phones = self.phones(only);
         let send_ntfy = self.ntfy.ready()
             && !data.contains_key("cancel")
             && match only {
                 Only::All => true,
-                Only::OffView(v) => !s.any_on_view(v),
-                Only::Closed => !s.any_open(),
+                Only::OffView(v) => !self.st.lock().unwrap().any_on_view(v),
+                Only::Closed => !self.st.lock().unwrap().any_open(),
             };
         (phones, send_ntfy)
     }

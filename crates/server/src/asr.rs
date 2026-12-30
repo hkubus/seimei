@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::extract::ws::{Message, WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -141,6 +141,31 @@ pub async fn status(State(app): Shared) -> Response {
     ok(json!({"enabled": enabled, "streaming": streaming, "mode": mode}))
 }
 
+#[allow(clippy::too_many_arguments, clippy::ptr_arg)]
+async fn send_final(
+    sock: &mut WebSocket,
+    asr: &seimei_core::asr::Asr,
+    raw: &str,
+    terms: &[String],
+    list: &Vec<(String, &'static str)>,
+    ctx: &Context,
+    model: &str,
+    audio_bytes: usize,
+    seg_started: Instant,
+) -> bool {
+    let secs = audio_bytes as f64 / 32_000.0;
+    let ms = seg_started.elapsed().as_millis() as u64;
+    let out = asr.finalize_text(raw, terms, list, "", ctx, model, secs, ms, Value::Null, !terms.is_empty());
+    let msg = json!({
+        "type": "final",
+        "text": out["text"],
+        "raw": out["raw"],
+        "fixed": out["fixed"],
+        "model": out["model"],
+    });
+    sock.send(Message::Text(msg.to_string().into())).await.is_ok()
+}
+
 /// Live streaming dictation over WebSocket: initial JSON hint frame (`start`), continuous 16 kHz mono PCM16 binary frames, and `end`/`drop` control frames.
 /// Streams back `ready`, `partial`, `final`, `done` and `error`.
 pub async fn ws(
@@ -238,16 +263,7 @@ pub async fn ws(
                 _ = flush_wait => {
                     if !last_partial.is_empty() {
                         let raw = std::mem::take(&mut last_partial);
-                        let secs = audio_bytes as f64 / 32_000.0;
-                        let ms = seg_started.elapsed().as_millis() as u64;
-                        let out = asr.finalize_text(&raw, &terms, &list, "", &ctx, &model, secs, ms, Value::Null, !terms.is_empty());
-                        let _ = sock.send(Message::Text(json!({
-                            "type": "final",
-                            "text": out["text"],
-                            "raw": out["raw"],
-                            "fixed": out["fixed"],
-                            "model": out["model"],
-                        }).to_string().into())).await;
+                        let _ = send_final(&mut sock, &asr, &raw, &terms, &list, &ctx, &model, audio_bytes, seg_started).await;
                     }
                     let _ = sock.send(Message::Text(json!({"type": "done"}).to_string().into())).await;
                     let _ = sock.send(Message::Close(None)).await;
@@ -295,18 +311,9 @@ pub async fn ws(
                     }
                     Some(LiveEvent::Final(raw)) => {
                         last_partial.clear();
-                        let secs = audio_bytes as f64 / 32_000.0;
-                        let ms = seg_started.elapsed().as_millis() as u64;
-                        audio_bytes = 0;
-                        seg_started = Instant::now();
-                        let out = asr.finalize_text(&raw, &terms, &list, "", &ctx, &model, secs, ms, Value::Null, !terms.is_empty());
-                        if sock.send(Message::Text(json!({
-                            "type": "final",
-                            "text": out["text"],
-                            "raw": out["raw"],
-                            "fixed": out["fixed"],
-                            "model": out["model"],
-                        }).to_string().into())).await.is_err() {
+                        let bytes = std::mem::take(&mut audio_bytes);
+                        let started = std::mem::replace(&mut seg_started, Instant::now());
+                        if !send_final(&mut sock, &asr, &raw, &terms, &list, &ctx, &model, bytes, started).await {
                             break;
                         }
                     }
@@ -314,16 +321,7 @@ pub async fn ws(
                         if ended {
                             if !last_partial.is_empty() {
                                 let raw = std::mem::take(&mut last_partial);
-                                let secs = audio_bytes as f64 / 32_000.0;
-                                let ms = seg_started.elapsed().as_millis() as u64;
-                                let out = asr.finalize_text(&raw, &terms, &list, "", &ctx, &model, secs, ms, Value::Null, !terms.is_empty());
-                                let _ = sock.send(Message::Text(json!({
-                                    "type": "final",
-                                    "text": out["text"],
-                                    "raw": out["raw"],
-                                    "fixed": out["fixed"],
-                                    "model": out["model"],
-                                }).to_string().into())).await;
+                                let _ = send_final(&mut sock, &asr, &raw, &terms, &list, &ctx, &model, audio_bytes, seg_started).await;
                             }
                             let _ = sock.send(Message::Text(json!({"type": "done"}).to_string().into())).await;
                             let _ = sock.send(Message::Close(None)).await;
@@ -338,16 +336,7 @@ pub async fn ws(
                     None => {
                         if !last_partial.is_empty() {
                             let raw = std::mem::take(&mut last_partial);
-                            let secs = audio_bytes as f64 / 32_000.0;
-                            let ms = seg_started.elapsed().as_millis() as u64;
-                            let out = asr.finalize_text(&raw, &terms, &list, "", &ctx, &model, secs, ms, Value::Null, !terms.is_empty());
-                            let _ = sock.send(Message::Text(json!({
-                                "type": "final",
-                                "text": out["text"],
-                                "raw": out["raw"],
-                                "fixed": out["fixed"],
-                                "model": out["model"],
-                            }).to_string().into())).await;
+                            let _ = send_final(&mut sock, &asr, &raw, &terms, &list, &ctx, &model, audio_bytes, seg_started).await;
                         }
                         if ended {
                             let _ = sock.send(Message::Text(json!({"type": "done"}).to_string().into())).await;

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::events::EventLog;
-use crate::util::{hex, now, random_bytes, save_json};
+use crate::util::{as_text, hex, now, random_bytes, save_json};
 use crate::workers::Pool;
 
 /// The hop budget a swarm gets unless create names one.
@@ -386,6 +386,56 @@ pub fn row(s: &Swarm, pool: &Pool) -> Value {
 pub fn all_ended(s: &Swarm, pool: &Pool) -> bool {
     !s.members.is_empty()
         && s.members.iter().all(|m| pool.get(&m.worker_id).map(|w| !BUSY.contains(&w.state().as_str())).unwrap_or(true))
+}
+
+/// Parses `@mentions` from `body` against `s`'s roster and merges any explicit `extra` names.
+pub fn collect_mentions(s: &Swarm, body: &str, extra: Option<&[Value]>) -> Vec<String> {
+    let roster: Vec<String> = s.members.iter().map(|m| m.name.clone()).collect();
+    let mut mentions = parse_mentions(body, &roster);
+    if let Some(extra) = extra {
+        for m in extra.iter().map(as_text) {
+            let m = m.trim().trim_start_matches('@').to_string();
+            if !m.is_empty() && !mentions.contains(&m) {
+                mentions.push(m);
+            }
+        }
+    }
+    mentions
+}
+
+/// Member names a list of mentions should wake (`@all` expands to every member; `"coordinator"` and `exclude` are skipped).
+pub fn wake_targets(s: &Swarm, mentions: &[String], exclude: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = vec![];
+    for m in mentions {
+        if m == "all" {
+            names.extend(s.members.iter().map(|m| m.name.clone()));
+        } else if m != "coordinator" {
+            names.push(m.clone());
+        }
+    }
+    if let Some(ex) = exclude {
+        names.retain(|n| n != ex);
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Sends `note` to every idle member in `names` and returns the names that were woken.
+pub async fn wake_idle(s: &Swarm, pool: &Pool, names: &[String], note: &str) -> Vec<String> {
+    let mut woken: Vec<String> = vec![];
+    for name in names {
+        let Some(m) = s.members.iter().find(|m| &m.name == name) else { continue };
+        let Some(w) = pool.get(&m.worker_id) else { continue };
+        let state = w.state();
+        if crate::workers::ACTIVE.contains(&state.as_str()) || state == "starting" {
+            continue;
+        }
+        if w.send(note, None, vec![]).await.is_ok() {
+            woken.push(name.clone());
+        }
+    }
+    woken
 }
 
 #[cfg(test)]

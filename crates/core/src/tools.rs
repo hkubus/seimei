@@ -1205,47 +1205,18 @@ impl Tools {
                 if body.trim().is_empty() {
                     return text("post needs text.", true);
                 }
-                let roster: Vec<String> = s.members.iter().map(|m| m.name.clone()).collect();
-                let mut mentions = crate::swarm::parse_mentions(&body, &roster);
-                if let Some(extra) = a["mentions"].as_array() {
-                    for m in extra.iter().map(as_text) {
-                        let m = m.trim().trim_start_matches('@').to_string();
-                        if !m.is_empty() && !mentions.contains(&m) {
-                            mentions.push(m);
-                        }
-                    }
-                }
+                let mentions = crate::swarm::collect_mentions(&s, &body, a["mentions"].as_array().map(Vec::as_slice));
                 let (swarm, _) = match swarms.post(&s.id, "coordinator", &body, mentions.clone()) {
                     Ok(got) => got,
                     Err(e) => return text(&e, true),
                 };
                 // The coordinator's post wakes the mentioned idle members, or all of them on @all.
-                let mut names: Vec<String> = vec![];
-                for m in &mentions {
-                    if m == "all" {
-                        names.extend(swarm.members.iter().map(|m| m.name.clone()));
-                    } else if m != "coordinator" {
-                        names.push(m.clone());
-                    }
-                }
-                names.sort();
-                names.dedup();
-                let mut woken: Vec<String> = vec![];
-                for name in &names {
-                    let Some(m) = swarm.members.iter().find(|m| &m.name == name) else { continue };
-                    let Some(w) = self.pool.get(&m.worker_id) else { continue };
-                    let state = w.state();
-                    if crate::workers::ACTIVE.contains(&state.as_str()) || state == "starting" {
-                        continue;
-                    }
-                    let note = format!(
-                        "[swarm \"{}\"] the coordinator posted: {}\nRead the board with swarm_read and answer if it is for you.",
-                        swarm.title, body
-                    );
-                    if w.send(&note, None, vec![]).await.is_ok() {
-                        woken.push(name.clone());
-                    }
-                }
+                let names = crate::swarm::wake_targets(&swarm, &mentions, None);
+                let note = format!(
+                    "[swarm \"{}\"] the coordinator posted: {}\nRead the board with swarm_read and answer if it is for you.",
+                    swarm.title, body
+                );
+                let woken = crate::swarm::wake_idle(&swarm, &self.pool, &names, &note).await;
                 let mut said = format!("Posted to swarm \"{}\".", swarm.title);
                 if !woken.is_empty() {
                     said += &format!(" Woke {}.", woken.join(", "));

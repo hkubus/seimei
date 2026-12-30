@@ -822,10 +822,13 @@ impl Dispatcher {
         recent_cids
     }
 
-    pub fn new(
+    #[allow(clippy::too_many_arguments)]
+    fn build(
         cfg: Config,
         events: Arc<EventLog>,
         state: &Path,
+        global_state: &Path,
+        scope: Option<Arc<ThreadScope>>,
         usage: Arc<Usage>,
         approvals: Arc<Approvals>,
         audit: Arc<Audit>,
@@ -843,8 +846,8 @@ impl Dispatcher {
             audit,
             tools,
             state: state.into(),
-            global_state: state.into(),
-            scope: None,
+            global_state: global_state.into(),
+            scope,
             live_mode: Arc::new(std::sync::Mutex::new(mode)),
             connected: AtomicBool::new(false),
             busy: AtomicBool::new(false),
@@ -862,6 +865,18 @@ impl Dispatcher {
         })
     }
 
+    pub fn new(
+        cfg: Config,
+        events: Arc<EventLog>,
+        state: &Path,
+        usage: Arc<Usage>,
+        approvals: Arc<Approvals>,
+        audit: Arc<Audit>,
+        tools: Arc<Tools>,
+    ) -> Arc<Dispatcher> {
+        Self::build(cfg, events, state, state, None, usage, approvals, audit, tools)
+    }
+
     /// Creates a project thread backed by the full dispatcher engine (on-demand with warm idle disconnect).
     #[allow(clippy::too_many_arguments)]
     pub fn new_thread(
@@ -875,35 +890,7 @@ impl Dispatcher {
         audit: Arc<Audit>,
         tools: Arc<Tools>,
     ) -> Arc<Dispatcher> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let effort = cfg.effort.clone();
-        let mode = cfg.mode.clone();
-        let recent_cids = Self::hydrate_recent_cids(&events);
-        Arc::new(Dispatcher {
-            cfg: std::sync::Mutex::new(cfg),
-            events,
-            usage,
-            approvals,
-            audit,
-            tools,
-            state: thread_state.into(),
-            global_state: global_state.into(),
-            scope: Some(scope),
-            live_mode: Arc::new(std::sync::Mutex::new(mode)),
-            connected: AtomicBool::new(false),
-            busy: AtomicBool::new(false),
-            runtime_model: std::sync::Mutex::new(None),
-            runtime_effort: std::sync::Mutex::new(effort),
-            quick_busy: Arc::new(AtomicUsize::new(0)),
-            queued_count: Arc::new(AtomicUsize::new(0)),
-            progress: std::sync::Mutex::new(None),
-            takes_audio: AtomicBool::new(false),
-            tx,
-            rx: std::sync::Mutex::new(Some(rx)),
-            drift: OnceLock::new(),
-            recall: OnceLock::new(),
-            recent_cids: std::sync::Mutex::new(recent_cids),
-        })
+        Self::build(cfg, events, thread_state, global_state, Some(scope), usage, approvals, audit, tools)
     }
 
     pub fn config(&self) -> Config {

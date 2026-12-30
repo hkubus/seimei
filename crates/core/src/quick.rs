@@ -670,25 +670,8 @@ impl QuickLane {
             }
         }
         client.close().await;
-        if let Some(why) = failed {
-            return Err(why);
-        }
-        if let Some((kind, summary)) = handoff
-            && replies.is_empty()
-        {
-            return Ok(QuickOutcome::Handoff(kind, summary));
-        }
-        if replies.is_empty() {
-            let fallback = empty_turn_fallback(tools, tool_errors);
-            last_answer = fallback.to_string();
-            self.emit_reply(user_id, fallback, re_text, &mut replies);
-        }
-        self.emit_turn_done(user_id, started, tools, thoughts, &replies);
-        Ok(if last_answer.is_empty() && actions.is_empty() {
-            QuickOutcome::Empty
-        } else {
-            QuickOutcome::Answered { text: last_answer, actions }
-        })
+        let done = (user_id, re_text, started, failed, handoff, last_answer, actions, replies);
+        self.finish_turn(done, (tools, tool_errors, thoughts))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -901,6 +884,18 @@ impl QuickLane {
             }
         }
         client.close().await;
+        let done = (user_id, re_text, started, failed, handoff, last_answer, actions, replies);
+        self.finish_turn(done, (tools, tool_errors, thoughts))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finish_turn(
+        &self,
+        done: (i64, &str, f64, Option<String>, Option<(HandoffKind, String)>, String, Vec<String>, Vec<i64>),
+        counts: (usize, usize, usize),
+    ) -> Result<QuickOutcome, String> {
+        let (user_id, re_text, started, failed, handoff, mut last_answer, actions, mut replies) = done;
+        let (tools, tool_errors, thoughts) = counts;
         if let Some(why) = failed {
             return Err(why);
         }

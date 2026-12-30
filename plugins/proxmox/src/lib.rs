@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use seimei_core::paths::expand;
-use seimei_core::plugins::{Builtin, Factory, Fut, Session, int};
+use seimei_core::plugins::{Builtin, Factory, Fut, Session, confirm_card, int, plural, watch_due};
 use seimei_core::tools::text;
 use seimei_core::util::{as_text, flag, now, read_json, save_json, truthy};
 use seimei_core::watches::Watches;
@@ -145,10 +145,6 @@ fn guest_line(r: &Value) -> String {
     parts.join(", ")
 }
 
-fn plural(n: i64, unit: &str) -> String {
-    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
-}
-
 /// A guest id from a tool's arguments.
 fn vmid(a: &Value) -> Result<i64, String> {
     let id = int(&a["vmid"]).map_err(|_| "vmid is the guest's id, like 105".to_string())?;
@@ -247,19 +243,7 @@ impl Builtin for Pve {
 
     /// At most every LOOK_EVERY, and only while a rule wants it. The watch loop waits for this, so it gets 10 seconds.
     fn watch<'a>(&'a self, watches: &'a Watches, state: &'a Path) -> Fut<'a, ()> {
-        Box::pin(async move {
-            if !watches.rules().iter().any(|r| TRIGGERS.iter().any(|(t, _)| r["trigger"] == *t)) {
-                return;
-            }
-            {
-                let mut looked = self.looked.lock().unwrap();
-                if now() - *looked < LOOK_EVERY {
-                    return;
-                }
-                *looked = now();
-            }
-            let _ = tokio::time::timeout(Duration::from_secs(10), self.look(watches, state)).await;
-        })
+        watch_due(watches, &TRIGGERS, &self.looked, LOOK_EVERY, || self.look(watches, state))
     }
 }
 
@@ -437,12 +421,7 @@ impl Pve {
 
     /// Asks the user; Ok only when they approve.
     async fn ask(session: &dyn Session, target: String, detail: String) -> Result<(), String> {
-        let card = json!({"action": "plugin", "target": target, "detail": detail});
-        let outcome = session.card(card).await.map_err(|e| format!("Proxmox was not called: {e}"))?;
-        if outcome != "approved" {
-            return Err(format!("Proxmox was not called: the card was {outcome}."));
-        }
-        Ok(())
+        confirm_card(session, "Proxmox was not called", target, detail).await
     }
 
     /// The guest as Proxmox lists it now, if it may get `done` to it. Only power is refused on seimei's own guests: a snapshot of one is what to take before a risky change to it.

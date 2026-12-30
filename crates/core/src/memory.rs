@@ -2,7 +2,7 @@
 //! The database is a rebuildable derived cache; markdown files and `events.jsonl` remain the sole canonical state.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -179,14 +179,18 @@ fn init_schema(api: &SqliteApi, db: *mut std::ffi::c_void) -> Result<(), (i32, S
     )
 }
 
-fn get_meta(api: &SqliteApi, db: *mut std::ffi::c_void, key: &str) -> Result<Option<String>, (i32, String)> {
-    let sql = c"SELECT value FROM meta WHERE key = ?1";
+fn prepare(api: &SqliteApi, db: *mut std::ffi::c_void, sql: &CStr) -> Result<SqliteGuard, (i32, String)> {
     let mut raw_stmt: *mut std::ffi::c_void = std::ptr::null_mut();
     let rc = unsafe { (api.prepare_v2)(db, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
     let stmt = SqliteGuard { ptr: raw_stmt, free: api.finalize };
     if rc != SQLITE_OK || stmt.ptr.is_null() {
         return Err((rc, api.last_error(db)));
     }
+    Ok(stmt)
+}
+
+fn get_meta(api: &SqliteApi, db: *mut std::ffi::c_void, key: &str) -> Result<Option<String>, (i32, String)> {
+    let stmt = prepare(api, db, c"SELECT value FROM meta WHERE key = ?1")?;
     if api.bind_str(stmt.ptr, 1, key) != SQLITE_OK {
         return Err((-1, api.last_error(db)));
     }
@@ -201,13 +205,7 @@ fn get_meta(api: &SqliteApi, db: *mut std::ffi::c_void, key: &str) -> Result<Opt
 }
 
 fn set_meta(api: &SqliteApi, db: *mut std::ffi::c_void, key: &str, value: &str) -> Result<(), (i32, String)> {
-    let sql = c"INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)";
-    let mut raw_stmt: *mut std::ffi::c_void = std::ptr::null_mut();
-    let rc = unsafe { (api.prepare_v2)(db, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
-    let stmt = SqliteGuard { ptr: raw_stmt, free: api.finalize };
-    if rc != SQLITE_OK || stmt.ptr.is_null() {
-        return Err((rc, api.last_error(db)));
-    }
+    let stmt = prepare(api, db, c"INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?;
     if api.bind_str(stmt.ptr, 1, key) != SQLITE_OK || api.bind_str(stmt.ptr, 2, value) != SQLITE_OK {
         return Err((-1, api.last_error(db)));
     }
@@ -216,13 +214,7 @@ fn set_meta(api: &SqliteApi, db: *mut std::ffi::c_void, key: &str, value: &str) 
 }
 
 fn load_file_states(api: &SqliteApi, db: *mut std::ffi::c_void) -> Result<FileStates, (i32, String)> {
-    let sql = c"SELECT path, mtime_ns, size, source FROM file_state";
-    let mut raw_stmt: *mut std::ffi::c_void = std::ptr::null_mut();
-    let rc = unsafe { (api.prepare_v2)(db, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
-    let stmt = SqliteGuard { ptr: raw_stmt, free: api.finalize };
-    if rc != SQLITE_OK || stmt.ptr.is_null() {
-        return Err((rc, api.last_error(db)));
-    }
+    let stmt = prepare(api, db, c"SELECT path, mtime_ns, size, source FROM file_state")?;
     let mut out = HashMap::new();
     loop {
         let step_rc = unsafe { (api.step)(stmt.ptr) };
@@ -389,13 +381,7 @@ fn insert_chunk(
 }
 
 fn delete_by_path(api: &SqliteApi, db: *mut std::ffi::c_void, path: &str) -> Result<(), (i32, String)> {
-    let sql = c"DELETE FROM chunks_fts WHERE path = ?1";
-    let mut raw_stmt: *mut std::ffi::c_void = std::ptr::null_mut();
-    let rc = unsafe { (api.prepare_v2)(db, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
-    let stmt = SqliteGuard { ptr: raw_stmt, free: api.finalize };
-    if rc != SQLITE_OK || stmt.ptr.is_null() {
-        return Err((rc, api.last_error(db)));
-    }
+    let stmt = prepare(api, db, c"DELETE FROM chunks_fts WHERE path = ?1")?;
     if api.bind_str(stmt.ptr, 1, path) != SQLITE_OK {
         return Err((-1, api.last_error(db)));
     }
@@ -405,13 +391,7 @@ fn delete_by_path(api: &SqliteApi, db: *mut std::ffi::c_void, path: &str) -> Res
 
 fn delete_task_file(api: &SqliteApi, db: *mut std::ffi::c_void, heading_tag: &str) -> Result<(), (i32, String)> {
     // Task rows store their `#id` in `path`, so `heading` carries the originating filename prefix.
-    let sql = c"DELETE FROM chunks_fts WHERE source = 'tasks' AND heading LIKE ?1";
-    let mut raw_stmt: *mut std::ffi::c_void = std::ptr::null_mut();
-    let rc = unsafe { (api.prepare_v2)(db, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
-    let stmt = SqliteGuard { ptr: raw_stmt, free: api.finalize };
-    if rc != SQLITE_OK || stmt.ptr.is_null() {
-        return Err((rc, api.last_error(db)));
-    }
+    let stmt = prepare(api, db, c"DELETE FROM chunks_fts WHERE source = 'tasks' AND heading LIKE ?1")?;
     let pattern = format!("{heading_tag}:%");
     if api.bind_str(stmt.ptr, 1, &pattern) != SQLITE_OK {
         return Err((-1, api.last_error(db)));
@@ -428,13 +408,8 @@ fn upsert_file_state(
     size: i64,
     source: &str,
 ) -> Result<(), (i32, String)> {
-    let sql = c"INSERT OR REPLACE INTO file_state (path, mtime_ns, size, source) VALUES (?1, ?2, ?3, ?4)";
-    let mut raw_stmt: *mut std::ffi::c_void = std::ptr::null_mut();
-    let rc = unsafe { (api.prepare_v2)(db, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
-    let stmt = SqliteGuard { ptr: raw_stmt, free: api.finalize };
-    if rc != SQLITE_OK || stmt.ptr.is_null() {
-        return Err((rc, api.last_error(db)));
-    }
+    let stmt =
+        prepare(api, db, c"INSERT OR REPLACE INTO file_state (path, mtime_ns, size, source) VALUES (?1, ?2, ?3, ?4)")?;
     if api.bind_str(stmt.ptr, 1, path) != SQLITE_OK
         || unsafe { (api.bind_int64)(stmt.ptr, 2, mtime_ns) } != SQLITE_OK
         || unsafe { (api.bind_int64)(stmt.ptr, 3, size) } != SQLITE_OK
@@ -447,13 +422,7 @@ fn upsert_file_state(
 }
 
 fn delete_file_state(api: &SqliteApi, db: *mut std::ffi::c_void, path: &str) -> Result<(), (i32, String)> {
-    let sql = c"DELETE FROM file_state WHERE path = ?1";
-    let mut raw_stmt: *mut std::ffi::c_void = std::ptr::null_mut();
-    let rc = unsafe { (api.prepare_v2)(db, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
-    let stmt = SqliteGuard { ptr: raw_stmt, free: api.finalize };
-    if rc != SQLITE_OK || stmt.ptr.is_null() {
-        return Err((rc, api.last_error(db)));
-    }
+    let stmt = prepare(api, db, c"DELETE FROM file_state WHERE path = ?1")?;
     if api.bind_str(stmt.ptr, 1, path) != SQLITE_OK {
         return Err((-1, api.last_error(db)));
     }
@@ -635,14 +604,11 @@ fn sync_inner(
 
     api.exec_sql(conn.ptr, "BEGIN IMMEDIATE")?;
     let res = (|| -> Result<(), (i32, String)> {
-        let insert_sql =
-            c"INSERT INTO chunks_fts (source, path, heading, body, line, date) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
-        let mut raw_stmt: *mut std::ffi::c_void = std::ptr::null_mut();
-        let rc = unsafe { (api.prepare_v2)(conn.ptr, insert_sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
-        let insert_stmt = SqliteGuard { ptr: raw_stmt, free: api.finalize };
-        if rc != SQLITE_OK || insert_stmt.ptr.is_null() {
-            return Err((rc, api.last_error(conn.ptr)));
-        }
+        let insert_stmt = prepare(
+            api,
+            conn.ptr,
+            c"INSERT INTO chunks_fts (source, path, heading, body, line, date) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
 
         for (source, fpath) in sources {
             let key = fpath.to_string_lossy().into_owned();
@@ -829,12 +795,7 @@ fn run_query(
          ORDER BY score LIMIT ?{limit_param}"
     );
     let csql = CString::new(sql).map_err(|_| (-1, "sql contains NUL".into()))?;
-    let mut raw_stmt: *mut std::ffi::c_void = std::ptr::null_mut();
-    let rc = unsafe { (api.prepare_v2)(conn.ptr, csql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
-    let stmt = SqliteGuard { ptr: raw_stmt, free: api.finalize };
-    if rc != SQLITE_OK || stmt.ptr.is_null() {
-        return Err((rc, api.last_error(conn.ptr)));
-    }
+    let stmt = prepare(api, conn.ptr, &csql)?;
     if api.bind_str(stmt.ptr, 1, match_expr) != SQLITE_OK {
         return Err((-1, api.last_error(conn.ptr)));
     }

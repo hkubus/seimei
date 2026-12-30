@@ -37,43 +37,14 @@ pub async fn post(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes
     if said.is_empty() {
         return Err(text(StatusCode::BAD_REQUEST, "a post needs text"));
     }
-    let roster: Vec<String> = s.members.iter().map(|m| m.name.clone()).collect();
-    let mut mentions = seimei_core::swarm::parse_mentions(&said, &roster);
-    if let Some(extra) = b["mentions"].as_array() {
-        for m in extra.iter().map(as_text) {
-            let m = m.trim().trim_start_matches('@').to_string();
-            if !m.is_empty() && !mentions.contains(&m) {
-                mentions.push(m);
-            }
-        }
-    }
+    let mentions = seimei_core::swarm::collect_mentions(&s, &said, b["mentions"].as_array().map(Vec::as_slice));
     let (swarm, _) = app.swarms.post(&s.id, "coordinator", &said, mentions.clone()).map_err(conflict)?;
-    let mut names: Vec<String> = vec![];
-    for m in &mentions {
-        if m == "all" {
-            names.extend(swarm.members.iter().map(|m| m.name.clone()));
-        } else if m != "coordinator" {
-            names.push(m.clone());
-        }
-    }
-    names.sort();
-    names.dedup();
-    let mut woken: Vec<String> = vec![];
-    for name in &names {
-        let Some(m) = swarm.members.iter().find(|m| &m.name == name) else { continue };
-        let Some(w) = app.pool.get(&m.worker_id) else { continue };
-        let state = w.state();
-        if seimei_core::workers::ACTIVE.contains(&state.as_str()) || state == "starting" {
-            continue;
-        }
-        let note = format!(
-            "[swarm \"{}\"] the coordinator posted: {}\nRead the board with swarm_read and answer if it is for you.",
-            swarm.title, said
-        );
-        if w.send(&note, None, vec![]).await.is_ok() {
-            woken.push(name.clone());
-        }
-    }
+    let names = seimei_core::swarm::wake_targets(&swarm, &mentions, None);
+    let note = format!(
+        "[swarm \"{}\"] the coordinator posted: {}\nRead the board with swarm_read and answer if it is for you.",
+        swarm.title, said
+    );
+    let woken = seimei_core::swarm::wake_idle(&swarm, &app.pool, &names, &note).await;
     Ok(ok(json!({"ok": true, "swarm": seimei_core::swarm::row(&swarm, &app.pool), "woken": woken})))
 }
 

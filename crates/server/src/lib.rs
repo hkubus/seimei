@@ -2394,6 +2394,17 @@ async fn workers_all(State(app): Shared) -> Response {
 /// Events a worker's page loads at most at once.
 const PAGE: usize = 400;
 
+fn page_log(log: &EventLog, before: Option<i64>, after: Option<i64>, limit: usize) -> (Vec<Event>, bool) {
+    match (before, after) {
+        (Some(b), _) => (log.before(Some(b), limit), false),
+        (None, Some(a)) if a > 0 => {
+            let (events, reset, _) = log.after_bounded(a, limit);
+            (events, reset)
+        }
+        _ => (log.before(None, limit), true),
+    }
+}
+
 /// Loads up to `limit` events from an EventLog, before `before` or incrementally after `after` when still in range.
 pub(crate) async fn event_log_page(
     log: Arc<EventLog>,
@@ -2401,30 +2412,12 @@ pub(crate) async fn event_log_page(
     after: Option<i64>,
     limit: usize,
 ) -> (Vec<Event>, bool) {
-    tokio::task::spawn_blocking(move || match (before, after) {
-        (Some(b), _) => (log.before(Some(b), limit), false),
-        (None, Some(a)) if a > 0 => {
-            let (events, reset, _) = log.after_bounded(a, limit);
-            (events, reset)
-        }
-        _ => (log.before(None, limit), true),
-    })
-    .await
-    .unwrap_or_else(|_| (vec![], true))
+    tokio::task::spawn_blocking(move || page_log(&log, before, after, limit)).await.unwrap_or_else(|_| (vec![], true))
 }
 
 /// Loads up to `PAGE` events from a worker log, before `before` or incrementally after `after` when still in range.
 pub(crate) async fn log_page(w: Arc<workers::Worker>, before: Option<i64>, after: Option<i64>) -> (Vec<Event>, bool) {
-    tokio::task::spawn_blocking(move || match (before, after) {
-        (Some(b), _) => (w.log.before(Some(b), PAGE), false),
-        (None, Some(a)) if a > 0 => {
-            let (events, reset, _) = w.log.after_bounded(a, PAGE);
-            (events, reset)
-        }
-        _ => (w.log.before(None, PAGE), true),
-    })
-    .await
-    .unwrap_or_else(|_| (vec![], true))
+    tokio::task::spawn_blocking(move || page_log(&w.log, before, after, PAGE)).await.unwrap_or_else(|_| (vec![], true))
 }
 
 /// A shikigami's row and its log: the last PAGE events, those after ?after= (a page's cached copy), or those before ?before= (older scrollback).

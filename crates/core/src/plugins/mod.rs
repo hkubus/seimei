@@ -21,6 +21,75 @@ use crate::events::EventLog;
 use crate::util::{config_file, token_urlsafe};
 use crate::watches::Watches;
 
+/// Formats a reqwest error with its causal chain, never including the URL.
+pub fn request_error(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut out = e.to_string();
+    let mut cause = std::error::Error::source(&e);
+    while let Some(c) = cause {
+        let said = c.to_string();
+        if !out.contains(&said) {
+            out += &format!(": {said}");
+        }
+        cause = c.source();
+    }
+    out
+}
+
+/// Reads a `ca_file` PEM bundle and parses its certificates for reqwest; returns `(expanded_path, pem_bytes, certs)`.
+pub fn load_ca_certs(ca_file: &str) -> Result<(String, Vec<u8>, Vec<reqwest::Certificate>), String> {
+    let ca = crate::paths::expand(ca_file);
+    let pem = std::fs::read(&ca).map_err(|e| format!("ca_file {ca}: {e}"))?;
+    let certs =
+        reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| format!("ca_file {ca}: {}", request_error(e)))?;
+    if certs.is_empty() {
+        return Err(format!("ca_file {ca}: no PEM certificate in it"));
+    }
+    Ok((ca, pem, certs))
+}
+
+/// Runs a plugin's watch `look` at most every `every` seconds, only while a rule matches `triggers`, with a 10 s cap.
+pub fn watch_due<'a, F>(
+    watches: &Watches,
+    triggers: &[(&str, &str)],
+    looked: &Mutex<f64>,
+    every: f64,
+    look: impl FnOnce() -> F,
+) -> Fut<'a, ()>
+where
+    F: std::future::Future<Output = ()> + Send + 'a,
+{
+    if !watches.rules().iter().any(|r| triggers.iter().any(|(t, _)| r["trigger"] == *t)) {
+        return Box::pin(async {});
+    }
+    {
+        let mut last = looked.lock().unwrap();
+        if crate::util::now() - *last < every {
+            return Box::pin(async {});
+        }
+        *last = crate::util::now();
+    }
+    let fut = look();
+    Box::pin(async move {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), fut).await;
+    })
+}
+
+/// Raises a plugin approval card and returns Ok only when approved; `prefix` names the refusal prefix (e.g. `"Proxmox was not called"`).
+pub async fn confirm_card(session: &dyn Session, prefix: &str, target: String, detail: String) -> Result<(), String> {
+    let card = json!({"action": "plugin", "target": target, "detail": detail});
+    let outcome = session.card(card).await.map_err(|e| format!("{prefix}: {e}"))?;
+    if outcome != "approved" {
+        return Err(format!("{prefix}: the card was {outcome}."));
+    }
+    Ok(())
+}
+
+/// Simple English pluralization (`1 guest`, `2 guests`).
+pub fn plural<N: Copy + PartialEq + From<u8> + std::fmt::Display>(n: N, unit: &str) -> String {
+    format!("{n} {unit}{}", if n == N::from(1) { "" } else { "s" })
+}
+
 /// Context passed to a built-in plugin's inbound HTTP hook.
 pub struct HookContext<'a> {
     pub audit: &'a Audit,
@@ -1393,8 +1462,51 @@ pub async fn serve_stdio(name: &str, builtins: &[Factory]) -> Result<(), String>
     let remote =
         Arc::new(Remote { plugin: name.into(), socket, token: var("SEIMEI_TOKEN"), state: var("SEIMEI_STATE").into() });
     let spec = Arc::new(spec);
+    stdio_loop(move |msg| {
+        let (spec, remote, local) = (spec.clone(), remote.clone(), local.clone());
+        async move {
+            crate::tools::serve(&spec, msg, |tool, args| async move {
+                match &local {
+                    Some(b) => b.call(&tool, &args, remote.as_ref()).await,
+                    None => remote.forward(&tool, &args).await,
+                }
+            })
+            .await
+        }
+    })
+    .await
+}
+
+/// `seimei plugin seimei`: the dispatcher's own tools, each JSON-RPC message answered by seimei through its socket.
+/// Its tool list changes with config (agents, plugins), so seimei answers initialize and tools/list too.
+async fn forward_stdio(remote: Remote) -> Result<(), String> {
+    let remote = Arc::new(remote);
+    stdio_loop(move |msg| {
+        let remote = remote.clone();
+        async move {
+            let id = msg.get("id").cloned()?;
+            let req = json!({"token": remote.token, "op": "mcp", "plugin": remote.plugin, "message": msg});
+            let reply = remote.request(req).await.unwrap_or_default();
+            Some(match reply.get("result") {
+                Some(Value::Null) | None => {
+                    let why = reply["error"].as_str().unwrap_or(LOST);
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": why}})
+                }
+                Some(r) => r.clone(),
+            })
+        }
+    })
+    .await
+}
+
+/// Reads JSON-RPC lines from stdin, dispatches each on its own task (supporting `notifications/cancelled`), and writes replies to stdout.
+async fn stdio_loop<F, FutOut>(handle: F) -> Result<(), String>
+where
+    F: Fn(Value) -> FutOut + Send + Sync + 'static,
+    FutOut: std::future::Future<Output = Option<Value>> + Send + 'static,
+{
+    let handle = Arc::new(handle);
     let out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
-    // The calls running, by request id, so the harness can cancel one.
     let running: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> = Arc::default();
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -1407,19 +1519,11 @@ pub async fn serve_stdio(name: &str, builtins: &[Factory]) -> Result<(), String>
             continue;
         }
         let key = msg.get("id").map(|i| i.to_string());
-        let (spec, remote, out, done, id) = (spec.clone(), remote.clone(), out.clone(), running.clone(), key.clone());
-        let local = local.clone();
+        let (handle, out, done, id) = (handle.clone(), out.clone(), running.clone(), key.clone());
         let mut calls = running.lock().unwrap();
         // Each call on its own: a card that waits for the user does not hold up the other tools.
         let task = tokio::spawn(async move {
-            let reply = crate::tools::serve(&spec, msg, |tool, args| async move {
-                match &local {
-                    Some(b) => b.call(&tool, &args, remote.as_ref()).await,
-                    None => remote.forward(&tool, &args).await,
-                }
-            })
-            .await;
-            if let Some(r) = reply {
+            if let Some(r) = handle(msg).await {
                 let mut out = out.lock().await;
                 let _ = out.write_all(format!("{r}\n").as_bytes()).await;
                 let _ = out.flush().await;
@@ -1431,47 +1535,6 @@ pub async fn serve_stdio(name: &str, builtins: &[Factory]) -> Result<(), String>
         if let Some(key) = key {
             calls.insert(key, task.abort_handle());
         }
-    }
-    Ok(())
-}
-
-/// `seimei plugin seimei`: the dispatcher's own tools, each JSON-RPC message answered by seimei through its socket.
-/// Its tool list changes with config (agents, plugins), so seimei answers initialize and tools/list too.
-async fn forward_stdio(remote: Remote) -> Result<(), String> {
-    let remote = Arc::new(remote);
-    let out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
-    let running: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> = Arc::default();
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-        if msg["method"] == "notifications/cancelled" {
-            // Dropping the call closes its connection, and seimei drops the call, cards and all.
-            if let Some(h) = running.lock().unwrap().remove(&msg["params"]["requestId"].to_string()) {
-                h.abort();
-            }
-            continue;
-        }
-        // Other notifications need no answer.
-        let Some(id) = msg.get("id").cloned() else { continue };
-        let (remote, out, done, key) = (remote.clone(), out.clone(), running.clone(), id.to_string());
-        let mut calls = running.lock().unwrap();
-        let task = tokio::spawn(async move {
-            let req = json!({"token": remote.token, "op": "mcp", "plugin": remote.plugin, "message": msg});
-            let reply = remote.request(req).await.unwrap_or_default();
-            let r = match reply.get("result") {
-                Some(Value::Null) | None => {
-                    let why = reply["error"].as_str().unwrap_or(LOST);
-                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": why}})
-                }
-                Some(r) => r.clone(),
-            };
-            let mut out = out.lock().await;
-            let _ = out.write_all(format!("{r}\n").as_bytes()).await;
-            let _ = out.flush().await;
-            drop(out);
-            done.lock().unwrap().remove(&id.to_string());
-        });
-        calls.insert(key, task.abort_handle());
     }
     Ok(())
 }

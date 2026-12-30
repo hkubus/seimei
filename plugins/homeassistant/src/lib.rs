@@ -11,7 +11,7 @@ use reqwest::{Method, Url};
 use serde_json::{Map, Value, json};
 
 use seimei_core::paths::expand;
-use seimei_core::plugins::{Builtin, Factory, Fut, Session, int};
+use seimei_core::plugins::{Builtin, Factory, Fut, Session, int, load_ca_certs, request_error as failure};
 use seimei_core::tools::text;
 use seimei_core::util::{as_text, truthy};
 use seimei_core::watches::Watches;
@@ -358,21 +358,6 @@ fn detail(body: &str) -> String {
     if said.is_empty() { String::new() } else { format!(": {}", said.chars().take(300).collect::<String>()) }
 }
 
-/// A request's error with what caused it, like a certificate that does not match the address, and never the url.
-fn failure(e: reqwest::Error) -> String {
-    let e = e.without_url();
-    let mut out = e.to_string();
-    let mut cause = std::error::Error::source(&e);
-    while let Some(c) = cause {
-        let said = c.to_string();
-        if !out.contains(&said) {
-            out += &format!(": {said}");
-        }
-        cause = c.source();
-    }
-    out
-}
-
 /// Home Assistant's states as one read found them.
 #[derive(Default)]
 struct House {
@@ -487,13 +472,7 @@ impl Home {
         let mut http = reqwest::Client::builder().timeout(Duration::from_secs(30));
         // Its own certificates, beside the system's: SSL_CERT_FILE would replace the system's for all of seimei.
         if !s("ca_file").is_empty() {
-            let ca = expand(&s("ca_file"));
-            let pem = std::fs::read(&ca).map_err(|e| format!("ca_file {ca}: {e}"))?;
-            let certs =
-                reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| format!("ca_file {ca}: {}", failure(e)))?;
-            if certs.is_empty() {
-                return Err(format!("ca_file {ca}: no PEM certificate in it"));
-            }
+            let (_, _, certs) = load_ca_certs(&s("ca_file"))?;
             http = http.tls_certs_merge(certs);
         }
         let http = http.build().map_err(failure)?;

@@ -542,12 +542,10 @@ pub fn fold_turns_since(turns: &[CacheTurn], start: f64, explicit_ttl: bool, out
 }
 
 /// Fold chronological turns at or after `start` into `out`, seeded with an optional preceding turn.
-pub(crate) fn fold_turns_with_prev(
-    seed: Option<&CacheTurn>,
-    turns: &[CacheTurn],
-    start: f64,
-    explicit_ttl: bool,
-    out: &mut CacheAgg,
+fn walk_turns<'a>(
+    seed: Option<&'a CacheTurn>,
+    turns: &'a [CacheTurn],
+    mut visit: impl FnMut(Option<&'a CacheTurn>, &'a CacheTurn, Option<&'a CacheTurn>, &VecDeque<(u64, u64)>, Option<u64>),
 ) {
     let mut prev: Option<&CacheTurn> = None;
     let mut prior_turns: VecDeque<(u64, u64)> = VecDeque::new();
@@ -562,12 +560,24 @@ pub(crate) fn fold_turns_with_prev(
         if seed.is_none() && prev.is_none() && cur.cache_read > 0 && cur.cache_read <= 10_240 {
             turn0_cold_cr = Some(cur.cache_read);
         }
-        if cur.t >= start {
-            record_turn(prev, cur, next, &prior_turns, turn0_cold_cr, explicit_ttl, out);
-        }
+        visit(prev, cur, next, &prior_turns, turn0_cold_cr);
         track_prior_turn(&mut prior_turns, prev, cur);
         prev = Some(cur);
     }
+}
+
+pub(crate) fn fold_turns_with_prev(
+    seed: Option<&CacheTurn>,
+    turns: &[CacheTurn],
+    start: f64,
+    explicit_ttl: bool,
+    out: &mut CacheAgg,
+) {
+    walk_turns(seed, turns, |prev, cur, next, prior_turns, turn0_cold_cr| {
+        if cur.t >= start {
+            record_turn(prev, cur, next, prior_turns, turn0_cold_cr, explicit_ttl, out);
+        }
+    });
 }
 
 /// Roll one session's chronological turns in `[start, end)` into hourly `CacheAgg` buckets, seeded with an optional preceding turn.
@@ -579,26 +589,12 @@ pub(crate) fn build_hourly_cache_with_prev(
     explicit_ttl: bool,
 ) -> Vec<(i64, CacheAgg)> {
     let mut by_hour: HashMap<i64, CacheAgg> = HashMap::new();
-    let mut prev: Option<&CacheTurn> = None;
-    let mut prior_turns: VecDeque<(u64, u64)> = VecDeque::new();
-    let mut turn0_cold_cr: Option<u64> = None;
-    let mut it = seed
-        .into_iter()
-        .chain(turns.iter())
-        .filter(|c| !(c.input == 0 && c.cache_read == 0 && c.cache_write == 0 && c.output == 0))
-        .peekable();
-    while let Some(cur) = it.next() {
-        let next = it.peek().copied();
-        if seed.is_none() && prev.is_none() && cur.cache_read > 0 && cur.cache_read <= 10_240 {
-            turn0_cold_cr = Some(cur.cache_read);
-        }
+    walk_turns(seed, turns, |prev, cur, next, prior_turns, turn0_cold_cr| {
         if cur.t >= start && cur.t < end {
             let hour = (cur.t as i64).div_euclid(BUCKET_SECS) * BUCKET_SECS;
-            record_turn(prev, cur, next, &prior_turns, turn0_cold_cr, explicit_ttl, by_hour.entry(hour).or_default());
+            record_turn(prev, cur, next, prior_turns, turn0_cold_cr, explicit_ttl, by_hour.entry(hour).or_default());
         }
-        track_prior_turn(&mut prior_turns, prev, cur);
-        prev = Some(cur);
-    }
+    });
     let mut out: Vec<(i64, CacheAgg)> = by_hour.into_iter().filter(|(_, v)| !v.is_empty()).collect();
     out.sort_by_key(|(h, _)| *h);
     out

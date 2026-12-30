@@ -355,12 +355,7 @@ impl Kuma {
         if target.chars().count() > TARGET || detail.chars().count() > DETAIL {
             return Err("Uptime Kuma was not changed: the card could not show all of it. Change fewer monitors at once, or give shorter values.".into());
         }
-        let card = json!({"action": "plugin", "target": target, "detail": detail});
-        let outcome = session.card(card).await.map_err(|e| format!("Uptime Kuma was not changed: {e}"))?;
-        if outcome != "approved" {
-            return Err(format!("Uptime Kuma was not changed: the card was {outcome}."));
-        }
-        Ok(())
+        seimei_core::plugins::confirm_card(session, "Uptime Kuma was not changed", target, detail).await
     }
 
     fn same_name(s: &Socket, name: &str) -> Result<(), String> {

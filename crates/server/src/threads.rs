@@ -29,6 +29,16 @@ fn opt_str(b: &Value, k: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+fn opt_clearable(v: &Value) -> Option<String> {
+    let s = as_text(v).trim().to_string();
+    (!v.is_null() && !s.is_empty()).then_some(s)
+}
+
+fn thread_err(e: String) -> Response {
+    let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+    text(code, &e)
+}
+
 fn opt_u32(v: &Value) -> Result<Option<u32>, Response> {
     match v {
         Value::Null => Ok(None),
@@ -181,10 +191,7 @@ pub async fn create(State(app): Shared, bytes: Bytes) -> ApiResult {
         spawned_by: None,
         pinned: flag(&b["pinned"]),
     };
-    let t = app.threads.create(req).map_err(|e| {
-        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
-        text(code, &e)
-    })?;
+    let t = app.threads.create(req).map_err(thread_err)?;
     let has_text = !as_text(&b["text"]).trim().is_empty();
     let has_images = b["images"].as_array().is_some_and(|a| !a.is_empty());
     let has_files = b["files"].as_array().is_some_and(|a| !a.is_empty());
@@ -245,23 +252,19 @@ pub async fn update(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Byt
         patch.model = Some(as_text(&b["model"]));
     }
     if let Some(v) = obj.get("effort") {
-        let e = as_text(v).trim().to_string();
-        patch.effort = Some((!v.is_null() && !e.is_empty()).then_some(e));
+        patch.effort = Some(opt_clearable(v));
     }
     if obj.contains_key("mode") {
         patch.mode = Some(as_text(&b["mode"]));
     }
     if let Some(v) = obj.get("instructions") {
-        let s = as_text(v).trim().to_string();
-        patch.instructions = Some((!v.is_null() && !s.is_empty()).then_some(s));
+        patch.instructions = Some(opt_clearable(v));
     }
     if let Some(v) = obj.get("goal") {
-        let s = as_text(v).trim().to_string();
-        patch.goal = Some((!v.is_null() && !s.is_empty()).then_some(s));
+        patch.goal = Some(opt_clearable(v));
     }
     if let Some(v) = obj.get("icon") {
-        let s = as_text(v).trim().to_string();
-        patch.icon = Some((!v.is_null() && !s.is_empty()).then_some(s));
+        patch.icon = Some(opt_clearable(v));
     }
     if let Some(v) = obj.get("worker_budget") {
         patch.worker_budget = Some(opt_u32(v)?);
@@ -272,10 +275,7 @@ pub async fn update(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Byt
     if let Some(v) = obj.get("archived") {
         patch.archived = Some(flag(v));
     }
-    let t = app.threads.update(&id, patch).await.map_err(|e| {
-        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
-        text(code, &e)
-    })?;
+    let t = app.threads.update(&id, patch).await.map_err(thread_err)?;
     Ok(ok(json!({"thread": app.threads.row(&t)})))
 }
 

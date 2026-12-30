@@ -14,7 +14,7 @@ use reqwest::Url;
 use serde_json::{Value, json};
 
 use seimei_core::paths::expand;
-use seimei_core::plugins::{Builtin, Factory, Fut, Session};
+use seimei_core::plugins::{Builtin, Factory, Fut, Session, load_ca_certs, request_error as failure, watch_due};
 use seimei_core::tools::text;
 use seimei_core::util::{as_text, now, read_json, save_json};
 use seimei_core::watches::Watches;
@@ -249,21 +249,6 @@ fn distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// A request's error with what caused it, like a certificate that does not match the address, and never the url.
-fn failure(e: reqwest::Error) -> String {
-    let e = e.without_url();
-    let mut out = e.to_string();
-    let mut cause = std::error::Error::source(&e);
-    while let Some(c) = cause {
-        let said = c.to_string();
-        if !out.contains(&said) {
-            out += &format!(": {said}");
-        }
-        cause = c.source();
-    }
-    out
-}
-
 /// What an error answer adds to its status: its text, short, or nothing for a web page.
 fn detail(body: &str) -> String {
     let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -332,19 +317,7 @@ impl Builtin for Kuma {
 
     /// At most every LOOK_EVERY, and only while a rule wants it. The watch loop waits for this, so it gets 10 seconds.
     fn watch<'a>(&'a self, watches: &'a Watches, state: &'a Path) -> Fut<'a, ()> {
-        Box::pin(async move {
-            if !watches.rules().iter().any(|r| r["trigger"] == TRIGGERS[0].0) {
-                return;
-            }
-            {
-                let mut looked = self.looked.lock().unwrap();
-                if now() - *looked < LOOK_EVERY {
-                    return;
-                }
-                *looked = now();
-            }
-            let _ = tokio::time::timeout(Duration::from_secs(10), self.look(watches, state)).await;
-        })
+        watch_due(watches, &TRIGGERS, &self.looked, LOOK_EVERY, || self.look(watches, state))
     }
 }
 
@@ -390,13 +363,7 @@ impl Kuma {
         let mut ca_file = None;
         // Its own certificates, beside the system's: SSL_CERT_FILE would replace the system's for all of seimei.
         if !s("ca_file").is_empty() {
-            let ca = expand(&s("ca_file"));
-            let pem = std::fs::read(&ca).map_err(|e| format!("ca_file {ca}: {e}"))?;
-            let certs =
-                reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| format!("ca_file {ca}: {}", failure(e)))?;
-            if certs.is_empty() {
-                return Err(format!("ca_file {ca}: no PEM certificate in it"));
-            }
+            let (ca, pem, certs) = load_ca_certs(&s("ca_file"))?;
             http = http.tls_certs_merge(certs);
             native_tls::Certificate::stack_from_pem(&pem).map_err(|e| format!("ca_file {ca}: {e}"))?;
             ca_file = Some(ca);

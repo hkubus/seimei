@@ -1416,16 +1416,7 @@ impl Worker {
         }
         let from =
             s.members.iter().find(|m| m.worker_id == self.id).map(|m| m.name.clone()).unwrap_or_else(|| self.name());
-        let roster: Vec<String> = s.members.iter().map(|m| m.name.clone()).collect();
-        let mut mentions = crate::swarm::parse_mentions(&body, &roster);
-        if let Some(extra) = a["mentions"].as_array() {
-            for m in extra.iter().map(as_text) {
-                let m = m.trim().trim_start_matches('@').to_string();
-                if !m.is_empty() && !mentions.contains(&m) {
-                    mentions.push(m);
-                }
-            }
-        }
+        let mentions = crate::swarm::collect_mentions(&s, &body, a["mentions"].as_array().map(Vec::as_slice));
         let (swarm, capped) = match swarms.post(&s.id, &from, &body, mentions.clone()) {
             Ok(got) => got,
             Err(e) => return text(&e, true),
@@ -1434,45 +1425,16 @@ impl Worker {
         // Past the hop budget no member-to-member mention wakes anyone: the board would loop forever.
         // The coordinator still hears @coordinator, and the cap itself was reported once above.
         let spent = swarm.hop_count >= swarm.max_hops;
-        let mut wake_names: Vec<String> = vec![];
-        let mut wake_coordinator = capped;
-        for m in &mentions {
-            match m.as_str() {
-                "all" => {
-                    if !spent {
-                        wake_names.extend(swarm.members.iter().map(|m| m.name.clone()));
-                    }
-                }
-                "coordinator" => wake_coordinator = true,
-                name => {
-                    if !spent {
-                        wake_names.push(name.to_string());
-                    }
-                }
-            }
-        }
-        wake_names.retain(|n| *n != from);
-        wake_names.sort();
-        wake_names.dedup();
-        let mut woken: Vec<String> = vec![];
-        for name in &wake_names {
-            let Some(m) = swarm.members.iter().find(|m| &m.name == name) else { continue };
-            let Some(w) = pool.get(&m.worker_id) else { continue };
-            let state = w.state();
-            if crate::workers::ACTIVE.contains(&state.as_str()) || state == "starting" {
-                continue;
-            }
-            let note = format!(
-                "[swarm \"{}\"] {} posted (#{}): {}\nRead the board with swarm_read and answer if the post is for you.",
-                swarm.title,
-                from,
-                swarm.board.last().map(|p| p.id).unwrap_or(0),
-                body
-            );
-            if w.send(&note, None, vec![]).await.is_ok() {
-                woken.push(name.clone());
-            }
-        }
+        let wake_coordinator = capped || mentions.iter().any(|m| m == "coordinator");
+        let wake_names = if spent { vec![] } else { crate::swarm::wake_targets(&swarm, &mentions, Some(&from)) };
+        let note = format!(
+            "[swarm \"{}\"] {} posted (#{}): {}\nRead the board with swarm_read and answer if the post is for you.",
+            swarm.title,
+            from,
+            swarm.board.last().map(|p| p.id).unwrap_or(0),
+            body
+        );
+        let woken = crate::swarm::wake_idle(&swarm, &pool, &wake_names, &note).await;
         if wake_coordinator {
             let post_id = swarm.board.last().map(|p| p.id).unwrap_or(0);
             let (why, key) = if capped {
@@ -1558,14 +1520,7 @@ impl Worker {
             }
             let res = target.send_locked(&body, Some(&shown), vec![], vec![], extra, &target_wt).await.map(|()| {
                 if asked {
-                    let owner = target.rec().owner_thread.clone();
-                    let _ = pool.events_for(owner.as_deref()).add(json!({
-                        "type": "worker",
-                        "event": "settled",
-                        "worker": target.id,
-                        "name": target.name(),
-                        "by": sender_name,
-                    }));
+                    pool.emit_settled(&target, &sender_name);
                 }
                 (target.name(), target.id.clone(), hop, cap)
             });
@@ -1729,14 +1684,7 @@ impl Worker {
             match target.send_with(&body, Some(&shown), vec![], extra).await {
                 Ok(()) => {
                     if asked {
-                        let owner = target.rec().owner_thread.clone();
-                        let _ = pool.events_for(owner.as_deref()).add(json!({
-                            "type": "worker",
-                            "event": "settled",
-                            "worker": target.id,
-                            "name": target.name(),
-                            "by": sender_name,
-                        }));
+                        pool.emit_settled(&target, &sender_name);
                     }
                     delivered.push((target.id.clone(), target.name()));
                 }
@@ -4161,6 +4109,27 @@ impl Pool {
         self.rotate_locked(prev, task, tid.as_deref(), max_running, confirmed, "seimei", &_wt_lock).await
     }
 
+    fn emit_settled(&self, w: &Worker, by: &str) {
+        let owner = w.rec().owner_thread.clone();
+        let _ = self.events_for(owner.as_deref()).add(json!({
+            "type": "worker",
+            "event": "settled",
+            "worker": w.id,
+            "name": w.name(),
+            "by": by,
+        }));
+    }
+
+    fn check_rotatable(prev: &Worker, st: &str) -> Result<(), String> {
+        if st == "running" || st == "starting" {
+            Err(format!("{} is still {st}; wait for its turn to end (or stop it) before rotating", prev.name()))
+        } else if st == "released" {
+            Err(format!("{} is your own session; hand it back before rotating", prev.name()))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Rotates `prev` on behalf of `sender` (`message_peer(..., rotate=true)`), reserving the hop under `prev.worktree_lock`.
     async fn rotate_from_peer(
         &self,
@@ -4168,18 +4137,9 @@ impl Pool {
         sender: &Worker,
         msg_text: &str,
     ) -> Result<(Arc<Worker>, u32, u32), PeerRotateErr> {
-        let check_state = |st: &str| {
-            if st == "running" || st == "starting" {
-                Err(format!("{} is still {st}; wait for its turn to end (or stop it) before rotating", prev.name()))
-            } else if st == "released" {
-                Err(format!("{} is your own session; hand it back before rotating", prev.name()))
-            } else {
-                Ok(())
-            }
-        };
-        check_state(&prev.state()).map_err(PeerRotateErr::Failed)?;
+        Self::check_rotatable(prev, &prev.state()).map_err(PeerRotateErr::Failed)?;
         let wt_lock = prev.worktree_lock.write().await;
-        check_state(&prev.state()).map_err(PeerRotateErr::Failed)?;
+        Self::check_rotatable(prev, &prev.state()).map_err(PeerRotateErr::Failed)?;
         let (hop, cap) = sender.reserve_peer_hop(self, prev).map_err(PeerRotateErr::Escalated)?;
         let sender_name = sender.name();
         let header = format!(
@@ -4212,31 +4172,15 @@ impl Pool {
         settled_by: &str,
         _wt_lock: &tokio::sync::RwLockWriteGuard<'_, ()>,
     ) -> Result<Arc<Worker>, String> {
-        let check_state = |st: &str| {
-            if st == "running" || st == "starting" {
-                Err(format!("{} is still {st}; wait for its turn to end (or stop it) before rotating", prev.name()))
-            } else if st == "released" {
-                Err(format!("{} is your own session; hand it back before rotating", prev.name()))
-            } else {
-                Ok(())
-            }
-        };
         let check_archived = || {
             if self.archive.worker(&prev.rec()) { Err(format!("{} is archived", prev.name())) } else { Ok(()) }
         };
         let state = prev.state();
-        check_state(&state)?;
+        Self::check_rotatable(prev, &state)?;
         check_archived()?;
         if state == "asking" {
             prev.stop().await;
-            let owner = prev.rec().owner_thread.clone();
-            let _ = self.events_for(owner.as_deref()).add(json!({
-                "type": "worker",
-                "event": "settled",
-                "worker": prev.id,
-                "name": prev.name(),
-                "by": settled_by,
-            }));
+            self.emit_settled(prev, settled_by);
         }
         let running = self.running();
         if running >= max_running && !confirmed {
