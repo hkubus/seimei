@@ -966,3 +966,60 @@ async fn push_delivers_to_ntfy_with_presence_and_non_blocking_errors() {
 
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_notify_suppresses_duplicate_reply_push_and_exact_dups_are_dropped() {
+    let (f, addr) = fake().await;
+    let d = dir("ntfy-dedup");
+    let events = Arc::new(EventLog::open(&d.join("e.jsonl")).unwrap());
+    let auth = Arc::new(Auth::with_brand(&d, "https://seimei.example", "kuro"));
+    let _phone = pair(&auth, "iphone-no-apns");
+    let ntfy = Ntfy::new(NtfyConfig {
+        url: format!("http://{addr}/ntfy"),
+        topic: "ios-dedup".into(),
+        token_file: None,
+        click_url: Some("https://seimei.example".into()),
+        enabled: true,
+    });
+    let p = Push::with_ntfy(
+        events,
+        Some(auth),
+        Fcm::new(d.join("none.json")),
+        WebPush::new(d.join("vapid.pem"), "x"),
+        Apns::new(d.join("apns")),
+        ntfy,
+        "kuro",
+    );
+
+    // A project thread calls notify during a user turn, then emits its chat reply: only 1 push goes out.
+    p.begin_thread_turn("t1");
+    assert_eq!(p.ping_for(Some("t1"), "scout", "item sold", "normal", None, true), 1);
+    settle().await;
+    assert_eq!(took_ntfy(&f).len(), 1);
+    assert_eq!(p.thread("t1", "scout", "item sold on OLX"), 0);
+    settle().await;
+    assert!(took_ntfy(&f).is_empty(), "on_reply auto-push is skipped after notify in same turn");
+
+    // A fresh user turn clears the per-turn guard; only the first reply block pushes.
+    p.begin_thread_turn("t1");
+    assert_eq!(p.thread("t1", "scout", "first block"), 1);
+    settle().await;
+    assert_eq!(took_ntfy(&f).len(), 1);
+    assert_eq!(p.thread("t1", "scout", "second replaced block"), 0);
+    settle().await;
+    assert!(took_ntfy(&f).is_empty(), "second reply block in same turn never double-pushes");
+
+    // Back-to-back identical non-approval pushes within the dedup window are dropped, while distinct ones go through.
+    assert_eq!(p.watch_ping("CI green", "all checks passed", "normal", Some("ci"), false), 1);
+    settle().await;
+    assert_eq!(took_ntfy(&f).len(), 1);
+    assert_eq!(p.ping_for(Some("t2"), "same", "exact body", "normal", None, true), 1);
+    settle().await;
+    assert_eq!(took_ntfy(&f).len(), 1);
+    assert_eq!(p.ping_for(Some("t2"), "same", "exact body", "normal", None, true), 0);
+    settle().await;
+    assert!(took_ntfy(&f).is_empty(), "identical back-to-back ping is dropped");
+
+    std::fs::remove_dir_all(&d).unwrap();
+}
+

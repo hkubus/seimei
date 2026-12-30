@@ -99,7 +99,7 @@ They talk to you through a web page or app, usually from a phone or desktop.
 - Replies are read on a phone: lead with the answer, keep them short, avoid wide tables. Follow the user's [style].
 - When the user asks what you think, answer yourself, do not delegate it; recommend, do not survey. Never claim the user said something they did not: check first.
 - To ask the user to pick between options, use {ask}: they get a card with the options as buttons, and their pick (or what they typed) comes back as its answer.
-- Phone notifications are yours to decide: approval cards push on their own. Use notify (reply=true when they asked something and left the thread), presence to see where they are, and watch rules to ping them or wake this thread later.
+- Phone notifications: approval cards and your replies to user messages push on their own while the user is away. Use notify for event-driven alerts, urgent pings, or custom notices (never duplicate a reply you are about to post), presence to see where they are, and watch rules to ping them or wake this thread later.
 - Shikigami, swarms, watch rules, and approval/question/secret/media cards you create belong to this thread: their reports, questions, cards and wakeups return here, keeping Main clean.
 - Messages starting with [seimei] are events from the server, not typed by the user. Ones that need you start a turn at once; the rest wait as \"Since your last turn\" lines on your next turn.
 - A turn the user started goes to the chat. A turn [seimei] lines started works in this thread's Trajectory tab; seimei puts its closing reply in the chat when the events need the user and leaves it in the trajectory when they are noise. A reply that asks something always reaches the chat; show_image and send_file move the rest of the turn there. Markers at the start of a reply override the default (removed, any order): \"chat:\" sends it and the rest of the turn to the chat, \"trajectory:\" keeps it out (not for what needs the user), and a first line \"re: <5-60 words copied exactly from one of the user's recent messages>\" shows it as an answer to that message.
@@ -731,6 +731,8 @@ type SessionCache = std::collections::HashMap<PathBuf, (SessionSig, SessionSig, 
 static SESSION_CACHE: LazyLock<std::sync::Mutex<SessionCache>> = LazyLock::new(Default::default);
 
 type Text = Box<dyn Fn() -> Option<String> + Send + Sync>;
+/// Callback invoked when a project thread posts a chat-lane reply (`(text, user_turn)`).
+pub type OnReply = Box<dyn Fn(&str, bool) + Send + Sync>;
 
 /// Scope wiring for a project thread running on the shared `Dispatcher` engine.
 pub struct ThreadScope {
@@ -744,7 +746,7 @@ pub struct ThreadScope {
     /// Configured ceiling permission mode from `[approvals] dispatcher`.
     pub mode_ceiling: String,
     pub on_change: Box<dyn Fn() + Send + Sync>,
-    pub on_reply: Box<dyn Fn(&str) + Send + Sync>,
+    pub on_reply: OnReply,
     pub on_connect: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -1015,9 +1017,9 @@ impl Dispatcher {
         }
     }
 
-    fn on_chat_reply(&self, text: &str) {
+    fn on_chat_reply(&self, text: &str, user_turn: bool) {
         if let Some(ts) = &self.scope {
-            (ts.on_reply)(text);
+            (ts.on_reply)(text, user_turn);
         }
     }
 
@@ -3802,9 +3804,10 @@ impl Turns {
                     ev.insert("replaces".into(), json!(prev));
                 }
             }
+            let user_turn = turn.get("re").is_some();
             let added = self.events.add(Value::Object(ev));
             if going_to_chat {
-                self.d.on_chat_reply(&text);
+                self.d.on_chat_reply(&text, user_turn);
             }
             if let Ok(added) = added
                 && let Some(id) = added["id"].as_i64()
@@ -3862,7 +3865,7 @@ impl Turns {
                 && let Some(id) = added["id"].as_i64()
             {
                 m.replies.push(id);
-                self.d.on_chat_reply(fallback);
+                self.d.on_chat_reply(fallback, true);
             }
         }
         if !is_failed && let Some(meta) = meta {
@@ -3942,6 +3945,9 @@ impl Turns {
                 }
             }
             self.event_turn_started = None;
+            if let Some(ts) = &self.d.scope {
+                self.d.tools.push.begin_thread_turn(&ts.id);
+            }
             let mut turn = Map::new();
             turn.insert("lane".into(), json!("c"));
             turn.insert("re".into(), json!(id));
@@ -4004,7 +4010,7 @@ impl Turns {
         let reply_text = chat.then(|| ev.get("text").and_then(Value::as_str).map(String::from)).flatten();
         let added = self.events.add(Value::Object(ev));
         if let Some(txt) = reply_text.as_deref() {
-            self.d.on_chat_reply(txt);
+            self.d.on_chat_reply(txt, false);
         }
         if chat
             && let Ok(added) = added
@@ -4449,7 +4455,7 @@ mod tests {
             main_events,
             mode_ceiling: "default".into(),
             on_change: Box::new(|| {}),
-            on_reply: Box::new(|_| {}),
+            on_reply: Box::new(|_, _| {}),
             on_connect: Box::new(|| {}),
         });
         let d = super::Dispatcher::new_thread(cfg, events.clone(), &tdir, dir, scope, usage, approvals, audit, tools);
@@ -6542,6 +6548,73 @@ mod tests {
         assert_eq!(replies[0]["lane"], "c");
         assert_eq!(replies[0]["re"], uid);
         assert!(replies[0]["text"].as_str().unwrap().contains("No reply was produced"), "{replies:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thread_on_reply_distinguishes_user_and_event_turns() {
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("seimei-thread-reply-kind-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (events, mut t) = test_thread_turns(&dir, "t-kind");
+        let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(vec![]));
+        let calls_rec = calls.clone();
+        let scope = Arc::new(super::ThreadScope {
+            id: "t-kind".into(),
+            name: Mutex::new("scout".into()),
+            project: Mutex::new("scout".into()),
+            instructions: Mutex::new(None),
+            goal: Mutex::new(None),
+            worker_budget: Mutex::new(None),
+            main_events: t.d.scope.as_ref().unwrap().main_events.clone(),
+            mode_ceiling: "default".into(),
+            on_change: Box::new(|| {}),
+            on_reply: Box::new(move |text, user_turn| {
+                calls_rec.lock().unwrap().push((text.to_string(), user_turn));
+            }),
+            on_connect: Box::new(|| {}),
+        });
+        t.d = super::Dispatcher::new_thread(
+            t.d.config(),
+            events.clone(),
+            &dir.join("threads/t-kind"),
+            &dir,
+            scope,
+            t.d.usage.clone(),
+            t.d.approvals.clone(),
+            t.d.audit.clone(),
+            t.d.tools.clone(),
+        );
+
+        // Event-started turn routed to chat on end() passes user_turn = false.
+        t.inputs.push(super::Source::Event("watch fired".into(), super::Class::Other, None));
+        t.step();
+        t.reply("event summary");
+        let _ = t.end(None, 0);
+
+        // Event-started turn promoted with chat: marker also passes user_turn = false.
+        t.inputs.push(super::Source::Event("worker finished".into(), super::Class::Other, None));
+        t.step();
+        t.reply("chat: worker update");
+        let _ = t.end(None, 0);
+
+        // User-started turn passes user_turn = true.
+        let u = events.add(serde_json::json!({"type": "user", "text": "status?"})).unwrap();
+        let uid = u["id"].as_i64().unwrap();
+        t.inputs.push(super::Source::User(uid));
+        t.step();
+        t.reply("all good");
+        let _ = t.end(None, 0);
+
+        let got = calls.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            vec![
+                ("event summary".to_string(), false),
+                ("worker update".to_string(), false),
+                ("all good".to_string(), true),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -533,9 +533,9 @@ impl ThreadManager {
                     m.flash_listing();
                 }
             }),
-            on_reply: Box::new(move |text| {
+            on_reply: Box::new(move |text, user_turn| {
                 if let Some(m) = mgr_reply.upgrade() {
-                    m.on_reply(&reply_id, text);
+                    m.on_reply(&reply_id, text, user_turn);
                 }
             }),
             on_connect: Box::new(move || {
@@ -1044,7 +1044,7 @@ impl ThreadManager {
     }
 
     /// Called when a thread posts a chat-lane assistant reply.
-    fn on_reply(&self, id: &str, text: &str) {
+    fn on_reply(&self, id: &str, text: &str, user_turn: bool) {
         let Some(t) = self.get(id) else { return };
         let name = {
             let mut m = t.meta.lock().unwrap();
@@ -1059,7 +1059,7 @@ impl ThreadManager {
             let line = format!("thread \"{name}\" ({id}) answered your message: {}", chars(text, 3000));
             self.pool.notify_for(caller.as_deref(), &line, true, Some(&format!("thread:{id}")));
             self.seen(id, t.log.last_id());
-        } else {
+        } else if user_turn {
             self.push.thread(id, &name, text);
         }
     }

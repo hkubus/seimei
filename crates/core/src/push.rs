@@ -156,6 +156,8 @@ pub fn secret_hash(secret: &str) -> String {
 
 const PUSH_TIMEOUT: Duration = Duration::from_secs(20);
 const NTFY_TIMEOUT: Duration = Duration::from_secs(8);
+/// Suppresses identical non-approval pushes fired back-to-back within this window.
+const DEDUP_WINDOW: f64 = 10.0;
 
 /// FCM HTTP v1 with a service account: a signed JWT buys an hour-long access token.
 pub struct Fcm {
@@ -944,6 +946,10 @@ struct State {
     pings: HashMap<String, Vec<(String, String)>>,
     /// Collapse key -> pings on it since the app was last open.
     keyed: HashMap<String, u32>,
+    /// Project threads that already sent a push during their current user turn.
+    thread_pushed_turn: HashSet<String>,
+    /// Recent non-approval push fingerprints -> timestamp, to drop back-to-back duplicates.
+    recent_pushes: HashMap<(String, String, String, String), f64>,
 }
 
 impl State {
@@ -1107,6 +1113,31 @@ impl Push {
         self.st.lock().unwrap().is_open(dev)
     }
 
+    /// Resets per-turn push suppression when a new user turn begins in a project thread.
+    pub fn begin_thread_turn(&self, thread: &str) {
+        self.st.lock().unwrap().thread_pushed_turn.remove(thread);
+    }
+
+    /// Returns false when an identical non-approval push was already dispatched within `DEDUP_WINDOW`.
+    fn allow_push(&self, data: &Data) -> bool {
+        if data.contains_key("cancel")
+            || is_one(data.get("test"))
+            || data.get("kind").and_then(Value::as_str) == Some("approval")
+        {
+            return true;
+        }
+        let s = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let key = (s("kind"), s("tag"), s("title"), s("body"));
+        let t = now();
+        let mut st = self.st.lock().unwrap();
+        st.recent_pushes.retain(|_, ts| t - *ts < DEDUP_WINDOW);
+        if st.recent_pushes.contains_key(&key) {
+            return false;
+        }
+        st.recent_pushes.insert(key, t);
+        true
+    }
+
     /// Phones to push to, and whether ntfy should also receive this notification.
     fn targets(&self, data: &Data, only: &Only) -> (Vec<(String, Value)>, bool) {
         let phones = self.phones(only);
@@ -1222,6 +1253,9 @@ impl Push {
         let Value::Object(data) = data else { return 0 };
         let (phones, send_ntfy) = self.targets(&data, &only);
         let n = phones.len() + usize::from(send_ntfy);
+        if n > 0 && !self.allow_push(&data) {
+            return 0;
+        }
         tokio::spawn(self.clone().send(data, ttl, phones, send_ntfy));
         n
     }
@@ -1462,14 +1496,28 @@ impl Push {
         if let Some(tid) = thread {
             data["thread"] = json!(tid);
         }
-        self.fire(data, 3600, only)
+        let n = self.fire(data, 3600, only);
+        if n > 0
+            && let Some(tid) = thread
+        {
+            self.st.lock().unwrap().thread_pushed_turn.insert(tid.to_string());
+        }
+        n
     }
 
     /// A project thread's answer, titled with its name, to phones without the app open; Reply answers in the thread.
+    /// Skipped when this thread already sent a push during the current turn (via `notify` or an earlier reply block).
     pub fn thread(self: &Arc<Self>, id: &str, name: &str, text: &str) -> usize {
+        if self.st.lock().unwrap().thread_pushed_turn.contains(id) {
+            return 0;
+        }
         let data = json!({"kind": level_channel("normal"), "tag": format!("thread:{id}"), "thread": id,
                           "title": chars(name, 120), "body": chars(text.trim(), 600), "alert": 1, "tab": "chat"});
-        self.fire(data, 3600, Only::Closed)
+        let n = self.fire(data, 3600, Only::Closed);
+        if n > 0 {
+            self.st.lock().unwrap().thread_pushed_turn.insert(id.to_string());
+        }
+        n
     }
 
     /// Check a background connection's credentials: "Push <device> <secret>".
