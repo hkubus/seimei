@@ -425,36 +425,6 @@ pub async fn seen(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes
     Ok(ok(json!({"ok": true})))
 }
 
-/// The user switches the thread's model or effort (thin wrapper over `PATCH /api/threads/{id}`).
-pub async fn tune(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let _ = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
-    let model = opt_str(&b, "model");
-    let effort = opt_str(&b, "effort");
-    if model.is_none() && effort.is_none() {
-        return Err(text(StatusCode::BAD_REQUEST, "model or effort"));
-    }
-    let patch = UpdateThread { model, effort: effort.map(Some), ..UpdateThread::default() };
-    let t = app.threads.update(&id, patch).await.map_err(|e| {
-        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
-        text(code, &e)
-    })?;
-    Ok(ok(app.threads.row(&t)))
-}
-
-/// The user switches the thread's permission mode.
-pub async fn mode(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let _ = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
-    let m = as_text(&b["mode"]).trim().to_string();
-    let patch = UpdateThread { mode: Some(m), ..UpdateThread::default() };
-    let t = app.threads.update(&id, patch).await.map_err(|e| {
-        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
-        text(code, &e)
-    })?;
-    Ok(ok(app.threads.row(&t)))
-}
-
 /// Compacts the thread's context on demand.
 pub async fn compact(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
     let t = thread_of(&app, &id)?;
@@ -480,26 +450,6 @@ pub async fn delete(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResu
     let _ = thread_of(&app, &id)?;
     app.threads.delete(&id).await.map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     Ok(ok(json!({"ok": true})))
-}
-
-pub async fn rename(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let _ = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
-    let patch = UpdateThread { name: Some(as_text(&b["name"])), ..UpdateThread::default() };
-    let t = app.threads.update(&id, patch).await.map_err(|e| {
-        let code = if e.contains("already exists") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
-        text(code, &e)
-    })?;
-    Ok(ok(app.threads.row(&t)))
-}
-
-pub async fn archive(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
-    let _ = thread_of(&app, &id)?;
-    let b = body(&bytes)?;
-    let archived = flag(&b["archived"]);
-    let patch = UpdateThread { archived: Some(archived), ..UpdateThread::default() };
-    let t = app.threads.update(&id, patch).await.map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    Ok(ok(json!({"archived": t.archived(), "thread": app.threads.row(&t)})))
 }
 
 /// The armed watch rules, one row each.

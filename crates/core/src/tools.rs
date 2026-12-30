@@ -793,11 +793,6 @@ impl Tools {
         .await
     }
 
-    /// One JSON-RPC message restricted to `allowed` tool names; None for a notification.
-    pub async fn handle_allowed(self: Arc<Self>, message: Value, allowed: &[&str]) -> Option<Value> {
-        self.handle_allowed_for(message, allowed, None).await
-    }
-
     /// One JSON-RPC message restricted to `allowed` tool names, optionally scoped to a project thread id.
     pub async fn handle_allowed_for(
         self: Arc<Self>,

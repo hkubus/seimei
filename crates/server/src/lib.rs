@@ -399,12 +399,6 @@ impl App {
         })
     }
 
-    /// Overrides the `config.toml` path (primarily for isolated tests).
-    pub fn with_config_path(mut self, path: PathBuf) -> Self {
-        self.config_path = path;
-        self
-    }
-
     /// Rebuilds the in-memory web bundle so `[theme]` changes apply live without a server restart.
     pub fn reload_theme(&self, theme_config: seimei_core::theme::Config) {
         let next = build_web_bundle(self.web_dir.as_deref(), &self.brand, theme_config);
@@ -872,13 +866,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/threads/{id}/send", post(threads::send))
         .route("/api/threads/{id}/stop", post(threads::stop))
         .route("/api/threads/{id}/seen", post(threads::seen))
-        .route("/api/threads/{id}/tune", post(threads::tune))
-        .route("/api/threads/{id}/mode", post(threads::mode))
         .route("/api/threads/{id}/compact", post(threads::compact))
         .route("/api/threads/{id}/new", post(threads::rollover))
         .route("/api/threads/{id}/metrics", get(threads::metrics))
-        .route("/api/threads/{id}/rename", post(threads::rename))
-        .route("/api/threads/{id}/archive", post(threads::archive))
         .route("/api/swarms", get(swarms::list))
         .route("/api/swarms/{id}", get(swarms::get))
         .route("/api/swarms/{id}/post", post(swarms::post))

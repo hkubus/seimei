@@ -1904,11 +1904,6 @@ pub fn context_used(root: Option<&Path>, sid: &str) -> i64 {
     cursor_for(root, sid).map_or(0, |c| c.context_used)
 }
 
-/// Latest `PLANNER_RESPONSE` token snapshot from an Antigravity transcript.
-pub fn last_step_usage(root: Option<&Path>, sid: &str) -> Option<StepUsage> {
-    cursor_for(root, sid).and_then(|c| c.recent_steps.back().cloned())
-}
-
 /// Cumulative token totals per model from an Antigravity transcript, in the shape `Usage::turn` takes.
 pub fn session_usage(root: Option<&Path>, sid: &str) -> Option<Value> {
     let c = cursor_for(root, sid)?;

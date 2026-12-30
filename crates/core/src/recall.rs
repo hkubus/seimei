@@ -271,18 +271,6 @@ pub fn block_at_for(notes: &Path, events: &[Event], state: &str, today: NaiveDat
     block_with_rules_at_for(dir, notes, events, state, None, today, agy_hint)
 }
 
-/// Like `block_with_rules`, with an explicit `today` date for deterministic stale-state detection.
-pub fn block_with_rules_at(
-    rules_dir: &Path,
-    notes: &Path,
-    events: &[Event],
-    state: &str,
-    recap: Option<&str>,
-    today: NaiveDate,
-) -> String {
-    block_with_rules_at_for(rules_dir, notes, events, state, recap, today, false)
-}
-
 /// Core builder for the post-compaction recall block.
 pub fn block_with_rules_at_for(
     rules_dir: &Path,
