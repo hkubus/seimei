@@ -319,14 +319,6 @@ impl ChatCacheWriter {
             write_cached_chat(&dir, &events);
         }
     }
-
-    /// Flushes any pending chat cache snapshot on a background blocking thread (for window hide).
-    pub fn flush_async(&self, handle: &tokio::runtime::Handle) {
-        let job = self.pending.lock().unwrap().take();
-        if let Some((dir, events)) = job {
-            handle.spawn_blocking(move || write_cached_chat(&dir, &events));
-        }
-    }
 }
 
 // ---------- bounded 20-page detail log cache (`keep`) ----------

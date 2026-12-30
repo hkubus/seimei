@@ -22,11 +22,12 @@ use seimei_client::chart::{
     utc_ms, weeks_of,
 };
 use seimei_client::markdown::Inline;
-use seimei_client::tex::{esc_xml, format_latex};
+use seimei_client::tex::esc_xml;
 
 use crate::app::SeimeiApp;
 use crate::assets::{Icon, icon, icon_inherited};
 use crate::components::markdown::render_styled_segment;
+use crate::components::plain_inlines;
 use crate::components::widgets::{focus_ring_style, modal_sheet, tooltip_view};
 use crate::motion::{effects_fast, is_reduced_motion};
 use crate::state::ActiveSheet;
@@ -1850,21 +1851,6 @@ pub fn natural_table_column_widths(headers: &[String], rows: &[Vec<String>], sca
     widths
 }
 
-fn plain_cell_inlines(inlines: &[Inline]) -> String {
-    let mut out = String::new();
-    for item in inlines {
-        match item {
-            Inline::Text(s) | Inline::Code(s) => out.push_str(s),
-            Inline::Strong(v) | Inline::Em(v) | Inline::Strike(v) => out.push_str(&plain_cell_inlines(v)),
-            Inline::Link { label, .. } => out.push_str(&plain_cell_inlines(label)),
-            Inline::FileLink { label, .. } => out.push_str(label),
-            Inline::LocalImage { alt, .. } => out.push_str(alt),
-            Inline::Math(tex) => out.push_str(&format_latex(tex)),
-        }
-    }
-    out
-}
-
 fn inlines_contain_code(inlines: &[Inline]) -> bool {
     inlines.iter().any(|item| match item {
         Inline::Code(_) | Inline::FileLink { .. } => true,
@@ -1877,15 +1863,14 @@ fn inlines_contain_code(inlines: &[Inline]) -> bool {
 /// Builds a wrapped 2x-PNG-ready SVG for a structured Markdown table, preserving monospace `<code>` cells up to 340px.
 pub fn build_rich_table_svg(headers: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>], t: &SeimeiTheme) -> String {
     let cols = headers.len().max(1);
-    let hdr_cells: Vec<(String, bool)> =
-        headers.iter().map(|h| (plain_cell_inlines(h), inlines_contain_code(h))).collect();
+    let hdr_cells: Vec<(String, bool)> = headers.iter().map(|h| (plain_inlines(h), inlines_contain_code(h))).collect();
     let row_cells: Vec<Vec<(String, bool)>> = rows
         .iter()
         .map(|r| {
             (0..cols)
                 .map(|ci| {
                     r.get(ci)
-                        .map(|c| (plain_cell_inlines(c), inlines_contain_code(c)))
+                        .map(|c| (plain_inlines(c), inlines_contain_code(c)))
                         .unwrap_or_else(|| (String::new(), false))
                 })
                 .collect()

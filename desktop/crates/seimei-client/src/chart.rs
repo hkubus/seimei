@@ -437,36 +437,18 @@ fn parse_json_str(b: &[u8], pos: &mut usize) -> Result<String, String> {
                 return Err("unterminated escape".to_string());
             }
             match b[*pos] {
-                b'"' => {
-                    out.push('"');
-                    *pos += 1;
-                }
-                b'\\' => {
-                    out.push('\\');
-                    *pos += 1;
-                }
-                b'/' => {
-                    out.push('/');
-                    *pos += 1;
-                }
-                b'b' => {
-                    out.push('\x08');
-                    *pos += 1;
-                }
-                b'f' => {
-                    out.push('\x0c');
-                    *pos += 1;
-                }
-                b'n' => {
-                    out.push('\n');
-                    *pos += 1;
-                }
-                b'r' => {
-                    out.push('\r');
-                    *pos += 1;
-                }
-                b't' => {
-                    out.push('\t');
+                esc @ (b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                    let mapped = match esc {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\x08',
+                        b'f' => '\x0c',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        _ => '\t',
+                    };
+                    out.push(mapped);
                     *pos += 1;
                 }
                 b'u' => {
@@ -790,14 +772,18 @@ fn check_scatter(s: &JVal) -> Result<ChartKind, String> {
     })
 }
 
+fn req_label(v: &JVal, noun: &str, idx: usize) -> Result<String, String> {
+    if !is_text(v.get("label"), 60, 1) {
+        return Err(format!("{noun} {} needs a \"label\" of at most 60 characters", idx + 1));
+    }
+    Ok(v.get("label").and_then(JVal::as_str).unwrap_or("").to_string())
+}
+
 fn check_meter(s: &JVal) -> Result<ChartKind, String> {
     let rows_arr = list_problem(s.get("rows"), "rows", "{\"label\", \"value\", \"max\"}", MAX_ROWS)?;
     let mut rows = Vec::with_capacity(rows_arr.len());
     for (i, r) in rows_arr.iter().enumerate() {
-        if !is_text(r.get("label"), 60, 1) {
-            return Err(format!("row {} needs a \"label\" of at most 60 characters", i + 1));
-        }
-        let label = r.get("label").and_then(JVal::as_str).unwrap_or("").to_string();
+        let label = req_label(r, "row", i)?;
         let which = format!("row \"{label}\"");
         let Some(value) = r.get("value").and_then(JVal::as_num) else {
             return Err(format!("{which}: value must be a number, 0 or more"));
@@ -834,10 +820,7 @@ fn check_range(s: &JVal) -> Result<ChartKind, String> {
     let rows_arr = list_problem(s.get("rows"), "rows", "{\"label\", \"low\", \"high\"}", MAX_ROWS)?;
     let mut rows = Vec::with_capacity(rows_arr.len());
     for (i, r) in rows_arr.iter().enumerate() {
-        if !is_text(r.get("label"), 60, 1) {
-            return Err(format!("row {} needs a \"label\" of at most 60 characters", i + 1));
-        }
-        let label = r.get("label").and_then(JVal::as_str).unwrap_or("").to_string();
+        let label = req_label(r, "row", i)?;
         let which = format!("row \"{label}\"");
         let (Some(low), Some(high)) = (r.get("low").and_then(JVal::as_num), r.get("high").and_then(JVal::as_num))
         else {
@@ -934,10 +917,7 @@ fn check_timeline(s: &JVal) -> Result<ChartKind, String> {
     let mut events = Vec::with_capacity(evs_arr.len());
     let mut lanes = HashSet::new();
     for (i, e) in evs_arr.iter().enumerate() {
-        if !is_text(e.get("label"), 60, 1) {
-            return Err(format!("event {} needs a \"label\" of at most 60 characters", i + 1));
-        }
-        let label = e.get("label").and_then(JVal::as_str).unwrap_or("").to_string();
+        let label = req_label(e, "event", i)?;
         let which = format!("event \"{label}\"");
         let date = e.get("date").and_then(JVal::as_str).unwrap_or("");
         let Some((from_start, from_end)) = date_span(date) else {
@@ -1000,10 +980,7 @@ fn check_treemap(s: &JVal) -> Result<ChartKind, String> {
     let items_arr = list_problem(s.get("items"), "items", "{\"label\", \"value\"}", MAX_TILES)?;
     let mut items = Vec::with_capacity(items_arr.len());
     for (i, it) in items_arr.iter().enumerate() {
-        if !is_text(it.get("label"), 60, 1) {
-            return Err(format!("item {} needs a \"label\" of at most 60 characters", i + 1));
-        }
-        let label = it.get("label").and_then(JVal::as_str).unwrap_or("").to_string();
+        let label = req_label(it, "item", i)?;
         let Some(value) = it.get("value").and_then(JVal::as_num) else {
             return Err(format!("item \"{label}\": value must be a number above 0"));
         };
@@ -1033,10 +1010,7 @@ fn check_compare(s: &JVal) -> Result<ChartKind, String> {
     let n = columns.len();
     let mut rows = Vec::with_capacity(rows_arr.len());
     for (i, r) in rows_arr.iter().enumerate() {
-        if !is_text(r.get("label"), 60, 1) {
-            return Err(format!("row {} needs a \"label\" of at most 60 characters", i + 1));
-        }
-        let label = r.get("label").and_then(JVal::as_str).unwrap_or("").to_string();
+        let label = req_label(r, "row", i)?;
         let which = format!("row \"{label}\"");
         let Some(vals_arr) = r.get("values").and_then(JVal::as_arr) else {
             return Err(format!("{which} needs \"values\", one per column"));

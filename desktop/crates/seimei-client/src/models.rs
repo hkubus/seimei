@@ -137,8 +137,6 @@ pub struct SlashCommand {
 pub struct AuthMe {
     #[serde(default, deserialize_with = "null_default")]
     pub auth: bool,
-    #[serde(default, deserialize_with = "null_default")]
-    pub passkeys: u32,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -460,8 +458,6 @@ pub struct SwarmMemberInfo {
     #[serde(default, deserialize_with = "null_default")]
     pub workspace: String,
     #[serde(default, deserialize_with = "null_default")]
-    pub branch: String,
-    #[serde(default, deserialize_with = "null_default")]
     pub state: String,
     #[serde(default, deserialize_with = "null_default")]
     pub summary: String,
@@ -501,16 +497,10 @@ pub struct SwarmInfo {
     pub hop_count: u32,
     #[serde(default, deserialize_with = "null_default")]
     pub max_hops: u32,
-    #[serde(default)]
-    pub timeout_mins: Option<u32>,
     #[serde(default, deserialize_with = "null_default")]
     pub created_at: f64,
     #[serde(default, deserialize_with = "null_default")]
     pub updated_at: f64,
-    #[serde(default)]
-    pub settled_at: Option<f64>,
-    #[serde(default)]
-    pub capped_at: Option<f64>,
     #[serde(default, deserialize_with = "null_default")]
     pub cost_usd: f64,
     #[serde(default, deserialize_with = "null_default")]
@@ -542,8 +532,6 @@ pub struct UserSessionInfo {
     pub question: bool,
     #[serde(default)]
     pub ask: Option<String>,
-    #[serde(default)]
-    pub ask_detail: Option<Value>,
     #[serde(default)]
     pub waiting_for: Option<String>,
     #[serde(default)]

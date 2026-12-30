@@ -19,7 +19,7 @@ use seimei_client::util;
 
 use crate::app::{SeimeiApp, local_image_api_path};
 use crate::assets::Icon;
-use crate::components::{charts, floor_char_boundary, word_range_at};
+use crate::components::{charts, floor_char_boundary, plain_inlines, word_range_at};
 use crate::runtime::MediaMap;
 use crate::state::ActiveSheet;
 use crate::theme::{AlphaExt, FONT_MONO, M3Shape, SeimeiTheme, mono_font};
@@ -33,6 +33,27 @@ struct ActiveTextSelection {
     dragging: bool,
     drag_moved: bool,
     fallback_text: SharedString,
+}
+
+impl ActiveTextSelection {
+    fn single(
+        key: &str,
+        anchor_idx: usize,
+        focus_idx: usize,
+        dragging: bool,
+        drag_moved: bool,
+        fallback_text: &SharedString,
+    ) -> Self {
+        Self {
+            anchor_key: key.to_string(),
+            anchor_idx,
+            focus_key: key.to_string(),
+            focus_idx,
+            dragging,
+            drag_moved,
+            fallback_text: fallback_text.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -257,16 +278,7 @@ pub(crate) fn render_selectable_styled(
         .min_w_0()
         .flex()
         .flex_col()
-        .child(SelectableStyledText {
-            key: key.into(),
-            raw_text,
-            text,
-            links: Vec::new(),
-            code_ranges: Vec::new(),
-            code_bg: gpui::transparent_black(),
-            app_entity: None,
-            selection_color,
-        })
+        .child(SelectableStyledText::plain(key.into(), raw_text, text, gpui::transparent_black(), selection_color))
         .into_any_element()
 }
 
@@ -465,16 +477,13 @@ fn render_display_math(tex: &str, key: &str, color: Hsla, t: &SeimeiTheme) -> gp
         .text_size(px(14.0))
         .line_height(px(22.0))
         .text_color(t.text_2)
-        .child(SelectableStyledText {
-            key: format!("math-txt-{key}"),
-            raw_text: shared_tex.clone(),
-            text: StyledText::new(shared_tex),
-            links: Vec::new(),
-            code_ranges: Vec::new(),
-            code_bg: t.container_high,
-            app_entity: None,
-            selection_color: t.primary.with_alpha(0.30),
-        })
+        .child(SelectableStyledText::plain(
+            format!("math-txt-{key}"),
+            shared_tex.clone(),
+            StyledText::new(shared_tex),
+            t.container_high,
+            t.primary.with_alpha(0.30),
+        ))
 }
 
 fn render_code_block(lang: &str, code: &str, key: &str, t: &SeimeiTheme, cx: &mut Context<SeimeiApp>) -> Div {
@@ -495,16 +504,13 @@ fn render_code_block(lang: &str, code: &str, key: &str, t: &SeimeiTheme, cx: &mu
         charts::trigger_tool_flash(flash_key_click.clone(), "Copied", true, cx);
     }));
 
-    let selectable_code = SelectableStyledText {
-        key: format!("code-txt-{key}"),
-        raw_text: shared_code.clone(),
-        text: StyledText::new(shared_code),
-        links: Vec::new(),
-        code_ranges: Vec::new(),
-        code_bg: t.container_high,
-        app_entity: None,
-        selection_color: t.primary.with_alpha(0.30),
-    };
+    let selectable_code = SelectableStyledText::plain(
+        format!("code-txt-{key}"),
+        shared_code.clone(),
+        StyledText::new(shared_code),
+        t.container_high,
+        t.primary.with_alpha(0.30),
+    );
 
     let code_scroll =
         div().id(ElementId::Name(SharedString::from(format!("code-scroll-{key}")))).w_full().overflow_x_scroll().child(
@@ -563,21 +569,6 @@ fn render_code_block(lang: &str, code: &str, key: &str, t: &SeimeiTheme, cx: &mu
             )
             .child(code_scroll)
     }
-}
-
-fn plain_inlines(inlines: &[Inline]) -> String {
-    let mut out = String::new();
-    for item in inlines {
-        match item {
-            Inline::Text(s) | Inline::Code(s) => out.push_str(s),
-            Inline::Strong(v) | Inline::Em(v) | Inline::Strike(v) => out.push_str(&plain_inlines(v)),
-            Inline::Link { label, .. } => out.push_str(&plain_inlines(label)),
-            Inline::FileLink { label, .. } => out.push_str(label),
-            Inline::LocalImage { alt, .. } => out.push_str(alt),
-            Inline::Math(tex) => out.push_str(&format_latex(tex)),
-        }
-    }
-    out
 }
 
 fn render_table(
@@ -939,6 +930,21 @@ struct SelectableStyledText {
     selection_color: Hsla,
 }
 
+impl SelectableStyledText {
+    fn plain(key: String, raw_text: SharedString, text: StyledText, code_bg: Hsla, selection_color: Hsla) -> Self {
+        Self {
+            key,
+            raw_text,
+            text,
+            links: Vec::new(),
+            code_ranges: Vec::new(),
+            code_bg,
+            app_entity: None,
+            selection_color,
+        }
+    }
+}
+
 impl IntoElement for SelectableStyledText {
     type Element = Self;
     fn into_element(self) -> Self::Element {
@@ -1100,26 +1106,10 @@ impl Element for SelectableStyledText {
             let slot = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None));
             if let Ok(mut g) = slot.lock() {
                 if event.click_count >= 3 {
-                    *g = Some(ActiveTextSelection {
-                        anchor_key: key_down.clone(),
-                        anchor_idx: 0,
-                        focus_key: key_down.clone(),
-                        focus_idx: raw_down.len(),
-                        dragging: false,
-                        drag_moved: true,
-                        fallback_text: raw_down.clone(),
-                    });
+                    *g = Some(ActiveTextSelection::single(&key_down, 0, raw_down.len(), false, true, &raw_down));
                 } else if event.click_count == 2 {
                     let wr = word_range_at(&raw_down, idx);
-                    *g = Some(ActiveTextSelection {
-                        anchor_key: key_down.clone(),
-                        anchor_idx: wr.start,
-                        focus_key: key_down.clone(),
-                        focus_idx: wr.end,
-                        dragging: false,
-                        drag_moved: true,
-                        fallback_text: raw_down.clone(),
-                    });
+                    *g = Some(ActiveTextSelection::single(&key_down, wr.start, wr.end, false, true, &raw_down));
                 } else if event.modifiers.shift
                     && let Some(existing) = g.as_mut()
                 {
@@ -1128,15 +1118,7 @@ impl Element for SelectableStyledText {
                     existing.dragging = true;
                     existing.drag_moved = true;
                 } else {
-                    *g = Some(ActiveTextSelection {
-                        anchor_key: key_down.clone(),
-                        anchor_idx: idx,
-                        focus_key: key_down.clone(),
-                        focus_idx: idx,
-                        dragging: true,
-                        drag_moved: false,
-                        fallback_text: raw_down.clone(),
-                    });
+                    *g = Some(ActiveTextSelection::single(&key_down, idx, idx, true, false, &raw_down));
                 }
             }
             cx.notify(current_view);

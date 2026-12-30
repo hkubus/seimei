@@ -97,6 +97,56 @@ pub struct SeimeiClient {
     http_unbounded: reqwest::Client,
 }
 
+/// Percent-encodes a query-string value (form-urlencoding).
+fn form_enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// Generates repetitive typed-endpoint wrappers with identical signatures.
+macro_rules! endpoint {
+    (get $name:ident, $path:literal) => {
+        pub async fn $name(&self) -> Result<Value, ApiError> {
+            self.get_value($path).await
+        }
+    };
+    (get_typed $name:ident, $ty:ty, $path:literal) => {
+        pub async fn $name(&self) -> Result<$ty, ApiError> {
+            self.get_json($path).await
+        }
+    };
+    (get_list $name:ident, $ty:ty, $path:literal, $key:literal) => {
+        pub async fn $name(&self) -> Result<Vec<$ty>, ApiError> {
+            self.get_list($path, $key).await
+        }
+    };
+    (post_empty $name:ident, $path:literal) => {
+        pub async fn $name(&self) -> Result<Value, ApiError> {
+            self.post_value($path, json!({})).await
+        }
+    };
+    (get_id $name:ident, $base:literal, $action:literal) => {
+        pub async fn $name(&self, id: &str) -> Result<Value, ApiError> {
+            self.get_id($base, id, $action).await
+        }
+    };
+    (post_id_empty $name:ident, $base:literal, $action:literal) => {
+        pub async fn $name(&self, id: &str) -> Result<Value, ApiError> {
+            self.post_id($base, id, $action, json!({})).await
+        }
+    };
+    (post_id_body $name:ident, $base:literal, $action:literal) => {
+        pub async fn $name(&self, id: &str, body: Value) -> Result<Value, ApiError> {
+            self.post_id($base, id, $action, body).await
+        }
+    };
+    (post_id_typed $name:ident, $ty:ty, $base:literal, $action:literal) => {
+        pub async fn $name(&self, id: &str) -> Result<$ty, ApiError> {
+            let enc = encode_path_segment(id);
+            self.post_json(&format!("{}/{enc}/{}", $base, $action), json!({})).await
+        }
+    };
+}
+
 impl SeimeiClient {
     pub fn new(base: String, auth: AuthMode) -> Self {
         let base = base.trim_end_matches('/').to_string();
@@ -168,19 +218,43 @@ impl SeimeiClient {
         Ok(SeimeiClient { base, origin, auth, http, http_unbounded })
     }
 
+    fn apply_auth(req: reqwest::RequestBuilder, hdr: &Option<(&'static str, String)>) -> reqwest::RequestBuilder {
+        match hdr {
+            Some((k, v)) => req.header(*k, v),
+            None => req,
+        }
+    }
+
+    fn with_origin(&self, req: reqwest::RequestBuilder, method: &Method) -> reqwest::RequestBuilder {
+        if *method != Method::GET
+            && *method != Method::HEAD
+            && let Some(orig) = self.origin()
+        {
+            req.header("Origin", orig)
+        } else {
+            req
+        }
+    }
+
+    async fn get_id(&self, base: &str, id: &str, action: &str) -> Result<Value, ApiError> {
+        let enc = encode_path_segment(id);
+        self.get_value(&format!("{base}/{enc}/{action}")).await
+    }
+
+    async fn post_id(&self, base: &str, id: &str, action: &str, body: Value) -> Result<Value, ApiError> {
+        let enc = encode_path_segment(id);
+        self.post_value(&format!("{base}/{enc}/{action}"), body).await
+    }
+
+    async fn get_list<T: DeserializeOwned>(&self, path: &str, key: &str) -> Result<Vec<T>, ApiError> {
+        let mut v = self.get_value(path).await?;
+        serde_json::from_value(v[key].take()).map_err(|e| ApiError::Decode(e.to_string()))
+    }
+
     async fn request_bytes(&self, method: Method, path: &str, body: Option<Value>) -> Result<Vec<u8>, ApiError> {
         let url = self.url(path);
         let hdr = self.auth.auth_header();
-        let mut req = self.http.request(method.clone(), &url);
-        if let Some((k, v)) = &hdr {
-            req = req.header(*k, v);
-        }
-        if method != Method::GET
-            && method != Method::HEAD
-            && let Some(orig) = self.origin()
-        {
-            req = req.header("Origin", orig);
-        }
+        let mut req = self.with_origin(Self::apply_auth(self.http.request(method.clone(), &url), &hdr), &method);
         if let Some(b) = &body {
             req = req.header("Content-Type", "application/json").json(b);
         }
@@ -308,16 +382,19 @@ impl SeimeiClient {
         serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
     }
 
-    pub async fn upload_file(&self, name: &str, data: Vec<u8>) -> Result<UploadResponse, ApiError> {
-        let encoded = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
-        let url = self.url(&format!("api/upload?name={encoded}"));
+    async fn post_raw_bytes(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+        extra_header: Option<(&str, &str)>,
+    ) -> Result<Vec<u8>, ApiError> {
+        let url = self.url(path);
         let hdr = self.auth.auth_header();
-        let mut req = self.http_unbounded.post(&url).header("Content-Type", "application/octet-stream").body(data);
-        if let Some((k, v)) = &hdr {
-            req = req.header(*k, v);
-        }
-        if let Some(orig) = self.origin() {
-            req = req.header("Origin", orig);
+        let req = self.http_unbounded.post(&url).header("Content-Type", content_type).body(body);
+        let mut req = self.with_origin(Self::apply_auth(req, &hdr), &Method::POST);
+        if let Some((k, v)) = extra_header {
+            req = req.header(k, v);
         }
         let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
         let status = resp.status().as_u16();
@@ -325,18 +402,53 @@ impl SeimeiClient {
         if !(200..300).contains(&status) {
             return Err(status_error(status, &bytes));
         }
+        Ok(bytes.to_vec())
+    }
+
+    pub async fn upload_file(&self, name: &str, data: Vec<u8>) -> Result<UploadResponse, ApiError> {
+        let path = format!("api/upload?name={}", form_enc(name));
+        let bytes = self.post_raw_bytes(&path, "application/octet-stream", data, None).await?;
         serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
     }
 
     // ---------- typed endpoints ----------
 
-    pub async fn me(&self) -> Result<AuthMe, ApiError> {
-        self.get_json("api/auth/me").await
-    }
-
-    pub async fn app_info(&self) -> Result<Value, ApiError> {
-        self.get_value("api/app").await
-    }
+    endpoint!(get_typed me, AuthMe, "api/auth/me");
+    endpoint!(get app_info, "api/app");
+    endpoint!(post_empty interrupt, "api/interrupt");
+    endpoint!(get tasks, "api/tasks");
+    endpoint!(get threads, "api/threads");
+    endpoint!(get gallery, "api/gallery");
+    endpoint!(get usage, "api/usage");
+    endpoint!(get usage_today, "api/usage/today");
+    endpoint!(get cost, "api/cost");
+    endpoint!(get metrics, "api/metrics");
+    endpoint!(get_typed config_get_typed, ConfigResponse, "api/config");
+    endpoint!(get_typed theme_get, ThemeSeedRecord, "api/theme");
+    endpoint!(get_typed asr_status, AsrStatus, "api/asr");
+    endpoint!(get_typed voice_status, VoiceStatus, "api/voice");
+    endpoint!(post_empty device_pair, "api/devices/pair");
+    endpoint!(post_empty logout, "api/auth/logout");
+    endpoint!(get_list watches, WatchItem, "api/watches", "watches");
+    endpoint!(get_list devices, DeviceInfo, "api/devices", "devices");
+    endpoint!(get_list secrets, SecretInfo, "api/secrets", "secrets");
+    endpoint!(get_id worker_metrics, "api/workers", "metrics");
+    endpoint!(post_id_empty worker_stop, "api/workers", "stop");
+    endpoint!(post_id_empty worker_settle, "api/workers", "settle");
+    endpoint!(post_id_empty worker_release, "api/workers", "release");
+    endpoint!(post_id_empty worker_laptop, "api/workers", "laptop");
+    endpoint!(post_id_body worker_tune, "api/workers", "tune");
+    endpoint!(post_id_body thread_send, "api/threads", "send");
+    endpoint!(post_id_empty thread_stop, "api/threads", "stop");
+    endpoint!(post_id_empty thread_rollover, "api/threads", "new");
+    endpoint!(post_id_empty thread_compact, "api/threads", "compact");
+    endpoint!(get_id thread_metrics, "api/threads", "metrics");
+    endpoint!(post_id_empty watch_remove, "api/watches", "remove");
+    endpoint!(post_id_empty device_revoke, "api/devices", "revoke");
+    endpoint!(post_id_empty secret_delete, "api/secrets", "delete");
+    endpoint!(post_id_typed swarm_pause, SwarmInfo, "api/swarms", "pause");
+    endpoint!(post_id_typed swarm_resume, SwarmInfo, "api/swarms", "resume");
+    endpoint!(post_id_typed swarm_stop, SwarmInfo, "api/swarms", "stop");
 
     pub async fn history(&self, before: Option<u64>, limit: usize) -> Result<HistoryResponse, ApiError> {
         let path = match before {
@@ -366,10 +478,6 @@ impl SeimeiClient {
         self.post_value("api/send", body).await
     }
 
-    pub async fn interrupt(&self) -> Result<Value, ApiError> {
-        self.post_value("api/interrupt", json!({})).await
-    }
-
     pub async fn presence(&self, view: &str, focused: bool) -> Result<Value, ApiError> {
         self.post_value("api/presence", json!({ "view": view, "focused": focused })).await
     }
@@ -393,17 +501,11 @@ impl SeimeiClient {
     }
 
     pub async fn submit_secret(&self, aid: &str, value: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(aid);
-        self.post_value(&format!("api/approvals/{enc}/secret"), json!({ "value": value })).await
-    }
-
-    pub async fn tasks(&self) -> Result<Value, ApiError> {
-        self.get_value("api/tasks").await
+        self.post_id("api/approvals", aid, "secret", json!({ "value": value })).await
     }
 
     pub async fn tasks_archive(&self, q: &str, limit: usize) -> Result<Value, ApiError> {
-        let enc = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>();
-        self.get_value(&format!("api/tasks/archive?q={enc}&limit={limit}")).await
+        self.get_value(&format!("api/tasks/archive?q={}&limit={limit}", form_enc(q))).await
     }
 
     pub async fn tick_task(&self, tid: &str, done: bool) -> Result<Value, ApiError> {
@@ -422,59 +524,17 @@ impl SeimeiClient {
         self.get_value(&history_path("api/workers", id, before, after)).await
     }
 
-    pub async fn worker_metrics(&self, id: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.get_value(&format!("api/workers/{enc}/metrics")).await
-    }
-
     pub async fn worker_send(&self, id: &str, text: Option<&str>, files: Option<&[String]>) -> Result<Value, ApiError> {
-        let mut body = json!({});
-        if let Some(t) = text {
-            body["text"] = json!(t);
-        }
-        if let Some(f) = files {
-            body["files"] = json!(f);
-        }
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/workers/{enc}/send"), body).await
-    }
-
-    pub async fn worker_stop(&self, id: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/workers/{enc}/stop"), json!({})).await
-    }
-
-    pub async fn worker_settle(&self, id: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/workers/{enc}/settle"), json!({})).await
-    }
-
-    pub async fn worker_release(&self, id: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/workers/{enc}/release"), json!({})).await
-    }
-
-    pub async fn worker_laptop(&self, id: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/workers/{enc}/laptop"), json!({})).await
-    }
-
-    pub async fn worker_tune(&self, id: &str, body: Value) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/workers/{enc}/tune"), body).await
+        self.post_id("api/workers", id, "send", send_payload(text, files)).await
     }
 
     pub async fn worker_archive(&self, id: &str, archived: bool) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/workers/{enc}/archive"), json!({ "archived": archived })).await
+        self.post_id("api/workers", id, "archive", json!({ "archived": archived })).await
     }
 
     pub async fn session_detail(&self, pid: u64, from: Option<&str>) -> Result<Value, ApiError> {
         let path = match from {
-            Some(f) if !f.is_empty() => {
-                let enc = url::form_urlencoded::byte_serialize(f.as_bytes()).collect::<String>();
-                format!("api/sessions/{pid}?from={enc}")
-            }
+            Some(f) if !f.is_empty() => format!("api/sessions/{pid}?from={}", form_enc(f)),
             _ => format!("api/sessions/{pid}"),
         };
         self.get_value(&path).await
@@ -486,14 +546,7 @@ impl SeimeiClient {
         text: Option<&str>,
         files: Option<&[String]>,
     ) -> Result<Value, ApiError> {
-        let mut body = json!({});
-        if let Some(t) = text {
-            body["text"] = json!(t);
-        }
-        if let Some(f) = files {
-            body["files"] = json!(f);
-        }
-        self.post_value(&format!("api/sessions/{pid}/send"), body).await
+        self.post_value(&format!("api/sessions/{pid}/send"), send_payload(text, files)).await
     }
 
     pub async fn session_answer(&self, pid: u64, body: Value) -> Result<Value, ApiError> {
@@ -534,10 +587,6 @@ impl SeimeiClient {
         self.post_value(&format!("api/sessions/{pid}/archive"), json!({ "archived": archived })).await
     }
 
-    pub async fn threads(&self) -> Result<Value, ApiError> {
-        self.get_value("api/threads").await
-    }
-
     pub async fn thread_create(&self, body: Value) -> Result<Value, ApiError> {
         self.post_value("api/threads", body).await
     }
@@ -561,49 +610,8 @@ impl SeimeiClient {
         self.get_value(&history_path("api/threads", id, before, after)).await
     }
 
-    pub async fn thread_send(&self, id: &str, body: Value) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/threads/{enc}/send"), body).await
-    }
-
-    pub async fn thread_stop(&self, id: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/threads/{enc}/stop"), json!({})).await
-    }
-
-    pub async fn thread_rollover(&self, id: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/threads/{enc}/new"), json!({})).await
-    }
-
     pub async fn thread_seen(&self, id: &str, last: u64) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/threads/{enc}/seen"), json!({ "last": last })).await
-    }
-
-    pub async fn thread_tune(&self, id: &str, body: Value) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/threads/{enc}/tune"), body).await
-    }
-
-    pub async fn thread_mode(&self, id: &str, mode: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/threads/{enc}/mode"), json!({ "mode": mode })).await
-    }
-
-    pub async fn thread_compact(&self, id: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/threads/{enc}/compact"), json!({})).await
-    }
-
-    pub async fn thread_metrics(&self, id: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.get_value(&format!("api/threads/{enc}/metrics")).await
-    }
-
-    pub async fn thread_rename(&self, id: &str, name: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/threads/{enc}/rename"), json!({ "name": name })).await
+        self.post_id("api/threads", id, "seen", json!({ "last": last })).await
     }
 
     pub async fn thread_delete(&self, id: &str) -> Result<Value, ApiError> {
@@ -611,48 +619,13 @@ impl SeimeiClient {
         self.delete_value(&format!("api/threads/{enc}")).await
     }
 
-    pub async fn thread_archive(&self, id: &str, archived: bool) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/threads/{enc}/archive"), json!({ "archived": archived })).await
-    }
-
     pub async fn search(&self, q: &str, before: Option<f64>) -> Result<SearchResponse, ApiError> {
-        let enc = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>();
+        let enc = form_enc(q);
         let path = match before {
             Some(b) => format!("api/search?q={enc}&before={b}"),
             None => format!("api/search?q={enc}"),
         };
         self.get_json(&path).await
-    }
-
-    pub async fn watches(&self) -> Result<Vec<WatchItem>, ApiError> {
-        let mut v = self.get_value("api/watches").await?;
-        serde_json::from_value(v["watches"].take()).map_err(|e| ApiError::Decode(e.to_string()))
-    }
-
-    pub async fn watch_remove(&self, id: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/watches/{enc}/remove"), json!({})).await
-    }
-
-    pub async fn gallery(&self) -> Result<Value, ApiError> {
-        self.get_value("api/gallery").await
-    }
-
-    pub async fn usage(&self) -> Result<Value, ApiError> {
-        self.get_value("api/usage").await
-    }
-
-    pub async fn usage_today(&self) -> Result<Value, ApiError> {
-        self.get_value("api/usage/today").await
-    }
-
-    pub async fn cost(&self) -> Result<Value, ApiError> {
-        self.get_value("api/cost").await
-    }
-
-    pub async fn metrics(&self) -> Result<Value, ApiError> {
-        self.get_value("api/metrics").await
     }
 
     pub async fn audit(&self, limit: usize) -> Result<Value, ApiError> {
@@ -663,50 +636,16 @@ impl SeimeiClient {
         self.get_json(&format!("api/audit?limit={limit}")).await
     }
 
-    pub async fn config_get_typed(&self) -> Result<ConfigResponse, ApiError> {
-        self.get_json("api/config").await
-    }
-
     pub async fn put_config(&self, body: Value) -> Result<Value, ApiError> {
         self.put_value("api/config", body).await
     }
 
-    pub async fn theme_get(&self) -> Result<ThemeSeedRecord, ApiError> {
-        self.get_json("api/theme").await
-    }
-
-    pub async fn devices(&self) -> Result<Vec<DeviceInfo>, ApiError> {
-        let mut v = self.get_value("api/devices").await?;
-        serde_json::from_value(v["devices"].take()).map_err(|e| ApiError::Decode(e.to_string()))
-    }
-
-    pub async fn device_pair(&self) -> Result<Value, ApiError> {
-        self.post_value("api/devices/pair", json!({})).await
-    }
-
-    pub async fn device_revoke(&self, id: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/devices/{enc}/revoke"), json!({})).await
-    }
-
-    pub async fn secrets(&self) -> Result<Vec<SecretInfo>, ApiError> {
-        let mut v = self.get_value("api/secrets").await?;
-        serde_json::from_value(v["secrets"].take()).map_err(|e| ApiError::Decode(e.to_string()))
-    }
-
-    pub async fn secret_delete(&self, name: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(name);
-        self.post_value(&format!("api/secrets/{enc}/delete"), json!({})).await
-    }
-
     pub async fn local_file_preview_typed(&self, path: &str) -> Result<LocalFileResponse, ApiError> {
-        let enc = url::form_urlencoded::byte_serialize(path.as_bytes()).collect::<String>();
-        self.get_json(&format!("api/local?path={enc}")).await
+        self.get_json(&format!("api/local?path={}", form_enc(path))).await
     }
 
     pub async fn local_download(&self, path: &str, dest_path: &Path) -> Result<u64, ApiError> {
-        let enc = url::form_urlencoded::byte_serialize(path.as_bytes()).collect::<String>();
-        self.download_to_file(&format!("api/local?download=1&path={enc}"), dest_path).await
+        self.download_to_file(&format!("api/local?download=1&path={}", form_enc(path)), dest_path).await
     }
 
     pub async fn download_export(&self, dest_path: &Path) -> Result<u64, ApiError> {
@@ -726,49 +665,23 @@ impl SeimeiClient {
     pub async fn artifact_download(&self, id: &str, name: Option<&str>, dest_path: &Path) -> Result<u64, ApiError> {
         let enc = encode_path_segment(id);
         let path = match name {
-            Some(n) if !n.is_empty() => {
-                let n_enc = url::form_urlencoded::byte_serialize(n.as_bytes()).collect::<String>();
-                format!("api/artifacts/{enc}?download=1&name={n_enc}")
-            }
+            Some(n) if !n.is_empty() => format!("api/artifacts/{enc}?download=1&name={}", form_enc(n)),
             _ => format!("api/artifacts/{enc}?download=1"),
         };
         self.download_to_file(&path, dest_path).await
     }
 
-    pub async fn asr_status(&self) -> Result<AsrStatus, ApiError> {
-        self.get_json("api/asr").await
-    }
-
     pub async fn asr_transcribe_with_hint(&self, wav_bytes: Vec<u8>, hint: Option<&Value>) -> Result<String, ApiError> {
-        let url = self.url("api/asr");
         let hint_hdr = hint.and_then(|h| serde_json::to_string(h).ok());
-        let hdr = self.auth.auth_header();
-        let mut req = self.http_unbounded.post(&url).header("Content-Type", "audio/wav").body(wav_bytes);
-        if let Some((k, v)) = &hdr {
-            req = req.header(*k, v);
-        }
-        if let Some(orig) = self.origin() {
-            req = req.header("Origin", orig);
-        }
-        if let Some(ref h) = hint_hdr {
-            req = req.header("X-Seimei-Asr", h);
-        }
-        let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
-        if !(200..300).contains(&status) {
-            return Err(status_error(status, &body));
-        }
+        let body = self
+            .post_raw_bytes("api/asr", "audio/wav", wav_bytes, hint_hdr.as_deref().map(|h| ("X-Seimei-Asr", h)))
+            .await?;
         let v: Value = serde_json::from_slice(&body).map_err(|e| ApiError::Decode(e.to_string()))?;
         Ok(v["text"].as_str().unwrap_or("").to_string())
     }
 
     pub async fn asr_edit(&self, dictated: &str, sent: &str) -> Result<Value, ApiError> {
         self.post_value("api/asr/edit", json!({ "dictated": dictated, "sent": sent })).await
-    }
-
-    pub async fn voice_status(&self) -> Result<VoiceStatus, ApiError> {
-        self.get_json("api/voice").await
     }
 
     pub async fn swarms(&self) -> Result<Vec<SwarmInfo>, ApiError> {
@@ -785,36 +698,23 @@ impl SeimeiClient {
     }
 
     pub async fn swarm_post(&self, id: &str, text: &str) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/swarms/{enc}/post"), json!({ "text": text })).await
-    }
-
-    pub async fn swarm_pause(&self, id: &str) -> Result<SwarmInfo, ApiError> {
-        let enc = encode_path_segment(id);
-        let v = self.post_value(&format!("api/swarms/{enc}/pause"), json!({})).await?;
-        serde_json::from_value(v).map_err(|e| ApiError::Decode(e.to_string()))
-    }
-
-    pub async fn swarm_resume(&self, id: &str) -> Result<SwarmInfo, ApiError> {
-        let enc = encode_path_segment(id);
-        let v = self.post_value(&format!("api/swarms/{enc}/resume"), json!({})).await?;
-        serde_json::from_value(v).map_err(|e| ApiError::Decode(e.to_string()))
-    }
-
-    pub async fn swarm_stop(&self, id: &str) -> Result<SwarmInfo, ApiError> {
-        let enc = encode_path_segment(id);
-        let v = self.post_value(&format!("api/swarms/{enc}/stop"), json!({})).await?;
-        serde_json::from_value(v).map_err(|e| ApiError::Decode(e.to_string()))
+        self.post_id("api/swarms", id, "post", json!({ "text": text })).await
     }
 
     pub async fn swarm_close(&self, id: &str, remove_worktrees: bool) -> Result<Value, ApiError> {
-        let enc = encode_path_segment(id);
-        self.post_value(&format!("api/swarms/{enc}/close"), json!({ "remove_worktrees": remove_worktrees })).await
+        self.post_id("api/swarms", id, "close", json!({ "remove_worktrees": remove_worktrees })).await
     }
+}
 
-    pub async fn logout(&self) -> Result<Value, ApiError> {
-        self.post_value("api/auth/logout", json!({})).await
+fn send_payload(text: Option<&str>, files: Option<&[String]>) -> Value {
+    let mut body = json!({});
+    if let Some(t) = text {
+        body["text"] = json!(t);
     }
+    if let Some(f) = files {
+        body["files"] = json!(f);
+    }
+    body
 }
 
 fn history_path(base: &str, id: &str, before: Option<u64>, after: Option<u64>) -> String {
