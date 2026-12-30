@@ -629,6 +629,40 @@ export const ICON = {
   search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5',
 };
 
+// Project thread icons: the 16 keys all clients share. Unset or unknown falls back to "folder".
+export const THREAD_ICONS = {
+  folder: 'M3.5 7a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z',
+  code: 'M8.5 8 4.5 12l4 4M15.5 8l4 4-4 4M13.5 5l-3 14',
+  terminal: 'M4 5.5h16v13H4zM7.5 9.5l3 2.5-3 2.5M12.5 15h4',
+  server: 'M4 5.5h16V11H4zM4 13h16v5.5H4zM7 8.25v.01M7 15.75v.01M11 8.25h5M11 15.75h5',
+  music: 'M9 17.5V5.5l10-2v11M9 17.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM19 14.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z',
+  globe: 'M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17zM3.5 12h17M12 3.5c2.4 2.3 3.7 5.1 3.7 8.5s-1.3 6.2-3.7 8.5c-2.4-2.3-3.7-5.1-3.7-8.5s1.3-6.2 3.7-8.5z',
+  bot: 'M12 2.5V7M4.5 10.5v3M19.5 10.5v3M7.5 7h9A2.5 2.5 0 0 1 19 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 5 16.5v-7A2.5 2.5 0 0 1 7.5 7zM9.5 12v.01M14.5 12v.01M9.5 15.5h5',
+  database: 'M12 4c-4.1 0-7 1.3-7 3s2.9 3 7 3 7-1.3 7-3-2.9-3-7-3zM5 7v10c0 1.7 2.9 3 7 3s7-1.3 7-3V7M5 12c0 1.7 2.9 3 7 3s7-1.3 7-3',
+  flask: 'M9.5 3h5M10 3v5.5L4.8 18a1.6 1.6 0 0 0 1.4 2.4h11.6a1.6 1.6 0 0 0 1.4-2.4L14 8.5V3M7.2 14.5h9.6',
+  wrench: 'M14.5 6.5a3.5 3.5 0 0 1 4.8 4.8l-3 3-1.8-1.8 3-3a3.5 3.5 0 0 0-4.8-4.8l2.6 2.6-1.4 1.4-2.6-2.6zM12.5 9.5 5 17a1.8 1.8 0 0 0 2.5 2.5l7.5-7.5',
+  rocket: 'M12 3.5c2.5 1.5 4 4 4 7l-2 2.5H10L8 10.5c0-3 1.5-5.5 4-7zM12 8a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM10 13l-2.5 3.5L10 16M14 13l2.5 3.5L14 16M12 16.5V20',
+  book: 'M5.5 4.5A1.5 1.5 0 0 1 7 3h11.5v15H7a1.5 1.5 0 0 0-1.5 1.5zM5.5 19.5A1.5 1.5 0 0 0 7 21h11.5v-3M9 7.5h6',
+  cart: 'M3.5 4.5h2l2.2 10.5h10l2-7.5H7M9 20a1.25 1.25 0 1 1 0-2.5A1.25 1.25 0 0 1 9 20zM17 20a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5z',
+  home: 'M4 11.5 12 4l8 7.5M6.5 9.5V20h11V9.5M10 20v-5.5h4V20',
+  cpu: 'M8 8h8v8H8zM9.5 9.5h5v5h-5zM12 3.5V6M12 18v2.5M3.5 12H6M18 12h2.5M7.5 5.5V7M16.5 5.5V7M7.5 17v1.5M16.5 17v1.5M5.5 7.5H7M17 7.5h1.5M5.5 16.5H7M17 16.5h1.5',
+  shield: 'M12 3.5 19 6v5.5c0 4.2-2.8 7.2-7 9-4.2-1.8-7-4.8-7-9V6zM9 12l2.2 2.2L15.5 10',
+};
+
+// A thread's icon: a known key draws its outline SVG, a short free string (an emoji, an abbreviation) renders as
+// text, and anything unset or unrecognized falls back to the folder.
+export function threadIcon(icon, size = 20) {
+  const key = typeof icon === 'string' ? icon.trim() : '';
+  if (key && THREAD_ICONS[key]) return svg(THREAD_ICONS[key], size);
+  if (key && [...key].length <= 4) {
+    const span = el('span', 'ticon-text');
+    span.style.fontSize = `${Math.round(size * 0.8)}px`;
+    span.textContent = key;
+    return span;
+  }
+  return svg(THREAD_ICONS.folder, size);
+}
+
 // Searchable archive sub-view shared by Agents, Tasks, and Threads.
 export function createArchiveView({ stateKey, backLabel, searchLabel = 'Search the archive', container, scrollEl, items, match, renderBody, onOpen, onChange }) {
   let open = false;

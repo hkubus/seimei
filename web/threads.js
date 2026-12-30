@@ -1,5 +1,5 @@
 // Project threads: setup modal, thread settings/details sheet, and quick menu.
-import { S, hooks, el, svg, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, getJSON, snack, ask, keep, ICON } from './util.js';
+import { S, hooks, el, svg, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, getJSON, snack, ask, keep, ICON, THREAD_ICONS, threadIcon } from './util.js';
 import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
 import { postJSON, patchJSON, deleteJSON, ARCH, LOCK, MODE_LABEL, MODE_NOTE, workerMetrics } from './agents.js';
 
@@ -9,6 +9,38 @@ export const PIN = 'M15 4.5l4.5 4.5-2.5 2.5-1.5-.5-3.5 3.5.5 2.5-1.5 1.5-3.5-3.5
 export const PLUS = 'M12 5v14M5 12h14';
 const FRESH = 'M4 12a8 8 0 1 0 2.3-5.6L4 8.5M4 4v4.5h4.5';
 const cap = (t) => (t ? t.charAt(0).toUpperCase() + t.slice(1) : '');
+
+// The shared icon picker: the 16 keys as one compact grid; tapping the active key clears back to the default folder.
+function iconPicker(initial, onChange) {
+  let cur = initial || null;
+  const wrap = el('div', 'icon-grid');
+  wrap.setAttribute('role', 'listbox');
+  wrap.setAttribute('aria-label', 'Project icon');
+  const sync = () => {
+    for (const b of wrap.children) {
+      const on = b.dataset.key === cur;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', String(on));
+    }
+  };
+  for (const key of Object.keys(THREAD_ICONS)) {
+    const b = el('button', 'icon-cell sl');
+    b.type = 'button';
+    b.dataset.key = key;
+    b.setAttribute('role', 'option');
+    b.setAttribute('aria-label', key);
+    b.title = key;
+    b.append(threadIcon(key, 22));
+    b.addEventListener('click', () => {
+      cur = cur === key ? null : key;
+      sync();
+      onChange(cur);
+    });
+    wrap.append(b);
+  }
+  sync();
+  return { el: wrap, value: () => cur, set: (v) => { cur = v || null; sync(); } };
+}
 
 S.threadsArchived = 0;
 S.threadsAll = null;
@@ -107,6 +139,8 @@ function buildConfigFields(initial, { isEdit = false } = {}) {
   name.value = initial.name || '';
   name.placeholder = 'Defaults to project';
   name.setAttribute('aria-label', 'Display name');
+
+  const icon = iconPicker(initial.icon, () => {});
 
   const projChipButtons = [];
   const syncChipSelection = () => {
@@ -210,6 +244,7 @@ function buildConfigFields(initial, { isEdit = false } = {}) {
     ...projChipParts,
     el('p', 'lab', 'Project'), project,
     el('p', 'lab', 'Folder'), folder, datalist,
+    el('p', 'lab', 'Icon'), icon.el,
   ];
   if (isEdit) {
     parts.push(el('p', 'lab', 'Display name'), name, optsWrap);
@@ -252,6 +287,7 @@ function buildConfigFields(initial, { isEdit = false } = {}) {
         name: rawName || proj,
         cwd,
         project: proj,
+        icon: icon.value() || null,
         harness: pick.harness || undefined,
         model: pick.model || undefined,
         effort: pick.effort || null,
@@ -284,6 +320,7 @@ function showCreateSheet(focusField) {
     name: '',
     cwd: '',
     project: '',
+    icon: '',
     harness: def.harness || S.defaultHarness || S.session?.harness || '',
     model: def.model || '',
     effort: def.effort || 'high',
@@ -354,6 +391,12 @@ export function threadSettingsSheet(t) {
   tuneRow('Permissions', MODE_LABEL[r.mode] || r.mode || 'Ask first', 'mode');
   tuneRow('Folder & Settings', r.cwd ? home(r.cwd) : 'Default', 'folder');
   parts.push(tunes);
+
+  // The project icon: one tap sets it, tapping the active key clears back to the default folder.
+  const picker = iconPicker(r.icon, (key) => {
+    patchThread(r.id, { icon: key }).then((updated) => { if (!updated) picker.set(r.icon); });
+  });
+  parts.push(el('p', 'lab', 'Icon'), picker.el);
 
   const facts = el('dl', 'kv');
   const fact = (k, v, cls) => v && facts.append(el('dt', null, k), el('dd', cls, v));
@@ -432,6 +475,7 @@ function editThreadSheet(r, target = null) {
     name: r.name,
     cwd: r.cwd,
     project: r.project,
+    icon: r.icon || '',
     harness: r.harness,
     model: r.model,
     effort: r.effort || '',

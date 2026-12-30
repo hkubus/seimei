@@ -6,7 +6,6 @@ import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, 
 import { openWorker } from './agents.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
 import { artifactCard } from './artifact.js';
-import { renderTasks } from './tasks.js';
 import { sentDictated } from './mic.js';
 import { tintLoader } from './loader.js';
 import { createOffscreenPing } from './ping.js';
@@ -26,7 +25,6 @@ export const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHei
 let pinned = true;
 let jumping = false;
 export const toBottom = () => {
-  if (S.lane === 'k') return;
   cancelScrollToBottom(log);
   jumping = false;
   log.scrollTop = Math.max(0, log.scrollHeight - log.clientHeight);
@@ -34,15 +32,10 @@ export const toBottom = () => {
   pinned = true;
   jumpState();
 };
-export const following = () => S.lane !== 'k' && pinned;
+export const following = () => pinned;
 // Only a move up lets go: a scroll event can come late (a background tab fires it on return), after the thread grew below.
 let lastTop = 0;
 log.addEventListener('scroll', () => {
-  if (S.lane === 'k') {
-    pinned = false;
-    jumpState();
-    return;
-  }
   const sh = log.scrollHeight, st = log.scrollTop, ch = log.clientHeight;
   if (jumping) {
     lastTop = st;
@@ -75,10 +68,6 @@ function jumpState(sh, st, ch) {
     if (!jump.hidden) jump.hidden = true;
     return;
   }
-  if (S.lane === 'k') {
-    if (!jump.hidden) jump.hidden = true;
-    return;
-  }
   if (sh === undefined) {
     sh = log.scrollHeight;
     st = log.scrollTop;
@@ -96,7 +85,6 @@ function jumpState(sh, st, ch) {
   if (revealed) positionJump();
 }
 function jumpToLatest() {
-  if (S.lane === 'k') return;
   const view = log.getBoundingClientRect();
   const cards = [...(S.lane === 't' ? traj : thread).querySelectorAll('.wcard.approval:not(.settled), .wcard.asking')];
   for (let i = cards.length - 1; i >= 0; i--) {
@@ -179,7 +167,7 @@ const offscreenPing = createOffscreenPing({
 });
 hooks.syncPing = () => offscreenPing.refreshVisibility();
 // Pictures loading, fonts swapping in and card buttons all grow the thread after it is drawn.
-const grow = new ResizeObserver(() => { if (pinned && !jumping && S.lane !== 'k') log.scrollTop = log.scrollHeight; });
+const grow = new ResizeObserver(() => { if (pinned && !jumping) log.scrollTop = log.scrollHeight; });
 grow.observe(thread);
 grow.observe(traj);
 
@@ -198,7 +186,7 @@ const ICONS = {
 };
 
 // Map built-in plugin tool prefixes onto mcp__seimei__ for shared phrasing.
-const ours = name => name.replace(/^mcp__(desktop|browser|computer|music|queue|watch)__/, 'mcp__seimei__');
+const ours = name => name.replace(/^mcp__(desktop|browser|music|queue|watch)__/, 'mcp__seimei__');
 
 function phrase(name, n) {
   name = ours(name);
@@ -923,7 +911,7 @@ function syncExpiryTimer() {
 }
 document.addEventListener('visibilitychange', syncExpiryTimer);
 
-const SUB = { desktop: 'Desktop action', browser: 'Browser action', computer: 'Computer action' };
+const SUB = { desktop: 'Desktop action', browser: 'Browser action' };
 
 function approvalSub(ev) {
   if (ev.options) return ev.sub || (ev.action === 'edit' ? home((ev.detail || '').split('\n')[0]).split('/').pop() : '');
@@ -1731,7 +1719,7 @@ function resets(t) {
 // A system line repeated within this many seconds counts up on the first one instead of showing again.
 const REPEAT = 900;
 
-// Events in lane "t" happened on their own (crates/core/src/events.rs): the trajectory renders them, the chat folds each run into one line.
+// Events in lane "t" happened on their own (crates/core/src/events.rs): the trajectory renders them, the chat leaves them out.
 // Swarm board and lifecycle events are trajectory material: what the swarm did on its own.
 const inTraj = (ev) => ev.lane === 't' || ev.type === 'swarm';
 
@@ -1855,8 +1843,6 @@ function anchor(text, id, lane) {
 
 // One instance appends live; a fresh one renders older pages for prepending.
 // The chat and the trajectory share the open question cards (asks), so a report in one settles a card in the other.
-// What the trajectory does within this long after a card settles is the card's own doing: its outcome line says it, no fold line.
-const AFTER_CARD = 300;
 
 function watchTrigText(baseWhy, updatedAt, count) {
   const head = baseWhy ? `after ${baseWhy}` : 'on its own';
@@ -1868,7 +1854,7 @@ function watchTrigText(baseWhy, updatedAt, count) {
 }
 
 export class Renderer {
-  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, pendingDone = null, watchMessages = null, newerWatches = null, replacedIds = null, newerReplaces = null, chatRepliedTo = null, replyFolds = null, global = false, onRowEvent = null, onRowRemoved = null } = {}) {
+  constructor(target, before = null, { lane = 'c', asks = new Map(), compact = false, completed = null, pendingDone = null, watchMessages = null, newerWatches = null, replacedIds = null, newerReplaces = null, global = false, onRowEvent = null, onRowRemoved = null } = {}) {
     this.target = target;
     this.before = before;
     this.lane = lane;
@@ -1882,8 +1868,6 @@ export class Renderer {
     this.newerWatches = newerWatches;
     this.replacedIds = replacedIds || new Map();
     this.newerReplaces = newerReplaces;
-    this.chatRepliedTo = chatRepliedTo || new Set();
-    this.replyFolds = replyFolds || new Map();
     this.watchByMsgId = new Map();
     this.turnWatchId = new Map();
     this.turnWhy = new Map();
@@ -1903,9 +1887,7 @@ export class Renderer {
     this.seenIds = new Set();
     // Shikigami whose "asks" card is still open: any later event about them settles it.
     this.asks = asks;
-    // Chat: the open fold line, the last message of the user's, and whether something sits after it.
-    this.folded = null;
-    this.betweenFold = null;
+    // Chat: the last message of the user's, and whether something sits after it.
     this.lastUser = null;
     this.between = false;
     // Recent user message anchors so a late reply from an earlier turn renders before the next user message.
@@ -1934,8 +1916,6 @@ export class Renderer {
     this.notes.clear();
     this.byId.clear();
     this.seenIds.clear();
-    this.folded = null;
-    this.betweenFold = null;
     this.lastUser = null;
     this.between = false;
     this.users = [];
@@ -2399,9 +2379,7 @@ export class Renderer {
 
   put(node, opts) {
     const isObj = opts && typeof opts === 'object' && !('nodeType' in opts);
-    const keepFold = isObj ? !!opts.keepFold : false;
     const before = isObj ? ('before' in opts ? opts.before : this.before) : (opts !== undefined ? opts : this.before);
-    if (!keepFold) this.folded = null;
     // The last thing drawn, when it is an approval card (add sets it after this)
     this.card = null;
     if (this.cur && !node.dataset.id) node.dataset.id = this.cur;
@@ -2434,82 +2412,6 @@ export class Renderer {
       this.day = dayKey(ev.t);
       this.put(el('div', 'note day', dayLabel(ev.t)));
     }
-  }
-
-  renderFold(f) {
-    const all = [...f.reports, ...f.notes];
-    const shown = all.slice(0, Math.max(1, Math.min(3, f.reports.length)));
-    const what = shown.join(', ') + (all.length > shown.length ? `${shown.length > 1 ? ',' : ''} and ${all.length - shown.length} more` : '');
-    f.node.replaceChildren(el('span', null, what), el('b', null, 'Trajectory'));
-  }
-
-  // Record a chat reply for a user turn and drop any "a reply to you" fold pill already emitted for it.
-  markChatReplied(re) {
-    if (this.lane !== 'c' || re == null || re === 0) return;
-    const key = String(re);
-    this.chatRepliedTo.add(key);
-    capSet(this.chatRepliedTo, 512);
-    const f = this.replyFolds.get(key);
-    if (!f) return;
-    this.replyFolds.delete(key);
-    f.replyRes.delete(key);
-    if (f.replyRes.size === 0) {
-      const idx = f.notes.indexOf('a reply to you');
-      if (idx >= 0) f.notes.splice(idx, 1);
-      if (f.otherGoto != null) f.node.dataset.goto = f.otherGoto;
-    }
-    if (f.reports.length === 0 && f.notes.length === 0) {
-      this.onRowRemoved?.(f.node);
-      f.node.remove();
-      if (this.folded === f) this.folded = null;
-      if (this.betweenFold === f) {
-        this.between = false;
-        this.betweenFold = null;
-      }
-    } else if (f.node.parentNode) {
-      this.renderFold(f);
-    }
-  }
-
-  // An event of the trajectory, seen from the chat: one line per run, naming what happened.
-  // A run with nothing to name (seimei handling the user's sessions on its own, say) leaves no line: the trajectory has it.
-  fold(ev) {
-    if (ev.type === 'tool_result' || ev.type === 'approval_done' || isQuietSystem(ev)) return;
-    if (this.card?.done && (ev.t || 0) - this.card.done <= AFTER_CARD) return;
-    const replyRe = ev.type === 'assistant' && ev.re != null && ev.re !== 0 ? String(ev.re) : null;
-    if (replyRe) {
-      // Skip trajectory-lane replies for a user turn that already has a chat reply or a fold pill.
-      if (this.chatRepliedTo.has(replyRe)) return;
-      const existing = this.replyFolds.get(replyRe);
-      if (existing && existing.node.parentNode) return;
-      if (existing) this.replyFolds.delete(replyRe);
-    }
-    const l = foldLabel(ev);
-    if (!l && !this.folded?.node.parentNode) return;
-    this.cur = ev.id;
-    this.daily(ev);
-    if (!this.folded?.node.parentNode) {
-      const node = this.put(el('button', 'fold sl'), { keepFold: true });
-      node.type = 'button';
-      node.dataset.goto = ev.id;
-      node.dataset.lane = 't';
-      this.folded = { node, reports: [], notes: [], replyRes: new Set(), otherGoto: null };
-      this.activity = null;
-      this.betweenFold = this.between ? null : this.folded;
-      this.between = true;
-    }
-    // Shikigami reports are named first; notes only when nothing else happened.
-    const f = this.folded;
-    if (replyRe) {
-      f.replyRes.add(replyRe);
-      this.replyFolds.set(replyRe, f);
-      capMap(this.replyFolds, 256);
-    } else if (l && f.otherGoto == null) {
-      f.otherGoto = ev.id;
-    }
-    const list = ev.type === 'worker' ? f.reports : f.notes;
-    if (l && !list.includes(l)) list.push(l);
-    this.renderFold(f);
   }
 
   note(ev) {
@@ -2669,7 +2571,7 @@ export class Renderer {
       if (!act) {
         act = new Activity();
         act.turnId = tid;
-        this.put(act.node, { keepFold: this.compact });
+        this.put(act.node);
         if (tid != null) {
           this.liveActivities.set(tid, act);
           capMap(this.liveActivities, 64);
@@ -2696,7 +2598,7 @@ export class Renderer {
       if (!act) {
         act = new Activity();
         act.turnId = tid;
-        this.put(act.node, { keepFold: this.compact });
+        this.put(act.node);
         if (tid != null) {
           this.liveActivities.set(tid, act);
           capMap(this.liveActivities, 64);
@@ -2721,10 +2623,6 @@ export class Renderer {
       return;
     }
     if (ev.type === 'user' || ev.type === 'assistant') {
-      if (ev.type === 'assistant') {
-        if (ev.re != null && ev.re !== 0) this.markChatReplied(ev.re);
-        if (!ev.from && ev.turn_id != null && ev.turn_id !== 0) this.markChatReplied(ev.turn_id);
-      }
       if (ev.type === 'user' && this.compact && !ev.parallel) {
         this.finishLegacy();
         this.legacy = { userId: ev.id, items: [], broken: false };
@@ -2885,11 +2783,9 @@ export class Renderer {
         }
         if (ev.parallel) {
           this.between = true;
-          this.betweenFold = null;
         } else {
           this.lastUser = ev.id;
           this.between = false;
-          this.betweenFold = null;
         }
       } else if (ev.quick) {
         if (ev.re != null) node.dataset.re = String(ev.re);
@@ -2910,7 +2806,6 @@ export class Renderer {
         if (ev.re > this.maxAnsweredRe) this.maxAnsweredRe = ev.re;
         this.insertHeader(node, anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
         this.between = false;
-        this.betweenFold = null;
       } else if (ev.re && ev.re > this.maxAnsweredRe) {
         this.maxAnsweredRe = ev.re;
       }
@@ -2929,7 +2824,6 @@ export class Renderer {
     // What the turn itself shows (lane c: a summoned card, a picture) does not come between.
     if (ev.lane !== 'c') {
       this.between = true;
-      this.betweenFold = null;
     }
     if (ev.type === 'system') {
       if (this.legacy && (ev.level === 'error' || ev.text === 'Stopped')) this.legacy.broken = true;
@@ -2981,8 +2875,6 @@ const completedTurns = new Map();
 const pendingDoneTurns = new Map();
 const watchMessages = new Map();
 const replacedMessages = new Map();
-const chatRepliedTo = new Set();
-const replyFolds = new Map();
 // Only non-null while processing a live event so history replay and scrollback never ping.
 let liveRowEvents = null;
 export const main = new Renderer(thread, null, {
@@ -2992,22 +2884,17 @@ export const main = new Renderer(thread, null, {
   pendingDone: pendingDoneTurns,
   watchMessages,
   replacedIds: replacedMessages,
-  chatRepliedTo,
-  replyFolds,
   global: true,
   onRowEvent: (info) => { if (liveRowEvents) liveRowEvents.push(info); },
   onRowRemoved: (node) => offscreenPing.removeNode(node),
 });
 const trail = new Renderer(traj, null, { lane: 't', asks, global: true });
 
-// One event, drawn where it belongs: the trajectory gets it whole, the chat a fold line.
+// One event, drawn where it belongs: the trajectory gets it whole, the chat leaves it out.
 function route(ev, chat = main, t = trail) {
   if (inTraj(ev)) {
     if (t.add(ev) === false) return false;
-    chat.fold(ev);
-  } else {
-    if (chat.add(ev) === false) return false;
-  }
+  } else if (chat.add(ev) === false) return false;
   return true;
 }
 
@@ -3070,7 +2957,7 @@ function syncWorking() {
   const hide = !(S.online && busy && !anyLiveIn(curParent)) || waiting;
   if (working.hidden === hide) return;
   working.hidden = hide;
-  if (!hide && S.lane !== 'k' && following()) requestAnimationFrame(toBottom);
+  if (!hide && following()) requestAnimationFrame(toBottom);
 }
 
 export function render() {
@@ -3355,9 +3242,9 @@ function hello() {
 
 S.lane = 'c';
 // Where each lane was left; null: at the bottom.
-const scrolls = { c: null, t: null, k: 0 };
+const scrolls = { c: null, t: null };
 
-const LANES = ['c', 't', 'k'];
+const LANES = ['c', 't'];
 // The lane being left, as a still copy of only the visible viewport children so long threads switch instantaneously.
 function slideOut(node, was, dir) {
   if (reduced()) return;
@@ -3394,7 +3281,7 @@ export function showLane(lane, goto = null) {
   if (lane !== S.lane) {
     // Lateral: the outgoing lane slides out to one side while the incoming one slides in from the other
     const dir = LANES.indexOf(lane) > LANES.indexOf(S.lane) ? 1 : -1;
-    const out = { c: thread, t: traj, k: $('tasks') }[S.lane];
+    const out = { c: thread, t: traj }[S.lane];
     const scroll = log.scrollTop;
     const viewH = log.clientHeight;
     const outOffset = out.offsetTop;
@@ -3411,32 +3298,19 @@ export function showLane(lane, goto = null) {
       }
     }
     const was = { top: outOffset - scroll, height: out.offsetHeight, scroll, offset: outOffset, viewH, visible };
-    scrolls[S.lane] = S.lane === 'k' ? log.scrollTop : (pinned ? null : log.scrollTop);
+    scrolls[S.lane] = pinned ? null : log.scrollTop;
     S.lane = lane;
     thread.hidden = lane !== 'c';
     traj.hidden = lane !== 't';
-    $('tasks').hidden = lane !== 'k';
     document.body.dataset.lane = lane;
-    for (const [id, l] of [['lt-chat', 'c'], ['lt-traj', 't'], ['lt-tasks', 'k']]) {
-      $(id).classList.toggle('on', l === lane);
-      $(id).setAttribute('aria-selected', String(l === lane));
-      $(id).tabIndex = l === lane ? 0 : -1;
-    }
-    log.setAttribute('aria-label', { c: 'Chat', t: 'Trajectory', k: 'Tasks' }[lane]);
-    if (lane === 'k') {
-      hooks.ensureTasks?.();
-      renderTasks();
-    }
+    log.setAttribute('aria-label', { c: 'Chat', t: 'Trajectory' }[lane]);
     for (const s of streams.values()) {
       s.node.hidden = s.lane !== (lane === 't' ? 't' : 'c');
     }
     syncWorking();
     updateComposer();
     hello();
-    if (lane === 'k') {
-      log.scrollTop = scrolls.k ?? 0;
-      pinned = false;
-    } else if (scrolls[lane] === null) {
+    if (scrolls[lane] === null) {
       toBottom();
     } else {
       log.scrollTop = scrolls[lane];
@@ -3445,26 +3319,14 @@ export function showLane(lane, goto = null) {
     jumpState();
     offscreenPing.refreshVisibility();
     slideOut(out, was, dir);
-    const into = { c: thread, t: traj, k: $('tasks') }[lane];
+    const into = { c: thread, t: traj }[lane];
     enter(into, `translateX(${dir * 25}%)`);
     if (!reduced()) into.animate([{ opacity: 0 }, { opacity: 0, offset: 0.25 }, { opacity: 1 }], { duration: 225, easing: 'linear(0, .241, .548, .757, .876, .938, .97, .986, .993, .997, 1)' });
     hooks.lift?.();
+    hooks.chrome?.();
   }
   if (goto && flash(lane === 't' ? traj : thread, goto)) pinned = nearBottom();
 }
-$('lt-chat').addEventListener('click', () => showLane('c'));
-$('lt-traj').addEventListener('click', () => showLane('t'));
-$('lt-tasks').addEventListener('click', () => showLane('k'));
-// Arrow keys move along the tablist, Home and End jump to its ends.
-$('ltabs').addEventListener('keydown', (e) => {
-  const dir = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
-  if (!dir && e.key !== 'Home' && e.key !== 'End') return;
-  e.preventDefault();
-  const i = LANES.indexOf(S.lane);
-  const next = e.key === 'Home' ? 0 : e.key === 'End' ? LANES.length - 1 : (i + dir + LANES.length) % LANES.length;
-  showLane(LANES[next]);
-  $({ c: 'lt-chat', t: 'lt-traj', k: 'lt-tasks' }[LANES[next]]).focus();
-});
 
 // ---------- history ----------
 
@@ -3479,8 +3341,6 @@ export function resetChat() {
   pendingDoneTurns.clear();
   watchMessages.clear();
   replacedMessages.clear();
-  chatRepliedTo.clear();
-  replyFolds.clear();
   approvals.clear();
   openApprovals.clear();
   outcomes.clear();
@@ -3533,8 +3393,6 @@ export function resetChatView({ threadId = null, events = [], state = null, from
   pendingDoneTurns.clear();
   watchMessages.clear();
   replacedMessages.clear();
-  chatRepliedTo.clear();
-  replyFolds.clear();
   said.clear();
   quotable.clear();
   approvals.clear();
@@ -3545,10 +3403,11 @@ export function resetChatView({ threadId = null, events = [], state = null, from
   trail.reset();
   scrolls.c = null;
   scrolls.t = null;
-  scrolls.k = 0;
   missed.c = missed.t = 0;
   S.activeThread = threadId;
   S.session = state || { connected: false, busy: false };
+  // Switching threads resets back to the chat lane.
+  showLane('c');
   loadDraft();
   autosize();
   loadHistory({ events, state: S.session, fromCache });
@@ -3599,7 +3458,7 @@ async function loadOlder(limit = 200) {
     const anchorT = traj.querySelector(':scope > :not(.older, .traj-empty)');
     const frag = document.createDocumentFragment();
     const fragT = document.createDocumentFragment();
-    const page = new Renderer(frag, null, { asks, compact: true, completed: completedTurns, pendingDone: pendingDoneTurns, newerWatches: watchMessages, newerReplaces: replacedMessages, chatRepliedTo, replyFolds, global: true });
+    const page = new Renderer(frag, null, { asks, compact: true, completed: completedTurns, pendingDone: pendingDoneTurns, newerWatches: watchMessages, newerReplaces: replacedMessages, global: true });
     const pageT = new Renderer(fragT, null, { lane: 't', asks, global: true });
     batching = true;
     try {
@@ -4228,7 +4087,7 @@ document.addEventListener('drop', (e) => {
   addFiles(files);
 });
 
-// A tap on a message shows when it was sent; on a shikigami card opens it; on a picture zooms; on a fold line or an anchor goes to what it names.
+// A tap on a message shows when it was sent; on a shikigami card opens it; on a picture zooms; on an anchor goes to what it names.
 function onTap(e) {
   if (press?.fired) return;
   const goto = e.target.closest('[data-goto]');

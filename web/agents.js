@@ -79,7 +79,10 @@ function markSeen(s) {
 
 let all = null;
 let allFetch = 0;
-let showAll = false;
+// The Finished disclosure on the Agents page survives a reload, like the per-thread groups do.
+const FIN_KEY = 'seimei.ag.finished';
+let finishedOpen = false;
+try { finishedOpen = localStorage.getItem(FIN_KEY) === '1'; } catch {}
 
 export function setWorkers(ev) {
   S.workers = ev.list;
@@ -437,6 +440,31 @@ function threadGroups() {
   });
 }
 
+// Finished swarms and done agents fold under one disclosure, collapsed until the user opens it.
+function finishedSection(nodes, count) {
+  const sec = el('section', `agroup ag-finished${finishedOpen ? ' open' : ''}`);
+  const headRow = el('div', 'ag-thead-row');
+  const toggle = el('button', 'ag-thead sl');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', String(finishedOpen));
+  const chev = svg(ICON.down, 18);
+  chev.classList.add('chev');
+  toggle.append(svg(ICON.arch, 18), el('b', 'ag-tname', `Finished (${count})`), chev);
+  toggle.addEventListener('click', () => {
+    finishedOpen = !finishedOpen;
+    try { localStorage.setItem(FIN_KEY, finishedOpen ? '1' : '0'); } catch {}
+    renderAgents();
+  });
+  headRow.append(toggle);
+  sec.append(headRow);
+  if (finishedOpen) {
+    const body = el('div', 'ag-tbody');
+    body.append(...nodes);
+    sec.append(body);
+  }
+  return sec;
+}
+
 function renderAgents() {
   if (arch.isOpen()) {
     const top = page.scrollTop;
@@ -450,22 +478,20 @@ function renderAgents() {
     .filter((x) => !x.archived);
   const by = (st) => items.filter((x) => x.state === st).sort((a, b) => b.since - a.since);
   const ask = by('ask'), work = by('work'), idle = by('idle');
-  const parts = [...swarmCards()];
+  // One given to the user (released) is with their sessions now; a paused one stays visible with the live rows.
+  const ended = (all || S.workers).filter((w) => !ACTIVE.has(w.state) && !w.archived && w.state !== 'released' && standalone(w)).sort((a, b) => b.updated - a.updated);
+  const paused = ended.filter((w) => w.state === 'paused');
+  const done = ended.filter((w) => w.state !== 'paused');
+  const parts = [...swarmCards(true)];
   if (ask.length) parts.push(group('Needs you', 'ask', ask));
   if (work.length) parts.push(group('Working', 'work', work));
+  if (paused.length) parts.push(group('Paused', 'done', paused.map(fromWorker)));
   if (idle.length) parts.push(group('Idle', 'idle', idle));
   parts.push(...threadGroups());
-  // One given to the user (released) is with their sessions now.
-  const done = (all || S.workers).filter((w) => !ACTIVE.has(w.state) && !w.archived && w.state !== 'released' && standalone(w)).sort((a, b) => b.updated - a.updated);
-  if (done.length) {
-    const shown = showAll ? done : done.slice(0, 15);
-    parts.push(group('Finished', 'done', shown.map(fromWorker)));
-    if (done.length > shown.length) {
-      const more = el('button', 'older sl', `Show all ${done.length}`);
-      more.type = 'button';
-      more.addEventListener('click', () => { showAll = true; renderAgents(); });
-      parts.push(more);
-    }
+  const finishedSwarms = swarmCards(false);
+  const finishedCount = done.length + finishedSwarms.length;
+  if (finishedCount) {
+    parts.push(finishedSection([...finishedSwarms, ...done.map((w) => row(fromWorker(w)))], finishedCount));
   }
   const archCount = archived().length;
   if (archCount) parts.push(arch.row(`${archCount} archived agent${archCount === 1 ? '' : 's'}`));

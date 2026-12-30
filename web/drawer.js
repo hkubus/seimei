@@ -1,9 +1,9 @@
-// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): brand + nested project threads, search, agents, watches, files; usage and settings at its foot.
-import { $, S, hooks, brand, el, svg, fmtPct, short, when, reduced, ICON, syncChildren, viewing, focusTrap } from './util.js';
+// The navigation drawer (M3 modal on compact, permanent rail at >=1080px): brand + nested project threads, search, tasks, agents, watches, files; usage and settings at its foot.
+import { $, S, hooks, brand, el, svg, fmtPct, short, when, reduced, ICON, syncChildren, viewing, focusTrap, threadIcon } from './util.js';
 import { fromWorker, fromSession, tile, pageOpen, activePage } from './agents.js';
 import { swarmPageOpen } from './swarms.js';
 import { PLUS, refreshAll, threadRowMenu } from './threads.js';
-import { WATCH_ICON, due, loadWatches } from './pages.js';
+import { WATCH_ICON, loadWatches } from './pages.js';
 import { tone, primaryUsageWindow } from './usage.js';
 import { sheetOpen } from './sheet.js';
 import { artifactOpen } from './artifact.js';
@@ -18,8 +18,9 @@ const isRail = () => desktop.matches;
 const CLOSE_FALLBACK_MS = 220;
 const FILES = 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 16l4.5-4.5 4 4 2.5-2.5L20 18M15.5 8.5v.01';
 const TUNE = 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4z';
-// How many recent rows Agents/Watches show; project threads nest directly under the brand row.
-const RECENT = { agents: 4, watches: 3 };
+const TASKS = 'M4.5 5.5l1.5 1.5 2.5-2.5M11 6h9M4.5 12l1.5 1.5 2.5-2.5M11 12.5h9M4.5 18.5l1.5 1.5 2.5-2.5M11 19h6';
+// How many recent rows Agents shows; project threads nest directly under the brand row.
+const RECENT = { agents: 4 };
 
 // Set by app.js: where a pick goes (a page, a thread, new thread modal, search hit).
 export const nav = { go: () => {}, thread: () => {}, newThread: () => {}, threadEvent: () => {}, agent: () => {}, chatEvent: () => {} };
@@ -130,7 +131,7 @@ try {
 const threadNodes = new Map();
 const archThreadNodes = new Map();
 const agentNodes = new Map();
-const watchNodes = new Map();
+const agentHeadNodes = new Map();
 
 function ensureUI() {
   if (ui) return ui;
@@ -173,9 +174,10 @@ function ensureUI() {
   });
 
   const search = item(svg(SEARCH, 22), 'Search', { run: () => nav.go('search') });
+  const tasks = item(svg(TASKS, 22), 'Tasks', { run: () => nav.go('tasks') });
   const hrs = [el('hr'), el('hr'), el('hr'), el('hr')];
   const hdAgents = head('Agents', () => nav.go('agents'));
-  const hdWatches = head('Watches', () => nav.go('watches'));
+  const watches = item(svg(WATCH_ICON.ping, 22), 'Watches', { run: () => nav.go('watches') });
   const files = item(svg(FILES, 22), 'Files', { run: () => nav.go('files') });
 
   const uRing = usageRing(0);
@@ -186,7 +188,7 @@ function ensureUI() {
   const settings = item(svg(TUNE, 22), 'Settings', { run: () => nav.go('settings') });
   foot.replaceChildren(usage, settings);
 
-  ui = { seimei, seimeiLbl, projHeadRow, projHead, projChev, threadTree, darch, darchLbl, search, hrs, hdAgents, hdWatches, files, usage, uFill, uTime, settings };
+  ui = { seimei, seimeiLbl, projHeadRow, projHead, projChev, threadTree, darch, darchLbl, search, tasks, hrs, hdAgents, watches, files, usage, uFill, uTime, settings };
   return ui;
 }
 
@@ -242,18 +244,24 @@ export function renderDrawer() {
     if (!rec) {
       const node = el('button', 'ditem sl dthread');
       node.type = 'button';
+      const iconEl = el('span', 'ticon');
+      iconEl.append(threadIcon(t.icon, 20));
       const lbl = el('span', 'lbl', t.name);
       const dotEl = el('i', 'tdot');
       dotEl.hidden = true;
-      node.append(lbl, dotEl);
+      node.append(iconEl, lbl, dotEl);
       node.addEventListener('click', () => pick(() => nav.thread(t.id)));
       node.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         const cur = S.threads.find((x) => x.id === t.id) || t;
         pick(() => threadRowMenu(cur));
       });
-      rec = { el: node, lbl, dotEl };
+      rec = { el: node, iconEl, iconKey: t.icon || '', lbl, dotEl };
       threadNodes.set(t.id, rec);
+    }
+    if (rec.iconKey !== (t.icon || '')) {
+      rec.iconEl.replaceChildren(threadIcon(t.icon, 20));
+      rec.iconKey = t.icon || '';
     }
     if (rec.lbl.textContent !== t.name) rec.lbl.textContent = t.name;
     if (cwd) {
@@ -287,16 +295,22 @@ export function renderDrawer() {
         if (!rec) {
           const node = el('button', 'ditem sl dthread-arch');
           node.type = 'button';
+          const iconEl = el('span', 'ticon');
+          iconEl.append(threadIcon(t.icon, 20));
           const lbl = el('span', 'lbl', t.name);
-          node.append(lbl);
+          node.append(iconEl, lbl);
           node.addEventListener('click', () => pick(() => nav.thread(t.id)));
           node.addEventListener('contextmenu', (e) => {
             e.preventDefault();
             const cur = S.threadsAll?.find((x) => x.id === t.id) || t;
             pick(() => threadRowMenu(cur));
           });
-          rec = { el: node, lbl };
+          rec = { el: node, iconEl, iconKey: t.icon || '', lbl };
           archThreadNodes.set(t.id, rec);
+        }
+        if (rec.iconKey !== (t.icon || '')) {
+          rec.iconEl.replaceChildren(threadIcon(t.icon, 20));
+          rec.iconKey = t.icon || '';
         }
         if (rec.lbl.textContent !== t.name) rec.lbl.textContent = t.name;
         if (cwd) {
@@ -319,26 +333,27 @@ export function renderDrawer() {
   }
 
   setOn(d.search, tab === 'search' && !hasOpen);
-  parts.push(d.hrs[0], d.search);
+  setOn(d.tasks, tab === 'tasks' && !hasOpen);
+  parts.push(d.hrs[0], d.search, d.tasks);
   setOn(d.hdAgents, tab === 'agents' && !hasOpen);
   parts.push(d.hrs[1], d.hdAgents);
 
+  // Recent agents grouped under compact project subheadings; asking and working sort first inside each group.
   const liveAgents = new Set();
+  const agentGroups = new Map();
   for (const x of recentAgents()) {
     const key = `${x.kind}:${x.id}`;
     liveAgents.add(key);
     const tileKey = `${x.state}:${!!x.bad}:${x.end || ''}:${x.name}:${x.project || ''}`;
-    const projText = x.project && x.project !== x.name ? x.project : '';
     const timeText = x.state === 'done' ? when(x.since) : short(x.since);
     const isActive = open?.kind === x.kind && String(open.id) === String(x.id);
     let rec = agentNodes.get(key);
     if (!rec) {
       const nameEl = el('b', null, x.name);
-      const projEl = el('small', null, projText);
       const timeEl = el('time', null, timeText);
       const tEl = miniTile(x);
-      const node = item(tEl, [nameEl, projEl], { cls: `ag ${x.state}`, on: isActive, run: () => nav.agent(x.kind, x.id), trail: timeEl });
-      rec = { el: node, tile: tEl, tileKey, nameEl, projEl, timeEl };
+      const node = item(tEl, [nameEl], { cls: `ag ${x.state}`, on: isActive, run: () => nav.agent(x.kind, x.id), trail: timeEl });
+      rec = { el: node, tile: tEl, tileKey, nameEl, timeEl };
       agentNodes.set(key, rec);
     } else {
       const cls = `ditem sl ag ${x.state}${isActive ? ' on' : ''}`;
@@ -346,7 +361,6 @@ export function renderDrawer() {
       if (isActive) rec.el.setAttribute('aria-current', 'page');
       else rec.el.removeAttribute('aria-current');
       if (rec.nameEl.textContent !== x.name) rec.nameEl.textContent = x.name;
-      if (rec.projEl.textContent !== projText) rec.projEl.textContent = projText;
       if (rec.timeEl.textContent !== timeText) rec.timeEl.textContent = timeText;
       if (rec.tileKey !== tileKey) {
         const nextTile = miniTile(x);
@@ -355,32 +369,23 @@ export function renderDrawer() {
         rec.tileKey = tileKey;
       }
     }
-    parts.push(rec.el);
+    const proj = (x.project || '').trim() || 'general';
+    if (!agentGroups.has(proj)) agentGroups.set(proj, []);
+    agentGroups.get(proj).push(rec.el);
   }
   for (const k of [...agentNodes.keys()]) if (!liveAgents.has(k)) agentNodes.delete(k);
-  setOn(d.hdWatches, tab === 'watches' && !hasOpen);
-  parts.push(d.hrs[2], d.hdWatches);
-
-  const liveWatches = new Set();
-  for (const w of S.watches.slice(0, RECENT.watches)) {
-    const key = `${w.id}:${w.group || 'ping'}:${w.title}`;
-    liveWatches.add(key);
-    const dueText = w.group === 'time' ? due(w.at) : '';
-    let rec = watchNodes.get(key);
-    if (!rec) {
-      const timeEl = el('time', null, dueText);
-      timeEl.hidden = !dueText;
-      const node = item(svg(WATCH_ICON[w.group] || WATCH_ICON.ping, 22), w.title, { run: () => nav.go('watches'), trail: timeEl });
-      rec = { el: node, timeEl };
-      watchNodes.set(key, rec);
-    } else {
-      if (rec.timeEl.textContent !== dueText) rec.timeEl.textContent = dueText;
-      rec.timeEl.hidden = !dueText;
+  for (const [proj, nodes] of agentGroups) {
+    let h = agentHeadNodes.get(proj);
+    if (!h) {
+      h = el('div', 'dgrp-hd', proj);
+      agentHeadNodes.set(proj, h);
     }
-    parts.push(rec.el);
+    parts.push(h, ...nodes);
   }
-  for (const k of [...watchNodes.keys()]) if (!liveWatches.has(k)) watchNodes.delete(k);
-  parts.push(d.hrs[3]);
+  for (const k of [...agentHeadNodes.keys()]) if (!agentGroups.has(k)) agentHeadNodes.delete(k);
+  setOn(d.watches, tab === 'watches' && !hasOpen);
+  setBadge(d.watches, S.watches.length);
+  parts.push(d.hrs[2], d.watches, d.hrs[3]);
   setOn(d.files, tab === 'files' && !hasOpen);
   parts.push(d.files);
   syncChildren(list, parts);

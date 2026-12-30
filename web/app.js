@@ -8,7 +8,7 @@ import { showWatches, showFiles, loadWatches } from './pages.js';
 import { showSearch } from './search.js';
 import { nav, renderDrawer, drawerOpen, closeDrawer, drawerPop } from './drawer.js';
 import { setUsage, renderUsage } from './usage.js';
-import { setTasks, loadTasks, tasksArchOpen, closeTasksArch, setTaskProjectFilter } from './tasks.js';
+import { setTasks, loadTasks, renderTasks, tasksArchOpen, closeTasksArch, setTaskProjectFilter } from './tasks.js';
 import { setSwarms, swarmEvent, openSwarm, closeSwarm, swarmPageOpen, activeSwarmComposer } from './swarms.js';
 import { account } from './account.js';
 import './local.js';
@@ -70,11 +70,11 @@ function getThreadCache(id) {
 // ---------- pages ----------
 
 // The drawer's destinations; chat is home (project threads nest directly under brand).
-const TABS = ['chat', 'search', 'agents', 'watches', 'files', 'usage', 'settings'];
-const TITLES = { search: 'Search', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
+const TABS = ['chat', 'search', 'tasks', 'agents', 'watches', 'files', 'usage', 'settings'];
+const TITLES = { search: 'Search', tasks: 'Tasks', agents: 'Agents', watches: 'Watches', files: 'Files', usage: 'Usage', settings: 'Settings' };
 const titleFor = (tab) => (tab === 'chat' ? brand() : TITLES[tab]);
 const pages = Object.fromEntries(TABS.map((t) => [t, $(t === 'chat' ? 'log' : t)]));
-const SHOW = { search: showSearch, agents: showAgents, watches: showWatches, files: showFiles, usage: renderUsage };
+const SHOW = { search: showSearch, tasks: () => { renderTasks(); loadTasks(); }, agents: showAgents, watches: showWatches, files: showFiles, usage: renderUsage };
 
 function show(tab) {
   if (!TABS.includes(tab)) tab = 'chat';
@@ -88,9 +88,8 @@ function show(tab) {
   if (was && was !== tab && !reduced()) pages[tab].animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing: 'linear(0, .241, .548, .757, .876, .938, .97, .986, .993, .997, 1)' });
   if (tab === 'chat') {
     // Back at the bottom only if the reader was following when they left
-    if (was !== 'chat' && S.lane !== 'k' && following()) requestAnimationFrame(toBottom);
+    if (was !== 'chat' && following()) requestAnimationFrame(toBottom);
     if (S.lane === 't') showLane('t');
-    else if (S.lane === 'k') ensureTasks();
   } else SHOW[tab]?.();
   chrome();
   lift();
@@ -103,7 +102,7 @@ function show(tab) {
 let liftFrame = 0;
 function lift() {
   const sc = pages[S.tab];
-  const off = S.tab === 'chat' && S.lane !== 'k' ? !nearBottom() : sc.scrollTop > 0;
+  const off = S.tab === 'chat' ? !nearBottom() : sc.scrollTop > 0;
   document.body.classList.toggle('lifted', off);
 }
 hooks.lift = lift;
@@ -305,6 +304,8 @@ $('thread-settings').addEventListener('click', () => {
   const t = findThread(S.activeThread);
   if (t) threadSettingsSheet(t);
 });
+// The header's trajectory toggle: Chat and Trajectory are two lanes of the same thread.
+$('traj-btn').addEventListener('click', () => showLane(S.lane === 't' ? 'c' : 't'));
 
 function openFromHash(hash) {
   const th = hash.match(/^#thread=(.+)$/)?.[1];
@@ -388,7 +389,7 @@ initAutofocus({
   activeComposer: () => {
     if (swarmPageOpen()) return activeSwarmComposer();
     if (pageOpen()) return activePageComposer();
-    if (S.tab !== 'chat' || S.lane === 'k' || S.onCall || document.body.classList.contains('offline')) return null;
+    if (S.tab !== 'chat' || S.onCall || document.body.classList.contains('offline')) return null;
     const lane = S.lane === 't' ? $('traj') : $('thread');
     // Never redirect typing or paste away from an unsettled secret card into the chat.
     if (lane?.querySelector('.wcard.approval.secret:not(.settled)')) return null;
@@ -420,6 +421,9 @@ function chrome() {
   $('harness').textContent = projBadge;
   $('talk').hidden = !(S.voice && !S.onCall && S.tab === 'chat' && !S.activeThread);
   $('thread-settings').hidden = !(S.tab === 'chat' && S.activeThread);
+  const trajBtn = $('traj-btn');
+  trajBtn.hidden = S.tab !== 'chat';
+  trajBtn.setAttribute('aria-pressed', String(S.lane === 't'));
   $('status').dataset.s = s;
   $('status-text').textContent = text;
   // Idle and working go without saying in the chat (its working line shows a turn); only problems and asks show.
@@ -581,7 +585,6 @@ let retryDelay = 2000;
 let watchdogTimer = 0;
 let hideTimer = 0;
 let presenceTimer = 0;
-let tasksStale = false;
 let connGen = 0;
 // Set once the page has its history (or the kept chat): before that, a stream from id 0 would replay the whole log.
 let ready = false;
@@ -617,13 +620,6 @@ function resetWatchdog() {
     }
   }, SILENT);
 }
-
-function ensureTasks() {
-  if (!tasksStale) return;
-  tasksStale = false;
-  loadTasks();
-}
-hooks.ensureTasks = ensureTasks;
 
 function suspendStream() {
   hideTimer = 0;
@@ -677,9 +673,8 @@ function connect() {
     if (gen !== connGen) return;
     replayingReset = false;
     retryDelay = 2000;
-    // The board's changes while away went by on the stream: refresh now if visible, else when the Tasks lane opens.
-    tasksStale = true;
-    if (S.tab === 'chat' && S.lane === 'k') ensureTasks();
+    // The board's changes while away went by on the stream: refresh now if the Tasks page is visible.
+    if (S.tab === 'tasks') loadTasks();
     refreshPage();
     refreshActiveThread();
     S.online = true;

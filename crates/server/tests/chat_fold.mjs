@@ -1,4 +1,5 @@
-// DOM-stub tests for web/chat.js Renderer: trajectory reply folding, chat-reply suppression, and in-place/hidden fold continuity.
+// DOM-stub tests for web/chat.js Renderer: trajectory-lane events stay out of the chat lane (no fold pills),
+// chat replies keep their quote anchors, and in-place/hidden events render continuously.
 import { registerHooks } from 'node:module';
 
 function makeClassList(el) {
@@ -404,7 +405,6 @@ function makePair(opts = {}) {
   const route = (ev) => {
     if (ev.lane === 't') {
       traj.add(ev);
-      chat.fold(ev);
     } else {
       chat.add(ev);
     }
@@ -457,35 +457,39 @@ function makePair(opts = {}) {
   check('prod scenario replay: same messages', live.msgs().map((m) => m.id), replay.msgs().map((m) => m.id));
 }
 
-// 2. Live order where trajectory: replies arrive BEFORE the first lane:"c" reply for ev.re.
+// 2. Live order where trajectory: replies arrive BEFORE the first lane:"c" reply for ev.re: they stay out of chat.
 {
   const p = makePair();
   p.route({ id: 100, type: 'user', text: 'start build', lane: 'c', t: 1700000100 });
   p.route({ id: 101, type: 'assistant', text: 'traj 1', lane: 't', re: 100, why: 'your message', turn: 101, t: 1700000101 });
-  check('traj-first: temporary single pill while no chat reply yet', [{ text: 'a reply to you', goto: '101' }], p.folds());
+  check('traj-first: no pill while no chat reply yet', [], p.folds());
+  check('traj-first: chat shows only the user message so far', ['100'], p.msgs().map((m) => m.id));
   p.route({ id: 102, type: 'tool', tool_id: 'b1', name: 'Bash', summary: 'build', lane: 'c', turn_id: 100, t: 1700000102 });
   p.route({ id: 103, type: 'tool_result', tool_id: 'b1', text: 'ok', error: false, lane: 'c', turn_id: 100, t: 1700000103 });
   p.route({ id: 104, type: 'assistant', text: 'traj 2', lane: 't', re: 100, why: 'your message', turn: 104, t: 1700000104 });
-  check('traj-first: second traj reply does not stack a second pill', [{ text: 'a reply to you', goto: '101' }], p.folds());
+  check('traj-first: second traj reply still leaves chat clean', [], p.folds());
   p.route({ id: 105, type: 'assistant', text: 'Build green.', lane: 'c', re: 100, turn_id: 100, t: 1700000105 });
   p.route({ id: 106, type: 'turn_done', lane: 'c', turn_id: 100, final_id: 105, re: 100, steps: 1, tools: 1, duration: 5, t: 1700000105 });
-  check('traj-first: chat reply removes temporary fold pill', [], p.folds());
+  check('traj-first: no pill after the chat reply either', [], p.folds());
   check('traj-first: chat reply has no spurious quote anchor', false, p.msgs()[1].hasAnchor);
   check('traj-first: both trajectory replies kept in trajectory tab', 2, p.msgs(p.trajBox).length);
 }
 
-// 3. Mixed fold pill (trajectory reply + worker done) keeps worker label and updates goto when chat reply arrives.
+// 3. A trajectory reply plus a worker done event never surface in chat; both live in the trajectory tab.
 {
   const p = makePair();
   p.route({ id: 200, type: 'user', text: 'deploy', lane: 'c', t: 1700000200 });
   p.route({ id: 201, type: 'assistant', text: 'working', lane: 't', re: 200, why: 'your message', turn: 201, t: 1700000201 });
   p.route({ id: 202, type: 'worker', event: 'done', name: 'dev', worker: 'w1', text: 'ok', lane: 't', t: 1700000202 });
-  check('mixed fold before chat reply', [{ text: 'dev finished and 1 more', goto: '201' }], p.folds());
+  check('mixed events: zero fold pills in chat', [], p.folds());
+  check('mixed events: chat shows only the user message', ['200'], p.msgs().map((m) => m.id));
   p.route({ id: 203, type: 'assistant', text: 'Deployed.', lane: 'c', re: 200, turn_id: 200, t: 1700000203 });
-  check('mixed fold strips reply-to-you and points goto at worker', [{ text: 'dev finished', goto: '202' }], p.folds());
+  check('mixed events: still zero fold pills after the chat reply', [], p.folds());
+  check('mixed events: chat has user and reply only', ['200', '203'], p.msgs().map((m) => m.id));
+  check('mixed events: trajectory got the reply and the worker card', 2, p.trajBox.children.filter((n) => n.classList.contains('msg') || n.classList.contains('wcard') || n.classList.contains('report')).length);
 }
 
-// 4. Trajectory-only user turn (zero lane:"c" replies, multiple interleaved trajectory: replies) -> at most one pill.
+// 4. Trajectory-only user turn (zero lane:"c" replies, multiple interleaved trajectory: replies) -> chat stays clean.
 {
   const p = makePair();
   p.route({ id: 300, type: 'user', text: 'quiet check', lane: 'c', t: 1700000300 });
@@ -495,11 +499,12 @@ function makePair(opts = {}) {
   p.route({ id: 304, type: 'assistant', text: 'traj B', lane: 't', re: 300, why: 'your message', turn: 304, t: 1700000304 });
   p.route({ id: 305, type: 'update', text: 'still checking', lane: 'c', turn_id: 300, t: 1700000305 });
   p.route({ id: 306, type: 'assistant', text: 'traj C', lane: 't', re: 300, why: 'your message', turn: 306, t: 1700000306 });
-  check('trajectory-only turn: at most one fold pill', [{ text: 'a reply to you', goto: '301' }], p.folds());
+  check('trajectory-only turn: zero fold pills', [], p.folds());
+  check('trajectory-only turn: chat shows only the user message', ['300'], p.msgs().map((m) => m.id));
   check('trajectory-only turn: all 3 replies in trajectory tab', 3, p.msgs(p.trajBox).length);
 }
 
-// 5. In-place replaces edits and hidden/trace-only events do not split an open fold pill into adjacent duplicates.
+// 5. In-place replaces edits and hidden/trace-only events render continuously with no fold pills anywhere.
 {
   const p = makePair();
   p.route({ id: 400, type: 'user', text: 'run task', lane: 'c', t: 1700000400 });
@@ -514,29 +519,34 @@ function makePair(opts = {}) {
   p.route({ id: 409, type: 'worker', event: 'done', name: 'beta', worker: 'wb', text: 'ok', lane: 't', t: 1700000409 });
   p.route({ id: 410, type: 'assistant', text: 'Done.', lane: 'c', re: 400, turn_id: 400, replaces: 403, t: 1700000410 });
   p.route({ id: 411, type: 'turn_done', lane: 'c', turn_id: 400, final_id: 410, re: 400, steps: 3, tools: 1, interim: 2, duration: 10, t: 1700000410 });
-  check('in-place and hidden events keep one merged fold pill', [{ text: 'alpha finished, beta finished', goto: '402' }], p.folds());
+  check('in-place and hidden events: zero fold pills', [], p.folds());
+  check('in-place and hidden events: one user bubble and one assistant bubble', ['400', '401'], p.msgs().map((m) => m.id));
+  check('in-place and hidden events: assistant bubble carries the turn trace', true, p.msgs()[1].hasTrace);
 }
 
-// 6. Scrollback page boundary (DocumentFragment) sharing chatRepliedTo and replyFolds suppresses across pages.
+// 6. Scrollback page boundary (DocumentFragment): an older page renders its own events with no fold pills,
+// and trajectory events on it go to the trajectory fragment only.
 {
-  const chatRepliedTo = new Set();
-  const replyFolds = new Map();
-  const newer = makePair({ chatRepliedTo, replyFolds });
+  const newer = makePair();
   // Newer page has chat reply for 500 and traj-only reply for 600.
   newer.route({ id: 505, type: 'assistant', text: 'Final 500.', lane: 'c', re: 500, turn_id: 500, t: 1700000505 });
   newer.route({ id: 605, type: 'assistant', text: 'traj 600', lane: 't', re: 600, why: 'your message', turn: 605, t: 1700000605 });
-  check('scrollback newer: temporary pill for 600 before older page loads', [{ text: 'a reply to you', goto: '605' }], newer.folds());
+  check('scrollback newer: zero fold pills', [], newer.folds());
 
   const frag = makeFragment();
-  const page = new Renderer(frag, null, { compact: true, chatRepliedTo, replyFolds, global: true });
-  // Older page has traj reply for 500 (suppressed because newer saw chat reply 505) and chat reply for 600 (clears newer's pill).
-  page.fold({ id: 501, type: 'assistant', text: 'traj 500', lane: 't', re: 500, why: 'your message', turn: 501, t: 1700000501 });
+  const fragT = makeFragment();
+  const page = new Renderer(frag, null, { compact: true, global: true });
+  const pageT = new Renderer(fragT, null, { lane: 't', global: true });
+  // Older page has a traj reply for 500 and a chat reply for 600.
+  pageT.add({ id: 501, type: 'assistant', text: 'traj 500', lane: 't', re: 500, why: 'your message', turn: 501, t: 1700000501 });
   page.add({ id: 601, type: 'assistant', text: 'Chat 600.', lane: 'c', re: 600, turn_id: 600, t: 1700000601 });
   check('scrollback older: zero fold pills on older page', [], frag.children.filter((n) => n.classList.contains('fold')));
-  check('scrollback newer: stale pill for 600 removed when older page loads chat reply', [], newer.folds());
+  check('scrollback older: traj reply lands in the trajectory fragment', 1, fragT.children.filter((n) => n.classList.contains('msg')).length);
+  check('scrollback older: chat reply lands in the chat fragment', ['601'], frag.children.filter((n) => n.classList.contains('msg')).map((n) => String(n.dataset.id)));
+  check('scrollback newer: untouched by the older page', [], newer.folds());
 }
 
-// 7. Trajectory reply before an interleaved Alongside Q&A still clears when the main chat reply arrives, keeping its quote anchor.
+// 7. Trajectory reply before an interleaved Alongside Q&A still keeps the main reply's quote anchor, with no pills.
 {
   const p = makePair();
   p.route({ id: 700, type: 'user', text: 'main task', lane: 'c', t: 1700000700 });
@@ -544,7 +554,7 @@ function makePair(opts = {}) {
   p.route({ id: 702, type: 'user', text: 'quick q', lane: 'c', parallel: true, t: 1700000702 });
   p.route({ id: 703, type: 'assistant', text: 'quick a', lane: 'c', re: 702, quick: true, turn_id: 702, t: 1700000703 });
   p.route({ id: 704, type: 'assistant', text: 'Main done.', lane: 'c', re: 700, turn_id: 700, t: 1700000704 });
-  check('interleaved parallel: temporary fold pill cleared even after fold closed', [], p.folds());
+  check('interleaved parallel: zero fold pills', [], p.folds());
   check('interleaved parallel: main reply keeps quote anchor because parallel msg intervened', true, p.msgs().at(-1).hasAnchor);
 }
 
@@ -611,10 +621,12 @@ function makePair(opts = {}) {
   check('quiet notices: reply keeps no spurious quote anchor', false, p.msgs()[1].hasAnchor);
   check('quiet notices: all 4 notices kept in trajectory tab', 4, p.trajBox.children.filter((n) => n.classList.contains('note') && !n.classList.contains('day')).length);
 
-  // Actionable warnings and errors still appear in chat.
+  // A trajectory-lane warning stays in the trajectory tab, out of chat; a chat-lane error still renders in chat.
   p.route({ id: 956, type: 'system', level: 'warn', lane: 't', text: '5-hour 80.00% used, resets 14:00', t: 1700000956 });
   p.route({ id: 957, type: 'system', level: 'error', lane: 'c', text: 'Turn failed: timeout', t: 1700000957 });
-  check('actionable warn still folds into chat', [{ text: '5-hour 80.00% used, resets 14:00', goto: '956' }], p.folds());
+  check('actionable warn: zero fold pills in chat', [], p.folds());
+  check('actionable warn stays in the trajectory tab', true, p.trajBox.children.some((n) => n.classList.contains('note') && n.textContent.includes('5-hour 80.00% used')));
+  check('actionable warn absent from chat', false, p.chatBox.children.some((n) => n.textContent.includes('5-hour 80.00% used')));
   check('real error note still renders in chat', 1, p.chatBox.children.filter((n) => n.classList.contains('note') && n.classList.contains('error')).length);
 
   // Single-lane worker/side-thread renderer hides legacy or quiet cache invalidation notices too.

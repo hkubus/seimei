@@ -125,10 +125,10 @@ function swarmCard(s, { chat = false } = {}) {
 const cardSign = (s) => JSON.stringify([s.title, s.status, s.hop_count, s.max_hops, s.cost_usd, s.tokens,
   (s.members || []).map((m) => `${m.name}:${m.state}`).join(',')]);
 
-// The swarm cards for the Agents page, above the worker groups renderAgents draws.
-// Returns the nodes (empty when no swarm exists) so renderAgents keeps one replaceChildren.
-export function swarmCards() {
-  return S.swarms.map((s) => swarmCard(s));
+// The swarm cards for the Agents page: live ones (running or paused) above the worker groups renderAgents draws,
+// finished ones inside its Finished disclosure. Returns the nodes so renderAgents keeps one replaceChildren.
+export function swarmCards(live = true) {
+  return S.swarms.filter((s) => (s.status === 'running' || s.status === 'paused') === live).map((s) => swarmCard(s));
 }
 
 // ---------- chat summary cards ----------

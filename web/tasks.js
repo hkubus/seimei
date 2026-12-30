@@ -1,4 +1,4 @@
-// The Tasks lane, two views behind one connected button group; the stream sends the whole board on every change.
+// The Tasks page, two views behind one connected button group; the stream sends the whole board on every change.
 // Now: what needs the user, what runs and how far, and each shikigami's next.
 // All tasks: one row per project; done items fold into "N done", and work done over a day ago goes to the Archived row.
 // The user ticks their own tasks (with Undo); a task with a shikigami opens its page.
@@ -431,7 +431,7 @@ const arch = createArchiveView({
   stateKey: 'tarch',
   backLabel: 'Back to tasks',
   container: root,
-  scrollEl: () => root().parentElement,
+  scrollEl: root,
   items: () => {
     const seen = new Set(archList.map((t) => t.id));
     return [...board.tasks.filter((t) => t.state === 'done' && !seen.has(t.id)), ...archList]
