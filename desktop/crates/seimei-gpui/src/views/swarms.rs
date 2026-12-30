@@ -1,10 +1,13 @@
 //! Swarms UI: Agents/Chat summary cards, `[swarm: title]` pills, Tasks chips, Trajectory rows,
 //! full-screen swarm page (roster, board, actions, composer), and worktree-aware close sheet.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use gpui::prelude::*;
-use gpui::{AnimationExt, Context, Div, ElementId, FontWeight, Hsla, MouseButton, SharedString, div, px};
+use gpui::{AnimationExt, Context, Div, ElementId, FontWeight, Hsla, MouseButton, SharedString, Window, div, px};
 use seimei_client::format::{clock_local, phase_ms, shape_of};
-use seimei_client::models::{EventRecord, SwarmInfo, SwarmMemberInfo, WorkerInfo};
+use seimei_client::models::{EventRecord, SwarmInfo, SwarmMemberInfo, SwarmPostInfo, WorkerInfo};
 
 use crate::app::SeimeiApp;
 use crate::assets::{Icon, icon};
@@ -15,6 +18,140 @@ use crate::components::widgets::{
 use crate::motion::{effects_fast, fade_in_fast_animation, is_reduced_motion, spatial_fast};
 use crate::shapes::shaped_badge;
 use crate::theme::{AlphaExt, M3Shape, M3Type, SeimeiTheme, state_layer_hover, state_layer_press, tabular_font};
+
+const SWARM_VIRT_MIN_ITEMS: usize = 24;
+const SWARM_VIRT_ITEM_GAP: f32 = 8.0;
+const SWARM_VIRT_DEFAULT_H: f32 = 96.0;
+const SWARM_VIRT_OVERSCAN_PX: f32 = 650.0;
+const SWARM_VIRT_MAX_MEASURED: usize = 2000;
+
+fn estimate_swarm_post_height(post: &SwarmPostInfo, content_w: f32) -> f32 {
+    let chars_per_line = ((content_w - 40.0).max(200.0) / 8.0).max(24.0);
+    let mut lines = 0.0_f32;
+    for raw_line in post.text.split('\n') {
+        let len = raw_line.chars().count() as f32;
+        lines += (len / chars_per_line).ceil().max(1.0);
+    }
+    let has_mentions = post.mentions.iter().any(|m| m.as_str() != "coordinator");
+    let mention_h = if has_mentions { 26.0 } else { 0.0 };
+    (48.0 + mention_h + lines * 22.0).clamp(64.0, 960.0)
+}
+
+#[derive(Default)]
+struct SwarmBoardVirtCache {
+    swarm_id: String,
+    width_bucket: u32,
+    board_top_y: f32,
+    heights: Vec<f32>,
+    post_keys: Vec<(u64, usize)>,
+    measured: HashMap<(u64, usize), f32>,
+}
+
+impl SwarmBoardVirtCache {
+    fn sync_posts(&mut self, swarm_id: &str, width_bucket: u32, posts: &[SwarmPostInfo], content_w: f32) {
+        if self.swarm_id != swarm_id || self.width_bucket != width_bucket {
+            self.swarm_id.clear();
+            self.swarm_id.push_str(swarm_id);
+            self.width_bucket = width_bucket;
+            self.board_top_y = 0.0;
+            self.measured.clear();
+        }
+        self.post_keys.clear();
+        self.post_keys.reserve(posts.len());
+        self.heights.clear();
+        self.heights.reserve(posts.len());
+        for (idx, p) in posts.iter().enumerate() {
+            let key = (if p.id > 0 { p.id } else { idx as u64 + 1 }, p.text.len());
+            self.post_keys.push(key);
+            let h = self.measured.get(&key).copied().unwrap_or_else(|| estimate_swarm_post_height(p, content_w));
+            self.heights.push(h);
+        }
+        if self.measured.len() > SWARM_VIRT_MAX_MEASURED {
+            let live: std::collections::HashSet<(u64, usize)> = self.post_keys.iter().copied().collect();
+            self.measured.retain(|k, _| live.contains(k));
+        }
+    }
+
+    fn record_measured(&mut self, slot_idx: usize, key: (u64, usize), measured: f32) -> f32 {
+        let prev = self.heights.get(slot_idx).copied().unwrap_or(SWARM_VIRT_DEFAULT_H);
+        if measured > 0.5 {
+            if let Some(slot) = self.heights.get_mut(slot_idx) {
+                *slot = measured;
+            }
+            self.measured.insert(key, measured);
+            measured - prev
+        } else {
+            0.0
+        }
+    }
+
+    fn slot_top(&self, slot_idx: usize) -> f32 {
+        if slot_idx == 0 {
+            0.0
+        } else {
+            let end = slot_idx.min(self.heights.len());
+            self.heights[..end].iter().sum::<f32>() + (end as f32) * SWARM_VIRT_ITEM_GAP
+        }
+    }
+
+    /// Computes `(start, end, top_pad, bot_pad)` for the visible slice of board posts plus overscan.
+    fn window_for(&self, board_scroll_y: f32, vp_h: f32) -> (usize, usize, f32, f32) {
+        let n = self.heights.len();
+        if n <= SWARM_VIRT_MIN_ITEMS {
+            return (0, n, 0.0, 0.0);
+        }
+        let (start, end) = if vp_h <= 1.0 {
+            (n.saturating_sub(SWARM_VIRT_MIN_ITEMS), n)
+        } else {
+            let min_y = (board_scroll_y - SWARM_VIRT_OVERSCAN_PX).max(0.0);
+            let max_y = board_scroll_y + vp_h + SWARM_VIRT_OVERSCAN_PX;
+            let mut y = 0.0_f32;
+            let mut first = n;
+            let mut last = 0usize;
+            for (i, &h) in self.heights.iter().enumerate() {
+                let top = y;
+                let bot = top + h;
+                if bot >= min_y && top <= max_y {
+                    if first == n {
+                        first = i;
+                    }
+                    last = i + 1;
+                }
+                y = bot + SWARM_VIRT_ITEM_GAP;
+            }
+            if first >= last {
+                if y > 0.0 && board_scroll_y >= y * 0.5 {
+                    (n.saturating_sub(SWARM_VIRT_MIN_ITEMS), n)
+                } else {
+                    (0, SWARM_VIRT_MIN_ITEMS.min(n))
+                }
+            } else {
+                (first, last)
+            }
+        };
+        let top_pad = if start > 0 {
+            self.heights[..start].iter().sum::<f32>() + (start as f32) * SWARM_VIRT_ITEM_GAP
+        } else {
+            0.0
+        };
+        let bot_count = n.saturating_sub(end);
+        let bot_pad = if bot_count > 0 {
+            self.heights[end..].iter().sum::<f32>() + (bot_count as f32) * SWARM_VIRT_ITEM_GAP
+        } else {
+            0.0
+        };
+        (start, end, top_pad, bot_pad)
+    }
+}
+
+thread_local! {
+    static SWARM_VIRT: RefCell<SwarmBoardVirtCache> = RefCell::new(SwarmBoardVirtCache::default());
+}
+
+/// Clears cached virtualized swarm board heights when closing or hiding the window.
+pub(crate) fn clear_caches() {
+    SWARM_VIRT.with(|v| *v.borrow_mut() = SwarmBoardVirtCache::default());
+}
 
 fn is_member_busy(state: &str) -> bool {
     matches!(state, "starting" | "running" | "asking")
@@ -436,6 +573,7 @@ pub(crate) fn render_swarm_page(
     app: &SeimeiApp,
     swarm: &SwarmInfo,
     wide_margins: bool,
+    window: Option<&Window>,
     cx: &mut Context<SeimeiApp>,
 ) -> Div {
     let t = &app.theme;
@@ -555,8 +693,8 @@ pub(crate) fn render_swarm_page(
         );
     }
 
-    // Board section: shared message feed with sender, timestamp, mention tags, and markdown body.
-    let mut feed = div().w_full().flex().flex_col().gap(px(8.0));
+    // Board section: virtualized shared message feed with sender, timestamp, mention tags, and markdown body.
+    let mut feed = div().w_full().flex().flex_col().gap(px(SWARM_VIRT_ITEM_GAP));
     if swarm.board.is_empty() {
         feed = feed.child(
             div()
@@ -567,7 +705,42 @@ pub(crate) fn render_swarm_page(
                 .child("No posts yet. Say hello below."),
         );
     } else {
-        for post in &swarm.board {
+        let vp_bounds = app.swarm_scroll.bounds();
+        let vp_h: f32 = vp_bounds.size.height.into();
+        let vp_w: f32 =
+            window.map(|w| f32::from(w.viewport_size().width)).unwrap_or_else(|| vp_bounds.size.width.into());
+        let content_w = if vp_w >= crate::app::header::RAIL_BREAKPOINT_PX { vp_w - 280.0 } else { vp_w };
+        let clamped_w = content_w.clamp(240.0, 720.0);
+        let width_bucket = (clamped_w / 32.0).round() as u32;
+        let raw_scroll_y = f32::from(-app.swarm_scroll.offset().y).max(0.0);
+
+        let (win_start, win_end, top_pad, bot_pad, slot_spans, post_keys) = SWARM_VIRT.with(|v| {
+            let mut cache = v.borrow_mut();
+            cache.sync_posts(&swarm.id, width_bucket, &swarm.board, clamped_w);
+            let board_scroll_y = (raw_scroll_y - cache.board_top_y).max(0.0);
+            let (s, e, tp, bp) = cache.window_for(board_scroll_y, vp_h);
+            let spans: Vec<(f32, f32)> = (s..e)
+                .map(|si| {
+                    let top = cache.slot_top(si);
+                    let h = cache.heights.get(si).copied().unwrap_or(SWARM_VIRT_DEFAULT_H);
+                    (top, top + h)
+                })
+                .collect();
+            let keys: Vec<(u64, usize)> = cache.post_keys[s..e].to_vec();
+            (s, e, tp, bp, spans, keys)
+        });
+
+        if top_pad > 0.0 {
+            feed = feed.pt(px(top_pad));
+        }
+        if bot_pad > 0.0 {
+            feed = feed.pb(px(bot_pad));
+        }
+
+        let mut rendered_slots: Vec<(usize, (u64, usize), f32)> = Vec::with_capacity(win_end.saturating_sub(win_start));
+        for ((slot_idx, post), ((_est_top, est_bot), key)) in
+            swarm.board.iter().enumerate().take(win_end).skip(win_start).zip(slot_spans.into_iter().zip(post_keys))
+        {
             let sender = if post.from == "coordinator" { "you" } else { post.from.as_str() };
             let head = div()
                 .w_full()
@@ -626,8 +799,51 @@ pub(crate) fn render_swarm_page(
                 &app.media,
                 cx,
             ));
+            rendered_slots.push((slot_idx, key, est_bot));
             feed = feed.child(item);
         }
+
+        let is_virtualized = win_start > 0 || win_end < swarm.board.len();
+        let bounds_handle = app.swarm_scroll.clone();
+        feed = feed.on_children_prepainted(move |bounds, window, _| {
+            let vp_top: f32 = bounds_handle.bounds().origin.y.into();
+            let off = bounds_handle.offset();
+            let off_y: f32 = off.y.into();
+            let cur_scroll_y = (-off_y).max(0.0);
+            let max_y = f32::from(bounds_handle.max_offset().y).max(0.0);
+            let near_bottom = max_y <= 1.0 || (max_y + off_y) <= 48.0;
+            let above_delta = SWARM_VIRT.with(|v| {
+                let mut cache = v.borrow_mut();
+                if let Some(first_b) = bounds.first() {
+                    let first_slot_top = cache.slot_top(win_start);
+                    let first_in_scroll = f32::from(first_b.origin.y) - vp_top - off_y;
+                    let measured_board_top = (first_in_scroll - first_slot_top).max(0.0);
+                    if (measured_board_top - cache.board_top_y).abs() > 1.0 {
+                        cache.board_top_y = measured_board_top;
+                    }
+                }
+                let board_scroll_y = (cur_scroll_y - cache.board_top_y).max(0.0);
+                let mut delta_above = 0.0_f32;
+                for (&(slot_idx, key, est_bot), b) in rendered_slots.iter().zip(bounds.iter()) {
+                    let measured = f32::from(b.size.height);
+                    let dh = cache.record_measured(slot_idx, key, measured);
+                    if is_virtualized && est_bot <= board_scroll_y + 1.0 && dh.abs() > 0.5 {
+                        delta_above += dh;
+                    }
+                }
+                delta_above
+            });
+            if is_virtualized
+                && !near_bottom
+                && !crate::smooth_scroll::is_animating_to_bottom(crate::smooth_scroll::SWARM)
+                && above_delta.abs() > 0.5
+            {
+                let shifted_y = (off_y - above_delta).clamp(-max_y, 0.0);
+                bounds_handle.set_offset(gpui::point(off.x, px(shifted_y)));
+                crate::smooth_scroll::shift_offset(crate::smooth_scroll::SWARM, -above_delta);
+                window.request_animation_frame();
+            }
+        });
     }
     content = content.child(
         div()
@@ -938,5 +1154,47 @@ mod tests {
         // All-settled list yields no chat cards (empty-state check uses the same filter).
         let all_settled = swarms(&["stopped", "done"]);
         assert!(!all_settled.iter().any(|s| !is_swarm_settled(&s.status)));
+    }
+
+    #[test]
+    fn swarm_board_virt_windows_large_boards_and_keeps_tail_at_bottom() {
+        let posts: Vec<SwarmPostInfo> = (1..=120u64)
+            .map(|id| SwarmPostInfo {
+                id,
+                from: "worker".into(),
+                text: format!("Post {id}\n{}", "Detailed board update line. ".repeat(8)),
+                mentions: if id % 3 == 0 { vec!["lead".into()] } else { Vec::new() },
+                ts: 1700000000.0 + id as f64,
+            })
+            .collect();
+        let mut cache = SwarmBoardVirtCache::default();
+        cache.sync_posts("sw1", 22, &posts, 720.0);
+        // Initial layout before viewport bounds are known renders only the tail slice.
+        let (s0, e0, tp0, bp0) = cache.window_for(0.0, 0.0);
+        assert_eq!(e0, posts.len());
+        assert_eq!(e0 - s0, SWARM_VIRT_MIN_ITEMS);
+        assert!(tp0 > 0.0);
+        assert_eq!(bp0, 0.0);
+
+        // Mid-board scroll renders only a small visible slice with positive top and bottom spacers.
+        let mid_y = cache.slot_top(60);
+        let (sm, em, tpm, bpm) = cache.window_for(mid_y, 700.0);
+        assert!(sm > 0 && em < posts.len());
+        assert!(em - sm < 30, "expected bounded visible slice, got {}..{}", sm, em);
+        assert!(tpm > 0.0 && bpm > 0.0);
+
+        // Measured height persists across syncs and resets only on width bucket or swarm switch.
+        let key = cache.post_keys[60];
+        let dh = cache.record_measured(60, key, 280.0);
+        assert!(dh.abs() > 0.1);
+        cache.sync_posts("sw1", 22, &posts, 720.0);
+        assert_eq!(cache.record_measured(60, key, 280.0), 0.0);
+
+        // Scrolling past total board height stays anchored on the tail instead of snapping to 0.
+        let end_y = cache.slot_top(posts.len());
+        let (st, et, _tpt, bpt) = cache.window_for(end_y + 1500.0, 700.0);
+        assert_eq!(et, posts.len());
+        assert!(st > 0);
+        assert_eq!(bpt, 0.0);
     }
 }

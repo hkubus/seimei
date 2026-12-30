@@ -79,6 +79,7 @@ pub fn clear_window_caches(window: &mut Window, cx: &mut App) {
     drain_dropped_render_images(window, cx);
     crate::views::chat::clear_caches();
     crate::views::agents::clear_caches();
+    crate::views::swarms::clear_caches();
     crate::views::config_editor::clear_form_input_cache();
     crate::smooth_scroll::clear_caches();
     crate::shapes::clear_caches();

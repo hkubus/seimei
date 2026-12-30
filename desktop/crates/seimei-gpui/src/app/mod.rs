@@ -87,10 +87,26 @@ struct ActiveScreenView {
 
 impl Render for ActiveScreenView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::components::markdown::begin_selection_frame();
         let Some(app) = self.app.upgrade() else {
             return div().flex_1().min_h_0();
         };
         app.update(cx, |app, app_cx| views::render_active_screen(app, window, app_cx))
+    }
+}
+
+/// Retained full-screen overlay view (swarm and worker/session detail) isolated from sidebar animations and scroll ticks.
+struct DetailOverlayView {
+    app: WeakEntity<SeimeiApp>,
+}
+
+impl Render for DetailOverlayView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::components::markdown::begin_selection_frame();
+        let Some(app) = self.app.upgrade() else {
+            return div().absolute().inset_0();
+        };
+        app.update(cx, |app, app_cx| views::render_detail_overlay(app, window, app_cx))
     }
 }
 
@@ -166,6 +182,7 @@ pub struct SeimeiApp {
     pub page_scroll: ScrollHandle,
     rail_view: Entity<RailView>,
     screen_view: Entity<ActiveScreenView>,
+    detail_overlay_view: Entity<DetailOverlayView>,
     scroll_pump_view: Entity<ScrollPumpView>,
     pub image_cache: Entity<crate::memory::LruImageCache>,
 
@@ -439,6 +456,7 @@ impl SeimeiApp {
         let initial_w: f32 = window.viewport_size().width.into();
         let rail_view = cx.new(|_| RailView { app: weak.clone() });
         let screen_view = cx.new(|_| ActiveScreenView { app: weak.clone() });
+        let detail_overlay_view = cx.new(|_| DetailOverlayView { app: weak.clone() });
         let scroll_pump_view = cx.new(|cx| {
             crate::smooth_scroll::register_pump(cx.entity_id());
             ScrollPumpView { app: weak.clone() }
@@ -470,6 +488,7 @@ impl SeimeiApp {
             page_scroll: ScrollHandle::new(),
             rail_view,
             screen_view,
+            detail_overlay_view,
             scroll_pump_view,
             image_cache: crate::memory::LruImageCache::new(cx),
             login_server_input,
@@ -571,8 +590,7 @@ impl SeimeiApp {
 
     /// Scrolls the swarm board to the newest post now and across layout frames after open or fetch.
     pub(crate) fn scroll_swarm_to_bottom_soon(&mut self, cx: &mut Context<Self>) {
-        crate::smooth_scroll::cancel(crate::smooth_scroll::SWARM);
-        self.swarm_scroll.scroll_to_bottom();
+        crate::smooth_scroll::scroll_to_bottom(crate::smooth_scroll::SWARM, &self.swarm_scroll);
         let target_id = self.state.open_swarm_id.clone();
         cx.spawn(async move |weak, cx| {
             for delay_ms in [16_u64, 80, 160] {
@@ -582,7 +600,7 @@ impl SeimeiApp {
                         if app.state.open_swarm_id != target_id || target_id.is_none() {
                             return false;
                         }
-                        app.swarm_scroll.scroll_to_bottom();
+                        crate::smooth_scroll::follow_bottom(crate::smooth_scroll::SWARM, &app.swarm_scroll);
                         cx.notify();
                         true
                     })
@@ -2179,8 +2197,10 @@ impl Render for SeimeiApp {
         }
 
         let voice_call_active = self.state.voice_call.as_ref().is_some_and(|v| v.active);
-        let chat_shows_callbar = self.state.tab == Tab::Chat && !self.state.has_open_page();
+        let has_open_page = self.state.has_open_page();
+        let chat_shows_callbar = self.state.tab == Tab::Chat && !has_open_page;
 
+        // Omit occluded header and screen_view while a full-screen swarm or detail page covers content_pane.
         let content_pane = div()
             .relative()
             .flex_1()
@@ -2189,18 +2209,21 @@ impl Render for SeimeiApp {
             .flex()
             .flex_col()
             .bg(theme.surface)
-            .child(header::render_header_responsive(self, viewport, cx))
-            .child(self.screen_view.clone())
-            .when(voice_call_active && !chat_shows_callbar && !self.state.has_open_page(), |el| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .mx(px(if wide_margins { 24.0 } else { 0.0 }))
-                        .child(views::chat::render_voice_callbar(self, cx)),
+            .when(!has_open_page, |el| {
+                el.child(header::render_header_responsive(self, viewport, cx)).child(self.screen_view.clone()).when(
+                    voice_call_active && !chat_shows_callbar,
+                    |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .mx(px(if wide_margins { 24.0 } else { 0.0 }))
+                                .child(views::chat::render_voice_callbar(self, cx)),
+                        )
+                    },
                 )
             })
-            .when(self.state.has_open_page(), |el| el.child(views::render_detail_overlay(self, window, cx)))
-            .when(voice_call_active && self.state.has_open_page(), |el| {
+            .when(has_open_page, |el| el.child(self.detail_overlay_view.clone()))
+            .when(voice_call_active && has_open_page, |el| {
                 el.child(
                     div()
                         .absolute()
@@ -2340,7 +2363,9 @@ impl Render for SeimeiApp {
             ));
         }
 
-        gpui::image_cache(self.image_cache.clone()).size_full().child(root.child(crate::smooth_scroll::capture_layer()))
+        gpui::image_cache(self.image_cache.clone()).size_full().child(
+            root.child(crate::smooth_scroll::capture_layer()).child(crate::components::markdown::selection_layer()),
+        )
     }
 }
 
@@ -3812,6 +3837,133 @@ mod tests {
         assert!(
             (det_max + det_off).abs() <= 4.0,
             "expected detail view to settle at bottom: max={det_max}, off={det_off}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn swarm_view_virtualizes_large_board_and_skips_occluded_screen_blocks() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _motion = crate::motion::TestReducedMotionGuard::new(false);
+        crate::smooth_scroll::clear_caches();
+        crate::views::swarms::clear_caches();
+        let clock = crate::smooth_scroll::TestClockGuard::new();
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-swarm-fps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: false, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            app.state.session.busy = true;
+            for i in 1..=60u64 {
+                if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                    "id": i,
+                    "t": 1700000000.0 + i as f64,
+                    "type": "assistant",
+                    "text": format!("Background chat message {i}\n\nParagraph two for {i}"),
+                })) {
+                    app.state.events.push(ev);
+                }
+            }
+            app.state.events_rev = 1;
+
+            let board: Vec<seimei_client::models::SwarmPostInfo> = (1..=120u64)
+                .map(|id| seimei_client::models::SwarmPostInfo {
+                    id,
+                    from: if id % 2 == 0 { "worker-a".into() } else { "coordinator".into() },
+                    text: format!("## Update {id}\n\nBoard report {id} with `code_{id}` and **details**.\n\nSecond paragraph for post {id}."),
+                    mentions: if id % 4 == 0 { vec!["worker-a".into()] } else { Vec::new() },
+                    ts: 1700001000.0 + id as f64,
+                })
+                .collect();
+            app.state.swarms.push(seimei_client::models::SwarmInfo {
+                id: "sw-perf".into(),
+                title: "Perf Swarm".into(),
+                goal: "Verify virtualized swarm board rendering".into(),
+                status: "running".into(),
+                members: vec![
+                    seimei_client::models::SwarmMemberInfo {
+                        name: "worker-a".into(),
+                        role: "coder".into(),
+                        worker_id: "w-a".into(),
+                        state: "running".into(),
+                        ..Default::default()
+                    },
+                    seimei_client::models::SwarmMemberInfo {
+                        name: "worker-b".into(),
+                        role: "reviewer".into(),
+                        worker_id: "w-b".into(),
+                        state: "done".into(),
+                        ..Default::default()
+                    },
+                ],
+                board,
+                ..Default::default()
+            });
+            app.open_swarm_detail("sw-perf".into(), cx);
+            app
+        });
+
+        win.draw();
+        win.draw();
+
+        // 120 posts x 3 markdown blocks = 360 blocks unvirtualized (+ occluded chat blocks);
+        // virtualized swarm view with occluded screen_view omitted must keep painted text blocks tightly bounded.
+        let blocks_at_bottom = crate::components::markdown::test_frame_block_count();
+        assert!(
+            blocks_at_bottom > 0 && blocks_at_bottom < 120,
+            "expected virtualized swarm board to bound painted text blocks (<120 for 120 3-block posts), got {blocks_at_bottom}"
+        );
+
+        let (max_y, off_y) = win
+            .update(|app, _, _| (f32::from(app.swarm_scroll.max_offset().y), f32::from(app.swarm_scroll.offset().y)));
+        assert!(max_y > 1000.0, "expected scrollable swarm board, got max_y={max_y}");
+        assert!(
+            (max_y + off_y).abs() <= 4.0,
+            "expected swarm board to open scrolled to bottom, max={max_y}, off={off_y}"
+        );
+
+        // Smooth wheel scroll up in swarm view must advance cleanly and keep painted blocks bounded.
+        for _ in 0..8 {
+            win.simulate_event(ScrollWheelEvent {
+                position: point(px(600.0), px(400.0)),
+                delta: ScrollDelta::Lines(point(0.0, 3.0)),
+                modifiers: Default::default(),
+                touch_phase: TouchPhase::Moved,
+            });
+            clock.advance(Duration::from_millis(16));
+            cx.run_until_parked();
+            win.draw();
+        }
+        for _ in 0..40 {
+            clock.advance(Duration::from_millis(16));
+            cx.run_until_parked();
+            win.draw();
+            if !crate::smooth_scroll::has_active() {
+                break;
+            }
+        }
+        let off_after_up: f32 = win.update(|app, _, _| app.swarm_scroll.offset().y.into());
+        assert!(
+            off_after_up > off_y + 200.0,
+            "expected swarm view to scroll up smoothly, before={off_y}, after={off_after_up}"
+        );
+        let blocks_mid = crate::components::markdown::test_frame_block_count();
+        assert!(
+            blocks_mid > 0 && blocks_mid < 120,
+            "expected virtualized swarm board to remain bounded while scrolling, got {blocks_mid}"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

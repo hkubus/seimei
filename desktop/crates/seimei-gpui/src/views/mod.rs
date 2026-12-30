@@ -415,7 +415,7 @@ pub fn render_detail_overlay(app: &SeimeiApp, window: &Window, cx: &mut Context<
     if let Some(sid) = app.state.open_swarm_id.as_deref()
         && let Some(swarm) = app.state.swarms.iter().find(|s| s.id == sid)
     {
-        return swarms::render_swarm_page(app, swarm, wide_margins, cx);
+        return swarms::render_swarm_page(app, swarm, wide_margins, Some(window), cx);
     }
     match &app.state.detail {
         Some(detail) => agents::render_detail_page_responsive(app, detail, wide_margins, cx),

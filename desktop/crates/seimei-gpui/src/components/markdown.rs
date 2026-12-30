@@ -4,14 +4,16 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Div, Element, ElementId, Entity, FocusHandle,
-    FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    Point, RenderImage, SharedString, StrikethroughStyle, StyledText, TextLayout, UnderlineStyle, Window, div, px,
+    AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Div, Element, ElementId, Entity, EntityId,
+    FocusHandle, FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, Pixels, Point, RenderImage, SharedString, StrikethroughStyle, StyledText, TextLayout, UnderlineStyle,
+    Window, canvas, div, px,
 };
 use seimei_client::markdown::{Block, Inline, parse_markdown};
 use seimei_client::tex::{format_latex, needs_2d_layout, render_latex_svg};
@@ -33,6 +35,7 @@ struct ActiveTextSelection {
     dragging: bool,
     drag_moved: bool,
     fallback_text: SharedString,
+    view_id: EntityId,
 }
 
 impl ActiveTextSelection {
@@ -43,6 +46,7 @@ impl ActiveTextSelection {
         dragging: bool,
         drag_moved: bool,
         fallback_text: &SharedString,
+        view_id: EntityId,
     ) -> Self {
         Self {
             anchor_key: key.to_string(),
@@ -52,6 +56,7 @@ impl ActiveTextSelection {
             dragging,
             drag_moved,
             fallback_text: fallback_text.clone(),
+            view_id,
         }
     }
 }
@@ -65,6 +70,7 @@ struct PaintedTextBlock {
 }
 
 static ACTIVE_SELECTION: OnceLock<Mutex<Option<ActiveTextSelection>>> = OnceLock::new();
+static SELECTION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOCAL_IMG_PREFETCHED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 #[cfg(test)]
 static TEST_TEXT_BOUNDS: OnceLock<Mutex<HashMap<String, Bounds<Pixels>>>> = OnceLock::new();
@@ -80,6 +86,11 @@ pub(crate) fn test_active_selection() -> Option<(String, String)> {
     let sel = g.as_ref()?;
     let txt = selected_text_for(sel)?;
     Some((sel.anchor_key.clone(), txt))
+}
+
+#[cfg(test)]
+pub(crate) fn test_frame_block_count() -> usize {
+    FRAME_BLOCKS.with(|slot| slot.borrow().len())
 }
 
 /// Removes a path from the prefetch cache so a failed prefetch can be retried.
@@ -102,6 +113,7 @@ thread_local! {
     static INLINE_RUNS_CACHE: RefCell<InlineRunsCache> = RefCell::new(HashMap::new());
     static ROOT_FOCUS: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
     static FRAME_BLOCKS: RefCell<Vec<PaintedTextBlock>> = const { RefCell::new(Vec::new()) };
+    static FRAME_BLOCK_INDEX: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
     static FRAME_RESET_PENDING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -110,19 +122,85 @@ pub(crate) fn begin_selection_frame() {
     FRAME_RESET_PENDING.with(|f| f.set(true));
 }
 
+/// Zero-size root layer that handles outside-click selection clear and cross-block drag moves once per window.
+pub(crate) fn selection_layer() -> Div {
+    div().absolute().size_0().child(canvas(
+        |_, _, _| {},
+        |_, _, window, _| {
+            window.on_mouse_event(|event: &MouseDownEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Capture
+                    || event.button != MouseButton::Left
+                    || !SELECTION_ACTIVE.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                let over_any = FRAME_BLOCKS.with(|fb| fb.borrow().iter().any(|b| b.bounds.contains(&event.position)));
+                if !over_any
+                    && let Ok(mut g) = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None)).lock()
+                    && let Some(prev) = g.take()
+                {
+                    SELECTION_ACTIVE.store(false, Ordering::Relaxed);
+                    cx.notify(prev.view_id);
+                }
+            });
+            window.on_mouse_event(|event: &MouseMoveEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble || !SELECTION_ACTIVE.load(Ordering::Relaxed) {
+                    return;
+                }
+                let slot = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None));
+                let mut notify_view = None;
+                if let Ok(mut g) = slot.lock()
+                    && let Some(sel) = g.as_mut()
+                    && sel.dragging
+                {
+                    if !event.dragging() {
+                        sel.dragging = false;
+                        notify_view = Some(sel.view_id);
+                    } else if let Some((next_key, next_idx)) = FRAME_BLOCKS.with(|fb| {
+                        let blocks = fb.borrow();
+                        let target = resolve_block_for_point(event.position, &blocks)?;
+                        let idx = target.layout.index_for_position(event.position).unwrap_or_else(|i| i);
+                        let idx = floor_char_boundary(&target.text, idx);
+                        Some((target.key.clone(), idx))
+                    }) && (sel.focus_key != next_key || sel.focus_idx != next_idx)
+                    {
+                        sel.focus_key = next_key;
+                        sel.focus_idx = next_idx;
+                        if sel.focus_key != sel.anchor_key || sel.focus_idx != sel.anchor_idx {
+                            sel.drag_moved = true;
+                        }
+                        notify_view = Some(sel.view_id);
+                    }
+                }
+                if let Some(view_id) = notify_view {
+                    cx.notify(view_id);
+                }
+            });
+        },
+    ))
+}
+
 fn register_frame_block(key: String, text: SharedString, bounds: Bounds<Pixels>, layout: TextLayout) {
     FRAME_BLOCKS.with(|slot| {
         let mut blocks = slot.borrow_mut();
-        if FRAME_RESET_PENDING.with(|f| f.replace(false)) {
-            blocks.clear();
-        }
-        if let Some(existing) = blocks.iter_mut().find(|b| b.key == key) {
-            existing.text = text;
-            existing.bounds = bounds;
-            existing.layout = layout;
-        } else {
-            blocks.push(PaintedTextBlock { key, text, bounds, layout });
-        }
+        FRAME_BLOCK_INDEX.with(|idx_slot| {
+            let mut index = idx_slot.borrow_mut();
+            if FRAME_RESET_PENDING.with(|f| f.replace(false)) {
+                blocks.clear();
+                index.clear();
+            }
+            if let Some(&pos) = index.get(&key)
+                && let Some(existing) = blocks.get_mut(pos)
+            {
+                existing.text = text;
+                existing.bounds = bounds;
+                existing.layout = layout;
+            } else {
+                let pos = blocks.len();
+                index.insert(key.clone(), pos);
+                blocks.push(PaintedTextBlock { key, text, bounds, layout });
+            }
+        });
     });
 }
 
@@ -170,10 +248,10 @@ fn resolve_block_for_point(pos: Point<Pixels>, blocks: &[PaintedTextBlock]) -> O
 
 fn ordered_selection_endpoints(
     sel: &ActiveTextSelection,
-    blocks: &[PaintedTextBlock],
+    index: &HashMap<String, usize>,
 ) -> Option<(usize, usize, usize, usize)> {
-    let anchor_pos = blocks.iter().position(|b| b.key == sel.anchor_key)?;
-    let focus_pos = blocks.iter().position(|b| b.key == sel.focus_key)?;
+    let anchor_pos = *index.get(&sel.anchor_key)?;
+    let focus_pos = *index.get(&sel.focus_key)?;
     if anchor_pos < focus_pos || (anchor_pos == focus_pos && sel.anchor_idx <= sel.focus_idx) {
         Some((anchor_pos, sel.anchor_idx, focus_pos, sel.focus_idx))
     } else {
@@ -185,7 +263,8 @@ fn selected_text_for(sel: &ActiveTextSelection) -> Option<String> {
     if sel.anchor_key == sel.focus_key {
         let from_frame = FRAME_BLOCKS.with(|slot| {
             let blocks = slot.borrow();
-            let b = blocks.iter().find(|b| b.key == sel.anchor_key)?;
+            let pos = FRAME_BLOCK_INDEX.with(|idx| idx.borrow().get(&sel.anchor_key).copied())?;
+            let b = blocks.get(pos)?;
             let a = floor_char_boundary(&b.text, sel.anchor_idx.min(sel.focus_idx));
             let c = floor_char_boundary(&b.text, sel.anchor_idx.max(sel.focus_idx));
             (a < c).then(|| b.text[a..c].to_string())
@@ -199,7 +278,8 @@ fn selected_text_for(sel: &ActiveTextSelection) -> Option<String> {
     }
     FRAME_BLOCKS.with(|slot| {
         let blocks = slot.borrow();
-        let (start_pos, start_idx, end_pos, end_idx) = ordered_selection_endpoints(sel, &blocks)?;
+        let (start_pos, start_idx, end_pos, end_idx) =
+            FRAME_BLOCK_INDEX.with(|idx| ordered_selection_endpoints(sel, &idx.borrow()))?;
         let mut parts: Vec<&str> = Vec::with_capacity(end_pos - start_pos + 1);
         for (i, block) in blocks.iter().enumerate().take(end_pos + 1).skip(start_pos) {
             let (a, b) = if i == start_pos && i == end_pos {
@@ -246,10 +326,14 @@ pub(crate) fn copy_active_selection(cx: &App) -> bool {
 
 /// Clears any active non-input selection and returns true if one was cleared.
 pub(crate) fn clear_active_selection() -> bool {
+    if !SELECTION_ACTIVE.load(Ordering::Relaxed) {
+        return false;
+    }
     if let Some(slot) = ACTIVE_SELECTION.get()
         && let Ok(mut g) = slot.lock()
         && g.take().is_some()
     {
+        SELECTION_ACTIVE.store(false, Ordering::Relaxed);
         true
     } else {
         false
@@ -304,7 +388,9 @@ pub(crate) fn clear_caches() -> Vec<Arc<RenderImage>> {
     {
         *s = None;
     }
+    SELECTION_ACTIVE.store(false, Ordering::Relaxed);
     FRAME_BLOCKS.with(|slot| slot.borrow_mut().clear());
+    FRAME_BLOCK_INDEX.with(|slot| slot.borrow_mut().clear());
     images
 }
 
@@ -328,7 +414,7 @@ fn cached_parse_markdown(src: &str, live: bool) -> Arc<[Block]> {
             return hit.clone();
         }
         let blocks: Arc<[Block]> = parse_markdown(src, live).into();
-        if map.len() >= 128 {
+        if map.len() >= 512 {
             map.clear();
         }
         map.insert(key, blocks.clone());
@@ -757,7 +843,7 @@ fn cached_build_inline_runs(inlines: &[Inline], base_color: Hsla, t: &SeimeiThem
             return hit.clone();
         }
         let built = Arc::new(build_inline_runs(inlines, base_color, t));
-        if map.len() >= 512 {
+        if map.len() >= 1024 {
             map.clear();
         }
         map.insert(key, built.clone());
@@ -882,6 +968,9 @@ fn push_inline_runs(
 // ---------- SelectableStyledText: drag selection + Ctrl/Cmd+C + clickable inline links ----------
 
 fn selection_range_for(key: &str, text: &str) -> Option<Range<usize>> {
+    if !SELECTION_ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
     let slot = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None));
     let g = slot.lock().ok()?;
     let sel = g.as_ref()?;
@@ -899,10 +988,10 @@ fn selection_range_for(key: &str, text: &str) -> Option<Range<usize>> {
             Some(b..a)
         };
     }
-    FRAME_BLOCKS.with(|fb| {
-        let blocks = fb.borrow();
-        let (start_pos, start_idx, end_pos, end_idx) = ordered_selection_endpoints(sel, &blocks)?;
-        let my_pos = blocks.iter().position(|b| b.key == key)?;
+    FRAME_BLOCK_INDEX.with(|idx| {
+        let index = idx.borrow();
+        let (start_pos, start_idx, end_pos, end_idx) = ordered_selection_endpoints(sel, &index)?;
+        let my_pos = *index.get(key)?;
         if my_pos < start_pos || my_pos > end_pos {
             return None;
         }
@@ -1065,31 +1154,8 @@ impl Element for SelectableStyledText {
         };
         window.set_cursor_style(if over_link { CursorStyle::PointingHand } else { CursorStyle::IBeam }, hitbox);
 
-        // Clear selection when the user clicks outside every selectable block (Capture runs before target Bubble).
-        // Copy (Ctrl/Cmd+C) and Escape are handled at the root view because non-focusable elements are not on dispatch_path.
-        let is_anchor = ACTIVE_SELECTION
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .ok()
-            .is_some_and(|g| g.as_ref().is_some_and(|s| s.anchor_key == self.key));
-        if is_anchor {
-            let key_clear = self.key.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
-                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-                    let over_any =
-                        FRAME_BLOCKS.with(|fb| fb.borrow().iter().any(|b| b.bounds.contains(&event.position)));
-                    if !over_any
-                        && let Ok(mut g) = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None)).lock()
-                        && g.as_ref().is_some_and(|s| s.anchor_key == key_clear)
-                    {
-                        *g = None;
-                        cx.notify(current_view);
-                    }
-                }
-            });
-        }
-
         // Start selection (or prepare click on link) on mouse down.
+        // Outside-click clearing and cross-block drag moves are handled once per window in `selection_layer()`.
         let key_down = self.key.clone();
         let raw_down = self.raw_text.clone();
         let layout_down = text_layout.clone();
@@ -1106,10 +1172,26 @@ impl Element for SelectableStyledText {
             let slot = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None));
             if let Ok(mut g) = slot.lock() {
                 if event.click_count >= 3 {
-                    *g = Some(ActiveTextSelection::single(&key_down, 0, raw_down.len(), false, true, &raw_down));
+                    *g = Some(ActiveTextSelection::single(
+                        &key_down,
+                        0,
+                        raw_down.len(),
+                        false,
+                        true,
+                        &raw_down,
+                        current_view,
+                    ));
                 } else if event.click_count == 2 {
                     let wr = word_range_at(&raw_down, idx);
-                    *g = Some(ActiveTextSelection::single(&key_down, wr.start, wr.end, false, true, &raw_down));
+                    *g = Some(ActiveTextSelection::single(
+                        &key_down,
+                        wr.start,
+                        wr.end,
+                        false,
+                        true,
+                        &raw_down,
+                        current_view,
+                    ));
                 } else if event.modifiers.shift
                     && let Some(existing) = g.as_mut()
                 {
@@ -1117,56 +1199,13 @@ impl Element for SelectableStyledText {
                     existing.focus_idx = idx;
                     existing.dragging = true;
                     existing.drag_moved = true;
+                    existing.view_id = current_view;
                 } else {
-                    *g = Some(ActiveTextSelection::single(&key_down, idx, idx, true, false, &raw_down));
+                    *g = Some(ActiveTextSelection::single(&key_down, idx, idx, true, false, &raw_down, current_view));
                 }
+                SELECTION_ACTIVE.store(true, Ordering::Relaxed);
             }
             cx.notify(current_view);
-        });
-
-        // Extend drag selection across any painted selectable block while pointer moves.
-        let key_move = self.key.clone();
-        let raw_move = self.raw_text.clone();
-        let layout_move = text_layout.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
-            if phase != DispatchPhase::Bubble {
-                return;
-            }
-            let slot = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None));
-            let mut changed = false;
-            if let Ok(mut g) = slot.lock()
-                && let Some(sel) = g.as_mut()
-                && sel.anchor_key == key_move
-                && sel.dragging
-            {
-                if !event.dragging() {
-                    sel.dragging = false;
-                    changed = true;
-                } else {
-                    let resolved = FRAME_BLOCKS.with(|fb| {
-                        let blocks = fb.borrow();
-                        let target = resolve_block_for_point(event.position, &blocks)?;
-                        let idx = target.layout.index_for_position(event.position).unwrap_or_else(|i| i);
-                        let idx = floor_char_boundary(&target.text, idx);
-                        Some((target.key.clone(), idx))
-                    });
-                    let (next_key, next_idx) = resolved.unwrap_or_else(|| {
-                        let idx = layout_move.index_for_position(event.position).unwrap_or_else(|i| i);
-                        (key_move.clone(), floor_char_boundary(&raw_move, idx))
-                    });
-                    if sel.focus_key != next_key || sel.focus_idx != next_idx {
-                        sel.focus_key = next_key;
-                        sel.focus_idx = next_idx;
-                        if sel.focus_key != sel.anchor_key || sel.focus_idx != sel.anchor_idx {
-                            sel.drag_moved = true;
-                        }
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
-                cx.notify(current_view);
-            }
         });
 
         // Finish selection; if no drag occurred inside a link range, open the link.
@@ -1176,7 +1215,10 @@ impl Element for SelectableStyledText {
         let links_up = std::mem::take(&mut self.links);
         let app_up = self.app_entity.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+            if phase != DispatchPhase::Bubble
+                || event.button != MouseButton::Left
+                || (!SELECTION_ACTIVE.load(Ordering::Relaxed) && links_up.is_empty())
+            {
                 return;
             }
             let slot = ACTIVE_SELECTION.get_or_init(|| Mutex::new(None));
@@ -1193,6 +1235,7 @@ impl Element for SelectableStyledText {
                             click_anchor = Some(sel.anchor_idx);
                         }
                         *g = None;
+                        SELECTION_ACTIVE.store(false, Ordering::Relaxed);
                     } else {
                         suppress_parent_click = true;
                     }
