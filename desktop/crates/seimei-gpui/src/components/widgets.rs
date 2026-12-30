@@ -52,12 +52,6 @@ pub fn snackbar_bottom_offset(has_composer: bool, composer_height_px: Option<f32
     16.0
 }
 
-/// Returns true for the global emergency-stop shortcut (`Ctrl+Alt+Shift+Escape`), which overlays must never swallow.
-pub fn is_emergency_stop_key(ev: &KeyDownEvent) -> bool {
-    let m = ev.keystroke.modifiers;
-    ev.keystroke.key.as_str() == "escape" && m.control && m.alt && m.shift
-}
-
 /// Returns true for keyboard button activation (`Enter` or `Space` with no modifiers).
 pub fn is_activate_key(ev: &KeyDownEvent) -> bool {
     let m = ev.keystroke.modifiers;
@@ -822,9 +816,6 @@ pub fn modal_sheet_with_options(
     if let Some(fh) = opts.focus_handle {
         let on_close_key = on_close;
         root = root.track_focus(fh).on_key_down(move |ev: &KeyDownEvent, window, cx| {
-            if is_emergency_stop_key(ev) {
-                return;
-            }
             if handle_tab_traversal(ev, window, cx) {
                 cx.stop_propagation();
                 return;
@@ -981,9 +972,6 @@ pub fn confirm_dialog_view_responsive(
         .p(px(24.0))
         .track_focus(focus_handle)
         .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-            if is_emergency_stop_key(ev) {
-                return;
-            }
             if handle_tab_traversal(ev, window, cx) {
                 cx.stop_propagation();
                 return;

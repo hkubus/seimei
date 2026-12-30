@@ -16,8 +16,6 @@ These are in scope:
 - A card bypass: a tool of seimei's own that acts without the card it should raise. Each confirmed bypass becomes a test.
 - A Claude Code session of seimei's that starts without the deny rules of `deny_paths`.
 - A card that shows one thing and approves another.
-- A computer action without its card: the `run` or `clipboard_read` tool acting on a paired computer without the card it raises.
-- A computer that keeps acting after unpair or lockdown: its socket still open, or its requests still served, past the 15-second check.
 - A secret card value that leaks into chat, events, notifications, server logs or exports. Or a secret file that another local user can read.
 - Another local user reading seimei's state, tokens or sockets.
 - A signature check in `seimei update` that accepts a binary not signed with `contrib/minisign.pub`.

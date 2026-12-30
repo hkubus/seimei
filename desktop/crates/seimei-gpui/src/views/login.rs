@@ -1,4 +1,4 @@
-//! Login and desktop device pairing screen matching login-desktop-dark.png and desktop/ui/index.html.
+//! Login screen matching login-desktop-dark.png.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -7,9 +7,8 @@ use gpui::{AnimationExt, Context, Div, Focusable, FontWeight, KeyDownEvent, Wind
 
 use crate::app::SeimeiApp;
 use crate::assets::{Icon, icon};
-use crate::components::widgets::{filled_pill, segmented_button, tonal_pill};
+use crate::components::widgets::tonal_pill;
 use crate::motion::{is_reduced_motion, rise_enter_animation};
-use crate::state::AuthScreenMode;
 use crate::theme::M3Shape;
 
 static PENDING_PW_REFOCUS: AtomicBool = AtomicBool::new(false);
@@ -19,22 +18,19 @@ pub(crate) fn request_password_refocus() {
     PENDING_PW_REFOCUS.store(true, Ordering::Relaxed);
 }
 
-/// Renders the login/pairing screen with window-aware 2px primary focus rings and password refocus on 401.
+/// Renders the login screen with window-aware 2px primary focus rings and password refocus on 401.
 pub fn render_login_with_window(app: &SeimeiApp, window: &mut Window, cx: &mut Context<SeimeiApp>) -> Div {
-    if PENDING_PW_REFOCUS.swap(false, Ordering::Relaxed) && app.state.auth_mode == AuthScreenMode::Password {
+    if PENDING_PW_REFOCUS.swap(false, Ordering::Relaxed) {
         let fh = app.login_password_input.read(cx).focus_handle(cx);
         window.focus(&fh, cx);
         app.login_password_input.update(cx, |i, cx| i.select_all(cx));
     }
     let t = &app.theme;
-    let mode = app.state.auth_mode;
     let busy = app.state.auth_busy;
     let reduced = is_reduced_motion();
 
     let server_focused = app.login_server_input.read(cx).focus_handle(cx).is_focused(window);
     let pw_focused = app.login_password_input.read(cx).focus_handle(cx).is_focused(window);
-    let code_focused = app.login_code_input.read(cx).focus_handle(cx).is_focused(window);
-    let name_focused = app.login_name_input.read(cx).focus_handle(cx).is_focused(window);
 
     let field_box = |label: &'static str, focused: bool, input_el: gpui::AnyElement| {
         let wrap = div()
@@ -62,40 +58,12 @@ pub fn render_login_with_window(app: &SeimeiApp, window: &mut Window, cx: &mut C
             .child(styled_wrap)
     };
 
-    let switcher = div()
-        .w_full()
-        .flex()
-        .gap(px(2.0))
-        .child(
-            segmented_button("auth-tab-pw", "Password", 0, 2, mode == AuthScreenMode::Password, t.container, t)
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.state.auth_mode = AuthScreenMode::Password;
-                    app.state.auth_error = None;
-                    cx.notify();
-                })),
-        )
-        .child(
-            segmented_button("auth-tab-pair", "Pair computer", 1, 2, mode == AuthScreenMode::Pair, t.container, t)
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.state.auth_mode = AuthScreenMode::Pair;
-                    app.state.auth_error = None;
-                    if app.login_name_input.read(cx).value().trim().is_empty() {
-                        let host = seimei_host::device::host_name();
-                        app.login_name_input.update(cx, |i, cx| i.set_value(host, cx));
-                    }
-                    cx.notify();
-                })),
-        );
-
     let server_field = field_box("Server", server_focused, app.login_server_input.clone().into_any_element())
         .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
             let m = ev.keystroke.modifiers;
             if ev.keystroke.key.as_str() == "enter" && !m.control && !m.alt && !m.platform {
                 cx.stop_propagation();
-                match app.state.auth_mode {
-                    AuthScreenMode::Password => app.submit_password_login(window, cx),
-                    AuthScreenMode::Pair => app.submit_device_pair(window, cx),
-                }
+                app.submit_password_login(window, cx);
             }
         }));
 
@@ -121,59 +89,17 @@ pub fn render_login_with_window(app: &SeimeiApp, window: &mut Window, cx: &mut C
                 .text_color(t.text)
                 .child(app.state.brand.clone()),
         )
-        .child(switcher)
-        .child(server_field);
-
-    match mode {
-        AuthScreenMode::Password => {
-            form = form
-                .child(field_box("Password", pw_focused, app.login_password_input.clone().into_any_element()))
-                .child(
-                    tonal_pill("login-submit", if busy { "Signing in..." } else { "Log in" }, t)
-                        .w_full()
-                        .h(px(56.0))
-                        .rounded(px(28.0))
-                        .text_size(px(16.0))
-                        .when(busy, |el| el.opacity(0.6).cursor_default())
-                        .when(!busy, |el| {
-                            el.on_click(cx.listener(|app, _, window, cx| app.submit_password_login(window, cx)))
-                        }),
-                );
-        }
-        AuthScreenMode::Pair => {
-            let name_field =
-                field_box("Name of this computer", name_focused, app.login_name_input.clone().into_any_element())
-                    .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
-                        let m = ev.keystroke.modifiers;
-                        if ev.keystroke.key.as_str() == "enter" && !m.control && !m.alt && !m.platform {
-                            cx.stop_propagation();
-                            app.submit_device_pair(window, cx);
-                        }
-                    }));
-            form = form
-                .child(field_box("Pairing code", code_focused, app.login_code_input.clone().into_any_element()))
-                .child(name_field)
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(6.0))
-                        .text_size(px(12.0))
-                        .text_color(t.text_3)
-                        .child("Get a code with `seimei pair` or web Settings -> Phone app."),
-                )
-                .child(
-                    filled_pill("pair-submit", if busy { "Pairing..." } else { "Pair" }, t)
-                        .w_full()
-                        .h(px(56.0))
-                        .rounded(px(28.0))
-                        .text_size(px(16.0))
-                        .when(busy, |el| el.opacity(0.6).cursor_default())
-                        .when(!busy, |el| {
-                            el.on_click(cx.listener(|app, _, window, cx| app.submit_device_pair(window, cx)))
-                        }),
-                );
-        }
-    }
+        .child(server_field)
+        .child(field_box("Password", pw_focused, app.login_password_input.clone().into_any_element()))
+        .child(
+            tonal_pill("login-submit", if busy { "Signing in..." } else { "Log in" }, t)
+                .w_full()
+                .h(px(56.0))
+                .rounded(px(28.0))
+                .text_size(px(16.0))
+                .when(busy, |el| el.opacity(0.6).cursor_default())
+                .when(!busy, |el| el.on_click(cx.listener(|app, _, window, cx| app.submit_password_login(window, cx)))),
+        );
 
     // Reserve a constant 21px error slot so the centered form never jumps when an error appears.
     let err_slot = div()

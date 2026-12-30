@@ -12,9 +12,7 @@ use seimei_client::format::{now_ms, now_secs, phase_ms, reset_clock_local, shape
 use crate::app::SeimeiApp;
 use crate::app::header::{main_pending_cards_count, seimei_news_count};
 use crate::assets::{Icon, icon};
-use crate::components::widgets::{
-    count_badge, focus_ring_style, handle_tab_traversal, is_emergency_stop_key, tooltip_view,
-};
+use crate::components::widgets::{count_badge, focus_ring_style, handle_tab_traversal, tooltip_view};
 use crate::motion::{drawer_enter_animation, effects_fast, is_reduced_motion, scrim_fade_animation};
 use crate::shapes::{circular_ring_animated, shaped_badge};
 use crate::state::{ChatLane, DetailKind, RowContextMenu, RowMenuKind, Tab, UiState};
@@ -114,9 +112,6 @@ pub fn render_modal_drawer_focused(
 
     let overlay = div().absolute().inset_0().occlude().track_focus(focus_handle).on_key_down(cx.listener(
         |app, ev: &KeyDownEvent, window, cx| {
-            if is_emergency_stop_key(ev) {
-                return;
-            }
             if handle_tab_traversal(ev, window, cx) {
                 cx.stop_propagation();
                 cx.notify();

@@ -1,5 +1,4 @@
-//! Native desktop host daemon integrating seimei-host (computer control WS, push notifications,
-//! panic stop, tray icon, global hotkey, autostart, single-instance guard, and macOS main-thread dispatch).
+//! Native desktop app shell: tray icon, autostart, single-instance guard, and presence state.
 
 use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -7,59 +6,19 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use auto_launch::AutoLaunchBuilder;
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use seimei_host::device::{self, Error, Session};
-use seimei_host::{Host, link, notify};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::{broadcast, oneshot, watch};
-use tokio::task::JoinHandle;
+use seimei_client::util;
+use tokio::sync::{broadcast, watch};
 #[cfg(not(target_os = "linux"))]
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 #[cfg(not(target_os = "linux"))]
 use tray_icon::{Icon as TrayIconImage, TrayIcon, TrayIconBuilder};
 
-const BLOCK: Duration = Duration::from_secs(60);
-const USED_WINDOW: Duration = Duration::from_secs(10);
-const FRESH_INTERVAL: Duration = Duration::from_secs(600);
-const PRESENCE_DEBOUNCE: Duration = Duration::from_millis(120);
-const SETTINGS: &str = "settings.json";
-const UNPAIRED: &str = "not paired";
-pub(crate) const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../src-tauri/icons/32x32.png");
-
-fn emergency_stop_body(sent: bool) -> &'static str {
-    if sent {
-        "Stop sent to the server. Input on this computer is blocked for a minute."
-    } else {
-        "Input on this computer is blocked for a minute. The server isn't connected: it gets the stop if it connects within the minute."
-    }
-}
-
-/// Not CmdOrCtrl+Alt+Esc: macOS keeps Cmd+Option+Esc for Force Quit, and KDE/Xfce kill windows on Ctrl+Alt+Esc.
-pub const SHORTCUT_LABEL: &str = "Ctrl+Alt+Shift+Escape";
-
-#[cfg(target_os = "macos")]
-static MAIN_THREAD: OnceLock<link::MainThread> = OnceLock::new();
+pub(crate) const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../icons/32x32.png");
 
 static GLOBAL_HOST: OnceLock<Arc<GpuiHost>> = OnceLock::new();
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HostSettings {
-    pub control: bool,
-    pub commands: bool,
-}
-
-impl Default for HostSettings {
-    fn default() -> Self {
-        HostSettings { control: true, commands: false }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresenceState {
@@ -73,82 +32,28 @@ impl Default for PresenceState {
     }
 }
 
-/// Lifecycle and daemon events broadcast to `main.rs` and `SeimeiApp`.
+/// Lifecycle events broadcast to `main.rs` and `SeimeiApp`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEvent {
-    /// Open or focus the main window (tray Open, notification click, or second-instance launch).
+    /// Open or focus the main window (tray Open or second-instance launch).
     ShowWindow,
     /// Terminate the entire process (tray Quit).
     Quit,
-    /// Pairing ended via server revocation (`Error::Unpaired`) or user-initiated unpair.
-    Forgotten { note: String },
-    /// Server brand name changed (e.g. from `/api/hello`).
+    /// Server brand name changed (from `/api/hello`).
     BrandChanged { brand: String },
-    /// Emergency stop was triggered via global hotkey or tray menu.
-    EmergencyStop,
-    /// Host control or commands switches changed.
-    SettingsChanged(HostSettings),
-    /// Computer-control link status text changed.
-    StatusChanged(String),
-}
-
-/// Registers a GPUI foreground-thread trampoline for macOS `enigo` keyboard ops.
-/// Call once inside `application().run(...)` before constructing `GpuiHost`.
-pub fn install_main_thread_dispatcher(cx: &gpui::App) {
-    #[cfg(target_os = "macos")]
-    {
-        if MAIN_THREAD.get().is_some() {
-            return;
-        }
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Box<dyn FnOnce() + Send>>();
-        cx.spawn(async move |_cx| {
-            while let Some(job) = rx.recv().await {
-                job();
-            }
-        })
-        .detach();
-        let runner: link::MainThread = Arc::new(move |f| tx.send(f).map_err(|_| "The app is closing.".to_string()));
-        let _ = MAIN_THREAD.set(runner);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = cx;
-    }
-}
-
-fn build_local_machine() -> link::Local {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(runner) = MAIN_THREAD.get().cloned() {
-            return link::Local::with_main_thread(runner);
-        }
-    }
-    link::Local::new()
 }
 
 pub struct GpuiHost {
-    dir: PathBuf,
-    settings: Mutex<HostSettings>,
-    session: Mutex<Option<Arc<Session>>>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
-    blocked: Mutex<Option<Instant>>,
-    stopping: Mutex<Option<Instant>>,
-    used: Mutex<Option<Instant>>,
-    status: Mutex<String>,
     brand: Mutex<String>,
-    note: Mutex<Option<String>>,
-    link: Mutex<Option<UnboundedSender<String>>>,
     presence_tx: watch::Sender<PresenceState>,
     events_tx: broadcast::Sender<HostEvent>,
     shutdown_flag: AtomicBool,
-    suppress_notifications: bool,
-    machine: link::Local,
 }
 
 impl GpuiHost {
     /// Creates and registers the process-wide `GpuiHost` owned by `main.rs`.
-    pub fn init_global(dir: PathBuf, suppress_notifications: bool) -> Arc<Self> {
-        GLOBAL_HOST.get_or_init(|| Self::new_isolated(dir, suppress_notifications)).clone()
+    pub fn init_global() -> Arc<Self> {
+        GLOBAL_HOST.get_or_init(Self::new_isolated).clone()
     }
 
     /// Returns the process-wide `GpuiHost`, if initialized by `main.rs`.
@@ -157,40 +62,22 @@ impl GpuiHost {
     }
 
     /// Returns the process-wide `GpuiHost` when initialized, or creates a standalone instance.
-    pub fn new(dir: PathBuf, suppress_notifications: bool) -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         if let Some(existing) = GLOBAL_HOST.get() {
             return existing.clone();
         }
-        Self::new_isolated(dir, suppress_notifications)
+        Self::new_isolated()
     }
 
     /// Creates a fresh non-global `GpuiHost` (useful in tests).
-    pub fn new_isolated(dir: PathBuf, suppress_notifications: bool) -> Arc<Self> {
-        let settings =
-            fs::read(dir.join(SETTINGS)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let initial_brand = device::load_pairing(&dir)
-            .and_then(|p| p.brand)
-            .map(|b| device::normalize_brand(Some(&b)))
-            .unwrap_or_else(|| device::DEFAULT_BRAND.into());
+    pub fn new_isolated() -> Arc<Self> {
         let (presence_tx, _) = watch::channel(PresenceState::default());
         let (events_tx, _) = broadcast::channel(64);
         Arc::new(GpuiHost {
-            dir,
-            settings: Mutex::new(settings),
-            session: Mutex::new(None),
-            tasks: Mutex::new(Vec::new()),
-            blocked: Mutex::new(None),
-            stopping: Mutex::new(None),
-            used: Mutex::new(None),
-            status: Mutex::new(UNPAIRED.into()),
-            brand: Mutex::new(initial_brand),
-            note: Mutex::new(None),
-            link: Mutex::new(None),
+            brand: Mutex::new(util::DEFAULT_BRAND.into()),
             presence_tx,
             events_tx,
             shutdown_flag: AtomicBool::new(false),
-            suppress_notifications,
-            machine: build_local_machine(),
         })
     }
 
@@ -210,20 +97,12 @@ impl GpuiHost {
         self.shutdown_flag.load(Ordering::SeqCst)
     }
 
-    pub fn settings(&self) -> HostSettings {
-        *self.settings.lock().unwrap()
-    }
-
-    pub fn status(&self) -> String {
-        self.status.lock().unwrap().clone()
-    }
-
     pub fn brand(&self) -> String {
         self.brand.lock().unwrap().clone()
     }
 
     pub fn set_brand(&self, raw: &str) {
-        let next = device::normalize_brand(Some(raw));
+        let next = util::normalize_brand(Some(raw));
         let mut cur = self.brand.lock().unwrap();
         if *cur == next {
             return;
@@ -231,62 +110,6 @@ impl GpuiHost {
         *cur = next.clone();
         drop(cur);
         let _ = self.events_tx.send(HostEvent::BrandChanged { brand: next });
-    }
-
-    pub fn take_note(&self) -> Option<String> {
-        self.note.lock().unwrap().take()
-    }
-
-    pub fn clear_note(&self) {
-        self.note.lock().unwrap().take();
-    }
-
-    pub fn session(&self) -> Option<Arc<Session>> {
-        self.session.lock().unwrap().clone()
-    }
-
-    pub fn is_paired(&self) -> bool {
-        self.session.lock().unwrap().is_some()
-    }
-
-    pub fn device_id(&self) -> Option<String> {
-        self.session.lock().unwrap().as_ref().map(|s| s.pairing.device.clone())
-    }
-
-    pub fn is_blocked(&self) -> bool {
-        self.blocked.lock().unwrap().is_some_and(|until| Instant::now() < until)
-    }
-
-    pub fn recently_used(&self) -> bool {
-        self.used.lock().unwrap().is_some_and(|at| at.elapsed() < USED_WINDOW)
-    }
-
-    /// Formats the tray status line and tooltip matching Tauri's `indicate()`.
-    pub fn indicator_text(&self) -> String {
-        let b = self.brand();
-        if self.is_blocked() {
-            format!("{b}: input is blocked for a minute")
-        } else if self.recently_used() {
-            format!("{b}: the agent is using this computer")
-        } else {
-            format!("{b}: {}", self.status())
-        }
-    }
-
-    pub fn set_control(&self, on: bool) {
-        self.update_settings(|s| s.control = on);
-    }
-
-    pub fn set_commands(&self, on: bool) {
-        self.update_settings(|s| s.commands = on);
-    }
-
-    pub fn autostart(&self) -> bool {
-        autostart_enabled()
-    }
-
-    pub fn set_autostart(&self, enabled: bool) -> Result<(), String> {
-        set_autostart(enabled)
     }
 
     pub fn set_window_focused(&self, focused: bool) {
@@ -328,218 +151,18 @@ impl GpuiHost {
         self.presence_tx.borrow().clone()
     }
 
-    fn update_settings(&self, f: impl FnOnce(&mut HostSettings)) {
-        let updated = {
-            let mut s = self.settings.lock().unwrap();
-            f(&mut s);
-            *s
-        };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&updated) {
-            let _ = device::write(&self.dir.join(SETTINGS), &bytes, false);
-        }
-        let _ = self.events_tx.send(HostEvent::SettingsChanged(updated));
+    pub fn autostart(&self) -> bool {
+        autostart_enabled()
     }
 
-    fn switches(&self) -> link::Switches {
-        let s = *self.settings.lock().unwrap();
-        link::Switches { control: s.control, commands: s.commands, blocked: self.is_blocked() }
+    pub fn set_autostart(&self, enabled: bool) -> Result<(), String> {
+        set_autostart(enabled)
     }
 
-    /// Starts computer-control WS, push WS, presence reporter, 10-min token refresh, and `/api/hello` brand sync.
-    pub fn start(self: &Arc<Self>, rt: &crate::runtime::AppRuntime, session: Arc<Session>) {
-        self.stop_tasks();
-        if let Some(b) = session.pairing.brand.as_deref() {
-            self.set_brand(b);
-        }
-        self.clear_note();
-        *self.session.lock().unwrap() = Some(session.clone());
-        let h_link = rt.spawn(link::serve(self.clone(), session.clone()));
-        let h_push = rt.spawn(notify::listen(self.clone(), session.clone()));
-        let h_presence = rt.spawn(self.clone().presence_loop(session.clone()));
-        let h_fresh = rt.spawn(self.clone().fresh_loop(session.clone()));
-        let h_brand = rt.spawn(self.clone().refresh_brand(session));
-        *self.tasks.lock().unwrap() = vec![h_link, h_push, h_presence, h_fresh, h_brand];
-    }
-
-    async fn refresh_brand(self: Arc<Self>, session: Arc<Session>) {
-        if let Ok(b) = session.server.hello().await {
-            self.set_brand(&b);
-        }
-    }
-
-    async fn presence_loop(self: Arc<Self>, session: Arc<Session>) {
-        let mut rx = self.presence_tx.subscribe();
-        let initial = rx.borrow_and_update().clone();
-        let _ = session.post("api/presence", json!({"view": initial.view, "focused": initial.focused})).await;
-        while rx.changed().await.is_ok() {
-            // Coalesce rapid focus/view transitions before sending to the server.
-            tokio::time::sleep(PRESENCE_DEBOUNCE).await;
-            let state = rx.borrow_and_update().clone();
-            let _ = session.post("api/presence", json!({"view": state.view, "focused": state.focused})).await;
-        }
-    }
-
-    /// Renews the 12h device token proactively and catches background unpairings even when idle.
-    async fn fresh_loop(self: Arc<Self>, session: Arc<Session>) {
-        loop {
-            tokio::time::sleep(FRESH_INTERVAL).await;
-            if let Err(Error::Unpaired) = session.token().await {
-                Host::forget(&self, &session, &Error::Unpaired.to_string());
-                return;
-            }
-        }
-    }
-
-    /// Aborts all background host tasks and drops the active session/control socket.
-    pub fn stop_tasks(&self) {
-        for task in self.tasks.lock().unwrap().drain(..) {
-            task.abort();
-        }
-        self.link.lock().unwrap().take();
-        *self.session.lock().unwrap() = None;
-    }
-
-    /// Cleanly shuts down background tasks, tray loop, and clipboard handle on process exit.
+    /// Marks the process as shutting down so tray and hotkey loops stop.
     /// Idempotent so calling from both `on_app_quit` and `SeimeiApp::drop` is always safe.
     pub fn shutdown(&self) {
-        if self.shutdown_flag.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.stop_tasks();
-        self.machine.close();
-        Host::set_status(self, "offline");
-    }
-
-    /// Clears local pairing credentials (`seimei.json`, `device.pem`), resets state, and notifies UI.
-    pub fn forget_local(self: &Arc<Self>, note: &str) {
-        self.stop_tasks();
-        device::forget(&self.dir);
-        self.set_brand(device::DEFAULT_BRAND);
-        Host::set_status(self.as_ref(), UNPAIRED);
-        *self.note.lock().unwrap() = if note.is_empty() { None } else { Some(note.into()) };
-        let _ = self.events_tx.send(HostEvent::Forgotten { note: note.into() });
-    }
-
-    /// Revokes this device on the server (when paired), removes local pairing files, and notifies UI.
-    pub fn unpair_and_forget(
-        self: &Arc<Self>,
-        rt: &crate::runtime::AppRuntime,
-    ) -> oneshot::Receiver<Result<String, String>> {
-        let host = self.clone();
-        rt.dispatch(async move {
-            let Some(session) = host.session() else {
-                let note = "This computer was unpaired.".to_string();
-                host.forget_local(&note);
-                return Ok(note);
-            };
-            let path = format!("api/devices/{}/revoke", session.pairing.device);
-            let note = match session.post(&path, json!({})).await {
-                Ok(_) | Err(Error::Unpaired) => Error::Unpaired.to_string(),
-                Err(e) => {
-                    format!("Unpaired here only: the server wasn't told ({e}). Remove this computer there too.")
-                }
-            };
-            Host::forget(&host, &session, &note);
-            Ok(note)
-        })
-    }
-
-    /// Panic stop: sends stop to server and blocks computer input for 60 seconds.
-    pub fn emergency_stop(&self) {
-        *self.blocked.lock().unwrap() = Some(Instant::now() + BLOCK);
-        let sent = {
-            let out = self.link.lock().unwrap();
-            *self.stopping.lock().unwrap() = Some(Instant::now());
-            out.as_ref().is_some_and(|tx| tx.send(link::STOP.into()).is_ok())
-        };
-        let _ = self.events_tx.send(HostEvent::EmergencyStop);
-        Host::notify(self, &self.brand(), emergency_stop_body(sent));
-    }
-
-    fn name(&self) -> String {
-        self.session.lock().unwrap().as_ref().map(|s| s.pairing.name.clone()).unwrap_or_else(device::host_name)
-    }
-}
-
-impl Host for GpuiHost {
-    fn answer(&self, op: &str, args: &Value, open: &AtomicBool) -> Result<Value, String> {
-        let r = link::dispatch(&self.machine, &self.name(), &self.brand(), &|| self.switches(), open, op, args);
-        if r.is_ok() && link::INPUT.contains(&op) {
-            *self.used.lock().unwrap() = Some(Instant::now());
-        }
-        r
-    }
-
-    fn brand(&self) -> String {
-        GpuiHost::brand(self)
-    }
-
-    fn linked(&self, tx: UnboundedSender<String>) {
-        let mut out = self.link.lock().unwrap();
-        if self.stopping.lock().unwrap().is_some_and(|at| at.elapsed() < BLOCK) {
-            let _ = tx.send(link::STOP.into());
-        }
-        *out = Some(tx);
-    }
-
-    fn halt(&self) {
-        *self.blocked.lock().unwrap() = Some(Instant::now() + BLOCK);
-        if self.stopping.lock().unwrap().take().is_some() {
-            Host::notify(self, &self.brand(), "The agent was stopped.");
-        }
-    }
-
-    fn set_status(&self, text: &str) {
-        let mut cur = self.status.lock().unwrap();
-        if *cur == text {
-            return;
-        }
-        *cur = text.into();
-        drop(cur);
-        let _ = self.events_tx.send(HostEvent::StatusChanged(text.into()));
-    }
-
-    fn notify(&self, title: &str, body: &str) {
-        if self.suppress_notifications {
-            return;
-        }
-        let title = title.to_string();
-        let body = body.to_string();
-        let appname = self.brand();
-        let events_tx = self.events_tx.clone();
-        // Run notification display and click waiting off Tokio worker threads so async WS loops never stall.
-        let _ = std::thread::Builder::new().name("seimei-notify".into()).spawn(move || {
-            let mut n = notify_rust::Notification::new();
-            n.summary(&title).body(&body).appname(&appname).action("default", "Open");
-            match n.show() {
-                Ok(handle) => {
-                    handle.wait_for_action(|action| {
-                        if action != "__closed" && !action.is_empty() {
-                            let _ = events_tx.send(HostEvent::ShowWindow);
-                        }
-                    });
-                }
-                Err(e) => eprintln!("seimei: notification failed: {e}"),
-            }
-        });
-    }
-
-    fn forget(self: &Arc<Self>, session: &Arc<Session>, note: &str) {
-        {
-            let mut cur = self.session.lock().unwrap();
-            if !cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, session)) {
-                return;
-            }
-            *cur = None;
-        }
-        self.forget_local(note);
-    }
-
-    fn unlink(&self, tx: &UnboundedSender<String>) {
-        let mut cur = self.link.lock().unwrap();
-        if cur.as_ref().is_some_and(|c| c.same_channel(tx)) {
-            cur.take();
-        }
+        self.shutdown_flag.store(true, Ordering::SeqCst);
     }
 }
 
@@ -712,9 +335,9 @@ pub fn acquire_single_instance(data_dir: &Path, on_show: Arc<dyn Fn() + Send + S
         {
             let mut h = DefaultHasher::new();
             std::process::id().hash(&mut h);
-            Instant::now().hash(&mut h);
+            std::time::Instant::now().hash(&mut h);
             let nonce = format!("{:016x}", h.finish());
-            let _ = device::write(&port_path, format!("{} {nonce}\n", addr.port()).as_bytes(), true);
+            let _ = util::write(&port_path, format!("{} {nonce}\n", addr.port()).as_bytes(), true);
             let stop_c = stop.clone();
             let _ = std::thread::Builder::new().name("seimei-instance".into()).spawn(move || {
                 let want = format!("show {nonce}");
@@ -738,50 +361,7 @@ pub fn acquire_single_instance(data_dir: &Path, on_show: Arc<dyn Fn() + Send + S
     SingleInstance::Primary(SingleInstanceGuard { _lock_file: lock_file, ipc_path, stop })
 }
 
-// ---------- OS-global emergency stop hotkey ----------
-
-pub struct HotkeyGuard {
-    _manager: GlobalHotKeyManager,
-    _hotkey: HotKey,
-}
-
-/// Registers the OS-global `Ctrl+Alt+Shift+Escape` emergency stop shortcut.
-/// Returns `None` gracefully on headless or pure-Wayland sessions where X11/OS global grabs are unavailable.
-pub fn start_global_hotkey(host: Arc<GpuiHost>) -> Option<HotkeyGuard> {
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("DISPLAY").is_none() {
-        eprintln!("seimei: the stop key {SHORTCUT_LABEL} is not available here: no X11 DISPLAY");
-        return None;
-    }
-
-    let manager = match GlobalHotKeyManager::new() {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("seimei: the stop key {SHORTCUT_LABEL} is not available here: {e}");
-            return None;
-        }
-    };
-    let hotkey = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT), Code::Escape);
-    if let Err(e) = manager.register(hotkey) {
-        eprintln!("seimei: the stop key {SHORTCUT_LABEL} is not available here: {e}");
-        return None;
-    }
-    let target_id = hotkey.id();
-    let _ = std::thread::Builder::new().name("seimei-hotkey".into()).spawn(move || {
-        let rx = GlobalHotKeyEvent::receiver();
-        while let Ok(ev) = rx.recv() {
-            if host.is_shutting_down() {
-                break;
-            }
-            if ev.id == target_id && ev.state == HotKeyState::Pressed {
-                host.emergency_stop();
-            }
-        }
-    });
-    Some(HotkeyGuard { _manager: manager, _hotkey: hotkey })
-}
-
-// ---------- system tray icon, menu & 2-second indicate() loop ----------
+// ---------- system tray icon & menu ----------
 
 #[cfg(not(target_os = "linux"))]
 fn load_tray_icon() -> Result<TrayIconImage, String> {
@@ -806,32 +386,22 @@ struct TrayHandles {
     tray: TrayIcon,
     state: MenuItem,
     open: MenuItem,
-    control: CheckMenuItem,
-    commands: CheckMenuItem,
     login: CheckMenuItem,
     last_text: String,
-    last_brand: String,
-    last_settings: HostSettings,
 }
 
 #[cfg(not(target_os = "linux"))]
 fn build_tray_handles(host: &GpuiHost) -> Result<TrayHandles, String> {
-    let s = host.settings();
     let at_login = host.autostart();
     let b = host.brand();
-    let state = MenuItem::with_id("state", host.indicator_text(), false, None);
+    let state = MenuItem::with_id("state", b.clone(), false, None);
     let open = MenuItem::with_id("open", format!("Open {b}"), true, None);
     let sep1 = PredefinedMenuItem::separator();
-    let control = CheckMenuItem::with_id("control", "Allow control", true, s.control, None);
-    let commands = CheckMenuItem::with_id("commands", "Allow commands", true, s.commands, None);
     let login = CheckMenuItem::with_id("login", "Start at login", true, at_login, None);
     let sep2 = PredefinedMenuItem::separator();
-    let stop = MenuItem::with_id("stop", "Stop the agent", true, None);
-    let unpair = MenuItem::with_id("unpair", "Unpair", true, None);
     let quit = MenuItem::with_id("quit", "Quit", true, None);
 
-    let items: [&dyn IsMenuItem; 10] =
-        [&state, &open, &sep1, &control, &commands, &login, &sep2, &stop, &unpair, &quit];
+    let items: [&dyn IsMenuItem; 6] = [&state, &open, &sep1, &login, &sep2, &quit];
     let menu = Menu::with_items(&items).map_err(|e| e.to_string())?;
     let icon = load_tray_icon()?;
     let tray = TrayIconBuilder::new()
@@ -842,43 +412,18 @@ fn build_tray_handles(host: &GpuiHost) -> Result<TrayHandles, String> {
         .build()
         .map_err(|e| e.to_string())?;
 
-    Ok(TrayHandles {
-        tray,
-        state,
-        open,
-        control,
-        commands,
-        login,
-        last_text: String::new(),
-        last_brand: b,
-        last_settings: s,
-    })
+    Ok(TrayHandles { tray, state, open, login, last_text: String::new() })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn handle_tray_menu_event(
-    event: MenuEvent,
-    handles: &TrayHandles,
-    host: &Arc<GpuiHost>,
-    rt: &Arc<crate::runtime::AppRuntime>,
-) {
+fn handle_tray_menu_event(event: MenuEvent, handles: &TrayHandles, host: &Arc<GpuiHost>) {
     match event.id().as_ref() {
         "open" => host.request_show(),
-        "control" => host.set_control(handles.control.is_checked()),
-        "commands" => host.set_commands(handles.commands.is_checked()),
         "login" => {
             let on = handles.login.is_checked();
             if let Err(e) = host.set_autostart(on) {
                 eprintln!("seimei: start at login: {e}");
                 handles.login.set_checked(!on);
-            }
-        }
-        "stop" => host.emergency_stop(),
-        "unpair" => {
-            if host.is_paired() {
-                drop(host.unpair_and_forget(rt));
-            } else {
-                host.request_show();
             }
         }
         "quit" => host.request_quit(),
@@ -889,25 +434,15 @@ fn handle_tray_menu_event(
 #[cfg(not(target_os = "linux"))]
 fn refresh_tray_indicator(handles: &mut TrayHandles, host: &GpuiHost) {
     let b = host.brand();
-    if b != handles.last_brand {
+    if b != handles.last_text {
+        handles.state.set_text(&b);
         handles.open.set_text(format!("Open {b}"));
-        handles.last_brand = b;
-    }
-    let s = host.settings();
-    if s != handles.last_settings {
-        handles.control.set_checked(s.control);
-        handles.commands.set_checked(s.commands);
-        handles.last_settings = s;
-    }
-    let text = host.indicator_text();
-    if text != handles.last_text {
-        handles.state.set_text(&text);
-        let _ = handles.tray.set_tooltip(Some(&text));
-        handles.last_text = text;
+        let _ = handles.tray.set_tooltip(Some(&b));
+        handles.last_text = b;
     }
 }
 
-/// Starts the OS system tray icon, menu, and 2-second `indicate()` updater.
+/// Starts the OS system tray icon and menu.
 /// Degrades gracefully without crashing in headless or trayless desktop sessions.
 pub fn start_tray(host: Arc<GpuiHost>, rt: Arc<crate::runtime::AppRuntime>, cx: &gpui::App) {
     #[cfg(target_os = "linux")]
@@ -918,6 +453,7 @@ pub fn start_tray(host: Arc<GpuiHost>, rt: Arc<crate::runtime::AppRuntime>, cx: 
 
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = rt;
         cx.spawn(async move |cx| {
             let mut handles = match build_tray_handles(&host) {
                 Ok(h) => h,
@@ -934,7 +470,7 @@ pub fn start_tray(host: Arc<GpuiHost>, rt: Arc<crate::runtime::AppRuntime>, cx: 
                     break;
                 }
                 while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                    handle_tray_menu_event(ev, &handles, &host, &rt);
+                    handle_tray_menu_event(ev, &handles, &host);
                 }
                 ticks = ticks.wrapping_add(1);
                 if ticks.is_multiple_of(20) {
@@ -956,65 +492,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[test]
-    fn indicator_tracks_status_used_and_blocked() {
-        let dir = temp_dir("indicator");
-        let host = GpuiHost::new_isolated(dir.clone(), true);
-        assert_eq!(host.indicator_text(), "meimei: not paired");
-
-        host.set_brand("kuro");
-        Host::set_status(host.as_ref(), "connected to h.example");
-        assert_eq!(host.indicator_text(), "kuro: connected to h.example");
-
-        *host.used.lock().unwrap() = Some(Instant::now());
-        assert_eq!(host.indicator_text(), "kuro: the agent is using this computer");
-
-        host.emergency_stop();
-        assert_eq!(host.indicator_text(), "kuro: input is blocked for a minute");
-
-        host.shutdown();
-        assert_eq!(host.status(), "offline");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn forget_local_deletes_files_and_notifies_subscribers() {
-        let dir = temp_dir("forget");
-        let key = device::new_key();
-        let pairing = device::Pairing {
-            server: "https://h.example".into(),
-            device: "dev1".into(),
-            name: "desk".into(),
-            brand: Some("kuro".into()),
-        };
-        device::save(&dir, &pairing, &key).unwrap();
-        assert!(device::load(&dir).is_some());
-
-        let host = GpuiHost::new_isolated(dir.clone(), true);
-        assert_eq!(host.brand(), "kuro");
-        let mut rx = host.subscribe();
-
-        host.forget_local("This computer was unpaired.");
-        assert!(device::load(&dir).is_none());
-        assert_eq!(host.brand(), device::DEFAULT_BRAND);
-        assert_eq!(host.status(), UNPAIRED);
-        assert_eq!(host.take_note().as_deref(), Some("This computer was unpaired."));
-        assert_eq!(host.take_note(), None);
-
-        let mut saw_brand = false;
-        let mut saw_forgotten = false;
-        while let Ok(ev) = rx.try_recv() {
-            match ev {
-                HostEvent::BrandChanged { brand } if brand == device::DEFAULT_BRAND => saw_brand = true,
-                HostEvent::Forgotten { note } if note == "This computer was unpaired." => saw_forgotten = true,
-                _ => {}
-            }
-        }
-        assert!(saw_brand);
-        assert!(saw_forgotten);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1065,8 +542,7 @@ mod tests {
 
     #[test]
     fn presence_updates_view_and_focus() {
-        let dir = temp_dir("presence");
-        let host = GpuiHost::new_isolated(dir.clone(), true);
+        let host = GpuiHost::new_isolated();
         assert_eq!(host.current_presence(), PresenceState { view: "chat".into(), focused: true });
 
         host.set_view("agents");
@@ -1077,36 +553,26 @@ mod tests {
 
         host.set_presence("hidden", false);
         assert_eq!(host.current_presence(), PresenceState { view: "hidden".into(), focused: false });
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn shutdown_is_idempotent_and_stop_copy_matches_tauri() {
-        let dir = temp_dir("shutdown");
-        let host = GpuiHost::new_isolated(dir.clone(), true);
+    fn brand_changes_broadcast() {
+        let host = GpuiHost::new_isolated();
+        assert_eq!(host.brand(), util::DEFAULT_BRAND);
         let mut rx = host.subscribe();
+        host.set_brand("kuro");
+        assert_eq!(host.brand(), "kuro");
+        assert!(matches!(rx.try_recv(), Ok(HostEvent::BrandChanged { brand }) if brand == "kuro"));
+        // The same name again sends nothing.
+        host.set_brand("kuro");
+        assert!(rx.try_recv().is_err());
+    }
 
+    #[test]
+    fn shutdown_is_idempotent() {
+        let host = GpuiHost::new_isolated();
         host.shutdown();
         host.shutdown();
         assert!(host.is_shutting_down());
-        assert_eq!(host.status(), "offline");
-
-        let mut offline_events = 0;
-        while let Ok(ev) = rx.try_recv() {
-            if matches!(ev, HostEvent::StatusChanged(s) if s == "offline") {
-                offline_events += 1;
-            }
-        }
-        assert_eq!(offline_events, 1);
-
-        assert_eq!(
-            emergency_stop_body(true),
-            "Stop sent to the server. Input on this computer is blocked for a minute."
-        );
-        assert_eq!(
-            emergency_stop_body(false),
-            "Input on this computer is blocked for a minute. The server isn't connected: it gets the stop if it connects within the minute."
-        );
-        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -8,7 +8,6 @@ publish = false
 [dependencies]
 futures-util.workspace = true
 reqwest.workspace = true
-seimei-host.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

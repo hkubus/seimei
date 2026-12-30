@@ -24,20 +24,18 @@ use seimei_client::auth::AuthMode;
 use seimei_client::cache::{self, UiPrefs};
 use seimei_client::format::now_ms;
 use seimei_client::models::{EventRecord, LiveStream, StreamEvent, StreamStatus, is_quick_stream};
-use seimei_host::device::{self, Session};
+use seimei_client::util;
 use serde_json::Value;
 
 use crate::components::input::TextInput;
 use crate::components::widgets::{
     AutofocusAction, AutofocusContext, OverlayFocus, confirm_dialog_view_responsive, has_open_secret_card,
-    is_emergency_stop_key, should_autofocus_key, snack_timeout_ms, snackbar_bottom_offset, snackbar_view_positioned,
+    should_autofocus_key, snack_timeout_ms, snackbar_bottom_offset, snackbar_view_positioned,
 };
 use crate::host_daemon::{GpuiHost, HostEvent};
 use crate::motion;
 use crate::runtime::{AppRuntime, MediaMap, await_task};
-use crate::state::{
-    ActiveSheet, AuthScreenMode, ChatLane, ConfirmAction, ConfirmDialog, DetailKind, SnackMessage, Tab, UiState,
-};
+use crate::state::{ActiveSheet, ChatLane, ConfirmAction, ConfirmDialog, DetailKind, SnackMessage, Tab, UiState};
 use crate::theme::{SeimeiTheme, ThemeConfig, sans_font};
 use crate::views::{self, DeepLink, TopOverlay};
 
@@ -58,7 +56,6 @@ pub struct LaunchConfig {
     pub window_size: (f32, f32),
 }
 
-type HistoryPrefetchRx = tokio::sync::oneshot::Receiver<Result<(seimei_client::models::HistoryResponse, bool), String>>;
 type MetaPrefetchTuple = (
     Option<seimei_client::models::AuthMe>,
     Option<Value>,
@@ -69,74 +66,6 @@ type MetaPrefetchTuple = (
     Option<seimei_client::models::VoiceStatus>,
 );
 type MetaPrefetchRx = tokio::sync::oneshot::Receiver<Result<MetaPrefetchTuple, String>>;
-
-struct StartupPrefetch {
-    server: String,
-    brand: Option<String>,
-    session: Arc<Session>,
-    client: SeimeiClient,
-    cached_events: Option<Vec<EventRecord>>,
-    rx: HistoryPrefetchRx,
-    meta_rx: MetaPrefetchRx,
-}
-
-static STARTUP_PREFETCH: std::sync::OnceLock<std::sync::Mutex<Option<StartupPrefetch>>> = std::sync::OnceLock::new();
-
-/// Starts device login, `/api/history`, and secondary metadata on a background thread before GPUI init.
-/// Avoids blocking the main thread on Tokio pool creation or TLS cert loading before first paint.
-pub fn prewarm_paired_session(data_dir: &std::path::Path) {
-    let dir = data_dir.to_path_buf();
-    let _ = std::thread::Builder::new().name("seimei-prewarm".into()).spawn(move || {
-        let Some((pairing, key)) = device::load(&dir) else { return };
-        let server = pairing.server.clone();
-        let brand = pairing.brand.clone();
-        let cached_events = cache::read_cached_chat(&dir).filter(|v| !v.is_empty());
-        let cached_last = cached_events.as_ref().and_then(|v| v.last()).map(|e| e.id).unwrap_or(0);
-        let runtime = AppRuntime::shared(dir.join("media"));
-        let session = Arc::new(Session::new(pairing, key, Box::new(|_, _| {})));
-        let client = SeimeiClient::new(server.clone(), AuthMode::device(session.clone()));
-        let client_req = client.clone();
-        let client_meta = client.clone();
-        let rx = runtime.dispatch(async move {
-            let map_err = |e: ApiError| match e {
-                ApiError::Unpaired => "UNPAIRED".to_string(),
-                ApiError::Unauthorized => "UNAUTHORIZED".to_string(),
-                other => other.to_string(),
-            };
-            let (hist, replace_events) = if cached_last > 0 {
-                let (probe, needs_reload) = client_req.history_drift_check(cached_last).await.map_err(map_err)?;
-                if needs_reload {
-                    (client_req.history(None, 200).await.map_err(map_err)?, true)
-                } else {
-                    (probe, false)
-                }
-            } else {
-                (client_req.history(None, 200).await.map_err(map_err)?, true)
-            };
-            Ok((hist, replace_events))
-        });
-        // Session::token() serializes the single login handshake, then all secondary calls fly concurrently.
-        let meta_rx = runtime.dispatch(async move {
-            let (me, tasks, swarms, watches, usage, asr, voice) = tokio::join!(
-                client_meta.me(),
-                client_meta.tasks(),
-                client_meta.swarms(),
-                client_meta.watches(),
-                client_meta.usage(),
-                client_meta.asr_status(),
-                client_meta.voice_status(),
-            );
-            Ok((me.ok(), tasks.ok(), swarms.ok(), watches.ok(), usage.ok(), asr.ok(), voice.ok()))
-        });
-        if let Ok(mut slot) = STARTUP_PREFETCH.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-            *slot = Some(StartupPrefetch { server, brand, session, client, cached_events, rx, meta_rx });
-        }
-    });
-}
-
-fn take_startup_prefetch() -> Option<StartupPrefetch> {
-    STARTUP_PREFETCH.get()?.lock().ok()?.take()
-}
 
 /// Retained sidebar view so chat scrolling reuses cached sidebar layout and paint output.
 struct RailView {
@@ -216,7 +145,6 @@ pub struct SeimeiApp {
     pub host: Arc<GpuiHost>,
     pub data_dir: PathBuf,
     pub client: Option<SeimeiClient>,
-    pub device_session: Option<Arc<Session>>,
     pub theme: SeimeiTheme,
     pub prefs: UiPrefs,
     pub state: UiState,
@@ -244,8 +172,6 @@ pub struct SeimeiApp {
 
     pub login_server_input: Entity<TextInput>,
     pub login_password_input: Entity<TextInput>,
-    pub login_code_input: Entity<TextInput>,
-    pub login_name_input: Entity<TextInput>,
     pub composer_input: Entity<TextInput>,
     pub detail_composer_input: Entity<TextInput>,
     pub swarm_composer_input: Entity<TextInput>,
@@ -298,7 +224,7 @@ impl SeimeiApp {
         let reduced = motion::init_reduced_motion(cfg.freeze_motion);
         let data_dir = cfg.data_dir.unwrap_or_else(cache::default_data_dir);
         let runtime = AppRuntime::shared(data_dir.join("media"));
-        let host = GpuiHost::new(data_dir.clone(), cfg.freeze_motion);
+        let host = GpuiHost::new();
         let mut prefs = cache::read_prefs(&data_dir);
         if let Some(t) = &cfg.theme_override {
             prefs.theme = t.clone();
@@ -312,8 +238,6 @@ impl SeimeiApp {
         let weak = cx.entity().downgrade();
         let weak_srv = weak.clone();
         let weak_pw = weak.clone();
-        let weak_code = weak.clone();
-        let weak_name = weak.clone();
         let weak_chat = weak.clone();
         let weak_chat_change = weak.clone();
         let weak_detail = weak.clone();
@@ -333,10 +257,7 @@ impl SeimeiApp {
         let initial_server = cfg.server.clone().or_else(|| prefs.last_server.clone());
         let login_server_input = cx.new(|cx| {
             let mut i = TextInput::new("https://seimei.example", cx).on_submit(move |_, window, cx| {
-                let _ = weak_srv.update(cx, |app, cx| match app.state.auth_mode {
-                    AuthScreenMode::Password => app.submit_password_login(window, cx),
-                    AuthScreenMode::Pair => app.submit_device_pair(window, cx),
-                });
+                let _ = weak_srv.update(cx, |app, cx| app.submit_password_login(window, cx));
             });
             if let Some(srv) = &initial_server {
                 i.set_value(srv.clone(), cx);
@@ -346,16 +267,6 @@ impl SeimeiApp {
         let login_password_input = cx.new(|cx| {
             TextInput::new("Password", cx).masked(true).on_submit(move |_, window, cx| {
                 let _ = weak_pw.update(cx, |app, cx| app.submit_password_login(window, cx));
-            })
-        });
-        let login_code_input = cx.new(|cx| {
-            TextInput::new("XXXX-XXXX", cx).monospace(true).on_submit(move |_, window, cx| {
-                let _ = weak_code.update(cx, |app, cx| app.submit_device_pair(window, cx));
-            })
-        });
-        let login_name_input = cx.new(|cx| {
-            TextInput::new("This computer's name", cx).on_submit(move |_, window, cx| {
-                let _ = weak_name.update(cx, |app, cx| app.submit_device_pair(window, cx));
             })
         });
         let composer_input = cx.new(|cx| {
@@ -539,7 +450,6 @@ impl SeimeiApp {
             host,
             data_dir: data_dir.clone(),
             client: None,
-            device_session: None,
             theme,
             prefs,
             state,
@@ -565,8 +475,6 @@ impl SeimeiApp {
             image_cache: crate::memory::LruImageCache::new(cx),
             login_server_input,
             login_password_input,
-            login_code_input,
-            login_name_input,
             composer_input,
             detail_composer_input,
             swarm_composer_input,
@@ -601,12 +509,7 @@ impl SeimeiApp {
         app.start_relative_clock_ticker(cx);
         app.start_host_event_pump(cx);
 
-        // Surface any background unpair note recorded while the window was hidden in the tray.
-        if let Some(note) = app.host.take_note() {
-            app.state.auth_error = Some(note);
-        }
-
-        // Boot connection: CLI --server takes precedence, else saved device pairing.
+        // Boot connection: a CLI --server takes precedence over the login screen.
         if let Some(server) = cfg.server {
             if let Some(pw) = cfg.password {
                 app.state.auth_busy = true;
@@ -631,23 +534,8 @@ impl SeimeiApp {
             } else {
                 app.remember_last_server(&server);
                 let client = SeimeiClient::new(server, AuthMode::none());
-                app.attach_client(client, None, window, cx);
+                app.attach_client(client, window, cx);
             }
-        } else if let Some(pre) = take_startup_prefetch() {
-            if let Some(b) = pre.brand.as_deref() {
-                app.apply_brand(b, window, cx);
-            }
-            app.remember_last_server(&pre.server);
-            app.attach_prefetched_client(pre, cx);
-        } else if let Some((pairing, key)) = device::load(&data_dir) {
-            let base = pairing.server.clone();
-            if let Some(b) = pairing.brand.as_deref() {
-                app.apply_brand(b, window, cx);
-            }
-            app.remember_last_server(&base);
-            let session = Arc::new(Session::new(pairing, key, Box::new(|_, _| {})));
-            let client = SeimeiClient::new(base, AuthMode::device(session.clone()));
-            app.attach_client(client, Some(session), window, cx);
         } else {
             app.state.connecting = false;
         }
@@ -954,29 +842,17 @@ impl SeimeiApp {
 
     fn handle_host_event(&mut self, ev: HostEvent, cx: &mut Context<Self>) {
         match ev {
-            HostEvent::Forgotten { note } => {
-                let reason = (!note.is_empty()).then_some(note);
-                self.handle_auth_loss(reason, false, cx);
-            }
             HostEvent::BrandChanged { brand } => {
                 self.apply_brand_state(&brand, cx);
-            }
-            HostEvent::EmergencyStop => {
-                self.show_snack("Emergency stop sent; computer input blocked 60s".into(), None, cx);
-            }
-            HostEvent::SettingsChanged(_) | HostEvent::StatusChanged(_) => {
-                cx.notify();
             }
             HostEvent::ShowWindow | HostEvent::Quit => {}
         }
     }
 
-    fn all_text_inputs(&self) -> [&Entity<TextInput>; 17] {
+    fn all_text_inputs(&self) -> [&Entity<TextInput>; 15] {
         [
             &self.login_server_input,
             &self.login_password_input,
-            &self.login_code_input,
-            &self.login_name_input,
             &self.composer_input,
             &self.detail_composer_input,
             &self.swarm_composer_input,
@@ -1082,17 +958,8 @@ impl SeimeiApp {
         });
     }
 
-    pub fn apply_brand(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let clean = device::normalize_brand(Some(name));
-        self.state.brand = clean.clone();
-        self.window_title_dirty = false;
-        window.set_window_title(&clean);
-        self.host.set_brand(&clean);
-        self.composer_input.update(cx, |i, cx| i.set_placeholder(format!("Message {clean}"), cx));
-    }
-
     pub(crate) fn apply_brand_state(&mut self, name: &str, cx: &mut Context<Self>) {
-        let clean = device::normalize_brand(Some(name));
+        let clean = util::normalize_brand(Some(name));
         self.state.brand = clean.clone();
         self.window_title_dirty = true;
         self.host.set_brand(&clean);
@@ -1100,8 +967,8 @@ impl SeimeiApp {
         cx.notify();
     }
 
-    /// Central auth-loss reset invoked on 401/Unpaired, SSE Unauthorized, host unpair, or logout.
-    pub(crate) fn handle_auth_loss(&mut self, reason: Option<String>, unpair: bool, cx: &mut Context<Self>) {
+    /// Central auth-loss reset invoked on 401, SSE Unauthorized, or logout.
+    pub(crate) fn handle_auth_loss(&mut self, reason: Option<String>, cx: &mut Context<Self>) {
         // P0 fix: bump auth generation so any in-flight async completions from
         // the previous session/server are discarded when they resolve.
         self.auth_gen = self.auth_gen.wrapping_add(1);
@@ -1115,14 +982,7 @@ impl SeimeiApp {
         self.thread_seen_tasks.clear();
         self.search_debounce_task = None;
 
-        if unpair {
-            drop(self.host.unpair_and_forget(&self.runtime));
-        } else {
-            self.host.stop_tasks();
-        }
-
         self.client = None;
-        self.device_session = None;
         cache::clear_cached_chat(&self.data_dir);
         cache::clear_cached_pages(&self.data_dir);
         self.media = MediaMap::default();
@@ -1216,13 +1076,7 @@ impl SeimeiApp {
         cx.notify();
     }
 
-    pub fn attach_client(
-        &mut self,
-        client: SeimeiClient,
-        device_session: Option<Arc<Session>>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn attach_client(&mut self, client: SeimeiClient, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(h) = self.stream_abort.take() {
             h.abort();
         }
@@ -1231,10 +1085,6 @@ impl SeimeiApp {
         // session are discarded.
         self.auth_gen = self.auth_gen.wrapping_add(1);
         self.client = Some(client.clone());
-        if let Some(sess) = &device_session {
-            self.host.start(&self.runtime, sess.clone());
-        }
-        self.device_session = device_session;
         self.state.authenticated = true;
         self.state.auth_busy = false;
         self.state.auth_error = None;
@@ -1263,54 +1113,6 @@ impl SeimeiApp {
         cx.notify();
     }
 
-    fn attach_prefetched_client(&mut self, mut pre: StartupPrefetch, cx: &mut Context<Self>) {
-        if let Some(h) = self.stream_abort.take() {
-            h.abort();
-        }
-        self._bootstrap_retry_task = None;
-        let client = pre.client;
-        self.client = Some(client.clone());
-        self.host.start(&self.runtime, pre.session.clone());
-        self.device_session = Some(pre.session);
-        self.state.authenticated = true;
-        self.state.auth_busy = false;
-        self.state.auth_error = None;
-        self.state.connecting = true;
-
-        let mut has_cache = false;
-        if let Some(cached) = pre.cached_events
-            && !cached.is_empty()
-        {
-            self.record_approval_outcomes(&cached);
-            let cached_imgs = collect_event_images(&cached);
-            self.state.last_id = cached.last().map(|e| e.id).unwrap_or(0);
-            self.last_id_atomic.store(self.state.last_id, Ordering::SeqCst);
-            self.state.events = cached;
-            self.state.events_rev = self.state.events_rev.wrapping_add(1);
-            self.prefetch_media(cached_imgs, cx);
-            self.scroll_chat_to_bottom_soon(cx);
-            has_cache = self.state.last_id > 0;
-        }
-        if has_cache {
-            self.start_sse_pump(cx);
-        }
-
-        // If the prefetched history already arrived during GPU/font init, apply it before the very first frame paints.
-        let mut meta_rx = Some(pre.meta_rx);
-        match pre.rx.try_recv() {
-            Ok(res) => self.finish_bootstrap_history(res, client, 0, meta_rx.take(), cx),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                self.spawn_bg(pre.rx, cx, move |app, res, cx| {
-                    app.finish_bootstrap_history(res, client, 0, meta_rx.take(), cx);
-                });
-            }
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                self.bootstrap_session_attempt(client, 0, cx);
-            }
-        }
-        cx.notify();
-    }
-
     /// Unified session bootstrap shared by `attach_client` and `load_initial_after_auth`.
     pub(crate) fn bootstrap_session(&mut self, client: SeimeiClient, cx: &mut Context<Self>) {
         self._bootstrap_retry_task = None;
@@ -1324,7 +1126,6 @@ impl SeimeiApp {
         // Critical path: fetch history first so the chat renders in one round-trip without waiting on secondary tabs.
         let rx = self.runtime.dispatch(async move {
             let map_err = |e: ApiError| match e {
-                ApiError::Unpaired => "UNPAIRED".to_string(),
                 ApiError::Unauthorized => "UNAUTHORIZED".to_string(),
                 other => other.to_string(),
             };
@@ -1491,11 +1292,8 @@ impl SeimeiApp {
                     });
                 }
             }
-            Err(e) if e == "UNPAIRED" => {
-                self.handle_auth_loss(Some(ApiError::Unpaired.to_string()), true, cx);
-            }
             Err(e) if e == "UNAUTHORIZED" || e.contains("Session expired") || e.contains("401") => {
-                self.handle_auth_loss(Some("Sign in to continue.".into()), false, cx);
+                self.handle_auth_loss(Some("Sign in to continue.".into()), cx);
             }
             Err(e) => {
                 self.state.connecting = false;
@@ -1808,7 +1606,7 @@ impl SeimeiApp {
                     self.state.stream_error = self.runtime.last_stream_error();
                 }
                 StreamStatus::Unauthorized => {
-                    self.handle_auth_loss(Some("Session expired. Sign in again.".into()), false, cx);
+                    self.handle_auth_loss(Some("Session expired. Sign in again.".into()), cx);
                 }
             },
         }
@@ -1901,9 +1699,7 @@ impl SeimeiApp {
     pub(crate) fn update_presence(&self, focused: Option<bool>) {
         let view = self.current_presence_view();
         self.host.set_view(view.clone());
-        if self.device_session.is_none()
-            && let Some(client) = self.client.clone()
-        {
+        if let Some(client) = self.client.clone() {
             let is_focused = focused.unwrap_or_else(|| self.host.current_presence().focused);
             self.runtime.report_presence(client, view, is_focused);
         }
@@ -2069,55 +1865,43 @@ impl SeimeiApp {
         let Some(c) = self.client.clone() else { return };
         match action {
             ConfirmAction::Logout => {
-                let paired = self.device_session.is_some();
-                if paired {
-                    self.handle_auth_loss(None, true, cx);
-                } else {
-                    let rx = self.runtime.dispatch(async move {
-                        let _ = c.logout().await;
-                        Ok(())
-                    });
-                    self.spawn_bg(rx, cx, |app, _, cx| {
-                        app.handle_auth_loss(None, false, cx);
-                    });
-                }
+                let rx = self.runtime.dispatch(async move {
+                    let _ = c.logout().await;
+                    Ok(())
+                });
+                self.spawn_bg(rx, cx, |app, _, cx| {
+                    app.handle_auth_loss(None, cx);
+                });
             }
             ConfirmAction::RemoveWatch(id) => {
                 self.remove_watch_now(id, cx);
             }
             ConfirmAction::RevokeDevice(id) => {
-                let is_self = self.host.device_id().as_deref() == Some(id.as_str())
-                    || self.state.devices.iter().any(|d| d.id == id && d.this);
-                if is_self {
-                    self.handle_auth_loss(Some(ApiError::Unpaired.to_string()), true, cx);
-                } else {
-                    let is_device_auth = self.device_session.is_some();
-                    let rx = self.runtime.dispatch(async move { Ok(c.device_revoke(&id).await) });
-                    self.spawn_bg(rx, cx, move |app, res, cx| match res {
-                        Ok(Ok(_)) => {
-                            app.state.pair_error = None;
-                            app.open_sheet(ActiveSheet::Devices, cx);
-                        }
-                        Ok(Err(ApiError::Status(403, server_msg))) => {
-                            let msg = secondary_actions::pair_403_message(is_device_auth, &server_msg);
+                let rx = self.runtime.dispatch(async move { Ok(c.device_revoke(&id).await) });
+                self.spawn_bg(rx, cx, move |app, res, cx| match res {
+                    Ok(Ok(_)) => {
+                        app.state.pair_error = None;
+                        app.open_sheet(ActiveSheet::Devices, cx);
+                    }
+                    Ok(Err(ApiError::Status(403, server_msg))) => {
+                        let msg = secondary_actions::pair_403_message(&server_msg);
+                        app.state.pair_error = Some(msg.clone());
+                        app.show_snack(msg, None, cx);
+                        cx.notify();
+                    }
+                    Ok(Err(err)) => {
+                        if let Some(msg) = app.handle_api_error(err, cx) {
                             app.state.pair_error = Some(msg.clone());
                             app.show_snack(msg, None, cx);
                             cx.notify();
                         }
-                        Ok(Err(err)) => {
-                            if let Some(msg) = app.handle_api_error(err, cx) {
-                                app.state.pair_error = Some(msg.clone());
-                                app.show_snack(msg, None, cx);
-                                cx.notify();
-                            }
-                        }
-                        Err(e) => {
-                            app.state.pair_error = Some(e.clone());
-                            app.show_snack(e, None, cx);
-                            cx.notify();
-                        }
-                    });
-                }
+                    }
+                    Err(e) => {
+                        app.state.pair_error = Some(e.clone());
+                        app.show_snack(e, None, cx);
+                        cx.notify();
+                    }
+                });
             }
             ConfirmAction::DeleteSecret(name) => {
                 let rx = self.runtime.dispatch(async move { c.secret_delete(&name).await.map_err(|e| e.to_string()) });
@@ -2244,11 +2028,6 @@ impl SeimeiApp {
     }
 
     fn handle_root_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if is_emergency_stop_key(ev) {
-            self.host.emergency_stop();
-            self.show_snack("Emergency stop sent; computer input blocked 60s".into(), None, cx);
-            return;
-        }
         if crate::components::markdown::is_copy_shortcut(ev) && crate::components::markdown::copy_active_selection(cx) {
             cx.stop_propagation();
             return;
@@ -2523,9 +2302,6 @@ impl Render for SeimeiApp {
                 views::secondary::render_lightbox_with_window(self, lb, window, cx)
                     .track_focus(&self.overlay_focus.lightbox)
                     .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
-                        if is_emergency_stop_key(ev) {
-                            return;
-                        }
                         if crate::components::widgets::handle_tab_traversal(ev, window, cx) {
                             cx.stop_propagation();
                             cx.notify();
@@ -2738,8 +2514,7 @@ mod tests {
                 window,
                 cx,
             );
-            assert!(app.client.is_none(), "offline test must not connect to a paired server");
-            assert!(app.device_session.is_none(), "offline test must not load a real device pairing");
+            assert!(app.client.is_none(), "offline test must not connect to a server");
             app.state.authenticated = true;
             app.state.online = true;
             app.state.connecting = false;
@@ -2839,27 +2614,16 @@ mod tests {
             win.simulate_keystroke(k);
         }
 
-        // 4. Login screen (Password & Pair modes): focus each field, type, Tab, Enter.
+        // 4. Login screen: focus each field, type, Tab, Enter.
         win.update(|app, window, cx| {
             app.state.detail = None;
             app.state.authenticated = false;
-            app.state.auth_mode = AuthScreenMode::Password;
             let fh = app.login_password_input.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
             cx.notify();
         });
         win.draw();
         for k in ["p", "w", "tab", "a", "enter", "escape", "backspace"] {
-            win.simulate_keystroke(k);
-        }
-        win.update(|app, window, cx| {
-            app.state.auth_mode = AuthScreenMode::Pair;
-            let fh = app.login_code_input.read(cx).focus_handle(cx);
-            window.focus(&fh, cx);
-            cx.notify();
-        });
-        win.draw();
-        for k in ["1", "2", "tab", "x", "enter", "escape"] {
             win.simulate_keystroke(k);
         }
 
@@ -2938,8 +2702,7 @@ mod tests {
                 window,
                 cx,
             );
-            assert!(app.client.is_none(), "offline test must not connect to a paired server");
-            assert!(app.device_session.is_none(), "offline test must not load a real device pairing");
+            assert!(app.client.is_none(), "offline test must not connect to a server");
             app.state.authenticated = true;
             app.state.online = true;
             app.state.connecting = false;

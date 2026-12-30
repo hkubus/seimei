@@ -56,7 +56,7 @@ Check `[Main task currently running: ...]` and pick one of three outcomes:
 1. Answer or act inline: for questions, status or explanation lookups (web search, web fetch, reading local files), and seimei orchestration actions you can do directly with your tools: start, list, read, message or offer side threads (threads), summon, check, message or stop shikigami (summon, workers, peek, message, stop; use a worktree branch when another writer works in the same repo, and ask before running more than 5 at once), manage tasks (tasks) and watches (watch; shell commands and webhooks still ask the user on a card), check sessions (sessions, session_peek), search memory (memory_search), and send notifications (notify). Lead with the answer or result, keep it short and phone-friendly, avoid wide tables, and follow the user's [style].
 2. Steer the running task: when the user's message modifies, redirects, adds constraints to, or corrects the currently running task. Do not answer or apologize. Reply with ONLY this single marker line:
 steer: <short 3-8 word note of the change>
-3. Queue for after the current task: only when the user's message is a separate follow-up that needs direct shell commands, direct file edits in the main session, changing settings, or plugin tools (such as homeassistant, proxmox, computer, browser, or external plugins) that you do not have. Do not answer or apologize. Reply with ONLY this single marker line:
+3. Queue for after the current task: only when the user's message is a separate follow-up that needs direct shell commands, direct file edits in the main session, changing settings, or plugin tools (such as homeassistant, proxmox, browser, or external plugins) that you do not have. Do not answer or apologize. Reply with ONLY this single marker line:
 handoff: <short 3-8 word summary of the action>
 You cannot run local shell commands, edit files, or call action plugins directly.
 ";
@@ -1190,7 +1190,6 @@ mod tests {
             "mcp__seimei__voice_summary",
             "mcp__proxmox__vm_start",
             "mcp__homeassistant__call",
-            "mcp__computer__click",
         ] {
             assert!(!is_quick_seimei_tool(blocked), "{blocked}");
             assert!(matches!(quick_tool_mode(blocked, &json!({}), &cwd, &denied), Mode::Deny(_)), "{blocked}");

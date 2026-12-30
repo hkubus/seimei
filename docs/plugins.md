@@ -16,13 +16,12 @@ enabled = ["desktop", "music", "mytool"]
 
 ## Built in
 
-seimei has twelve built-in plugins: desktop, browser, computer, music, queue, watch, homeassistant, proxmox, pbs, uptimekuma, t3code and peers. Each one needs some programs on the server, on the computers it drives, or a service it reaches.
+seimei has eleven built-in plugins: desktop, browser, music, queue, watch, homeassistant, proxmox, pbs, uptimekuma, t3code and peers. Each one needs some programs on the server, on the desktop it drives, or a service it reaches.
 
 | plugin | what | needs |
 |---|---|---|
 | `desktop` | windows, workspaces, screenshots, typing, pointer, AT-SPI | a supported window manager, see below |
 | `browser` | tabs, page text and elements, acting on pages | the seimei extension in Firefox or Chromium |
-| `computer` | other computers: screen, mouse, keyboard, windows, clipboard, commands | the seimei desktop app, paired, on each one |
 | `music` | Quod Libet and MPRIS players | the Quod Libet bridge for tags and playlists |
 | `queue` | GPU turns: one command holds the GPU at a time | claude-queue installed, with its shim and command prefix |
 | `watch` | the Wear OS watch: screen, taps, elements, apps, media, volume | adb, the watch app's adb relay and its accessibility service |
@@ -47,7 +46,6 @@ The built-in plugins raise cards for actions the user should see first.
 
 - **desktop:** closing a window seimei did not open with the WM's own tool, quitting the compositor, and reading the user's clipboard. The agent display's clipboard needs no card.
 - **browser:** the first action or navigation in a tab the user opened, once per tab and site, and closing a tab the user opened.
-- **computer:** every command it runs on a computer, and reading a computer's clipboard.
 - **homeassistant:** any service on locks, the alarm, covers or scenes, and anything that reaches one of them or an entity in `access`. Also remote commands, scripts, automations, notifications, Home Assistant itself and any service that is not everyday device control. [Home Assistant](#home-assistant) has the full list.
 - **proxmox:** every power action (start, reboot, shutdown and stop) and every snapshot, unless `confirm = false`. It never powers the guests seimei runs on, nor templates.
 - **pbs:** every verify, every garbage collection and every deleted backup. It never deletes a protected backup.
@@ -132,66 +130,6 @@ Each backend talks to its desktop through that desktop's own interface.
 - **GNOME:** seimei's Shell extension in `plugins/desktop/gnome/`, because nothing outside the shell lists windows. It exports `org.seimei.Desktop.Call(s) -> s` on the session bus, with JSON in and out.
 
 The GNOME extension loads at the next login after setup installs it.
-
-### Other computers
-
-The computer plugin lets the agent see and drive the user's other computers through the seimei desktop app, on macOS, Windows or Linux. The app pairs like a phone. It keeps a socket open to seimei for the tool calls, and another for its notifications.
-
-Its tools:
-
-- `computer` lists the connected computers (OS, app version, the app's switches and the screens with their sizes) plus any offline computers configured under `[plugins.computer.machines.<name>]` with their `wol` and `unlock` status.
-- `screenshot` takes a screen, a window or a region. By default it saves the image to `shots/` in seimei's state folder and returns the path. With `show: true` it shows the image in the chat and returns the image itself instead.
-- `click`, `drag`, `scroll`, `type_text` and `press_keys` drive the mouse and the keyboard. Key names are the desktop plugin's, plus `cmd` for super, `option` for alt, `plus` and f13 to f24. On macOS there is no `insert`, `menu`, `print` or f21 to f24.
-- `windows` lists the windows, with their bounds in screenshot pixels.
-- `clipboard_read` and `clipboard_write` read and set the clipboard's text.
-- `open_url` opens an http or https link in the computer's default browser. It refuses any other scheme.
-- `run` runs a shell command, with a timeout of 1 to 600 seconds, 60 by default. Its result is the exit code, stdout and stderr, cut to 30000 characters.
-- `wake` sends a Wake-on-LAN UDP magic packet to a configured machine. With `wait_seconds` (1 to 180), it polls until the desktop app reconnects or SSH responds.
-- `unlock` runs the machine's configured `unlock_cmd` over SSH. With `wait_seconds` (1 to 180), it waits for SSH to become reachable first.
-
-Every tool takes `machine`, the name the computer was paired with. It is needed only when more than one computer is connected. Give each computer its own name: a name that two connected computers share is refused.
-
-Click coordinates are pixels of the newest full screenshot of that screen, which is at most 1568 pixels on its long edge. The app maps them to the screen's own units. A window or region screenshot is at full resolution, so its pixels are not click coordinates.
-
-`run` raises a card every time, with its folder and then the whole command. A command longer than a card shows, 6000 characters, is refused. `clipboard_read` raises one too, because the clipboard may hold a password. The other tools raise none: `wake` and `unlock` act only on user-configured machines and run only the static `unlock_cmd` from config, and the app's switches decide what the rest may do.
-
-To wake sleeping computers or unlock them over SSH, configure each machine under `[plugins.computer.machines.<name>]` using the same name it was paired with:
-
-```toml
-[plugins.computer.machines.workstation]
-mac = "AA:BB:CC:DD:EE:FF"
-# broadcast = "255.255.255.255"
-# wol_port = 9
-ssh_host = "192.168.1.50"
-ssh_user = "alice"
-# ssh_port = 22
-# ssh_identity = "~/.ssh/id_ed25519"
-# unlock_cmd = "loginctl unlock-sessions"
-```
-
-`mac` accepts `:` or `-` separators. `ssh_identity` expands a leading `~`. `unlock` runs `ssh` in batch mode with `ConnectTimeout=5` and `StrictHostKeyChecking=accept-new`, so set up key-based SSH login for that host.
-
-The app's tray menu holds its switches, and the app enforces them whatever seimei sends:
-
-- **Allow control**, on by default. Off, the app answers only `computer`.
-- **Allow commands**, off by default. Off, `run` fails even after its card.
-- **Stop the agent**, also the global shortcut Ctrl+Alt+Shift+Esc where the desktop lets the app have it. It also ends the op that is running, such as a command or typing.
-
-The stop key on a computer works like seimei's own, `systemctl --user kill -s USR1 seimei`. The dispatcher's turn ends, the other plugins stop driving, and input on every computer is blocked for a minute, in seimei and in each app. A shikigami's turn goes on, but its input tools on the computers fail for that minute.
-
-The app connects to `GET /api/plugins/computer/ws` with its device token as a bearer header. Each frame is one JSON text message:
-
-- seimei sends `{"id", "op", "args"}`, and the app answers `{"id", "ok": true, "result"}` or `{"id", "ok": false, "error"}`.
-- The app sends `{"event": "stop"}` when its stop key is pressed. seimei sends `{"event": "halt"}` when its own is.
-- seimei pings every 30 seconds and drops an app that sends nothing back for 90 seconds. It checks the app's login every 15 seconds.
-
-A newer connection of the same computer replaces the older one, and calls waiting on the older one fail. Ops time out after 10 to 60 seconds, and `run` after its own timeout plus 15.
-
-Each OS needs its own permissions:
-
-- **macOS:** the app needs Screen Recording and Accessibility, in System Settings, Privacy & Security. Without them, screenshots or input fail with an error that names the missing one.
-- **Windows:** input does not reach windows that run as administrator.
-- **Linux:** X11 works out of the box. On Wayland, input uses `/dev/uinput` so pointer and keyboard actions reach native Wayland windows too; grant access with the udev rule in [Typing and the pointer](#typing-and-the-pointer) (install `wtype` if you need non-ASCII typing). Under niri, screen and window listing use niri's IPC socket, and screenshots use `grim` or `niri msg action screenshot-screen` / `screenshot-window` without portal popups, falling back to `xcap` elsewhere. The global stop shortcut still depends on the compositor.
 
 ### The watch
 
@@ -510,7 +448,6 @@ The plugin implements the `Builtin` trait. `call` runs a tool, and the other hoo
 - `env` and `wrap`, for the sessions it serves.
 - `triggers`, for watch rules.
 - `start`, for background work such as a connector's socket.
-- `attach`, for a paired app's connection to `GET /api/plugins/<name>/ws`. A plugin without it refuses the connection with a 404.
 - `halt`, for the stop key.
 
 Its tests and connector sit in the same folder. `crates/seimei/src/lib.rs` lists the plugins the binary has.

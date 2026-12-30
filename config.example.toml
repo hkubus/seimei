@@ -65,7 +65,6 @@ enabled = []
 # Built in:
 #   desktop  the desktop (niri, sway, Hyprland, KDE Plasma, GNOME or X11): windows, workspaces, screenshots, input (uinput), AT-SPI.
 #   browser  Firefox or a Chromium browser through the extension in plugins/browser/extension/.
-#   computer the user's other computers (macOS, Windows, Linux) through the seimei desktop app: screen, mouse, keyboard, windows, clipboard, commands.
 #   music    Quod Libet and the session's media players (MPRIS).
 #   queue    GPU turns: every session's GPU and NPU commands take turns (claude-queue's shim and prefix).
 #   watch    the Wear OS watch over adb: screen, taps, elements, apps, media and volume (the watch app's relay and accessibility service).
@@ -83,16 +82,6 @@ enabled = []
 
 # [plugins.browser]
 # extension_id = "seimei@hisamiowo.xyz"   # default signed release id; override only for a self-packed or custom-signed extension
-
-# [plugins.computer.machines.workstation]
-# mac = "AA:BB:CC:DD:EE:FF"             # MAC address for Wake-on-LAN (':' or '-' separators)
-# broadcast = "255.255.255.255"         # UDP broadcast IP for Wake-on-LAN
-# wol_port = 9                          # UDP port for Wake-on-LAN
-# ssh_host = "192.168.1.50"             # hostname or IP for SSH unlock
-# ssh_user = "alice"                    # SSH username
-# ssh_port = 22                         # SSH port
-# ssh_identity = "~/.ssh/id_ed25519"    # optional SSH private key (~ expanded)
-# unlock_cmd = "loginctl unlock-sessions"   # command run over SSH by unlock
 
 # [plugins.queue]
 # lib = "~/.local/lib/claude-queue"   # where claude-queue's library lives

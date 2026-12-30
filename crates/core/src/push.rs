@@ -1532,7 +1532,7 @@ fn approval_note(a: &Value, brand: &str) -> Value {
     } else {
         (whole, String::new())
     };
-    // "a command" or "a web page" adds nothing to the detail, but "a command on desk" names the machine
+    // A short generic lead adds nothing to the detail; a longer one stays.
     let generic = (lead.starts_with("a ") || lead.starts_with("an ")) && lead.split_whitespace().count() <= 3;
     let lead = if generic { String::new() } else { lead };
     let body = match (lead.is_empty(), detail.is_empty()) {

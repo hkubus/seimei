@@ -8,14 +8,14 @@ phone app / web page ──https──> proxy ──> 127.0.0.1:8417  seimei
             ┌──────────────────────────────────┼──────────────────────────────┐
             │ server (HTTP, SSE, the web page) │ events.rs (append-only log)  │
             │ auth.rs (password, passkeys,     │ push.rs (FCM, APNs, Web      │
-            │   paired phones and computers)   │   Push, background stream)   │
+            │   paired phones)                 │   Push, background stream)   │
             ├──────────────────────────────────┴──────────────────────────────┤
             │ dispatcher.rs: one session on Claude Code, ACP or Codex         │
             │ workers/:      the shikigami (Claude Code, ACP or Codex)        │
             │ audit.rs:      every tool call, from the harness's events       │
             │ permissions.rs: harness permission prompts become cards         │
             │ sessions.rs / adopt.rs: the user's own terminal agent sessions  │
-            │ plugins/: desktop, browser, computer, music, queue, watch,      │
+            │ plugins/: desktop, browser, music, queue, watch,                │
             │   homeassistant, proxmox, pbs, uptimekuma, t3code, peers (MCP)  │
             └─────────────────────────────────────────────────────────────────┘
                            │ stream-json, ACP or Codex over stdio (crates/proto)
@@ -27,7 +27,7 @@ The workspace has five parts:
 
 - `crates/proto`: the clients for Claude Code's stream-json protocol, ACP and Codex.
 - `crates/core`: state, sessions, the audit log, push and the plugin host.
-- `plugins/*`: one crate per built-in plugin, for desktop, browser, computer, music, queue, watch, homeassistant, proxmox, pbs, uptimekuma, t3code and peers.
+- `plugins/*`: one crate per built-in plugin, for desktop, browser, music, queue, watch, homeassistant, proxmox, pbs, uptimekuma, t3code and peers.
 - `crates/server`: the HTTP routes. The web page in `web/` is built into the binary.
 - `crates/seimei`: the binary, with serve, setup, update and the account commands.
 
@@ -260,7 +260,6 @@ Dictation, voice and plugins:
 - `crates/core/src/plugins/mod.rs`: the host, with the `Builtin` trait, `Factory`, enabling, the plugin socket and prompt sections. It also serves a session's own tools over stdio for agents that cannot take them in-process: `seimei plugin shikigami` and `seimei plugin seimei`.
 - `crates/core/src/plugins/link.rs`: a connector's socket.
 - `plugins/<name>`: a built-in plugin's crate. `src/lib.rs` exports its `PLUGIN: Factory`, next to `plugin.toml`, `prompt.md`, `tools.json`, tests and connector.
-- `plugins/computer`: the user's other computers, through each desktop app's connection. The server hands a paired app's `GET /api/plugins/{name}/ws` socket to that plugin's `attach` as a `Peer`, and checks the app's login on it every 15 seconds.
 - `plugins/template`: a user plugin in Python to copy, with no build.
 
 The binary, the server and the clients:
@@ -269,7 +268,7 @@ The binary, the server and the clients:
 - `crates/seimei/src`: `main.rs` for startup and the account commands, `lib.rs` for the list of built-in plugins, `setup.rs` and `update.rs`.
 - `web/`: `app.js` for start, stream and routing, `drawer.js` for the navigation drawer, `theme-boot.js`, `theme.js` and `themepick.js` for themes. Then `chat.js`, `search.js`, `agents.js`, `threads.js`, `pages.js`, `tasks.js`, `account.js`, `local.js` and `usage.js`, with `mic.js` for dictation, `voice.js` and `pcm.js` for voice calls, and `sw.js` for notifications. `md.js` renders replies, `chart.js` draws their charts and `tex.js` their maths. Project threads share the primary Chat, Trajectory, and Tasks shell of `chat.js` and `tasks.js`, with setup and settings sheets in `threads.js`; `pages.js` holds watches and files, `account.js` the settings.
 - `android/`: `android/app` holds the Compose phone app, and `android/wear` holds the Wear OS watch app. `android/shared` holds the shared API, chat model, theme tokens, `Markdown.kt`, `Chart.kt`, `Tex.kt`, `Dictation.kt`, `Voice.kt`, and native WebRTC AEC3 echo canceller. The phone's `Charts.kt` draws charts.
-- `desktop/`: the desktop workspace. `crates/seimei-host` holds device pairing, computer-plugin control, screen capture and push listeners; `crates/seimei-client` holds the REST/SSE protocol, cache, Markdown/LaTeX math and chart validation; `crates/seimei-gpui` is the native GPUI desktop app matching the web UI; `src-tauri` keeps the Tauri shell on the same `seimei-host` crate.
+- `desktop/`: the desktop workspace. `crates/seimei-client` holds the REST/SSE protocol, cache, Markdown/LaTeX math and chart validation; `crates/seimei-gpui` is the native GPUI desktop app matching the web UI, with its tray, autostart and single-instance guard in `src/host_daemon.rs` and its Linux D-Bus tray in `src/tray_linux.rs`.
 - `ios/`: the native iPhone app in SwiftUI. It pairs with a Secure Enclave key, renders Main and project threads, trajectory, cards, shikigami, tasks, search, usage, watches, and settings natively, and takes APNs notifications with actions. `ios/SeimeiKit` is its protocol code, a Swift package with tests that also run on Linux.
 
 ## Tests

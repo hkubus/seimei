@@ -64,7 +64,7 @@ async fn connect_ws(
         http_url
     };
     let mut req = ws_url.into_client_request().map_err(|e| format!("Invalid WebSocket URL: {e}"))?;
-    if let Some((k, v)) = client.auth().auth_header().await.map_err(|e| e.to_string())? {
+    if let Some((k, v)) = client.auth().auth_header() {
         let hv = HeaderValue::from_str(&v).map_err(|e| format!("Invalid auth header: {e}"))?;
         let name = tokio_tungstenite::tungstenite::http::header::HeaderName::from_bytes(k.as_bytes())
             .map_err(|e| format!("Invalid header name: {e}"))?;
@@ -75,7 +75,7 @@ async fn connect_ws(
     {
         req.headers_mut().insert("origin", hv);
     }
-    req.headers_mut().insert("user-agent", HeaderValue::from_static(seimei_host::device::AGENT));
+    req.headers_mut().insert("user-agent", HeaderValue::from_static(seimei_client::util::AGENT));
 
     let (ws, _) = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(req))
         .await

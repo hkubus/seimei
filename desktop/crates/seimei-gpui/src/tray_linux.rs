@@ -12,7 +12,7 @@ use zbus::fdo::DBusProxy;
 use zbus::object_server::SignalEmitter;
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
-use crate::host_daemon::{GpuiHost, HostSettings, TRAY_ICON_PNG};
+use crate::host_daemon::{GpuiHost, TRAY_ICON_PNG};
 use crate::runtime::AppRuntime;
 
 const SNI_PATH: &str = "/StatusNotifierItem";
@@ -25,13 +25,9 @@ const ID_ROOT: i32 = 0;
 const ID_STATE: i32 = 1;
 const ID_OPEN: i32 = 2;
 const ID_SEP1: i32 = 3;
-const ID_CONTROL: i32 = 4;
-const ID_COMMANDS: i32 = 5;
-const ID_LOGIN: i32 = 6;
-const ID_SEP2: i32 = 7;
-const ID_STOP: i32 = 8;
-const ID_UNPAIR: i32 = 9;
-const ID_QUIT: i32 = 10;
+const ID_LOGIN: i32 = 4;
+const ID_SEP2: i32 = 5;
+const ID_QUIT: i32 = 6;
 
 type Pixmap = (i32, i32, Vec<u8>);
 type ToolTip = (String, Vec<Pixmap>, String, String);
@@ -91,7 +87,7 @@ fn item_props(id: i32, host: &GpuiHost) -> Option<MenuProps> {
             m.insert("children-display".into(), owned_str("submenu"));
         }
         ID_STATE => {
-            m.insert("label".into(), owned_str(&host.indicator_text()));
+            m.insert("label".into(), owned_str(&host.brand()));
             m.insert("enabled".into(), owned_bool(false));
         }
         ID_OPEN => {
@@ -101,31 +97,11 @@ fn item_props(id: i32, host: &GpuiHost) -> Option<MenuProps> {
         ID_SEP1 | ID_SEP2 => {
             m.insert("type".into(), owned_str("separator"));
         }
-        ID_CONTROL => {
-            m.insert("label".into(), owned_str("Allow control"));
-            m.insert("enabled".into(), owned_bool(true));
-            m.insert("toggle-type".into(), owned_str("checkmark"));
-            m.insert("toggle-state".into(), owned_i32(i32::from(host.settings().control)));
-        }
-        ID_COMMANDS => {
-            m.insert("label".into(), owned_str("Allow commands"));
-            m.insert("enabled".into(), owned_bool(true));
-            m.insert("toggle-type".into(), owned_str("checkmark"));
-            m.insert("toggle-state".into(), owned_i32(i32::from(host.settings().commands)));
-        }
         ID_LOGIN => {
             m.insert("label".into(), owned_str("Start at login"));
             m.insert("enabled".into(), owned_bool(true));
             m.insert("toggle-type".into(), owned_str("checkmark"));
             m.insert("toggle-state".into(), owned_i32(i32::from(host.autostart())));
-        }
-        ID_STOP => {
-            m.insert("label".into(), owned_str("Stop the agent"));
-            m.insert("enabled".into(), owned_bool(true));
-        }
-        ID_UNPAIR => {
-            m.insert("label".into(), owned_str("Unpair"));
-            m.insert("enabled".into(), owned_bool(true));
         }
         ID_QUIT => {
             m.insert("label".into(), owned_str("Quit"));
@@ -141,8 +117,7 @@ fn build_layout(parent_id: i32, recursion_depth: i32, property_names: &[String],
     if parent_id != ID_ROOT || recursion_depth == 0 {
         return (parent_id, props, Vec::new());
     }
-    let child_ids =
-        [ID_STATE, ID_OPEN, ID_SEP1, ID_CONTROL, ID_COMMANDS, ID_LOGIN, ID_SEP2, ID_STOP, ID_UNPAIR, ID_QUIT];
+    let child_ids = [ID_STATE, ID_OPEN, ID_SEP1, ID_LOGIN, ID_SEP2, ID_QUIT];
     let mut children = Vec::with_capacity(child_ids.len());
     for cid in child_ids {
         if let Some(cprops) = item_props(cid, host) {
@@ -156,38 +131,16 @@ fn build_layout(parent_id: i32, recursion_depth: i32, property_names: &[String],
     (parent_id, props, children)
 }
 
-fn dispatch_menu_click(id: i32, host: &Arc<GpuiHost>, rt: &Arc<AppRuntime>) -> bool {
+fn dispatch_menu_click(id: i32, host: &Arc<GpuiHost>) -> bool {
     match id {
         ID_OPEN => {
             host.request_show();
             false
         }
-        ID_CONTROL => {
-            let next = !host.settings().control;
-            host.set_control(next);
-            true
-        }
-        ID_COMMANDS => {
-            let next = !host.settings().commands;
-            host.set_commands(next);
-            true
-        }
         ID_LOGIN => {
             let next = !host.autostart();
             if let Err(e) = host.set_autostart(next) {
                 eprintln!("seimei: start at login: {e}");
-            }
-            true
-        }
-        ID_STOP => {
-            host.emergency_stop();
-            true
-        }
-        ID_UNPAIR => {
-            if host.is_paired() {
-                drop(host.unpair_and_forget(rt));
-            } else {
-                host.request_show();
             }
             true
         }
@@ -273,7 +226,7 @@ impl StatusNotifierItem {
 
     #[zbus(property)]
     fn tool_tip(&self) -> ToolTip {
-        (String::new(), Vec::new(), self.host.brand(), self.host.indicator_text())
+        (String::new(), Vec::new(), self.host.brand(), String::new())
     }
 
     #[zbus(property)]
@@ -313,7 +266,6 @@ impl StatusNotifierItem {
 
 struct DbusMenu {
     host: Arc<GpuiHost>,
-    rt: Arc<AppRuntime>,
     revision: Arc<AtomicU32>,
 }
 
@@ -368,7 +320,7 @@ impl DbusMenu {
         _data: OwnedVariant,
         _timestamp: u32,
     ) {
-        if event_id == "clicked" && dispatch_menu_click(id, &self.host, &self.rt) {
+        if event_id == "clicked" && dispatch_menu_click(id, &self.host) {
             let rev = self.revision.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             let _ = Self::layout_updated(&emitter, rev, ID_ROOT).await;
         }
@@ -387,7 +339,7 @@ impl DbusMenu {
                 continue;
             }
             if event_id == "clicked" {
-                changed |= dispatch_menu_click(id, &self.host, &self.rt);
+                changed |= dispatch_menu_click(id, &self.host);
             }
         }
         if changed {
@@ -445,11 +397,10 @@ pub fn start(host: Arc<GpuiHost>, rt: Arc<AppRuntime>) {
         return;
     }
 
-    let rt_handle = rt.clone();
     rt.spawn(async move {
         let revision = Arc::new(AtomicU32::new(1));
         let sni = StatusNotifierItem { host: host.clone(), pixmap: load_icon_pixmap() };
-        let menu = DbusMenu { host: host.clone(), rt: rt_handle, revision: revision.clone() };
+        let menu = DbusMenu { host: host.clone(), revision: revision.clone() };
 
         let conn = match ConnectionBuilder::session().serve_at(SNI_PATH, sni).serve_at(MENU_PATH, menu).build().await {
             Ok(c) => c,
@@ -467,8 +418,6 @@ pub fn start(host: Arc<GpuiHost>, rt: Arc<AppRuntime>) {
         };
 
         let mut last_brand = host.brand();
-        let mut last_text = host.indicator_text();
-        let mut last_settings: HostSettings = host.settings();
         let mut last_autostart = host.autostart();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -480,27 +429,20 @@ pub fn start(host: Arc<GpuiHost>, rt: Arc<AppRuntime>) {
                         break;
                     }
                     let brand = host.brand();
-                    let text = host.indicator_text();
-                    let settings = host.settings();
                     let autostart = host.autostart();
                     let brand_changed = brand != last_brand;
-                    let text_changed = text != last_text;
-                    let toggles_changed = settings != last_settings || autostart != last_autostart;
+                    let autostart_changed = autostart != last_autostart;
 
-                    if (brand_changed || text_changed)
+                    if brand_changed
                         && let Ok(iface) = conn.object_server().interface::<_, StatusNotifierItem>(SNI_PATH).await
                     {
                         let emitter = iface.signal_emitter();
-                        if brand_changed {
-                            let _ = StatusNotifierItem::new_title(emitter).await;
-                        }
+                        let _ = StatusNotifierItem::new_title(emitter).await;
                         let _ = StatusNotifierItem::new_tool_tip(emitter).await;
                     }
 
-                    if brand_changed || text_changed || toggles_changed {
+                    if brand_changed || autostart_changed {
                         last_brand = brand;
-                        last_text = text;
-                        last_settings = settings;
                         last_autostart = autostart;
                         let rev = revision.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
                         if let Ok(iface) = conn.object_server().interface::<_, DbusMenu>(MENU_PATH).await {
@@ -533,15 +475,6 @@ pub fn start(host: Arc<GpuiHost>, rt: Arc<AppRuntime>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::path::PathBuf;
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("seimei-gpui-tray-test-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn icon_pixmap_converts_rgba_to_argb_big_endian() {
@@ -553,52 +486,35 @@ mod tests {
 
     #[test]
     fn dbusmenu_layout_contains_expected_items_and_toggle_states() {
-        let dir = temp_dir("layout");
-        let host = GpuiHost::new_isolated(dir.clone(), true);
+        let host = GpuiHost::new_isolated();
         host.set_brand("kuro");
 
         let (id, props, children) = build_layout(ID_ROOT, -1, &[], &host);
         assert_eq!(id, ID_ROOT);
         assert!(props.contains_key("children-display"));
-        assert_eq!(children.len(), 10);
+        assert_eq!(children.len(), 6);
 
         let state = item_props(ID_STATE, &host).unwrap();
         assert_eq!(state.get("enabled"), Some(&owned_bool(false)));
-        assert_eq!(state.get("label"), Some(&owned_str("kuro: not paired")));
+        assert_eq!(state.get("label"), Some(&owned_str("kuro")));
 
         let open = item_props(ID_OPEN, &host).unwrap();
         assert_eq!(open.get("label"), Some(&owned_str("Open kuro")));
 
-        let control = item_props(ID_CONTROL, &host).unwrap();
-        assert_eq!(control.get("toggle-type"), Some(&owned_str("checkmark")));
-        assert_eq!(control.get("toggle-state"), Some(&owned_i32(1)));
-
-        let commands = item_props(ID_COMMANDS, &host).unwrap();
-        assert_eq!(commands.get("toggle-state"), Some(&owned_i32(0)));
+        let login = item_props(ID_LOGIN, &host).unwrap();
+        assert_eq!(login.get("toggle-type"), Some(&owned_str("checkmark")));
 
         let sep = item_props(ID_SEP1, &host).unwrap();
         assert_eq!(sep.get("type"), Some(&owned_str("separator")));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn menu_clicks_toggle_host_settings_and_emit_events() {
-        let dir = temp_dir("clicks");
-        let host = GpuiHost::new_isolated(dir.clone(), true);
-        let rt = Arc::new(AppRuntime::boot(dir.join("media")));
+    fn menu_clicks_emit_show_and_quit_events() {
+        let host = GpuiHost::new_isolated();
         let mut rx = host.subscribe();
 
-        assert!(host.settings().control);
-        assert!(dispatch_menu_click(ID_CONTROL, &host, &rt));
-        assert!(!host.settings().control);
-
-        assert!(!host.settings().commands);
-        assert!(dispatch_menu_click(ID_COMMANDS, &host, &rt));
-        assert!(host.settings().commands);
-
-        assert!(!dispatch_menu_click(ID_OPEN, &host, &rt));
-        assert!(!dispatch_menu_click(ID_QUIT, &host, &rt));
+        assert!(!dispatch_menu_click(ID_OPEN, &host));
+        assert!(!dispatch_menu_click(ID_QUIT, &host));
 
         let mut saw_show = false;
         let mut saw_quit = false;
@@ -611,6 +527,5 @@ mod tests {
         }
         assert!(saw_show);
         assert!(saw_quit);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

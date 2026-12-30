@@ -9,3 +9,4 @@ pub mod markdown;
 pub mod models;
 pub mod stream;
 pub mod tex;
+pub mod util;

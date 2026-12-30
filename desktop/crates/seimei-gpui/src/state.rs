@@ -338,16 +338,9 @@ pub struct DetailContextMenu {
     pub can_reply: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuthScreenMode {
-    Password,
-    Pair,
-}
-
 pub struct UiState {
     pub authenticated: bool,
     pub auth_enabled: bool,
-    pub auth_mode: AuthScreenMode,
     pub auth_error: Option<String>,
     pub auth_busy: bool,
     pub brand: String,
@@ -526,7 +519,6 @@ impl Default for UiState {
         UiState {
             authenticated: false,
             auth_enabled: true,
-            auth_mode: AuthScreenMode::Password,
             auth_error: None,
             auth_busy: false,
             brand: "meimei".into(),

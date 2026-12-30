@@ -144,7 +144,7 @@ pub async fn run_stream_full(
     last_error: Option<Arc<Mutex<Option<String>>>>,
 ) {
     let http = reqwest::Client::builder()
-        .user_agent(seimei_host::device::AGENT)
+        .user_agent(crate::util::AGENT)
         .connect_timeout(Duration::from_secs(15))
         .build()
         .expect("sse reqwest client builds");
@@ -152,7 +152,6 @@ pub async fn run_stream_full(
     let mut retry = MIN_RETRY;
     let mut away_since: Option<u64> = None;
     let mut away_announced = false;
-    let mut retried_401 = false;
     let mut reported_error: Option<String> = None;
 
     let set_error = |slot: &Option<Arc<Mutex<Option<String>>>>, val: Option<String>| {
@@ -167,22 +166,7 @@ pub async fn run_stream_full(
         }
         let after = last_id.load(Ordering::Acquire);
         let url = client.url(&format!("api/stream?after={after}"));
-        let hdr = match client.auth().auth_header().await {
-            Ok(h) => h,
-            Err(seimei_host::device::Error::Unpaired) => {
-                let _ = tx.send(StreamEvent::Status(StreamStatus::Unauthorized));
-                return;
-            }
-            Err(_) => {
-                let since = *away_since.get_or_insert_with(now_ms);
-                if !away_announced {
-                    away_announced = true;
-                    let _ = tx.send(StreamEvent::Status(StreamStatus::Away { since_ms: since }));
-                }
-                wait_or_wake(jittered_delay(retry, next_unit_rand()), &wake, &mut retry).await;
-                continue;
-            }
-        };
+        let hdr = client.auth().auth_header();
 
         let mut req = http.get(&url).header("Accept", "text/event-stream");
         if after > 0 {
@@ -198,7 +182,6 @@ pub async fn run_stream_full(
                 retry = MIN_RETRY;
                 away_since = None;
                 away_announced = false;
-                retried_401 = false;
                 reported_error = None;
                 set_error(&last_error, None);
                 let _ = tx.send(StreamEvent::Status(StreamStatus::Online));
@@ -229,16 +212,8 @@ pub async fn run_stream_full(
                 }
             }
             Ok(resp) if resp.status().as_u16() == 401 => {
-                client.auth().on_unauthorized(hdr.as_ref().map(|(_, v)| v.as_str())).await;
-                if !matches!(client.auth(), crate::auth::AuthMode::Device(_)) {
-                    let _ = tx.send(StreamEvent::Status(StreamStatus::Unauthorized));
-                    return;
-                }
-                // Retry immediately once after refreshing an expired device token.
-                if !retried_401 {
-                    retried_401 = true;
-                    continue;
-                }
+                let _ = tx.send(StreamEvent::Status(StreamStatus::Unauthorized));
+                return;
             }
             Ok(resp) if matches!(resp.status().as_u16(), 403 | 421) => {
                 let code = resp.status().as_u16();

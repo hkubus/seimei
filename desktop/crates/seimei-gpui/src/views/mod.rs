@@ -20,7 +20,7 @@ use seimei_client::markdown::percent_decode;
 
 use crate::app::SeimeiApp;
 use crate::app::header::has_wide_margins;
-use crate::components::widgets::{is_emergency_stop_key, with_sheet_viewport};
+use crate::components::widgets::with_sheet_viewport;
 use crate::motion::{effects_standard, is_reduced_motion, page_enter_animation};
 use crate::state::{ActiveSheet, ChatLane, Tab, UiState};
 use crate::theme::M3Shape;
@@ -295,9 +295,6 @@ pub fn render_sheet_focused(
             .inset_0()
             .track_focus(fh)
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
-                if is_emergency_stop_key(ev) {
-                    return;
-                }
                 if crate::components::widgets::handle_tab_traversal(ev, window, cx) {
                     cx.stop_propagation();
                     cx.notify();

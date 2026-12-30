@@ -15,6 +15,7 @@ use gpui::{
 };
 use seimei_client::markdown::{Block, Inline, parse_markdown};
 use seimei_client::tex::{format_latex, needs_2d_layout, render_latex_svg};
+use seimei_client::util;
 
 use crate::app::{SeimeiApp, local_image_api_path};
 use crate::assets::Icon;
@@ -1238,7 +1239,7 @@ impl Element for SelectableStyledText {
                                         });
                                     }
                                 } else {
-                                    let _ = seimei_host::run::open(url);
+                                    let _ = util::open(url);
                                 }
                             }
                             LinkAction::File { path, start, end } => {

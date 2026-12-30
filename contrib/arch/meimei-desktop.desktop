@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=meimei
-Comment=Lets your meimei agent use this computer
+Comment=seimei for the desktop
 Exec=/usr/bin/meimei-desktop
 Icon=meimei-desktop
 Terminal=false

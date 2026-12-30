@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext, Context, Entity, Focusable, KeyDownEvent, Window, point, px};
 use seimei_client::format::now_ms;
 use seimei_client::models::{EventRecord, SendImage, SendRequest, SlashCommand};
+use seimei_client::util;
 
 use crate::components::input::TextInput;
 use crate::state::{
@@ -1753,7 +1754,7 @@ impl SeimeiApp {
         self.spawn_bg(rx, cx, move |app, res, cx| match res {
             Ok(saved) => {
                 app.show_snack(format!("Saved {clean_name}"), None, cx);
-                let _ = seimei_host::run::open(&saved.to_string_lossy());
+                let _ = util::open(&saved.to_string_lossy());
             }
             Err(e) => app.show_snack(format!("Download failed: {e}"), None, cx),
         });

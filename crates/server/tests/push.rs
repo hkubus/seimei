@@ -203,14 +203,14 @@ async fn rules_who_gets_what_when() {
     // A title past 40 characters truncates cleanly; the full target leads the body.
     assert_eq!(n["title"], "lapdog wants to edit ~/Development/Proj…");
     assert_eq!(n["body"], "edit ~/Development/Projects/seimei/web/chat.js\na diff");
-    let _ = events.add(json!({"type": "approval", "aid": "a3", "who": "seimei", "action": "computer",
-                      "target": "run a command on desk", "detail": "rm -r build"}));
+    let _ = events.add(json!({"type": "approval", "aid": "a3", "who": "seimei", "action": "desktop",
+                      "target": "read your clipboard", "detail": "the copied text"}));
     settle().await;
     let out = took(&f);
     assert_eq!(
         (&out[0].1["title"], &out[0].1["body"]),
-        (&json!("meimei wants to run a command on desk"), &json!("rm -r build")),
-        "the title keeps the machine when within 40 characters"
+        (&json!("meimei wants to read your clipboard"), &json!("the copied text")),
+        "the title keeps the whole target when within 40 characters"
     );
     let _ = events.add(json!({"type": "approval_done", "aid": "a3", "outcome": "denied"}));
     settle().await;

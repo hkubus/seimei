@@ -2284,7 +2284,6 @@ fn approval_sub(app: &SeimeiApp, ev: &EventRecord) -> String {
         return match action {
             "desktop" => "Desktop action".into(),
             "browser" => "Browser action".into(),
-            "computer" => "Computer action".into(),
             _ => ev.str_field("sub").or_else(|| ev.str_field("subtitle")).unwrap_or("").to_string(),
         };
     }
@@ -6606,9 +6605,7 @@ mod timeline {
     }
 
     fn normalize_tool_name(name: &str) -> String {
-        for prefix in
-            ["mcp__desktop__", "mcp__browser__", "mcp__computer__", "mcp__music__", "mcp__queue__", "mcp__watch__"]
-        {
+        for prefix in ["mcp__desktop__", "mcp__browser__", "mcp__music__", "mcp__queue__", "mcp__watch__"] {
             if let Some(rest) = name.strip_prefix(prefix) {
                 return format!("mcp__seimei__{rest}");
             }

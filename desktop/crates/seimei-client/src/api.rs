@@ -20,7 +20,6 @@ use crate::models::{
 #[derive(Clone, Debug, PartialEq)]
 pub enum ApiError {
     Unauthorized,
-    Unpaired,
     WrongHost,
     NotFound,
     Status(u16, String),
@@ -32,7 +31,6 @@ impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ApiError::Unauthorized => f.write_str("Session expired. Sign in again."),
-            ApiError::Unpaired => f.write_str("This computer was unpaired."),
             ApiError::WrongHost => f.write_str("The server's config names another origin."),
             ApiError::NotFound => f.write_str("Not found."),
             ApiError::Status(code, msg) if msg.is_empty() => write!(f, "HTTP {code}"),
@@ -44,19 +42,6 @@ impl fmt::Display for ApiError {
 }
 
 impl std::error::Error for ApiError {}
-
-impl From<seimei_host::device::Error> for ApiError {
-    fn from(e: seimei_host::device::Error) -> Self {
-        match e {
-            seimei_host::device::Error::Unpaired => ApiError::Unpaired,
-            seimei_host::device::Error::Status(401, _) => ApiError::Unauthorized,
-            seimei_host::device::Error::Status(421, _) => ApiError::WrongHost,
-            seimei_host::device::Error::Status(404, _) => ApiError::NotFound,
-            seimei_host::device::Error::Status(c, m) => ApiError::Status(c, m),
-            seimei_host::device::Error::Network(m) => ApiError::Network(m),
-        }
-    }
-}
 
 /// Computes the RFC 6454 `Origin` (`scheme://host[:port]`) for a server base URL, stripping any path prefix.
 pub fn origin_for_base(base: &str) -> Option<String> {
@@ -90,13 +75,13 @@ pub fn task_tick_path(tid: &str) -> String {
 
 fn build_http_clients() -> (reqwest::Client, reqwest::Client) {
     let http = reqwest::Client::builder()
-        .user_agent(seimei_host::device::AGENT)
+        .user_agent(crate::util::AGENT)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
         .build()
         .expect("reqwest client builds");
     let http_unbounded = reqwest::Client::builder()
-        .user_agent(seimei_host::device::AGENT)
+        .user_agent(crate::util::AGENT)
         .connect_timeout(Duration::from_secs(15))
         .build()
         .expect("unbounded reqwest client builds");
@@ -147,11 +132,6 @@ impl SeimeiClient {
         }
     }
 
-    fn needs_origin(&self) -> bool {
-        // Server enforces Origin checks on mutating requests whenever Bearer auth is not used (both Cookie and None).
-        !matches!(self.auth, AuthMode::Device(_))
-    }
-
     /// Logs in with a password and returns a cookie-authenticated client on success.
     pub async fn login_password(base: &str, password: &str) -> Result<Self, ApiError> {
         let base = base.trim_end_matches('/').to_string();
@@ -190,35 +170,27 @@ impl SeimeiClient {
 
     async fn request_bytes(&self, method: Method, path: &str, body: Option<Value>) -> Result<Vec<u8>, ApiError> {
         let url = self.url(path);
-        for attempt in 0..2 {
-            let hdr = self.auth.auth_header().await?;
-            let mut req = self.http.request(method.clone(), &url);
-            if let Some((k, v)) = &hdr {
-                req = req.header(*k, v);
-            }
-            if self.needs_origin()
-                && method != Method::GET
-                && method != Method::HEAD
-                && let Some(orig) = self.origin()
-            {
-                req = req.header("Origin", orig);
-            }
-            if let Some(b) = &body {
-                req = req.header("Content-Type", "application/json").json(b);
-            }
-            let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            let status = resp.status().as_u16();
-            let bytes = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            if status == 401 && attempt == 0 && matches!(self.auth, AuthMode::Device(_)) {
-                self.auth.on_unauthorized(hdr.as_ref().map(|(_, v)| v.as_str())).await;
-                continue;
-            }
-            if !(200..300).contains(&status) {
-                return Err(status_error(status, &bytes));
-            }
-            return Ok(bytes.to_vec());
+        let hdr = self.auth.auth_header();
+        let mut req = self.http.request(method.clone(), &url);
+        if let Some((k, v)) = &hdr {
+            req = req.header(*k, v);
         }
-        Err(ApiError::Unauthorized)
+        if method != Method::GET
+            && method != Method::HEAD
+            && let Some(orig) = self.origin()
+        {
+            req = req.header("Origin", orig);
+        }
+        if let Some(b) = &body {
+            req = req.header("Content-Type", "application/json").json(b);
+        }
+        let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        if !(200..300).contains(&status) {
+            return Err(status_error(status, &bytes));
+        }
+        Ok(bytes.to_vec())
     }
 
     /// Fetches authenticated response bytes with no 60s total timeout (for large downloads and exports).
@@ -232,85 +204,71 @@ impl SeimeiClient {
         range: Option<&str>,
     ) -> Result<Vec<u8>, ApiError> {
         let (url, send_auth) = self.resolve_url(path_or_rel);
-        for attempt in 0..2 {
-            let hdr = if send_auth { self.auth.auth_header().await? } else { None };
-            let mut req = self.http_unbounded.get(&url);
-            if let Some((k, v)) = &hdr {
-                req = req.header(*k, v);
-            }
-            if let Some(r) = range {
-                req = req.header("Range", r);
-            }
-            let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            let status = resp.status().as_u16();
-            let bytes = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            if status == 401 && attempt == 0 && send_auth && matches!(self.auth, AuthMode::Device(_)) {
-                self.auth.on_unauthorized(hdr.as_ref().map(|(_, v)| v.as_str())).await;
-                continue;
-            }
-            if !(200..300).contains(&status) {
-                return Err(status_error(status, &bytes));
-            }
-            return Ok(bytes.to_vec());
+        let hdr = if send_auth { self.auth.auth_header() } else { None };
+        let mut req = self.http_unbounded.get(&url);
+        if let Some((k, v)) = &hdr {
+            req = req.header(*k, v);
         }
-        Err(ApiError::Unauthorized)
+        if let Some(r) = range {
+            req = req.header("Range", r);
+        }
+        let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        if !(200..300).contains(&status) {
+            return Err(status_error(status, &bytes));
+        }
+        Ok(bytes.to_vec())
     }
 
     /// Streams an authenticated GET response directly to `dest_path` with no 60s total timeout.
     pub async fn download_to_file(&self, path_or_rel: &str, dest_path: &Path) -> Result<u64, ApiError> {
         let (url, send_auth) = self.resolve_url(path_or_rel);
-        for attempt in 0..2 {
-            let hdr = if send_auth { self.auth.auth_header().await? } else { None };
-            let mut req = self.http_unbounded.get(&url);
-            if let Some((k, v)) = &hdr {
-                req = req.header(*k, v);
-            }
-            let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            let status = resp.status().as_u16();
-            if status == 401 && attempt == 0 && send_auth && matches!(self.auth, AuthMode::Device(_)) {
-                self.auth.on_unauthorized(hdr.as_ref().map(|(_, v)| v.as_str())).await;
-                continue;
-            }
-            if !(200..300).contains(&status) {
-                let body = resp.bytes().await.unwrap_or_default();
-                return Err(status_error(status, &body));
-            }
-            if let Some(parent) = dest_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                tokio::fs::create_dir_all(parent).await.map_err(|e| ApiError::Network(e.to_string()))?;
-            }
-            let tmp_path = dest_path
-                .with_extension(format!("{}.part", dest_path.extension().and_then(|e| e.to_str()).unwrap_or("tmp")));
-            let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| ApiError::Network(e.to_string()))?;
-            let mut total: u64 = 0;
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = match chunk {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = tokio::fs::remove_file(&tmp_path).await;
-                        return Err(ApiError::Network(e.to_string()));
-                    }
-                };
-                if let Err(e) = file.write_all(&chunk).await {
+        let hdr = if send_auth { self.auth.auth_header() } else { None };
+        let mut req = self.http_unbounded.get(&url);
+        if let Some((k, v)) = &hdr {
+            req = req.header(*k, v);
+        }
+        let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body = resp.bytes().await.unwrap_or_default();
+            return Err(status_error(status, &body));
+        }
+        if let Some(parent) = dest_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| ApiError::Network(e.to_string()))?;
+        }
+        let tmp_path = dest_path
+            .with_extension(format!("{}.part", dest_path.extension().and_then(|e| e.to_str()).unwrap_or("tmp")));
+        let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let mut total: u64 = 0;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(e) => {
                     let _ = tokio::fs::remove_file(&tmp_path).await;
                     return Err(ApiError::Network(e.to_string()));
                 }
-                total += chunk.len() as u64;
-            }
-            if let Err(e) = file.flush().await {
+            };
+            if let Err(e) = file.write_all(&chunk).await {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err(ApiError::Network(e.to_string()));
             }
-            drop(file);
-            if let Err(e) = tokio::fs::rename(&tmp_path, dest_path).await {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(ApiError::Network(e.to_string()));
-            }
-            return Ok(total);
+            total += chunk.len() as u64;
         }
-        Err(ApiError::Unauthorized)
+        if let Err(e) = file.flush().await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(ApiError::Network(e.to_string()));
+        }
+        drop(file);
+        if let Err(e) = tokio::fs::rename(&tmp_path, dest_path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(ApiError::Network(e.to_string()));
+        }
+        Ok(total)
     }
 
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
@@ -350,39 +308,24 @@ impl SeimeiClient {
         serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
     }
 
-    pub async fn upload_file(&self, name: &str, mut data: Vec<u8>) -> Result<UploadResponse, ApiError> {
+    pub async fn upload_file(&self, name: &str, data: Vec<u8>) -> Result<UploadResponse, ApiError> {
         let encoded = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
         let url = self.url(&format!("api/upload?name={encoded}"));
-        for attempt in 0..2 {
-            let hdr = self.auth.auth_header().await?;
-            let payload = if attempt == 0 && matches!(self.auth, AuthMode::Device(_)) {
-                data.clone()
-            } else {
-                std::mem::take(&mut data)
-            };
-            let mut req =
-                self.http_unbounded.post(&url).header("Content-Type", "application/octet-stream").body(payload);
-            if let Some((k, v)) = &hdr {
-                req = req.header(*k, v);
-            }
-            if self.needs_origin()
-                && let Some(orig) = self.origin()
-            {
-                req = req.header("Origin", orig);
-            }
-            let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            let status = resp.status().as_u16();
-            let bytes = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            if status == 401 && attempt == 0 && matches!(self.auth, AuthMode::Device(_)) {
-                self.auth.on_unauthorized(hdr.as_ref().map(|(_, v)| v.as_str())).await;
-                continue;
-            }
-            if !(200..300).contains(&status) {
-                return Err(status_error(status, &bytes));
-            }
-            return serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()));
+        let hdr = self.auth.auth_header();
+        let mut req = self.http_unbounded.post(&url).header("Content-Type", "application/octet-stream").body(data);
+        if let Some((k, v)) = &hdr {
+            req = req.header(*k, v);
         }
-        Err(ApiError::Unauthorized)
+        if let Some(orig) = self.origin() {
+            req = req.header("Origin", orig);
+        }
+        let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        if !(200..300).contains(&status) {
+            return Err(status_error(status, &bytes));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
     }
 
     // ---------- typed endpoints ----------
@@ -786,46 +729,28 @@ impl SeimeiClient {
         self.get_json("api/asr").await
     }
 
-    pub async fn asr_transcribe_with_hint(
-        &self,
-        mut wav_bytes: Vec<u8>,
-        hint: Option<&Value>,
-    ) -> Result<String, ApiError> {
+    pub async fn asr_transcribe_with_hint(&self, wav_bytes: Vec<u8>, hint: Option<&Value>) -> Result<String, ApiError> {
         let url = self.url("api/asr");
         let hint_hdr = hint.and_then(|h| serde_json::to_string(h).ok());
-        for attempt in 0..2 {
-            let hdr = self.auth.auth_header().await?;
-            let payload = if attempt == 0 && matches!(self.auth, AuthMode::Device(_)) {
-                wav_bytes.clone()
-            } else {
-                std::mem::take(&mut wav_bytes)
-            };
-            let mut req = self.http_unbounded.post(&url).header("Content-Type", "audio/wav").body(payload);
-            if let Some((k, v)) = &hdr {
-                req = req.header(*k, v);
-            }
-            if self.needs_origin()
-                && let Some(orig) = self.origin()
-            {
-                req = req.header("Origin", orig);
-            }
-            if let Some(ref h) = hint_hdr {
-                req = req.header("X-Seimei-Asr", h);
-            }
-            let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            let status = resp.status().as_u16();
-            let body = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
-            if status == 401 && attempt == 0 && matches!(self.auth, AuthMode::Device(_)) {
-                self.auth.on_unauthorized(hdr.as_ref().map(|(_, v)| v.as_str())).await;
-                continue;
-            }
-            if !(200..300).contains(&status) {
-                return Err(status_error(status, &body));
-            }
-            let v: Value = serde_json::from_slice(&body).map_err(|e| ApiError::Decode(e.to_string()))?;
-            return Ok(v["text"].as_str().unwrap_or("").to_string());
+        let hdr = self.auth.auth_header();
+        let mut req = self.http_unbounded.post(&url).header("Content-Type", "audio/wav").body(wav_bytes);
+        if let Some((k, v)) = &hdr {
+            req = req.header(*k, v);
         }
-        Err(ApiError::Unauthorized)
+        if let Some(orig) = self.origin() {
+            req = req.header("Origin", orig);
+        }
+        if let Some(ref h) = hint_hdr {
+            req = req.header("X-Seimei-Asr", h);
+        }
+        let resp = req.send().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let body = resp.bytes().await.map_err(|e| ApiError::Network(e.to_string()))?;
+        if !(200..300).contains(&status) {
+            return Err(status_error(status, &body));
+        }
+        let v: Value = serde_json::from_slice(&body).map_err(|e| ApiError::Decode(e.to_string()))?;
+        Ok(v["text"].as_str().unwrap_or("").to_string())
     }
 
     pub async fn asr_edit(&self, dictated: &str, sent: &str) -> Result<Value, ApiError> {

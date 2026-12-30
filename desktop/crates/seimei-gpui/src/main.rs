@@ -24,7 +24,6 @@ use gpui::{
     App, AppContext, Bounds, Entity, QuitMode, Subscription, TextRenderingMode, TitlebarOptions, WindowBounds,
     WindowHandle, WindowOptions, px, size,
 };
-use seimei_host::device::{self, Session};
 
 use crate::app::{LaunchConfig, SeimeiApp};
 use crate::assets::{EmbeddedAssets, load_fonts};
@@ -51,12 +50,12 @@ struct ActiveWindow {
     _focus_watcher: Entity<WindowFocusWatcher>,
 }
 
-/// Normalizes a CLI `--server` URL through `seimei_host::device::normalize()`.
+/// Normalizes a CLI `--server` URL through `seimei_client::util::normalize()`.
 /// Falls back to stripping whitespace, query, fragment, and trailing slash for LAN `http://` dev overrides.
 /// P1 re-gate fix 3: plain `http://` for non-loopback hosts returns `Err` unless
 /// `--allow-insecure-http` is passed. Loopback hosts (127.0.0.1, localhost, ::1) are always allowed.
 fn normalize_cli_server(raw: &str, allow_insecure_http: bool) -> Result<String, String> {
-    if let Ok(norm) = device::normalize(raw) {
+    if let Ok(norm) = seimei_client::util::normalize(raw) {
         return Ok(norm);
     }
     let trimmed = raw.trim();
@@ -342,11 +341,6 @@ fn main() {
         }
     };
 
-    // Overlap device login and initial history fetch with GPUI/Vulkan/font initialization.
-    if !hidden && cfg.server.is_none() {
-        app::prewarm_paired_session(&data_dir);
-    }
-
     let app = gpui_platform::application().with_assets(EmbeddedAssets).with_quit_mode(QuitMode::Explicit);
     app.on_reopen(|_cx| {
         if let Some(host) = GpuiHost::global() {
@@ -359,21 +353,9 @@ fn main() {
         // Match web/Wayland grayscale text antialiasing instead of RGB subpixel fringes on dark surfaces.
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
 
-        // Install macOS main-thread trampoline before building GpuiHost so enigo keys ops run on main thread.
-        host_daemon::install_main_thread_dispatcher(cx);
-
         let rt = AppRuntime::shared(data_dir.join("media"));
-        let host = GpuiHost::init_global(data_dir.clone(), cfg.freeze_motion);
-        let paired = device::load(&data_dir);
-        let open_initially = !(hidden && paired.is_some());
-
-        if let Some((pairing, key)) = paired
-            && !open_initially
-        {
-            let session = Arc::new(Session::new(pairing, key, Box::new(|_, _| {})));
-            host.set_presence("hidden", false);
-            host.start(&rt, session);
-        }
+        let host = GpuiHost::init_global();
+        let open_initially = !hidden;
 
         let host_quit = host.clone();
         let rt_quit = rt.clone();
@@ -389,9 +371,7 @@ fn main() {
             open_main_window(cfg.clone(), &host, &active_window, cx);
         }
 
-        // Start tray and global hotkey after the initial window opens so GTK/X11 grabs do not delay first paint.
-        let mut hotkey_guard =
-            if !open_initially && !cfg.freeze_motion { host_daemon::start_global_hotkey(host.clone()) } else { None };
+        // Start the tray after the initial window opens so GTK/X11 grabs do not delay first paint.
         if !open_initially && !cfg.freeze_motion {
             host_daemon::start_tray(host.clone(), rt.clone(), cx);
             memory::trim_heaps();
@@ -408,14 +388,12 @@ fn main() {
             if open_initially && !cfg_loop.freeze_motion {
                 cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
                 cx.update(|cx| {
-                    hotkey_guard = host_daemon::start_global_hotkey(host_loop.clone());
                     host_daemon::start_tray(host_loop.clone(), rt_loop.clone(), cx);
                 });
             }
-            let _hotkey_guard = hotkey_guard;
             loop {
                 match rx.recv().await {
-                    Ok(HostEvent::ShowWindow | HostEvent::Forgotten { .. }) => {
+                    Ok(HostEvent::ShowWindow) => {
                         cx.update(|cx| show_or_open_window(&cfg_loop, &host_loop, &slot_loop, cx));
                     }
                     Ok(HostEvent::BrandChanged { brand }) => {
@@ -432,7 +410,6 @@ fn main() {
                         });
                         break;
                     }
-                    Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }

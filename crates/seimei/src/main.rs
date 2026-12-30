@@ -94,7 +94,7 @@ usage: seimei [COMMAND] [OPTIONS]
   version                       print the version
   passwd [--keep-sessions]      set the password; ends every session unless --keep-sessions
   passkeys [--clear]            list or remove passkeys
-  pair                          a pairing code for a phone, watch or desktop app
+  pair                          a pairing code for a phone or watch
   devices [--revoke ID]         list or unpair paired devices
   logout-all                    end every session
   lockdown                      end every session, remove every passkey, unpair every device
@@ -484,19 +484,17 @@ fn main() {
         events.close_open_tools("Interrupted by a restart");
         // Wire plugins and serve HTTP before launching any agent so `/_mcp/{plugin}` and plugins.sock are live at boot.
         seimei::link(&app.pool.plugins);
-        // The stop key at a place ("" here, "on <machine>" from a computer): the turn ends and the plugins stop driving.
-        // The plugins hold the Host that holds this, so it holds them weakly.
+        // The stop key: the turn ends and the plugins stop driving.
         let (ev, d, plugins) = (events.clone(), app.dispatcher.clone(), Arc::downgrade(&app.pool.plugins));
-        let stop_key = Arc::new(move |place: &str| {
+        let stop_key = Arc::new(move || {
             let halted = plugins.upgrade().map(|p| p.halt()).unwrap_or_default();
             let halted = if halted.is_empty() { halted } else { format!(" {halted}") };
-            let at = if place.is_empty() { String::new() } else { format!(" {place}") };
             d.interrupt();
-            let text = format!("Stopped with the stop key{at}.");
+            let text = "Stopped with the stop key.".to_string();
             let _ = ev.add(serde_json::json!({"type": "system", "level": "warn", "text": text}));
-            d.note(&format!("The user pressed the stop key{at}: your turn was interrupted.{halted}"), None);
+            d.note(&format!("The user pressed the stop key: your turn was interrupted.{halted}"), None);
         });
-        let (pool, disp, host_stop) = (app.pool.clone(), app.dispatcher.clone(), stop_key.clone());
+        let (pool, disp) = (app.pool.clone(), app.dispatcher.clone());
         app.pool.plugins.start(Arc::new(seimei_core::plugins::Host {
             state: state.clone(),
             dev: a.dev,
@@ -504,7 +502,6 @@ fn main() {
             approvals: app.approvals.clone(),
             notify: Box::new(move |line, urgent, key| pool.notify(line, urgent, Some(key))),
             note: Box::new(move |t| disp.note(t, None)),
-            stop: Box::new(move |place| host_stop(place)),
         }));
         if let Some(sock) = app.pool.plugins.bind_socket() {
             tokio::spawn(app.pool.plugins.clone().listen_on(sock, app.approvals.clone()));
@@ -596,7 +593,7 @@ fn main() {
         tokio::spawn(async move {
             let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).unwrap();
             while usr1.recv().await.is_some() {
-                stop_key("");
+                stop_key();
             }
         });
         // USR2 from deploy.sh before it restarts seimei: a session its harness cannot resume hands off first.

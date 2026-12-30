@@ -104,10 +104,6 @@ pub trait Builtin: Any + Send + Sync {
     fn windows(self: Arc<Self>) -> Option<Arc<dyn Windows>> {
         None
     }
-    /// A paired app's connection to it (GET /api/plugins/<name>/ws); Err refuses it before the upgrade.
-    fn attach(self: Arc<Self>, _peer: Peer) -> Result<(), String> {
-        Err("this plugin takes no connections".into())
-    }
     /// An inbound HTTP webhook (`POST /hooks/<plugin>/<target>`): None when this plugin handles no hooks.
     fn hook<'a>(
         &'a self,
@@ -118,17 +114,6 @@ pub trait Builtin: Any + Send + Sync {
     ) -> Fut<'a, Option<HookReply>> {
         Box::pin(async { None })
     }
-}
-
-/// A paired device's connection to a plugin: one JSON text message per item, both ways.
-pub struct Peer {
-    /// The device's id, and the name it was paired with.
-    pub device: String,
-    pub name: String,
-    /// To the device; dropping it closes the socket.
-    pub tx: tokio::sync::mpsc::UnboundedSender<String>,
-    /// From the device; None once it went away.
-    pub rx: tokio::sync::mpsc::UnboundedReceiver<String>,
 }
 
 /// The desktop's windows, as the worker pool uses them for a session it opens in a terminal.
@@ -150,9 +135,6 @@ pub struct Host {
     pub notify: Notify,
     /// A line for the dispatcher at once, unbatched.
     pub note: Box<dyn Fn(&str) + Send + Sync>,
-    /// The stop key, pressed at a place: "" for the server's own key, "on <machine>" for another computer's.
-    /// It halts every plugin, so a plugin never calls it while it holds a lock its halt takes.
-    pub stop: Box<dyn Fn(&str) + Send + Sync>,
 }
 /// What an external entry may pass on to the harness (its mcpServers format).
 const MCP_KEYS: [&str; 6] = ["type", "command", "args", "env", "url", "headers"];
@@ -378,12 +360,6 @@ impl Plugins {
     pub fn halt(&self) -> String {
         let parts: Vec<String> = self.made.iter().map(|(_, b)| b.halt()).filter(|h| !h.is_empty()).collect();
         parts.join(" ")
-    }
-
-    /// A paired app's connection, for the enabled built-in name.
-    pub fn attach(&self, name: &str, peer: Peer) -> Result<(), String> {
-        let (_, b) = self.made.iter().find(|(n, _)| *n == name).ok_or_else(|| format!("no plugin {name}"))?;
-        b.clone().attach(peer)
     }
 
     /// Starts the built-ins' background work.

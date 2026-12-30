@@ -709,7 +709,6 @@ fn tool_doing(name: &str) -> String {
     let norm = name
         .strip_prefix("mcp__desktop__")
         .or_else(|| name.strip_prefix("mcp__browser__"))
-        .or_else(|| name.strip_prefix("mcp__computer__"))
         .or_else(|| name.strip_prefix("mcp__music__"))
         .or_else(|| name.strip_prefix("mcp__queue__"))
         .map(|s| format!("mcp__seimei__{s}"))

@@ -139,7 +139,7 @@ impl UiPrefs {
 }
 
 /// Resolves the platform local app data root matching Tauri's `app_local_data_dir()` (`com.hisamiowo.seimei.desktop`).
-/// Never falls back to `std::env::temp_dir()` so private keys (`device.pem`) are never placed in a shared temp directory.
+/// Never falls back to `std::env::temp_dir()` so private cache files are never placed in a shared temp directory.
 fn resolve_platform_data_root(
     os: &str,
     xdg_data_home: Option<&str>,
@@ -181,13 +181,12 @@ fn resolve_platform_data_root(
     cwd.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(".seimei-data")
 }
 
-/// Migrates existing files from the legacy `seimei-desktop` sibling directory when the target directory has none yet.
+/// Migrates the UI preferences from the legacy `seimei-desktop` sibling directory when the target directory has none yet.
 fn migrate_legacy_dir(legacy: &Path, target: &Path) {
     if !legacy.is_dir() || legacy == target {
         return;
     }
-    const MIGRATE: [(&str, bool); 4] =
-        [("device.pem", true), ("seimei.json", false), ("settings.json", false), ("ui-prefs.json", false)];
+    const MIGRATE: [(&str, bool); 1] = [("ui-prefs.json", false)];
     let target_has_state = MIGRATE.iter().any(|(name, _)| target.join(name).exists());
     if target_has_state {
         return;
@@ -206,7 +205,7 @@ fn migrate_legacy_dir(legacy: &Path, target: &Path) {
             && !dst.exists()
             && let Ok(bytes) = fs::read(&src)
         {
-            let _ = seimei_host::device::write(&dst, &bytes, private);
+            let _ = crate::util::write(&dst, &bytes, private);
         }
     }
 }
@@ -269,7 +268,7 @@ pub fn write_cached_chat(dir: &Path, events: &[EventRecord]) {
     if let Ok(bytes) = serde_json::to_vec(&cached) {
         let _ = fs::create_dir_all(dir);
         // Conversation history is private to the user (0600 on Unix).
-        let _ = seimei_host::device::write(&dir.join("chat-cache.json"), &bytes, true);
+        let _ = crate::util::write(&dir.join("chat-cache.json"), &bytes, true);
     }
 }
 
@@ -350,7 +349,7 @@ fn write_page_index(dir: &Path, index: &HashMap<String, u64>) {
     let pdir = pages_dir(dir);
     if let Ok(bytes) = serde_json::to_vec(index) {
         let _ = fs::create_dir_all(&pdir);
-        let _ = seimei_host::device::write(&pdir.join("index.json"), &bytes, true);
+        let _ = crate::util::write(&pdir.join("index.json"), &bytes, true);
     }
 }
 
@@ -377,7 +376,7 @@ pub fn write_cached_page(dir: &Path, key: &str, meta: Value, events: &[EventReco
     let start = events.len().saturating_sub(KEEP_CHAT);
     let cached = CachedPageRef { at, meta: &meta, events: &events[start..] };
     let Ok(bytes) = serde_json::to_vec(&cached) else { return };
-    let _ = seimei_host::device::write(&pdir.join(page_filename(key)), &bytes, true);
+    let _ = crate::util::write(&pdir.join(page_filename(key)), &bytes, true);
 
     let mut index = read_page_index(dir);
     index.insert(key.to_string(), at);
@@ -407,7 +406,7 @@ pub fn read_prefs(dir: &Path) -> UiPrefs {
 pub fn write_prefs(dir: &Path, prefs: &UiPrefs) {
     if let Ok(bytes) = serde_json::to_vec_pretty(prefs) {
         let _ = fs::create_dir_all(dir);
-        let _ = seimei_host::device::write(&dir.join("ui-prefs.json"), &bytes, false);
+        let _ = crate::util::write(&dir.join("ui-prefs.json"), &bytes, false);
     }
 }
 
@@ -450,27 +449,18 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_seimei_desktop_files_preserving_private_key_mode() {
+    fn migrates_legacy_ui_prefs_without_overwriting_newer_target() {
         let root = temp_test_dir("migrate");
         let legacy = root.join(LEGACY_DATA_DIR_NAME);
         let target = root.join(APP_DATA_ID);
         fs::create_dir_all(&legacy).unwrap();
-        seimei_host::device::write(&legacy.join("device.pem"), b"KEYDATA", true).unwrap();
-        seimei_host::device::write(&legacy.join("seimei.json"), b"{\"server\":\"https://a\"}", false).unwrap();
-        seimei_host::device::write(&legacy.join("ui-prefs.json"), b"{\"theme\":\"nord\"}", false).unwrap();
+        crate::util::write(&legacy.join("ui-prefs.json"), b"{\"theme\":\"nord\"}", false).unwrap();
 
         migrate_legacy_dir(&legacy, &target);
-        assert_eq!(fs::read(target.join("device.pem")).unwrap(), b"KEYDATA");
-        assert_eq!(fs::read(target.join("seimei.json")).unwrap(), b"{\"server\":\"https://a\"}");
         assert_eq!(fs::read(target.join("ui-prefs.json")).unwrap(), b"{\"theme\":\"nord\"}");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(target.join("device.pem")).unwrap().permissions().mode() & 0o777, 0o600);
-        }
 
         // Subsequent runs never overwrite newer target files.
-        seimei_host::device::write(&target.join("ui-prefs.json"), b"{\"theme\":\"gruvbox\"}", false).unwrap();
+        crate::util::write(&target.join("ui-prefs.json"), b"{\"theme\":\"gruvbox\"}", false).unwrap();
         migrate_legacy_dir(&legacy, &target);
         assert_eq!(fs::read(target.join("ui-prefs.json")).unwrap(), b"{\"theme\":\"gruvbox\"}");
         let _ = fs::remove_dir_all(&root);

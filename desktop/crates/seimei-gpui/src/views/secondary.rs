@@ -286,7 +286,7 @@ pub(crate) fn webhook_copy_actions(
     }
 }
 
-/// Extracts the display host (without `https://` scheme) for phone/computer pairing instructions.
+/// Extracts the display host (without `https://` scheme) for phone pairing instructions.
 fn display_server_host(base: &str) -> String {
     base.strip_prefix("https://").or_else(|| base.strip_prefix("http://")).unwrap_or(base).to_string()
 }
@@ -1204,171 +1204,54 @@ pub fn render_settings(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Int
                     .on_click(cx.listener(|app, _, _, cx| app.open_sheet(ActiveSheet::Secrets, cx))),
             ),
         )
-        // This computer (seimei-host controls with M3 switches)
-        .when(app.device_session.is_some(), |el| {
-            let hs = app.host.settings();
-            let autostart = app.host.autostart();
-            let indicator = app.host.indicator_text();
-            let total = 5;
-            el.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(group_header("This computer"))
-                    .child(
-                        apply_stateful_group_radii(
-                            div().id("host-ctrl").w_full().min_h(px(56.0)).px(px(16.0)).py(px(12.0)).bg(t.container),
-                            0,
-                            total,
-                            M3Shape::LG_INC,
-                            M3Shape::XS,
-                        )
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            let cur = app.host.settings().control;
-                            app.host.set_control(!cur);
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(div().text_size(px(15.0)).text_color(t.text).child("Allow computer control"))
-                                .child(div().text_size(px(12.0)).text_color(t.text_3).child(indicator)),
-                        )
-                        .child(m3_switch("sw-host-ctrl", hs.control, t)),
-                    )
-                    .child(
-                        apply_stateful_group_radii(
-                            div().id("host-cmds").w_full().min_h(px(56.0)).px(px(16.0)).py(px(12.0)).bg(t.container),
-                            1,
-                            total,
-                            M3Shape::LG_INC,
-                            M3Shape::XS,
-                        )
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            let cur = app.host.settings().commands;
-                            app.host.set_commands(!cur);
-                            cx.notify();
-                        }))
-                        .child(div().text_size(px(15.0)).text_color(t.text).child("Allow shell commands"))
-                        .child(m3_switch("sw-host-cmds", hs.commands, t)),
-                    )
-                    .child(
-                        apply_stateful_group_radii(
-                            div()
-                                .id("host-autostart")
-                                .w_full()
-                                .min_h(px(56.0))
-                                .px(px(16.0))
-                                .py(px(12.0))
-                                .bg(t.container),
-                            2,
-                            total,
-                            M3Shape::LG_INC,
-                            M3Shape::XS,
-                        )
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            let cur = app.host.autostart();
-                            match app.host.set_autostart(!cur) {
-                                Ok(()) => cx.notify(),
-                                Err(e) => app.show_snack(format!("Autostart failed: {e}"), None, cx),
-                            }
-                        }))
-                        .child(div().text_size(px(15.0)).text_color(t.text).child("Start at login"))
-                        .child(m3_switch("sw-host-autostart", autostart, t)),
-                    )
-                    .child(
-                        apply_stateful_group_radii(
-                            div().id("host-estop").w_full().min_h(px(56.0)).px(px(16.0)).py(px(12.0)).bg(t.container),
-                            3,
-                            total,
-                            M3Shape::LG_INC,
-                            M3Shape::XS,
-                        )
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.host.emergency_stop();
-                            app.show_snack("Input blocked for 60s".into(), None, cx);
-                        }))
-                        .child(
-                            div().text_size(px(15.0)).text_color(t.error).child("Emergency stop (Ctrl+Alt+Shift+Esc)"),
-                        ),
-                    )
-                    .child(
-                        apply_stateful_group_radii(
-                            div().id("host-unpair").w_full().min_h(px(56.0)).px(px(16.0)).py(px(12.0)).bg(t.container),
-                            4,
-                            total,
-                            M3Shape::LG_INC,
-                            M3Shape::XS,
-                        )
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            let action = match app.host.device_id() {
-                                Some(did) => ConfirmAction::RevokeDevice(did),
-                                None => ConfirmAction::Logout,
-                            };
-                            app.state.confirm = Some(ConfirmDialog {
-                                headline: "Unpair this computer?".into(),
-                                body: "Revokes this device key on the server, stops computer control, and clears cached messages.".into(),
-                                confirm_label: "Unpair".into(),
-                                danger: true,
-                                action,
-                            });
-                            cx.notify();
-                        }))
-                        .child(div().text_size(px(15.0)).text_color(t.error).child("Unpair this computer")),
-                    ),
-            )
-        })
-        // Data
+        // This computer
         .child(
-            div().flex().flex_col().gap(px(2.0)).child(group_header("Data")).child(
-                setting_row("set-export", Icon::Download, "Export data", false, false, 0, 1).on_click(cx.listener(
-                    |app, _, _, cx| {
-                        app.download_export(cx);
-                    },
-                )),
+            div().flex().flex_col().gap(px(2.0)).child(group_header("This computer")).child(
+                apply_stateful_group_radii(
+                    div().id("host-autostart").w_full().min_h(px(56.0)).px(px(16.0)).py(px(12.0)).bg(t.container),
+                    0,
+                    1,
+                    M3Shape::LG_INC,
+                    M3Shape::XS,
+                )
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .cursor_pointer()
+                .on_click(cx.listener(|app, _, _, cx| {
+                    let cur = app.host.autostart();
+                    match app.host.set_autostart(!cur) {
+                        Ok(()) => cx.notify(),
+                        Err(e) => app.show_snack(format!("Autostart failed: {e}"), None, cx),
+                    }
+                }))
+                .child(div().text_size(px(15.0)).text_color(t.text).child("Start at login"))
+                .child(m3_switch("sw-host-autostart", app.host.autostart(), t)),
             ),
         )
+        // Data
+        .child(div().flex().flex_col().gap(px(2.0)).child(group_header("Data")).child(
+            setting_row("set-export", Icon::Download, "Export data", false, false, 0, 1).on_click(cx.listener(
+                |app, _, _, cx| {
+                    app.download_export(cx);
+                },
+            )),
+        ))
         // Unheaded danger Log out row (only when auth is enabled)
         .when(auth, |el| {
-            el.child(
-                setting_row("set-logout", Icon::Logout, "Log out", false, true, 0, 1).on_click(cx.listener(
-                    |app, _, _, cx| {
-                        app.state.confirm = Some(ConfirmDialog {
-                            headline: "Log out?".into(),
-                            body: "You will need your password or pairing to sign back in.".into(),
-                            confirm_label: "Log out".into(),
-                            danger: true,
-                            action: ConfirmAction::Logout,
-                        });
-                        cx.notify();
-                    },
-                )),
-            )
+            el.child(setting_row("set-logout", Icon::Logout, "Log out", false, true, 0, 1).on_click(cx.listener(
+                |app, _, _, cx| {
+                    app.state.confirm = Some(ConfirmDialog {
+                        headline: "Log out?".into(),
+                        body: "You will need your password or pairing to sign back in.".into(),
+                        confirm_label: "Log out".into(),
+                        danger: true,
+                        action: ConfirmAction::Logout,
+                    });
+                    cx.notify();
+                },
+            )))
         });
 
     crate::smooth_scroll::bind(
@@ -1525,7 +1408,6 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                 .child(list)
         }
         ActiveSheet::Devices => {
-            let is_device_auth = app.device_session.is_some();
             let mut list = div().flex().flex_col().gap(px(2.0));
             let n = app.state.devices.len();
             for (i, d) in app.state.devices.iter().enumerate() {
@@ -1573,13 +1455,6 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                     .child(
                         text_btn(ElementId::Name(SharedString::from(format!("rev-{}", d.id))), "Unpair", true, t)
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                if !is_this && is_device_auth {
-                                    let msg = "Sign in again to continue (unpair other devices from a password or browser login).".to_string();
-                                    app.state.pair_error = Some(msg.clone());
-                                    app.show_snack(msg, None, cx);
-                                    cx.notify();
-                                    return;
-                                }
                                 app.state.confirm = Some(ConfirmDialog {
                                     headline: format!("Unpair {dname}?"),
                                     body: "This device will lose access immediately.".into(),
@@ -1756,11 +1631,7 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                     );
                 }
             }
-            box_el.child(if n == 0 {
-                empty_state("None yet", "Paired phones and computers appear here.", t)
-            } else {
-                list
-            })
+            box_el.child(if n == 0 { empty_state("None yet", "Paired phones appear here.", t) } else { list })
         }
         ActiveSheet::Secrets => {
             let mut list = div().flex().flex_col().gap(px(2.0));

@@ -1,7 +1,6 @@
 //! Auth, search, watches, gallery, lightbox, sheets, settings, and file/artifact actions on SeimeiApp.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Focusable, Window, point, px};
@@ -9,23 +8,19 @@ use seimei_client::api::{ApiError, SeimeiClient, encode_path_segment};
 use seimei_client::auth::AuthMode;
 use seimei_client::format::now_secs;
 use seimei_client::models::{ConfigResponse, SearchHit};
-use seimei_host::device::{self, Pairing, Session};
+use seimei_client::util;
 use serde_json::{Value, json};
 
-use crate::state::{ActiveSheet, AuthScreenMode, ChatLane, DetailKind, LightboxState};
+use crate::state::{ActiveSheet, ChatLane, DetailKind, LightboxState};
 use crate::views::{config_editor, login, secondary};
 
 use super::SeimeiApp;
 
-const PAIR_403_DEVICE_MSG: &str =
-    "Sign in again to continue (pairing new devices requires a password or browser login).";
 const PAIR_403_FRESH_MSG: &str = "Sign in again to continue";
 
 /// Maps a 403 pairing/revoke response into a clear user-facing error message.
-pub(crate) fn pair_403_message(is_device_auth: bool, server_msg: &str) -> String {
-    if is_device_auth {
-        PAIR_403_DEVICE_MSG.into()
-    } else if server_msg.trim().is_empty() {
+pub(crate) fn pair_403_message(server_msg: &str) -> String {
+    if server_msg.trim().is_empty() {
         PAIR_403_FRESH_MSG.into()
     } else {
         format!("{PAIR_403_FRESH_MSG} ({})", server_msg.trim())
@@ -81,12 +76,6 @@ pub(crate) fn filename_from_api_path(api_path: &str, fallback: &str) -> String {
     sanitize_filename(&decoded, fallback, None)
 }
 
-/// Normalizes a pairing computer name with `device::host_name()` fallback and 60-character cap.
-pub(crate) fn normalize_computer_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() { device::host_name() } else { trimmed.chars().take(60).collect() }
-}
-
 fn downloads_dir(data_dir: &std::path::Path) -> PathBuf {
     data_dir.join("downloads")
 }
@@ -99,12 +88,8 @@ impl SeimeiApp {
     /// Routes 401/Unpaired errors through central auth loss and returns any remaining message to display.
     pub(crate) fn handle_api_error(&mut self, err: ApiError, cx: &mut Context<Self>) -> Option<String> {
         match err {
-            ApiError::Unpaired => {
-                self.handle_auth_loss(Some(ApiError::Unpaired.to_string()), true, cx);
-                None
-            }
             ApiError::Unauthorized => {
-                self.handle_auth_loss(Some("Session expired. Sign in again.".into()), false, cx);
+                self.handle_auth_loss(Some("Session expired. Sign in again.".into()), cx);
                 None
             }
             other => Some(other.to_string()),
@@ -113,21 +98,10 @@ impl SeimeiApp {
 
     // ---------- auth actions ----------
 
-    /// Cycles keyboard focus across visible login/pairing fields on Tab / Shift+Tab.
+    /// Cycles keyboard focus across the login fields on Tab / Shift+Tab.
     pub fn focus_next_login_field(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let handles = match self.state.auth_mode {
-            AuthScreenMode::Password => {
-                vec![
-                    self.login_server_input.read(cx).focus_handle(cx),
-                    self.login_password_input.read(cx).focus_handle(cx),
-                ]
-            }
-            AuthScreenMode::Pair => vec![
-                self.login_server_input.read(cx).focus_handle(cx),
-                self.login_code_input.read(cx).focus_handle(cx),
-                self.login_name_input.read(cx).focus_handle(cx),
-            ],
-        };
+        let handles =
+            [self.login_server_input.read(cx).focus_handle(cx), self.login_password_input.read(cx).focus_handle(cx)];
         if handles.is_empty() {
             return;
         }
@@ -148,7 +122,7 @@ impl SeimeiApp {
         }
         let server_raw = self.login_server_input.read(cx).value().trim().to_string();
         let password = self.login_password_input.read(cx).value().to_string();
-        let server = match device::normalize(&server_raw) {
+        let server = match util::normalize(&server_raw) {
             Ok(s) => s,
             Err(e) => {
                 self.state.auth_error = Some(e);
@@ -192,70 +166,6 @@ impl SeimeiApp {
                     login::request_password_refocus();
                 }
                 cx.notify();
-            }
-            Err(e) => {
-                app.state.auth_busy = false;
-                app.state.connecting = false;
-                app.state.auth_error = Some(e);
-                cx.notify();
-            }
-        });
-    }
-
-    pub fn submit_device_pair(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.auth_busy {
-            return;
-        }
-        if self.device_session.is_some() {
-            self.state.auth_error = Some("This computer is already paired. Unpair it in Settings first.".into());
-            cx.notify();
-            return;
-        }
-        let server_raw = self.login_server_input.read(cx).value().trim().to_string();
-        let code = self.login_code_input.read(cx).value().trim().to_string();
-        let name_raw = self.login_name_input.read(cx).value().trim().to_string();
-        let base = match device::normalize(&server_raw) {
-            Ok(s) => s,
-            Err(e) => {
-                self.state.auth_error = Some(e);
-                self.state.connecting = false;
-                cx.notify();
-                return;
-            }
-        };
-        if code.is_empty() {
-            self.state.auth_error = Some("Enter the 8-character pairing code.".into());
-            cx.notify();
-            return;
-        }
-        let name = normalize_computer_name(&name_raw);
-        let dir = self.data_dir.clone();
-        self.remember_last_server(&base);
-        self.state.auth_busy = true;
-        self.state.auth_error = None;
-        cx.notify();
-
-        let rx = self.runtime.dispatch(async move {
-            let srv = device::Server::new(&base);
-            let brand = srv.hello().await.map_err(|e| e.to_string())?;
-            let key = device::new_key();
-            let device_id = srv.claim(&code, &name, &key).await.map_err(|e| e.to_string())?;
-            let pairing = Pairing { server: base.clone(), device: device_id, name, brand: Some(brand) };
-            device::save(&dir, &pairing, &key)?;
-            let session = Arc::new(Session::new(pairing, key, Box::new(|_, _| {})));
-            Ok((base, session))
-        });
-
-        self.spawn_bg(rx, cx, |app, res, cx| match res {
-            Ok((base, session)) => {
-                app.login_code_input.update(cx, |i, cx| i.set_value(String::new(), cx));
-                app.host.start(&app.runtime, session.clone());
-                app.device_session = Some(session.clone());
-                let client = SeimeiClient::new(base, AuthMode::device(session));
-                app.state.authenticated = true;
-                app.state.auth_busy = false;
-                app.client = Some(client.clone());
-                app.load_initial_after_auth(client, cx);
             }
             Err(e) => {
                 app.state.auth_busy = false;
@@ -380,7 +290,7 @@ impl SeimeiApp {
             }
         });
         self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(Ok(path)) => match seimei_host::run::open(&path.to_string_lossy()) {
+            Ok(Ok(path)) => match util::open(&path.to_string_lossy()) {
                 Ok(()) => app.show_snack(format!("Opened {safe}"), None, cx),
                 Err(e) => app.show_snack(format!("Saved {safe}, couldn't open: {e}"), None, cx),
             },
@@ -406,7 +316,7 @@ impl SeimeiApp {
             }
         });
         self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(Ok(path)) => match seimei_host::run::open(&path.to_string_lossy()) {
+            Ok(Ok(path)) => match util::open(&path.to_string_lossy()) {
                 Ok(()) => app.show_snack(format!("Saved and opened {safe}"), None, cx),
                 Err(e) => app.show_snack(format!("Saved to {}, couldn't open: {e}", path.display()), None, cx),
             },
@@ -437,7 +347,7 @@ impl SeimeiApp {
         self.spawn_bg(rx, cx, move |app, res, cx| match res {
             Ok(Ok(path)) => {
                 let target = path.parent().unwrap_or(&path);
-                let _ = seimei_host::run::open(&target.to_string_lossy());
+                let _ = util::open(&target.to_string_lossy());
                 app.show_snack(format!("Saved {}", path.display()), None, cx);
             }
             Ok(Err(err)) => {
@@ -464,7 +374,7 @@ impl SeimeiApp {
         self.spawn_bg(rx, cx, move |app, res, cx| match res {
             Ok(Ok(path)) => {
                 let target = path.parent().unwrap_or(&path);
-                let _ = seimei_host::run::open(&target.to_string_lossy());
+                let _ = util::open(&target.to_string_lossy());
                 app.show_snack(format!("Saved {}", path.display()), None, cx);
             }
             Ok(Err(err)) => {
@@ -490,7 +400,7 @@ impl SeimeiApp {
             }
         });
         self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(Ok(local_path)) => match seimei_host::run::open(&local_path.to_string_lossy()) {
+            Ok(Ok(local_path)) => match util::open(&local_path.to_string_lossy()) {
                 Ok(()) => app.show_snack(format!("Downloaded and opened {safe}"), None, cx),
                 Err(e) => app.show_snack(format!("Saved {}, couldn't open: {e}", local_path.display()), None, cx),
             },
@@ -507,7 +417,6 @@ impl SeimeiApp {
 
     pub fn generate_pair_code(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.client.clone() else { return };
-        let is_device_auth = matches!(c.auth(), AuthMode::Device(_));
         self.state.pair_error = None;
         cx.notify();
 
@@ -538,7 +447,7 @@ impl SeimeiApp {
                 }
             }
             Ok(Err(ApiError::Status(403, server_msg))) => {
-                let msg = pair_403_message(is_device_auth, &server_msg);
+                let msg = pair_403_message(&server_msg);
                 app.state.pair_error = Some(msg.clone());
                 app.show_snack(msg, None, cx);
                 cx.notify();
@@ -1313,7 +1222,7 @@ impl SeimeiApp {
         if let Some(path) = self.state.artifact_temp_path.clone()
             && path.exists()
         {
-            match seimei_host::run::open(&path.to_string_lossy()) {
+            match util::open(&path.to_string_lossy()) {
                 Ok(()) => self.show_snack("Opened artifact in browser".into(), None, cx),
                 Err(e) => self.show_snack(format!("Couldn't open browser: {e}"), None, cx),
             }
@@ -1331,7 +1240,7 @@ impl SeimeiApp {
         self.spawn_bg(rx, cx, move |app, res, cx| match res {
             Ok(Ok(path)) => {
                 app.state.artifact_temp_path = Some(path.clone());
-                match seimei_host::run::open(&path.to_string_lossy()) {
+                match util::open(&path.to_string_lossy()) {
                     Ok(()) => app.show_snack("Opened artifact in browser".into(), None, cx),
                     Err(e) => app.show_snack(format!("Couldn't open browser: {e}"), None, cx),
                 }
@@ -1375,15 +1284,7 @@ mod tests {
 
     #[test]
     fn pair_403_message_explains_sign_in_again() {
-        assert!(pair_403_message(true, "pair from the web page").contains("Sign in again to continue"));
-        assert_eq!(pair_403_message(false, ""), "Sign in again to continue");
-        assert!(pair_403_message(false, "stale login").contains("Sign in again to continue"));
-    }
-
-    #[test]
-    fn normalize_computer_name_caps_length_and_falls_back() {
-        assert!(!normalize_computer_name("   ").is_empty());
-        let long = "a".repeat(80);
-        assert_eq!(normalize_computer_name(&long).chars().count(), 60);
+        assert_eq!(pair_403_message(""), "Sign in again to continue");
+        assert!(pair_403_message("stale login").contains("Sign in again to continue"));
     }
 }

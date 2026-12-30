@@ -153,7 +153,7 @@ Notes on the keys:
 - `[sessions] terminal` opens a session the user takes over, as with "Open on server". It is a command line such as `foot -D {cwd} --title {title}`, and the session's command follows it. The default is `$TERMINAL`'s, else the first one installed of kitty, foot, alacritty, ghostty, wezterm, gnome-terminal, konsole and xfce4-terminal.
 - `[approvals]` takes Claude Code's mode names, see [Permission modes](#permission-modes). Project threads inherit the dispatcher's default harness, model, effort, and permission mode when created and can override each setting per thread.
 - `deny_paths` takes absolute paths or paths under `~`, with a trailing `/` for a folder. seimei's own secrets, which [security.md](security.md) lists, are always denied, and the list adds to them. Claude Code sessions get them all as Read and Edit deny rules.
-- `[plugins] enabled` takes the built-in plugins `desktop`, `browser`, `computer`, `music`, `queue`, `watch`, `homeassistant`, `proxmox`, `pbs`, `uptimekuma` and `t3code`, and the names of external servers. `computer` drives other computers through the seimei desktop app, see [plugins.md](plugins.md#other-computers).
+- `[plugins] enabled` takes the built-in plugins `desktop`, `browser`, `music`, `queue`, `watch`, `homeassistant`, `proxmox`, `pbs`, `uptimekuma` and `t3code`, and the names of external servers.
 - `[plugins.<name>]` tables configure each plugin, see [plugins.md](plugins.md).
 - `[plugins.homeassistant] access` takes entity ids. A service on one of them, or on a group that holds one, waits for the user's card.
 - `fingerprint` in `[plugins.proxmox]` and `[plugins.pbs]` takes the fingerprint as Proxmox shows it, `AB:CD:...:EF`, in either case and with or without the colons. Without it, only a certificate a trusted CA signed for the url's host passes.
@@ -195,10 +195,10 @@ seimei version
 seimei --dev [--no-login]    local testing on port + 1 with its own state in ~/.local/share/seimei/dev
 seimei passwd [--keep-sessions]   set the password; ends every session unless --keep-sessions
 seimei passkeys [--clear]    list or remove passkeys
-seimei pair                  a pairing code for the phone or desktop app
-seimei devices [--revoke ID] list or unpair phones and computers
+seimei pair                  a pairing code for the phone or watch app
+seimei devices [--revoke ID] list or unpair paired devices
 seimei logout-all            end every session
-seimei lockdown              end every session, remove every passkey, unpair every phone and computer
+seimei lockdown              end every session, remove every passkey, unpair every device
 seimei screen-password [--clear]  the screen lock password the desktop plugin types
 seimei mcp                   an MCP server for your own sessions: show_image, send_file and show_artifact to the chat
 ```
