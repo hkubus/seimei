@@ -1840,6 +1840,7 @@ impl Tools {
                     mode: opt("mode"),
                     instructions: opt("instructions"),
                     goal: opt("goal"),
+                    icon: opt("icon"),
                     worker_budget,
                     spawned_by: Some("main".into()),
                     pinned: flag(&a["pinned"]),

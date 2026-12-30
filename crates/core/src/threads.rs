@@ -33,6 +33,8 @@ pub const WARM_CAP: usize = 4;
 const TRANSCRIPT_MAX: usize = 20_000;
 /// Maximum length of per-thread custom prompt instructions or lead goal.
 const INSTRUCTIONS_MAX: usize = 4000;
+/// Maximum length of a thread icon key or emoji, counted in Unicode scalar values.
+const ICON_MAX: usize = 32;
 /// Hard ceiling for a project-lead thread's concurrent worker budget.
 pub const MAX_WORKER_BUDGET: u32 = 12;
 
@@ -64,6 +66,9 @@ pub struct ThreadMeta {
     /// "main" when Main spawned this thread as a project lead; None when created by the user.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spawned_by: Option<String>,
+    /// Optional icon key or short emoji for the thread's row; None renders the default folder icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub pinned: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -124,6 +129,7 @@ pub struct CreateThread {
     pub mode: Option<String>,
     pub instructions: Option<String>,
     pub goal: Option<String>,
+    pub icon: Option<String>,
     pub worker_budget: Option<u32>,
     pub spawned_by: Option<String>,
     pub pinned: bool,
@@ -141,6 +147,7 @@ pub struct UpdateThread {
     pub mode: Option<String>,
     pub instructions: Option<Option<String>>,
     pub goal: Option<Option<String>>,
+    pub icon: Option<Option<String>>,
     pub worker_budget: Option<Option<u32>>,
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
@@ -217,6 +224,12 @@ pub fn derive_project(cwd: &str, name: &str) -> String {
         return chars(base, 60);
     }
     chars(name.trim(), 60)
+}
+
+/// Trims an icon key or emoji and caps its length; blank stays None so a PATCH clears the icon.
+fn clean_icon(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| chars(trimmed, ICON_MAX))
 }
 
 /// Parses one JSON entry from `threads.json`, migrating legacy side-thread `Record` entries idempotently.
@@ -315,6 +328,7 @@ fn parse_or_migrate(v: &Value, state: &Path, defaults: &ThreadDefaults) -> Optio
         mode,
         instructions: None,
         goal: None,
+        icon: None,
         worker_budget: None,
         spawned_by: None,
         pinned: false,
@@ -691,6 +705,7 @@ impl ThreadManager {
             "mode": t.dispatcher.mode(),
             "instructions": m.instructions,
             "goal": m.goal,
+            "icon": m.icon,
             "worker_budget": m.worker_budget,
             "spawned_by": m.spawned_by,
             "pinned": m.pinned,
@@ -808,6 +823,7 @@ impl ThreadManager {
         let instructions =
             req.instructions.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| chars(s, INSTRUCTIONS_MAX));
         let goal = req.goal.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| chars(s, INSTRUCTIONS_MAX));
+        let icon = req.icon.as_deref().and_then(clean_icon);
         let worker_budget = req.worker_budget.map(|b| b.clamp(1, MAX_WORKER_BUDGET));
         let at = now();
         let meta = ThreadMeta {
@@ -821,6 +837,7 @@ impl ThreadManager {
             mode,
             instructions,
             goal,
+            icon,
             worker_budget,
             spawned_by: req.spawned_by,
             pinned: req.pinned,
@@ -895,6 +912,9 @@ impl ThreadManager {
         }
         if let Some(goal) = patch.goal {
             next.goal = goal.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| chars(s, INSTRUCTIONS_MAX));
+        }
+        if let Some(icon) = patch.icon {
+            next.icon = icon.as_deref().and_then(clean_icon);
         }
         if let Some(budget) = patch.worker_budget {
             next.worker_budget = budget.map(|b| b.clamp(1, MAX_WORKER_BUDGET));
@@ -1276,6 +1296,48 @@ mod tests {
         assert_eq!(again.project, "acme");
         assert!(!again.archived);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_icon_trims_caps_and_clears() {
+        assert_eq!(clean_icon("  rocket  ").as_deref(), Some("rocket"));
+        assert_eq!(clean_icon(""), None);
+        assert_eq!(clean_icon("   "), None);
+        let long = "x".repeat(40);
+        assert_eq!(clean_icon(&long).unwrap().chars().count(), ICON_MAX);
+        // The cap counts Unicode scalar values, not bytes.
+        let emoji = "🔥".repeat(40);
+        assert_eq!(clean_icon(&emoji).unwrap().chars().count(), ICON_MAX);
+        assert_eq!(clean_icon("🔥").as_deref(), Some("🔥"));
+    }
+
+    #[test]
+    fn thread_meta_icon_serde_defaults_and_roundtrip() {
+        // Existing threads.json entries have no icon field and must keep loading.
+        let v = json!({"id": "abcd1234", "name": "API notes", "created": 1.0, "updated": 1.0});
+        let meta: ThreadMeta = serde_json::from_value(v).unwrap();
+        assert_eq!(meta.icon, None);
+        assert!(serde_json::to_value(&meta).unwrap().get("icon").is_none(), "None icon is not serialized");
+        let mut with = meta;
+        with.icon = Some("rocket".into());
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["icon"], json!("rocket"));
+        let back: ThreadMeta = serde_json::from_value(v).unwrap();
+        assert_eq!(back.icon.as_deref(), Some("rocket"));
+    }
+
+    #[test]
+    fn parse_or_migrate_icon_defaults_missing_and_keeps_present() {
+        let dir = std::env::temp_dir().join(format!("seimei-thread-icon-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (meta, migrated) =
+            parse_or_migrate(&json!({"id": "abcd1234", "name": "API notes"}), &dir, &defaults()).unwrap();
+        assert!(!migrated);
+        assert_eq!(meta.icon, None);
+        let v = json!({"id": "abcd1234", "name": "API notes", "icon": "bot"});
+        let (meta, _) = parse_or_migrate(&v, &dir, &defaults()).unwrap();
+        assert_eq!(meta.icon.as_deref(), Some("bot"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

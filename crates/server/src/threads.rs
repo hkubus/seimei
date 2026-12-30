@@ -176,6 +176,7 @@ pub async fn create(State(app): Shared, bytes: Bytes) -> ApiResult {
         mode: opt_str(&b, "mode"),
         instructions: opt_str(&b, "instructions"),
         goal: opt_str(&b, "goal"),
+        icon: opt_str(&b, "icon"),
         worker_budget,
         spawned_by: None,
         pinned: flag(&b["pinned"]),
@@ -257,6 +258,10 @@ pub async fn update(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Byt
     if let Some(v) = obj.get("goal") {
         let s = as_text(v).trim().to_string();
         patch.goal = Some((!v.is_null() && !s.is_empty()).then_some(s));
+    }
+    if let Some(v) = obj.get("icon") {
+        let s = as_text(v).trim().to_string();
+        patch.icon = Some((!v.is_null() && !s.is_empty()).then_some(s));
     }
     if let Some(v) = obj.get("worker_budget") {
         patch.worker_budget = Some(opt_u32(v)?);
