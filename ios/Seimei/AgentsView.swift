@@ -679,13 +679,45 @@ struct AgentsView: View {
     }
 }
 
-/// Live shikigami worker page matching Android's AgentPage (kind "worker").
-struct WorkerDetailView: View {
-    let workerId: String
-    @Bindable var model: Model
+/// Shared key-value fact row used in worker and thread detail sheets.
+struct DetailFactRow: View {
+    let label: String
+    let value: String
+    var chevron = false
     @Environment(\.tokens) private var t
-    @Environment(\.dismiss) private var dismiss
 
+    init(_ label: String, value: String, chevron: Bool = false) {
+        self.label = label
+        self.value = value
+        self.chevron = chevron
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(label).font(.system(size: 14)).foregroundStyle(t.text3)
+            Spacer()
+            Text(value).font(.system(size: 14, weight: .medium)).foregroundStyle(t.text).lineLimit(1)
+            if chevron {
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(t.text3)
+            }
+        }
+    }
+}
+
+/// Shared timeline shell for worker and session detail views.
+private struct DetailTimelineView<Header: View, TopBanner: View, Footer: View>: View {
+    let kind: String
+    let detailId: String
+    let emptyText: String?
+    let composerPlaceholder: String?
+    let isBusy: Bool
+    let onStop: (() -> Void)?
+    @Bindable var model: Model
+    @ViewBuilder let header: () -> Header
+    @ViewBuilder let topBanner: () -> TopBanner
+    @ViewBuilder let footer: () -> Footer
+
+    @Environment(\.tokens) private var t
     @State private var draft = ""
     @State private var pickingPhotos = false
     @State private var selectedPhotos: [PhotosPickerItem] = []
@@ -694,29 +726,19 @@ struct WorkerDetailView: View {
     @State private var pickingFile = false
     @State private var pinTracker = BottomPinTracker(pinned: true)
     @State private var settleTask: Task<Void, Never>?
-    @State private var showDetails = false
     @State private var lightboxFile: String?
     @State private var downloadShareURL: URL?
-
-    private var worker: WorkerInfo? { model.worker(id: workerId) }
-    private var isActive: Bool { worker?.isActive ?? false }
-    private var isRunning: Bool {
-        let s = worker?.state ?? ""
-        return s == "running" || s == "starting"
-    }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    if let w = worker, w.state == "asking", !w.question.isEmpty {
-                        askingBanner(w)
-                    }
+                    topBanner()
 
                     if model.detailLoading && model.detailItems.isEmpty {
                         ProgressView().tint(t.primary).frame(maxWidth: .infinity).padding(.top, 48)
-                    } else if model.detailItems.isEmpty && model.detailPending.isEmpty {
-                        Text("No events for this agent yet")
+                    } else if let emptyText, model.detailItems.isEmpty && model.detailPending.isEmpty {
+                        Text(emptyText)
                             .font(.system(size: 14))
                             .foregroundStyle(t.text3)
                             .frame(maxWidth: .infinity)
@@ -743,21 +765,11 @@ struct WorkerDetailView: View {
 
                     ForEach(model.detailPending) { pending in
                         DetailPendingBubble(pending: pending) {
-                            model.retryDetailPending(kind: "worker", id: workerId, pending)
+                            model.retryDetailPending(kind: kind, id: detailId, pending)
                         }
                     }
 
-                    if isRunning {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small).tint(t.primary)
-                            let doing = worker?.doing ?? ""
-                            Text(doing.isEmpty ? "Working\u{2026}" : doing)
-                                .font(.system(size: 13))
-                                .foregroundStyle(t.text3)
-                                .lineLimit(1)
-                        }
-                        .padding(.vertical, 4)
-                    }
+                    footer()
 
                     Color.clear.frame(height: 1).id("bottom")
                         .onAppear {
@@ -785,46 +797,30 @@ struct WorkerDetailView: View {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             )
-            .safeAreaInset(edge: .top, spacing: 0) {
-                header
-            }
+            .safeAreaInset(edge: .top, spacing: 0) { header() }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                DetailComposer(
-                    placeholder: "Message \(worker?.name ?? "agent")",
-                    draft: $draft,
-                    attachedImages: $attachedImages,
-                    attachedFiles: $attachedFiles,
-                    isBusy: isRunning,
-                    onPickPhotos: { pickingPhotos = true },
-                    onPickFile: { pickingFile = true },
-                    onStop: { model.stopDetail(kind: "worker", id: workerId) },
-                    onSend: send
-                )
+                if let composerPlaceholder {
+                    DetailComposer(
+                        placeholder: composerPlaceholder,
+                        draft: $draft,
+                        attachedImages: $attachedImages,
+                        attachedFiles: $attachedFiles,
+                        isBusy: isBusy,
+                        onPickPhotos: { pickingPhotos = true },
+                        onPickFile: { pickingFile = true },
+                        onStop: onStop,
+                        onSend: send
+                    )
+                }
             }
             .onChange(of: model.detailLoadGeneration) { _, _ in
                 guard !model.detailItems.isEmpty, !pinTracker.state.userInteracting else { return }
-                pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate)
-                settleTask?.cancel()
-                proxy.scrollTo("bottom", anchor: .bottom)
-                settleTask = runBottomSettle(
-                    proxy: proxy,
-                    isPinned: { pinTracker.state.pinned },
-                    isInteracting: { pinTracker.state.userInteracting },
-                    needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
-                )
+                settleBottom(proxy: proxy)
             }
             .onChange(of: model.detailItems.last?.id) { oldId, newId in
                 guard newId != nil, !pinTracker.state.userInteracting else { return }
                 if oldId == nil {
-                    pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate)
-                    settleTask?.cancel()
-                    proxy.scrollTo("bottom", anchor: .bottom)
-                    settleTask = runBottomSettle(
-                        proxy: proxy,
-                        isPinned: { pinTracker.state.pinned },
-                        isInteracting: { pinTracker.state.userInteracting },
-                        needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
-                    )
+                    settleBottom(proxy: proxy)
                 } else if pinTracker.state.pinned {
                     pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: 0.4)
                     withAnimation(Motion.spring) { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -848,22 +844,91 @@ struct WorkerDetailView: View {
             })
             selectedPhotos = []
         }
-        .sheet(isPresented: $showDetails) {
-            if let w = worker {
-                WorkerDetailsSheet(worker: w, model: model)
-            }
-        }
         .fullScreenCover(isPresented: Binding(get: { lightboxFile != nil }, set: { if !$0 { lightboxFile = nil } })) {
             if let file = lightboxFile { ImageLightboxView(file: file, model: model) { lightboxFile = nil } }
         }
         .sheet(isPresented: Binding(get: { downloadShareURL != nil }, set: { if !$0 { downloadShareURL = nil } })) {
             if let url = downloadShareURL { ShareSheet(items: [url]) }
         }
-        .task(id: workerId) {
-            await model.openDetail(kind: "worker", id: workerId)
+        .task(id: detailId) {
+            await model.openDetail(kind: kind, id: detailId)
         }
         .onDisappear {
-            model.closeDetail(id: workerId)
+            model.closeDetail(id: detailId)
+        }
+    }
+
+    private func settleBottom(proxy: ScrollViewProxy) {
+        pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate)
+        settleTask?.cancel()
+        proxy.scrollTo("bottom", anchor: .bottom)
+        settleTask = runBottomSettle(
+            proxy: proxy,
+            isPinned: { pinTracker.state.pinned },
+            isInteracting: { pinTracker.state.userInteracting },
+            needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
+        )
+    }
+
+    private func send() {
+        let msg = kind == "session" ? draft.trimmingCharacters(in: .whitespacesAndNewlines) : draft
+        let imgs = attachedImages
+        let fls = attachedFiles
+        guard !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !imgs.isEmpty || !fls.isEmpty else { return }
+        draft = ""
+        attachedImages = []
+        attachedFiles = []
+        model.sendDetailMessage(kind: kind, id: detailId, text: msg, images: imgs, files: fls)
+    }
+}
+
+/// Live shikigami worker page matching Android's AgentPage (kind "worker").
+struct WorkerDetailView: View {
+    let workerId: String
+    @Bindable var model: Model
+    @Environment(\.tokens) private var t
+    @Environment(\.dismiss) private var dismiss
+    @State private var showDetails = false
+
+    private var worker: WorkerInfo? { model.worker(id: workerId) }
+    private var isRunning: Bool {
+        let s = worker?.state ?? ""
+        return s == "running" || s == "starting"
+    }
+
+    var body: some View {
+        DetailTimelineView(
+            kind: "worker",
+            detailId: workerId,
+            emptyText: "No events for this agent yet",
+            composerPlaceholder: "Message \(worker?.name ?? "agent")",
+            isBusy: isRunning,
+            onStop: { model.stopDetail(kind: "worker", id: workerId) },
+            model: model,
+            header: { header },
+            topBanner: {
+                if let w = worker, w.state == "asking", !w.question.isEmpty {
+                    askingBanner(w)
+                }
+            },
+            footer: {
+                if isRunning {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small).tint(t.primary)
+                        let doing = worker?.doing ?? ""
+                        Text(doing.isEmpty ? "Working\u{2026}" : doing)
+                            .font(.system(size: 13))
+                            .foregroundStyle(t.text3)
+                            .lineLimit(1)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        )
+        .sheet(isPresented: $showDetails) {
+            if let w = worker {
+                WorkerDetailsSheet(worker: w, model: model)
+            }
         }
     }
 
@@ -948,17 +1013,6 @@ struct WorkerDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(t.warnContainer, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
-
-    private func send() {
-        let msg = draft
-        let imgs = attachedImages
-        let fls = attachedFiles
-        guard !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !imgs.isEmpty || !fls.isEmpty else { return }
-        draft = ""
-        attachedImages = []
-        attachedFiles = []
-        model.sendDetailMessage(kind: "worker", id: workerId, text: msg, images: imgs, files: fls)
-    }
 }
 
 private struct WorkerDetailsSheet: View {
@@ -1002,18 +1056,18 @@ private struct WorkerDetailsSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(spacing: 8) {
-                        factRow("State", value: worker.state)
-                        if !worker.cwd.isEmpty { factRow("Folder", value: worker.cwd) }
-                        if let pct = worker.contextPercent { factRow("Context", value: "\(pct)% used") }
-                        if worker.created > 0 { factRow("Started", value: whenText(worker.created)) }
+                        DetailFactRow("State", value: worker.state)
+                        if !worker.cwd.isEmpty { DetailFactRow("Folder", value: worker.cwd) }
+                        if let pct = worker.contextPercent { DetailFactRow("Context", value: "\(pct)% used") }
+                        if worker.created > 0 { DetailFactRow("Started", value: whenText(worker.created)) }
                         if let raw = model.detailMetrics {
                             let m = (raw["metrics"] as? [String: Any]) ?? raw
                             let turns = jsonInt64(m, "turns")
                             let calls = turns > 0 ? turns : jsonInt64(m, "calls")
-                            if calls > 0 { factRow(turns > 0 ? "Turns" : "Calls", value: "\(calls)") }
+                            if calls > 0 { DetailFactRow(turns > 0 ? "Turns" : "Calls", value: "\(calls)") }
                             let usd = jsonDouble(m, "usd")
                             let cost = usd > 0 ? usd : jsonDouble(m, "cost_usd")
-                            if cost > 0 { factRow("Cost", value: String(format: "$%.2f", cost)) }
+                            if cost > 0 { DetailFactRow("Cost", value: String(format: "$%.2f", cost)) }
                         }
                     }
                     .padding(14)
@@ -1118,14 +1172,6 @@ private struct WorkerDetailsSheet: View {
         }
         .presentationDetents([.medium, .large])
     }
-
-    private func factRow(_ label: String, value: String) -> some View {
-        HStack {
-            Text(label).font(.system(size: 14)).foregroundStyle(t.text3)
-            Spacer()
-            Text(value).font(.system(size: 14, weight: .medium)).foregroundStyle(t.text).lineLimit(1)
-        }
-    }
 }
 
 /// Live user terminal session page matching Android's AgentPage (kind "session").
@@ -1134,116 +1180,20 @@ struct SessionDetailView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
     @Environment(\.dismiss) private var dismiss
-
-    @State private var draft = ""
-    @State private var attachedImages: [Data] = []
-    @State private var attachedFiles: [(name: String, data: Data)] = []
-    @State private var pickingPhotos = false
-    @State private var selectedPhotos: [PhotosPickerItem] = []
-    @State private var pickingFile = false
-    @State private var pinTracker = BottomPinTracker(pinned: true)
-    @State private var settleTask: Task<Void, Never>?
     @State private var diffExpanded = false
-    @State private var lightboxFile: String?
-    @State private var downloadShareURL: URL?
 
     private var session: SessionInfo? { model.session(pid: pid) }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if let reach = model.detailReach ?? session?.reach {
-                        HStack(spacing: 8) {
-                            Image(systemName: "info.circle").foregroundStyle(t.text3)
-                            Text(reach).font(.caption).foregroundStyle(t.text2)
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(t.container, in: RoundedRectangle(cornerRadius: 14))
-                    }
-
-                    if let diff = model.detailDiff, diff.totalFiles > 0 {
-                        diffSummaryCard(diff)
-                    }
-
-                    if model.detailLoading && model.detailItems.isEmpty {
-                        ProgressView().tint(t.primary).frame(maxWidth: .infinity).padding(.top, 48)
-                    } else {
-                        ForEach(model.detailItems) { item in
-                            ChatRowView(
-                                item: item,
-                                model: model,
-                                lane: "c",
-                                allowReply: false,
-                                onOpenImage: { lightboxFile = $0 },
-                                onDownloadFile: { file in
-                                    Task {
-                                        if let url = try? await model.downloadUpload(file) {
-                                            downloadShareURL = url
-                                        }
-                                    }
-                                }
-                            )
-                            .id(item.id)
-                        }
-                    }
-
-                    ForEach(model.detailPending) { pending in
-                        DetailPendingBubble(pending: pending) {
-                            model.retryDetailPending(kind: "session", id: "\(pid)", pending)
-                        }
-                    }
-
-                    if (model.detailLiveTool?.isEmpty == false) || !model.detailLiveLines.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.mini).tint(t.primary)
-                                Text(model.detailLiveTool ?? "Running")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(t.primary)
-                                if let what = model.detailLiveWhat, !what.isEmpty {
-                                    Text(what).font(.caption.monospaced()).foregroundStyle(t.text2).lineLimit(1)
-                                }
-                            }
-                            if !model.detailLiveLines.isEmpty {
-                                Text(model.detailLiveLines.suffix(4).joined(separator: "\n"))
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(t.text3)
-                            }
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(t.container, in: RoundedRectangle(cornerRadius: 14))
-                    }
-
-                    Color.clear.frame(height: 1).id("bottom")
-                        .onAppear {
-                            if !pinTracker.state.hasGeometry && !pinTracker.state.userInteracting {
-                                pinTracker.setPinned(true)
-                            }
-                        }
-                        .onDisappear {
-                            if !pinTracker.state.hasGeometry && pinTracker.state.userInteracting {
-                                pinTracker.setPinned(false)
-                            }
-                        }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-            }
-            .defaultScrollAnchor(.bottom)
-            .scrollDismissesKeyboard(.interactively)
-            .background(t.surfaceLow)
-            .trackBottomScroll(
-                tracker: pinTracker,
-                onUserScrollStart: { settleTask?.cancel() },
-                onRepin: {
-                    guard pinTracker.state.pinned, !pinTracker.state.userInteracting else { return }
-                    proxy.scrollTo("bottom", anchor: .bottom)
-                }
-            )
-            .safeAreaInset(edge: .top, spacing: 0) {
+        DetailTimelineView(
+            kind: "session",
+            detailId: "\(pid)",
+            emptyText: nil,
+            composerPlaceholder: (model.detailReach ?? session?.reach) == nil ? "Type into \(session?.name ?? "session")" : nil,
+            isBusy: false,
+            onStop: nil,
+            model: model,
+            header: {
                 HStack(spacing: 10) {
                     Button { dismiss() } label: {
                         Image(systemName: "chevron.left")
@@ -1271,89 +1221,45 @@ struct SessionDetailView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
                 .background(t.surface)
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if (model.detailReach ?? session?.reach) == nil {
-                    DetailComposer(
-                        placeholder: "Type into \(session?.name ?? "session")",
-                        draft: $draft,
-                        attachedImages: $attachedImages,
-                        attachedFiles: $attachedFiles,
-                        isBusy: false,
-                        onPickPhotos: { pickingPhotos = true },
-                        onPickFile: { pickingFile = true },
-                        onStop: nil,
-                        onSend: {
-                            let msg = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let imgs = attachedImages
-                            let fls = attachedFiles
-                            guard !msg.isEmpty || !imgs.isEmpty || !fls.isEmpty else { return }
-                            draft = ""
-                            attachedImages = []
-                            attachedFiles = []
-                            model.sendDetailMessage(kind: "session", id: "\(pid)", text: msg, images: imgs, files: fls)
-                        }
-                    )
-                }
-            }
-            .onChange(of: model.detailLoadGeneration) { _, _ in
-                guard !model.detailItems.isEmpty, !pinTracker.state.userInteracting else { return }
-                pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate)
-                settleTask?.cancel()
-                proxy.scrollTo("bottom", anchor: .bottom)
-                settleTask = runBottomSettle(
-                    proxy: proxy,
-                    isPinned: { pinTracker.state.pinned },
-                    isInteracting: { pinTracker.state.userInteracting },
-                    needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
-                )
-            }
-            .onChange(of: model.detailItems.last?.id) { oldId, newId in
-                guard newId != nil, !pinTracker.state.userInteracting else { return }
-                if oldId == nil || pinTracker.state.pinned {
-                    pinTracker.beginPin(now: Date().timeIntervalSinceReferenceDate, settleFor: oldId == nil ? 0.9 : 0.4)
-                    proxy.scrollTo("bottom", anchor: .bottom)
-                    if oldId == nil {
-                        settleTask?.cancel()
-                        settleTask = runBottomSettle(
-                            proxy: proxy,
-                            isPinned: { pinTracker.state.pinned },
-                            isInteracting: { pinTracker.state.userInteracting },
-                            needsTick: { !pinTracker.state.hasGeometry || pinTracker.state.lastDistance > BottomPinState.repinThreshold }
-                        )
+            },
+            topBanner: {
+                if let reach = model.detailReach ?? session?.reach {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle").foregroundStyle(t.text3)
+                        Text(reach).font(.caption).foregroundStyle(t.text2)
                     }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(t.container, in: RoundedRectangle(cornerRadius: 14))
+                }
+                if let diff = model.detailDiff, diff.totalFiles > 0 {
+                    diffSummaryCard(diff)
+                }
+            },
+            footer: {
+                if (model.detailLiveTool?.isEmpty == false) || !model.detailLiveLines.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini).tint(t.primary)
+                            Text(model.detailLiveTool ?? "Running")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(t.primary)
+                            if let what = model.detailLiveWhat, !what.isEmpty {
+                                Text(what).font(.caption.monospaced()).foregroundStyle(t.text2).lineLimit(1)
+                            }
+                        }
+                        if !model.detailLiveLines.isEmpty {
+                            Text(model.detailLiveLines.suffix(4).joined(separator: "\n"))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(t.text3)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(t.container, in: RoundedRectangle(cornerRadius: 14))
                 }
             }
-            .onDisappear {
-                settleTask?.cancel()
-                settleTask = nil
-            }
-        }
-        .toolbar(.hidden, for: .navigationBar)
-        .photosPicker(isPresented: $pickingPhotos, selection: $selectedPhotos, maxSelectionCount: 4, matching: .images)
-        .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.data, .item]) { result in
-            importAttachmentFile(result, model: model, count: { attachedFiles.count }, append: { name, data in
-                attachedFiles.append((name: name, data: data))
-            })
-        }
-        .onChange(of: selectedPhotos) { _, picked in
-            importPickedPhotos(picked, model: model, count: { attachedImages.count }, append: { data in
-                attachedImages.append(data)
-            })
-            selectedPhotos = []
-        }
-        .fullScreenCover(isPresented: Binding(get: { lightboxFile != nil }, set: { if !$0 { lightboxFile = nil } })) {
-            if let file = lightboxFile { ImageLightboxView(file: file, model: model) { lightboxFile = nil } }
-        }
-        .sheet(isPresented: Binding(get: { downloadShareURL != nil }, set: { if !$0 { downloadShareURL = nil } })) {
-            if let url = downloadShareURL { ShareSheet(items: [url]) }
-        }
-        .task(id: pid) {
-            await model.openDetail(kind: "session", id: "\(pid)")
-        }
-        .onDisappear {
-            model.closeDetail(id: "\(pid)")
-        }
+        )
     }
 
     @ViewBuilder

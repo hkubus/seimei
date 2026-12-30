@@ -305,12 +305,7 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
 
     public var isActive: Bool { activeWorkerStates.contains(state) }
 
-    public var contextPercent: Int? {
-        if let context { return context }
-        let cap = parseContextCap(contextCap)
-        guard cap > 0, tokens > 0 else { return nil }
-        return min(100, max(1, Int((Double(tokens) / Double(cap) * 100.0).rounded())))
-    }
+    public var contextPercent: Int? { computeContextPercent(context: context, contextCap: contextCap, tokens: tokens) }
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String ?? json["worker"] as? String, !id.isEmpty else { return nil }
@@ -377,6 +372,13 @@ public struct WorkerInfo: Identifiable, Equatable, Hashable, Sendable {
     }
 }
 
+private func computeContextPercent(context: Int?, contextCap: String, tokens: Int64) -> Int? {
+    if let context { return context }
+    let cap = parseContextCap(contextCap)
+    guard cap > 0, tokens > 0 else { return nil }
+    return min(100, max(1, Int((Double(tokens) / Double(cap) * 100.0).rounded())))
+}
+
 /// Summary of a user terminal session from SSE `sessions` or `api/history`.
 public struct SessionInfo: Identifiable, Equatable, Hashable, Sendable {
     public let pid: Int64
@@ -408,12 +410,7 @@ public struct SessionInfo: Identifiable, Equatable, Hashable, Sendable {
         return "idle"
     }
 
-    public var contextPercent: Int? {
-        if let context { return context }
-        let cap = parseContextCap(contextCap)
-        guard cap > 0, tokens > 0 else { return nil }
-        return min(100, max(1, Int((Double(tokens) / Double(cap) * 100.0).rounded())))
-    }
+    public var contextPercent: Int? { computeContextPercent(context: context, contextCap: contextCap, tokens: tokens) }
 
     public init?(json: [String: Any]) {
         let pid = jsonInt64(json, "pid")
@@ -617,12 +614,7 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
         ProjectIcons.symbolName(for: icon)
     }
 
-    public var contextPercent: Int? {
-        if let context { return context }
-        let cap = parseContextCap(contextCap)
-        guard cap > 0, tokens > 0 else { return nil }
-        return min(100, max(1, Int((Double(tokens) / Double(cap) * 100.0).rounded())))
-    }
+    public var contextPercent: Int? { computeContextPercent(context: context, contextCap: contextCap, tokens: tokens) }
 
     public init?(json: [String: Any]) {
         guard let id = json["id"] as? String, !id.isEmpty else { return nil }

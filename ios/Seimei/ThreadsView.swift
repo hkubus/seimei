@@ -371,11 +371,11 @@ struct ThreadSettingsSheet: View {
                             VStack(spacing: 10) {
                                 let m = th.model.isEmpty ? "Default" : th.model
                                 let mText = th.effort.isEmpty ? m : "\(m) (\(th.effort))"
-                                navFactRow("Model", value: mText)
+                                DetailFactRow("Model", value: mText, chevron: true)
                                 Divider().overlay(t.containerHighest)
-                                navFactRow("Permissions", value: threadModeLabel(th.mode))
+                                DetailFactRow("Permissions", value: threadModeLabel(th.mode), chevron: true)
                                 Divider().overlay(t.containerHighest)
-                                navFactRow("Folder & Settings", value: th.cwd.isEmpty ? "Default" : th.cwd)
+                                DetailFactRow("Folder & Settings", value: th.cwd.isEmpty ? "Default" : th.cwd, chevron: true)
                             }
                             .padding(14)
                             .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -383,14 +383,14 @@ struct ThreadSettingsSheet: View {
                         .buttonStyle(.plain)
 
                         VStack(spacing: 8) {
-                            if !th.harness.isEmpty { factRow("Harness", value: th.harness) }
-                            if let budget = th.workerBudget { factRow("Worker budget", value: "\(budget) max") }
-                            if let pct = th.contextPercent { factRow("Context", value: "\(pct)% used") }
-                            if th.created > 0 { factRow("Created", value: whenText(th.created)) }
+                            if !th.harness.isEmpty { DetailFactRow("Harness", value: th.harness) }
+                            if let budget = th.workerBudget { DetailFactRow("Worker budget", value: "\(budget) max") }
+                            if let pct = th.contextPercent { DetailFactRow("Context", value: "\(pct)% used") }
+                            if th.created > 0 { DetailFactRow("Created", value: whenText(th.created)) }
                             if let raw = model.threadMetrics {
                                 let m = (raw["metrics"] as? [String: Any]) ?? raw
                                 let usd = jsonDouble(m, "usd")
-                                if usd > 0 { factRow("Cost", value: String(format: "$%.2f", usd)) }
+                                if usd > 0 { DetailFactRow("Cost", value: String(format: "$%.2f", usd)) }
                             }
                         }
                         .padding(14)
@@ -504,23 +504,6 @@ struct ThreadSettingsSheet: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-    }
-
-    private func navFactRow(_ label: String, value: String) -> some View {
-        HStack(spacing: 8) {
-            Text(label).font(.system(size: 14)).foregroundStyle(t.text3)
-            Spacer()
-            Text(value).font(.system(size: 14, weight: .medium)).foregroundStyle(t.text).lineLimit(1)
-            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(t.text3)
-        }
-    }
-
-    private func factRow(_ label: String, value: String) -> some View {
-        HStack {
-            Text(label).font(.system(size: 14)).foregroundStyle(t.text3)
-            Spacer()
-            Text(value).font(.system(size: 14, weight: .medium)).foregroundStyle(t.text).lineLimit(1)
-        }
     }
 }
 

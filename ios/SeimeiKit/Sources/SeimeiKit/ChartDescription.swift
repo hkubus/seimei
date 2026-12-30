@@ -121,6 +121,6 @@ private func unitSuffix(_ unit: String?) -> String {
     return " \(unit)"
 }
 
-private func chartNum(_ value: Double) -> String {
+public func chartNum(_ value: Double) -> String {
     value == floor(value) ? "\(Int(value))" : String(format: "%.1f", value)
 }

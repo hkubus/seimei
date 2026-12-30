@@ -2,27 +2,10 @@ import SwiftUI
 
 /// Appearance override: follow system, force light, or force dark.
 enum ThemeMode: String, CaseIterable, Identifiable {
-    case system
-    case light
-    case dark
-
+    case system, light, dark
     var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .system: return "System"
-        case .light: return "Light"
-        case .dark: return "Dark"
-        }
-    }
-
-    var preferredColorScheme: ColorScheme? {
-        switch self {
-        case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
-        }
-    }
+    var label: String { switch self { case .system: "System"; case .light: "Light"; case .dark: "Dark" } }
+    var preferredColorScheme: ColorScheme? { switch self { case .system: nil; case .light: .light; case .dark: .dark } }
 }
 
 /// Exact port of Android's `Tokens.kt` and `web/themes/*.json` so iOS matches Android pixel-for-pixel in color.
@@ -100,100 +83,40 @@ struct Tokens: Equatable {
 /// Catppuccin accent palette entries from `web/themes/catppuccin.json`.
 struct CatppuccinAccent: Identifiable {
     struct Palette {
-        let primary: Color
-        let onPrimary: Color
-        let primaryContainer: Color
-        let onPrimaryContainer: Color
-        let inversePrimary: Color
-        let tint: Color
+        let primary, onPrimary, primaryContainer, onPrimaryContainer, inversePrimary, tint: Color
+        init(_ h: [UInt32]) {
+            self.primary = Color(hex: h[0]); self.onPrimary = Color(hex: h[1])
+            self.primaryContainer = Color(hex: h[2]); self.onPrimaryContainer = Color(hex: h[3])
+            self.inversePrimary = Color(hex: h[4]); self.tint = Color(hex: h[5])
+        }
     }
 
     let id: String
     let dark: Palette
     let light: Palette
 
-    func palette(for scheme: ColorScheme) -> Palette {
-        scheme == .dark ? dark : light
-    }
+    func palette(for scheme: ColorScheme) -> Palette { scheme == .dark ? dark : light }
 
     static let defaultId = "mauve"
 
     static let all: [CatppuccinAccent] = [
-        .init(
-            id: "rosewater",
-            dark: .init(primary: Color(hex: 0xF5E0DC), onPrimary: Color(hex: 0x3A363E), primaryContainer: Color(hex: 0x403D4A), onPrimaryContainer: Color(hex: 0xFBF3F2), inversePrimary: Color(hex: 0x877B79), tint: Color(hex: 0x2D2C3A)),
-            light: .init(primary: Color(hex: 0x9F6456), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xECE1E1), onPrimaryContainer: Color(hex: 0x794C42), inversePrimary: Color(hex: 0xEFCAC2), tint: Color(hex: 0xEEEBED))
-        ),
-        .init(
-            id: "flamingo",
-            dark: .init(primary: Color(hex: 0xF2CDCD), onPrimary: Color(hex: 0x3A333B), primaryContainer: Color(hex: 0x403A47), onPrimaryContainer: Color(hex: 0xFAECEC), inversePrimary: Color(hex: 0x857171), tint: Color(hex: 0x2D2A39)),
-            light: .init(primary: Color(hex: 0xAD5E5E), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xECDEE1), onPrimaryContainer: Color(hex: 0x7A4242), inversePrimary: Color(hex: 0xF0C2C2), tint: Color(hex: 0xEEEAED))
-        ),
-        .init(
-            id: "pink",
-            dark: .init(primary: Color(hex: 0xF5C2E7), onPrimary: Color(hex: 0x3A3140), primaryContainer: Color(hex: 0x40384C), onPrimaryContainer: Color(hex: 0xFBE8F6), inversePrimary: Color(hex: 0x876B7F), tint: Color(hex: 0x2D293B)),
-            light: .init(primary: Color(hex: 0xA95493), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xEEDDEE), onPrimaryContainer: Color(hex: 0x814170), inversePrimary: Color(hex: 0xF6C1E8), tint: Color(hex: 0xEFEAF2))
-        ),
-        .init(
-            id: "mauve",
-            dark: .init(primary: Color(hex: 0xCBA6F7), onPrimary: Color(hex: 0x2D1B47), primaryContainer: Color(hex: 0x3D3552), onPrimaryContainer: Color(hex: 0xECDCFF), inversePrimary: Color(hex: 0x7028D9), tint: Color(hex: 0x2A2633)),
-            light: .init(primary: Color(hex: 0x8839EF), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xDFD4F4), onPrimaryContainer: Color(hex: 0x4B1F83), inversePrimary: Color(hex: 0xC9A6F8), tint: Color(hex: 0xE9E6F5))
-        ),
-        .init(
-            id: "red",
-            dark: .init(primary: Color(hex: 0xF38BA8), onPrimary: Color(hex: 0x3A2734), primaryContainer: Color(hex: 0x402F42), onPrimaryContainer: Color(hex: 0xFAD3DE), inversePrimary: Color(hex: 0x864C5C), tint: Color(hex: 0x2D2637)),
-            light: .init(primary: Color(hex: 0xD20F39), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xEACDD7), onPrimaryContainer: Color(hex: 0x74081F), inversePrimary: Color(hex: 0xEB93A6), tint: Color(hex: 0xEDE3EA))
-        ),
-        .init(
-            id: "maroon",
-            dark: .init(primary: Color(hex: 0xEBA0AC), onPrimary: Color(hex: 0x382B35), primaryContainer: Color(hex: 0x3F3342), onPrimaryContainer: Color(hex: 0xF7DBDF), inversePrimary: Color(hex: 0x81585F), tint: Color(hex: 0x2C2737)),
-            light: .init(primary: Color(hex: 0xD43F4D), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xEED5DB), onPrimaryContainer: Color(hex: 0x7F262E), inversePrimary: Color(hex: 0xF4ABB2), tint: Color(hex: 0xEEE7EB))
-        ),
-        .init(
-            id: "peach",
-            dark: .init(primary: Color(hex: 0xFAB387), onPrimary: Color(hex: 0x3B2E2E), primaryContainer: Color(hex: 0x41363C), onPrimaryContainer: Color(hex: 0xFDE2D1), inversePrimary: Color(hex: 0x8A624A), tint: Color(hex: 0x2D2834)),
-            light: .init(primary: Color(hex: 0xC74E0B), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xF1DAD0), onPrimaryContainer: Color(hex: 0x8C3706), inversePrimary: Color(hex: 0xFFB991), tint: Color(hex: 0xF0E9E7))
-        ),
-        .init(
-            id: "yellow",
-            dark: .init(primary: Color(hex: 0xF9E2AF), onPrimary: Color(hex: 0x3B3736), primaryContainer: Color(hex: 0x413D43), onPrimaryContainer: Color(hex: 0xFDF4E1), inversePrimary: Color(hex: 0x897C60), tint: Color(hex: 0x2D2C37)),
-            light: .init(primary: Color(hex: 0xA06715), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xECE1D2), onPrimaryContainer: Color(hex: 0x7B4E10), inversePrimary: Color(hex: 0xF1CC99), tint: Color(hex: 0xEEEBE8))
-        ),
-        .init(
-            id: "green",
-            dark: .init(primary: Color(hex: 0xA6E3A1), onPrimary: Color(hex: 0x2C3733), primaryContainer: Color(hex: 0x343E40), onPrimaryContainer: Color(hex: 0xDDF4DB), inversePrimary: Color(hex: 0x5B7D59), tint: Color(hex: 0x282C36)),
-            light: .init(primary: Color(hex: 0x358323), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xD3E4D5), onPrimaryContainer: Color(hex: 0x235818), inversePrimary: Color(hex: 0xA9D4A0), tint: Color(hex: 0xE4ECE9))
-        ),
-        .init(
-            id: "teal",
-            dark: .init(primary: Color(hex: 0x94E2D5), onPrimary: Color(hex: 0x29373C), primaryContainer: Color(hex: 0x313D49), onPrimaryContainer: Color(hex: 0xD6F4EF), inversePrimary: Color(hex: 0x517C75), tint: Color(hex: 0x262C3A)),
-            light: .init(primary: Color(hex: 0x148187), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xCCE2E6), onPrimaryContainer: Color(hex: 0x0D5054), inversePrimary: Color(hex: 0x97CED1), tint: Color(hex: 0xE2EBEF))
-        ),
-        .init(
-            id: "sky",
-            dark: .init(primary: Color(hex: 0x89DCEB), onPrimary: Color(hex: 0x273640), primaryContainer: Color(hex: 0x2F3C4C), onPrimaryContainer: Color(hex: 0xD2F2F7), inversePrimary: Color(hex: 0x4B7981), tint: Color(hex: 0x252B3B)),
-            light: .init(primary: Color(hex: 0x047CAD), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xC9E5F2), onPrimaryContainer: Color(hex: 0x025B7E), inversePrimary: Color(hex: 0x8ED6F3), tint: Color(hex: 0xE1ECF4))
-        ),
-        .init(
-            id: "sapphire",
-            dark: .init(primary: Color(hex: 0x74C7EC), onPrimary: Color(hex: 0x233241), primaryContainer: Color(hex: 0x2C394C), onPrimaryContainer: Color(hex: 0xCAEAF8), inversePrimary: Color(hex: 0x406D82), tint: Color(hex: 0x242A3B)),
-            light: .init(primary: Color(hex: 0x1A7D8E), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xCEE4EB), onPrimaryContainer: Color(hex: 0x125764), inversePrimary: Color(hex: 0x9BD4DE), tint: Color(hex: 0xE3ECF1))
-        ),
-        .init(
-            id: "blue",
-            dark: .init(primary: Color(hex: 0x89B4FA), onPrimary: Color(hex: 0x272E43), primaryContainer: Color(hex: 0x2F364F), onPrimaryContainer: Color(hex: 0xD2E2FD), inversePrimary: Color(hex: 0x4B638A), tint: Color(hex: 0x25283C)),
-            light: .init(primary: Color(hex: 0x1E66F5), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xCEDBF5), onPrimaryContainer: Color(hex: 0x103887), inversePrimary: Color(hex: 0x9ABAFA), tint: Color(hex: 0xE2E9F5))
-        ),
-        .init(
-            id: "lavender",
-            dark: .init(primary: Color(hex: 0xB4BEFE), onPrimary: Color(hex: 0x2E3044), primaryContainer: Color(hex: 0x36384F), onPrimaryContainer: Color(hex: 0xE2E6FF), inversePrimary: Color(hex: 0x63698C), tint: Color(hex: 0x28293D)),
-            light: .init(primary: Color(hex: 0x5D6ECE), onPrimary: Color(hex: 0xFFFFFF), primaryContainer: Color(hex: 0xDBE0F6), onPrimaryContainer: Color(hex: 0x3F4A8B), inversePrimary: Color(hex: 0xC0C9FE), tint: Color(hex: 0xE8EBF5))
-        ),
+        .init(id: "rosewater", dark: .init([0xF5E0DC, 0x3A363E, 0x403D4A, 0xFBF3F2, 0x877B79, 0x2D2C3A]), light: .init([0x9F6456, 0xFFFFFF, 0xECE1E1, 0x794C42, 0xEFCAC2, 0xEEEBED])),
+        .init(id: "flamingo", dark: .init([0xF2CDCD, 0x3A333B, 0x403A47, 0xFAECEC, 0x857171, 0x2D2A39]), light: .init([0xAD5E5E, 0xFFFFFF, 0xECDEE1, 0x7A4242, 0xF0C2C2, 0xEEEAED])),
+        .init(id: "pink", dark: .init([0xF5C2E7, 0x3A3140, 0x40384C, 0xFBE8F6, 0x876B7F, 0x2D293B]), light: .init([0xA95493, 0xFFFFFF, 0xEEDDEE, 0x814170, 0xF6C1E8, 0xEFEAF2])),
+        .init(id: "mauve", dark: .init([0xCBA6F7, 0x2D1B47, 0x3D3552, 0xECDCFF, 0x7028D9, 0x2A2633]), light: .init([0x8839EF, 0xFFFFFF, 0xDFD4F4, 0x4B1F83, 0xC9A6F8, 0xE9E6F5])),
+        .init(id: "red", dark: .init([0xF38BA8, 0x3A2734, 0x402F42, 0xFAD3DE, 0x864C5C, 0x2D2637]), light: .init([0xD20F39, 0xFFFFFF, 0xEACDD7, 0x74081F, 0xEB93A6, 0xEDE3EA])),
+        .init(id: "maroon", dark: .init([0xEBA0AC, 0x382B35, 0x3F3342, 0xF7DBDF, 0x81585F, 0x2C2737]), light: .init([0xD43F4D, 0xFFFFFF, 0xEED5DB, 0x7F262E, 0xF4ABB2, 0xEEE7EB])),
+        .init(id: "peach", dark: .init([0xFAB387, 0x3B2E2E, 0x41363C, 0xFDE2D1, 0x8A624A, 0x2D2834]), light: .init([0xC74E0B, 0xFFFFFF, 0xF1DAD0, 0x8C3706, 0xFFB991, 0xF0E9E7])),
+        .init(id: "yellow", dark: .init([0xF9E2AF, 0x3B3736, 0x413D43, 0xFDF4E1, 0x897C60, 0x2D2C37]), light: .init([0xA06715, 0xFFFFFF, 0xECE1D2, 0x7B4E10, 0xF1CC99, 0xEEEBE8])),
+        .init(id: "green", dark: .init([0xA6E3A1, 0x2C3733, 0x343E40, 0xDDF4DB, 0x5B7D59, 0x282C36]), light: .init([0x358323, 0xFFFFFF, 0xD3E4D5, 0x235818, 0xA9D4A0, 0xE4ECE9])),
+        .init(id: "teal", dark: .init([0x94E2D5, 0x29373C, 0x313D49, 0xD6F4EF, 0x517C75, 0x262C3A]), light: .init([0x148187, 0xFFFFFF, 0xCCE2E6, 0x0D5054, 0x97CED1, 0xE2EBEF])),
+        .init(id: "sky", dark: .init([0x89DCEB, 0x273640, 0x2F3C4C, 0xD2F2F7, 0x4B7981, 0x252B3B]), light: .init([0x047CAD, 0xFFFFFF, 0xC9E5F2, 0x025B7E, 0x8ED6F3, 0xE1ECF4])),
+        .init(id: "sapphire", dark: .init([0x74C7EC, 0x233241, 0x2C394C, 0xCAEAF8, 0x406D82, 0x242A3B]), light: .init([0x1A7D8E, 0xFFFFFF, 0xCEE4EB, 0x125764, 0x9BD4DE, 0xE3ECF1])),
+        .init(id: "blue", dark: .init([0x89B4FA, 0x272E43, 0x2F364F, 0xD2E2FD, 0x4B638A, 0x25283C]), light: .init([0x1E66F5, 0xFFFFFF, 0xCEDBF5, 0x103887, 0x9ABAFA, 0xE2E9F5])),
+        .init(id: "lavender", dark: .init([0xB4BEFE, 0x2E3044, 0x36384F, 0xE2E6FF, 0x63698C, 0x28293D]), light: .init([0x5D6ECE, 0xFFFFFF, 0xDBE0F6, 0x3F4A8B, 0xC0C9FE, 0xE8EBF5])),
     ]
 
-    static func named(_ id: String?) -> CatppuccinAccent {
-        all.first { $0.id == id } ?? all[3]
-    }
+    static func named(_ id: String?) -> CatppuccinAccent { all.first { $0.id == id } ?? all[3] }
 }
 
 struct SeimeiTheme: Identifiable {
@@ -437,13 +360,7 @@ struct SeimeiTheme: Identifiable {
 func segmentShape(index: Int, count: Int, outer: CGFloat = 20, inner: CGFloat = 4) -> UnevenRoundedRectangle {
     let top: CGFloat = index == 0 ? outer : inner
     let bottom: CGFloat = index == count - 1 ? outer : inner
-    return UnevenRoundedRectangle(
-        topLeadingRadius: top,
-        bottomLeadingRadius: bottom,
-        bottomTrailingRadius: bottom,
-        topTrailingRadius: top,
-        style: .continuous
-    )
+    return UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: bottom, bottomTrailingRadius: bottom, topTrailingRadius: top, style: .continuous)
 }
 
 /// Interwoven five-point seiman star emblem matching Android's `ic_seimei_monochrome`.
@@ -453,34 +370,22 @@ struct SeimanGlyph: View {
 
     var body: some View {
         Canvas { ctx, sz in
-            let cx = sz.width / 2
-            let cy = sz.height / 2
-            let r = min(sz.width, sz.height) * 0.44
-            var pts: [CGPoint] = []
-            for k in 0..<5 {
-                let angle = -Double.pi / 2 + Double(k) * 2 * Double.pi / 5
-                pts.append(CGPoint(x: cx + CGFloat(cos(angle)) * r, y: cy + CGFloat(sin(angle)) * r))
+            let cx = sz.width / 2, cy = sz.height / 2, r = min(sz.width, sz.height) * 0.44
+            let pts = (0..<5).map { k -> CGPoint in
+                let a = -Double.pi / 2 + Double(k) * 2 * Double.pi / 5
+                return CGPoint(x: cx + CGFloat(cos(a)) * r, y: cy + CGFloat(sin(a)) * r)
             }
             var path = Path()
             let order = [0, 2, 4, 1, 3, 0]
             path.move(to: pts[order[0]])
-            for idx in order.dropFirst() {
-                path.addLine(to: pts[idx])
-            }
-            ctx.stroke(
-                path,
-                with: .color(color),
-                style: StrokeStyle(lineWidth: max(1.6, size * 0.115), lineCap: .round, lineJoin: .round)
-            )
+            for idx in order.dropFirst() { path.addLine(to: pts[idx]) }
+            ctx.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: max(1.6, size * 0.115), lineCap: .round, lineJoin: .round))
         }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
+        .frame(width: size, height: size).accessibilityHidden(true)
     }
 }
 
-private struct TokensKey: EnvironmentKey {
-    static let defaultValue = SeimeiTheme.catppuccin.dark
-}
+private struct TokensKey: EnvironmentKey { static let defaultValue = SeimeiTheme.catppuccin.dark }
 
 extension EnvironmentValues {
     var tokens: Tokens {
@@ -491,11 +396,6 @@ extension EnvironmentValues {
 
 extension Color {
     init(hex: UInt32, alpha: Double = 1.0) {
-        self.init(
-            red: Double((hex >> 16) & 0xFF) / 255.0,
-            green: Double((hex >> 8) & 0xFF) / 255.0,
-            blue: Double(hex & 0xFF) / 255.0,
-            opacity: alpha
-        )
+        self.init(red: Double((hex >> 16) & 0xFF) / 255.0, green: Double((hex >> 8) & 0xFF) / 255.0, blue: Double(hex & 0xFF) / 255.0, opacity: alpha)
     }
 }

@@ -35,7 +35,7 @@ final class SwarmTests: XCTestCase {
         XCTAssertEqual(s?.board[0].mentions, ["coordinator"])
         XCTAssertEqual(s?.hopCount, 3)
         XCTAssertEqual(s?.maxHops, 24)
-        XCTAssertEqual(s?.timeoutMins, 30)
+        XCTAssertEqual(s?.updatedAt, 1_700_000_100.0)
         XCTAssertEqual(s?.costUsd, 0.42)
         XCTAssertEqual(s?.tokens, 12345)
         XCTAssertEqual(s?.busyCount, 2)
@@ -52,9 +52,6 @@ final class SwarmTests: XCTestCase {
         ]
         let s = SwarmInfo(json: row)
         XCTAssertNotNil(s)
-        XCTAssertNil(s?.timeoutMins)
-        XCTAssertNil(s?.settledAt)
-        XCTAssertNil(s?.cappedAt)
         XCTAssertEqual(s?.costUsd, 0.0)
         XCTAssertEqual(s?.statusText, "Settled")
         XCTAssertEqual(s?.busyCount, 0)

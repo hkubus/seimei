@@ -530,8 +530,8 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
             now: now
         )
 
-        let tasksByWorker = indexTasksByWorker(input.tasks)
-        let tasksBySession = indexTasksBySession(input.tasks)
+        let tasksByWorker = indexTasks(input.tasks) { $0.worker.flatMap { $0.isEmpty ? nil : $0 } }
+        let tasksBySession = indexTasks(input.tasks) { $0.sessionPid.flatMap { $0 > 0 ? $0 : nil } }
 
         let dispatcherDetail = resolveDispatcherDetail(input)
         let allItems = buildTaskItems(
@@ -554,6 +554,25 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
             dispatcherBusy: input.dispatcherBusy,
             turnSteps: input.turnSteps
         )
+
+        func snap(
+            title: String,
+            detail: String,
+            running: Int = runningCount,
+            waiting: Bool = false,
+            approvals: Int = 0,
+            phase: LiveActivityPhase,
+            route: LiveActivityRoute
+        ) -> LiveActivitySnapshot {
+            LiveActivitySnapshot(
+                title: title, detail: detail, runningCount: running,
+                needsApproval: waiting, approvalCount: approvals,
+                startedAt: startedAt, phase: phase, route: route,
+                items: visibleItems, extraCount: extraCount,
+                completedSteps: completedSteps, totalSteps: totalSteps,
+                completedTasks: completedTasks, totalTasks: totalTasks
+            )
+        }
 
         // Priority 1: waiting approvals, questions, secrets, or asking agents.
         if needsApproval {
@@ -582,22 +601,7 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                         detail = "Tap to respond"
                     }
                 }
-                return LiveActivitySnapshot(
-                    title: title,
-                    detail: detail,
-                    runningCount: runningCount,
-                    needsApproval: true,
-                    approvalCount: totalApprovals,
-                    startedAt: startedAt,
-                    phase: .waiting,
-                    route: .chat,
-                    items: visibleItems,
-                    extraCount: extraCount,
-                    completedSteps: completedSteps,
-                    totalSteps: totalSteps,
-                    completedTasks: completedTasks,
-                    totalTasks: totalTasks
-                )
+                return snap(title: title, detail: detail, waiting: true, approvals: totalApprovals, phase: .waiting, route: .chat)
             }
 
             // Asking worker(s) or session(s) on the Agents screen.
@@ -605,166 +609,51 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
             let detail: String
             if agentAskingCount > 1 {
                 title = "\(agentAskingCount) agents need input"
-                let names = askingWorkers.map(\.name) + askingSessions.map(\.name)
-                detail = summarizeNames(names)
+                detail = summarizeNames(askingWorkers.map(\.name) + askingSessions.map(\.name))
             } else if let worker = askingWorkers.first {
                 title = cleanLiveLine("\(worker.name) asks you", limit: 64)
-                let body = !worker.question.isEmpty ? worker.question : (!worker.doing.isEmpty ? worker.doing : "Waiting for reply")
-                detail = cleanLiveLine(body, limit: 80)
+                detail = cleanLiveLine(firstNonEmpty([worker.question, worker.doing, "Waiting for reply"]), limit: 80)
             } else if let session = askingSessions.first {
                 title = cleanLiveLine("\(session.name) needs input", limit: 64)
-                let body = askingSessionDetail(session, fallback: "Tap to respond")
-                detail = cleanLiveLine(body, limit: 80)
+                detail = cleanLiveLine(askingSessionDetail(session, fallback: "Tap to respond"), limit: 80)
             } else {
                 title = "Input needed"
                 detail = "Tap to respond"
             }
-            return LiveActivitySnapshot(
-                title: title,
-                detail: detail,
-                runningCount: runningCount,
-                needsApproval: true,
-                approvalCount: totalApprovals,
-                startedAt: startedAt,
-                phase: .waiting,
-                route: .agents,
-                items: visibleItems,
-                extraCount: extraCount,
-                completedSteps: completedSteps,
-                totalSteps: totalSteps,
-                completedTasks: completedTasks,
-                totalTasks: totalTasks
-            )
+            return snap(title: title, detail: detail, waiting: true, approvals: totalApprovals, phase: .waiting, route: .agents)
         }
 
         // Priority 2: active main turn, workers, sessions, or side threads.
         if runningCount > 0 {
             if dispatcherActive {
                 if agentRunningCount == 0 && runningThreads.isEmpty {
-                    return LiveActivitySnapshot(
-                        title: input.brand,
-                        detail: dispatcherDetail,
-                        runningCount: runningCount,
-                        needsApproval: false,
-                        approvalCount: 0,
-                        startedAt: startedAt,
-                        phase: .running,
-                        route: .chat,
-                        items: visibleItems,
-                        extraCount: extraCount,
-                        completedSteps: completedSteps,
-                        totalSteps: totalSteps,
-                        completedTasks: completedTasks,
-                        totalTasks: totalTasks
-                    )
+                    return snap(title: input.brand, detail: dispatcherDetail, phase: .running, route: .chat)
                 }
-                let title = "\(runningCount) tasks running"
-                let detail: String
-                if !cleanLiveLine(input.chatToolDetail, limit: 80).isEmpty {
-                    detail = cleanLiveLine(input.chatToolDetail, limit: 80)
-                } else if !cleanLiveLine(input.turnDoing, limit: 80).isEmpty {
-                    detail = cleanLiveLine(input.turnDoing, limit: 80)
-                } else {
-                    let names = runningWorkers.map(\.name) + runningSessions.map(\.name) + runningThreads.map(\.name)
-                    detail = summarizeNames(names)
-                }
-                return LiveActivitySnapshot(
-                    title: title,
-                    detail: detail,
-                    runningCount: runningCount,
-                    needsApproval: false,
-                    approvalCount: 0,
-                    startedAt: startedAt,
-                    phase: .running,
-                    route: .chat,
-                    items: visibleItems,
-                    extraCount: extraCount,
-                    completedSteps: completedSteps,
-                    totalSteps: totalSteps,
-                    completedTasks: completedTasks,
-                    totalTasks: totalTasks
-                )
+                let names = runningWorkers.map(\.name) + runningSessions.map(\.name) + runningThreads.map(\.name)
+                let detail = cleanLiveLine(firstNonEmpty([input.chatToolDetail, input.turnDoing, summarizeNames(names)]), limit: 80)
+                return snap(title: "\(runningCount) tasks running", detail: detail, phase: .running, route: .chat)
             }
 
             if agentRunningCount == 1 && runningThreads.isEmpty {
                 if let worker = runningWorkers.first {
-                    let linked = tasksByWorker[worker.id]
-                    return LiveActivitySnapshot(
-                        title: cleanLiveLine(worker.name, limit: 64),
-                        detail: cleanLiveLine(runningWorkerDetail(worker, linkedTask: linked), limit: 80),
-                        runningCount: 1,
-                        needsApproval: false,
-                        approvalCount: 0,
-                        startedAt: startedAt,
-                        phase: .running,
-                        route: .agents,
-                        items: visibleItems,
-                        extraCount: extraCount,
-                        completedSteps: completedSteps,
-                        totalSteps: totalSteps,
-                        completedTasks: completedTasks,
-                        totalTasks: totalTasks
-                    )
+                    let detail = cleanLiveLine(runningWorkerDetail(worker, linkedTask: tasksByWorker[worker.id]), limit: 80)
+                    return snap(title: cleanLiveLine(worker.name, limit: 64), detail: detail, running: 1, phase: .running, route: .agents)
                 }
                 if let session = runningSessions.first {
-                    let linked = tasksBySession[session.pid]
-                    return LiveActivitySnapshot(
-                        title: cleanLiveLine(session.name, limit: 64),
-                        detail: cleanLiveLine(runningSessionDetail(session, linkedTask: linked), limit: 80),
-                        runningCount: 1,
-                        needsApproval: false,
-                        approvalCount: 0,
-                        startedAt: startedAt,
-                        phase: .running,
-                        route: .agents,
-                        items: visibleItems,
-                        extraCount: extraCount,
-                        completedSteps: completedSteps,
-                        totalSteps: totalSteps,
-                        completedTasks: completedTasks,
-                        totalTasks: totalTasks
-                    )
+                    let detail = cleanLiveLine(runningSessionDetail(session, linkedTask: tasksBySession[session.pid]), limit: 80)
+                    return snap(title: cleanLiveLine(session.name, limit: 64), detail: detail, running: 1, phase: .running, route: .agents)
                 }
             }
 
             if agentRunningCount == 0 && runningThreads.count == 1, let thread = runningThreads.first {
-                return LiveActivitySnapshot(
-                    title: cleanLiveLine(thread.name, limit: 64),
-                    detail: cleanLiveLine(runningThreadDetail(thread), limit: 80),
-                    runningCount: 1,
-                    needsApproval: false,
-                    approvalCount: 0,
-                    startedAt: startedAt,
-                    phase: .running,
-                    route: .chat,
-                    items: visibleItems,
-                    extraCount: extraCount,
-                    completedSteps: completedSteps,
-                    totalSteps: totalSteps,
-                    completedTasks: completedTasks,
-                    totalTasks: totalTasks
-                )
+                let detail = cleanLiveLine(runningThreadDetail(thread), limit: 80)
+                return snap(title: cleanLiveLine(thread.name, limit: 64), detail: detail, running: 1, phase: .running, route: .chat)
             }
 
             let allNames = runningWorkers.map(\.name) + runningSessions.map(\.name) + runningThreads.map(\.name)
             let route: LiveActivityRoute = agentRunningCount > 0 ? .agents : .chat
             let title = agentRunningCount > 0 ? "\(runningCount) agents running" : "\(runningCount) threads running"
-            return LiveActivitySnapshot(
-                title: title,
-                detail: summarizeNames(allNames),
-                runningCount: runningCount,
-                needsApproval: false,
-                approvalCount: 0,
-                startedAt: startedAt,
-                phase: .running,
-                route: route,
-                items: visibleItems,
-                extraCount: extraCount,
-                completedSteps: completedSteps,
-                totalSteps: totalSteps,
-                completedTasks: completedTasks,
-                totalTasks: totalTasks
-            )
+            return snap(title: title, detail: summarizeNames(allNames), phase: .running, route: route)
         }
 
         // Priority 3: optimistic placeholder while an outgoing message is in flight so foreground ActivityKit starts before backgrounding.
@@ -824,6 +713,18 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         let hadMainChat = previous.items.contains { $0.id == "chat:main" }
         let cleanChatError = hadMainChat ? cleanLiveLine(input.chatError, limit: 80) : ""
 
+        func terminal(
+            title: String, detail: String, phase: LiveActivityPhase, route: LiveActivityRoute,
+            completedSteps: Int, completedTasks: Int, totalTasks: Int
+        ) -> LiveActivitySnapshot {
+            LiveActivitySnapshot(
+                title: title, detail: detail, runningCount: 0, needsApproval: false, approvalCount: 0,
+                startedAt: previous.startedAt, phase: phase, route: route, items: [], extraCount: 0,
+                completedSteps: completedSteps, totalSteps: previous.totalSteps,
+                completedTasks: completedTasks, totalTasks: totalTasks, finishedAt: now
+            )
+        }
+
         if !failedWorkers.isEmpty || !cleanChatError.isEmpty {
             let title: String
             let detail: String
@@ -837,36 +738,18 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                 title = previous.title
                 detail = cleanChatError
             }
-            let totalTasks = max(previous.totalTasks, previous.completedTasks)
-            return LiveActivitySnapshot(
-                title: title,
-                detail: detail,
-                runningCount: 0,
-                needsApproval: false,
-                approvalCount: 0,
-                startedAt: previous.startedAt,
-                phase: .failed,
+            return terminal(
+                title: title, detail: detail, phase: .failed,
                 route: !failedWorkers.isEmpty ? .agents : previous.route,
-                items: [],
-                extraCount: 0,
                 completedSteps: previous.completedSteps,
-                totalSteps: previous.totalSteps,
                 completedTasks: previous.completedTasks,
-                totalTasks: totalTasks,
-                finishedAt: now
+                totalTasks: max(previous.totalTasks, previous.completedTasks)
             )
         }
 
         let finalTotalTasks = max(previous.totalTasks, previous.runningCount)
-        let finalCompletedTasks = finalTotalTasks
         let finalTotalSteps = previous.totalSteps
-        let finalCompletedSteps: Int
-        if finalTotalSteps > 0 {
-            finalCompletedSteps = finalTotalSteps
-        } else {
-            finalCompletedSteps = max(previous.completedSteps, input.turnSteps)
-        }
-
+        let finalCompletedSteps = finalTotalSteps > 0 ? finalTotalSteps : max(previous.completedSteps, input.turnSteps)
         let doneTitle = finalTotalTasks > 1 ? "All done" : previous.title
         let doneDetail: String
         if finalTotalTasks > 1 {
@@ -878,23 +761,9 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         } else {
             doneDetail = "Done"
         }
-
-        return LiveActivitySnapshot(
-            title: doneTitle,
-            detail: doneDetail,
-            runningCount: 0,
-            needsApproval: false,
-            approvalCount: 0,
-            startedAt: previous.startedAt,
-            phase: .done,
-            route: previous.route,
-            items: [],
-            extraCount: 0,
-            completedSteps: finalCompletedSteps,
-            totalSteps: finalTotalSteps,
-            completedTasks: finalCompletedTasks,
-            totalTasks: finalTotalTasks,
-            finishedAt: now
+        return terminal(
+            title: doneTitle, detail: doneDetail, phase: .done, route: previous.route,
+            completedSteps: finalCompletedSteps, completedTasks: finalTotalTasks, totalTasks: finalTotalTasks
         )
     }
 
@@ -932,31 +801,15 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         return (0, 0)
     }
 
-    private static func indexTasksByWorker(_ tasks: [TaskItem]) -> [String: TaskItem] {
-        var map: [String: TaskItem] = [:]
+    private static func indexTasks<Key: Hashable>(
+        _ tasks: [TaskItem],
+        key: (TaskItem) -> Key?
+    ) -> [Key: TaskItem] {
+        var map: [Key: TaskItem] = [:]
         for task in tasks where !task.isDone {
-            guard let wid = task.worker, !wid.isEmpty else { continue }
-            if let existing = map[wid] {
-                if existing.steps.isEmpty && !task.steps.isEmpty {
-                    map[wid] = task
-                }
-            } else {
-                map[wid] = task
-            }
-        }
-        return map
-    }
-
-    private static func indexTasksBySession(_ tasks: [TaskItem]) -> [Int64: TaskItem] {
-        var map: [Int64: TaskItem] = [:]
-        for task in tasks where !task.isDone {
-            guard let pid = task.sessionPid, pid > 0 else { continue }
-            if let existing = map[pid] {
-                if existing.steps.isEmpty && !task.steps.isEmpty {
-                    map[pid] = task
-                }
-            } else {
-                map[pid] = task
+            guard let k = key(task) else { continue }
+            if map[k] == nil || (map[k]!.steps.isEmpty && !task.steps.isEmpty) {
+                map[k] = task
             }
         }
         return map
@@ -986,104 +839,66 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         tasksBySession: [Int64: TaskItem]
     ) -> [LiveActivityTaskItem] {
         var out: [LiveActivityTaskItem] = []
+        func item(
+            _ id: String, name: String, detail: String, phase: LiveActivityPhase,
+            linked: TaskItem? = nil, done: Int? = nil, total: Int? = nil
+        ) {
+            out.append(LiveActivityTaskItem(
+                id: id,
+                name: cleanLiveLine(name, limit: 36),
+                detail: cleanLiveLine(detail, limit: 48),
+                phase: phase,
+                completedSteps: done ?? linked?.stepsDone ?? 0,
+                totalSteps: total ?? linked?.steps.count ?? 0
+            ))
+        }
 
         for (idx, card) in input.pendingApprovals.enumerated() {
             let itemId = card.aid.isEmpty ? "approval:\(idx)" : "approval:\(cleanLiveLine(card.aid, limit: 16))"
-            let name = cleanLiveLine(card.title.isEmpty ? "Approval needed" : card.title, limit: 36)
-            let detail = cleanLiveLine(card.detail.isEmpty ? "Waiting for OK" : card.detail, limit: 48)
-            out.append(LiveActivityTaskItem(id: itemId, name: name, detail: detail, phase: .waiting))
+            item(itemId, name: card.title.isEmpty ? "Approval needed" : card.title,
+                 detail: card.detail.isEmpty ? "Waiting for OK" : card.detail, phase: .waiting)
         }
         if chatApprovalCount > input.pendingApprovals.count {
-            let missing = chatApprovalCount - input.pendingApprovals.count
-            for idx in 0..<missing {
-                out.append(LiveActivityTaskItem(
-                    id: "approval:extra:\(idx)",
-                    name: "Approval needed",
-                    detail: "Waiting for OK",
-                    phase: .waiting
-                ))
+            for idx in 0..<(chatApprovalCount - input.pendingApprovals.count) {
+                item("approval:extra:\(idx)", name: "Approval needed", detail: "Waiting for OK", phase: .waiting)
             }
         }
 
         for worker in askingWorkers {
             let linked = tasksByWorker[worker.id]
             let detail = firstNonEmpty([worker.question, worker.doing, linked?.currentStep ?? "", "Waiting for reply"])
-            out.append(LiveActivityTaskItem(
-                id: "worker:\(cleanLiveLine(worker.id, limit: 16))",
-                name: cleanLiveLine(worker.name, limit: 36),
-                detail: cleanLiveLine(detail, limit: 48),
-                phase: .waiting,
-                completedSteps: linked?.stepsDone ?? 0,
-                totalSteps: linked?.steps.count ?? 0
-            ))
+            item("worker:\(cleanLiveLine(worker.id, limit: 16))", name: worker.name, detail: detail, phase: .waiting, linked: linked)
         }
 
         for session in askingSessions {
-            let linked = tasksBySession[session.pid]
             let detail = askingSessionDetail(session, fallback: "Waiting for OK")
-            out.append(LiveActivityTaskItem(
-                id: "session:\(session.pid)",
-                name: cleanLiveLine(session.name, limit: 36),
-                detail: cleanLiveLine(detail, limit: 48),
-                phase: .waiting,
-                completedSteps: linked?.stepsDone ?? 0,
-                totalSteps: linked?.steps.count ?? 0
-            ))
+            item("session:\(session.pid)", name: session.name, detail: detail, phase: .waiting, linked: tasksBySession[session.pid])
         }
 
         if input.dispatcherBusy {
-            out.append(LiveActivityTaskItem(
-                id: "chat:main",
-                name: cleanLiveLine(input.brand, limit: 36),
-                detail: cleanLiveLine(dispatcherDetail, limit: 48),
-                phase: .running,
-                completedSteps: input.turnSteps,
-                totalSteps: 0
-            ))
+            item("chat:main", name: input.brand, detail: dispatcherDetail, phase: .running, done: input.turnSteps, total: 0)
         }
 
         if input.quickBusy > 0 {
-            let quickName = input.dispatcherBusy ? "Quick reply" : cleanLiveLine(input.brand, limit: 36)
             let quickDetail = input.quickBusy > 1 ? "\(input.quickBusy) quick replies" : "Quick reply\u{2026}"
-            out.append(LiveActivityTaskItem(
-                id: "chat:quick",
-                name: quickName,
-                detail: quickDetail,
-                phase: .running
-            ))
+            item("chat:quick", name: input.dispatcherBusy ? "Quick reply" : input.brand, detail: quickDetail, phase: .running)
         }
 
         for worker in runningWorkers {
             let linked = tasksByWorker[worker.id]
-            out.append(LiveActivityTaskItem(
-                id: "worker:\(cleanLiveLine(worker.id, limit: 16))",
-                name: cleanLiveLine(worker.name, limit: 36),
-                detail: cleanLiveLine(runningWorkerDetail(worker, linkedTask: linked), limit: 48),
-                phase: .running,
-                completedSteps: linked?.stepsDone ?? 0,
-                totalSteps: linked?.steps.count ?? 0
-            ))
+            item("worker:\(cleanLiveLine(worker.id, limit: 16))", name: worker.name,
+                 detail: runningWorkerDetail(worker, linkedTask: linked), phase: .running, linked: linked)
         }
 
         for session in runningSessions {
             let linked = tasksBySession[session.pid]
-            out.append(LiveActivityTaskItem(
-                id: "session:\(session.pid)",
-                name: cleanLiveLine(session.name, limit: 36),
-                detail: cleanLiveLine(runningSessionDetail(session, linkedTask: linked), limit: 48),
-                phase: .running,
-                completedSteps: linked?.stepsDone ?? 0,
-                totalSteps: linked?.steps.count ?? 0
-            ))
+            item("session:\(session.pid)", name: session.name,
+                 detail: runningSessionDetail(session, linkedTask: linked), phase: .running, linked: linked)
         }
 
         for thread in runningThreads {
-            out.append(LiveActivityTaskItem(
-                id: "thread:\(cleanLiveLine(thread.id, limit: 16))",
-                name: cleanLiveLine(thread.name, limit: 36),
-                detail: cleanLiveLine(runningThreadDetail(thread), limit: 48),
-                phase: .running
-            ))
+            item("thread:\(cleanLiveLine(thread.id, limit: 16))", name: thread.name,
+                 detail: runningThreadDetail(thread), phase: .running)
         }
 
         return out
@@ -1108,20 +923,17 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
     }
 
     private static func runningSessionDetail(_ session: SessionInfo, linkedTask: TaskItem? = nil) -> String {
-        if !session.doing.isEmpty { return session.doing }
-        if let step = linkedTask?.currentStep, !step.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return step
-        }
         let project = (!session.project.isEmpty && session.project != session.name) ? session.project : ""
         let model = shortModelName(session.model)
-        if !project.isEmpty && !model.isEmpty {
-            return "\(project) \u{00B7} \(model)"
-        }
-        if !project.isEmpty { return project }
-        if !model.isEmpty { return model }
-        if !session.line.isEmpty { return session.line }
-        if session.via == "t3code" || session.kind == "t3code" { return "T3 Code" }
-        return "Running\u{2026}"
+        let projectModel = [project, model].filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
+        return firstNonEmpty([
+            session.doing,
+            linkedTask?.currentStep ?? "",
+            projectModel,
+            session.line,
+            (session.via == "t3code" || session.kind == "t3code") ? "T3 Code" : "",
+            "Running\u{2026}",
+        ])
     }
 
     private static func runningThreadDetail(_ thread: ThreadInfo) -> String {

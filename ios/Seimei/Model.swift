@@ -1966,10 +1966,6 @@ final class Model {
         }
     }
 
-    func openThread(_ id: String) {
-        selectThread(id)
-    }
-
     func openWorker(_ id: String) {
         let route = DetailRoute.worker(id)
         if navPath.last != route { navPath.append(route) }

@@ -40,15 +40,6 @@ extension View {
     }
 
     @ViewBuilder
-    func glassButton(prominent: Bool = false) -> some View {
-        if #available(iOS 26, *) {
-            if prominent { buttonStyle(.glassProminent) } else { buttonStyle(.glass) }
-        } else {
-            if prominent { buttonStyle(.borderedProminent) } else { buttonStyle(.bordered) }
-        }
-    }
-
-    @ViewBuilder
     func glassGroup(spacing: CGFloat? = nil) -> some View {
         if #available(iOS 26, *) {
             GlassEffectContainer(spacing: spacing) { self }

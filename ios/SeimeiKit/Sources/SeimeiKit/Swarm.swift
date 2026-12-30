@@ -8,8 +8,6 @@ public struct SwarmMember: Equatable, Hashable, Sendable {
     public let workerId: String
     public let name: String
     public let role: String
-    public let workspace: String
-    public let branch: String
     /// The member's live state, rolled up from its worker row; "gone" when the worker is no more.
     public let state: String
     public let summary: String
@@ -20,8 +18,6 @@ public struct SwarmMember: Equatable, Hashable, Sendable {
         self.workerId = wid
         self.name = jsonStr(json, "name")
         self.role = jsonStr(json, "role")
-        self.workspace = jsonStr(json, "workspace")
-        self.branch = jsonStr(json, "branch")
         self.state = jsonStr(json, "state")
         self.summary = jsonStr(json, "summary")
     }
@@ -62,18 +58,13 @@ public struct SwarmInfo: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let title: String
     public let goal: String
-    public let cwd: String
     /// running | paused | done | stopped
     public let status: String
     public let members: [SwarmMember]
     public let board: [SwarmPost]
     public let hopCount: Int
     public let maxHops: Int
-    public let timeoutMins: Int?
-    public let createdAt: Double
     public let updatedAt: Double
-    public let settledAt: Double?
-    public let cappedAt: Double?
     public let costUsd: Double
     public let tokens: Int64
     public let ownerThread: String
@@ -85,20 +76,12 @@ public struct SwarmInfo: Identifiable, Equatable, Hashable, Sendable {
         self.id = id
         self.title = jsonStr(json, "title")
         self.goal = jsonStr(json, "goal")
-        self.cwd = jsonStr(json, "cwd")
         self.status = jsonStr(json, "status")
         self.members = ((json["members"] as? [[String: Any]]) ?? []).compactMap(SwarmMember.init)
         self.board = ((json["board"] as? [[String: Any]]) ?? []).map(SwarmPost.init)
         self.hopCount = Int(jsonInt64(json, "hop_count"))
         self.maxHops = Int(jsonInt64(json, "max_hops"))
-        let tm = jsonInt64(json, "timeout_mins")
-        self.timeoutMins = tm > 0 ? Int(tm) : nil
-        self.createdAt = jsonDouble(json, "created_at")
         self.updatedAt = jsonDouble(json, "updated_at")
-        let settled = jsonDouble(json, "settled_at")
-        self.settledAt = settled > 0 ? settled : nil
-        let capped = jsonDouble(json, "capped_at")
-        self.cappedAt = capped > 0 ? capped : nil
         self.costUsd = jsonDouble(json, "cost_usd")
         self.tokens = jsonInt64(json, "tokens")
         self.ownerThread = jsonStr(json, "owner_thread")

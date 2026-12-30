@@ -470,7 +470,7 @@ private struct MeterChartBody: View {
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(t.text)
                         Spacer()
-                        Text("\(formatNum(m.value)) / \(formatNum(m.max))\(unitSuffix)")
+                        Text("\(chartNum(m.value)) / \(chartNum(m.max))\(unitSuffix)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(m.over ? t.error : t.text2)
                     }
@@ -678,8 +678,8 @@ private struct RangeChartBody: View {
                     HStack {
                         Text(r.label).font(.system(size: 13, weight: .medium)).foregroundStyle(t.text)
                         Spacer()
-                        let markStr = r.mark.map { " (\((markName ?? "mid")): \(u)\(formatNum($0)))" } ?? ""
-                        Text("\(u)\(formatNum(r.low))-\(u)\(formatNum(r.high))\(markStr)")
+                        let markStr = r.mark.map { " (\((markName ?? "mid")): \(u)\(chartNum($0)))" } ?? ""
+                        Text("\(u)\(chartNum(r.low))-\(u)\(chartNum(r.high))\(markStr)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(t.text2)
                     }
@@ -739,7 +739,7 @@ private struct MatrixChartBody: View {
                         ForEach(Array(data.columns.enumerated()), id: \.offset) { cIdx, _ in
                             let val = cIdx < vals.count ? vals[cIdx] : nil
                             let isBest = bestPerCol[cIdx] == rIdx
-                            Text(val.map(formatNum) ?? "-")
+                            Text(val.map(chartNum) ?? "-")
                                 .font(.system(size: 12, weight: isBest ? .semibold : .regular).monospacedDigit())
                                 .foregroundStyle(isBest ? t.onPrimaryContainer : t.text2)
                                 .padding(.horizontal, 6)
@@ -926,7 +926,7 @@ private struct TreemapChartBody: View {
                         }
                     }
                     .frame(height: 14)
-                    Text("\(formatNum(item.value))\(u)")
+                    Text("\(chartNum(item.value))\(u)")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(t.text2)
                         .frame(width: 62, alignment: .trailing)
@@ -934,8 +934,4 @@ private struct TreemapChartBody: View {
             }
         }
     }
-}
-
-private func formatNum(_ value: Double) -> String {
-    value == floor(value) ? "\(Int(value))" : String(format: "%.1f", value)
 }
