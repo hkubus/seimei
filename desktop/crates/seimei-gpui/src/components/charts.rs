@@ -653,6 +653,51 @@ struct ChartTooltip {
     bottom: Option<f32>,
 }
 
+fn h_anchor(x: f64, width: f64, pad: f64) -> (Option<f32>, Option<f32>) {
+    if x < width / 2.0 { (Some((x + pad) as f32), None) } else { (None, Some((width - x + pad).max(0.0) as f32)) }
+}
+
+fn series_tooltip_rows(
+    at: usize,
+    series_names: &[String],
+    series_vals: &[Vec<Option<f64>>],
+    unit: Option<&str>,
+    t: &SeimeiTheme,
+) -> Vec<TooltipRow> {
+    let single = series_vals.len() == 1;
+    series_vals
+        .iter()
+        .enumerate()
+        .map(|(si, vals)| TooltipRow {
+            value: match vals.get(at).copied().flatten() {
+                Some(n) => fmt_num(n, unit, false),
+                None => "\u{2013}".to_string(),
+            },
+            label: (!single).then(|| series_names[si].clone()),
+            color: Some(series_color(t, si)),
+            indented: false,
+        })
+        .collect()
+}
+
+fn push_stacked_total(
+    rows: &mut Vec<TooltipRow>,
+    at: usize,
+    stacked_totals: &Option<Vec<Option<f64>>>,
+    unit: Option<&str>,
+) {
+    if let Some(totals) = stacked_totals
+        && let Some(tot) = totals.get(at).copied().flatten()
+    {
+        rows.push(TooltipRow {
+            value: fmt_num(tot, unit, false),
+            label: Some("total".to_string()),
+            color: None,
+            indented: true,
+        });
+    }
+}
+
 impl ChartHitModel {
     fn datum_count(&self) -> usize {
         match self {
@@ -757,60 +802,15 @@ impl ChartHitModel {
         match self {
             ChartHitModel::Line { x_coords, labels, series_names, series_vals, unit, .. } => {
                 let lbl = labels.get(at)?;
-                let single = series_vals.len() == 1;
-                let mut rows = Vec::new();
-                for (si, vals) in series_vals.iter().enumerate() {
-                    let v = match vals.get(at).copied().flatten() {
-                        Some(n) => fmt_num(n, unit.as_deref(), false),
-                        None => "\u{2013}".to_string(),
-                    };
-                    rows.push(TooltipRow {
-                        value: v,
-                        label: (!single).then(|| series_names[si].clone()),
-                        color: Some(series_color(t, si)),
-                        indented: false,
-                    });
-                }
-                let cx = *x_coords.get(at).unwrap_or(&0.0);
-                let (left, right) = if cx < width / 2.0 {
-                    (Some((cx + 12.0) as f32), None)
-                } else {
-                    (None, Some((width - cx + 12.0).max(0.0) as f32))
-                };
+                let rows = series_tooltip_rows(at, series_names, series_vals, unit.as_deref(), t);
+                let (left, right) = h_anchor(*x_coords.get(at).unwrap_or(&0.0), width, 12.0);
                 Some(ChartTooltip { header: Some(lbl.clone()), rows, left, right, top: Some(0.0), bottom: None })
             }
             ChartHitModel::Bar { x_coords, labels, series_names, series_vals, stacked_totals, unit, .. } => {
                 let lbl = labels.get(at)?;
-                let single = series_vals.len() == 1;
-                let mut rows = Vec::new();
-                for (si, vals) in series_vals.iter().enumerate() {
-                    let v = match vals.get(at).copied().flatten() {
-                        Some(n) => fmt_num(n, unit.as_deref(), false),
-                        None => "\u{2013}".to_string(),
-                    };
-                    rows.push(TooltipRow {
-                        value: v,
-                        label: (!single).then(|| series_names[si].clone()),
-                        color: Some(series_color(t, si)),
-                        indented: false,
-                    });
-                }
-                if let Some(totals) = stacked_totals
-                    && let Some(tot) = totals.get(at).copied().flatten()
-                {
-                    rows.push(TooltipRow {
-                        value: fmt_num(tot, unit.as_deref(), false),
-                        label: Some("total".to_string()),
-                        color: None,
-                        indented: true,
-                    });
-                }
-                let cx = *x_coords.get(at).unwrap_or(&0.0);
-                let (left, right) = if cx < width / 2.0 {
-                    (Some((cx + 12.0) as f32), None)
-                } else {
-                    (None, Some((width - cx + 12.0).max(0.0) as f32))
-                };
+                let mut rows = series_tooltip_rows(at, series_names, series_vals, unit.as_deref(), t);
+                push_stacked_total(&mut rows, at, stacked_totals, unit.as_deref());
+                let (left, right) = h_anchor(*x_coords.get(at).unwrap_or(&0.0), width, 12.0);
                 Some(ChartTooltip { header: Some(lbl.clone()), rows, left, right, top: Some(0.0), bottom: None })
             }
             ChartHitModel::Hbar {
@@ -825,30 +825,8 @@ impl ChartHitModel {
                 unit,
             } => {
                 let lbl = labels.get(at)?;
-                let single = series_vals.len() == 1;
-                let mut rows = Vec::new();
-                for (si, vals) in series_vals.iter().enumerate() {
-                    let v = match vals.get(at).copied().flatten() {
-                        Some(n) => fmt_num(n, unit.as_deref(), false),
-                        None => "\u{2013}".to_string(),
-                    };
-                    rows.push(TooltipRow {
-                        value: v,
-                        label: (!single).then(|| series_names[si].clone()),
-                        color: Some(series_color(t, si)),
-                        indented: false,
-                    });
-                }
-                if let Some(totals) = stacked_totals
-                    && let Some(tot) = totals.get(at).copied().flatten()
-                {
-                    rows.push(TooltipRow {
-                        value: fmt_num(tot, unit.as_deref(), false),
-                        label: Some("total".to_string()),
-                        color: None,
-                        indented: true,
-                    });
-                }
+                let mut rows = series_tooltip_rows(at, series_names, series_vals, unit.as_deref(), t);
+                push_stacked_total(&mut rows, at, stacked_totals, unit.as_deref());
                 let rtop = *ref_top + at as f64 * *row_h + ROW_GAP / 2.0;
                 let (top, bottom) = if rtop + *row_h < height / 2.0 || *n < 4 {
                     (Some((rtop + *row_h) as f32), None)
@@ -888,11 +866,7 @@ impl ChartHitModel {
                         indented: *multi,
                     },
                 ];
-                let (left, right) = if p.x_px < width / 2.0 {
-                    (Some((p.x_px + 12.0) as f32), None)
-                } else {
-                    (None, Some((width - p.x_px + 12.0).max(0.0) as f32))
-                };
+                let (left, right) = h_anchor(p.x_px, width, 12.0);
                 let (top, bottom) = if p.y_px < *plot_top + SCATTER_H / 2.0 {
                     (Some((p.y_px + 8.0) as f32), None)
                 } else {
@@ -944,11 +918,7 @@ impl ChartHitModel {
                     indented: false,
                 }];
                 let anchor_x = if e.span { e.x0 } else { (e.x0 + e.x1) / 2.0 };
-                let (left, right) = if anchor_x < width / 2.0 {
-                    (Some((anchor_x + 12.0) as f32), None)
-                } else {
-                    (None, Some((width - anchor_x + 12.0).max(0.0) as f32))
-                };
+                let (left, right) = h_anchor(anchor_x, width, 12.0);
                 let (top, bottom) = if e.row_y < *plot_h / 2.0 {
                     (Some((e.row_y + TRACK / 2.0) as f32), None)
                 } else {
@@ -1520,9 +1490,9 @@ fn render_chart_card(
     card
 }
 
-fn zoom_pill(id: &'static str, label: impl Into<SharedString>, filled: bool, t: &SeimeiTheme) -> Stateful<Div> {
+fn zoom_pill(id: impl Into<ElementId>, label: impl Into<SharedString>, filled: bool, t: &SeimeiTheme) -> Stateful<Div> {
     let mut el = div()
-        .id(id)
+        .id(id.into())
         .min_w(px(if filled { 28.0 } else { 44.0 }))
         .h(px(28.0))
         .px(px(6.0))
@@ -1542,58 +1512,31 @@ fn zoom_pill(id: &'static str, label: impl Into<SharedString>, filled: bool, t: 
     el.child(label.into())
 }
 
-/// Fullscreen zoomable chart modal (`50%..300%`) with fixed title + Copy header and bidirectional scroll.
-pub fn render_chart_overlay(src: &str, zoom_pct: u32, t: &SeimeiTheme, cx: &mut Context<SeimeiApp>) -> Div {
-    let pct = zoom_pct.clamp(50, 300);
-    let width = 760.0 * (pct as f64 / 100.0);
-    let parsed_spec = parse_chart(src).ok();
-    let modal_title = parsed_spec
-        .as_ref()
-        .and_then(|s| s.title.clone())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Chart".to_string());
-
-    let src_minus = src.to_string();
-    let src_reset = src.to_string();
-    let src_plus = src.to_string();
-    let spec_copy = parsed_spec.clone();
-    let theme_copy = t.clone();
-    let flash_key = "modal-chart-cp".to_string();
-    let flash_key_click = flash_key.clone();
-
-    let zoom_lbl = zoom_pill("zoom-rst", format!("{pct}%"), false, t).on_click(cx.listener(move |app, _, _, cx| {
-        app.state.sheet = Some(ActiveSheet::ChartOverlay { src: src_reset.clone(), zoom_pct: 100 });
-        cx.notify();
-    }));
-    let zoom_out = zoom_pill("zoom-out", "-", true, t).on_click(cx.listener(move |app, _, _, cx| {
-        app.state.sheet =
-            Some(ActiveSheet::ChartOverlay { src: src_minus.clone(), zoom_pct: pct.saturating_sub(25).max(50) });
-        cx.notify();
-    }));
-    let zoom_in = zoom_pill("zoom-in", "+", true, t).on_click(cx.listener(move |app, _, _, cx| {
-        app.state.sheet = Some(ActiveSheet::ChartOverlay { src: src_plus.clone(), zoom_pct: (pct + 25).min(300) });
-        cx.notify();
-    }));
-
-    let copy_btn = card_tool_btn("modal-chart-cp-btn", Icon::Copy, "Copy chart", Some(&flash_key), t).on_click(
-        cx.listener(move |_app, _, _, cx| {
-            if let Some(ref sp) = spec_copy {
-                let svg = build_export_svg(sp, 760.0, &theme_copy);
-                let (label, ok) = copy_svg_as_png_2x_outcome(&svg, sp.title.as_deref());
-                trigger_tool_flash(flash_key_click.clone(), label, ok, cx);
-            } else {
-                trigger_tool_flash(flash_key_click.clone(), "Failed", false, cx);
-            }
-        }),
-    );
-
-    let close_btn =
-        card_tool_btn("zoom-close", Icon::Close, "Close", None, t).on_click(cx.listener(|app, _, _, cx| {
+fn overlay_header(
+    title: impl Into<SharedString>,
+    prefix: &str,
+    pct: u32,
+    on_zoom: impl Fn(&mut SeimeiApp, u32, &mut Context<SeimeiApp>) + Clone + 'static,
+    copy_btn: Stateful<Div>,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    let zoom_out = zoom_pill(SharedString::from(format!("{prefix}-out")), "-", true, t).on_click({
+        let f = on_zoom.clone();
+        cx.listener(move |app, _, _, cx| f(app, pct.saturating_sub(25).max(50), cx))
+    });
+    let zoom_lbl = zoom_pill(SharedString::from(format!("{prefix}-rst")), format!("{pct}%"), false, t).on_click({
+        let f = on_zoom.clone();
+        cx.listener(move |app, _, _, cx| f(app, 100, cx))
+    });
+    let zoom_in = zoom_pill(SharedString::from(format!("{prefix}-in")), "+", true, t)
+        .on_click(cx.listener(move |app, _, _, cx| on_zoom(app, (pct + 25).min(300), cx)));
+    let close_btn = card_tool_btn(SharedString::from(format!("{prefix}-close")), Icon::Close, "Close", None, t)
+        .on_click(cx.listener(|app, _, _, cx| {
             app.state.sheet = None;
             cx.notify();
         }));
-
-    let header = div()
+    div()
         .w_full()
         .pb(px(10.0))
         .border_b_1()
@@ -1610,7 +1553,7 @@ pub fn render_chart_overlay(src: &str, zoom_pct: u32, t: &SeimeiTheme, cx: &mut 
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.text)
                 .truncate()
-                .child(modal_title),
+                .child(title.into()),
         )
         .child(
             div()
@@ -1623,7 +1566,50 @@ pub fn render_chart_overlay(src: &str, zoom_pct: u32, t: &SeimeiTheme, cx: &mut 
                 .child(zoom_in)
                 .child(copy_btn)
                 .child(close_btn),
-        );
+        )
+}
+
+/// Fullscreen zoomable chart modal (`50%..300%`) with fixed title + Copy header and bidirectional scroll.
+pub fn render_chart_overlay(src: &str, zoom_pct: u32, t: &SeimeiTheme, cx: &mut Context<SeimeiApp>) -> Div {
+    let pct = zoom_pct.clamp(50, 300);
+    let width = 760.0 * (pct as f64 / 100.0);
+    let parsed_spec = parse_chart(src).ok();
+    let modal_title = parsed_spec
+        .as_ref()
+        .and_then(|s| s.title.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Chart".to_string());
+
+    let src_zoom = src.to_string();
+    let spec_copy = parsed_spec.clone();
+    let theme_copy = t.clone();
+    let flash_key = "modal-chart-cp".to_string();
+    let flash_key_click = flash_key.clone();
+
+    let copy_btn = card_tool_btn("modal-chart-cp-btn", Icon::Copy, "Copy chart", Some(&flash_key), t).on_click(
+        cx.listener(move |_app, _, _, cx| {
+            if let Some(ref sp) = spec_copy {
+                let svg = build_export_svg(sp, 760.0, &theme_copy);
+                let (label, ok) = copy_svg_as_png_2x_outcome(&svg, sp.title.as_deref());
+                trigger_tool_flash(flash_key_click.clone(), label, ok, cx);
+            } else {
+                trigger_tool_flash(flash_key_click.clone(), "Failed", false, cx);
+            }
+        }),
+    );
+
+    let header = overlay_header(
+        modal_title,
+        "zoom",
+        pct,
+        move |app, next, cx| {
+            app.state.sheet = Some(ActiveSheet::ChartOverlay { src: src_zoom.clone(), zoom_pct: next });
+            cx.notify();
+        },
+        copy_btn,
+        t,
+        cx,
+    );
 
     let chart_content = match parsed_spec.as_ref() {
         Some(sp) => render_chart_card(sp, src, "modal-chart", width, true, t, cx).into_any_element(),
@@ -1662,36 +1648,14 @@ pub fn render_table_overlay(
     let pad_y = 8.0 * scale;
 
     let rich = lookup_rich_table(headers, rows);
-    let h_m = headers.clone();
-    let r_m = rows.clone();
-    let h_r = headers.clone();
-    let r_r = rows.clone();
-    let h_p = headers.clone();
-    let r_p = rows.clone();
+    let h_z = headers.clone();
+    let r_z = rows.clone();
     let h_cp = headers.clone();
     let r_cp = rows.clone();
     let rich_cp = rich.clone();
     let theme_cp = t.clone();
     let flash_key = "modal-tbl-cp".to_string();
     let flash_key_click = flash_key.clone();
-
-    let zoom_out = zoom_pill("tbl-zm-out", "-", true, t).on_click(cx.listener(move |app, _, _, cx| {
-        app.state.sheet = Some(ActiveSheet::TableOverlay {
-            headers: h_m.clone(),
-            rows: r_m.clone(),
-            zoom_pct: pct.saturating_sub(25).max(50),
-        });
-        cx.notify();
-    }));
-    let zoom_lbl = zoom_pill("tbl-zm-rst", format!("{pct}%"), false, t).on_click(cx.listener(move |app, _, _, cx| {
-        app.state.sheet = Some(ActiveSheet::TableOverlay { headers: h_r.clone(), rows: r_r.clone(), zoom_pct: 100 });
-        cx.notify();
-    }));
-    let zoom_in = zoom_pill("tbl-zm-in", "+", true, t).on_click(cx.listener(move |app, _, _, cx| {
-        app.state.sheet =
-            Some(ActiveSheet::TableOverlay { headers: h_p.clone(), rows: r_p.clone(), zoom_pct: (pct + 25).min(300) });
-        cx.notify();
-    }));
 
     let copy_btn = card_tool_btn("tbl-cp-png", Icon::Copy, "Copy table", Some(&flash_key), t).on_click(cx.listener(
         move |_app, _, _, cx| {
@@ -1704,42 +1668,19 @@ pub fn render_table_overlay(
         },
     ));
 
-    let close_btn =
-        card_tool_btn("tbl-zm-close", Icon::Close, "Close", None, t).on_click(cx.listener(|app, _, _, cx| {
-            app.state.sheet = None;
+    let header = overlay_header(
+        "Table",
+        "tbl-zm",
+        pct,
+        move |app, next, cx| {
+            app.state.sheet =
+                Some(ActiveSheet::TableOverlay { headers: h_z.clone(), rows: r_z.clone(), zoom_pct: next });
             cx.notify();
-        }));
-
-    let header = div()
-        .w_full()
-        .pb(px(10.0))
-        .border_b_1()
-        .border_color(t.container_highest)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(16.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.text)
-                .child("Table"),
-        )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(zoom_out)
-                .child(zoom_lbl)
-                .child(zoom_in)
-                .child(copy_btn)
-                .child(close_btn),
-        );
+        },
+        copy_btn,
+        t,
+        cx,
+    );
 
     let cols = headers.len().max(1);
     let col_widths = natural_table_column_widths(headers, rows, scale);
@@ -1888,21 +1829,80 @@ pub fn build_plain_table_svg(headers: &[String], rows: &[Vec<String>], t: &Seime
     build_wrapped_table_svg(&hdr_cells, &row_cells, t)
 }
 
+const SANS: &str = "Google Sans Flex, sans-serif";
+const MONO: &str = "Roboto Mono, monospace";
+const CELL_PAD_X: f64 = 12.0;
+const CELL_PAD_Y: f64 = 8.0;
+const TABLE_LINE_H: f64 = 20.0;
+
+#[derive(Clone, Copy)]
+struct TextOpts<'a> {
+    size: &'a str,
+    anchor: Option<&'a str>,
+    bold: bool,
+    fam: &'a str,
+    opacity: Option<&'a str>,
+}
+
+impl Default for TextOpts<'static> {
+    fn default() -> Self {
+        Self { size: "11.5", anchor: None, bold: false, fam: SANS, opacity: None }
+    }
+}
+
+fn svg_line(s: &mut String, x1: f64, y1: f64, x2: f64, y2: f64, stroke: &str, dashed: bool) {
+    let dash = if dashed { r#" stroke-dasharray="4 3""# } else { "" };
+    let _ = write!(
+        s,
+        r#"<line x1="{x1:.1}" x2="{x2:.1}" y1="{y1:.1}" y2="{y2:.1}" stroke="{stroke}" stroke-width="1"{dash}/>"#
+    );
+}
+
+fn svg_text_with(s: &mut String, x: f64, y: f64, fill: &str, opts: TextOpts<'_>, text: &str) {
+    let _ = write!(s, r#"<text x="{x:.1}" y="{y:.1}""#);
+    if let Some(a) = opts.anchor {
+        let _ = write!(s, r#" text-anchor="{a}""#);
+    }
+    let _ = write!(s, r#" fill="{fill}" font-family="{}" font-size="{}""#, opts.fam, opts.size);
+    if opts.bold {
+        s.push_str(r#" font-weight="600""#);
+    }
+    if let Some(op) = opts.opacity {
+        let _ = write!(s, r#" opacity="{op}""#);
+    }
+    let _ = write!(s, ">{}</text>", esc_xml(text));
+}
+
+fn svg_label(s: &mut String, x: f64, y: f64, fill: &str, anchor: Option<&str>, text: &str) {
+    svg_text_with(s, x, y, fill, TextOpts { anchor, ..TextOpts::default() }, text);
+}
+
+fn write_wrapped_lines(s: &mut String, x: f64, top_y: f64, fill: &str, fam: &str, bold: bool, lines: &[String]) {
+    let opts = TextOpts { size: "14", bold, fam, ..TextOpts::default() };
+    for (li, ln) in lines.iter().enumerate() {
+        svg_text_with(s, x, top_y + 14.0 + li as f64 * TABLE_LINE_H, fill, opts, ln);
+    }
+}
+
+fn write_table_headers(s: &mut String, start_x: f64, col_w: &[f64], head_lines: &[Vec<String>], fill: &str) {
+    let mut hx = start_x;
+    for (ci, lines) in head_lines.iter().enumerate() {
+        write_wrapped_lines(s, hx + CELL_PAD_X, CELL_PAD_Y, fill, SANS, true, lines);
+        hx += col_w[ci];
+    }
+}
+
 fn build_wrapped_table_svg(headers: &[(String, bool)], rows: &[Vec<(String, bool)>], t: &SeimeiTheme) -> String {
     let cols = headers.len().max(1);
-    let cell_pad_x = 12.0;
-    let cell_pad_y = 8.0;
-    let line_h = 20.0;
-
     let mut col_w = vec![52.0_f64; cols];
     for (ci, (txt, is_mono)) in headers.iter().enumerate() {
         let cw = if *is_mono { 8.4 } else { 8.0 };
-        col_w[ci] = col_w[ci].max((txt.chars().count() as f64 * cw + cell_pad_x * 2.0).min(MAX_TABLE_COL_W));
+        col_w[ci] = col_w[ci].max((txt.chars().count() as f64 * cw + CELL_PAD_X * 2.0).min(MAX_TABLE_COL_W));
     }
     for row in rows {
         for (ci, (txt, is_mono)) in row.iter().enumerate().take(cols) {
             let cw = if *is_mono { 8.2 } else { 7.6 };
-            col_w[ci] = col_w[ci].max((txt.chars().count() as f64 * cw + cell_pad_x * 2.0).min(MAX_TABLE_COL_W));
+            col_w[ci] = col_w[ci].max((txt.chars().count() as f64 * cw + CELL_PAD_X * 2.0).min(MAX_TABLE_COL_W));
         }
     }
 
@@ -1911,73 +1911,61 @@ fn build_wrapped_table_svg(headers: &[(String, bool)], rows: &[Vec<(String, bool
         .enumerate()
         .map(|(ci, (txt, is_mono))| {
             let cw = if *is_mono { 8.4 } else { 8.0 };
-            let avail = (col_w[ci] - cell_pad_x * 2.0).max(24.0);
-            (wrap_svg_lines(txt, avail, cw), *is_mono)
+            (wrap_svg_lines(txt, (col_w[ci] - CELL_PAD_X * 2.0).max(24.0), cw), *is_mono)
         })
         .collect();
-    let head_lines = laid_head.iter().map(|(l, _)| l.len()).max().unwrap_or(1);
-    let head_h = head_lines as f64 * line_h + cell_pad_y * 2.0;
+    let head_h = laid_head.iter().map(|(l, _)| l.len()).max().unwrap_or(1) as f64 * TABLE_LINE_H + CELL_PAD_Y * 2.0;
 
-    type WrappedCell = (Vec<String>, bool);
-    let mut laid_rows: Vec<(f64, Vec<WrappedCell>)> = Vec::with_capacity(rows.len());
+    let mut laid_rows = Vec::with_capacity(rows.len());
     for row in rows {
         let mut max_l = 1usize;
         let mut cells = Vec::with_capacity(cols);
         for (ci, cw_px) in col_w.iter().enumerate() {
             let (txt, is_mono) = row.get(ci).map(|(s, m)| (s.as_str(), *m)).unwrap_or(("", false));
-            let cw = if is_mono { 8.2 } else { 7.6 };
-            let avail = (*cw_px - cell_pad_x * 2.0).max(24.0);
-            let lines = wrap_svg_lines(txt, avail, cw);
+            let lines = wrap_svg_lines(txt, (*cw_px - CELL_PAD_X * 2.0).max(24.0), if is_mono { 8.2 } else { 7.6 });
             max_l = max_l.max(lines.len());
             cells.push((lines, is_mono));
         }
-        laid_rows.push((max_l as f64 * line_h + cell_pad_y * 2.0, cells));
+        laid_rows.push((max_l as f64 * TABLE_LINE_H + CELL_PAD_Y * 2.0, cells));
     }
 
     let total_w: f64 = col_w.iter().sum();
     let total_h: f64 = head_h + laid_rows.iter().map(|(h, _)| *h).sum::<f64>();
-
-    let bg = hsla_hex(t.container);
-    let border = hsla_hex(t.container_highest);
-    let text = hsla_hex(t.text);
-    let text2 = hsla_hex(t.text_2);
+    let (bg, border, text, text2) =
+        (hsla_hex(t.container), hsla_hex(t.container_highest), hsla_hex(t.text), hsla_hex(t.text_2));
 
     let mut s = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.0}" height="{total_h:.0}" viewBox="0 0 {total_w:.0} {total_h:.0}">"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w:.0}" height="{total_h:.0}" viewBox="0 0 {total_w:.0} {total_h:.0}"><rect x="0" y="0" width="{total_w:.1}" height="{total_h:.1}" rx="16" fill="{bg}"/>"#,
     );
-    let _ = write!(s, r#"<rect x="0" y="0" width="{total_w:.1}" height="{total_h:.1}" rx="16" fill="{bg}"/>"#);
 
     let mut x = 0.0;
     for (ci, (lines, is_mono)) in laid_head.iter().enumerate() {
-        let fam = if *is_mono { "Roboto Mono, monospace" } else { "Google Sans Flex, sans-serif" };
-        for (li, ln) in lines.iter().enumerate() {
-            let _ = write!(
-                s,
-                r#"<text x="{:.1}" y="{:.1}" fill="{text2}" font-family="{fam}" font-size="14" font-weight="600">{}</text>"#,
-                x + cell_pad_x,
-                cell_pad_y + 14.0 + li as f64 * line_h,
-                esc_xml(ln)
-            );
-        }
+        write_wrapped_lines(
+            &mut s,
+            x + CELL_PAD_X,
+            CELL_PAD_Y,
+            &text2,
+            if *is_mono { MONO } else { SANS },
+            true,
+            lines,
+        );
         x += col_w[ci];
     }
 
     let mut y = head_h;
     for (row_h, cells) in &laid_rows {
-        let _ =
-            write!(s, r#"<line x1="0" x2="{total_w:.1}" y1="{y:.1}" y2="{y:.1}" stroke="{border}" stroke-width="1"/>"#);
+        svg_line(&mut s, 0.0, y, total_w, y, &border, false);
         let mut rx = 0.0;
         for (ci, (lines, is_mono)) in cells.iter().enumerate() {
-            let fam = if *is_mono { "Roboto Mono, monospace" } else { "Google Sans Flex, sans-serif" };
-            for (li, ln) in lines.iter().enumerate() {
-                let _ = write!(
-                    s,
-                    r#"<text x="{:.1}" y="{:.1}" fill="{text}" font-family="{fam}" font-size="14">{}</text>"#,
-                    rx + cell_pad_x,
-                    y + cell_pad_y + 14.0 + li as f64 * line_h,
-                    esc_xml(ln)
-                );
-            }
+            write_wrapped_lines(
+                &mut s,
+                rx + CELL_PAD_X,
+                y + CELL_PAD_Y,
+                &text,
+                if *is_mono { MONO } else { SANS },
+                false,
+                lines,
+            );
             rx += col_w[ci];
         }
         y += row_h;
@@ -2067,6 +2055,29 @@ fn bare_num(v: f64, unit: Option<&str>) -> String {
     }
 }
 
+fn matrix_column_ends(cols: usize, values: &[Vec<Option<f64>>]) -> Vec<(f64, f64)> {
+    (0..cols)
+        .map(|ci| {
+            values
+                .iter()
+                .filter_map(|r| r[ci])
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)))
+        })
+        .collect()
+}
+
+fn matrix_rank(val: f64, lo: f64, hi: f64, better_low: bool) -> Option<f64> {
+    (hi > lo).then(|| {
+        let frac = (val - lo) / (hi - lo);
+        if better_low { 1.0 - frac } else { frac }
+    })
+}
+
+fn compare_row_all_same(values: &[Option<String>]) -> bool {
+    let known: Vec<&String> = values.iter().filter_map(|v| v.as_ref()).collect();
+    known.len() > 1 && known.iter().all(|v| *v == known[0])
+}
+
 fn render_matrix_body(
     rows: &[String],
     columns: &[seimei_client::chart::MatrixCol],
@@ -2074,19 +2085,7 @@ fn render_matrix_body(
     key: &str,
     t: &SeimeiTheme,
 ) -> Div {
-    let ends: Vec<(f64, f64)> = (0..columns.len())
-        .map(|ci| {
-            let mut lo = f64::INFINITY;
-            let mut hi = f64::NEG_INFINITY;
-            for r in values {
-                if let Some(v) = r[ci] {
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                }
-            }
-            (lo, hi)
-        })
-        .collect();
+    let ends = matrix_column_ends(columns.len(), values);
 
     let name_w = rows.iter().map(|r| r.chars().count()).max().unwrap_or(6).clamp(8, 22) as f32 * 8.0 + 24.0;
     let col_ws: Vec<f32> = columns
@@ -2145,14 +2144,7 @@ fn render_matrix_body(
         for (ci, col) in columns.iter().enumerate() {
             let val = values[ri][ci];
             let (lo, hi) = ends[ci];
-            let rank = val.and_then(|v| {
-                if hi > lo {
-                    let frac = (v - lo) / (hi - lo);
-                    Some(if col.better_low { 1.0 - frac } else { frac })
-                } else {
-                    None
-                }
-            });
+            let rank = val.and_then(|v| matrix_rank(v, lo, hi, col.better_low));
             let strong = if t.is_dark { STRONG } else { 34.0 };
             let (bg, fg) = match rank {
                 Some(rk) => {
@@ -2244,8 +2236,7 @@ fn render_compare_body(
     tbl = tbl.child(head);
 
     for row in rows {
-        let known: Vec<&String> = row.values.iter().filter_map(|v| v.as_ref()).collect();
-        let same = known.len() > 1 && known.iter().all(|v| *v == known[0]);
+        let same = compare_row_all_same(&row.values);
         let mut r_el = div().w_full().border_t_1().border_color(t.container_highest).flex();
         r_el = r_el.child(
             div()
@@ -2325,12 +2316,7 @@ fn build_export_svg(spec: &ChartSpec, width: f64, t: &SeimeiTheme) -> String {
     );
     let mut y = pad;
     if let Some(title) = &spec.title {
-        let _ = write!(
-            s,
-            r#"<text x="{pad:.1}" y="{:.1}" fill="{text}" font-family="Google Sans Flex, sans-serif" font-size="14" font-weight="600">{}</text>"#,
-            y + 13.0,
-            esc_xml(title)
-        );
+        svg_text_with(&mut s, pad, y + 13.0, &text, TextOpts { size: "14", bold: true, ..TextOpts::default() }, title);
         y += title_h;
     }
     if !legend.is_empty() {
@@ -2357,12 +2343,7 @@ fn build_export_svg(spec: &ChartSpec, width: f64, t: &SeimeiTheme) -> String {
                     lx += 14.0;
                 }
             }
-            let _ = write!(
-                s,
-                r#"<text x="{lx:.1}" y="{:.1}" fill="{text2}" font-family="Google Sans Flex, sans-serif" font-size="12">{}</text>"#,
-                cy + 4.0,
-                esc_xml(name)
-            );
+            svg_text_with(&mut s, lx, cy + 4.0, &text2, TextOpts { size: "12", ..TextOpts::default() }, name);
             lx += name.chars().count() as f64 * 6.8 + 16.0;
         }
         y += legend_h;
@@ -2616,34 +2597,14 @@ fn build_columns_svg(
     for (i, &tk) in ticks.iter().enumerate() {
         let yy = y(tk);
         let stroke = if is_bar && tk == 0.0 { &base_col } else { &grid };
-        let _ = write!(
-            s,
-            r#"<line x1="{left:.1}" x2="{:.1}" y1="{yy:.1}" y2="{yy:.1}" stroke="{stroke}" stroke-width="1"/>"#,
-            left + plot_w
-        );
-        let _ = write!(
-            s,
-            r#"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="{tick_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            left - 8.0,
-            yy + 3.5,
-            esc_xml(&tick_text[i])
-        );
+        svg_line(&mut s, left, yy, left + plot_w, yy, stroke, false);
+        svg_label(&mut s, left - 8.0, yy + 3.5, &tick_col, Some("end"), &tick_text[i]);
     }
 
     for r in refs {
         let yy = y(r.value);
-        let _ = write!(
-            s,
-            r#"<line x1="{left:.1}" x2="{:.1}" y1="{yy:.1}" y2="{yy:.1}" stroke="{tick_col}" stroke-width="1" stroke-dasharray="4 3"/>"#,
-            left + plot_w
-        );
-        let _ = write!(
-            s,
-            r#"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            left + plot_w,
-            yy - 5.0,
-            esc_xml(&r.label)
-        );
+        svg_line(&mut s, left, yy, left + plot_w, yy, &tick_col, true);
+        svg_label(&mut s, left + plot_w, yy - 5.0, &label_col, Some("end"), &r.label);
     }
 
     let mut i = 0;
@@ -2657,13 +2618,7 @@ fn build_columns_svg(
         } else {
             "middle"
         };
-        let _ = write!(
-            s,
-            r#"<text x="{:.1}" y="{:.1}" text-anchor="{anchor}" fill="{tick_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            x(i),
-            HEIGHT - 4.0,
-            esc_xml(&cut_to(&labels[i], cut))
-        );
+        svg_label(&mut s, x(i), HEIGHT - 4.0, &tick_col, Some(anchor), &cut_to(&labels[i], cut));
         i += step;
     }
 
@@ -2729,11 +2684,7 @@ fn build_columns_svg(
             && at < n
         {
             let cx = x(at);
-            let _ = write!(
-                s,
-                r#"<line x1="{cx:.1}" x2="{cx:.1}" y1="{TOP:.1}" y2="{:.1}" stroke="{base_col}" stroke-width="1"/>"#,
-                TOP + PLOT_H
-            );
+            svg_line(&mut s, cx, TOP, cx, TOP + PLOT_H, &base_col, false);
         }
         for (si, se) in series.iter().enumerate() {
             let c = hsla_hex(series_color(t, si));
@@ -2754,13 +2705,7 @@ fn build_columns_svg(
     if let (Some(lbl), Some(idx)) = (end_label, end_idx)
         && let Some(v) = series[0].data[idx]
     {
-        let _ = write!(
-            s,
-            r#"<text x="{:.1}" y="{:.1}" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            x(idx) + 9.0,
-            y(v) + 4.0,
-            esc_xml(&lbl)
-        );
+        svg_label(&mut s, x(idx) + 9.0, y(v) + 4.0, &label_col, None, &lbl);
     }
 
     let x_coords: Vec<f64> = (0..n).map(x).collect();
@@ -2877,32 +2822,13 @@ fn build_hbar_svg(
     let mut s = String::new();
     for (i, l) in labels.iter().enumerate() {
         let cy = row_top(i) + (row_h - ROW_GAP) / 2.0;
-        let _ = write!(
-            s,
-            r#"<text x="0" y="{:.1}" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            cy + 4.0,
-            esc_xml(&cut_to(l, cut))
-        );
+        svg_label(&mut s, 0.0, cy + 4.0, &label_col, None, &cut_to(l, cut));
     }
-    let _ = write!(
-        s,
-        r#"<line x1="{:.1}" x2="{:.1}" y1="{ref_top:.1}" y2="{height:.1}" stroke="{base_col}" stroke-width="1"/>"#,
-        vx(0.0),
-        vx(0.0)
-    );
+    svg_line(&mut s, vx(0.0), ref_top, vx(0.0), height, &base_col, false);
     for r in refs {
         let rx = vx(r.value);
-        let _ = write!(
-            s,
-            r#"<line x1="{rx:.1}" x2="{rx:.1}" y1="{:.1}" y2="{height:.1}" stroke="{ref_col}" stroke-width="1" stroke-dasharray="4 3"/>"#,
-            (ref_top - 2.0).max(0.0)
-        );
-        let _ = write!(
-            s,
-            r#"<text x="{rx:.1}" y="{:.1}" text-anchor="middle" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            REF_H / 2.0 + 2.0,
-            esc_xml(&r.label)
-        );
+        svg_line(&mut s, rx, (ref_top - 2.0).max(0.0), rx, height, &ref_col, true);
+        svg_label(&mut s, rx, REF_H / 2.0 + 2.0, &label_col, Some("middle"), &r.label);
     }
 
     for i in 0..n {
@@ -2924,11 +2850,13 @@ fn build_hbar_svg(
                 };
                 let at = vx(tip_val);
                 let (tx, anchor) = if total < 0.0 { (at - 6.0, "end") } else { (at + 6.0, "start") };
-                let _ = write!(
-                    s,
-                    r#"<text x="{tx:.1}" y="{:.1}" text-anchor="{anchor}" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
+                svg_label(
+                    &mut s,
+                    tx,
                     row_top(i) + thick / 2.0 + 4.0,
-                    esc_xml(&fmt_num(total, unit, false))
+                    &label_col,
+                    Some(anchor),
+                    &fmt_num(total, unit, false),
                 );
             }
         } else {
@@ -2942,12 +2870,7 @@ fn build_hbar_svg(
                 }
                 let at = vx(val);
                 let (tx, anchor) = if val < 0.0 { (at - 6.0, "end") } else { (at + 6.0, "start") };
-                let _ = write!(
-                    s,
-                    r#"<text x="{tx:.1}" y="{:.1}" text-anchor="{anchor}" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-                    top + thick / 2.0 + 4.0,
-                    esc_xml(&fmt_num(val, unit, false))
-                );
+                svg_label(&mut s, tx, top + thick / 2.0 + 4.0, &label_col, Some(anchor), &fmt_num(val, unit, false));
             }
         }
         s.push_str("</g>");
@@ -3023,50 +2946,21 @@ fn build_scatter_svg(
 
     let mut s = String::new();
     if let Some(yn) = y_name {
-        let _ = write!(
-            s,
-            r#"<text x="0" y="{:.1}" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            NAME_H / 2.0 + 4.0,
-            esc_xml(yn)
-        );
+        svg_label(&mut s, 0.0, NAME_H / 2.0 + 4.0, &label_col, None, yn);
     }
     for (i, &tk) in y_ticks.iter().enumerate() {
         let yy = y(tk);
-        let _ = write!(
-            s,
-            r#"<line x1="{left:.1}" x2="{:.1}" y1="{yy:.1}" y2="{yy:.1}" stroke="{grid}" stroke-width="1"/>"#,
-            left + plot_w
-        );
-        let _ = write!(
-            s,
-            r#"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="{tick_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            left - 8.0,
-            yy + 3.5,
-            esc_xml(&y_text[i])
-        );
+        svg_line(&mut s, left, yy, left + plot_w, yy, &grid, false);
+        svg_label(&mut s, left - 8.0, yy + 3.5, &tick_col, Some("end"), &y_text[i]);
     }
     let ticks_y = top + SCATTER_H + 14.0;
     for (i, &tk) in x_ticks.iter().enumerate() {
         let xx = x(tk);
-        let _ = write!(
-            s,
-            r#"<line x1="{xx:.1}" x2="{xx:.1}" y1="{top:.1}" y2="{:.1}" stroke="{grid}" stroke-width="1"/>"#,
-            top + SCATTER_H
-        );
-        let _ = write!(
-            s,
-            r#"<text x="{xx:.1}" y="{ticks_y:.1}" text-anchor="middle" fill="{tick_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            esc_xml(&x_text[i])
-        );
+        svg_line(&mut s, xx, top, xx, top + SCATTER_H, &grid, false);
+        svg_label(&mut s, xx, ticks_y, &tick_col, Some("middle"), &x_text[i]);
     }
     if let Some(xn) = x_name {
-        let _ = write!(
-            s,
-            r#"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            left + plot_w,
-            ticks_y + NAME_H,
-            esc_xml(xn)
-        );
+        svg_label(&mut s, left + plot_w, ticks_y + NAME_H, &label_col, Some("end"), xn);
     }
 
     for (i, &(px_v, py_v, _, si)) in pts.iter().enumerate() {
@@ -3103,11 +2997,13 @@ fn build_scatter_svg(
                     continue;
                 }
                 taken.push(b);
-                let _ = write!(
-                    s,
-                    r#"<text x="{sx:.1}" y="{:.1}" text-anchor="{anchor}" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5" opacity="{op}">{}</text>"#,
+                svg_text_with(
+                    &mut s,
+                    sx,
                     sy + 3.5,
-                    esc_xml(&label)
+                    &label_col,
+                    TextOpts { anchor: Some(anchor), opacity: Some(op), ..TextOpts::default() },
+                    &label,
                 );
                 break;
             }
@@ -3207,14 +3103,8 @@ fn build_range_svg(
     let mut s = String::new();
     for tk in ticks {
         let xx = vx(tk);
-        let _ =
-            write!(s, r#"<line x1="{xx:.1}" x2="{xx:.1}" y1="0" y2="{plot_h:.1}" stroke="{grid}" stroke-width="1"/>"#);
-        let _ = write!(
-            s,
-            r#"<text x="{xx:.1}" y="{:.1}" text-anchor="middle" fill="{tick_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            height - 4.0,
-            esc_xml(&fmt_num(tk, unit, true))
-        );
+        svg_line(&mut s, xx, 0.0, xx, plot_h, &grid, false);
+        svg_label(&mut s, xx, height - 4.0, &tick_col, Some("middle"), &fmt_num(tk, unit, true));
     }
 
     for (i, r) in rows.iter().enumerate() {
@@ -3223,12 +3113,7 @@ fn build_range_svg(
         let (x0, x1) =
             if vx(r.high) - vx(r.low) < 4.0 { (vx(r.low) - 2.0, vx(r.low) + 2.0) } else { (vx(r.low), vx(r.high)) };
         let _ = write!(s, r#"<g opacity="{op}">"#);
-        let _ = write!(
-            s,
-            r#"<text x="0" y="{:.1}" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            if narrow { cy - 15.0 } else { cy + 4.0 },
-            esc_xml(&cut_to(&r.label, cut))
-        );
+        svg_label(&mut s, 0.0, if narrow { cy - 15.0 } else { cy + 4.0 }, &label_col, None, &cut_to(&r.label, cut));
         let w = (x1 - x0).max(4.0);
         let rx = 4.0_f64.min(w / 2.0);
         let _ = write!(
@@ -3236,21 +3121,9 @@ fn build_range_svg(
             r#"<rect x="{x0:.1}" y="{:.1}" width="{w:.1}" height="{SPAN_H:.1}" rx="{rx:.1}" fill="{bar_col}"/>"#,
             cy - SPAN_H / 2.0
         );
-        let _ = write!(
-            s,
-            r#"<text x="{:.1}" y="{:.1}" text-anchor="end" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            x0 - 6.0,
-            cy + 4.0,
-            esc_xml(&fmt_num(r.low, unit, false))
-        );
+        svg_label(&mut s, x0 - 6.0, cy + 4.0, &label_col, Some("end"), &fmt_num(r.low, unit, false));
         if (r.high - r.low).abs() > 0.0 {
-            let _ = write!(
-                s,
-                r#"<text x="{:.1}" y="{:.1}" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-                x1 + 6.0,
-                cy + 4.0,
-                esc_xml(&fmt_num(r.high, unit, false))
-            );
+            svg_label(&mut s, x1 + 6.0, cy + 4.0, &label_col, None, &fmt_num(r.high, unit, false));
         }
         if let Some(m) = r.mark {
             let _ = write!(
@@ -3473,32 +3346,23 @@ fn build_timeline_svg(
         } else {
             "middle"
         };
-        let _ =
-            write!(s, r#"<line x1="{tx:.1}" x2="{tx:.1}" y1="0" y2="{plot_h:.1}" stroke="{grid}" stroke-width="1"/>"#);
-        let _ = write!(
-            s,
-            r#"<text x="{tx:.1}" y="{:.1}" text-anchor="{anchor}" fill="{tick_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            height - 4.0,
-            esc_xml(&label)
-        );
+        svg_line(&mut s, tx, 0.0, tx, plot_h, &grid, false);
+        svg_label(&mut s, tx, height - 4.0, &tick_col, Some(anchor), &label);
     }
 
     if named {
         for (li, name) in lane_names.iter().enumerate() {
             if li > 0 {
-                let _ = write!(
-                    s,
-                    r#"<line x1="0" x2="{width:.1}" y1="{:.1}" y2="{:.1}" stroke="{base_col}" stroke-width="1"/>"#,
-                    lane_top[li] - 2.0,
-                    lane_top[li] - 2.0
-                );
+                svg_line(&mut s, 0.0, lane_top[li] - 2.0, width, lane_top[li] - 2.0, &base_col, false);
             }
             let lbl = if name.is_empty() { "Other" } else { name.as_str() };
-            let _ = write!(
-                s,
-                r#"<text x="0" y="{:.1}" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5" font-weight="600">{}</text>"#,
+            svg_text_with(
+                &mut s,
+                0.0,
                 lane_top[li] + LANE_H / 2.0 + 3.5,
-                esc_xml(lbl)
+                &label_col,
+                TextOpts { bold: true, ..TextOpts::default() },
+                lbl,
             );
         }
     }
@@ -3527,13 +3391,7 @@ fn build_timeline_svg(
         }
         let anchor = if p.side == 1 { "end" } else { "start" };
         let ty = if p.side == 2 { cy + TRACK } else { cy };
-        let _ = write!(
-            s,
-            r#"<text x="{:.1}" y="{:.1}" text-anchor="{anchor}" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-            p.lx,
-            ty + 4.0,
-            esc_xml(&p.text)
-        );
+        svg_label(&mut s, p.lx, ty + 4.0, &label_col, Some(anchor), &p.text);
         s.push_str("</g>");
         hit_events.push(TimelineHitEv {
             x0: p.x0,
@@ -3580,11 +3438,7 @@ fn build_calendar_svg(
 
     let mut s = String::new();
     for (d, name) in [(0, "Mon"), (2, "Wed"), (4, "Fri")] {
-        let _ = write!(
-            s,
-            r#"<text x="0" y="{:.1}" fill="{label_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{name}</text>"#,
-            CAL_TOP + d as f64 * pitch + cell / 2.0 + 3.5
-        );
+        svg_label(&mut s, 0.0, CAL_TOP + d as f64 * pitch + cell / 2.0 + 3.5, &label_col, None, name);
     }
 
     let mut named_x = f64::NEG_INFINITY;
@@ -3606,12 +3460,7 @@ fn build_calendar_svg(
         if let Some(mo) = first_month
             && lx - named_x >= 3.0 * CHAR_W + 6.0
         {
-            let _ = write!(
-                s,
-                r#"<text x="{lx:.1}" y="{:.1}" fill="{tick_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
-                CAL_TOP - 5.0,
-                MONTHS[(mo - 1) as usize]
-            );
+            svg_label(&mut s, lx, CAL_TOP - 5.0, &tick_col, None, MONTHS[(mo - 1) as usize]);
             named_x = lx;
         }
 
@@ -3689,20 +3538,22 @@ fn build_treemap_svg(
             continue;
         }
         let cut = ((tile.w - 2.0 * TILE_PAD) / CHAR_W).floor().max(1.0) as usize;
-        let _ = write!(
-            s,
-            r#"<text x="{:.1}" y="{:.1}" fill="{text_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5" font-weight="600">{}</text>"#,
+        svg_text_with(
+            &mut s,
             tile.x + TILE_PAD,
             tile.y + TILE_PAD + 11.0,
-            esc_xml(&cut_to(&it.label, cut))
+            &text_col,
+            TextOpts { bold: true, ..TextOpts::default() },
+            &cut_to(&it.label, cut),
         );
         if tile.h >= 44.0 {
-            let _ = write!(
-                s,
-                r#"<text x="{:.1}" y="{:.1}" fill="{sub_col}" font-family="Google Sans Flex, sans-serif" font-size="11.5">{}</text>"#,
+            svg_label(
+                &mut s,
                 tile.x + TILE_PAD,
                 tile.y + TILE_PAD + 26.0,
-                esc_xml(&cut_to(&fmt_num(it.value, unit, false), cut))
+                &sub_col,
+                None,
+                &cut_to(&fmt_num(it.value, unit, false), cut),
             );
         }
     }
@@ -3714,11 +3565,8 @@ fn build_treemap_svg(
 fn build_meter_svg_inner(rows: &[MeterRow], unit: Option<&str>, width: f64, t: &SeimeiTheme) -> (String, f64) {
     let row_h = 38.0;
     let total_h = (rows.len() as f64 * row_h - 8.0).max(30.0);
-    let text_col = hsla_hex(t.text);
-    let sub_col = hsla_hex(t.text_2);
-    let track = hsla_hex(t.container_high);
-    let ok = hsla_hex(t.primary);
-    let err = hsla_hex(t.error);
+    let (text_col, sub_col, track, ok, err) =
+        (hsla_hex(t.text), hsla_hex(t.text_2), hsla_hex(t.container_high), hsla_hex(t.primary), hsla_hex(t.error));
 
     let mut s = String::new();
     for (i, r) in rows.iter().enumerate() {
@@ -3726,17 +3574,14 @@ fn build_meter_svg_inner(rows: &[MeterRow], unit: Option<&str>, width: f64, t: &
         let over = r.value > r.max || r.warn.is_some_and(|w| r.value >= w);
         let pct = (r.value / r.max).clamp(0.0, 1.0);
         let val = format!("{} / {}", fmt_num(r.value, unit, false), fmt_num(r.max, unit, false));
-        let _ = write!(
-            s,
-            r#"<text x="0" y="{:.1}" fill="{text_col}" font-family="Google Sans Flex, sans-serif" font-size="14">{}</text>"#,
+        svg_text_with(&mut s, 0.0, y + 14.0, &text_col, TextOpts { size: "14", ..TextOpts::default() }, &r.label);
+        svg_text_with(
+            &mut s,
+            width,
             y + 14.0,
-            esc_xml(&r.label)
-        );
-        let _ = write!(
-            s,
-            r#"<text x="{width:.1}" y="{:.1}" text-anchor="end" fill="{sub_col}" font-family="Google Sans Flex, sans-serif" font-size="14">{}</text>"#,
-            y + 14.0,
-            esc_xml(&val)
+            &sub_col,
+            TextOpts { size: "14", anchor: Some("end"), ..TextOpts::default() },
+            &val,
         );
         let _ = write!(s, r#"<rect x="0" y="{:.1}" width="{width:.1}" height="8" rx="4" fill="{track}"/>"#, y + 22.0);
         let fill = if over { &err } else { &ok };
@@ -3758,118 +3603,66 @@ fn build_matrix_svg_inner(
     values: &[Vec<Option<f64>>],
     t: &SeimeiTheme,
 ) -> (String, f64, f64) {
-    let cell_pad_x = 12.0;
-    let cell_pad_y = 8.0;
-    let line_h = 20.0;
     let cols = columns.len();
-
     let name_w = rows
         .iter()
-        .map(|r| r.chars().count() as f64 * 8.0 + cell_pad_x * 2.0)
+        .map(|r| r.chars().count() as f64 * 8.0 + CELL_PAD_X * 2.0)
         .fold(80.0_f64, f64::max)
         .min(MAX_TABLE_COL_W);
     let mut col_w = vec![64.0_f64; cols];
+    let col_labels: Vec<String> =
+        columns.iter().map(|c| c.unit.as_ref().map_or_else(|| c.name.clone(), |u| format!("{} {u}", c.name))).collect();
     for (ci, c) in columns.iter().enumerate() {
-        let mut lbl = c.name.clone();
-        if let Some(u) = &c.unit {
-            lbl.push(' ');
-            lbl.push_str(u);
-        }
-        col_w[ci] = col_w[ci].max((lbl.chars().count() as f64 * 8.0 + cell_pad_x * 2.0).min(MAX_TABLE_COL_W));
+        col_w[ci] =
+            col_w[ci].max((col_labels[ci].chars().count() as f64 * 8.0 + CELL_PAD_X * 2.0).min(MAX_TABLE_COL_W));
         for r in values {
             if let Some(v) = r[ci] {
                 let txt = bare_num(v, c.unit.as_deref());
-                col_w[ci] = col_w[ci].max((txt.chars().count() as f64 * 8.0 + cell_pad_x * 2.0).min(MAX_TABLE_COL_W));
+                col_w[ci] = col_w[ci].max((txt.chars().count() as f64 * 8.0 + CELL_PAD_X * 2.0).min(MAX_TABLE_COL_W));
             }
         }
     }
 
     let table_w = name_w + col_w.iter().sum::<f64>();
-    let head_lines: Vec<Vec<String>> = columns
+    let head_lines: Vec<Vec<String>> = col_labels
         .iter()
         .enumerate()
-        .map(|(ci, c)| {
-            let mut lbl = c.name.clone();
-            if let Some(u) = &c.unit {
-                lbl.push(' ');
-                lbl.push_str(u);
-            }
-            wrap_svg_lines(&lbl, (col_w[ci] - cell_pad_x * 2.0).max(24.0), 8.0)
-        })
+        .map(|(ci, lbl)| wrap_svg_lines(lbl, (col_w[ci] - CELL_PAD_X * 2.0).max(24.0), 8.0))
         .collect();
-    let head_h = head_lines.iter().map(Vec::len).max().unwrap_or(1) as f64 * line_h + cell_pad_y * 2.0;
+    let head_h = head_lines.iter().map(Vec::len).max().unwrap_or(1) as f64 * TABLE_LINE_H + CELL_PAD_Y * 2.0;
 
     let laid_rows: Vec<(f64, Vec<String>)> = rows
         .iter()
         .map(|rname| {
-            let lines = wrap_svg_lines(rname, (name_w - cell_pad_x * 2.0).max(24.0), 8.0);
-            let h = lines.len().max(1) as f64 * line_h + cell_pad_y * 2.0;
-            (h, lines)
+            let lines = wrap_svg_lines(rname, (name_w - CELL_PAD_X * 2.0).max(24.0), 8.0);
+            (lines.len().max(1) as f64 * TABLE_LINE_H + CELL_PAD_Y * 2.0, lines)
         })
         .collect();
     let table_h = head_h + laid_rows.iter().map(|(h, _)| *h).sum::<f64>();
-    let total_h = table_h + 24.0;
+    let (bg, text, text2, text3, border, c1) = (
+        hsla_hex(t.container),
+        hsla_hex(t.text),
+        hsla_hex(t.text_2),
+        hsla_hex(t.text_3),
+        hsla_hex(t.container_highest),
+        hsla_hex(t.chart_1),
+    );
+    let ends = matrix_column_ends(cols, values);
 
-    let bg = hsla_hex(t.container);
-    let text = hsla_hex(t.text);
-    let text2 = hsla_hex(t.text_2);
-    let text3 = hsla_hex(t.text_3);
-    let border = hsla_hex(t.container_highest);
-    let c1 = hsla_hex(t.chart_1);
-
-    let ends: Vec<(f64, f64)> = (0..cols)
-        .map(|ci| {
-            let mut lo = f64::INFINITY;
-            let mut hi = f64::NEG_INFINITY;
-            for r in values {
-                if let Some(v) = r[ci] {
-                    lo = lo.min(v);
-                    hi = hi.max(v);
-                }
-            }
-            (lo, hi)
-        })
-        .collect();
-
-    let mut s = String::new();
-    let _ = write!(s, r#"<rect x="0" y="0" width="{table_w:.1}" height="{table_h:.1}" rx="16" fill="{bg}"/>"#);
-
-    let mut hx = name_w;
-    for (ci, lines) in head_lines.iter().enumerate() {
-        for (li, ln) in lines.iter().enumerate() {
-            let _ = write!(
-                s,
-                r#"<text x="{:.1}" y="{:.1}" fill="{text2}" font-family="Google Sans Flex, sans-serif" font-size="14" font-weight="600">{}</text>"#,
-                hx + cell_pad_x,
-                cell_pad_y + 14.0 + li as f64 * line_h,
-                esc_xml(ln)
-            );
-        }
-        hx += col_w[ci];
-    }
+    let mut s = format!(r#"<rect x="0" y="0" width="{table_w:.1}" height="{table_h:.1}" rx="16" fill="{bg}"/>"#);
+    write_table_headers(&mut s, name_w, &col_w, &head_lines, &text2);
 
     let mut y = head_h;
     for (ri, (row_h, name_lines)) in laid_rows.iter().enumerate() {
-        let _ =
-            write!(s, r#"<line x1="0" x2="{table_w:.1}" y1="{y:.1}" y2="{y:.1}" stroke="{border}" stroke-width="1"/>"#);
-        for (li, ln) in name_lines.iter().enumerate() {
-            let _ = write!(
-                s,
-                r#"<text x="{cell_pad_x:.1}" y="{:.1}" fill="{text2}" font-family="Google Sans Flex, sans-serif" font-size="14" font-weight="600">{}</text>"#,
-                y + cell_pad_y + 14.0 + li as f64 * line_h,
-                esc_xml(ln)
-            );
-        }
+        svg_line(&mut s, 0.0, y, table_w, y, &border, false);
+        write_wrapped_lines(&mut s, CELL_PAD_X, y + CELL_PAD_Y, &text2, SANS, true, name_lines);
         let mut rx = name_w;
         for (ci, col) in columns.iter().enumerate() {
             let cw = col_w[ci];
             if let Some(v) = values[ri][ci] {
                 let (lo, hi) = ends[ci];
-                let mut is_best = false;
-                if hi > lo {
-                    let frac = (v - lo) / (hi - lo);
-                    let rk = if col.better_low { 1.0 - frac } else { frac };
-                    is_best = (rk - 1.0).abs() < 1e-9;
+                let rank = matrix_rank(v, lo, hi, col.better_low);
+                if let Some(rk) = rank {
                     let op = (FAINT + (STRONG - FAINT) * rk) / 100.0;
                     let _ = write!(
                         s,
@@ -3878,20 +3671,23 @@ fn build_matrix_svg_inner(
                         row_h - 1.0
                     );
                 }
-                let weight = if is_best { r#" font-weight="600""# } else { "" };
-                let _ = write!(
-                    s,
-                    r#"<text x="{:.1}" y="{:.1}" fill="{text}" font-family="Google Sans Flex, sans-serif" font-size="14"{weight}>{}</text>"#,
-                    rx + cell_pad_x,
-                    y + cell_pad_y + 14.0,
-                    esc_xml(&bare_num(v, col.unit.as_deref()))
+                let is_best = rank.is_some_and(|rk| (rk - 1.0).abs() < 1e-9);
+                svg_text_with(
+                    &mut s,
+                    rx + CELL_PAD_X,
+                    y + CELL_PAD_Y + 14.0,
+                    &text,
+                    TextOpts { size: "14", bold: is_best, ..TextOpts::default() },
+                    &bare_num(v, col.unit.as_deref()),
                 );
             } else {
-                let _ = write!(
-                    s,
-                    r#"<text x="{:.1}" y="{:.1}" fill="{text3}" font-family="Google Sans Flex, sans-serif" font-size="14">&#x2013;</text>"#,
-                    rx + cell_pad_x,
-                    y + cell_pad_y + 14.0
+                svg_text_with(
+                    &mut s,
+                    rx + CELL_PAD_X,
+                    y + CELL_PAD_Y + 14.0,
+                    &text3,
+                    TextOpts { size: "14", ..TextOpts::default() },
+                    "\u{2013}",
                 );
             }
             rx += cw;
@@ -3899,12 +3695,15 @@ fn build_matrix_svg_inner(
         y += row_h;
     }
 
-    let _ = write!(
-        s,
-        r#"<text x="0" y="{:.1}" fill="{text3}" font-family="Google Sans Flex, sans-serif" font-size="12">A stronger shade is better in each column.</text>"#,
-        table_h + 18.0
+    svg_text_with(
+        &mut s,
+        0.0,
+        table_h + 18.0,
+        &text3,
+        TextOpts { size: "12", ..TextOpts::default() },
+        "A stronger shade is better in each column.",
     );
-    (s, table_w, total_h)
+    (s, table_w, table_h + 24.0)
 }
 
 fn build_compare_svg_inner(
@@ -3912,22 +3711,18 @@ fn build_compare_svg_inner(
     rows: &[seimei_client::chart::CompareRow],
     t: &SeimeiTheme,
 ) -> (String, f64, f64) {
-    let cell_pad_x = 12.0;
-    let cell_pad_y = 8.0;
-    let line_h = 20.0;
     let cols = columns.len();
-
     let name_w = rows
         .iter()
-        .map(|r| r.label.chars().count() as f64 * 8.0 + cell_pad_x * 2.0)
+        .map(|r| r.label.chars().count() as f64 * 8.0 + CELL_PAD_X * 2.0)
         .fold(80.0_f64, f64::max)
         .min(MAX_TABLE_COL_W);
     let mut col_w = vec![80.0_f64; cols];
     for (ci, col) in columns.iter().enumerate() {
-        col_w[ci] = col_w[ci].max((col.chars().count() as f64 * 8.2 + cell_pad_x * 2.0).min(MAX_TABLE_COL_W));
+        col_w[ci] = col_w[ci].max((col.chars().count() as f64 * 8.2 + CELL_PAD_X * 2.0).min(MAX_TABLE_COL_W));
         for r in rows {
             if let Some(Some(v)) = r.values.get(ci) {
-                col_w[ci] = col_w[ci].max((v.chars().count() as f64 * 7.6 + cell_pad_x * 2.0).min(MAX_TABLE_COL_W));
+                col_w[ci] = col_w[ci].max((v.chars().count() as f64 * 7.6 + CELL_PAD_X * 2.0).min(MAX_TABLE_COL_W));
             }
         }
     }
@@ -3936,65 +3731,48 @@ fn build_compare_svg_inner(
     let head_lines: Vec<Vec<String>> = columns
         .iter()
         .enumerate()
-        .map(|(ci, col)| wrap_svg_lines(col, (col_w[ci] - cell_pad_x * 2.0).max(24.0), 8.2))
+        .map(|(ci, col)| wrap_svg_lines(col, (col_w[ci] - CELL_PAD_X * 2.0).max(24.0), 8.2))
         .collect();
-    let head_h = head_lines.iter().map(Vec::len).max().unwrap_or(1) as f64 * line_h + cell_pad_y * 2.0;
+    let head_h = head_lines.iter().map(Vec::len).max().unwrap_or(1) as f64 * TABLE_LINE_H + CELL_PAD_Y * 2.0;
 
     let mut laid_rows = Vec::with_capacity(rows.len());
     for r in rows {
-        let lbl_lines = wrap_svg_lines(&r.label, (name_w - cell_pad_x * 2.0).max(24.0), 8.0);
+        let lbl_lines = wrap_svg_lines(&r.label, (name_w - CELL_PAD_X * 2.0).max(24.0), 8.0);
         let mut max_l = lbl_lines.len().max(1);
         let mut cell_lines = Vec::with_capacity(cols);
         for (ci, cw) in col_w.iter().enumerate() {
             let txt = r.values.get(ci).and_then(|v| v.as_deref()).unwrap_or("\u{2013}");
-            let lines = wrap_svg_lines(txt, (*cw - cell_pad_x * 2.0).max(24.0), 7.6);
+            let lines = wrap_svg_lines(txt, (*cw - CELL_PAD_X * 2.0).max(24.0), 7.6);
             max_l = max_l.max(lines.len());
             cell_lines.push(lines);
         }
-        let known: Vec<&String> = r.values.iter().filter_map(|v| v.as_ref()).collect();
-        let same = known.len() > 1 && known.iter().all(|v| *v == known[0]);
-        laid_rows.push((max_l as f64 * line_h + cell_pad_y * 2.0, lbl_lines, cell_lines, same, r.best));
+        laid_rows.push((
+            max_l as f64 * TABLE_LINE_H + CELL_PAD_Y * 2.0,
+            lbl_lines,
+            cell_lines,
+            compare_row_all_same(&r.values),
+            r.best,
+        ));
     }
 
     let table_h = head_h + laid_rows.iter().map(|(h, ..)| *h).sum::<f64>();
+    let (bg, text, text2, text3, border, c1) = (
+        hsla_hex(t.container),
+        hsla_hex(t.text),
+        hsla_hex(t.text_2),
+        hsla_hex(t.text_3),
+        hsla_hex(t.container_highest),
+        hsla_hex(t.chart_1),
+    );
 
-    let bg = hsla_hex(t.container);
-    let text = hsla_hex(t.text);
-    let text2 = hsla_hex(t.text_2);
-    let text3 = hsla_hex(t.text_3);
-    let border = hsla_hex(t.container_highest);
-    let c1 = hsla_hex(t.chart_1);
-
-    let mut s = String::new();
-    let _ = write!(s, r#"<rect x="0" y="0" width="{table_w:.1}" height="{table_h:.1}" rx="16" fill="{bg}"/>"#);
-
-    let mut hx = name_w;
-    for (ci, lines) in head_lines.iter().enumerate() {
-        for (li, ln) in lines.iter().enumerate() {
-            let _ = write!(
-                s,
-                r#"<text x="{:.1}" y="{:.1}" fill="{text2}" font-family="Google Sans Flex, sans-serif" font-size="14" font-weight="600">{}</text>"#,
-                hx + cell_pad_x,
-                cell_pad_y + 14.0 + li as f64 * line_h,
-                esc_xml(ln)
-            );
-        }
-        hx += col_w[ci];
-    }
+    let mut s = format!(r#"<rect x="0" y="0" width="{table_w:.1}" height="{table_h:.1}" rx="16" fill="{bg}"/>"#);
+    write_table_headers(&mut s, name_w, &col_w, &head_lines, &text2);
 
     let mut y = head_h;
     for (ri, (row_h, lbl_lines, cell_lines, same, best)) in laid_rows.iter().enumerate() {
-        let _ =
-            write!(s, r#"<line x1="0" x2="{table_w:.1}" y1="{y:.1}" y2="{y:.1}" stroke="{border}" stroke-width="1"/>"#);
+        svg_line(&mut s, 0.0, y, table_w, y, &border, false);
         let lbl_col = if *same { &text3 } else { &text2 };
-        for (li, ln) in lbl_lines.iter().enumerate() {
-            let _ = write!(
-                s,
-                r#"<text x="{cell_pad_x:.1}" y="{:.1}" fill="{lbl_col}" font-family="Google Sans Flex, sans-serif" font-size="14" font-weight="600">{}</text>"#,
-                y + cell_pad_y + 14.0 + li as f64 * line_h,
-                esc_xml(ln)
-            );
-        }
+        write_wrapped_lines(&mut s, CELL_PAD_X, y + CELL_PAD_Y, lbl_col, SANS, true, lbl_lines);
         let mut rx = name_w;
         for (ci, lines) in cell_lines.iter().enumerate() {
             let cw = col_w[ci];
@@ -4009,16 +3787,7 @@ fn build_compare_svg_inner(
             }
             let val_none = rows[ri].values.get(ci).is_none_or(Option::is_none);
             let fc = if val_none || *same { &text3 } else { &text };
-            let weight = if is_best { r#" font-weight="600""# } else { "" };
-            for (li, ln) in lines.iter().enumerate() {
-                let _ = write!(
-                    s,
-                    r#"<text x="{:.1}" y="{:.1}" fill="{fc}" font-family="Google Sans Flex, sans-serif" font-size="14"{weight}>{}</text>"#,
-                    rx + cell_pad_x,
-                    y + cell_pad_y + 14.0 + li as f64 * line_h,
-                    esc_xml(ln)
-                );
-            }
+            write_wrapped_lines(&mut s, rx + CELL_PAD_X, y + CELL_PAD_Y, fc, SANS, is_best, lines);
             rx += cw;
         }
         y += row_h;
