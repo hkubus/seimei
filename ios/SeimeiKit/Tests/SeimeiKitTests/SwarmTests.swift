@@ -58,6 +58,14 @@ final class SwarmTests: XCTestCase {
         XCTAssertEqual(s?.costUsd, 0.0)
         XCTAssertEqual(s?.statusText, "Settled")
         XCTAssertEqual(s?.busyCount, 0)
+        XCTAssertEqual(s?.isActive, false)
+
+        let running = SwarmInfo(json: ["id": "r", "title": "run", "status": "running", "members": [], "board": []])
+        XCTAssertEqual(running?.isActive, true)
+        let paused = SwarmInfo(json: ["id": "p", "title": "pause", "status": "paused", "members": [], "board": []])
+        XCTAssertEqual(paused?.isActive, true)
+        let stopped = SwarmInfo(json: ["id": "st", "title": "stop", "status": "stopped", "members": [], "board": []])
+        XCTAssertEqual(stopped?.isActive, false)
     }
 
     func testSwarmInfoRejectsMissingId() {

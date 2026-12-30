@@ -85,6 +85,7 @@ private struct ThreadAgentGroup: Identifiable {
 struct AgentsView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
+    @State private var finishedExpanded = false
     @State private var showAllDone = false
     @State private var showArchive = false
     @State private var archiveQuery = ""
@@ -176,23 +177,27 @@ struct AgentsView: View {
         let askList = active.filter { $0.uiState == "ask" }.sorted { $0.updated > $1.updated }
         let workList = active.filter { $0.uiState == "work" }.sorted { $0.updated > $1.updated }
         let idleList = active.filter { $0.uiState == "idle" }.sorted { $0.updated > $1.updated }
+        let activeSwarms = model.swarms.filter(\.isActive)
+        let finishedSwarms = model.swarms.filter { !$0.isActive }.sorted { $0.updatedAt > $1.updatedAt }
         let doneList = finished
+        let finishedCount = finishedSwarms.count + doneList.count
         let archList = archivedItems
         let groups = threadGroups
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                if active.isEmpty && doneList.isEmpty && archList.isEmpty && model.swarms.isEmpty && groups.isEmpty {
+                if active.isEmpty && finishedCount == 0 && archList.isEmpty && activeSwarms.isEmpty && groups.isEmpty {
                     Text("No shikigami or sessions yet")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(t.text3)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 80)
                 } else {
-                    // Swarms first: a swarm is a group of shikigami, so its card sits above the standalone ones.
-                    if !model.swarms.isEmpty {
+                    // Active swarms first: a swarm is a group of shikigami, so its card sits above standalone ones.
+                    if !activeSwarms.isEmpty {
                         groupHeader("Swarms", color: t.primary)
-                        ForEach(model.swarms) { s in
+                        ForEach(activeSwarms) { s in
                             swarmCard(s)
+                                .padding(.bottom, 6)
                         }
                     }
                     if !askList.isEmpty {
@@ -224,33 +229,9 @@ struct AgentsView: View {
                         }
                     }
 
-                    if !doneList.isEmpty {
-                        let shown = showAllDone ? doneList : Array(doneList.prefix(15))
-                        groupHeader("Finished", color: t.text3)
-                        ForEach(Array(shown.enumerated()), id: \.element.id) { idx, item in
-                            agentRow(item, shape: segmentShape(index: idx, count: shown.count), warm: false)
-                                .contextMenu {
-                                    if case .worker(let w) = item {
-                                        Button {
-                                            model.setWorkerArchived(id: w.id, archived: true)
-                                        } label: {
-                                            Label("Archive", systemImage: "archivebox")
-                                        }
-                                    }
-                                }
-                        }
-                        if doneList.count > shown.count {
-                            Button {
-                                withAnimation(Motion.spring) { showAllDone = true }
-                            } label: {
-                                Text("Show all \(doneList.count)")
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(t.primary)
-                                    .frame(maxWidth: .infinity, minHeight: 40)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
+                    if finishedCount > 0 {
+                        finishedDisclosureSection(swarms: finishedSwarms, agents: doneList)
+                            .padding(.top, 12)
                     }
 
                     if !archList.isEmpty {
@@ -267,6 +248,7 @@ struct AgentsView: View {
             .padding(.bottom, 24)
             .animation(Motion.spring, value: model.workers.map(\.id))
             .animation(Motion.spring, value: model.sessions.map(\.pid))
+            .animation(Motion.spring, value: model.swarms.map(\.id))
         }
         .background(t.surfaceLow)
         .refreshable {
@@ -274,6 +256,92 @@ struct AgentsView: View {
         }
         .task {
             await model.refreshWorkers()
+        }
+    }
+
+    private func finishedSubtitle(swarms: Int, agents: Int) -> String {
+        var parts: [String] = []
+        if swarms > 0 { parts.append("\(swarms) swarm\(swarms == 1 ? "" : "s")") }
+        if agents > 0 { parts.append("\(agents) shikigami") }
+        return parts.joined(separator: " \u{00B7} ")
+    }
+
+    private func finishedDisclosureSection(swarms: [SwarmInfo], agents: [AgentListItem]) -> some View {
+        let total = swarms.count + agents.count
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(Motion.spring) { finishedExpanded.toggle() }
+            } label: {
+                HStack(spacing: 14) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(t.containerHigh)
+                            .frame(width: 42, height: 42)
+                        Image(systemName: "checkmark.circle")
+                            .font(.system(size: 18))
+                            .foregroundStyle(t.text3)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Finished (\(total))")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(t.text)
+                        Text(finishedSubtitle(swarms: swarms.count, agents: agents.count))
+                            .font(.system(size: 13))
+                            .foregroundStyle(t.text3)
+                    }
+                    Spacer()
+                    Image(systemName: finishedExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(t.text3)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(t.container, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+            if finishedExpanded {
+                if !swarms.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(swarms) { s in
+                            swarmCard(s)
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                if !agents.isEmpty {
+                    let shown = showAllDone ? agents : Array(agents.prefix(15))
+                    VStack(spacing: 2) {
+                        ForEach(Array(shown.enumerated()), id: \.element.id) { idx, item in
+                            agentRow(item, shape: segmentShape(index: idx, count: shown.count), warm: false)
+                                .contextMenu {
+                                    if case .worker(let w) = item {
+                                        Button {
+                                            model.setWorkerArchived(id: w.id, archived: true)
+                                        } label: {
+                                            Label("Archive", systemImage: "archivebox")
+                                        }
+                                    }
+                                }
+                        }
+                    }
+                    .padding(.top, 6)
+                    if agents.count > shown.count {
+                        Button {
+                            withAnimation(Motion.spring) { showAllDone = true }
+                        } label: {
+                            Text("Show all \(agents.count)")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(t.primary)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
         }
     }
 
@@ -379,7 +447,7 @@ struct AgentsView: View {
                         Image(systemName: isOpen ? "chevron.down" : "chevron.right")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(warm ? t.onWarnContainer : t.text3)
-                        Image(systemName: "text.bubble")
+                        Image(systemName: model.thread(id: group.threadId)?.iconSymbolName ?? "folder")
                             .font(.system(size: 15))
                             .foregroundStyle(warm ? t.onWarnContainer : t.text2)
                         Text(group.threadName)

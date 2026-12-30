@@ -346,7 +346,7 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(mathBlocks, [.math(text: "\u{2211} x_i \u{2264} \u{221E}")])
     }
 
-    func testChatLogOfferAndTrajectoryFoldIsolation() {
+    func testChatLogOfferAndTrajectoryIsolation() {
         let asks = AsksTracker()
         let chat = ChatLog(lane: "c", asks: asks)
         let traj = ChatLog(lane: "t", asks: asks)
@@ -357,14 +357,13 @@ final class ChatTests: XCTestCase {
 
         let done: [String: Any] = ["id": 2, "type": "worker", "worker": "w1", "name": "grade", "event": "done", "text": "picked q2", "lane": "t"]
         traj.add(done)
-        chat.fold(done)
-        // Trajectory holds the done card; chat settles the asking card and adds a compact fold link.
+        // Trajectory holds the done card; chat settles the asking card without adding a fold pill.
         XCTAssertEqual(traj.items.count, 1)
-        XCTAssertEqual(chat.items.count, 2)
-        if case .fold(_, let foldText, _) = chat.items[1] {
-            XCTAssertTrue(foldText.contains("grade"))
+        XCTAssertEqual(chat.items.count, 1)
+        if case .worker(_, "asking", _, _, _, _, _, _, let settled, _, _) = chat.items[0] {
+            XCTAssertEqual(settled, "Answered")
         } else {
-            XCTFail("Expected fold pill in chat for trajectory done event")
+            XCTFail("Expected settled asking card in chat")
         }
 
         chat.add(["id": 3, "type": "assistant", "text": "Try the dawn pro."])
@@ -997,23 +996,16 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(diff?.files.last?.binary, true)
     }
 
-    func testTrajectoryRepliesSuppressedWhenUserTurnHasChatReplyAndDedupedWhenTrajectoryOnly() {
+    func testTrajectoryEventsStayInTrajectoryAndOutOfChat() {
         func route(_ ev: [String: Any], chat: ChatLog, traj: ChatLog) {
             if jsonStr(ev, "lane") == "t" {
                 traj.add(ev)
-                chat.fold(ev)
             } else {
                 chat.add(ev)
             }
         }
-        func folds(in log: ChatLog) -> [(text: String, goto: String)] {
-            log.items.compactMap { item in
-                if case .fold(_, let text, let goto) = item { return (text, goto) }
-                return nil
-            }
-        }
 
-        // 1. Production scenario: in-place replaced lane:"c" bubble + 5 interleaved lane:"t" re:<user_id> replies -> zero fold pills.
+        // Interleaved trajectory replies and worker done events stay in trajectory only.
         let prodEvents: [[String: Any]] = [
             ["id": 4570, "type": "user", "text": "check deploys", "lane": "c", "t": 1_700_000_000.0],
             ["id": 4571, "type": "assistant", "text": "Checking...", "lane": "c", "re": 4570, "turn_id": 4570, "t": 1_700_000_001.0],
@@ -1021,93 +1013,19 @@ final class ChatTests: XCTestCase {
             ["id": 4581, "type": "tool_result", "tool_id": "t1", "text": "ok", "error": false, "lane": "c", "turn_id": 4570, "t": 1_700_000_003.0],
             ["id": 4591, "type": "assistant", "text": "Step 2...", "lane": "c", "re": 4570, "turn_id": 4570, "replaces": 4571, "t": 1_700_000_004.0],
             ["id": 4602, "type": "assistant", "text": "traj status 1", "lane": "t", "re": 4570, "why": "your message", "turn": 4602, "t": 1_700_000_005.0],
-            ["id": 4610, "type": "update", "text": "reviewing logs", "lane": "c", "turn_id": 4570, "t": 1_700_000_006.0],
-            ["id": 4612, "type": "assistant", "text": "Step 3...", "lane": "c", "re": 4570, "turn_id": 4570, "replaces": 4591, "t": 1_700_000_007.0],
-            ["id": 4618, "type": "assistant", "text": "traj status 2", "lane": "t", "re": 4570, "why": "your message", "turn": 4618, "t": 1_700_000_008.0],
-            ["id": 4620, "type": "tool", "tool_id": "t2", "name": "Read", "summary": "deploy.log", "lane": "c", "turn_id": 4570, "t": 1_700_000_009.0],
-            ["id": 4621, "type": "tool_result", "tool_id": "t2", "text": "ok", "error": false, "lane": "c", "turn_id": 4570, "t": 1_700_000_010.0],
-            ["id": 4623, "type": "assistant", "text": "traj status 3", "lane": "t", "re": 4570, "why": "your message", "turn": 4623, "t": 1_700_000_011.0],
-            ["id": 4629, "type": "assistant", "text": "traj status 4", "lane": "t", "re": 4570, "why": "your message", "turn": 4629, "t": 1_700_000_012.0],
-            ["id": 4635, "type": "assistant", "text": "traj status 5", "lane": "t", "re": 4570, "why": "your message", "turn": 4635, "t": 1_700_000_013.0],
-            ["id": 4638, "type": "assistant", "text": "All deploys healthy.", "lane": "c", "re": 4570, "turn_id": 4570, "replaces": 4612, "t": 1_700_000_014.0],
-            ["id": 4639, "type": "turn_done", "lane": "c", "turn_id": 4570, "final_id": 4638, "re": 4570, "steps": 5, "tools": 2, "interim": 3, "thoughts": 1, "duration": 14.0, "t": 1_700_000_014.0],
+            ["id": 4603, "type": "worker", "event": "done", "name": "deploy-build", "worker": "w1", "text": "ok", "lane": "t", "t": 1_700_000_005.5],
+            ["id": 4638, "type": "assistant", "text": "All deploys healthy.", "lane": "c", "re": 4570, "turn_id": 4570, "replaces": 4591, "t": 1_700_000_014.0],
+            ["id": 4639, "type": "turn_done", "lane": "c", "turn_id": 4570, "final_id": 4638, "re": 4570, "steps": 2, "tools": 1, "interim": 2, "thoughts": 0, "duration": 14.0, "t": 1_700_000_014.0],
         ]
         let prodChat = ChatLog(lane: "c", compactTurns: true)
         let prodTraj = ChatLog(lane: "t")
         for ev in prodEvents { route(ev, chat: prodChat, traj: prodTraj) }
-        XCTAssertTrue(folds(in: prodChat).isEmpty)
         let prodNonDay = prodChat.items.filter { if case .day = $0 { return false }; return true }
         XCTAssertEqual(prodNonDay.map(\.id), ["e4570", "e4571"])
-        let trajAssistantCount = prodTraj.items.filter { if case .msg(_, "assistant", _, _, _, _, _, _, _, _, _, _, _, _, _) = $0 { return true }; return false }.count
-        XCTAssertEqual(trajAssistantCount, 5)
+        let trajNonDay = prodTraj.items.filter { if case .day = $0 { return false }; return true }
+        XCTAssertEqual(trajNonDay.map(\.id), ["ge4602", "e4602", "e4603"])
 
-        // 2. Live order where trajectory: replies arrive BEFORE the first lane:"c" reply for ev.re.
-        let earlyChat = ChatLog(lane: "c", compactTurns: true)
-        let earlyTraj = ChatLog(lane: "t")
-        route(["id": 100, "type": "user", "text": "start build", "lane": "c", "t": 1_700_000_100.0], chat: earlyChat, traj: earlyTraj)
-        route(["id": 101, "type": "assistant", "text": "traj 1", "lane": "t", "re": 100, "why": "your message", "turn": 101, "t": 1_700_000_101.0], chat: earlyChat, traj: earlyTraj)
-        XCTAssertEqual(folds(in: earlyChat).count, 1)
-        XCTAssertEqual(folds(in: earlyChat).first?.text, "a reply to you")
-        route(["id": 102, "type": "tool", "tool_id": "b1", "name": "Bash", "summary": "build", "lane": "c", "turn_id": 100, "t": 1_700_000_102.0], chat: earlyChat, traj: earlyTraj)
-        route(["id": 103, "type": "tool_result", "tool_id": "b1", "text": "ok", "error": false, "lane": "c", "turn_id": 100, "t": 1_700_000_103.0], chat: earlyChat, traj: earlyTraj)
-        route(["id": 104, "type": "assistant", "text": "traj 2", "lane": "t", "re": 100, "why": "your message", "turn": 104, "t": 1_700_000_104.0], chat: earlyChat, traj: earlyTraj)
-        XCTAssertEqual(folds(in: earlyChat).count, 1)
-        route(["id": 105, "type": "assistant", "text": "Build green.", "lane": "c", "re": 100, "turn_id": 100, "t": 1_700_000_105.0], chat: earlyChat, traj: earlyTraj)
-        route(["id": 106, "type": "turn_done", "lane": "c", "turn_id": 100, "final_id": 105, "re": 100, "steps": 1, "tools": 1, "duration": 5.0, "t": 1_700_000_105.0], chat: earlyChat, traj: earlyTraj)
-        XCTAssertTrue(folds(in: earlyChat).isEmpty)
-        let earlyNonDay = earlyChat.items.filter { if case .day = $0 { return false }; return true }
-        XCTAssertEqual(earlyNonDay.map(\.id), ["e100", "e105"])
-        if case .msg(_, "assistant", _, _, _, _, let anc, _, _, _, _, _, _, _, _) = earlyNonDay[1] {
-            XCTAssertNil(anc)
-        } else {
-            XCTFail("Expected assistant message at index 1")
-        }
-
-        // 3. Mixed fold pill keeps non-reply labels and updates goto when the chat reply arrives.
-        let mixedChat = ChatLog(lane: "c", compactTurns: true)
-        let mixedTraj = ChatLog(lane: "t")
-        route(["id": 200, "type": "user", "text": "deploy", "lane": "c", "t": 1_700_000_200.0], chat: mixedChat, traj: mixedTraj)
-        route(["id": 201, "type": "assistant", "text": "working", "lane": "t", "re": 200, "why": "your message", "turn": 201, "t": 1_700_000_201.0], chat: mixedChat, traj: mixedTraj)
-        route(["id": 202, "type": "worker", "event": "done", "name": "dev", "worker": "w1", "text": "ok", "lane": "t", "t": 1_700_000_202.0], chat: mixedChat, traj: mixedTraj)
-        XCTAssertEqual(folds(in: mixedChat).first?.text, "dev finished and 1 more")
-        route(["id": 203, "type": "assistant", "text": "Deployed.", "lane": "c", "re": 200, "turn_id": 200, "t": 1_700_000_203.0], chat: mixedChat, traj: mixedTraj)
-        XCTAssertEqual(folds(in: mixedChat).count, 1)
-        XCTAssertEqual(folds(in: mixedChat).first?.text, "dev finished")
-        XCTAssertEqual(folds(in: mixedChat).first?.goto, "e202")
-
-        // 4. Trajectory-only user turn (zero lane:"c" replies, multiple interleaved trajectory: replies) -> at most one pill.
-        let trajOnlyChat = ChatLog(lane: "c", compactTurns: true)
-        let trajOnlyTraj = ChatLog(lane: "t")
-        route(["id": 300, "type": "user", "text": "quiet check", "lane": "c", "t": 1_700_000_300.0], chat: trajOnlyChat, traj: trajOnlyTraj)
-        route(["id": 301, "type": "assistant", "text": "traj A", "lane": "t", "re": 300, "why": "your message", "turn": 301, "t": 1_700_000_301.0], chat: trajOnlyChat, traj: trajOnlyTraj)
-        route(["id": 302, "type": "tool", "tool_id": "q1", "name": "Read", "summary": "a.txt", "lane": "c", "turn_id": 300, "t": 1_700_000_302.0], chat: trajOnlyChat, traj: trajOnlyTraj)
-        route(["id": 303, "type": "tool_result", "tool_id": "q1", "text": "ok", "error": false, "lane": "c", "turn_id": 300, "t": 1_700_000_303.0], chat: trajOnlyChat, traj: trajOnlyTraj)
-        route(["id": 304, "type": "assistant", "text": "traj B", "lane": "t", "re": 300, "why": "your message", "turn": 304, "t": 1_700_000_304.0], chat: trajOnlyChat, traj: trajOnlyTraj)
-        route(["id": 305, "type": "update", "text": "still checking", "lane": "c", "turn_id": 300, "t": 1_700_000_305.0], chat: trajOnlyChat, traj: trajOnlyTraj)
-        route(["id": 306, "type": "assistant", "text": "traj C", "lane": "t", "re": 300, "why": "your message", "turn": 306, "t": 1_700_000_306.0], chat: trajOnlyChat, traj: trajOnlyTraj)
-        XCTAssertEqual(folds(in: trajOnlyChat).count, 1)
-        XCTAssertEqual(folds(in: trajOnlyChat).first?.text, "a reply to you")
-        XCTAssertEqual(folds(in: trajOnlyChat).first?.goto, "e301")
-
-        // 5. In-place replaces edits and hidden/trace-only events do not split an open fold pill.
-        let contChat = ChatLog(lane: "c", compactTurns: true)
-        let contTraj = ChatLog(lane: "t")
-        route(["id": 400, "type": "user", "text": "run task", "lane": "c", "t": 1_700_000_400.0], chat: contChat, traj: contTraj)
-        route(["id": 401, "type": "assistant", "text": "Working...", "lane": "c", "re": 400, "turn_id": 400, "t": 1_700_000_401.0], chat: contChat, traj: contTraj)
-        route(["id": 402, "type": "worker", "event": "done", "name": "alpha", "worker": "wa", "text": "ok", "lane": "t", "t": 1_700_000_402.0], chat: contChat, traj: contTraj)
-        route(["id": 403, "type": "assistant", "text": "Progress...", "lane": "c", "re": 400, "turn_id": 400, "replaces": 401, "t": 1_700_000_403.0], chat: contChat, traj: contTraj)
-        route(["id": 404, "type": "tool", "tool_id": "ts", "name": "mcp__seimei__summon", "summary": "x", "lane": "c", "turn_id": 400, "t": 1_700_000_404.0], chat: contChat, traj: contTraj)
-        route(["id": 405, "type": "tool", "tool_id": "tb", "name": "Bash", "summary": "check", "lane": "c", "turn_id": 400, "t": 1_700_000_405.0], chat: contChat, traj: contTraj)
-        route(["id": 406, "type": "tool_result", "tool_id": "tb", "text": "ok", "error": false, "lane": "c", "turn_id": 400, "t": 1_700_000_406.0], chat: contChat, traj: contTraj)
-        route(["id": 407, "type": "voice_end", "lane": "c", "t": 1_700_000_407.0], chat: contChat, traj: contTraj)
-        route(["id": 408, "type": "worker", "event": "replied", "name": "alpha", "worker": "wa", "lane": "c", "t": 1_700_000_408.0], chat: contChat, traj: contTraj)
-        route(["id": 409, "type": "worker", "event": "done", "name": "beta", "worker": "wb", "text": "ok", "lane": "t", "t": 1_700_000_409.0], chat: contChat, traj: contTraj)
-        route(["id": 410, "type": "assistant", "text": "Done.", "lane": "c", "re": 400, "turn_id": 400, "replaces": 403, "t": 1_700_000_410.0], chat: contChat, traj: contTraj)
-        route(["id": 411, "type": "turn_done", "lane": "c", "turn_id": 400, "final_id": 410, "re": 400, "steps": 3, "tools": 1, "interim": 2, "duration": 10.0, "t": 1_700_000_410.0], chat: contChat, traj: contTraj)
-        XCTAssertEqual(folds(in: contChat).count, 1)
-        XCTAssertEqual(folds(in: contChat).first?.text, "alpha finished, beta finished")
-
-        // 6. Trajectory reply before an interleaved Alongside Q&A still clears on the main reply while keeping its quote anchor.
+        // Alongside Q&A interleaved with a main turn still attaches a quote anchor on the main reply.
         let parChat = ChatLog(lane: "c", compactTurns: true)
         let parTraj = ChatLog(lane: "t")
         route(["id": 700, "type": "user", "text": "main task", "lane": "c", "t": 1_700_000_700.0], chat: parChat, traj: parTraj)
@@ -1115,13 +1033,44 @@ final class ChatTests: XCTestCase {
         route(["id": 702, "type": "user", "text": "quick q", "lane": "c", "parallel": true, "t": 1_700_000_702.0], chat: parChat, traj: parTraj)
         route(["id": 703, "type": "assistant", "text": "quick a", "lane": "c", "re": 702, "quick": true, "turn_id": 702, "t": 1_700_000_703.0], chat: parChat, traj: parTraj)
         route(["id": 704, "type": "assistant", "text": "Main done.", "lane": "c", "re": 700, "turn_id": 700, "t": 1_700_000_704.0], chat: parChat, traj: parTraj)
-        XCTAssertTrue(folds(in: parChat).isEmpty)
         if let last = parChat.items.last,
            case .msg(_, "assistant", "Main done.", _, _, _, let anc, _, _, _, _, _, _, _, _) = last {
             XCTAssertNotNil(anc)
         } else {
             XCTFail("Expected main assistant reply with quote anchor")
         }
+    }
+
+    func testProjectThreadIconsAndPayloads() {
+        XCTAssertEqual(ProjectIcons.all.count, 16)
+        XCTAssertEqual(Set(ProjectIcons.all.map(\.key)).count, 16)
+        XCTAssertEqual(Set(ProjectIcons.all.map(\.symbol)).count, 16)
+        XCTAssertEqual(ProjectIcons.symbolName(for: nil), "folder")
+        XCTAssertEqual(ProjectIcons.symbolName(for: ""), "folder")
+        XCTAssertEqual(ProjectIcons.symbolName(for: "unknown-key"), "folder")
+        XCTAssertEqual(ProjectIcons.symbolName(for: "code"), "chevron.left.forwardslash.chevron.right")
+        XCTAssertEqual(ProjectIcons.symbolName(for: "flask"), "flask")
+        XCTAssertEqual(ProjectIcons.symbolName(for: "home"), "house")
+
+        let thWithIcon = ThreadInfo(json: ["id": "t1", "name": "api", "icon": "server"])
+        XCTAssertEqual(thWithIcon?.icon, "server")
+        XCTAssertEqual(thWithIcon?.iconSymbolName, "server.rack")
+
+        let thWithoutIcon = ThreadInfo(json: ["id": "t2", "name": "docs"])
+        XCTAssertNil(thWithoutIcon?.icon)
+        XCTAssertEqual(thWithoutIcon?.iconSymbolName, "folder")
+
+        let createDefault = ThreadInfo.createPayload(name: "docs", cwd: "~/docs", project: "docs", icon: "folder")
+        XCTAssertNil(createDefault["icon"])
+
+        let createCustom = ThreadInfo.createPayload(name: "api", cwd: "~/api", project: "api", icon: "server")
+        XCTAssertEqual(createCustom["icon"] as? String, "server")
+
+        let patchClear = ThreadInfo.patchPayload(name: "api", cwd: "~/api", project: "api", icon: "folder")
+        XCTAssertEqual(patchClear["icon"] as? String, "")
+
+        let patchSet = ThreadInfo.patchPayload(name: "api", cwd: "~/api", project: "api", icon: "database")
+        XCTAssertEqual(patchSet["icon"] as? String, "database")
     }
 
     func testServerContextIntegerParsingAndPreservation() {
@@ -1178,7 +1127,6 @@ final class ChatTests: XCTestCase {
         let route: ([String: Any]) -> Void = { ev in
             if (ev["lane"] as? String) == "t" {
                 traj.add(ev)
-                chat.fold(ev)
             } else {
                 chat.add(ev)
             }
@@ -1195,8 +1143,8 @@ final class ChatTests: XCTestCase {
                "text": "Older context was compacted", "t": 1_700_000_005.0])
         route(["id": 6, "type": "assistant", "text": "All green.", "lane": "c", "re": 1, "turn_id": 1, "t": 1_700_000_006.0])
 
-        let chatFolds = chat.items.filter { if case .fold = $0 { return true }; return false }
-        XCTAssertTrue(chatFolds.isEmpty)
+        let chatNonDay = chat.items.filter { if case .day = $0 { return false }; return true }
+        XCTAssertEqual(chatNonDay.map(\.id), ["e1", "e6"])
         if let last = chat.items.last, case .msg(_, "assistant", "All green.", _, _, _, let anc, _, _, _, _, _, _, _, _) = last {
             XCTAssertNil(anc)
         } else {
@@ -1205,16 +1153,11 @@ final class ChatTests: XCTestCase {
         let trajNotes = traj.items.filter { if case .note = $0 { return true }; return false }
         XCTAssertEqual(trajNotes.count, 4)
 
-        // Actionable warnings and errors remain visible in chat.
+        // Trajectory warnings stay in trajectory; chat errors stay visible in chat.
         route(["id": 7, "type": "system", "level": "warn", "lane": "t",
                "text": "5-hour 80.00% used, resets 14:00", "t": 1_700_000_007.0])
         route(["id": 8, "type": "system", "level": "error", "lane": "c",
                "text": "Turn failed: timeout", "t": 1_700_000_008.0])
-        let warnFolds = chat.items.compactMap { item -> String? in
-            if case .fold(_, let text, _) = item { return text }
-            return nil
-        }
-        XCTAssertEqual(warnFolds, ["5-hour 80.00% used, resets 14:00"])
         let chatErrorNotes = chat.items.compactMap { item -> String? in
             if case .note(_, let text, "error", _, _) = item { return text }
             return nil

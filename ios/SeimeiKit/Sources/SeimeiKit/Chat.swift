@@ -174,7 +174,6 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
         thread: String, threadName: String, sender: String, offer: Bool, voiced: Bool,
         trace: TurnTrace? = nil, tag: MessageTag? = nil
     )
-    case fold(key: String, text: String, goto: String)
     case trig(key: String, text: String)
     case note(key: String, text: String, level: String, count: Int, t: Double)
     case activity(key: String, steps: [ActivityStep])
@@ -201,7 +200,6 @@ public enum ChatItem: Identifiable, Equatable, Sendable {
         switch self {
         case .day(let k, _),
              .msg(let k, _, _, _, _, _, _, _, _, _, _, _, _, _, _),
-             .fold(let k, _, _),
              .trig(let k, _),
              .note(let k, _, _, _, _),
              .activity(let k, _),
@@ -513,10 +511,76 @@ public struct SessionDiffSummary: Equatable, Hashable, Sendable {
     }
 }
 
+/// Shared project thread icon keys and their iOS 17+ SF Symbol names.
+public struct ProjectIconOption: Identifiable, Equatable, Hashable, Sendable {
+    public let key: String
+    public let label: String
+    public let symbol: String
+    public var id: String { key }
+
+    public init(key: String, label: String, symbol: String) {
+        self.key = key
+        self.label = label
+        self.symbol = symbol
+    }
+}
+
+/// Catalog of the 16 shared project thread icons (default `"folder"` when unset or unknown).
+public enum ProjectIcons {
+    public static let defaultKey = "folder"
+
+    public static let all: [ProjectIconOption] = [
+        ProjectIconOption(key: "folder", label: "Folder", symbol: "folder"),
+        ProjectIconOption(key: "code", label: "Code", symbol: "chevron.left.forwardslash.chevron.right"),
+        ProjectIconOption(key: "terminal", label: "Terminal", symbol: "terminal"),
+        ProjectIconOption(key: "server", label: "Server", symbol: "server.rack"),
+        ProjectIconOption(key: "music", label: "Music", symbol: "music.note"),
+        ProjectIconOption(key: "globe", label: "Globe", symbol: "globe"),
+        ProjectIconOption(key: "bot", label: "Bot", symbol: "sparkles"),
+        ProjectIconOption(key: "database", label: "Database", symbol: "cylinder.split.1x2"),
+        ProjectIconOption(key: "flask", label: "Flask", symbol: "flask"),
+        ProjectIconOption(key: "wrench", label: "Wrench", symbol: "wrench.and.screwdriver"),
+        ProjectIconOption(key: "rocket", label: "Rocket", symbol: "paperplane"),
+        ProjectIconOption(key: "book", label: "Book", symbol: "book"),
+        ProjectIconOption(key: "cart", label: "Cart", symbol: "cart"),
+        ProjectIconOption(key: "home", label: "Home", symbol: "house"),
+        ProjectIconOption(key: "cpu", label: "CPU", symbol: "cpu"),
+        ProjectIconOption(key: "shield", label: "Shield", symbol: "shield"),
+    ]
+
+    private static let byKey: [String: ProjectIconOption] = Dictionary(
+        uniqueKeysWithValues: all.map { ($0.key, $0) }
+    )
+
+    public static func normalizedKey(_ raw: String?) -> String {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty,
+              byKey[trimmed] != nil else {
+            return defaultKey
+        }
+        return trimmed
+    }
+
+    public static func symbolName(for raw: String?) -> String {
+        byKey[normalizedKey(raw)]?.symbol ?? "folder"
+    }
+
+    public static func label(for raw: String?) -> String {
+        byKey[normalizedKey(raw)]?.label ?? "Folder"
+    }
+
+    /// Wire value for PATCH/POST: empty string means default/unset.
+    public static func wireValue(for raw: String?) -> String {
+        let key = normalizedKey(raw)
+        return key == defaultKey ? "" : key
+    }
+}
+
 /// Summary of a persistent per-project thread from `api/threads` or SSE `threads`.
 public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let name: String
+    public let icon: String?
     public let state: String
     public let busy: Bool
     public let connected: Bool
@@ -549,6 +613,10 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
     public let turnSteps: Int
     public let turnDoing: String
 
+    public var iconSymbolName: String {
+        ProjectIcons.symbolName(for: icon)
+    }
+
     public var contextPercent: Int? {
         if let context { return context }
         let cap = parseContextCap(contextCap)
@@ -560,6 +628,8 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
         guard let id = json["id"] as? String, !id.isEmpty else { return nil }
         self.id = id
         self.name = jsonStr(json, "name").isEmpty ? id : jsonStr(json, "name")
+        let rawIcon = jsonStr(json, "icon").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.icon = rawIcon.isEmpty ? nil : rawIcon
         let st = jsonStr(json, "state")
         self.state = st
         if let b = json["busy"] as? Bool {
@@ -607,6 +677,64 @@ public struct ThreadInfo: Identifiable, Equatable, Hashable, Sendable {
         self.turnStarted = jsonDouble(json, "turn_started")
         self.turnSteps = max(0, Int(jsonInt64(json, "turn_steps")))
         self.turnDoing = jsonStr(json, "turn_doing")
+    }
+
+    /// Builds a JSON body for `POST /api/threads`; omits `"icon"` when unset or default.
+    public static func createPayload(
+        name: String,
+        cwd: String = "",
+        project: String = "",
+        harness: String = "",
+        model: String = "",
+        effort: String = "",
+        mode: String = "default",
+        instructions: String = "",
+        icon: String? = nil
+    ) -> [String: Any] {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanProject = project.trimmingCharacters(in: .whitespacesAndNewlines)
+        var body: [String: Any] = [
+            "name": cleanName.isEmpty ? cleanProject : cleanName,
+            "cwd": cleanCwd,
+            "project": cleanProject,
+            "mode": mode.isEmpty ? "default" : mode,
+        ]
+        if !harness.isEmpty { body["harness"] = harness }
+        if !model.isEmpty { body["model"] = model }
+        if !effort.isEmpty { body["effort"] = effort }
+        let cleanInstr = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanInstr.isEmpty { body["instructions"] = cleanInstr }
+        let wireIcon = ProjectIcons.wireValue(for: icon)
+        if !wireIcon.isEmpty { body["icon"] = wireIcon }
+        return body
+    }
+
+    /// Builds a JSON body for `PATCH /api/threads/{id}`; sends `""` to clear `"icon"`.
+    public static func patchPayload(
+        name: String,
+        cwd: String,
+        project: String,
+        harness: String = "",
+        model: String = "",
+        effort: String = "",
+        mode: String = "default",
+        instructions: String = "",
+        icon: String? = nil
+    ) -> [String: Any] {
+        let cleanInstr = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        var body: [String: Any] = [
+            "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
+            "cwd": cwd.trimmingCharacters(in: .whitespacesAndNewlines),
+            "project": project.trimmingCharacters(in: .whitespacesAndNewlines),
+            "mode": mode.isEmpty ? "default" : mode,
+            "icon": ProjectIcons.wireValue(for: icon),
+        ]
+        body["instructions"] = cleanInstr.isEmpty ? NSNull() : cleanInstr
+        if !harness.isEmpty { body["harness"] = harness }
+        if !model.isEmpty { body["model"] = model }
+        if !effort.isEmpty { body["effort"] = effort }
+        return body
     }
 }
 
@@ -1068,20 +1196,6 @@ public final class ChatLog {
     private let calendar: Calendar
     private let compactTurns: Bool
 
-    private struct FoldState {
-        var key: String
-        var goto: String
-        var otherGoto: String? = nil
-        var reports: [String] = []
-        var notes: [String] = []
-        var replyRes: Set<Int64> = []
-    }
-
-    private var foldIndex: Int?
-    private var foldStates: [String: FoldState] = [:]
-    private var chatRepliedTo: Set<Int64> = []
-    private var replyFoldKey: [Int64: String] = [:]
-    private var betweenFoldKey: String?
     private var lastUser: Int64 = 0
     private var between = false
     private var turn: Int64 = 0
@@ -1115,8 +1229,6 @@ public final class ChatLog {
     private var notes: [String: Int] = [:]
     private var approvals: [String: Int] = [:]
     private var outcomes: [String: ApprovalDone] = [:]
-    private var doneAt: [String: Double] = [:]
-    private var card: (String, Double)?
     private var msgAt: [Int64: Int] = [:]
     private var itemTurnId: [String: Int64] = [:]
     private var spoken: Set<Int64> = []
@@ -1126,7 +1238,6 @@ public final class ChatLog {
     private var pendingUpdates: [ChatRowUpdate] = []
 
     public static let repeatSeconds: Double = 900.0
-    public static let afterCardSeconds: Double = 300.0
     private static let endedVerbs = [
         "done": "finished", "failed": "failed", "stopped": "was stopped", "interrupted": "was interrupted",
     ]
@@ -1157,11 +1268,9 @@ public final class ChatLog {
     }
 
     @discardableResult
-    private func put(_ item: ChatItem, keepFold: Bool = false) -> Int {
-        if !keepFold { foldIndex = nil }
+    private func put(_ item: ChatItem) -> Int {
         items.append(item)
         lastSaid = nil
-        card = nil
         return items.count - 1
     }
 
@@ -1217,44 +1326,6 @@ public final class ChatLog {
             swarmId: sid, swarmTitle: stitle)
     }
 
-    private func foldText(for state: FoldState) -> String {
-        let all = state.reports + state.notes
-        let shown = Array(all.prefix(max(1, min(3, state.reports.count))))
-        let rest = all.count - shown.count
-        let suffix = rest > 0 ? "\(shown.count > 1 ? "," : "") and \(rest) more" : ""
-        return shown.joined(separator: ", ") + suffix
-    }
-
-    /// Records a chat-lane reply for a user turn and removes any "a reply to you" fold pill already emitted for it.
-    private func markChatReplied(_ re: Int64) {
-        guard lane == "c", re > 0 else { return }
-        chatRepliedTo.insert(re)
-        guard let fKey = replyFoldKey.removeValue(forKey: re),
-              var state = foldStates[fKey] else { return }
-        state.replyRes.remove(re)
-        if state.replyRes.isEmpty {
-            state.notes.removeAll { $0 == "a reply to you" }
-            if let other = state.otherGoto {
-                state.goto = other
-            }
-        }
-        if state.reports.isEmpty && state.notes.isEmpty {
-            foldStates.removeValue(forKey: fKey)
-            let snap = snapshotIndexKeys()
-            items.removeAll { $0.id == fKey }
-            reindex(snap)
-            if betweenFoldKey == fKey {
-                between = false
-                betweenFoldKey = nil
-            }
-        } else {
-            foldStates[fKey] = state
-            if let idx = items.firstIndex(where: { $0.id == fKey }) {
-                items[idx] = .fold(key: fKey, text: foldText(for: state), goto: state.goto)
-            }
-        }
-    }
-
     /// Diagnostic system notices (cache invalidation, compaction) stay in the trajectory and out of chat.
     private func isQuietSystem(_ ev: [String: Any]) -> Bool {
         guard jsonStr(ev, "type") == "system" else { return false }
@@ -1264,62 +1335,6 @@ public final class ChatLog {
             || text == "Older context was compacted"
             || text == "Context compacted."
             || text.hasPrefix("Compacting older context")
-    }
-
-    /// Trajectory events folded into a single summary line in the chat lane.
-    public func fold(_ ev: [String: Any]) {
-        let type = jsonStr(ev, "type")
-        if type == "tool_result" || type == "approval_done" || isQuietSystem(ev) { return }
-        if let (_, done) = card, done > 0, jsonDouble(ev, "t") - done <= ChatLog.afterCardSeconds { return }
-        let replyRe: Int64 = (type == "assistant") ? jsonInt64(ev, "re") : 0
-        if replyRe > 0 {
-            if chatRepliedTo.contains(replyRe) { return }
-            if let existingKey = replyFoldKey[replyRe], foldStates[existingKey] != nil { return }
-        }
-        let label: String
-        switch type {
-        case "worker":
-            let evName = jsonStr(ev, "event")
-            label = "\(jsonStr(ev, "name")) \(ChatLog.endedVerbs[evName] ?? evName)"
-        case "system":
-            let txt = noteText(ev)
-            label = txt.hasSuffix(".") ? String(txt.dropLast()) : txt
-        case "rate_limit":
-            label = limitText(ev)
-        case "assistant":
-            label = replyRe > 0 ? "a reply to you" : ""
-        default:
-            label = ""
-        }
-        if label.isEmpty && foldIndex == nil { return }
-        daily(jsonDouble(ev, "t"))
-        let key = keyOf(ev)
-        if foldIndex == nil {
-            let fKey = "f\(key)"
-            foldIndex = put(.fold(key: fKey, text: "", goto: key), keepFold: true)
-            foldStates[fKey] = FoldState(key: fKey, goto: key)
-            activityIndex = nil
-            betweenFoldKey = between ? nil : fKey
-            between = true
-        }
-        guard let idx = foldIndex, idx < items.count,
-              case .fold(let fKey, _, _) = items[idx],
-              var state = foldStates[fKey] else { return }
-        if replyRe > 0 {
-            state.replyRes.insert(replyRe)
-            replyFoldKey[replyRe] = fKey
-        } else if !label.isEmpty && state.otherGoto == nil {
-            state.otherGoto = key
-        }
-        if !label.isEmpty {
-            if type == "worker" {
-                if !state.reports.contains(label) { state.reports.append(label) }
-            } else {
-                if !state.notes.contains(label) { state.notes.append(label) }
-            }
-        }
-        foldStates[fKey] = state
-        items[idx] = .fold(key: fKey, text: foldText(for: state), goto: state.goto)
     }
 
     public func add(_ ev: [String: Any]) {
@@ -1349,9 +1364,6 @@ public final class ChatLog {
                 by: jsonStr(ev, "by")
             )
             outcomes[aid] = done
-            let at = t > 0 ? t : Date().timeIntervalSince1970
-            doneAt[aid] = at
-            if card?.0 == aid { card = (aid, at) }
             if let idx = approvals[aid],
                case .approval(let k, let a, let who, let act, let tgt, let det, let exp, _, let opts, let sub, let suba, _, let sec, let w, let sid, let stitle) = items[idx] {
                 items[idx] = .approval(
@@ -1498,7 +1510,7 @@ public final class ChatLog {
                 items[idx] = .activity(key: k, steps: steps + [step])
                 tools[call.id] = idx
             } else {
-                let idx = put(.activity(key: key, steps: [step]), keepFold: compactTurns)
+                let idx = put(.activity(key: key, steps: [step]))
                 if evTurnId > 0 {
                     itemTurnId[key] = evTurnId
                     liveActivityByTurn[evTurnId] = idx
@@ -1544,7 +1556,7 @@ public final class ChatLog {
             if let idx = existingIdx, case .activity(let k, let steps) = items[idx] {
                 items[idx] = .activity(key: k, steps: steps + [step])
             } else {
-                let idx = put(.activity(key: key, steps: [step]), keepFold: compactTurns)
+                let idx = put(.activity(key: key, steps: [step]))
                 if evTurnId > 0 {
                     itemTurnId[key] = evTurnId
                     liveActivityByTurn[evTurnId] = idx
@@ -1567,10 +1579,6 @@ public final class ChatLog {
             let text = jsonStr(ev, "text")
             if id > 0 { said[id] = text }
             let re = jsonInt64(ev, "re")
-            if type == "assistant" {
-                if re > 0 { markChatReplied(re) }
-                if fId == 0 && evTurnId > 0 { markChatReplied(evTurnId) }
-            }
             if type == "assistant" && !isQuick && re > 0, let hKey = handoffNoteKey.removeValue(forKey: re) {
                 let snap = snapshotIndexKeys()
                 items.removeAll { $0.id == hKey }
@@ -1679,15 +1687,12 @@ public final class ChatLog {
             if type == "user" {
                 if isParallel {
                     between = true
-                    betweenFoldKey = nil
                 } else {
                     lastUser = id
                     between = false
-                    betweenFoldKey = nil
                 }
             } else if anchor != nil && !isQuick {
                 between = false
-                betweenFoldKey = nil
             }
             let isVoice = (ev["voice"] as? Bool) ?? false
             if type == "user" && isVoice { spoken.insert(id) }
@@ -1728,7 +1733,6 @@ public final class ChatLog {
 
         if jsonStr(ev, "lane") != "c" {
             between = true
-            betweenFoldKey = nil
         }
 
         switch type {
@@ -1801,7 +1805,6 @@ public final class ChatLog {
                 done: done, secret: sec, worker: jsonStr(ev, "worker"),
                 swarmId: jsonStr(ev, "swarm_id"), swarmTitle: jsonStr(ev, "swarm_title")
             ))
-            card = (aid, doneAt[aid] ?? 0.0)
         case "swarm":
             // A swarm lifecycle or board event (swarm.rs): the card opens the swarm's page.
             put(.swarm(
@@ -1821,19 +1824,17 @@ public final class ChatLog {
     }
 
     private struct IndexSnapshot {
-        let foldKey: String?
         let activityKey: String?
         let liveActKeys: [Int64: String]
     }
 
     private func snapshotIndexKeys() -> IndexSnapshot {
-        let foldKey = foldIndex.flatMap { $0 < items.count ? items[$0].id : nil }
         let actKey = activityIndex.flatMap { $0 < items.count ? items[$0].id : nil }
         var liveKeys: [Int64: String] = [:]
         for (tid, idx) in liveActivityByTurn where idx < items.count {
             liveKeys[tid] = items[idx].id
         }
-        return IndexSnapshot(foldKey: foldKey, activityKey: actKey, liveActKeys: liveKeys)
+        return IndexSnapshot(activityKey: actKey, liveActKeys: liveKeys)
     }
 
     /// Drops redundant quote chips on quick replies that are now directly adjacent to their Alongside question.
@@ -2263,7 +2264,6 @@ public final class ChatLog {
     }
 
     private func reindex(_ snap: IndexSnapshot) {
-        foldIndex = nil
         activityIndex = nil
         liveActivityByTurn.removeAll(keepingCapacity: true)
         tools.removeAll(keepingCapacity: true)
@@ -2274,7 +2274,6 @@ public final class ChatLog {
         for (tid, k) in snap.liveActKeys { turnByActKey[k] = tid }
         for (i, item) in items.enumerated() {
             let k = item.id
-            if k == snap.foldKey { foldIndex = i }
             if k == snap.activityKey { activityIndex = i }
             if let tid = turnByActKey[k] { liveActivityByTurn[tid] = i }
             switch item {
@@ -2528,7 +2527,7 @@ public func doingPhrase(_ tool: String) -> String {
 }
 
 private let pluginToolPrefixes = [
-    "mcp__desktop__", "mcp__browser__", "mcp__computer__", "mcp__music__", "mcp__queue__",
+    "mcp__desktop__", "mcp__browser__", "mcp__music__", "mcp__queue__",
 ]
 
 private func normalizeToolName(_ tool: String) -> String {

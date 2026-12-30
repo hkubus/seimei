@@ -1456,8 +1456,6 @@ struct ChatRowView: View {
                     voiced: voiced, trace: trace, tag: tag
                 )
             }
-        case .fold(_, let text, let goto):
-            foldRow(text: text, goto: goto)
         case .trig(_, let text):
             triggerRow(text)
         case .note(_, let text, let level, let count, _):
@@ -1803,25 +1801,6 @@ struct ChatRowView: View {
         }
         .buttonStyle(.plain)
         .padding(.top, 4)
-    }
-
-    private func foldRow(text: String, goto: String) -> some View {
-        Button {
-            model.showLane("t", goto: goto)
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "arrow.triangle.branch").font(.caption2)
-                Text(text).font(.caption).lineLimit(2)
-                Spacer()
-                Image(systemName: "chevron.right").font(.caption2)
-            }
-            .foregroundStyle(t.text3)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(t.container, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        }
-        .buttonStyle(.plain)
     }
 
     private func triggerRow(_ text: String) -> some View {

@@ -1,7 +1,7 @@
 import SeimeiKit
 import SwiftUI
 
-/// Root authenticated shell: Liquid Glass top controls, Chat/Trajectory/Tasks lanes, full-height edge-swipe drawer, and detail stack.
+/// Root authenticated shell: Liquid Glass top controls, Chat/Trajectory shell, full-height edge-swipe drawer, and detail stack.
 struct MainView: View {
     @Bindable var model: Model
     @Environment(\.tokens) private var t
@@ -29,7 +29,6 @@ struct MainView: View {
     @State private var drawerOpen = false
     @State private var containerWidth: CGFloat = 390
     @State private var visitedTrajectory = false
-    @State private var visitedTasks = false
     @GestureState(resetTransaction: Transaction(animation: Motion.spring))
     private var dragState: DrawerDragState = .inactive
     @State private var gestureTracker = DrawerGestureTracker()
@@ -94,9 +93,6 @@ struct MainView: View {
                 .safeAreaInset(edge: .top, spacing: 0) {
                     VStack(spacing: 0) {
                         topHeader
-                        if model.destination == .chat {
-                            laneTabs
-                        }
                         if model.showUpdateBanner {
                             updateBanner
                         }
@@ -156,6 +152,9 @@ struct MainView: View {
         if model.online && !model.dispatcherConnected && model.destination == .chat && model.activeThreadId == nil {
             return ("Session starting\u{2026}", t.primary)
         }
+        if model.destination == .chat && model.chatLane == "t" {
+            return ("Trajectory", t.primary)
+        }
         return nil
     }
 
@@ -195,6 +194,10 @@ struct MainView: View {
                     .transition(.scale(scale: 0.8).combined(with: .opacity))
             }
 
+            if model.destination == .chat {
+                trajectoryToggleButton
+            }
+
             if model.destination == .chat, let tid = model.activeThreadId {
                 Button {
                     model.settingsThreadId = tid
@@ -214,6 +217,34 @@ struct MainView: View {
         .padding(.top, 4)
         .padding(.bottom, 6)
         .animation(Motion.snappy, value: model.online)
+        .animation(Motion.snappy, value: model.chatLane)
+    }
+
+    @ViewBuilder
+    private var trajectoryToggleButton: some View {
+        let isTraj = model.chatLane == "t"
+        Button {
+            withAnimation(Motion.snappy) {
+                model.chatLane = isTraj ? "c" : "t"
+            }
+        } label: {
+            let icon = Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(isTraj ? t.onPrimary : t.text)
+                .frame(width: 42, height: 42)
+            if isTraj {
+                icon
+                    .background(t.primary, in: Circle())
+                    .contentShape(Circle())
+            } else {
+                icon
+                    .glassSurface(in: Circle(), tint: t.container, interactive: true)
+                    .contentShape(Circle())
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isTraj ? "Show chat" : "Show trajectory")
+        .accessibilityAddTraits(isTraj ? .isSelected : [])
     }
 
     private var updateBanner: some View {
@@ -260,45 +291,6 @@ struct MainView: View {
         let commit = model.serverBuild.buildCommit.map { " (\($0))" } ?? ""
         let prefix = proto.isEmpty ? "Rebuild in Xcode" : "Server \(proto)\(commit) · app v\(AppInfo.clientProtocol) - rebuild in Xcode"
         return prefix
-    }
-
-    /// Chat | Trajectory | Tasks lane tabs matching Android's LaneTabs.
-    private var laneTabs: some View {
-        HStack(spacing: 4) {
-            laneTab(label: "Chat", id: "c")
-            laneTab(label: "Trajectory", id: "t")
-            laneTab(label: "Tasks", id: "k")
-            Spacer()
-        }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 2)
-    }
-
-    private func laneTab(label: String, id: String) -> some View {
-        let selected = model.chatLane == id
-        return Button {
-            withAnimation(Motion.spring) {
-                model.chatLane = id
-            }
-        } label: {
-            VStack(spacing: 0) {
-                Text(label)
-                    .font(.system(size: 14, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? t.text : t.text3)
-                    .padding(.horizontal, 12)
-                    .frame(height: 38)
-                UnevenRoundedRectangle(
-                    topLeadingRadius: 3, bottomLeadingRadius: 0,
-                    bottomTrailingRadius: 0, topTrailingRadius: 3
-                )
-                .fill(selected ? t.primary : Color.clear)
-                .frame(height: 3)
-                .padding(.horizontal, 8)
-            }
-            .fixedSize(horizontal: true, vertical: false)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 
     // MARK: - Scrim & Interactive Drawer Gestures
@@ -479,6 +471,8 @@ struct MainView: View {
                 chatLanesContent
             case .search:
                 SearchView(model: model)
+            case .tasks:
+                TasksView(model: model)
             case .agents:
                 AgentsView(model: model)
             case .watches:
@@ -507,7 +501,7 @@ struct MainView: View {
     @ViewBuilder
     private var chatLanesContent: some View {
         ZStack {
-            let isChat = model.chatLane != "t" && model.chatLane != "k"
+            let isChat = model.chatLane != "t"
             ChatView(model: model, lane: "c")
                 .opacity(isChat ? 1 : 0)
                 .allowsHitTesting(isChat)
@@ -522,19 +516,9 @@ struct MainView: View {
                     .accessibilityHidden(!isTraj)
                     .zIndex(isTraj ? 1 : 0)
             }
-
-            if visitedTasks || model.chatLane == "k" {
-                let isTasks = model.chatLane == "k"
-                TasksView(model: model)
-                    .opacity(isTasks ? 1 : 0)
-                    .allowsHitTesting(isTasks)
-                    .accessibilityHidden(!isTasks)
-                    .zIndex(isTasks ? 1 : 0)
-            }
         }
         .onChange(of: model.chatLane, initial: true) { _, lane in
             if lane == "t" { visitedTrajectory = true }
-            if lane == "k" { visitedTasks = true }
         }
     }
 
@@ -542,6 +526,7 @@ struct MainView: View {
         switch model.destination {
         case .chat: return model.activeThread?.name ?? model.brand
         case .search: return "Search"
+        case .tasks: return "Tasks"
         case .agents: return "Agents"
         case .watches: return "Watches"
         case .files: return "Files"
@@ -623,20 +608,61 @@ struct DrawerSheet: View {
         }
     }
 
-    private var recentAgents: [RecentAgent] {
+    private struct AgentProjectGroup: Identifiable {
+        let key: String
+        let title: String
+        let agents: [RecentAgent]
+        let minRank: Int
+        let maxUpdated: Double
+        let isOther: Bool
+        var id: String { key }
+    }
+
+    private var recentAgentGroups: [AgentProjectGroup] {
         // Swarm members and thread-owned workers show in their group, not as standalone rows.
         let ws = model.workers
             .filter { !$0.archived && $0.state != "released" && $0.swarmId.isEmpty && $0.ownerThread.isEmpty }
             .map(RecentAgent.worker)
         let ss = model.sessions.filter { !$0.archived }.map(RecentAgent.session)
-        return Array((ws + ss).sorted {
+        let top = Array((ws + ss).sorted {
             if $0.rank != $1.rank { return $0.rank < $1.rank }
             return $0.updated > $1.updated
-        }.prefix(4))
-    }
+        }.prefix(6))
 
-    private var recentWatches: [WatchRule] {
-        Array(model.watches.prefix(3))
+        var order: [String] = []
+        var titles: [String: String] = [:]
+        var grouped: [String: [RecentAgent]] = [:]
+        for agent in top {
+            let raw = agent.project.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isOther = raw.isEmpty
+            let key = isOther ? "__other__" : raw.lowercased()
+            if grouped[key] == nil {
+                order.append(key)
+                titles[key] = isOther ? "Other" : raw
+            }
+            grouped[key, default: []].append(agent)
+        }
+
+        return order.compactMap { key -> AgentProjectGroup? in
+            guard let list = grouped[key], !list.isEmpty else { return nil }
+            let sorted = list.sorted {
+                if $0.rank != $1.rank { return $0.rank < $1.rank }
+                return $0.updated > $1.updated
+            }
+            return AgentProjectGroup(
+                key: key,
+                title: titles[key] ?? "Other",
+                agents: sorted,
+                minRank: sorted.map(\.rank).min() ?? 2,
+                maxUpdated: sorted.map(\.updated).max() ?? 0,
+                isOther: key == "__other__"
+            )
+        }.sorted { a, b in
+            if a.minRank != b.minRank { return a.minRank < b.minRank }
+            if a.isOther != b.isOther { return !a.isOther }
+            if a.maxUpdated != b.maxUpdated { return a.maxUpdated > b.maxUpdated }
+            return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+        }
     }
 
     var body: some View {
@@ -649,11 +675,11 @@ struct DrawerSheet: View {
                         brandAndThreadsSection
                         drawerRule
                         searchItem
+                        tasksItem
                         drawerRule
                         agentsSection
                         drawerRule
-                        watchesSection
-                        drawerRule
+                        watchesItem
                         filesItem
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -775,6 +801,10 @@ struct DrawerSheet: View {
                         close()
                     } label: {
                         HStack(spacing: 10) {
+                            Image(systemName: th.iconSymbolName)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(isSelected ? t.onPrimaryContainer : (isAsk ? t.onWarnContainer : t.text3))
+                                .frame(width: 22, height: 22)
                             Text(th.name)
                                 .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
                                 .foregroundStyle(rowFg)
@@ -869,16 +899,22 @@ struct DrawerSheet: View {
                                 withAnimation(Motion.snappy) { model.selectThread(th.id) }
                                 close()
                             } label: {
-                                Text(th.name)
-                                    .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
-                                    .foregroundStyle(isSelected ? t.onPrimaryContainer : t.text3)
-                                    .lineLimit(1)
-                                    .padding(.leading, 28)
-                                    .padding(.trailing, 16)
-                                    .frame(minHeight: 48)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(isSelected ? t.primaryContainer : Color.clear, in: Capsule())
-                                    .contentShape(Capsule())
+                                HStack(spacing: 10) {
+                                    Image(systemName: th.iconSymbolName)
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(isSelected ? t.onPrimaryContainer : t.text3)
+                                        .frame(width: 20, height: 20)
+                                    Text(th.name)
+                                        .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
+                                        .foregroundStyle(isSelected ? t.onPrimaryContainer : t.text3)
+                                        .lineLimit(1)
+                                }
+                                .padding(.leading, 24)
+                                .padding(.trailing, 16)
+                                .frame(minHeight: 48)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(isSelected ? t.primaryContainer : Color.clear, in: Capsule())
+                                .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                             .contextMenu {
@@ -906,55 +942,67 @@ struct DrawerSheet: View {
     }
 
     @ViewBuilder
-    private var agentsSection: some View {
-        sectionHeader("Agents", selected: model.destination == .agents && model.navPath.isEmpty) {
-            select(.agents)
-        }
-        ForEach(recentAgents) { agent in
-            let isSelected: Bool = {
-                switch agent {
-                case .worker(let w): return model.navPath.last == .worker(w.id)
-                case .session(let s): return model.navPath.last == .session(s.pid)
-                }
-            }()
-            let timeText: String = {
-                guard agent.updated > 0 else { return "" }
-                return agent.uiState == "done" ? whenText(agent.updated) : shortAge(agent.updated)
-            }()
-            drawerItem(
-                label: agent.name,
-                sub: (agent.project.isEmpty || agent.project == agent.name) ? "" : agent.project,
-                selected: isSelected,
-                trailText: timeText
-            ) {
-                agentMiniTile(agent)
-            } action: {
-                withAnimation(Motion.snappy) {
-                    switch agent {
-                    case .worker(let w): model.openWorker(w.id)
-                    case .session(let s): model.openSession(s.pid)
-                    }
-                }
-                close()
-            }
+    private var tasksItem: some View {
+        drawerItem(label: "Tasks", selected: model.destination == .tasks && model.navPath.isEmpty) {
+            Image(systemName: "checklist").font(.system(size: 16))
+        } action: {
+            select(.tasks)
         }
     }
 
     @ViewBuilder
-    private var watchesSection: some View {
-        sectionHeader("Watches", selected: model.destination == .watches && model.navPath.isEmpty) {
-            select(.watches)
+    private var agentsSection: some View {
+        sectionHeader("Agents", selected: model.destination == .agents && model.navPath.isEmpty) {
+            select(.agents)
         }
-        ForEach(recentWatches) { rule in
-            drawerItem(
-                label: rule.title.isEmpty ? rule.sub : rule.title,
-                selected: false,
-                trailText: (rule.group == "time" && rule.at > 0) ? dueLabel(rule.at) : ""
-            ) {
-                Image(systemName: watchIcon(rule.group)).font(.system(size: 16))
-            } action: {
-                select(.watches)
+        ForEach(Array(recentAgentGroups.enumerated()), id: \.element.id) { idx, group in
+            Text(group.title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(t.text3)
+                .lineLimit(1)
+                .padding(.horizontal, 16)
+                .padding(.top, idx == 0 ? 4 : 8)
+                .padding(.bottom, 2)
+            ForEach(group.agents) { agent in
+                let isSelected: Bool = {
+                    switch agent {
+                    case .worker(let w): return model.navPath.last == .worker(w.id)
+                    case .session(let s): return model.navPath.last == .session(s.pid)
+                    }
+                }()
+                let timeText: String = {
+                    guard agent.updated > 0 else { return "" }
+                    return agent.uiState == "done" ? whenText(agent.updated) : shortAge(agent.updated)
+                }()
+                drawerItem(
+                    label: agent.name,
+                    selected: isSelected,
+                    trailText: timeText
+                ) {
+                    agentMiniTile(agent)
+                } action: {
+                    withAnimation(Motion.snappy) {
+                        switch agent {
+                        case .worker(let w): model.openWorker(w.id)
+                        case .session(let s): model.openSession(s.pid)
+                        }
+                    }
+                    close()
+                }
             }
+        }
+    }
+
+    private var watchesItem: some View {
+        let count = model.watches.count
+        return drawerItem(
+            label: "Watches",
+            selected: model.destination == .watches && model.navPath.isEmpty,
+            badge: count > 0 ? (count > 99 ? "99+" : "\(count)") : nil
+        ) {
+            Image(systemName: "bell.badge").font(.system(size: 16))
+        } action: {
+            select(.watches)
         }
     }
 
@@ -1060,11 +1108,16 @@ struct DrawerSheet: View {
                         .tint(selected ? t.onPrimaryContainer : t.primary)
                 } else if let badge {
                     Text(badge)
-                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
                         .foregroundStyle(badgeWarn ? t.onWarn : (selected ? t.onPrimaryContainer : t.primary))
-                        .padding(.horizontal, badgeWarn ? 7 : 0)
-                        .padding(.vertical, badgeWarn ? 2 : 0)
-                        .background(badgeWarn ? AnyShapeStyle(t.warn) : AnyShapeStyle(Color.clear), in: Capsule())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            badgeWarn
+                                ? AnyShapeStyle(t.warn)
+                                : AnyShapeStyle(selected ? t.onPrimaryContainer.opacity(0.15) : t.containerHigh),
+                            in: Capsule()
+                        )
                 } else if !trailText.isEmpty {
                     Text(trailText)
                         .font(.system(size: 12).monospacedDigit())

@@ -108,6 +108,9 @@ public struct SwarmInfo: Identifiable, Equatable, Hashable, Sendable {
     /// Members still working: starting, running or asking.
     public var busyCount: Int { members.filter { $0.isBusy }.count }
     public var hasAsking: Bool { members.contains { $0.state == "asking" } }
+    public var isActive: Bool {
+        status == "running" || status == "paused" || hasAsking || busyCount > 0
+    }
 
     /// The status as a short word for cards.
     public var statusText: String {

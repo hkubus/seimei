@@ -76,6 +76,37 @@ public struct Api {
         try await call(path, method: "DELETE", body: nil)
     }
 
+    /// Creates a project thread via `POST /api/threads`.
+    public func createThread(
+        name: String,
+        cwd: String = "",
+        project: String = "",
+        harness: String = "",
+        model: String = "",
+        effort: String = "",
+        mode: String = "default",
+        instructions: String = "",
+        icon: String? = nil
+    ) async throws -> [String: Any] {
+        let body = ThreadInfo.createPayload(
+            name: name,
+            cwd: cwd,
+            project: project,
+            harness: harness,
+            model: model,
+            effort: effort,
+            mode: mode,
+            instructions: instructions,
+            icon: icon
+        )
+        return try await post("api/threads", body)
+    }
+
+    /// Updates a project thread via `PATCH /api/threads/{id}`.
+    public func updateThread(id: String, body: [String: Any]) async throws -> [String: Any] {
+        try await patch("api/threads/\(Api.escape(id))", body)
+    }
+
     /// Fetches the server's registered slash commands (`GET /api/commands`).
     public func commands() async throws -> [SlashCommand] {
         let request = try buildRequest("api/commands", method: "GET", timeout: 30)

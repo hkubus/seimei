@@ -239,6 +239,42 @@ struct DetailPendingBubble: View {
 
 // MARK: - Project Thread Settings & Create/Edit Sheets
 
+/// Compact 4x4 icon grid picker for project threads.
+private struct ProjectIconPicker: View {
+    let selectedKey: String
+    var tileBackground: Color? = nil
+    let onSelect: (String) -> Void
+    @Environment(\.tokens) private var t
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
+
+    var body: some View {
+        let baseBg = tileBackground ?? t.containerHigh
+        LazyVGrid(columns: columns, spacing: 8) {
+            ForEach(ProjectIcons.all) { opt in
+                let isSelected = selectedKey == opt.key
+                Button {
+                    onSelect(opt.key)
+                } label: {
+                    Image(systemName: opt.symbol)
+                        .font(.system(size: 17, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? t.onPrimary : t.text2)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(
+                            isSelected ? t.primary : baseBg,
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(opt.label)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+    }
+}
+
 private let threadModeOptions: [(id: String, label: String, note: String)] = [
     ("plan", "Plan first", "Propose a plan first"),
     ("default", "Ask first", "Ask before edits and commands"),
@@ -307,6 +343,29 @@ struct ThreadSettingsSheet: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("Icon")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(t.text3)
+                                Spacer()
+                                Text(ProjectIcons.label(for: th.icon))
+                                    .font(.caption)
+                                    .foregroundStyle(t.text3)
+                            }
+                            ProjectIconPicker(
+                                selectedKey: ProjectIcons.normalizedKey(th.icon),
+                                tileBackground: t.container
+                            ) { key in
+                                let wire = ProjectIcons.wireValue(for: key)
+                                Task {
+                                    error = await model.updateProjectThread(id: th.id, body: ["icon": wire])
+                                }
+                            }
+                        }
+                        .padding(14)
+                        .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                         Button { showEdit = true } label: {
                             VStack(spacing: 10) {
@@ -474,6 +533,7 @@ struct ThreadFormSheet: View {
     @State private var name: String
     @State private var cwd: String
     @State private var project: String
+    @State private var selectedIcon: String
     @State private var projectTouched: Bool
     @State private var selectedHarness: String
     @State private var selectedModel: String
@@ -491,6 +551,7 @@ struct ThreadFormSheet: View {
             _name = State(initialValue: th.name)
             _cwd = State(initialValue: th.cwd)
             _project = State(initialValue: th.project)
+            _selectedIcon = State(initialValue: ProjectIcons.normalizedKey(th.icon))
             _projectTouched = State(initialValue: true)
             _selectedHarness = State(initialValue: th.harness)
             _selectedModel = State(initialValue: th.model)
@@ -503,6 +564,7 @@ struct ThreadFormSheet: View {
             _name = State(initialValue: "")
             _cwd = State(initialValue: "")
             _project = State(initialValue: "")
+            _selectedIcon = State(initialValue: ProjectIcons.defaultKey)
             _projectTouched = State(initialValue: false)
             let h = jsonStr(def, "harness")
             _selectedHarness = State(initialValue: h.isEmpty ? model.harness : h)
@@ -589,6 +651,17 @@ struct ThreadFormSheet: View {
                         .padding(.vertical, 12)
                         .background(t.containerHigh, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .onChange(of: cwd) { _, _ in syncDerivedProject() }
+
+                    HStack {
+                        fieldLabel("Icon")
+                        Spacer()
+                        Text(ProjectIcons.label(for: selectedIcon))
+                            .font(.caption)
+                            .foregroundStyle(t.text3)
+                    }
+                    ProjectIconPicker(selectedKey: selectedIcon) { key in
+                        selectedIcon = key
+                    }
 
                     if editing != nil {
                         fieldLabel("Display name")
@@ -852,21 +925,17 @@ struct ThreadFormSheet: View {
         error = nil
         Task {
             if let existing = editing {
-                let cleanInstr = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
-                var body: [String: Any] = [
-                    "name": cleanName,
-                    "cwd": cleanCwd,
-                    "project": cleanProj,
-                    "mode": selectedMode.isEmpty ? "default" : selectedMode,
-                ]
-                if cleanInstr.isEmpty {
-                    body["instructions"] = NSNull()
-                } else {
-                    body["instructions"] = cleanInstr
-                }
-                if !selectedHarness.isEmpty { body["harness"] = selectedHarness }
-                if !selectedModel.isEmpty { body["model"] = selectedModel }
-                if !selectedEffort.isEmpty { body["effort"] = selectedEffort }
+                let body = ThreadInfo.patchPayload(
+                    name: cleanName,
+                    cwd: cleanCwd,
+                    project: cleanProj,
+                    harness: selectedHarness,
+                    model: selectedModel,
+                    effort: selectedEffort,
+                    mode: selectedMode,
+                    instructions: instructions,
+                    icon: selectedIcon
+                )
                 error = await model.updateProjectThread(id: existing.id, body: body)
                 submitting = false
                 if error == nil { dismiss() }
@@ -879,7 +948,8 @@ struct ThreadFormSheet: View {
                     model: selectedModel,
                     effort: selectedEffort,
                     mode: selectedMode,
-                    instructions: instructions
+                    instructions: instructions,
+                    icon: selectedIcon
                 )
                 submitting = false
                 if error == nil { dismiss() }

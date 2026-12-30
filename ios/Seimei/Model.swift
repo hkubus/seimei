@@ -22,6 +22,7 @@ struct Answer {
 enum Destination: Hashable {
     case chat
     case search
+    case tasks
     case agents
     case watches
     case files
@@ -201,7 +202,7 @@ final class Model {
             sendPresence(focused: true)
         }
     }
-    /// Active lane inside Chat: "c" (Chat), "t" (Trajectory), "k" (Tasks).
+    /// Active lane inside Chat: "c" (Chat) or "t" (Trajectory).
     var chatLane: String = "c" {
         didSet {
             if chatLane == "c" && destination == .chat && activeThreadId == nil && navPath.isEmpty { unreadChat = 0 }
@@ -1256,13 +1257,10 @@ final class Model {
         publishLogs()
     }
 
-    /// Routes events to their lane matching Android (`BaseModel.kt route`): `"t"` events go to Trajectory and fold
-    /// into Chat; chat events stay in Chat. A swarm event is trajectory material too (events.rs apply_lane), so
-    /// an old event without the lane tag still never shows as a chat card per hop.
+    /// Routes events to their lane: `"t"` and swarm events go to Trajectory; chat events stay in Chat.
     private func routeEvent(_ ev: [String: Any]) {
         if jsonStr(ev, "lane") == "t" || jsonStr(ev, "type") == "swarm" {
             trajLog.add(ev)
-            chatLog.fold(ev)
         } else {
             chatLog.add(ev)
         }
@@ -1437,7 +1435,6 @@ final class Model {
         }
         if jsonStr(ev, "lane") == "t" || type == "swarm" {
             cache.trajLog.add(ev)
-            cache.chatLog.fold(ev)
         } else {
             cache.chatLog.add(ev)
         }
@@ -1800,13 +1797,20 @@ final class Model {
 
     func navigate(to dest: Destination) {
         navPath = []
+        if dest == .tasks {
+            tasksShowAllProjects = true
+        }
         destination = dest
     }
 
     func showLane(_ lane: String, goto key: String? = nil) {
+        if lane == "k" {
+            navigate(to: .tasks)
+            return
+        }
         navPath = []
         destination = .chat
-        chatLane = lane
+        chatLane = lane == "t" ? "t" : "c"
         if let key {
             jumpToItem(key)
         }
@@ -1857,11 +1861,11 @@ final class Model {
         }
     }
 
-    /// Switches the unified Chat/Trajectory/Tasks shell between Main (`nil`) and a project thread.
+    /// Switches the Chat/Trajectory shell between Main (`nil`) and a project thread, resetting to Chat unless a lane is passed.
     func selectThread(_ targetId: String?, lane: String? = nil, goto key: String? = nil) {
         navPath = []
         destination = .chat
-        if let lane { chatLane = lane }
+        chatLane = lane == "t" ? "t" : "c"
         if activeThreadId != targetId {
             parkActiveConversation()
             let next: ConversationCache
@@ -2390,7 +2394,8 @@ final class Model {
         model: String,
         effort: String,
         mode: String,
-        instructions: String
+        instructions: String,
+        icon: String? = nil
     ) async -> String? {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2398,19 +2403,18 @@ final class Model {
         guard !cleanName.isEmpty || !cleanProject.isEmpty || !cleanCwd.isEmpty else {
             return "Project or folder is required."
         }
-        var body: [String: Any] = [
-            "name": cleanName.isEmpty ? cleanProject : cleanName,
-            "cwd": cleanCwd,
-            "project": cleanProject,
-            "mode": mode.isEmpty ? "default" : mode,
-        ]
-        if !harness.isEmpty { body["harness"] = harness }
-        if !model.isEmpty { body["model"] = model }
-        if !effort.isEmpty { body["effort"] = effort }
-        let cleanInstr = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanInstr.isEmpty { body["instructions"] = cleanInstr }
         do {
-            let r = try await api.post("api/threads", body)
+            let r = try await api.createThread(
+                name: cleanName,
+                cwd: cleanCwd,
+                project: cleanProject,
+                harness: harness,
+                model: model,
+                effort: effort,
+                mode: mode,
+                instructions: instructions,
+                icon: icon
+            )
             guard let row = r["thread"] as? [String: Any], let created = ThreadInfo(json: row) else {
                 return "Couldn't create thread."
             }
@@ -2426,7 +2430,7 @@ final class Model {
 
     func updateProjectThread(id: String, body: [String: Any]) async -> String? {
         do {
-            let r = try await api.patch("api/threads/\(Api.escape(id))", body)
+            let r = try await api.updateThread(id: id, body: body)
             let row = (r["thread"] as? [String: Any]) ?? r
             if let updated = ThreadInfo(json: row) {
                 upsertThread(updated)
@@ -2673,8 +2677,9 @@ final class Model {
             if let tid = activeThreadId {
                 return "thread:\(tid)"
             }
-            return chatLane == "c" ? "chat" : (chatLane == "t" ? "trajectory" : "tasks")
+            return chatLane == "t" ? "trajectory" : "chat"
         case .search: return "search"
+        case .tasks: return "tasks"
         case .agents: return "agents"
         case .watches: return "watches"
         case .files: return "files"

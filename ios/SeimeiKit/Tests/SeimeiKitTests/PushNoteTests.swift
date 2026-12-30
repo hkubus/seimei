@@ -33,7 +33,7 @@ final class PushNoteTests: XCTestCase {
         XCTAssertEqual(deny.body.count, 2)
     }
 
-    /// A card that is no permission request (a plan, a computer action) names no option.
+    /// A card that is no permission request (a plan, a custom action) names no option.
     func testACardWithoutOptions() throws {
         var info = card
         info["perm"] = nil
