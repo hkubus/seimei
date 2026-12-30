@@ -1540,6 +1540,12 @@ pub struct QuotaPoll {
     pub primary_model: String,
 }
 
+/// Prompt rule overriding Antigravity CLI's reactive-wakeup guidance, which does not wake an ACP session.
+pub const ACP_BACKGROUND_NOTE: &str = "\
+In ACP mode, ending your turn while a `run_command` background task is running returns `end_turn` immediately and \
+you will NOT be woken up when it finishes. Never stop calling tools to wait on a background command: keep polling \
+`manage_task` (or wait for it to finish) before ending your turn.\n";
+
 /// Whether a command path runs the `agy` binary or a suffixed wrapper such as `agy-wrapper` or `agy.sh`.
 pub fn is_binary(program: &Path) -> bool {
     let Some(name) = program.file_name().and_then(|n| n.to_str()) else { return false };

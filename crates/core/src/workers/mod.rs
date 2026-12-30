@@ -713,6 +713,9 @@ impl Worker {
             .replace("{steps_line}", &steps_line)
             .replace("{about}", &pool.about)
             + crate::dispatcher::FORMAT;
+        if self.is_agy() {
+            text += crate::agy::ACP_BACKGROUND_NOTE;
+        }
         if r.role.as_deref() == Some("gate") {
             text += GATE_ROLE_NOTE;
         }
@@ -2337,7 +2340,11 @@ impl Session {
             ev[k] = v;
         }
         let body = if std::mem::take(&mut self.contract_due) {
-            format!("{COMPACT_CONTRACT}\n\n{text}")
+            if self.w.is_agy() {
+                format!("{COMPACT_CONTRACT}\n- {}\n\n{text}", crate::agy::ACP_BACKGROUND_NOTE.trim())
+            } else {
+                format!("{COMPACT_CONTRACT}\n\n{text}")
+            }
         } else {
             text.to_string()
         };
@@ -2676,7 +2683,8 @@ impl Session {
                     self.pool.board.lock().unwrap().step(&self.w.id, &m[1], Some(&subject), None);
                 }
                 self.w.add(json!({"type": "tool_result", "tool_id": id, "error": error, "text": text}));
-                if let Some(steer) = self.polling.on_result()
+                if !self.w.is_agy()
+                    && let Some(steer) = self.polling.on_result()
                     && let Some(h) = self.session.as_mut()
                     && h.can_steer()
                     && let Err(e) = h.send(steer, &[])
@@ -5568,10 +5576,77 @@ mod tests {
         let prompt = w1.prompt();
         assert!(prompt.contains("preconditions, invariants, and out-of-distribution bounds"), "{prompt}");
         assert!(prompt.contains("adversarial mutant or null-sanity checks"), "{prompt}");
+        assert!(prompt.contains(crate::agy::ACP_BACKGROUND_NOTE), "{prompt}");
 
         let w2 = pool.get("w2").unwrap();
         let s2 = w2.spec().unwrap();
         assert!(s2.env.iter().any(|(k, v)| k == "SEIMEI_WORKER" && v == "1"), "{:?}", s2.env);
+        assert!(!w2.prompt().contains(crate::agy::ACP_BACKGROUND_NOTE));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_background_note_targets_agy_workers_only() {
+        let dir = std::env::temp_dir().join(format!("seimei-agy-note-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recs = json!([
+            {
+                "id": "w-agy",
+                "name": "agy-w",
+                "state": "done",
+                "task": "t",
+                "cwd": dir.display().to_string(),
+                "harness": "acp:agy",
+                "session_id": "s1",
+                "created": now(),
+                "updated": now()
+            },
+            {
+                "id": "w-other",
+                "name": "other-w",
+                "state": "done",
+                "task": "t",
+                "cwd": dir.display().to_string(),
+                "harness": "acp:other",
+                "session_id": "s2",
+                "created": now(),
+                "updated": now()
+            },
+            {
+                "id": "w-def",
+                "name": "def-w",
+                "state": "done",
+                "task": "t",
+                "cwd": dir.display().to_string(),
+                "session_id": "s3",
+                "created": now(),
+                "updated": now()
+            }
+        ]);
+        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let _ = pool.agents.set(BTreeMap::from([
+            ("agy".into(), Agent { command: "/usr/local/bin/agy".into(), protocol: "acp".into(), ..Agent::default() }),
+            (
+                "other".into(),
+                Agent { command: "/usr/local/bin/other-acp".into(), protocol: "acp".into(), ..Agent::default() },
+            ),
+        ]));
+
+        let agy_prompt = pool.get("w-agy").unwrap().prompt();
+        assert!(agy_prompt.contains(crate::agy::ACP_BACKGROUND_NOTE), "{agy_prompt}");
+        assert!(agy_prompt.contains("end_turn"));
+        assert!(agy_prompt.contains("manage_task"));
+        assert!(!pool.get("w-other").unwrap().prompt().contains(crate::agy::ACP_BACKGROUND_NOTE));
+        assert!(!pool.get("w-def").unwrap().prompt().contains(crate::agy::ACP_BACKGROUND_NOTE));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

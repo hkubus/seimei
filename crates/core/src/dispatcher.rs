@@ -1037,6 +1037,18 @@ impl Dispatcher {
         self.takes_audio.load(Ordering::Relaxed)
     }
 
+    /// Whether this dispatcher (Main or project thread) runs on an Antigravity CLI ACP agent.
+    fn is_agy(&self) -> bool {
+        let cfg = self.config();
+        let Some(name) = cfg.harness.strip_prefix("acp:") else { return false };
+        self.tools
+            .pool
+            .agents
+            .get()
+            .and_then(|m| m.get(name))
+            .is_some_and(|a| crate::agy::is_binary(Path::new(&a.command)))
+    }
+
     pub fn prompt(&self) -> String {
         let cfg = self.config();
         let plugins = &self.tools.pool.plugins;
@@ -1099,7 +1111,7 @@ impl Dispatcher {
             if !custom.trim().is_empty() {
                 extra.push_str(&format!("\n## Project instructions\n{}\n", custom.trim()));
             }
-            return THREAD_PROMPT
+            let mut out = THREAD_PROMPT
                 .replace("{thread_name}", &thread_name)
                 .replace("{project}", &project)
                 .replace("{cwd}", &cfg.cwd.display().to_string())
@@ -1111,15 +1123,29 @@ impl Dispatcher {
                 .replace("{grants}", &grants)
                 .replace("{format}", FORMAT.trim_end())
                 .replace("{plugins}", &plugins.prompt(None));
+            if self.is_agy() {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(crate::agy::ACP_BACKGROUND_NOTE);
+            }
+            return out;
         }
-        PROMPT
+        let mut out = PROMPT
             .replace("{notes}", &self.notes_path().display().to_string())
             .replace("{name}", &cfg.name)
             .replace("{about}", &cfg.about)
             .replace("{grants}", &grants)
             .replace("{ask}", ask)
             .replace("{format}", FORMAT.trim_end())
-            .replace("{plugins}", &plugins.prompt(None))
+            .replace("{plugins}", &plugins.prompt(None));
+        if self.is_agy() {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(crate::agy::ACP_BACKGROUND_NOTE);
+        }
+        out
     }
 
     /// The user's message from the page: shown at once, delivered with a [re: ...] line when it answers a message or a card, and the list of files they attached. images: (media type, base64 data) of photos saved as `names`.
@@ -6463,6 +6489,56 @@ mod tests {
         assert!(prompt.contains("- Never use banned models."), "{prompt}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatcher_and_thread_prompts_include_acp_background_note_for_agy_only() {
+        let agents = std::collections::BTreeMap::from([
+            (
+                "agy".into(),
+                crate::workers::Agent {
+                    command: "/usr/local/bin/agy".into(),
+                    protocol: "acp".into(),
+                    ..crate::workers::Agent::default()
+                },
+            ),
+            (
+                "other".into(),
+                crate::workers::Agent {
+                    command: "/usr/local/bin/other-acp".into(),
+                    protocol: "acp".into(),
+                    ..crate::workers::Agent::default()
+                },
+            ),
+        ]);
+
+        // Main dispatcher on acp:agy includes the rule; default and non-agy ACP omit it.
+        let (dir_agy, _, t_agy) = test_turns("harness = \"acp:agy\"\n");
+        let _ = t_agy.d.tools.pool.agents.set(agents.clone());
+        assert!(t_agy.d.prompt().contains(crate::agy::ACP_BACKGROUND_NOTE));
+        let _ = std::fs::remove_dir_all(&dir_agy);
+
+        let (dir_other, _, t_other) = test_turns("harness = \"acp:other\"\n");
+        let _ = t_other.d.tools.pool.agents.set(agents.clone());
+        assert!(!t_other.d.prompt().contains(crate::agy::ACP_BACKGROUND_NOTE));
+        let _ = std::fs::remove_dir_all(&dir_other);
+
+        let (dir_def, _, t_def) = test_turns("");
+        let _ = t_def.d.tools.pool.agents.set(agents.clone());
+        assert!(!t_def.d.prompt().contains(crate::agy::ACP_BACKGROUND_NOTE));
+        let _ = std::fs::remove_dir_all(&dir_def);
+
+        // Project thread on acp:agy includes the rule; switching to acp:other omits it.
+        let dir_t = std::env::temp_dir().join(format!("seimei-thread-agy-note-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir_t).unwrap();
+        let (_, t_thread) = test_thread_turns(&dir_t, "t-agy");
+        let _ = t_thread.d.tools.pool.agents.set(agents);
+        assert!(!t_thread.d.prompt().contains(crate::agy::ACP_BACKGROUND_NOTE));
+        t_thread.d.cfg.lock().unwrap().harness = "acp:agy".into();
+        assert!(t_thread.d.prompt().contains(crate::agy::ACP_BACKGROUND_NOTE));
+        t_thread.d.cfg.lock().unwrap().harness = "acp:other".into();
+        assert!(!t_thread.d.prompt().contains(crate::agy::ACP_BACKGROUND_NOTE));
+        let _ = std::fs::remove_dir_all(&dir_t);
     }
 
     #[test]
