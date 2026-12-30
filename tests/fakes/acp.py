@@ -173,12 +173,6 @@ def turn(sid: str, text: str, req_id: int) -> str:
         update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_st2", "status": "completed",
                      "content": [{"type": "content", "content": {"type": "text", "text": "step 2"}}]})
         say(sid, "Slow task complete.")
-    elif cmd == "!quickhandoff":
-        for part in ["han", "doff:", " run the action"]:
-            say(sid, part)
-    elif cmd == "!quicksteer":
-        for part in ["st", "eer:", " redirect the active task"]:
-            say(sid, part)
     elif cmd == "!watchok":
         update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_wok", "title": "Run check", "kind": "execute",
                      "status": "in_progress", "rawInput": {"command": "echo check-ok"}})
@@ -186,20 +180,6 @@ def turn(sid: str, text: str, req_id: int) -> str:
                      "content": [{"type": "content", "content": {"type": "text", "text": "healthy"}}]})
         for part in ["o", "k"]:
             say(sid, part)
-    elif cmd == "!quickread":
-        call = {"toolCallId": "call_qr", "title": "Read README", "kind": "read", "status": "pending",
-                "rawInput": {"file_path": "/tmp/README.md"}}
-        update(sid, {"sessionUpdate": "tool_call", **call})
-        r = ask("session/request_permission", {"sessionId": sid, "toolCall": call, "options": OPTIONS})
-        outcome = (r.get("result") or {}).get("outcome") or {}
-        if outcome.get("optionId", "").startswith("allow"):
-            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_qr", "status": "completed",
-                         "content": [{"type": "content", "content": {"type": "text", "text": "readme content"}}]})
-            say(sid, f"Quick read ok ({outcome['optionId']}).")
-        else:
-            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "call_qr", "status": "failed",
-                         "content": [{"type": "content", "content": {"type": "text", "text": "denied"}}]})
-            say(sid, "Quick read denied.")
     elif cmd == "!chunks":
         for part in ["one ", "two ", "three"]:
             say(sid, part)

@@ -33,7 +33,6 @@ use seimei_core::events::{Event, EventLog};
 use seimei_core::files::{Files, MAX_MODEL_BYTES};
 use seimei_core::metrics::WorkerEvents;
 use seimei_core::push::{self as push_mod, Push};
-use seimei_core::quick::{QuickLane, QuickRequest};
 use seimei_core::secrets::{Refused, Secrets};
 use seimei_core::sessions::{self, Live, SessionSource, Watcher};
 use seimei_core::tasks::{self, Board};
@@ -140,7 +139,6 @@ pub struct App {
     pub theme: PathBuf,
     pub board: Arc<Mutex<Board>>,
     pub dispatcher: Arc<Dispatcher>,
-    pub quick: Arc<QuickLane>,
     pub approvals: Arc<Approvals>,
     pub files: Arc<Files>,
     pub uploads: Arc<Uploads>,
@@ -323,7 +321,6 @@ impl App {
             board: board.clone(),
             pool: pool.clone(),
         })?;
-        let quick = QuickLane::new(brand.clone(), dispatcher.clone(), events.clone(), pool.clone(), audit.clone());
         let voice = voice.on.then(|| {
             let p = pool.clone();
             seimei_core::voice::Voice::new(
@@ -375,7 +372,6 @@ impl App {
             theme: state.join("theme.json"),
             board,
             dispatcher,
-            quick,
             approvals,
             files,
             uploads,
@@ -2636,37 +2632,11 @@ pub(crate) async fn send_message(
         None => None,
     };
     let mode = b["mode"].as_str().unwrap_or("");
-    if disp.busy() && !app.approvals.open_for(tid) {
-        if mode.is_empty() || mode == "parallel" {
-            let quick = match thread {
-                Some(t) => app.quick.for_dispatcher(t.dispatcher.clone(), t.log.clone()),
-                None => app.quick.clone(),
-            };
-            let ev = quick.send(QuickRequest {
-                text: said,
-                names,
-                images: saved,
-                files: infos,
-                cid,
-                reply: reply.map(|e| (*e).clone()),
-            });
-            let id = ev["id"].as_i64().unwrap_or(0);
-            let mode = if ev["parallel"].as_bool().unwrap_or(false) {
-                "parallel"
-            } else if ev["queued"].as_bool().unwrap_or(false) {
-                "queue"
-            } else {
-                "dispatcher"
-            };
-            touch();
-            return Ok(json!({"ok": true, "mode": mode, "id": id, "event": app.sized(&ev)}));
-        }
-        if mode == "queue" {
-            let ev = disp.queue(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
-            let id = ev["id"].as_i64().unwrap_or(0);
-            touch();
-            return Ok(json!({"ok": true, "mode": "queue", "id": id, "event": app.sized(&ev)}));
-        }
+    if disp.busy() && !app.approvals.open_for(tid) && (mode.is_empty() || mode == "queue" || mode == "parallel") {
+        let ev = disp.queue(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
+        let id = ev["id"].as_i64().unwrap_or(0);
+        touch();
+        return Ok(json!({"ok": true, "mode": "queue", "id": id, "event": app.sized(&ev)}));
     }
     app.approvals.chat_for(tid);
     let ev = disp.send(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());

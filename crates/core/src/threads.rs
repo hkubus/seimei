@@ -716,7 +716,6 @@ impl ThreadManager {
             "state": state,
             "busy": busy,
             "connected": connected,
-            "quick_busy": t.dispatcher.quick_busy.load(std::sync::atomic::Ordering::Relaxed),
             "queued": t.dispatcher.queued_count.load(std::sync::atomic::Ordering::Relaxed),
             "unread": unread,
             "pending_cards": pending_cards,

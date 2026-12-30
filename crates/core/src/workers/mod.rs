@@ -41,7 +41,7 @@ use crate::util::{as_text, chars, far, hex, now, random_bytes, read_state, save_
 
 pub mod claude; // lint: allow scoped-name
 pub mod worktree;
-pub use crate::harness::acp::{Mode, acp_mode, acp_thread_mode, shaped};
+pub use crate::harness::acp::{Mode, acp_mode, shaped};
 pub use claude as harness; // lint: allow scoped-name
 use harness::transcript;
 pub use worktree::Worktree;

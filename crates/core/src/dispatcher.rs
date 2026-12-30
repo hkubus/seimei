@@ -692,16 +692,13 @@ impl Config {
     }
 }
 
-/// Live progress of the running chat turn, reported in `state` events and to concurrent quick replies.
+/// Live progress of the running chat turn, reported in `state` events.
 #[derive(Clone, Debug, Default)]
 pub struct TurnProgress {
     pub id: i64,
-    pub re: Option<i64>,
     pub started: f64,
     pub steps: usize,
     pub doing: String,
-    pub prompt: String,
-    pub recent_tools: Vec<String>,
 }
 
 /// Short live label for a tool call shown in the task progress bar.
@@ -772,8 +769,6 @@ pub struct Dispatcher {
     runtime_model: std::sync::Mutex<Option<String>>,
     /// Runtime effort level, initialized from config and updated by /model.
     runtime_effort: std::sync::Mutex<Option<String>>,
-    /// Active concurrent quick-answer turns running alongside the dispatcher.
-    pub quick_busy: Arc<AtomicUsize>,
     /// Follow-up user messages queued to run cleanly once the active turn finishes.
     pub queued_count: Arc<AtomicUsize>,
     progress: std::sync::Mutex<Option<TurnProgress>>,
@@ -853,7 +848,6 @@ impl Dispatcher {
             busy: AtomicBool::new(false),
             runtime_model: std::sync::Mutex::new(None),
             runtime_effort: std::sync::Mutex::new(effort),
-            quick_busy: Arc::new(AtomicUsize::new(0)),
             queued_count: Arc::new(AtomicUsize::new(0)),
             progress: std::sync::Mutex::new(None),
             takes_audio: AtomicBool::new(false),
@@ -958,7 +952,6 @@ impl Dispatcher {
             "harness": cfg.harness,
             "model": model,
             "mode": self.mode(),
-            "quick_busy": self.quick_busy.load(Ordering::Relaxed),
             "queued": self.queued_count.load(Ordering::Relaxed),
         });
         if let Some(e) = effort {
@@ -1172,16 +1165,6 @@ impl Dispatcher {
         reply: Option<&Value>,
     ) -> Event {
         self.post(text, names, images, files, cid, reply, None, None, true)
-    }
-
-    /// Enqueues a user message that is already in the event log (used by QuickLane handoff).
-    pub fn enqueue_existing(&self, user_id: i64, text: String, images: Vec<(String, String)>) {
-        let _ = self.tx.send(Cmd::Queue { text, images, src: Some(Source::User(user_id)) });
-    }
-
-    /// Steers the running turn with a user message that is already in the event log (used by QuickLane auto-steer).
-    pub fn steer_existing(&self, user_id: i64, text: String, images: Vec<(String, String)>) {
-        let _ = self.tx.send(Cmd::Deliver { text, images, src: Some(Source::User(user_id)) });
     }
 
     /// Sends a cross-thread message from Main or another project thread; logged as a user message tagged with `from`.
@@ -2098,8 +2081,6 @@ struct TurnMeta {
     /// Earlier turn_ids whose pre-steer steps belong to this turn's final compaction trace.
     merged_turn_ids: Vec<i64>,
     doing: String,
-    prompt: String,
-    recent_tools: Vec<String>,
     watch_id: Option<String>,
 }
 
@@ -2489,12 +2470,9 @@ impl Turns {
     fn sync_progress(&self, flash: bool) {
         let snap = self.turn_meta.as_ref().map(|m| TurnProgress {
             id: m.id,
-            re: m.re,
             started: m.started,
             steps: m.tools + m.replies.len().saturating_sub(1),
             doing: m.doing.clone(),
-            prompt: m.prompt.clone(),
-            recent_tools: m.recent_tools.clone(),
         });
         self.d.set_progress(snap);
         if flash {
@@ -2693,8 +2671,6 @@ impl Turns {
                 replies: vec![],
                 merged_turn_ids: vec![],
                 doing: String::new(),
-                prompt: ev["why"].as_str().unwrap_or("").to_string(),
-                recent_tools: vec![],
                 watch_id: ev["watch_id"].as_str().map(String::from),
             });
         } else if let Some(m) = self.turn_meta.as_mut()
@@ -3663,16 +3639,6 @@ impl Turns {
                     {
                         m.tools += 1;
                         m.doing = tool_doing(&name);
-                        let short = name.strip_prefix("mcp__").and_then(|s| s.rsplit("__").next()).unwrap_or(&name);
-                        let step = if summary.is_empty() {
-                            short.to_string()
-                        } else {
-                            format!("{short}: {}", chars(&summary, 80))
-                        };
-                        if m.recent_tools.len() >= 5 {
-                            m.recent_tools.remove(0);
-                        }
-                        m.recent_tools.push(step);
                         self.sync_progress(true);
                     }
                     if is_direct_tool(&name) {
@@ -3958,7 +3924,6 @@ impl Turns {
             let mut carried_thoughts = 0usize;
             let mut carried_started = None;
             let mut merged_turn_ids = vec![];
-            let mut carried_recent = vec![];
             if let Some(old) = self.turn_meta.take()
                 && old.id != id
             {
@@ -3974,7 +3939,6 @@ impl Turns {
                     carried_started = Some(old.started);
                     merged_turn_ids = old.merged_turn_ids;
                     merged_turn_ids.push(old.id);
-                    carried_recent = old.recent_tools;
                 }
             }
             self.event_turn_started = None;
@@ -3983,11 +3947,6 @@ impl Turns {
             turn.insert("re".into(), json!(id));
             turn.insert("turn_id".into(), json!(id));
             self.events.set_turn(turn);
-            let prompt = self
-                .events
-                .get(id)
-                .and_then(|e| e["text"].as_str().map(|t| chars(&flat_case(t), 300)))
-                .unwrap_or_default();
             self.turn_meta = Some(TurnMeta {
                 id,
                 re: Some(id),
@@ -3997,8 +3956,6 @@ impl Turns {
                 replies: vec![],
                 merged_turn_ids,
                 doing: String::new(),
-                prompt,
-                recent_tools: carried_recent,
                 watch_id: None,
             });
             self.sync_progress(true);
@@ -5029,7 +4986,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn steer_existing_and_recent_tools_track_active_progress() {
+    async fn mid_turn_steer_merges_active_progress() {
         let (dir, events, mut t) = test_turns("");
         let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
         let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
@@ -5061,13 +5018,11 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
         let prog = d.active_progress().expect("active progress while busy");
-        assert_eq!(prog.prompt, "deploy app");
-        assert_eq!(prog.recent_tools, vec!["Bash: cargo build --release"]);
+        assert_eq!(prog.steps, 1);
+        assert_eq!(prog.doing, "Running a command");
 
-        // Auto-steer delivers existing user_id without adding a duplicate user event.
-        let u2 = events
-            .add(json!({"type": "user", "text": "also reset stuck rows", "lane": "c", "parallel": true}))
-            .unwrap()["id"]
+        // Mid-turn steer carries prior tool work into merged_turn_ids.
+        let u2 = events.add(json!({"type": "user", "text": "also reset stuck rows", "lane": "c"})).unwrap()["id"]
             .as_i64()
             .unwrap();
         cmd_tx

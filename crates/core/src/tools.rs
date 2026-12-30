@@ -793,29 +793,6 @@ impl Tools {
         .await
     }
 
-    /// One JSON-RPC message restricted to `allowed` tool names, optionally scoped to a project thread id.
-    pub async fn handle_allowed_for(
-        self: Arc<Self>,
-        message: Value,
-        allowed: &[&str],
-        thread_id: Option<String>,
-    ) -> Option<Value> {
-        if message["method"] == "tools/call" {
-            let name = message["params"]["name"].as_str().unwrap_or("");
-            if !allowed.contains(&name) {
-                let id = message.get("id").cloned()?;
-                let res = text(&format!("Tool '{name}' is not allowed in this session."), true);
-                return Some(json!({"jsonrpc": "2.0", "id": id, "result": res}));
-            }
-        }
-        let needs_spec = matches!(message["method"].as_str(), Some("initialize" | "tools/list"));
-        let mut spec = if needs_spec { self.spec_for(thread_id.as_deref()) } else { Value::Null };
-        if let Some(tools) = spec["tools"].as_array_mut() {
-            tools.retain(|t| t["name"].as_str().is_some_and(|n| allowed.contains(&n)));
-        }
-        serve(&spec, message, |name, args| async move { self.call_for(&name, &args, thread_id).await }).await
-    }
-
     /// The server as the harness sees it: summon offers plugins and agents, watch includes plugin triggers, and thread callers omit Main-only voice tools.
     fn spec_for(&self, thread_id: Option<&str>) -> Value {
         let mut spec = SERVER.clone();

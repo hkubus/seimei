@@ -13,9 +13,6 @@ use super::{Callbacks, Ev, Fut, Harness, Role, Spec, TurnEnd};
 use crate::util::sh_quote;
 use crate::workers::first_line;
 
-/// Read-only lookup tool set used by the concurrent quick-answer lane.
-pub const QUICK_TOOLS: [&str; 5] = ["WebSearch", "WebFetch", "Read", "Grep", "Glob"];
-
 /// Idle pause after the last text chunk before checking whether an Antigravity turn has settled while a background task holds `session/prompt` open.
 const AGY_TEXT_IDLE: Duration = Duration::from_millis(1500);
 /// Grace window after a text chunk during which `Superseded` defers flushing until a non-text boundary or idle pause.
@@ -986,17 +983,6 @@ fn path_denied(input: &Value, cwd: &Path, denied: &[String]) -> bool {
     false
 }
 
-/// Quick-lane permission check for ACP agents: look-up tools only, denied paths blocked, never a card.
-pub fn acp_thread_mode(tool: &str, input: &Value, cwd: &Path, denied: &[String]) -> Mode {
-    if !QUICK_TOOLS.contains(&tool) {
-        return Mode::Deny("quick replies are read-only".into());
-    }
-    if path_denied(input, cwd, denied) {
-        return Mode::Deny("that path is denied".into());
-    }
-    Mode::Allow
-}
-
 /// Bridges an ACP or Codex agent's requests onto seimei's [`Callbacks`]: permissions, process registration, and questions.
 /// Only the once options are ever picked: an agent's always rules would be rules seimei cannot see.
 struct AcpSide {
@@ -1413,26 +1399,6 @@ mod tests {
             ..acp::ToolCall::default()
         };
         assert_eq!(shaped(&search), ("WebSearch".into(), json!({"query": "rust async"})));
-    }
-
-    #[test]
-    fn acp_thread_mode_allows_lookups_and_blocks_writes_and_denied_paths() {
-        let denied = vec!["/srv/auth.json".to_string(), "/srv/signing/".to_string()];
-        let cwd = Path::new("/srv");
-        assert_eq!(acp_thread_mode("Read", &json!({"file_path": "/etc/hostname"}), cwd, &denied), Mode::Allow);
-        assert_eq!(acp_thread_mode("WebSearch", &json!({"query": "rust"}), cwd, &denied), Mode::Allow);
-        assert_eq!(acp_thread_mode("WebFetch", &json!({"url": "https://example.com"}), cwd, &denied), Mode::Allow);
-        assert!(matches!(acp_thread_mode("Bash", &json!({"command": "ls"}), cwd, &denied), Mode::Deny(_)));
-        assert!(matches!(acp_thread_mode("Write", &json!({"file_path": "/tmp/x"}), cwd, &denied), Mode::Deny(_)));
-        assert!(matches!(
-            acp_thread_mode("Read", &json!({"file_path": "/srv/auth.json"}), cwd, &denied),
-            Mode::Deny(_)
-        ));
-        assert!(matches!(acp_thread_mode("Read", &json!({"file_path": "auth.json"}), cwd, &denied), Mode::Deny(_)));
-        assert!(matches!(
-            acp_thread_mode("Grep", &json!({"SearchPath": "/srv/sub/../signing/key.pem"}), cwd, &denied),
-            Mode::Deny(_)
-        ));
     }
 
     #[test]

@@ -274,7 +274,7 @@ pub async fn update(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Byt
     Ok(ok(json!({"thread": app.threads.row(&t)})))
 }
 
-/// Sends a user message, slash command, or busy-turn parallel/queued prompt into a project thread.
+/// Sends a user message, slash command, or busy-turn queued/steered prompt into a project thread.
 pub async fn send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
     let t = thread_of(&app, &id)?;
     let mut b = body(&bytes)?;

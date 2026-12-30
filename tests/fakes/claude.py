@@ -304,8 +304,6 @@ class Fake:
     async def play(self, text: str, images: int):
         if self.name.startswith("shikigami "):
             return await self.shikigami(text)
-        if self.name == "seimei-quick":
-            return await self.quick(text)
         if not self.name.startswith("thread ") and (log := os.environ.get("FAKE_CLAUDE_LOG")):
             with open(log, "a") as f:
                 f.write(json.dumps(text) + "\n")
@@ -548,31 +546,8 @@ async def shikigami(self: Fake, text: str):
     self.result(said)
 
 
-async def quick(self: Fake, text: str):
-    """A concurrent quick-lane answer: echoes, runs lookups or seimei orchestration tools, or hands off an action."""
-    t = command(text)
-    if t == "quicktool":
-        self.think("Looking up the file.")
-        await self.tool("Read", {"file_path": f"{HOME}/README.md"}, "# readme")
-        await self.say("Quick looked it up.")
-    elif t == "quickcall":
-        line = next(ln for ln in text.splitlines() if ln.startswith("!"))
-        _, name, *rest = line.split(" ", 2)
-        error, out = await self.tool(f"mcp__seimei__{name}", json.loads(rest[0]) if rest else {})
-        await self.say(("ERROR " if error else "") + out)
-    elif t == "quickhandoff":
-        await self.say("handoff: start the requested task")
-    elif t == "quicksteer":
-        await self.say("steer: redirect the active task")
-    else:
-        q = text.strip().split("\n\n")[-1].strip()
-        await self.say(f"Quick: {q[:200]}")
-    self.result("")
-
-
 Fake.dispatcher = dispatcher
 Fake.shikigami = shikigami
-Fake.quick = quick
 
 
 def main():

@@ -1,4 +1,4 @@
-//! Multi-step turn compaction metadata and concurrent quick-lane answers on both the default harness and ACP.
+//! Multi-step turn compaction metadata and busy-turn queue/steer routing on both the default harness and ACP.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -73,7 +73,7 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
     let evs = after(&srv, from);
     assert!(!evs.iter().any(|e| e["type"] == "turn_done"), "interrupted turn must not compact: {evs:?}");
 
-    // A quick question sent in parallel mode answers before a busy main task finishes.
+    // Default busy send (no explicit mode) queues and runs as its own turn after the active task finishes.
     let from = srv.events.last_id();
     srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
     assert!(
@@ -86,30 +86,38 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
     );
     let busy_state = srv.dispatcher.state();
     assert_eq!(busy_state["busy"], json!(true));
+    assert!(busy_state.get("quick_busy").is_none(), "quick_busy must be removed: {busy_state}");
     assert!(busy_state["turn_steps"].as_u64().unwrap_or(0) >= 1, "{busy_state}");
     assert!(busy_state["turn_started"].as_f64().unwrap_or(0.0) > 0.0, "{busy_state}");
 
-    let par_res = send_api(port, json!({"text": "what is 2+2?", "mode": "parallel", "cid": "cid-par"})).await;
+    let def_res = send_api(port, json!({"text": "default busy follow-up", "cid": "cid-def"})).await;
+    assert_eq!(def_res["ok"], json!(true));
+    assert_eq!(def_res["mode"], json!("queue"));
+    assert_eq!(def_res["event"]["type"], json!("user"));
+    assert_eq!(def_res["event"]["id"], def_res["id"]);
+    assert!(def_res["id"].as_i64().unwrap_or(0) > 0, "{def_res}");
+    assert_eq!(def_res["event"]["cid"], json!("cid-def"));
+    assert_eq!(def_res["event"]["queued"], json!(true));
+
+    // Legacy mode: "parallel" from older clients also falls back cleanly to queue without error.
+    let par_res =
+        send_api(port, json!({"text": "legacy parallel follow-up", "mode": "parallel", "cid": "cid-par"})).await;
     assert_eq!(par_res["ok"], json!(true));
-    assert_eq!(par_res["mode"], json!("parallel"));
+    assert_eq!(par_res["mode"], json!("queue"));
     assert_eq!(par_res["event"]["type"], json!("user"));
     assert_eq!(par_res["event"]["id"], par_res["id"]);
-    assert!(par_res["id"].as_i64().unwrap_or(0) > 0, "{par_res}");
     assert_eq!(par_res["event"]["cid"], json!("cid-par"));
-    assert_eq!(par_res["event"]["parallel"], json!(true));
+    assert_eq!(par_res["event"]["queued"], json!(true));
+    assert!(par_res["event"].get("parallel").is_none(), "{par_res}");
 
-    // The quick reply arrives while the slow task is still running.
-    assert!(
-        until(10, || { after(&srv, from).iter().any(|e| e["type"] == "assistant" && e["quick"] == json!(true)) }).await,
-        "{:?}",
-        after(&srv, from)
-    );
     assert!(
         until(15, || {
             let evs = after(&srv, from);
             !srv.dispatcher.busy()
-                && evs.iter().any(|e| e["type"] == "turn_done")
-                && srv.dispatcher.state()["quick_busy"] == json!(0)
+                && srv.dispatcher.state()["queued"] == json!(0)
+                && evs.iter().any(|e| {
+                    e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("legacy parallel follow-up")
+                })
         })
         .await,
         "{:?}",
@@ -117,19 +125,9 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
     );
 
     let evs = after(&srv, from);
+    assert!(!evs.iter().any(|e| e["quick"] == json!(true)), "must never emit quick replies: {evs:?}");
     let slow_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "!slowtask").unwrap();
-    let quick_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "what is 2+2?").unwrap();
-    assert_eq!(quick_user["parallel"], json!(true));
-    let quick_reply = evs.iter().find(|e| e["type"] == "assistant" && e["quick"] == json!(true)).unwrap();
     let slow_final = evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "Long task finished.").unwrap();
-    assert!(
-        quick_reply["id"].as_i64().unwrap() < slow_final["id"].as_i64().unwrap(),
-        "quick answer should land before slow task finishes: {evs:?}"
-    );
-    assert_eq!(quick_reply["re"], quick_user["id"]);
-    assert_eq!(quick_reply["re_pin"], json!(true));
-    assert_eq!(quick_reply["turn_id"], quick_user["id"]);
-    assert_ne!(quick_reply["turn_id"], slow_user["id"]);
     let slow_done =
         evs.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == slow_user["id"]).expect("slow task turn_done");
     assert_eq!(slow_done["final_id"], slow_final["id"]);
@@ -137,93 +135,31 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
     assert_eq!(slow_done["interim"], json!(1));
     assert_eq!(slow_done["steps"], json!(3));
 
-    // A quick answer with a read-only tool call emits its own isolated turn_done.
-    let from = srv.events.last_id();
-    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
+    let def_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "default busy follow-up").unwrap();
+    let def_reply = evs
+        .iter()
+        .find(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("default busy follow-up"))
+        .unwrap();
     assert!(
-        until(10, || {
-            after(&srv, from).iter().any(|e| e["type"] == "assistant" && e["text"] == "Halfway through the long task.")
-        })
-        .await
+        slow_done["id"].as_i64().unwrap() < def_reply["id"].as_i64().unwrap(),
+        "default queued follow-up should run after slow task completes: {evs:?}"
     );
-    send_api(port, json!({"text": "!quicktool", "mode": "parallel"})).await;
-    assert!(
-        until(15, || {
-            let evs = after(&srv, from);
-            !srv.dispatcher.busy()
-                && srv.dispatcher.state()["quick_busy"] == json!(0)
-                && evs.iter().filter(|e| e["type"] == "turn_done").count() == 2
-        })
-        .await,
-        "{:?}",
-        after(&srv, from)
-    );
-    let evs = after(&srv, from);
-    let q_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "!quicktool").unwrap();
-    let q_reply = evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "Quick looked it up.").unwrap();
-    let q_tool = evs.iter().find(|e| e["type"] == "tool" && e["quick"] == json!(true)).unwrap();
-    assert_eq!(q_tool["turn_id"], q_user["id"]);
-    let q_done = evs.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == q_user["id"]).unwrap();
-    assert_eq!(q_done["final_id"], q_reply["id"]);
-    assert_eq!(q_done["tools"], json!(1));
-    assert_eq!(q_done["thoughts"], json!(1));
+    assert_eq!(def_reply["re"], def_user["id"]);
+    assert_eq!(def_reply["turn_id"], def_user["id"]);
 
-    // The dispatcher receives the quiet note about the quick answer on its next turn.
-    let _ = turn(&srv, "next turn").await;
+    let par_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "legacy parallel follow-up").unwrap();
+    let par_reply = evs
+        .iter()
+        .find(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("legacy parallel follow-up"))
+        .unwrap();
     assert!(
-        heard(&log)
-            .iter()
-            .any(|m| m.contains("While you were busy, the user asked in chat:") && m.contains("Answered alongside:")),
-        "quiet note should reach dispatcher: {:?}",
-        heard(&log)
+        def_reply["id"].as_i64().unwrap() < par_reply["id"].as_i64().unwrap(),
+        "legacy parallel follow-up should run in queue order after default follow-up: {evs:?}"
     );
+    assert_eq!(par_reply["re"], par_user["id"]);
+    assert_eq!(par_reply["turn_id"], par_user["id"]);
 
-    // Quick lane can call allowlisted seimei orchestration tools (e.g. starting a side thread) and blocks disallowed ones.
-    let from = srv.events.last_id();
-    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
-    assert!(
-        until(10, || {
-            after(&srv, from).iter().any(|e| e["type"] == "assistant" && e["text"] == "Halfway through the long task.")
-        })
-        .await
-    );
-    send_api(
-        port,
-        json!({"text": r#"!quickcall threads {"action":"create","name":"docs","text":"check the docs"}"#, "mode": "parallel"}),
-    )
-    .await;
-    send_api(port, json!({"text": r#"!quickcall archive {"worker":"w1"}"#, "mode": "parallel"})).await;
-    assert!(
-        until(15, || {
-            let evs = after(&srv, from);
-            !srv.dispatcher.busy()
-                && srv.dispatcher.state()["quick_busy"] == json!(0)
-                && evs.iter().any(|e| {
-                    e["type"] == "assistant"
-                        && e["quick"] == json!(true)
-                        && e["text"].as_str().unwrap_or("").contains("Created project thread")
-                })
-                && evs.iter().any(|e| {
-                    e["type"] == "assistant"
-                        && e["quick"] == json!(true)
-                        && e["text"].as_str().unwrap_or("").contains("ERROR Tool 'archive' is not allowed")
-                })
-        })
-        .await,
-        "{:?}",
-        after(&srv, from)
-    );
-    assert!(!srv.threads.list().is_empty(), "alongside threads create should create a project thread");
-    let _ = turn(&srv, "sync after quick action").await;
-    assert!(
-        heard(&log).iter().any(|m| m.contains("Actions taken alongside:")
-            && m.contains("threads")
-            && m.contains("Answered alongside:")),
-        "quiet note should record alongside orchestration actions: {:?}",
-        heard(&log)
-    );
-
-    // Parallel mode while idle falls back to the main dispatcher.
+    // Legacy parallel mode while idle falls back to the main dispatcher.
     let from = srv.events.last_id();
     let disp_res = send_api(port, json!({"text": "idle fallback", "mode": "parallel", "cid": "cid-disp"})).await;
     assert_eq!(disp_res["ok"], json!(true));
@@ -241,13 +177,13 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
     );
     let reply = after(&srv, from).into_iter().find(|e| e["type"] == "assistant").unwrap();
     assert!(reply["text"].as_str().unwrap().starts_with("Echo: "), "idle goes to dispatcher: {reply}");
-    assert!(reply.get("quick").is_none(), "{reply}");
 
-    // Parallel mode while a dispatcher approval card is open routes to the dispatcher to settle the card.
+    // Busy send while a dispatcher approval card is open routes to the dispatcher to settle the card.
     let from = srv.events.last_id();
     srv.dispatcher.send("!approve", &[], vec![], &[], None, None);
     assert!(until(10, || srv.approvals.dispatcher_open()).await);
-    send_api(port, json!({"text": "skip that instead", "mode": "parallel"})).await;
+    let appr_res = send_api(port, json!({"text": "skip that instead", "mode": "parallel"})).await;
+    assert_eq!(appr_res["mode"], json!("dispatcher"));
     assert!(
         until(10, || {
             !srv.approvals.dispatcher_open()
@@ -257,11 +193,6 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
         .await,
         "{:?}",
         after(&srv, from)
-    );
-    let evs = after(&srv, from);
-    assert!(
-        !evs.iter().any(|e| e["quick"] == json!(true)),
-        "open approval card must route to dispatcher, not quick lane: {evs:?}"
     );
 
     // Explicit queue mode logs queued=true and runs cleanly as its own turn after the active task finishes.
@@ -312,7 +243,7 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
     assert_eq!(follow_reply["re"], q_user["id"]);
     assert_eq!(follow_reply["turn_id"], q_user["id"]);
 
-    // Quick-lane handoff: actionable Alongside request emits compact handoff note (no refusal bubble) and runs after main task.
+    // Explicit steer mode delivers directly to the running dispatcher turn instead of queuing.
     let from = srv.events.last_id();
     srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
     assert!(
@@ -321,89 +252,38 @@ async fn run_default(state: PathBuf, work: PathBuf, log: PathBuf) {
         })
         .await
     );
-    send_api(port, json!({"text": "!quickhandoff please deploy", "mode": "parallel"})).await;
+    let steer_res = send_api(port, json!({"text": "use postgres instead", "mode": "steer", "cid": "cid-steer"})).await;
+    assert_eq!(steer_res["ok"], json!(true));
+    assert_eq!(steer_res["mode"], json!("dispatcher"));
+    assert_eq!(steer_res["event"]["cid"], json!("cid-steer"));
+    assert!(steer_res["event"].get("queued").is_none(), "steer must not mark queued: {steer_res}");
     assert!(
         until(15, || {
             let evs = after(&srv, from);
             !srv.dispatcher.busy()
-                && srv.dispatcher.state()["quick_busy"] == json!(0)
-                && srv.dispatcher.state()["queued"] == json!(0)
-                && evs
-                    .iter()
-                    .any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("!quickhandoff"))
+                && evs.iter().any(|e| {
+                    e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("use postgres instead")
+                })
         })
         .await,
         "{:?}",
         after(&srv, from)
     );
     let evs = after(&srv, from);
-    let h_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "!quickhandoff please deploy").unwrap();
-    let h_sys = evs
-        .iter()
-        .find(|e| e["type"] == "system" && e["handoff"] == json!(true))
-        .expect("handoff system event emitted");
-    assert_eq!(h_sys["re"], h_user["id"]);
-    assert_eq!(h_sys["handoff_action"], json!("queue"));
-    assert!(h_sys["text"].as_str().unwrap_or("").contains("start the requested task"), "{h_sys}");
-    assert!(
-        !evs.iter().any(|e| e["type"] == "assistant" && e["quick"] == json!(true)),
-        "handoff must not emit a quick refusal assistant bubble: {evs:?}"
-    );
-    let h_reply = evs
-        .iter()
-        .find(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("!quickhandoff"))
-        .unwrap();
-    assert_eq!(h_reply["re"], h_user["id"]);
-    assert!(h_reply.get("quick").is_none(), "{h_reply}");
-
-    // Default busy send (no explicit mode) auto-routes through quick lane; `steer:` steers the running task in place.
-    let from = srv.events.last_id();
-    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
-    assert!(
-        until(10, || {
-            after(&srv, from).iter().any(|e| e["type"] == "assistant" && e["text"] == "Halfway through the long task.")
-        })
-        .await
-    );
-    send_api(port, json!({"text": "!quicksteer use postgres instead"})).await;
-    assert!(
-        until(15, || {
-            let evs = after(&srv, from);
-            !srv.dispatcher.busy()
-                && srv.dispatcher.state()["quick_busy"] == json!(0)
-                && evs
-                    .iter()
-                    .any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("!quicksteer"))
-        })
-        .await,
-        "{:?}",
-        after(&srv, from)
-    );
-    let evs = after(&srv, from);
-    assert_eq!(
-        evs.iter().filter(|e| e["type"] == "user" && e["text"] == "!quicksteer use postgres instead").count(),
-        1,
-        "auto-steer must not duplicate the user event: {evs:?}"
-    );
-    let s_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "!quicksteer use postgres instead").unwrap();
-    assert_eq!(s_user["parallel"], json!(true));
-    let s_sys = evs
-        .iter()
-        .find(|e| e["type"] == "system" && e["handoff"] == json!(true))
-        .expect("steer handoff system event emitted");
-    assert_eq!(s_sys["re"], s_user["id"]);
-    assert_eq!(s_sys["handoff_action"], json!("steer"));
-    assert!(s_sys["text"].as_str().unwrap_or("").contains("redirect the active task"), "{s_sys}");
-    assert!(
-        !evs.iter().any(|e| e["type"] == "assistant" && e["quick"] == json!(true)),
-        "auto-steer must not emit a quick assistant bubble: {evs:?}"
-    );
+    let s_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "use postgres instead").unwrap();
     let s_reply = evs
         .iter()
-        .find(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("!quicksteer"))
+        .find(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("use postgres instead"))
         .unwrap();
     assert_eq!(s_reply["re"], s_user["id"]);
-    assert!(s_reply.get("quick").is_none(), "{s_reply}");
+    assert!(heard(&log).iter().any(|m| m.contains("use postgres instead")));
+
+    // Historical events.jsonl lines containing legacy parallel/quick fields load cleanly.
+    srv.events.add(json!({"type": "user", "text": "legacy q", "lane": "c", "parallel": true})).unwrap();
+    srv.events.add(json!({"type": "assistant", "text": "legacy a", "lane": "c", "quick": true})).unwrap();
+    let reloaded = seimei_core::events::EventLog::open(&state.join("events.jsonl")).expect("reopen events.jsonl");
+    assert!(reloaded.after(0).iter().any(|e| e["text"] == "legacy q" && e["parallel"] == json!(true)));
+    assert!(reloaded.after(0).iter().any(|e| e["text"] == "legacy a" && e["quick"] == json!(true)));
 
     // Multi-step recurring watch/event turns carry watch_id and stamp replaces on subsequent firings.
     let from = srv.events.last_id();
@@ -571,7 +451,7 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     assert_eq!(done["steps"], json!(3));
     assert_eq!(done["thoughts"], json!(1));
 
-    // Concurrent quick read on ACP succeeds while !slowtask runs, and execute is auto-denied without a card.
+    // Busy ACP sends default to queue, and legacy parallel mode falls back to queue cleanly.
     let from = srv.events.last_id();
     srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
     assert!(
@@ -583,31 +463,30 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
         "{:?}",
         after(&srv, from)
     );
-    send_api(port, json!({"text": "!quickread", "mode": "parallel"})).await;
-    send_api(port, json!({"text": "!tool echo hi", "mode": "parallel"})).await;
+    let acp_def = send_api(port, json!({"text": "acp default busy"})).await;
+    assert_eq!(acp_def["mode"], json!("queue"));
+    assert_eq!(acp_def["event"]["queued"], json!(true));
+    let acp_par = send_api(port, json!({"text": "acp legacy parallel", "mode": "parallel"})).await;
+    assert_eq!(acp_par["mode"], json!("queue"));
+    assert_eq!(acp_par["event"]["queued"], json!(true));
 
     assert!(
         until(15, || {
             let evs = after(&srv, from);
             !srv.dispatcher.busy()
-                && srv.dispatcher.state()["quick_busy"] == json!(0)
+                && srv.dispatcher.state()["queued"] == json!(0)
                 && evs.iter().any(|e| e["type"] == "assistant" && e["text"] == "Slow task complete.")
-                && evs.iter().any(|e| e["type"] == "assistant" && e["text"] == "Quick read ok (allow-once).")
-                && evs.iter().any(|e| e["type"] == "assistant" && e["text"] == "Did not run it (reject-once).")
+                && evs.iter().any(|e| {
+                    e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("acp legacy parallel")
+                })
         })
         .await,
         "{:?}",
         after(&srv, from)
     );
     let evs = after(&srv, from);
-    assert!(!evs.iter().any(|e| e["type"] == "approval"), "quick lane must never open approval cards: {evs:?}");
+    assert!(!evs.iter().any(|e| e["quick"] == json!(true)), "ACP must never emit quick replies: {evs:?}");
     let slow_final = evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "Slow task complete.").unwrap();
-    let quick_read =
-        evs.iter().find(|e| e["type"] == "assistant" && e["text"] == "Quick read ok (allow-once).").unwrap();
-    assert!(
-        quick_read["id"].as_i64().unwrap() < slow_final["id"].as_i64().unwrap(),
-        "ACP quick read should finish before slow task: {evs:?}"
-    );
     let slow_user = evs.iter().find(|e| e["type"] == "user" && e["text"] == "!slowtask").unwrap();
     let slow_done = evs.iter().find(|e| e["type"] == "turn_done" && e["turn_id"] == slow_user["id"]).unwrap();
     assert_eq!(slow_done["final_id"], slow_final["id"]);
@@ -615,7 +494,7 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
     assert_eq!(slow_done["interim"], json!(1));
     assert_eq!(slow_done["steps"], json!(3));
 
-    // ACP quick lane attaches the scoped seimei MCP server, allows orchestration tools, and denies disallowed tools and file edits.
+    // Explicit steer mode on ACP delivers directly to the dispatcher.
     let from = srv.events.last_id();
     srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
     assert!(
@@ -625,152 +504,20 @@ async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
         })
         .await
     );
-    send_api(port, json!({"text": r#"!dshcall mcp__seimei__threads {"action":"list"}"#, "mode": "parallel"})).await;
-    send_api(port, json!({"text": r#"!dshcall mcp__seimei__archive {"worker":"w1"}"#, "mode": "parallel"})).await;
-    send_api(port, json!({"text": r#"!dshcall write_file {"path":"/tmp/x"}"#, "mode": "parallel"})).await;
+    let acp_steer = send_api(port, json!({"text": "acp steer now", "mode": "steer"})).await;
+    assert_eq!(acp_steer["mode"], json!("dispatcher"));
+    assert!(acp_steer["event"].get("queued").is_none());
     assert!(
         until(15, || {
             let evs = after(&srv, from);
             !srv.dispatcher.busy()
-                && srv.dispatcher.state()["quick_busy"] == json!(0)
-                && evs.iter().filter(|e| e["type"] == "assistant" && e["quick"] == json!(true)).count() == 3
+                && evs
+                    .iter()
+                    .any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap_or("").contains("acp steer now"))
         })
         .await,
         "{:?}",
         after(&srv, from)
-    );
-    let evs = after(&srv, from);
-    assert!(!evs.iter().any(|e| e["type"] == "approval"), "quick ACP permissions must not open cards: {evs:?}");
-    let reply_for = |prompt: &str| {
-        let uid = evs.iter().find(|e| e["type"] == "user" && e["text"] == prompt).unwrap()["id"].clone();
-        evs.iter().find(|e| e["type"] == "assistant" && e["quick"] == json!(true) && e["re"] == uid).unwrap()["text"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    };
-    assert_eq!(reply_for(r#"!dshcall mcp__seimei__threads {"action":"list"}"#), "Ran it (allow-once).");
-    assert_eq!(reply_for(r#"!dshcall mcp__seimei__archive {"worker":"w1"}"#), "Did not run it (reject-once).");
-    assert_eq!(reply_for(r#"!dshcall write_file {"path":"/tmp/x"}"#), "Did not run it (reject-once).");
-
-    // ACP quick lane calls the scoped seimei MCP server over plugins.sock to start a side thread and rejects disallowed tools.
-    let from = srv.events.last_id();
-    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
-    assert!(
-        until(10, || {
-            srv.dispatcher.busy()
-                && after(&srv, from).iter().any(|e| e["type"] == "tool_result" && e["tool_id"] == "call_st1")
-        })
-        .await
-    );
-    send_api(
-        port,
-        json!({"text": r#"!call seimei threads {"action":"create","name":"acp-docs","text":"check acp thread"}"#, "mode": "parallel"}),
-    )
-    .await;
-    send_api(port, json!({"text": r#"!call seimei archive {"worker":"w1"}"#, "mode": "parallel"})).await;
-    assert!(
-        until(15, || {
-            let evs = after(&srv, from);
-            !srv.dispatcher.busy()
-                && srv.dispatcher.state()["quick_busy"] == json!(0)
-                && evs.iter().filter(|e| e["type"] == "assistant" && e["quick"] == json!(true)).count() == 2
-        })
-        .await,
-        "{:?}",
-        after(&srv, from)
-    );
-    let evs = after(&srv, from);
-    assert!(
-        evs.iter().any(|e| {
-            e["type"] == "assistant"
-                && e["quick"] == json!(true)
-                && e["text"].as_str().unwrap_or("").contains("Created project thread")
-        }),
-        "ACP quick call should create a project thread via scoped seimei MCP: {evs:?}"
-    );
-    assert!(
-        evs.iter().any(|e| {
-            e["type"] == "assistant"
-                && e["quick"] == json!(true)
-                && e["text"].as_str().unwrap_or("").contains("Tool 'archive' is not allowed")
-        }),
-        "ACP quick scoped seimei MCP must reject disallowed tools: {evs:?}"
-    );
-    assert!(!srv.threads.list().is_empty(), "ACP quick call should create a project thread");
-
-    // ACP quick-lane handoff: streams "handoff: ..." suppressed and queues onto main dispatcher cleanly.
-    let from = srv.events.last_id();
-    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
-    assert!(
-        until(10, || {
-            srv.dispatcher.busy()
-                && after(&srv, from).iter().any(|e| e["type"] == "tool_result" && e["tool_id"] == "call_st1")
-        })
-        .await
-    );
-    send_api(port, json!({"text": "!quickhandoff run action", "mode": "parallel"})).await;
-    assert!(
-        until(15, || {
-            let evs = after(&srv, from);
-            !srv.dispatcher.busy()
-                && srv.dispatcher.state()["quick_busy"] == json!(0)
-                && srv.dispatcher.state()["queued"] == json!(0)
-                && evs.iter().any(|e| e["type"] == "system" && e["handoff"] == json!(true))
-                && evs.iter().filter(|e| e["type"] == "assistant" && e["text"] == "Slow task complete.").count() == 1
-                && evs.iter().any(|e| {
-                    e["type"] == "assistant"
-                        && e["quick"].is_null()
-                        && e["text"].as_str().unwrap_or("").contains("run the action")
-                })
-        })
-        .await,
-        "{:?}",
-        after(&srv, from)
-    );
-    let evs = after(&srv, from);
-    let acp_h_sys = evs.iter().find(|e| e["type"] == "system" && e["handoff"] == json!(true)).unwrap();
-    assert_eq!(acp_h_sys["handoff_action"], json!("queue"));
-    assert!(
-        !evs.iter().any(|e| e["type"] == "assistant" && e["quick"] == json!(true)),
-        "ACP handoff must not emit a quick refusal assistant bubble: {evs:?}"
-    );
-
-    // ACP quick-lane auto-steer: streams "st", "eer:", "..." suppressed and steers main without duplicating user event.
-    let from = srv.events.last_id();
-    srv.dispatcher.send("!slowtask", &[], vec![], &[], None, None);
-    assert!(
-        until(10, || {
-            srv.dispatcher.busy()
-                && after(&srv, from).iter().any(|e| e["type"] == "tool_result" && e["tool_id"] == "call_st1")
-        })
-        .await
-    );
-    send_api(port, json!({"text": "!quicksteer redirect task"})).await;
-    assert!(
-        until(15, || {
-            let evs = after(&srv, from);
-            !srv.dispatcher.busy()
-                && srv.dispatcher.state()["quick_busy"] == json!(0)
-                && evs.iter().any(|e| e["type"] == "system" && e["handoff_action"] == json!("steer"))
-                && evs.iter().any(|e| {
-                    e["type"] == "assistant"
-                        && e["quick"].is_null()
-                        && e["text"].as_str().unwrap_or("").contains("redirect the active task")
-                })
-        })
-        .await,
-        "{:?}",
-        after(&srv, from)
-    );
-    let evs = after(&srv, from);
-    assert_eq!(
-        evs.iter().filter(|e| e["type"] == "user" && e["text"] == "!quicksteer redirect task").count(),
-        1,
-        "ACP auto-steer must not duplicate the user event: {evs:?}"
-    );
-    assert!(
-        !evs.iter().any(|e| e["type"] == "assistant" && e["quick"] == json!(true)),
-        "ACP auto-steer must not emit a quick assistant bubble: {evs:?}"
     );
 
     // Give spawned session/close a moment before tearing down the runtime.

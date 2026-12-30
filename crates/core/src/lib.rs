@@ -30,7 +30,6 @@ pub mod plan;
 pub mod plugins;
 pub mod procfs;
 pub mod push;
-pub mod quick;
 pub mod recall;
 pub mod search;
 pub mod secrets;
