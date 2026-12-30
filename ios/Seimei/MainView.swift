@@ -994,11 +994,9 @@ struct DrawerSheet: View {
     }
 
     private var watchesItem: some View {
-        let count = model.watches.count
-        return drawerItem(
+        drawerItem(
             label: "Watches",
-            selected: model.destination == .watches && model.navPath.isEmpty,
-            badge: count > 0 ? (count > 99 ? "99+" : "\(count)") : nil
+            selected: model.destination == .watches && model.navPath.isEmpty
         ) {
             Image(systemName: "bell.badge").font(.system(size: 16))
         } action: {

@@ -394,26 +394,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                 }
             }
             Rule()
-            val watchCount = vm.watches.size
-            Item(
-                "Watches",
-                { Ico(Icons.watch.getValue("time")) },
-                on = tab == "watches",
-                trail = if (watchCount > 0) ({
-                    Box(
-                        Modifier.clip(CircleShape)
-                            .background(if (tab == "watches") cs.primary else cs.surfaceContainerHigh)
-                            .padding(horizontal = 7.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            if (watchCount > 99) "99+" else "$watchCount",
-                            style = numStyle,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (tab == "watches") cs.onPrimary else x.text2,
-                        )
-                    }
-                }) else null,
-            ) { vm.show("watches") }
+            Item("Watches", { Ico(Icons.watch.getValue("time")) }, on = tab == "watches") { vm.show("watches") }
             Item("Files", { Ico(Icons.files) }, on = tab == "files") { vm.show("files") }
         }
         Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {

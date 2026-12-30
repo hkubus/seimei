@@ -3,7 +3,7 @@ import { $, S, hooks, brand, el, svg, fmtPct, short, when, reduced, ICON, syncCh
 import { fromWorker, fromSession, tile, pageOpen, activePage } from './agents.js';
 import { swarmPageOpen } from './swarms.js';
 import { PLUS, refreshAll, threadRowMenu } from './threads.js';
-import { WATCH_ICON, loadWatches } from './pages.js';
+import { WATCH_ICON } from './pages.js';
 import { tone, primaryUsageWindow } from './usage.js';
 import { sheetOpen } from './sheet.js';
 import { artifactOpen } from './artifact.js';
@@ -384,7 +384,6 @@ export function renderDrawer() {
   }
   for (const k of [...agentHeadNodes.keys()]) if (!agentGroups.has(k)) agentHeadNodes.delete(k);
   setOn(d.watches, tab === 'watches' && !hasOpen);
-  setBadge(d.watches, S.watches.length);
   parts.push(d.hrs[2], d.watches, d.hrs[3]);
   setOn(d.files, tab === 'files' && !hasOpen);
   parts.push(d.files);
@@ -470,7 +469,6 @@ function openDrawer() {
     cancelClose();
     wrap.hidden = false;
     renderDrawer();
-    loadWatches();
     focusPanel();
     return;
   }
@@ -480,7 +478,6 @@ function openDrawer() {
   wrap.hidden = false;
   if (!history.state?.drawer) history.pushState({ drawer: true }, '');
   renderDrawer();
-  loadWatches();
   focusPanel();
 }
 
@@ -517,11 +514,10 @@ desktop.addEventListener('change', () => {
       history.back();
     }
     renderDrawer();
-    loadWatches();
   }
 });
 syncModalRole();
-if (isRail()) requestAnimationFrame(() => { renderDrawer(); loadWatches(); });
+if (isRail()) requestAnimationFrame(() => { renderDrawer(); });
 
 // popstate: the drawer's entry is gone; then the pick, if any.
 function drawerGone() {

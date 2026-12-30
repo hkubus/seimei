@@ -585,15 +585,12 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         }
     }
 
-    // Collapsed Watches row with count badge when non-empty.
+    // Collapsed Watches row.
     let watches_on = tab == Tab::Watches && !has_open_page;
-    let mut watches_row = drawer_item("nav-watches", watches_on, t)
+    let watches_row = drawer_item("nav-watches", watches_on, t)
         .child(icon(Icon::Bell, 22.0, if watches_on { t.on_primary_container } else { t.text_3 }))
         .child(div().flex_1().truncate().child("Watches"))
         .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Watches, cx)));
-    if !app.state.watches.is_empty() {
-        watches_row = watches_row.child(count_badge(app.state.watches.len() as u32, false, t));
-    }
     list = list.child(divider(t)).child(watches_row);
 
     // Files item.
