@@ -514,10 +514,10 @@ struct ChatView: View {
         }()
         return VStack(spacing: 6) {
             Text(title)
-                .font(.system(size: 16, weight: .medium))
+                .font(.callout.weight(.medium))
                 .foregroundStyle(t.text)
             Text(subtitle)
-                .font(.system(size: 14))
+                .font(.footnote)
                 .foregroundStyle(t.text3)
                 .multilineTextAlignment(.center)
         }
@@ -528,10 +528,10 @@ struct ChatView: View {
     private func awayCard(since: Date) -> some View {
         VStack(spacing: 8) {
             Text("Can't reach the server")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(t.text)
             Text("Since \(shortClock(since.timeIntervalSince1970)). Reconnects on its own.")
-                .font(.system(size: 13))
+                .font(.footnote)
                 .foregroundStyle(t.text3)
             Button {
                 model.retryNow()
@@ -624,7 +624,7 @@ struct ChatView: View {
                         }
                         if !pending.text.isEmpty {
                             Text(pending.text)
-                                .font(.callout)
+                                .font(.body)
                                 .foregroundStyle(pending.failed ? t.onErrorContainer : t.onPrimaryContainer)
                         }
                     }
@@ -970,7 +970,7 @@ private struct LiveStreamsSection: View {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small).tint(t.primary)
                     Text("Working\u{2026}")
-                        .font(.system(size: 13))
+                        .font(.footnote)
                         .foregroundStyle(t.text3)
                 }
                 .padding(.vertical, 4)
@@ -1064,11 +1064,11 @@ private struct ChatComposerView: View {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             HStack(alignment: .firstTextBaseline, spacing: 5) {
                                 Text("/\(cmd.name)")
-                                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                                    .font(.footnote.weight(.semibold).monospaced())
                                     .foregroundStyle(t.primary)
                                 if cmd.hasArgs {
                                     Text(cmd.args)
-                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                        .font(.caption.weight(.medium).monospaced())
                                         .foregroundStyle(t.text3)
                                 }
                             }
@@ -1118,7 +1118,7 @@ private struct ChatComposerView: View {
                 queuedCount: model.queuedCount,
                 active: scenePhase == .active
             )
-            .font(.system(size: 12, weight: .medium))
+            .font(.caption.weight(.medium))
             .foregroundStyle(t.text2)
             .lineLimit(1)
             .truncationMode(.tail)
@@ -1265,7 +1265,7 @@ private struct ChatComposerView: View {
 
             TextField(composerPlaceholder, text: $model.chatDraft, axis: .vertical)
                 .lineLimit(1...7)
-                .font(.callout)
+                .font(.body)
                 .foregroundStyle(t.text)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -1441,7 +1441,7 @@ struct ChatRowView: View {
 
     private func dayRow(_ ts: Double) -> some View {
         Text(dayLabel(ts))
-            .font(.system(size: 12, weight: .semibold))
+            .font(.caption.weight(.semibold))
             .foregroundStyle(t.text3)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
@@ -1466,7 +1466,7 @@ struct ChatRowView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "text.bubble").font(.system(size: 11))
                         Text("From \(threadName.isEmpty ? "thread" : threadName)")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.caption.weight(.medium))
                     }
                     .foregroundStyle(t.text3)
                     .padding(.vertical, 4)
@@ -1530,7 +1530,7 @@ struct ChatRowView: View {
                                     .padding(.top, 3)
                             }
                             Text(text)
-                                .font(.callout)
+                                .font(.body)
                                 .foregroundStyle(t.onPrimaryContainer)
                                 .textSelection(.enabled)
                         }
@@ -1645,7 +1645,7 @@ struct ChatRowView: View {
                             .foregroundStyle(t.text3)
                     }
                     Text(turnTraceSummary(trace))
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(trace.failed > 0 ? t.error : t.text3)
                         .lineLimit(1)
                     Image(systemName: "chevron.right")
@@ -1714,7 +1714,7 @@ struct ChatRowView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(fg.opacity(0.8))
                 Text(anchor.text)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(fg)
                     .lineLimit(1)
             }
@@ -1779,7 +1779,7 @@ struct ChatRowView: View {
                             .foregroundStyle(t.text3)
                     }
                     Text(label)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.footnote.weight(.medium))
                         .foregroundStyle(t.text2)
                         .lineLimit(1)
                     Image(systemName: "chevron.right")
@@ -1847,7 +1847,7 @@ struct ChatRowView: View {
             if isOpen {
                 if !c.command.isEmpty {
                     Text("$ \(c.command)")
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.caption.monospaced())
                         .foregroundStyle(t.text2)
                         .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1856,7 +1856,7 @@ struct ChatRowView: View {
                 if !c.out.isEmpty {
                     ScrollView {
                         Text(String(c.out.prefix(4000)))
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(.caption.monospaced())
                             .foregroundStyle(c.error ? t.error : t.text3)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -1905,10 +1905,10 @@ struct ChatRowView: View {
                         .foregroundStyle(t.error)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(name) failed")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.footnote.weight(.semibold))
                             .foregroundStyle(t.onErrorContainer)
                         Text(first)
-                            .font(.system(size: 13))
+                            .font(.footnote)
                             .foregroundStyle(t.onErrorContainer.opacity(0.85))
                             .lineLimit(2)
                     }
@@ -1939,7 +1939,7 @@ struct ChatRowView: View {
                     }
                     VStack(alignment: .leading, spacing: 1) {
                         Text(name)
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(t.onWarnContainer)
                         Text(settled ?? "Needs your answer")
                             .font(.caption.weight(.medium))
@@ -1992,7 +1992,7 @@ struct ChatRowView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(t.ok)
                         Text("\(name) finished")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.footnote.weight(.semibold))
                             .foregroundStyle(t.text)
                         Spacer()
                         Image(systemName: "chevron.right").font(.caption2).foregroundStyle(t.text3)
@@ -2058,12 +2058,12 @@ struct ChatRowView: View {
                     .foregroundStyle(t.primary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Swarm \(title.isEmpty ? swarmId : title) \(swarmEventText(event: event, from: from))")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.footnote.weight(.medium))
                         .foregroundStyle(t.text)
                         .lineLimit(1)
                     if event == "post" && !text.isEmpty {
                         Text(text)
-                            .font(.system(size: 12))
+                            .font(.caption)
                             .foregroundStyle(t.text3)
                             .lineLimit(1)
                     }
@@ -2184,7 +2184,7 @@ struct ChatRowView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         if let secret {
                             Text("\(actor) asks for a secret")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(t.text)
                             Spacer(minLength: 4)
                             Text(secret.name)
@@ -2192,7 +2192,7 @@ struct ChatRowView: View {
                                 .foregroundStyle(t.text3)
                         } else if isQuestion {
                             Text("\(actor) asks you")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(t.text)
                             if !sub.isEmpty {
                                 Text(sub)
@@ -2205,7 +2205,7 @@ struct ChatRowView: View {
                             Spacer(minLength: 0)
                         } else {
                             Text("\(actor) wants to \(target)")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(t.text)
                             if subagent {
                                 Text("subagent")
@@ -2241,7 +2241,7 @@ struct ChatRowView: View {
                 } else if isQuestion {
                     detailScroll {
                         Text(detail)
-                            .font(.system(size: 15))
+                            .font(.subheadline)
                             .foregroundStyle(t.text)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
@@ -2249,7 +2249,7 @@ struct ChatRowView: View {
                 } else {
                     detailScroll {
                         Text(detail)
-                            .font(.system(size: 13, design: .monospaced))
+                            .font(.footnote.monospaced())
                             .foregroundStyle(t.text2)
                             .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2306,7 +2306,7 @@ struct ChatRowView: View {
                     let isAdd = line.hasPrefix("+") && !line.hasPrefix("+++")
                     let isDel = line.hasPrefix("-") && !line.hasPrefix("---")
                     Text(line)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.caption.monospaced())
                         .foregroundStyle(isAdd ? t.ok : (isDel ? t.error : t.text2))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 6)
@@ -2406,7 +2406,7 @@ struct ChatRowView: View {
                             }
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(opt.label)
-                                    .font(.system(size: 14, weight: .medium))
+                                    .font(.footnote.weight(.medium))
                                     .foregroundStyle(opt.broad ? t.onWarnContainer : t.text)
                                 let meta = [opt.rule, opt.whereText].filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
                                 if !meta.isEmpty {
@@ -2433,7 +2433,7 @@ struct ChatRowView: View {
         if showNoteField {
             TextField(isQuestion ? "Write an answer" : "Add a note", text: $noteInput, axis: .vertical)
                 .lineLimit(2...6)
-                .font(.system(size: 14))
+                .font(.footnote)
                 .foregroundStyle(t.text)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -2503,7 +2503,7 @@ struct ChatRowView: View {
         VStack(alignment: .leading, spacing: 8) {
             if !secret.label.isEmpty {
                 Text(secret.label)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.footnote.weight(.medium))
                     .foregroundStyle(t.text)
             }
             if !secret.reason.isEmpty {
@@ -2583,7 +2583,7 @@ struct ChatRowView: View {
         if secret.multiline {
             if secretRevealed {
                 TextEditor(text: $secretInput)
-                    .font(.system(size: 13, design: .monospaced))
+                    .font(.footnote.monospaced())
                     .frame(minHeight: 72)
                     .scrollContentBackground(.hidden)
                     .padding(8)
@@ -2593,7 +2593,7 @@ struct ChatRowView: View {
                     secretRevealed = true
                 } label: {
                     Text(String(repeating: "\u{2022}", count: max(8, secretInput.count)))
-                        .font(.system(size: 13, design: .monospaced))
+                        .font(.footnote.monospaced())
                         .foregroundStyle(t.text3)
                         .frame(maxWidth: .infinity, minHeight: 72, alignment: .topLeading)
                         .padding(8)
@@ -2605,12 +2605,12 @@ struct ChatRowView: View {
             }
         } else if secretRevealed {
             TextField("Secret value", text: $secretInput)
-                .font(.system(size: 14, design: .monospaced))
+                .font(.footnote.monospaced())
                 .padding(10)
                 .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         } else {
             SecureField("Secret value", text: $secretInput)
-                .font(.system(size: 14, design: .monospaced))
+                .font(.footnote.monospaced())
                 .padding(10)
                 .background(t.surfaceLowest, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
@@ -2666,7 +2666,7 @@ struct FileChipView: View {
                     .foregroundStyle(onUser ? t.onPrimaryContainer : t.primary)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(file.name.isEmpty ? file.id : file.name)
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.footnote.weight(.medium))
                         .foregroundStyle(onUser ? t.onPrimaryContainer : t.text)
                         .lineLimit(1)
                     Text(expired ? "Expired" : file.sizeText)

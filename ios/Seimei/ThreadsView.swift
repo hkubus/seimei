@@ -164,7 +164,7 @@ struct DetailComposer: View {
 
                 TextField(placeholder, text: $draft, axis: .vertical)
                     .lineLimit(1...6)
-                    .font(.callout)
+                    .font(.body)
                     .foregroundStyle(t.text)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
