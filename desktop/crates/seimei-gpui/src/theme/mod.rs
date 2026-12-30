@@ -839,87 +839,60 @@ mod tests {
         }
     }
 
+    /// Extracts all palette roles as hex strings in a fixed field order.
+    #[rustfmt::skip]
+    fn palette_hexes(p: &MaterialYouPalette) -> [String; 28] {
+        [
+            p.surface.to_hex(), p.surface_low.to_hex(), p.surface_lowest.to_hex(), p.container.to_hex(),
+            p.container_high.to_hex(), p.container_highest.to_hex(), p.primary.to_hex(), p.on_primary.to_hex(),
+            p.primary_container.to_hex(), p.on_primary_container.to_hex(), p.inverse_primary.to_hex(),
+            p.tonal.to_hex(), p.on_tonal.to_hex(), p.tint.to_hex(), p.error.to_hex(), p.on_error.to_hex(),
+            p.error_container.to_hex(), p.on_error_container.to_hex(), p.text.to_hex(), p.text_2.to_hex(),
+            p.text_3.to_hex(), p.outline.to_hex(), p.ok_container.to_hex(), p.on_ok_container.to_hex(),
+            p.on_ok.to_hex(), p.warn_container.to_hex(), p.on_warn_container.to_hex(), p.on_warn.to_hex(),
+        ]
+    }
+
     #[test]
     fn material_you_default_seed_matches_web_mcu_exact_hex() {
         let raw: Value = serde_json::from_str(MATERIAL_YOU_JSON).expect("material-you json");
-
+        let dark_expected = [
+            "#141218", "#121016", "#0f0d13", "#211f24", "#2b292f", "#36343a", "#cfbdfe", "#36275d", "#4d3d75",
+            "#e9ddff", "#65558f", "#4a4458", "#e8def8", "#211e28", "#ffb4ab", "#690005", "#93000a", "#ffdad6",
+            "#e6e0e9", "#cac4cf", "#a29da7", "#948f99", "#2c352a", "#d1ecc3", "#1c2717", "#3e302d", "#ffddc9",
+            "#38281e",
+        ];
+        let light_expected = [
+            "#fdf7ff", "#fefbff", "#ffffff", "#f2ecf4", "#ece6ee", "#e6e0e9", "#65558f", "#ffffff", "#e9ddff",
+            "#4d3d75", "#cfbdfe", "#e8def8", "#4a4458", "#f2ecf7", "#ba1a1a", "#ffffff", "#ffdad6", "#93000a",
+            "#1d1b20", "#49454e", "#625e67", "#7a757f", "#e1e3e0", "#1c3510", "#ffffff", "#ede0db", "#462800",
+            "#ffffff",
+        ];
         let d = compute_material_you_palette(&raw, true, "#6750a4");
-        assert_eq!(d.surface.to_hex(), "#141218");
-        assert_eq!(d.surface_low.to_hex(), "#121016");
-        assert_eq!(d.surface_lowest.to_hex(), "#0f0d13");
-        assert_eq!(d.container.to_hex(), "#211f24");
-        assert_eq!(d.container_high.to_hex(), "#2b292f");
-        assert_eq!(d.container_highest.to_hex(), "#36343a");
-        assert_eq!(d.primary.to_hex(), "#cfbdfe");
-        assert_eq!(d.on_primary.to_hex(), "#36275d");
-        assert_eq!(d.primary_container.to_hex(), "#4d3d75");
-        assert_eq!(d.on_primary_container.to_hex(), "#e9ddff");
-        assert_eq!(d.inverse_primary.to_hex(), "#65558f");
-        assert_eq!(d.tonal.to_hex(), "#4a4458");
-        assert_eq!(d.on_tonal.to_hex(), "#e8def8");
-        assert_eq!(d.tint.to_hex(), "#211e28");
-        assert_eq!(d.error.to_hex(), "#ffb4ab");
-        assert_eq!(d.on_error.to_hex(), "#690005");
-        assert_eq!(d.error_container.to_hex(), "#93000a");
-        assert_eq!(d.on_error_container.to_hex(), "#ffdad6");
-        assert_eq!(d.text.to_hex(), "#e6e0e9");
-        assert_eq!(d.text_2.to_hex(), "#cac4cf");
-        assert_eq!(d.text_3.to_hex(), "#a29da7");
-        assert_eq!(d.outline.to_hex(), "#948f99");
-        assert_eq!(d.ok_container.to_hex(), "#2c352a");
-        assert_eq!(d.on_ok_container.to_hex(), "#d1ecc3");
-        assert_eq!(d.on_ok.to_hex(), "#1c2717");
-        assert_eq!(d.warn_container.to_hex(), "#3e302d");
-        assert_eq!(d.on_warn_container.to_hex(), "#ffddc9");
-        assert_eq!(d.on_warn.to_hex(), "#38281e");
-
         let l = compute_material_you_palette(&raw, false, "#6750a4");
-        assert_eq!(l.surface.to_hex(), "#fdf7ff");
-        assert_eq!(l.surface_low.to_hex(), "#fefbff");
-        assert_eq!(l.surface_lowest.to_hex(), "#ffffff");
-        assert_eq!(l.container.to_hex(), "#f2ecf4");
-        assert_eq!(l.container_high.to_hex(), "#ece6ee");
-        assert_eq!(l.container_highest.to_hex(), "#e6e0e9");
-        assert_eq!(l.primary.to_hex(), "#65558f");
-        assert_eq!(l.on_primary.to_hex(), "#ffffff");
-        assert_eq!(l.primary_container.to_hex(), "#e9ddff");
-        assert_eq!(l.on_primary_container.to_hex(), "#4d3d75");
-        assert_eq!(l.inverse_primary.to_hex(), "#cfbdfe");
-        assert_eq!(l.tonal.to_hex(), "#e8def8");
-        assert_eq!(l.on_tonal.to_hex(), "#4a4458");
-        assert_eq!(l.tint.to_hex(), "#f2ecf7");
-        assert_eq!(l.error.to_hex(), "#ba1a1a");
-        assert_eq!(l.on_error.to_hex(), "#ffffff");
-        assert_eq!(l.error_container.to_hex(), "#ffdad6");
-        assert_eq!(l.on_error_container.to_hex(), "#93000a");
-        assert_eq!(l.text.to_hex(), "#1d1b20");
-        assert_eq!(l.text_2.to_hex(), "#49454e");
-        assert_eq!(l.text_3.to_hex(), "#625e67");
-        assert_eq!(l.outline.to_hex(), "#7a757f");
-        assert_eq!(l.ok_container.to_hex(), "#e1e3e0");
-        assert_eq!(l.on_ok_container.to_hex(), "#1c3510");
-        assert_eq!(l.on_ok.to_hex(), "#ffffff");
-        assert_eq!(l.warn_container.to_hex(), "#ede0db");
-        assert_eq!(l.on_warn_container.to_hex(), "#462800");
-        assert_eq!(l.on_warn.to_hex(), "#ffffff");
+        assert_eq!(palette_hexes(&d), dark_expected.map(String::from));
+        assert_eq!(palette_hexes(&l), light_expected.map(String::from));
 
-        // Also check Hsla roundtrip via SeimeiTheme::resolve.
-        let resolved_dark = SeimeiTheme::resolve("material-you", true, None, Some("#6750a4"), None);
-        assert_eq!(hsla_hex(resolved_dark.surface), "#141218");
-        assert_eq!(hsla_hex(resolved_dark.primary), "#cfbdfe");
-        assert_eq!(hsla_hex(resolved_dark.error_container), "#93000a");
-
-        let resolved_light = SeimeiTheme::resolve("material-you", false, None, Some("#6750a4"), None);
-        assert_eq!(hsla_hex(resolved_light.surface), "#fdf7ff");
-        assert_eq!(hsla_hex(resolved_light.error), "#ba1a1a");
-        assert_eq!(hsla_hex(resolved_light.on_primary_container), "#4d3d75");
+        // Hsla roundtrip via SeimeiTheme::resolve.
+        let rd = SeimeiTheme::resolve("material-you", true, None, Some("#6750a4"), None);
+        #[rustfmt::skip]
+        assert_eq!(
+            [hsla_hex(rd.surface), hsla_hex(rd.primary), hsla_hex(rd.error_container)],
+            ["#141218", "#cfbdfe", "#93000a"].map(String::from)
+        );
+        let rl = SeimeiTheme::resolve("material-you", false, None, Some("#6750a4"), None);
+        #[rustfmt::skip]
+        assert_eq!(
+            [hsla_hex(rl.surface), hsla_hex(rl.error), hsla_hex(rl.on_primary_container)],
+            ["#fdf7ff", "#ba1a1a", "#4d3d75"].map(String::from)
+        );
     }
 
     #[test]
     fn material_you_diverse_seeds_match_web_mcu() {
         let raw: Value = serde_json::from_str(MATERIAL_YOU_JSON).expect("material-you json");
+        // (seed, is_dark, surface, primary, primary_container, tonal, error)
         let cases = [
-            // (seed, is_dark, surface, primary, primary_container, tonal, error)
             ("#006a6a", true, "#0e1514", "#80d5d4", "#004f4f", "#324b4b", "#ffb4ab"),
             ("#006a6a", false, "#f4fbfa", "#006a6a", "#9cf1f0", "#cce8e7", "#ba1a1a"),
             ("#ff0000", true, "#1a1110", "#ffb4a8", "#73342a", "#5d3f3b", "#ffb4ab"),
@@ -933,15 +906,12 @@ mod tests {
         ];
         for (seed, is_dark, surface, primary, primary_container, tonal, error) in cases {
             let p = compute_material_you_palette(&raw, is_dark, seed);
-            assert_eq!(p.surface.to_hex(), surface, "surface mismatch for {seed} dark={is_dark}");
-            assert_eq!(p.primary.to_hex(), primary, "primary mismatch for {seed} dark={is_dark}");
-            assert_eq!(
-                p.primary_container.to_hex(),
-                primary_container,
-                "primary_container mismatch for {seed} dark={is_dark}"
-            );
-            assert_eq!(p.tonal.to_hex(), tonal, "tonal mismatch for {seed} dark={is_dark}");
-            assert_eq!(p.error.to_hex(), error, "error mismatch for {seed} dark={is_dark}");
+            let ctx = format!("{seed} dark={is_dark}");
+            assert_eq!(p.surface.to_hex(), surface, "surface {ctx}");
+            assert_eq!(p.primary.to_hex(), primary, "primary {ctx}");
+            assert_eq!(p.primary_container.to_hex(), primary_container, "primary_container {ctx}");
+            assert_eq!(p.tonal.to_hex(), tonal, "tonal {ctx}");
+            assert_eq!(p.error.to_hex(), error, "error {ctx}");
         }
     }
 
@@ -958,45 +928,30 @@ mod tests {
                 "light": { "label": "Light", "surface": "#fdf6e3", "primary": "#268bd2" }
             })),
         };
-
-        // Server defaults apply when no local override is set.
         let cfg = ThemeConfig::from_overrides(None, None, None, None, Some(&server), None, true);
-        assert_eq!(cfg.preset, "nord");
-        assert_eq!(cfg.mode, "light");
-        assert!(!cfg.is_dark);
+        assert_eq!((cfg.preset.as_str(), cfg.mode.as_str(), cfg.is_dark), ("nord", "light", false));
         assert_eq!(cfg.accent.as_deref(), Some("teal"));
         assert_eq!(cfg.seed, "#006a6a");
         assert!(cfg.has_custom);
 
-        // Phone seed overrides manual and server seed.
         let phone = ThemeSeedRecord { seed: Some("#386a20".into()), from: Some("Pixel 9".into()), at: Some(1.0) };
+        #[rustfmt::skip]
         let cfg_phone = ThemeConfig::from_overrides(
-            Some("material-you"),
-            Some("system"),
-            None,
-            Some("#ff0000"),
-            Some(&server),
-            Some(&phone),
-            true,
+            Some("material-you"), Some("system"), None, Some("#ff0000"), Some(&server), Some(&phone), true,
         );
         assert_eq!(cfg_phone.seed, "#386a20");
         assert!(cfg_phone.is_dark);
         assert_eq!(phone_seed_subtitle(Some(&phone)), "From Pixel 9's wallpaper");
 
-        // Emulator device names fall back to "your phone".
         let emu = ThemeSeedRecord { seed: Some("#386a20".into()), from: Some("sdk_gphone64".into()), at: None };
         assert_eq!(phone_seed_subtitle(Some(&emu)), "From your phone's wallpaper");
         assert_eq!(phone_seed_subtitle(None), "Custom seed");
 
-        // Custom palette reads name and side label from JSON.
         let (title, sub) = preset_title_and_subtitle("custom", true, Some(&server), None);
-        assert_eq!(title, "Solarized");
-        assert_eq!(sub, "Dark");
+        assert_eq!((title.as_str(), sub.as_str()), ("Solarized", "Dark"));
 
-        // Custom preset falls back cleanly when server custom JSON is removed.
         let fallback = ThemeConfig::from_overrides(Some("custom"), None, None, None, None, None, false);
-        assert_eq!(fallback.preset, "catppuccin");
-        assert!(!fallback.is_dark);
+        assert_eq!((fallback.preset.as_str(), fallback.is_dark), ("catppuccin", false));
     }
 
     #[test]
@@ -1006,17 +961,13 @@ mod tests {
         let sans_fb = sans.fallbacks.expect("sans fallbacks");
         assert!(sans_fb.fallback_list().iter().any(|f| f == FONT_SANS_CYR));
         assert!(sans_fb.fallback_list().iter().any(|f| f == "sans-serif"));
-
         let mono = mono_font();
         assert_eq!(mono.family.as_ref(), FONT_MONO);
         let mono_fb = mono.fallbacks.expect("mono fallbacks");
         assert!(mono_fb.fallback_list().iter().any(|f| f == FONT_MONO_CYR));
         assert!(mono_fb.fallback_list().iter().any(|f| f == "monospace"));
-
-        let tab = tabular_font();
-        assert_eq!(tab.features.0.as_slice(), &[("tnum".to_string(), 1)]);
-        let tab_mono = tabular_mono_font();
-        assert_eq!(tab_mono.features.0.as_slice(), &[("tnum".to_string(), 1)]);
+        assert_eq!(tabular_font().features.0.as_slice(), &[("tnum".to_string(), 1)]);
+        assert_eq!(tabular_mono_font().features.0.as_slice(), &[("tnum".to_string(), 1)]);
     }
 
     #[test]
@@ -1026,14 +977,9 @@ mod tests {
                 let t = SeimeiTheme::resolve(preset, is_dark, None, None, None);
                 assert!(t.tint.alpha > 0.99, "{preset} dark={is_dark} missing tint");
                 assert!(t.on_error.alpha > 0.99, "{preset} dark={is_dark} missing on_error");
-                assert_ne!(
-                    hsla_hex(t.on_error),
-                    hsla_hex(t.error),
-                    "{preset} dark={is_dark} on_error should contrast with error"
-                );
+                assert_ne!(hsla_hex(t.on_error), hsla_hex(t.error), "{preset} dark={is_dark} on_error contrast");
             }
         }
-        // Light synthesized on_error fallback for themes without explicit on-error (Rose Pine, Gruvbox, Nord).
         for preset in ["rose-pine", "gruvbox", "nord"] {
             let light = SeimeiTheme::resolve(preset, false, None, None, None);
             assert_eq!(hsla_hex(light.on_error), "#ffffff", "{preset} light on_error fallback");
@@ -1043,40 +989,22 @@ mod tests {
     #[test]
     fn parse_hex_handles_multibyte_utf8_without_panic() {
         let fallback = Rgb8(0x1e, 0x1e, 0x2e);
-        // "aééé" — 1 ascii + 3 two-byte chars = 7 bytes; old code sliced &h[0..2]
-        // which split 'é' and panicked on a non-char-boundary.
-        assert_eq!(parse_hex("aééé"), fallback);
-        // "aaaéé" — 3 ascii + 2 two-byte chars = 7 bytes; &h[4..6] splits 'é'.
-        assert_eq!(parse_hex("aaaéé"), fallback);
-        // "éaééé" — leading multi-byte char; &h[0..2] splits 'é'.
-        assert_eq!(parse_hex("éaééé"), fallback);
-        // "#aééé" with hash prefix.
-        assert_eq!(parse_hex("#aééé"), fallback);
-        // Valid hex still parses.
+        for input in ["aééé", "aaaéé", "éaééé", "#aééé", "abc", "", "zzzzzz"] {
+            assert_eq!(parse_hex(input), fallback, "{input:?}");
+        }
         assert_eq!(parse_hex("#cba6f7"), Rgb8(0xcb, 0xa6, 0xf7));
         assert_eq!(parse_hex("cba6f7"), Rgb8(0xcb, 0xa6, 0xf7));
         assert_eq!(parse_hex("  #ff0000  "), Rgb8(0xff, 0x00, 0x00));
-        // Too short / invalid still fall back.
-        assert_eq!(parse_hex("abc"), fallback);
-        assert_eq!(parse_hex(""), fallback);
-        assert_eq!(parse_hex("zzzzzz"), fallback);
     }
 
     #[test]
     fn argb_from_hex_handles_multibyte_utf8_without_panic() {
-        // All of these panicked before the is_ascii() guard because slicing
-        // &h[0..2] etc. split multi-byte UTF-8 chars.
-        assert_eq!(mcu::argb_from_hex("aééé"), None);
-        assert_eq!(mcu::argb_from_hex("aaaéé"), None);
-        assert_eq!(mcu::argb_from_hex("éaééé"), None);
-        assert_eq!(mcu::argb_from_hex("ééé"), None);
-        assert_eq!(mcu::argb_from_hex("#aééé"), None);
-        // Valid inputs still parse.
+        for input in ["aééé", "aaaéé", "éaééé", "ééé", "#aééé", "zz", ""] {
+            assert_eq!(mcu::argb_from_hex(input), None, "{input:?}");
+        }
         assert_eq!(mcu::argb_from_hex("#cba6f7"), Some(mcu::argb_from_rgb(0xcb, 0xa6, 0xf7)));
         assert_eq!(mcu::argb_from_hex("fff"), Some(mcu::argb_from_rgb(0xff, 0xff, 0xff)));
         assert_eq!(mcu::argb_from_hex("ffcba6f7"), Some(mcu::argb_from_rgb(0xcb, 0xa6, 0xf7)));
-        assert_eq!(mcu::argb_from_hex("zz"), None);
-        assert_eq!(mcu::argb_from_hex(""), None);
     }
 
     #[test]

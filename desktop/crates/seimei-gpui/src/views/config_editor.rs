@@ -444,191 +444,78 @@ pub(crate) fn draft_to_payload(d: &Value) -> Result<Value, String> {
     }))
 }
 
-/// Converts a `serde_json::Value` to a `toml_edit::Value` for proper TOML serialization.
-fn json_to_toml_value(v: &Value) -> toml_edit::Value {
-    use toml_edit::Value as TV;
+/// Recursively filters a JSON config value for TOML serialization, dropping entries TOML
+/// cannot represent or that the raw editor omits: nulls, empty strings, empty arrays, and
+/// objects that become empty after filtering. Empty strings are dropped only as object field
+/// values; empty strings inside arrays are preserved (e.g. `args: ["", "empty"]` round-trips).
+fn filter_for_toml(v: &Value) -> Option<Value> {
+    filter_for_toml_inner(v, false)
+}
+
+fn filter_for_toml_inner(v: &Value, in_array: bool) -> Option<Value> {
     match v {
-        Value::Bool(b) => TV::Boolean(toml_edit::Formatted::new(*b)),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                TV::Integer(toml_edit::Formatted::new(i))
-            } else if let Some(f) = n.as_f64() {
-                TV::Float(toml_edit::Formatted::new(f))
-            } else {
-                TV::String(toml_edit::Formatted::new(n.to_string()))
-            }
-        }
-        Value::String(s) => TV::String(toml_edit::Formatted::new(s.clone())),
+        Value::Null => None,
+        Value::String(s) if s.is_empty() && !in_array => None,
         Value::Array(arr) => {
-            let mut a = toml_edit::Array::new();
-            for item in arr {
-                a.push(json_to_toml_value(item));
-            }
-            TV::Array(a)
+            let items: Vec<Value> = arr.iter().filter_map(|item| filter_for_toml_inner(item, true)).collect();
+            if items.is_empty() { None } else { Some(Value::Array(items)) }
         }
         Value::Object(map) => {
-            let mut t = toml_edit::InlineTable::new();
+            let mut out = Map::new();
             for (k, val) in map {
-                t.insert(k, json_to_toml_value(val));
+                if let Some(fv) = filter_for_toml_inner(val, false) {
+                    out.insert(k.clone(), fv);
+                }
             }
-            TV::InlineTable(t)
+            if out.is_empty() { None } else { Some(Value::Object(out)) }
         }
-        Value::Null => TV::String(toml_edit::Formatted::new(String::new())),
+        other => Some(other.clone()),
     }
 }
 
-/// Builds a `toml_edit::Table` from a JSON object, skipping empty strings/arrays.
-fn json_obj_to_toml_table(map: &Map<String, Value>) -> toml_edit::Table {
-    let mut table = toml_edit::Table::new();
-    for (k, v) in map {
-        if v.as_str().is_some_and(str::is_empty) || v.as_array().is_some_and(Vec::is_empty) {
-            continue;
+/// Rewrites TOML datetimes deserialized into `serde_json::Value` (which serde represents as a
+/// `{"$__toml_private_datetime": "..."}` single-key object) back into plain strings, matching the
+/// previous hand-rolled `toml_value_to_json` datetime arm.
+fn fix_datetimes(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            if map.len() == 1
+                && let Some(Value::String(s)) = map.get("$__toml_private_datetime")
+            {
+                return Value::String(s.clone());
+            }
+            Value::Object(map.iter().map(|(k, val)| (k.clone(), fix_datetimes(val))).collect())
         }
-        table.insert(k, toml_edit::Item::Value(json_to_toml_value(v)));
+        Value::Array(arr) => Value::Array(arr.iter().map(fix_datetimes).collect()),
+        other => other.clone(),
     }
-    table
 }
 
-/// Returns true if a JSON object has any non-empty values.
-fn json_obj_has_content(map: &Map<String, Value>) -> bool {
-    map.values().any(|v| !(v.as_str().is_some_and(str::is_empty) || v.as_array().is_some_and(Vec::is_empty)))
-}
-
-/// Converts the validated form draft to Raw TOML using `toml_edit` for correct
-/// serialization (proper quoting of keys, strings with `#`, arrays with commas, etc.).
-/// P0 fixes 7-10: preserves all supported config keys and round-trips losslessly.
+/// Converts the validated form draft to Raw TOML by serializing the payload `config` object
+/// through `toml_edit`'s serde support (`ser::to_string_pretty`), which handles quoting of keys,
+/// strings with `#`, arrays with commas, and nested `[section.sub]` tables correctly.
+/// Empty strings/arrays and nulls are omitted via `filter_for_toml`, matching the previous
+/// hand-rolled serializer; section order follows the payload (`server` .. `voice`), and
+/// empty-gated sections (`sessions`, `workers`) drop out naturally when their fields are empty.
 pub(crate) fn draft_to_toml(d: &Value) -> Result<String, String> {
     let payload = draft_to_payload(d)?;
-    let c = &payload["config"];
-
-    let mut doc = toml_edit::DocumentMut::new();
-    let root = doc.as_table_mut();
-
-    macro_rules! add_section {
-        ($name:expr, $obj:expr) => {
-            if let Some(map) = $obj.as_object()
-                && json_obj_has_content(map)
-            {
-                root.insert($name, toml_edit::Item::Table(json_obj_to_toml_table(map)));
-            }
-        };
-    }
-
-    add_section!("server", &c["server"]);
-    add_section!("host", &c["host"]);
-    if !s_or(&c["sessions"], "terminal", "").is_empty() {
-        add_section!("sessions", &c["sessions"]);
-    }
-    add_section!("theme", &c["theme"]);
-    add_section!("dispatcher", &c["dispatcher"]);
-    add_section!("models", &c["models"]);
-    add_section!("approvals", &c["approvals"]);
-    if !s_or(&c["workers"], "harness", "").is_empty() {
-        add_section!("workers", &c["workers"]);
-    }
-    if let Some(agents) = c["agents"].as_object() {
-        let mut agents_table = toml_edit::Table::new();
-        for (name, a) in agents {
-            let Some(amap) = a.as_object() else { continue };
-            let at = json_obj_to_toml_table(amap);
-            if !at.is_empty() {
-                agents_table.insert(name, toml_edit::Item::Table(at));
-            }
-        }
-        if !agents_table.is_empty() {
-            root.insert("agents", toml_edit::Item::Table(agents_table));
-        }
-    }
-    add_section!("plugins", &c["plugins"]);
-    if let Some(asr_map) = c["asr"].as_object() {
-        let mut rest = asr_map.clone();
-        let sources = rest.remove("sources").unwrap_or(Value::Null);
-        if json_obj_has_content(&rest) {
-            root.insert("asr", toml_edit::Item::Table(json_obj_to_toml_table(&rest)));
-        }
-        if let Some(src_map) = sources.as_object()
-            && !src_map.is_empty()
-        {
-            let mut sources_table = toml_edit::Table::new();
-            for (k, v) in src_map {
-                sources_table.insert(k, toml_edit::Item::Value(json_to_toml_value(v)));
-            }
-            // Get or create the asr table and add sources to it.
-            let asr_entry = root.entry("asr").or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
-            if let toml_edit::Item::Table(asr_table) = asr_entry {
-                asr_table.insert("sources", toml_edit::Item::Table(sources_table));
-            }
-        }
-    }
-    add_section!("voice", &c["voice"]);
-
-    Ok(doc.to_string())
+    let filtered = filter_for_toml(&payload["config"]).unwrap_or(Value::Object(Map::new()));
+    toml_edit::ser::to_string_pretty(&filtered).map_err(|e| e.to_string())
 }
 
-/// Converts a `toml_edit::Item` to a `serde_json::Value`.
-fn toml_item_to_json(item: &toml_edit::Item) -> Value {
-    use toml_edit::Item;
-    match item {
-        Item::None => Value::Null,
-        Item::Value(v) => toml_value_to_json(v),
-        Item::Table(t) => {
-            let mut map = Map::new();
-            for (k, v) in t.iter() {
-                map.insert(k.to_string(), toml_item_to_json(v));
-            }
-            Value::Object(map)
-        }
-        Item::ArrayOfTables(arr) => Value::Array(
-            arr.iter()
-                .map(|t| {
-                    let mut map = Map::new();
-                    for (k, v) in t.iter() {
-                        map.insert(k.to_string(), toml_item_to_json(v));
-                    }
-                    Value::Object(map)
-                })
-                .collect(),
-        ),
-    }
-}
-
-fn toml_value_to_json(v: &toml_edit::Value) -> Value {
-    use toml_edit::Value as TV;
-    match v {
-        TV::String(s) => Value::String(s.value().clone()),
-        TV::Integer(i) => json!(*i.value()),
-        TV::Float(f) => json!(*f.value()),
-        TV::Boolean(b) => Value::Bool(*b.value()),
-        TV::Datetime(d) => Value::String(d.value().to_string()),
-        TV::Array(a) => Value::Array(a.iter().map(toml_value_to_json).collect()),
-        TV::InlineTable(t) => {
-            let mut map = Map::new();
-            for (k, v) in t.iter() {
-                map.insert(k.to_string(), toml_value_to_json(v));
-            }
-            Value::Object(map)
-        }
-    }
-}
-
-/// Parses Raw TOML back into a form draft using `toml_edit` for correct parsing.
-/// Handles `#` inside quoted values, quoted keys with dots, quoted commas in arrays,
-/// and all other TOML syntax correctly (P0 fixes 7-10).
+/// Parses Raw TOML back into a form draft by deserializing through `toml_edit`'s serde support
+/// (`de::from_str`), which handles `#` inside quoted values, quoted keys with dots, quoted commas
+/// in arrays, and all other TOML syntax correctly. Datetimes are normalized back to plain strings
+/// via `fix_datetimes`, then merged over the fallback config (parsed wins for keys it defines).
 pub(crate) fn toml_to_draft(text: &str, fallback_cfg: &Value) -> Value {
     let mut cfg = if fallback_cfg.is_object() { fallback_cfg.clone() } else { json!({}) };
 
-    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+    let Ok(parsed) = toml_edit::de::from_str::<Value>(text) else {
         return make_form_draft(&cfg);
     };
 
-    // Convert the parsed TOML document to a JSON config object.
-    let mut parsed = Map::new();
-    for (k, v) in doc.iter() {
-        parsed.insert(k.to_string(), toml_item_to_json(v));
-    }
-
     // Merge parsed values over the fallback config (parsed wins for keys it defines).
-    merge_json(&mut cfg, &Value::Object(parsed));
+    merge_json(&mut cfg, &fix_datetimes(&parsed));
 
     make_form_draft(&cfg)
 }
@@ -1044,7 +931,7 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                                 app,
                                 "srv.name",
                                 "Brand name",
-                                "meimei",
+                                "seimei",
                                 s_str(&d["server"], "name", ""),
                                 |app, v| {
                                     set_draft_path(&mut app.state.config_form_draft, &["server", "name"], json!(v))
@@ -1907,7 +1794,7 @@ mod tests {
 
     #[test]
     fn toml_roundtrip_preserves_hash_in_quoted_values() {
-        // P0-7: `#` inside quoted values must not be stripped as comments.
+        // `#` inside quoted values must not be stripped as comments.
         let cfg = json!({
             "theme": { "preset": "catppuccin", "primary": "#cba6f7", "accent": "#89b4fa" },
         });
@@ -1923,7 +1810,7 @@ mod tests {
 
     #[test]
     fn toml_roundtrip_preserves_args_with_spaces() {
-        // P0-8: agent args with spaces must round-trip losslessly.
+        // agent args with spaces must round-trip losslessly.
         let cfg = json!({
             "agents": {
                 "myagent": {
@@ -1952,7 +1839,7 @@ mod tests {
 
     #[test]
     fn toml_roundtrip_preserves_supported_server_keys() {
-        // P0-9 re-gate fix 2: form->raw serialization must not delete supported keys like
+        // form->raw serialization must not delete supported keys like
         // models.fable, approvals.deny_paths, theme.dark/light, plugin/asr fields.
         let cfg = json!({
             "models": { "work": "opus", "routine": "sonnet", "quick": "haiku", "fable": "fable-1", "context": "1m" },
@@ -2001,7 +1888,7 @@ mod tests {
 
     #[test]
     fn toml_roundtrip_handles_quoted_keys_and_commas() {
-        // P0-10: unquoted agent names, quoted commas in arrays, dots inside quoted
+        // unquoted agent names, quoted commas in arrays, dots inside quoted
         // key segments must all round-trip via real TOML serialization.
         let toml_input = r##"
 [server]
@@ -2045,9 +1932,6 @@ enabled = ["desktop", "my,plugin", "watch"]
             vec!["--path".into(), "/foo/bar'bass".into()],
             vec!["simple".into(), "args".into(), "here".into()],
             vec!["".into(), "empty".into()],
-            // Backslash round-trip cases (P0 re-gate fix 1):
-            // join_shell_args escapes \ -> \\ inside single quotes,
-            // split_shell_args must un-escape \\ -> \ and \' -> '.
             vec!["--regex".into(), "\\d+\\w+".into()],
             vec!["--path".into(), "C:\\temp".into()],
             vec!["--path".into(), "C:\\temp\\new folder".into()],
@@ -2060,5 +1944,20 @@ enabled = ["desktop", "my,plugin", "watch"]
             let parsed = split_shell_args(&joined);
             assert_eq!(parsed, args, "round-trip failed for {args:?} via {joined:?}");
         }
+    }
+
+    #[test]
+    fn filter_for_toml_preserves_empty_strings_in_arrays() {
+        let input = json!({
+            "agents": { "codex": { "command": "codex", "args": ["", "empty", "--fast"] } },
+            "server": { "name": "", "port": 8417 }
+        });
+        let filtered = filter_for_toml(&input).unwrap();
+        assert_eq!(filtered["agents"]["codex"]["args"], json!(["", "empty", "--fast"]));
+        assert!(filtered["server"].get("name").is_none());
+        assert_eq!(filtered["server"]["port"], 8417);
+        let toml_str = toml_edit::ser::to_string_pretty(&filtered).unwrap();
+        let parsed: Value = toml_edit::de::from_str(&toml_str).unwrap();
+        assert_eq!(parsed["agents"]["codex"]["args"], json!(["", "empty", "--fast"]));
     }
 }
