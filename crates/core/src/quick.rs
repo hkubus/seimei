@@ -938,7 +938,7 @@ struct QuickTokenGuard {
 
 impl Drop for QuickTokenGuard {
     fn drop(&mut self) {
-        self.plugins.forget(&self.who, self.thread.as_deref());
+        self.plugins.forget_scoped(&self.who, self.thread.as_deref());
     }
 }
 
@@ -1442,5 +1442,95 @@ mod tests {
         assert!(super::empty_turn_fallback(2, 1).contains("refused or failed"));
         assert!(super::empty_turn_fallback(3, 0).contains("ran tool calls"));
         assert!(super::empty_turn_fallback(0, 0).contains("without producing a reply"));
+    }
+
+    #[tokio::test]
+    async fn quick_token_guard_in_project_thread_preserves_dispatcher_and_concurrent_quick_turns() {
+        let dir = std::env::temp_dir().join(format!("seimei-quick-guard-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_audit, plugins, tools) = test_tools(&dir);
+        plugins.set_http_base("http://127.0.0.1:8417".into());
+        let tools_for = tools.clone();
+        let _ = plugins.seimei_for.set(Box::new(move |msg, tid| {
+            let tools = tools_for.clone();
+            Box::pin(async move { tools.handle_for(msg, tid).await })
+        }));
+        let approvals = tools.pool.approvals.clone();
+
+        let bearer = |m: &serde_json::Map<String, Value>| {
+            m["headers"]["Authorization"].as_str().unwrap().strip_prefix("Bearer ").unwrap().to_string()
+        };
+
+        let disp_own = plugins.own_seimei_server("proj-a", "tid-proj");
+        let disp_tok = bearer(&disp_own);
+        let cfg_file = plugins.config_file("tid-proj");
+        std::fs::create_dir_all(cfg_file.parent().unwrap()).unwrap();
+        std::fs::write(&cfg_file, "{}").unwrap();
+
+        let allowed: Vec<String> = QUICK_SEIMEI_TOOLS.iter().map(|t| (*t).to_string()).collect();
+        let (q1_http, _) = plugins.scoped_seimei_server_for("seimei-quick-a", Some("tid-proj"), &allowed);
+        let (q2_http, _) = plugins.scoped_seimei_server_for("seimei-quick-b", Some("tid-proj"), &allowed);
+        let q1_tok = bearer(&q1_http);
+        let q2_tok = bearer(&q2_http);
+        let q_scope = q1_http["url"].as_str().unwrap().strip_prefix("http://127.0.0.1:8417/_mcp/seimei/").unwrap();
+        let guard1 = super::QuickTokenGuard {
+            plugins: plugins.clone(),
+            who: "seimei-quick-a".into(),
+            thread: Some("tid-proj".into()),
+        };
+        let guard2 = super::QuickTokenGuard {
+            plugins: plugins.clone(),
+            who: "seimei-quick-b".into(),
+            thread: Some("tid-proj".into()),
+        };
+
+        let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+        assert!(
+            plugins.handle_http_mcp_scoped("seimei", Some(q_scope), &q1_tok, ping.clone(), &approvals).await.is_ok()
+        );
+        assert!(
+            plugins.handle_http_mcp_scoped("seimei", Some(q_scope), &q2_tok, ping.clone(), &approvals).await.is_ok()
+        );
+
+        // Dropping the first guard revokes only q1; q2, the thread dispatcher token, and mcp/<tid>.json stay live.
+        drop(guard1);
+        assert_eq!(
+            plugins.handle_http_mcp_scoped("seimei", Some(q_scope), &q1_tok, ping.clone(), &approvals).await,
+            Err(crate::plugins::McpError::Unauthorized)
+        );
+        assert!(
+            plugins.handle_http_mcp_scoped("seimei", Some(q_scope), &q2_tok, ping.clone(), &approvals).await.is_ok()
+        );
+        assert!(
+            plugins
+                .handle_http_mcp_scoped("seimei", Some("tid-proj-own"), &disp_tok, ping.clone(), &approvals)
+                .await
+                .is_ok()
+        );
+        assert!(cfg_file.exists());
+
+        // Dropping the second guard revokes only q2; the thread dispatcher stays live.
+        drop(guard2);
+        assert_eq!(
+            plugins.handle_http_mcp_scoped("seimei", Some(q_scope), &q2_tok, ping.clone(), &approvals).await,
+            Err(crate::plugins::McpError::Unauthorized)
+        );
+        assert!(
+            plugins
+                .handle_http_mcp_scoped("seimei", Some("tid-proj-own"), &disp_tok, ping.clone(), &approvals)
+                .await
+                .is_ok()
+        );
+        assert!(cfg_file.exists());
+
+        // Deleting the thread still revokes the thread dispatcher token and removes its config file.
+        plugins.forget("proj-a", Some("tid-proj"));
+        assert_eq!(
+            plugins.handle_http_mcp_scoped("seimei", Some("tid-proj-own"), &disp_tok, ping, &approvals).await,
+            Err(crate::plugins::McpError::Unauthorized)
+        );
+        assert!(!cfg_file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
