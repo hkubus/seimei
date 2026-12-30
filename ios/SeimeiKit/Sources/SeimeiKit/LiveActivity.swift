@@ -134,7 +134,6 @@ public struct PendingApprovalInfo: Equatable, Hashable, Sendable {
 public struct LiveActivityInput: Equatable, Sendable {
     public let brand: String
     public let dispatcherBusy: Bool
-    public let quickBusy: Int
     public let turnDoing: String
     public let turnStarted: Double
     public let turnSteps: Int
@@ -151,7 +150,6 @@ public struct LiveActivityInput: Equatable, Sendable {
     public init(
         brand: String = Brand.defaultName,
         dispatcherBusy: Bool = false,
-        quickBusy: Int = 0,
         turnDoing: String = "",
         turnStarted: Double = 0,
         turnSteps: Int = 0,
@@ -167,7 +165,6 @@ public struct LiveActivityInput: Equatable, Sendable {
     ) {
         self.brand = Brand.normalize(brand)
         self.dispatcherBusy = dispatcherBusy
-        self.quickBusy = max(0, quickBusy)
         self.turnDoing = turnDoing
         self.turnStarted = turnStarted
         self.turnSteps = max(0, turnSteps)
@@ -255,7 +252,6 @@ public struct LiveActivityInput: Equatable, Sendable {
         let brand = Brand.normalize((json["name"] as? String) ?? fallbackBrand)
         let st = (json["state"] as? [String: Any]) ?? [:]
         let dispatcherBusy = (st["busy"] as? Bool) ?? false
-        let quickBusy = max(0, Int(jsonInt64(st, "quick_busy")))
         let turnDoing = jsonStr(st, "turn_doing")
         let turnStarted = jsonDouble(st, "turn_started")
         let stateTurnSteps = max(0, Int(jsonInt64(st, "turn_steps")))
@@ -298,7 +294,6 @@ public struct LiveActivityInput: Equatable, Sendable {
         return LiveActivityInput(
             brand: brand,
             dispatcherBusy: dispatcherBusy,
-            quickBusy: quickBusy,
             turnDoing: turnDoing,
             turnStarted: turnStarted,
             turnSteps: max(stateTurnSteps, chatStepCount),
@@ -508,8 +503,8 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
             .filter { !$0.archived && $0.busy }
             .sorted { $0.updated > $1.updated }
 
-        let dispatcherActive = input.dispatcherBusy || input.quickBusy > 0
-        let dispatcherCount = (input.dispatcherBusy ? 1 : 0) + input.quickBusy
+        let dispatcherActive = input.dispatcherBusy
+        let dispatcherCount = input.dispatcherBusy ? 1 : 0
         let agentRunningCount = runningWorkers.count + runningSessions.count
         let runningCount = dispatcherCount + agentRunningCount + runningThreads.count
 
@@ -820,9 +815,6 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         if !specific.isEmpty { return specific }
         let doing = cleanLiveLine(input.turnDoing, limit: 80)
         if !doing.isEmpty { return doing }
-        if input.quickBusy > 0 && !input.dispatcherBusy {
-            return input.quickBusy > 1 ? "\(input.quickBusy) quick replies" : "Quick reply\u{2026}"
-        }
         return "Working\u{2026}"
     }
 
@@ -877,11 +869,6 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
 
         if input.dispatcherBusy {
             item("chat:main", name: input.brand, detail: dispatcherDetail, phase: .running, done: input.turnSteps, total: 0)
-        }
-
-        if input.quickBusy > 0 {
-            let quickDetail = input.quickBusy > 1 ? "\(input.quickBusy) quick replies" : "Quick reply\u{2026}"
-            item("chat:quick", name: input.dispatcherBusy ? "Quick reply" : input.brand, detail: quickDetail, phase: .running)
         }
 
         for worker in runningWorkers {

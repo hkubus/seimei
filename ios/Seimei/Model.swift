@@ -63,7 +63,6 @@ private struct ConversationCache {
     var replyTo: ReplyTo? = nil
     var dispatcherConnected = false
     var dispatcherBusy = false
-    var quickBusy = 0
     var queuedCount = 0
     var turnStarted: Double = 0
     var turnSteps = 0
@@ -81,7 +80,6 @@ private struct ConversationCache {
         self.init()
         self.dispatcherConnected = th.connected
         self.dispatcherBusy = th.busy
-        self.quickBusy = th.quickBusy
         self.queuedCount = th.queued
         self.turnStarted = th.turnStarted
         self.turnSteps = th.turnSteps
@@ -109,7 +107,7 @@ struct PendingMessage: Identifiable, Equatable {
     }
 }
 
-/// One live streaming reply ("main" for the dispatcher, "q:<id>" for a concurrent quick reply).
+/// One live streaming reply.
 struct LiveStream: Identifiable, Equatable {
     let id: String
     var text: String
@@ -261,7 +259,6 @@ final class Model {
     private(set) var awaySince: Date?
     private(set) var dispatcherConnected = false
     private(set) var dispatcherBusy = false
-    private(set) var quickBusy = 0
     private(set) var queuedCount = 0
     private(set) var turnStarted: Double = 0
     private(set) var turnSteps = 0
@@ -975,7 +972,6 @@ final class Model {
         replyTo = nil
         liveStreams = []
         dispatcherBusy = false
-        quickBusy = 0
         turnStarted = 0
         turnSteps = 0
         turnDoing = ""
@@ -1310,7 +1306,6 @@ final class Model {
         let wasBusy = dispatcherBusy
         let nextConnected = (st["connected"] as? Bool) ?? false
         let nextBusy = (st["busy"] as? Bool) ?? false
-        let nextQuick = max(0, Int(jsonInt64(st, "quick_busy")))
         let nextQueued = max(0, Int(jsonInt64(st, "queued")))
         let nextStarted = jsonDouble(st, "turn_started")
         let nextSteps = max(0, Int(jsonInt64(st, "turn_steps")))
@@ -1318,7 +1313,6 @@ final class Model {
         let nextHarness = jsonStr(st, "harness")
         if dispatcherConnected != nextConnected { dispatcherConnected = nextConnected }
         if dispatcherBusy != nextBusy { dispatcherBusy = nextBusy }
-        if quickBusy != nextQuick { quickBusy = nextQuick }
         if queuedCount != nextQueued { queuedCount = nextQueued }
         if turnStarted != nextStarted { turnStarted = nextStarted }
         if turnSteps != nextSteps { turnSteps = nextSteps }
@@ -1336,14 +1330,6 @@ final class Model {
                 if historyGeneration > 0 && !updates.isEmpty {
                     liveRowUpdateBatch = LiveRowUpdateBatch(seq: liveRowUpdateBatch.seq + 1, updates: updates)
                 }
-            }
-        }
-        if quickBusy == 0 {
-            for k in pendingDeltas.keys where k.hasPrefix("q:") {
-                pendingDeltas.removeValue(forKey: k)
-            }
-            if liveStreams.contains(where: { $0.id.hasPrefix("q:") }) {
-                liveStreams.removeAll { $0.id.hasPrefix("q:") }
             }
         }
         syncLiveActivity()
@@ -1414,12 +1400,8 @@ final class Model {
         if type == "assistant" {
             let isCommand = (ev["command"] as? String).map { !$0.isEmpty } ?? false
             if !isCommand {
-                let isQuick = (ev["quick"] as? Bool) ?? false
-                let turnId = jsonInt64(ev, "turn_id")
-                let reId = jsonInt64(ev, "re")
-                let streamKey = isQuick ? "q:\(turnId > 0 ? turnId : reId)" : "main"
-                cache.pendingDeltas.removeValue(forKey: streamKey)
-                cache.liveStreams.removeAll { $0.id == streamKey }
+                cache.pendingDeltas.removeValue(forKey: "main")
+                cache.liveStreams.removeAll { $0.id == "main" }
             }
         }
         if type == "user" {
@@ -1448,7 +1430,6 @@ final class Model {
         let wasBusy = cache.dispatcherBusy
         cache.dispatcherConnected = (st["connected"] as? Bool) ?? false
         cache.dispatcherBusy = (st["busy"] as? Bool) ?? false
-        cache.quickBusy = max(0, Int(jsonInt64(st, "quick_busy")))
         cache.queuedCount = max(0, Int(jsonInt64(st, "queued")))
         cache.turnStarted = jsonDouble(st, "turn_started")
         cache.turnSteps = max(0, Int(jsonInt64(st, "turn_steps")))
@@ -1464,17 +1445,12 @@ final class Model {
                 cache.waitingApprovals = cache.chatLog.waitingApprovals
             }
         }
-        if cache.quickBusy == 0 {
-            for k in cache.pendingDeltas.keys where k.hasPrefix("q:") {
-                cache.pendingDeltas.removeValue(forKey: k)
-            }
-            cache.liveStreams.removeAll { $0.id.hasPrefix("q:") }
-        }
     }
 
     private func applyDeltaToCache(_ ev: [String: Any], cache: inout ConversationCache) {
         let rawStream = jsonStr(ev, "stream")
         let streamKey = rawStream.isEmpty ? "main" : rawStream
+        guard streamKey == "main" else { return }
         let deltaLane = jsonStr(ev, "lane") == "t" ? "t" : "c"
         let chunk = jsonStr(ev, "text")
         guard !chunk.isEmpty else { return }
@@ -1488,6 +1464,7 @@ final class Model {
     private func enqueueActiveDelta(_ ev: [String: Any]) {
         let rawStream = jsonStr(ev, "stream")
         let streamKey = rawStream.isEmpty ? "main" : rawStream
+        guard streamKey == "main" else { return }
         let deltaLane = jsonStr(ev, "lane") == "t" ? "t" : "c"
         let chunk = jsonStr(ev, "text")
         guard !chunk.isEmpty else { return }
@@ -1554,13 +1531,9 @@ final class Model {
             let isCommand = (ev["command"] as? String).map { !$0.isEmpty } ?? false
             if !isCommand {
                 clearSendGrace()
-                let isQuick = (ev["quick"] as? Bool) ?? false
-                let turnId = jsonInt64(ev, "turn_id")
-                let reId = jsonInt64(ev, "re")
-                let streamKey = isQuick ? "q:\(turnId > 0 ? turnId : reId)" : "main"
-                pendingDeltas.removeValue(forKey: streamKey)
-                if liveStreams.contains(where: { $0.id == streamKey }) {
-                    liveStreams.removeAll { $0.id == streamKey }
+                pendingDeltas.removeValue(forKey: "main")
+                if liveStreams.contains(where: { $0.id == "main" }) {
+                    liveStreams.removeAll { $0.id == "main" }
                 }
             }
         }
@@ -1848,7 +1821,6 @@ final class Model {
         snap.replyTo = replyTo
         snap.dispatcherConnected = dispatcherConnected
         snap.dispatcherBusy = dispatcherBusy
-        snap.quickBusy = quickBusy
         snap.queuedCount = queuedCount
         snap.turnStarted = turnStarted
         snap.turnSteps = turnSteps
@@ -1897,7 +1869,6 @@ final class Model {
             replyTo = next.replyTo
             dispatcherConnected = next.dispatcherConnected
             dispatcherBusy = next.dispatcherBusy
-            quickBusy = next.quickBusy
             queuedCount = next.queuedCount
             turnStarted = next.turnStarted
             turnSteps = next.turnSteps
@@ -2793,7 +2764,7 @@ final class Model {
         replyTo = nil
         let isCmd = images.isEmpty && files.isEmpty && isKnownSlashCommand(trimmed)
         let mode: String? = (!isCmd && dispatcherBusy)
-            ? (waitingApprovals == 0 ? "parallel" : "steer")
+            ? (waitingApprovals == 0 ? "queue" : "steer")
             : nil
         let targetThread = activeThreadId
         let pending = PendingMessage(
@@ -3076,8 +3047,8 @@ final class Model {
     // MARK: - Live Activity, Deep Links & Background Refresh
 
     private var hasActiveWork: Bool {
-        let mainBusy = activeThreadId == nil ? (dispatcherBusy || quickBusy > 0 || waitingApprovals > 0) : (mainCache.dispatcherBusy || mainCache.quickBusy > 0 || mainCache.waitingApprovals > 0)
-        if mainBusy || dispatcherBusy || quickBusy > 0 || waitingApprovals > 0 { return true }
+        let mainBusy = activeThreadId == nil ? (dispatcherBusy || waitingApprovals > 0) : (mainCache.dispatcherBusy || mainCache.waitingApprovals > 0)
+        if mainBusy || dispatcherBusy || waitingApprovals > 0 { return true }
         if workers.contains(where: { !$0.archived && $0.isActive }) { return true }
         if sessions.contains(where: { !$0.archived && ($0.uiState == "work" || $0.uiState == "ask") }) { return true }
         if threads.contains(where: { !$0.archived && $0.busy }) { return true }
@@ -3125,7 +3096,6 @@ final class Model {
 
     private func makeLiveActivityInput() -> LiveActivityInput {
         let mBusy = activeThreadId == nil ? dispatcherBusy : mainCache.dispatcherBusy
-        let mQuick = activeThreadId == nil ? quickBusy : mainCache.quickBusy
         let mDoing = activeThreadId == nil ? turnDoing : mainCache.turnDoing
         let mStarted = activeThreadId == nil ? turnStarted : mainCache.turnStarted
         let mSteps = activeThreadId == nil ? turnSteps : mainCache.turnSteps
@@ -3134,7 +3104,6 @@ final class Model {
         return LiveActivityInput(
             brand: brand,
             dispatcherBusy: mBusy,
-            quickBusy: mQuick,
             turnDoing: mDoing,
             turnStarted: mStarted,
             turnSteps: max(mSteps, LiveActivityInput.extractChatStepCount(from: mItems)),

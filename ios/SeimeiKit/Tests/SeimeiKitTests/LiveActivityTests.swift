@@ -151,15 +151,6 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(snap.route, .chat)
     }
 
-    func testQuickReplyCountsAsActiveChatTurn() throws {
-        let input = LiveActivityInput(brand: "meimei", dispatcherBusy: false, quickBusy: 1)
-        let snap = try XCTUnwrap(LiveActivitySnapshot.derive(from: input, previous: nil, now: baseNow))
-        XCTAssertEqual(snap.phase, .running)
-        XCTAssertEqual(snap.runningCount, 1)
-        XCTAssertEqual(snap.detail, "Quick reply\u{2026}")
-        XCTAssertEqual(snap.route, .chat)
-    }
-
     func testSingleRunningWorkerRoutesToAgents() throws {
         let worker = makeWorker(id: "w1", name: "builder", state: "running", doing: "Compiling workspace")
         let input = LiveActivityInput(workers: [worker])

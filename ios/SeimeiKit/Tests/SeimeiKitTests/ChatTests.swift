@@ -376,7 +376,7 @@ final class ChatTests: XCTestCase {
         }
     }
 
-    func testTurnDoneCompactsMultiStepTurnAndPreservesInterleavedQuickAnswer() {
+    func testTurnDoneCompactsMultiStepTurnAndToleratesHistoricalQuickEvents() {
         let log = ChatLog(lane: "c", compactTurns: true)
         log.add(["id": 10, "type": "user", "text": "check 3 sites", "t": 100.0])
         log.add(["id": 11, "type": "update", "text": "Checking site 1", "turn_id": 10, "t": 101.0])
@@ -384,11 +384,11 @@ final class ChatTests: XCTestCase {
         log.add(["id": 13, "type": "tool_result", "tool_id": "t1", "text": "ok 1", "error": false, "turn_id": 10, "t": 103.0])
         log.add(["id": 14, "type": "assistant", "text": "Site 1 done, checking site 2...", "re": 10, "turn_id": 10, "t": 104.0])
 
-        // Interleaved concurrent quick Q&A while turn 10 is still running.
+        // Historical parallel/quick events load cleanly without error or an Alongside tag.
         log.add(["id": 15, "type": "user", "text": "what time is my flight?", "parallel": true, "t": 105.0])
         log.add(["id": 16, "type": "tool", "tool_id": "q1", "name": "Read", "summary": "notes.md", "turn_id": 15, "quick": true, "t": 106.0])
         log.add(["id": 17, "type": "tool_result", "tool_id": "q1", "text": "18:30", "error": false, "turn_id": 15, "quick": true, "t": 106.5])
-        log.add(["id": 18, "type": "assistant", "text": "Your flight is at 18:30.", "re": 15, "re_pin": true, "turn_id": 15, "quick": true, "t": 107.0])
+        log.add(["id": 18, "type": "assistant", "text": "Your flight is at 18:30.", "re": 15, "turn_id": 15, "quick": true, "t": 107.0])
         log.add(["id": 19, "type": "turn_done", "turn_id": 15, "final_id": 18, "steps": 1, "tools": 1, "interim": 0, "thoughts": 0, "duration": 2.0, "t": 107.0])
 
         // Main turn 10 shows an image (must stay visible) and finishes.
@@ -403,20 +403,18 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(nonDay.map(\.id), ["e10", "e15", "e18", "e20", "e23"])
 
         if case .msg(_, "user", _, _, _, _, _, _, _, _, _, _, _, _, let qUserTag) = nonDay[1] {
-            XCTAssertEqual(qUserTag, .alongside)
+            XCTAssertNil(qUserTag)
         } else {
-            XCTFail("Expected alongside tag on parallel user message")
+            XCTFail("Expected user message at index 1")
         }
 
-        // Quick reply adjacent to its Alongside question drops the redundant quote anchor while keeping the Alongside tag.
-        if case .msg(_, "assistant", let qText, _, _, _, let qAnc, _, _, _, _, _, _, let qTrace, let qTag) = nonDay[2] {
+        if case .msg(_, "assistant", let qText, _, _, _, _, _, _, _, _, _, _, let qTrace, let qTag) = nonDay[2] {
             XCTAssertEqual(qText, "Your flight is at 18:30.")
-            XCTAssertEqual(qTag, .alongside)
-            XCTAssertNil(qAnc)
+            XCTAssertNil(qTag)
             XCTAssertEqual(qTrace?.steps, 1)
             XCTAssertEqual(qTrace?.items.count, 1)
         } else {
-            XCTFail("Expected compacted quick reply at index 2")
+            XCTFail("Expected compacted reply at index 2")
         }
 
         if case .msg(_, "assistant", let finalText, _, _, _, let finalAnc, _, _, _, _, _, _, let trace, let finalTag) = nonDay[4] {
@@ -434,7 +432,7 @@ final class ChatTests: XCTestCase {
         }
     }
 
-    func testHandoffUpgradesUserTagMergesPreSteerAndKeepsWatchTriggersClean() {
+    func testQueuedTagMergesPreSteerAndKeepsWatchTriggersClean() {
         let log = ChatLog(lane: "c", compactTurns: true)
 
         // 1. Mid-turn steer with merged_turn_ids collapses pre-steer tool chips cleanly.
@@ -445,25 +443,21 @@ final class ChatTests: XCTestCase {
         log.add(["id": 5, "type": "assistant", "text": "Done B.", "re": 4, "turn_id": 4, "t": 105.0])
         log.add(["id": 6, "type": "turn_done", "turn_id": 4, "merged_turn_ids": [1], "final_id": 5, "steps": 1, "tools": 1, "duration": 5.0, "t": 105.0])
 
-        // 2. Quick handoff upgrades Alongside user bubble to Queued, shows handoff note, and clears it once answered.
-        log.add(["id": 10, "type": "user", "text": "start a thread", "parallel": true, "t": 110.0])
-        log.add(["id": 11, "type": "system", "level": "handoff", "handoff": true, "re": 10, "turn_id": 10, "text": "Queued for after current task: start a thread", "t": 111.0])
-        let whileQueued = log.items.filter { if case .day = $0 { return false }; return true }
-        XCTAssertTrue(whileQueued.contains { $0.id == "e11" })
-        if let u10 = whileQueued.first(where: { $0.id == "e10" }),
+        // 2. Queued user message gets the .queued tag and answers cleanly.
+        log.add(["id": 10, "type": "user", "text": "start a thread", "queued": true, "t": 110.0])
+        if let u10 = log.items.first(where: { $0.id == "e10" }),
            case .msg(_, "user", _, _, _, _, _, _, _, _, _, _, _, _, let tag) = u10 {
             XCTAssertEqual(tag, .queued)
         } else {
-            XCTFail("Expected user 10 upgraded to .queued")
+            XCTFail("Expected user 10 to carry .queued tag")
         }
         log.add(["id": 12, "type": "assistant", "text": "Thread started.", "re": 10, "turn_id": 10, "t": 115.0])
-        XCTAssertFalse(log.items.contains { $0.id == "e11" }, "Handoff waiting note should clear once answered")
 
-        // 3. Promoted watch turn interleaved with Alongside Q&A emits trigger once and relocates it above final reply.
+        // 3. Promoted watch turn emits trigger once and relocates it above final reply.
         log.add(["id": 20, "type": "tool", "tool_id": "w1", "name": "Bash", "summary": "check ci", "from": 20, "why": "watch w1 fired", "turn_id": 20, "t": 120.0])
         log.add(["id": 21, "type": "tool_result", "tool_id": "w1", "text": "ok", "error": false, "from": 20, "turn_id": 20, "t": 121.0])
-        log.add(["id": 22, "type": "user", "text": "quick q", "parallel": true, "t": 122.0])
-        log.add(["id": 23, "type": "assistant", "text": "quick a", "re": 22, "re_pin": true, "quick": true, "turn_id": 22, "t": 123.0])
+        log.add(["id": 22, "type": "user", "text": "follow up", "t": 122.0])
+        log.add(["id": 23, "type": "assistant", "text": "follow reply", "re": 22, "turn_id": 22, "t": 123.0])
         log.add(["id": 24, "type": "assistant", "text": "CI green.", "from": 20, "why": "watch w1 fired", "turn_id": 20, "t": 124.0])
         log.add(["id": 25, "type": "turn_done", "turn_id": 20, "final_id": 24, "steps": 1, "tools": 1, "duration": 4.0, "t": 124.0])
 
@@ -472,28 +466,16 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(ids, ["e1", "e4", "e5", "e10", "e12", "e22", "e23", "frome20", "e24"])
     }
 
-    func testAutoSteerUpgradesAlongsideBubbleAndRecurringWatchEditsInPlace() {
+    func testMidTurnSteerAndRecurringWatchEditsInPlace() {
         let log = ChatLog(lane: "c", compactTurns: true)
 
-        // 1. Auto-steer handoff upgrades Alongside user bubble to .steered and clears transient note on main reply.
+        // 1. Mid-turn steer merges pre-steer tool work into the steered turn.
         log.add(["id": 1, "type": "user", "text": "deploy server", "t": 1_700_000_000.0])
         log.add(["id": 2, "type": "tool", "tool_id": "t1", "name": "Bash", "summary": "deploy.sh", "turn_id": 1, "t": 1_700_000_002.0])
         log.add(["id": 3, "type": "tool_result", "tool_id": "t1", "text": "ok", "error": false, "turn_id": 1, "t": 1_700_000_003.0])
-        log.add(["id": 4, "type": "user", "text": "also reset stuck rows", "parallel": true, "t": 1_700_000_004.0])
-        log.add([
-            "id": 5, "type": "system", "level": "handoff", "handoff": true, "handoff_action": "steer",
-            "re": 4, "turn_id": 4, "text": "Steered running task: reset stuck rows", "t": 1_700_000_005.0,
-        ])
-        if let u4 = log.items.first(where: { $0.id == "e4" }),
-           case .msg(_, "user", _, _, _, _, _, _, _, _, _, _, _, _, let tag) = u4 {
-            XCTAssertEqual(tag, .steered)
-        } else {
-            XCTFail("Expected user 4 upgraded to .steered")
-        }
-        XCTAssertTrue(log.items.contains { $0.id == "e5" })
+        log.add(["id": 4, "type": "user", "text": "also reset stuck rows", "t": 1_700_000_004.0])
         log.add(["id": 6, "type": "assistant", "text": "Deployed and reset stuck rows.", "re": 4, "turn_id": 4, "t": 1_700_000_010.0])
         log.add(["id": 7, "type": "turn_done", "turn_id": 4, "merged_turn_ids": [1], "final_id": 6, "steps": 1, "tools": 1, "duration": 10.0, "t": 1_700_000_010.0])
-        XCTAssertFalse(log.items.contains { $0.id == "e5" }, "Steer handoff note should clear when main replies")
 
         // 2. Recurring watch w1f3a0 firing #1: creates one trigger + assistant bubble with trace.
         log.add(["id": 20, "type": "tool", "tool_id": "wt1", "name": "Bash", "summary": "check ipa #1", "from": 20, "why": "watch w1f3a0 fired", "turn_id": 20, "watch_id": "w1f3a0", "t": 1_700_000_100.0])
@@ -1025,13 +1007,13 @@ final class ChatTests: XCTestCase {
         let trajNonDay = prodTraj.items.filter { if case .day = $0 { return false }; return true }
         XCTAssertEqual(trajNonDay.map(\.id), ["ge4602", "e4602", "e4603"])
 
-        // Alongside Q&A interleaved with a main turn still attaches a quote anchor on the main reply.
+        // Historical parallel/quick events interleaved with a main turn still attach a quote anchor on the main reply.
         let parChat = ChatLog(lane: "c", compactTurns: true)
         let parTraj = ChatLog(lane: "t")
         route(["id": 700, "type": "user", "text": "main task", "lane": "c", "t": 1_700_000_700.0], chat: parChat, traj: parTraj)
         route(["id": 701, "type": "assistant", "text": "working", "lane": "t", "re": 700, "why": "your message", "turn": 701, "t": 1_700_000_701.0], chat: parChat, traj: parTraj)
-        route(["id": 702, "type": "user", "text": "quick q", "lane": "c", "parallel": true, "t": 1_700_000_702.0], chat: parChat, traj: parTraj)
-        route(["id": 703, "type": "assistant", "text": "quick a", "lane": "c", "re": 702, "quick": true, "turn_id": 702, "t": 1_700_000_703.0], chat: parChat, traj: parTraj)
+        route(["id": 702, "type": "user", "text": "legacy q", "lane": "c", "parallel": true, "t": 1_700_000_702.0], chat: parChat, traj: parTraj)
+        route(["id": 703, "type": "assistant", "text": "legacy a", "lane": "c", "re": 702, "quick": true, "turn_id": 702, "t": 1_700_000_703.0], chat: parChat, traj: parTraj)
         route(["id": 704, "type": "assistant", "text": "Main done.", "lane": "c", "re": 700, "turn_id": 700, "t": 1_700_000_704.0], chat: parChat, traj: parTraj)
         if let last = parChat.items.last,
            case .msg(_, "assistant", "Main done.", _, _, _, let anc, _, _, _, _, _, _, _, _) = last {

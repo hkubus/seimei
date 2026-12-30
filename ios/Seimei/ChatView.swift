@@ -313,7 +313,7 @@ struct ChatView: View {
                         model: model,
                         lane: lane,
                         flashing: model.flashingItemKey == item.id,
-                        allowRunningSpinner: model.dispatcherBusy || model.quickBusy > 0,
+                        allowRunningSpinner: model.dispatcherBusy,
                         onOpenImage: { lightboxFile = $0 },
                         onDownloadFile: { downloadFile($0) }
                     )
@@ -342,7 +342,7 @@ struct ChatView: View {
                     pendingBubbles
                 }
 
-                LiveStreamsSection(model: model, lane: lane, lastItemId: items.last?.id, onFallbackScroll: {
+                LiveStreamsSection(model: model, lane: lane, onFallbackScroll: {
                     guard pinTracker.state.pinned, !pinTracker.state.userInteracting, !pinTracker.state.hasGeometry else { return }
                     proxy.scrollTo("bottom", anchor: .bottom)
                 })
@@ -495,10 +495,6 @@ struct ChatView: View {
             guard busy, lane == "c", pinTracker.state.pinned, !pinTracker.state.userInteracting else { return }
             pinToBottom(proxy: proxy, animated: true, settle: false)
         }
-        .onChange(of: model.quickBusy) { _, busy in
-            guard busy > 0, lane == "c", pinTracker.state.pinned, !pinTracker.state.userInteracting else { return }
-            pinToBottom(proxy: proxy, animated: true, settle: false)
-        }
     }
 
     private var emptyState: some View {
@@ -585,8 +581,8 @@ struct ChatView: View {
                 Spacer(minLength: 44)
                 VStack(alignment: .trailing, spacing: 5) {
                     VStack(alignment: .leading, spacing: 6) {
-                        if pending.mode == "parallel" || pending.mode == "queue" {
-                            Text(pending.mode == "parallel" ? "Alongside" : "Queued")
+                        if pending.mode == "queue" {
+                            Text("Queued")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(t.onPrimaryContainer)
                                 .padding(.horizontal, 8)
@@ -956,7 +952,6 @@ struct SwipeToReply<Content: View>: View {
 private struct LiveStreamsSection: View {
     var model: Model
     let lane: String
-    let lastItemId: String?
     let onFallbackScroll: () -> Void
     @Environment(\.tokens) private var t
 
@@ -965,49 +960,13 @@ private struct LiveStreamsSection: View {
         Group {
             if !activeStreams.isEmpty {
                 ForEach(activeStreams) { stream in
-                    let isQuick = stream.id != "main"
                     VStack(alignment: .leading, spacing: 6) {
-                        if isQuick {
-                            Text("Alongside")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(t.onPrimaryContainer)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(t.primaryContainer, in: Capsule())
-                        }
-                        if isQuick, stream.re > 0, lastItemId != "e\(stream.re)", let quoted = model.quoteText(for: stream.re) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "arrowshape.turn.up.left")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(t.text3.opacity(0.8))
-                                Text(anchorText(quoted))
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(t.text3)
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(t.container, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
                         MarkdownView(text: stream.text, live: true)
                     }
-                    .padding(isQuick ? 12 : 0)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        isQuick ? t.container : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    )
-                    .overlay(alignment: .leading) {
-                        if isQuick {
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(t.primary)
-                                .frame(width: 3)
-                                .padding(.vertical, 6)
-                        }
-                    }
                     .id("live-stream-\(stream.id)")
                 }
-            } else if (model.dispatcherBusy || model.quickBusy > 0) && lane == "c" && model.waitingApprovals == 0 {
+            } else if model.dispatcherBusy && lane == "c" && model.waitingApprovals == 0 {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small).tint(t.primary)
                     Text("Working\u{2026}")
@@ -1056,7 +1015,7 @@ private struct ChatComposerView: View {
 
     private var composerPlaceholder: String {
         if model.dispatcherBusy && model.waitingApprovals == 0 {
-            return "Send alongside or follow up\u{2026}"
+            return "Queue a follow-up\u{2026}"
         }
         if let th = model.activeThread {
             return "Message \(th.name)"
@@ -1526,7 +1485,7 @@ struct ChatRowView: View {
                 Spacer(minLength: 42)
                 VStack(alignment: .leading, spacing: 6) {
                     if let tag {
-                        let label = tag == .alongside ? "Alongside" : (tag == .steered ? "Steered" : "Queued")
+                        let label = tag == .steered ? "Steered" : "Queued"
                         Text(label)
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(t.onPrimaryContainer)
@@ -1610,24 +1569,15 @@ struct ChatRowView: View {
 
     private func assistantMessageRow(
         text: String, ts: Double, anchor: SeimeiKit.Anchor?, replyId: Int64,
-        voiced: Bool, trace: TurnTrace?, tag: MessageTag?
+        voiced: Bool, trace: TurnTrace?, tag _: MessageTag?
     ) -> some View {
         let quote = allowReply ? item.quote(lane: lane) : nil
-        let isQuick = tag == .alongside
         return SwipeToReply(enabled: quote != nil) {
             if let q = quote {
                 withAnimation(Motion.snappy) { model.replyTo = q }
             }
         } content: {
             VStack(alignment: .leading, spacing: 6) {
-                if isQuick {
-                    Text("Alongside")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(t.onPrimaryContainer)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(t.primaryContainer, in: Capsule())
-                }
                 if let anchor {
                     anchorChip(anchor, onUser: false)
                 }
@@ -1655,20 +1605,7 @@ struct ChatRowView: View {
                         .transition(.opacity)
                 }
             }
-            .padding(isQuick ? 12 : 0)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                isQuick ? t.container : Color.clear,
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-            )
-            .overlay(alignment: .leading) {
-                if isQuick {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(t.primary)
-                        .frame(width: 3)
-                        .padding(.vertical, 6)
-                }
-            }
             .contentShape(Rectangle())
             .onTapGesture {
                 withAnimation(Motion.snappy) { showTimestamp.toggle() }
@@ -1811,27 +1748,14 @@ struct ChatRowView: View {
     }
 
     private func noteRow(text: String, level: String, count: Int) -> some View {
-        let fg: Color = level == "error" ? t.error : (level == "warn" ? t.warn : (level == "handoff" ? t.text2 : t.text3))
+        let fg: Color = level == "error" ? t.error : (level == "warn" ? t.warn : t.text3)
         let label = count > 1 ? "\(text) (\u{00D7}\(count))" : text
-        return Group {
-            if level == "handoff" {
-                Text(label)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(fg)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(t.containerHigh, in: Capsule())
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 3)
-            } else {
-                Text(label)
-                    .font(.caption)
-                    .foregroundStyle(fg)
-                    .frame(maxWidth: .infinity)
-                    .multilineTextAlignment(.center)
-                    .padding(.vertical, 3)
-            }
-        }
+        return Text(label)
+            .font(.caption)
+            .foregroundStyle(fg)
+            .frame(maxWidth: .infinity)
+            .multilineTextAlignment(.center)
+            .padding(.vertical, 3)
     }
 
     private func activityRow(steps: [ActivityStep]) -> some View {
