@@ -85,6 +85,38 @@ private fun SheetButtons(ok: String, enabled: Boolean, cancel: () -> Unit, run: 
 @Composable
 private fun Label(text: String) = Text(text, fontSize = 13.sp, color = LocalExtra.current.text3)
 
+/** Compact 4x4 grid for picking one of the 16 shared project thread icons. */
+@Composable
+private fun IconPicker(selected: String, onPick: (String) -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val x = LocalExtra.current
+    val active = normalizeProjectIcon(selected)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (row in PROJECT_ICON_KEYS.chunked(4)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (key in row) {
+                    val picked = key == active
+                    val shape = RoundedCornerShape(12.dp)
+                    Box(
+                        Modifier.weight(1f).heightIn(min = 48.dp).clip(shape)
+                            .background(if (picked) cs.primaryContainer else cs.surfaceContainerHigh)
+                            .then(if (picked) Modifier.border(1.5.dp, cs.primary, shape) else Modifier)
+                            .selectable(selected = picked, role = Role.RadioButton) { onPick(key) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.projectIcon(key),
+                            key.cap(),
+                            Modifier.size(20.dp),
+                            tint = if (picked) cs.onPrimaryContainer else x.text2,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun deriveProjectKey(cwd: String, name: String): String {
     val trimmed = cwd.trim().trimEnd('/')
     if (trimmed.isNotEmpty() && trimmed != "~") {
@@ -169,6 +201,11 @@ fun ThreadSettingsSheet(vm: Seimei, threadId: String, close: () -> Unit) {
             }
         }
 
+        Label("Icon")
+        IconPicker(row.str("icon")) { picked ->
+            vm.setThreadIcon(threadId, if (picked == "folder") "" else picked)
+        }
+
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             val mText = row.str("model").ifEmpty { "Default" }.let { m ->
                 val ef = row.str("effort")
@@ -249,6 +286,7 @@ fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
     var name by remember { mutableStateOf(editing?.str("name").orEmpty()) }
     var cwd by remember { mutableStateOf(if (editing != null) home(editing.str("cwd")) else "") }
     var project by remember { mutableStateOf(editing?.str("project").orEmpty()) }
+    var icon by remember { mutableStateOf(editing?.str("icon").orEmpty()) }
     var projectTouched by remember { mutableStateOf(isEdit) }
     var optionsOpen by remember { mutableStateOf(isEdit) }
     var harness by remember { mutableStateOf(editing?.str("harness") ?: def?.str("harness")?.ifEmpty { null } ?: vm.threadHarness.ifEmpty { vm.defaultHarness }) }
@@ -341,6 +379,8 @@ fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
 
         field("Project", project, { project = it; projectTouched = true }, hint = "webapp")
         field("Folder", cwd, { cwd = it; syncProject(it, name) }, mono = true, hint = "~/src/webapp")
+        Label("Icon")
+        IconPicker(icon) { picked -> icon = if (picked == "folder") "" else picked }
 
         if (isEdit) {
             field("Display name", name, { name = it; syncProject(cwd, it) }, hint = "Defaults to project")
@@ -438,6 +478,8 @@ fun ThreadFormSheet(vm: Seimei, editing: JSONObject?, close: () -> Unit) {
             if (harness.isNotEmpty()) body.put("harness", harness)
             if (model.isNotEmpty()) body.put("model", model)
             if (effort.isNotEmpty()) body.put("effort", effort)
+            if (editing != null) body.put("icon", icon)
+            else if (icon.isNotEmpty()) body.put("icon", icon)
             scope.launch {
                 if (editing != null) {
                     error = vm.updateProjectThread(editing.str("id"), body)

@@ -135,6 +135,7 @@ fun agentCounts(vm: Seimei): Pair<Int, Int> {
 private data class ThreadWorkerGroup(
     val threadId: String,
     val threadName: String,
+    val threadIcon: String,
     val members: List<Agent>,
     val asking: Int,
     val working: Int,
@@ -163,6 +164,7 @@ fun AgentsTab(vm: Seimei) {
         }
     }
     if (vm.archOpen) return ArchiveList(vm, now)
+    var finishedOpen by remember { mutableStateOf(false) }
     var showAll by remember { mutableStateOf(false) }
     val expandedThreads = remember { mutableStateMapOf<String, Boolean>() }
     val (items, ask, work, idle) = remember(vm.workers, vm.sessions, vm.seen) {
@@ -203,6 +205,16 @@ fun AgentsTab(vm: Seimei) {
                 if (id.isNotEmpty() && name.isNotEmpty()) put(id, name)
             }
         }
+        val threadIcons = buildMap {
+            for (t in vm.allThreads.orEmpty()) {
+                val id = t.str("id")
+                if (id.isNotEmpty()) put(id, t.str("icon"))
+            }
+            for (t in vm.threads) {
+                val id = t.str("id")
+                if (id.isNotEmpty()) put(id, t.str("icon"))
+            }
+        }
         val grouped = linkedMapOf<String, MutableList<JSONObject>>()
         for (w in byId.values) {
             if (w.optBoolean("archived") || w.str("state") == "released" || w.swarmId() != null) continue
@@ -219,6 +231,7 @@ fun AgentsTab(vm: Seimei) {
             ThreadWorkerGroup(
                 threadId = tid,
                 threadName = name,
+                threadIcon = threadIcons[tid].orEmpty(),
                 members = members,
                 asking = members.count { it.state == "ask" },
                 working = members.count { it.state == "work" },
@@ -231,8 +244,11 @@ fun AgentsTab(vm: Seimei) {
         )
     }
     val archived = remember(vm.allWorkers, vm.workers, vm.sessions, vm.seen) { archivedAgents(vm) }
-    val swarms = remember(vm.swarms) { vm.swarms.map { it.swarm() } }
-    if (items.isEmpty() && done.isEmpty() && threadGroups.isEmpty() && archived.isEmpty() && swarms.isEmpty()) {
+    val (finishedSwarms, activeSwarms) = remember(vm.swarms) {
+        vm.swarms.map { it.swarm() }.partition { it.isFinished }
+    }
+    val finishedCount = finishedSwarms.size + done.size
+    if (items.isEmpty() && done.isEmpty() && threadGroups.isEmpty() && archived.isEmpty() && activeSwarms.isEmpty() && finishedSwarms.isEmpty()) {
         // Before the stream's first snapshot the lists are still loading, not definitively empty.
         if (!vm.rosterLoaded) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Loader(40.dp) }
         else EmptyState(Icons.agents, "No shikigami or sessions yet", "Ask ${vm.brand} to summon a shikigami or open a terminal session.")
@@ -242,11 +258,11 @@ fun AgentsTab(vm: Seimei) {
     val list = rememberLazyListState()
     LaunchedEffect(list) { snapshotFlow { list.canScrollBackward }.collect { vm.lifted = it } }
     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
-        // Swarms first: a swarm is a group of shikigami, so its card sits above the standalone ones.
-        if (swarms.isNotEmpty()) {
+        // Active swarms first: a swarm is a group of shikigami, so its card sits above the standalone ones.
+        if (activeSwarms.isNotEmpty()) {
             item("h-swarms") { GroupTitle("Swarms", MAUVE) }
-            items(swarms, key = { "swarm-${it.id}" }) { s ->
-                SwarmCard(s) { vm.openSwarm(s.id) }
+            items(activeSwarms, key = { "swarm-${it.id}" }) { s ->
+                Box(Modifier.padding(bottom = 6.dp)) { SwarmCard(s) { vm.openSwarm(s.id) } }
             }
         }
         for ((title, color, list) in groups) {
@@ -283,17 +299,31 @@ fun AgentsTab(vm: Seimei) {
                 item("tg-gap-${g.threadId}") { Spacer(Modifier.height(6.dp)) }
             }
         }
-        if (done.isNotEmpty()) {
-            val shown = if (showAll) done else done.take(15)
-            item("h-done") { GroupTitle("Finished", LocalExtraText3) }
-            itemsIndexed(shown, key = { _, it -> "done-${it.id}" }) { i, a ->
-                val shape = segment(i, shown.size)
-                SwipeToArchive(a, vm, shape) { AgentRow(a, now, shape = shape, gap = false) { vm.open(a) } }
+        if (finishedCount > 0) {
+            item("finished") {
+                val sub = listOfNotNull(
+                    finishedSwarms.size.takeIf { it > 0 }?.let { plural(it, "1 swarm", "swarms") },
+                    done.size.takeIf { it > 0 }?.let { plural(it, "1 agent", "agents") },
+                ).joinToString(" · ")
+                FinishedRow(finishedCount, sub, finishedOpen) { finishedOpen = !finishedOpen }
             }
-            if (done.size > shown.size) item("all") {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    TextButton({ showAll = true }) {
-                        Text("Show all ${done.size}", style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
+            if (finishedOpen) {
+                items(finishedSwarms, key = { "done-swarm-${it.id}" }) { s ->
+                    Box(Modifier.padding(top = 6.dp)) { SwarmCard(s) { vm.openSwarm(s.id) } }
+                }
+                if (done.isNotEmpty()) {
+                    if (finishedSwarms.isNotEmpty()) item("done-gap") { Spacer(Modifier.height(6.dp)) }
+                    val shown = if (showAll) done else done.take(15)
+                    itemsIndexed(shown, key = { _, it -> "done-${it.id}" }) { i, a ->
+                        val shape = segment(i, shown.size)
+                        SwipeToArchive(a, vm, shape) { AgentRow(a, now, shape = shape, gap = false) { vm.open(a) } }
+                    }
+                    if (done.size > shown.size) item("all") {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            TextButton({ showAll = true }) {
+                                Text("Show all ${done.size}", style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
+                            }
+                        }
                     }
                 }
             }
@@ -318,7 +348,7 @@ private fun ThreadGroupHeader(group: ThreadWorkerGroup, open: Boolean, onToggle:
         Icon(if (open) Icons.expand else Icons.chev, null, Modifier.size(18.dp),
             tint = if (group.asking > 0) tk.onWarnContainer else x.text3)
         Spacer(Modifier.width(8.dp))
-        Icon(Icons.thread, null, Modifier.size(18.dp),
+        Icon(Icons.projectIcon(group.threadIcon), null, Modifier.size(18.dp),
             tint = if (group.asking > 0) tk.onWarnContainer else cs.primary)
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
@@ -395,6 +425,26 @@ fun SwipeToArchive(a: Agent, vm: Seimei, shape: Shape = RoundedCornerShape(20.dp
         Box(Modifier.clip(shape).semantics {
             customActions = listOf(CustomAccessibilityAction(if (a.archived) "Unarchive" else "Archive") { vm.setArchived(a, !a.archived); true })
         }) { content() }
+    }
+}
+
+@Composable
+private fun FinishedRow(n: Int, sub: String, open: Boolean, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().padding(top = 12.dp, bottom = if (open) 6.dp else 0.dp).heightIn(min = 64.dp).clip(RoundedCornerShape(20.dp))
+            .background(cs.surfaceContainer).clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(42.dp).clip(RoundedCornerShape(8.dp)).background(cs.surfaceContainerHigh), contentAlignment = Alignment.Center) {
+            Icon(Icons.check, null, Modifier.size(20.dp), tint = LocalExtra.current.text3)
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text("Finished ($n)", style = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.Medium)
+            if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"), color = LocalExtra.current.text3)
+        }
+        Icon(if (open) Icons.expand else Icons.chev, null, Modifier.size(20.dp), tint = LocalExtra.current.text3)
     }
 }
 

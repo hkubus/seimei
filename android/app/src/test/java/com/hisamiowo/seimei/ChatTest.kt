@@ -108,17 +108,6 @@ class ChatTest {
         assertEquals(2, c.waiting)
     }
 
-    @Test fun settledCardHasNoFollowUp() {
-        val c = Chat(utc)
-        val t = 1_800_000_000.0
-        c.add(ev("approval", t, "aid" to "a1", "who" to "seimei", "action" to "desktop", "target" to "close firefox", "detail" to "d", "expires" to 1e10))
-        c.add(ev("approval_done", t + 5, "aid" to "a1", "outcome" to "approved"))
-        c.fold(ev("system", t + 8, "text" to "Closed firefox.", "lane" to "t"))
-        assertTrue(c.items.none { it is Item.Fold })
-        c.fold(ev("system", t + 8 + AFTER_CARD, "text" to "The desktop is back.", "lane" to "t"))
-        assertEquals(1, c.items.filterIsInstance<Item.Fold>().size)
-    }
-
     @Test fun repeatedNotesCountUp() {
         val c = Chat(utc)
         c.add(ev("system", 1_800_000_000.0, "text" to "The desktop is back."))
@@ -276,16 +265,16 @@ class ChatTest {
         assertEquals(Color(0xFFF9E2AF), tintOf("seimei", MOCHA))
     }
 
-    /** Routes like the view model: trajectory events whole into one Chat, a fold line into the other. */
+    /** Routes like the view model: trajectory events stay in trail and never emit fold pills into chat. */
     private fun lanes(vararg evs: JSONObject): Pair<Chat, Chat> {
         val asks = Asks()
         val chat = Chat(utc, asks = asks)
         val trail = Chat(utc, "t", asks)
-        for (e in evs) if (e.inTraj()) { trail.add(e); chat.fold(e) } else chat.add(e)
+        for (e in evs) if (e.inTraj()) trail.add(e) else chat.add(e)
         return chat to trail
     }
 
-    @Test fun trajectoryFoldsIntoOneLine() {
+    @Test fun trajectoryEventsStayOutOfChat() {
         val (chat, trail) = lanes(
             ev("user", kv = arrayOf("text" to "go")),
             ev("worker", kv = arrayOf("event" to "done", "worker" to "w1", "name" to "app-tester", "text" to "ok", "lane" to "t")),
@@ -293,28 +282,27 @@ class ChatTest {
             ev("worker", kv = arrayOf("event" to "failed", "worker" to "w2", "name" to "asr-bench", "text" to "no", "lane" to "t")),
             ev("assistant", kv = arrayOf("text" to "noted", "lane" to "t", "turn" to 5, "why" to "app-tester finished")),
         )
-        val f = chat.items.filterIsInstance<Item.Fold>().single()
-        assertEquals("app-tester finished, asr-bench failed, and 1 more", f.text)
-        assertTrue(chat.items.none { it is Item.Worker })
+        assertEquals(listOf("go"), chat.items.filterIsInstance<Item.Msg>().map { it.text })
+        assertTrue(chat.items.none { it is Item.Worker || it is Item.Note })
         assertEquals(2, trail.items.filterIsInstance<Item.Worker>().size)
         assertEquals("after app-tester finished", trail.items.filterIsInstance<Item.Trig>().single().text)
         assertEquals(5L, trail.items.filterIsInstance<Item.Msg>().single().reply)
         assertEquals("noted", trail.said[5L])
     }
 
-    @Test fun aRunWithNothingToNameLeavesNoLine() {
-        // seimei on its own, over the user's sessions: tools and a trajectory: reply, nothing for the user.
+    @Test fun backgroundTurnsStayOnlyInTrajectory() {
+        // seimei on its own, over the user's sessions: tools and a trajectory: reply stay in trail only.
         val quiet = arrayOf(
             ev("tool", kv = arrayOf("name" to "session_peek", "tool_id" to "a", "lane" to "t", "turn" to 9, "why" to "notes waited 30 min")),
             ev("tool_result", kv = arrayOf("tool_id" to "a", "text" to "idle", "lane" to "t", "turn" to 9)),
             ev("assistant", kv = arrayOf("text" to "nothing for the user", "lane" to "t", "turn" to 9, "why" to "notes waited 30 min")),
         )
         val (chat, trail) = lanes(ev("user", kv = arrayOf("text" to "go")), *quiet)
-        assertTrue(chat.items.none { it is Item.Fold })
+        assertEquals(1, chat.items.count { it !is Item.Day })
         assertEquals("the trajectory keeps it", 1, trail.items.filterIsInstance<Item.Msg>().size)
-        // A report later in the same stretch still gets its line.
-        val (named, _) = lanes(*quiet, ev("worker", kv = arrayOf("event" to "done", "worker" to "w1", "name" to "dev", "text" to "ok", "lane" to "t")))
-        assertEquals("dev finished", named.items.filterIsInstance<Item.Fold>().single().text)
+        val (withReport, withReportTrail) = lanes(*quiet, ev("worker", kv = arrayOf("event" to "done", "worker" to "w1", "name" to "dev", "text" to "ok", "lane" to "t")))
+        assertTrue(withReport.items.isEmpty())
+        assertEquals(1, withReportTrail.items.filterIsInstance<Item.Worker>().size)
     }
 
     @Test fun anchorOnlyWhenSomethingSitsBetween() {
@@ -458,15 +446,15 @@ class ChatTest {
             ev("system", kv = arrayOf("lane" to "t", "text" to "Older context was compacted")),
             ev("assistant", kv = arrayOf("text" to "All green.", "lane" to "c", "re" to 1)),
         )
-        assertTrue(chat.items.none { it is Item.Fold })
+        assertEquals(2, chat.items.filterIsInstance<Item.Msg>().size)
         assertNull(chat.items.filterIsInstance<Item.Msg>().last().anchor)
         assertEquals(4, trail.items.filterIsInstance<Item.Note>().size)
 
-        val (withWarn, _) = lanes(
+        val (withWarn, withWarnTrail) = lanes(
             ev("system", kv = arrayOf("level" to "warn", "lane" to "t", "text" to "5-hour 80.00% used, resets 14:00")),
             ev("system", kv = arrayOf("level" to "error", "lane" to "c", "text" to "Turn failed: timeout")),
         )
-        assertEquals(listOf("5-hour 80.00% used, resets 14:00"), withWarn.items.filterIsInstance<Item.Fold>().map { it.text })
+        assertEquals(listOf("5-hour 80.00% used, resets 14:00"), withWarnTrail.items.filterIsInstance<Item.Note>().map { it.text })
         assertEquals(listOf("Turn failed: timeout"), withWarn.items.filterIsInstance<Item.Note>().map { it.text })
 
         val detail = Chat(utc)
@@ -509,23 +497,19 @@ class ChatTest {
         assertEquals("e$u1", tail[2].anchor?.goto)
     }
 
-    @Test fun peerAndChannelHopsRenderAndFold() {
-        val c = Chat(utc)
-        val t = Chat(utc, lane = "t")
-        val peer = ev("peer_message", kv = arrayOf(
-            "lane" to "t", "from_worker" to "wa", "from_name" to "builder",
-            "to_worker" to "wb", "to_name" to "gate", "hop" to 1, "cap" to 6, "rotated" to true,
-            "channel" to "swarm-a", "text" to "ready for review",
-        ))
-        val chan = ev("channel_message", kv = arrayOf(
-            "lane" to "t", "channel" to "swarm-a", "from_worker" to "wa", "from_name" to "builder",
-            "recipients" to org.json.JSONArray(listOf("gate", "scout")), "hop" to 2, "cap" to 20,
-            "text" to "status update",
-        ))
-        t.add(peer)
-        c.fold(peer)
-        t.add(chan)
-        c.fold(chan)
+    @Test fun peerAndChannelHopsRenderInTrajectoryOnly() {
+        val (c, t) = lanes(
+            ev("peer_message", kv = arrayOf(
+                "lane" to "t", "from_worker" to "wa", "from_name" to "builder",
+                "to_worker" to "wb", "to_name" to "gate", "hop" to 1, "cap" to 6, "rotated" to true,
+                "channel" to "swarm-a", "text" to "ready for review",
+            )),
+            ev("channel_message", kv = arrayOf(
+                "lane" to "t", "channel" to "swarm-a", "from_worker" to "wa", "from_name" to "builder",
+                "recipients" to org.json.JSONArray(listOf("gate", "scout")), "hop" to 2, "cap" to 20,
+                "text" to "status update",
+            )),
+        )
         val hops = t.items.filterIsInstance<Item.Hop>()
         assertEquals(2, hops.size)
         assertEquals("builder", hops[0].from)
@@ -537,8 +521,7 @@ class ChatTest {
         assertEquals("#swarm-a", hops[1].to)
         assertEquals(true, hops[1].isChannel)
         assertEquals(listOf("gate", "scout"), hops[1].recipients)
-        val fold = c.items.filterIsInstance<Item.Fold>().single()
-        assertTrue(fold.text, fold.text.contains("builder → gate"))
+        assertTrue(c.items.isEmpty())
 
         // Worker-local incoming peer/channel user event strips header and renders as Hop.
         val w = Chat(utc)
@@ -550,6 +533,50 @@ class ChatTest {
         val whop = w.items.filterIsInstance<Item.Hop>().single()
         assertEquals("#swarm-a", whop.to)
         assertEquals("hello team", whop.text)
+    }
+
+    @Test fun projectIconsNormalizeAndDefaultToFolder() {
+        assertEquals(
+            listOf(
+                "folder", "code", "terminal", "server",
+                "music", "globe", "bot", "database",
+                "flask", "wrench", "rocket", "book",
+                "cart", "home", "cpu", "shield",
+            ),
+            PROJECT_ICON_KEYS,
+        )
+        for (k in PROJECT_ICON_KEYS) assertEquals(k, normalizeProjectIcon(k))
+        assertEquals("folder", normalizeProjectIcon(null))
+        assertEquals("folder", normalizeProjectIcon(""))
+        assertEquals("folder", normalizeProjectIcon("unknown-icon"))
+        assertEquals("rocket", normalizeProjectIcon(" Rocket "))
+    }
+
+    @Test fun sidebarAgentsGroupByProject() {
+        val agents = listOf(
+            Agent("worker", "1", "a", "seimei", null, "done", 10.0, ""),
+            Agent("worker", "2", "b", "webapp", null, "ask", 5.0, ""),
+            Agent("worker", "3", "c", "", null, "idle", 20.0, ""),
+            Agent("worker", "4", "d", "seimei", null, "work", 15.0, ""),
+        )
+        val grouped = groupSidebarAgents(agents)
+        assertEquals(listOf("webapp", "seimei", "Other"), grouped.map { it.first })
+        assertEquals(listOf("d", "a"), grouped[1].second.map { it.name })
+    }
+
+    @Test fun swarmFinishedClassification() {
+        fun mk(status: String, memberState: String = "done") = Swarm(
+            id = "s1", title = "t", goal = "g", cwd = "", status = status,
+            members = listOf(SwarmMember("w1", "m", "", "", "", memberState)),
+            board = emptyList(), hopCount = 0, maxHops = 10, timeoutMins = null,
+            createdAt = 0.0, updatedAt = 0.0, settledAt = null, cappedAt = null, costUsd = 0.0, tokens = 0L,
+        )
+        assertFalse(mk("running", "running").isFinished)
+        assertFalse(mk("paused", "done").isFinished)
+        assertTrue(mk("done", "done").isFinished)
+        assertTrue(mk("stopped", "done").isFinished)
+        assertTrue(mk("closed", "done").isFinished)
+        assertFalse(mk("done", "asking").isFinished)
     }
 
     @Test fun approvalExpiryPredicate() {
@@ -663,6 +690,7 @@ class MarkdownTest {
         assertEquals(phrase("mcp__seimei__browser_tabs", 1), phrase("mcp__browser__browser_tabs", 1))
         assertEquals("took a screenshot", phrase("mcp__desktop__screenshot", 1))
         assertEquals("used watch add", phrase("mcp__watch__watch_add", 1))
+        assertEquals("used screenshot", phrase("mcp__computer__screenshot", 1))
         assertEquals("used x tool", phrase("mcp__mytool__x_tool", 1))
         assertEquals("checked the shikigami", phrase("mcp__seimei__workers", 1))
         assertEquals("archived a shikigami", phrase("mcp__seimei__archive", 1))

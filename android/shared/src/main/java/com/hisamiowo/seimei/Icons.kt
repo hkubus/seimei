@@ -20,6 +20,18 @@ fun icon(vararg d: String, stroke: Float = 2f): ImageVector = ImageVector.Builde
     )
 }.build()
 
+/** Shared project thread icon keys, in picker order. */
+val PROJECT_ICON_KEYS = listOf(
+    "folder", "code", "terminal", "server",
+    "music", "globe", "bot", "database",
+    "flask", "wrench", "rocket", "book",
+    "cart", "home", "cpu", "shield",
+)
+
+/** Maps a wire icon key to one of [PROJECT_ICON_KEYS], defaulting to "folder". */
+fun normalizeProjectIcon(key: String?): String =
+    key?.trim()?.lowercase()?.takeIf { it in PROJECT_ICON_KEYS } ?: "folder"
+
 object Icons {
     // The grid: four rounded tiles
     val agents = icon("M6 4h3.5A1.5 1.5 0 0 1 11 5.5V9a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 9V5.5A1.5 1.5 0 0 1 6 4zM14.5 4H18a1.5 1.5 0 0 1 " +
@@ -114,4 +126,34 @@ object Icons {
         "reboot" to icon("M12 3v8M7 6.5a7 7 0 1 0 10 0", stroke = 1.8f),
         "ping" to icon("M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16zM10 20.5a2 2 0 0 0 4 0", stroke = 1.8f),
     )
+    /** Trajectory lane toggle in the chat header. */
+    val trajectory = icon("M3 12h4l3-7 4 14 3-7h4", stroke = 1.8f)
+    /** Project thread icons (16 shared keys, defaulting to "folder"). */
+    val folder = icon("M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z", stroke = 1.8f)
+    val bot = icon("M12 4v3M7 7h10a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2zM9.5 12v.01M14.5 12v.01M9.5 15.5h5M3 12h2M19 12h2", stroke = 1.8f)
+    val database = icon("M5 6a7 2.5 0 1 0 14 0a7 2.5 0 1 0-14 0zM5 6v12a7 2.5 0 0 0 14 0V6M5 12a7 2.5 0 0 0 14 0", stroke = 1.8f)
+    val flask = icon("M9 3h6M10 3v5.5L5.2 17.6A2 2 0 0 0 7 20.5h10a2 2 0 0 0 1.8-2.9L14 8.5V3M7.5 15h9", stroke = 1.8f)
+    val rocket = icon("M12 3c3.5 2 5 5.5 5 9l-2 2H9l-2-2c0-3.5 1.5-7 5-9zM7 12l-3 3v3l3-1M17 12l3 3v3l-3-1M10 18l2 3 2-3M12 9.5v.01", stroke = 1.8f)
+    val book = icon("M4 19v-14A2.5 2.5 0 0 1 6.5 2.5H19.5v19H6.5a2.5 2.5 0 0 1 0-5H19.5", stroke = 1.8f)
+    val cart = icon("M3 5h2l2.4 9.5a1.5 1.5 0 0 0 1.5 1.1h8.6a1.5 1.5 0 0 0 1.4-1.1L21 8H6.5M9.5 18.5a1.3 1.3 0 1 0 0 2.6a1.3 1.3 0 1 0 0-2.6zM17 18.5a1.3 1.3 0 1 0 0 2.6a1.3 1.3 0 1 0 0-2.6z", stroke = 1.8f)
+    val home = icon("M4 11l8-7 8 7M6 9.5V19a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 18 19V9.5M10 20.5v-6h4v6", stroke = 1.8f)
+    val cpu = icon("M7.5 7.5h9v9h-9zM10 10h4v4h-4zM9.5 4v3.5M14.5 4v3.5M9.5 16.5V20M14.5 16.5V20M4 9.5h3.5M4 14.5h3.5M16.5 9.5H20M16.5 14.5H20", stroke = 1.8f)
+    fun projectIcon(key: String?): ImageVector = when (normalizeProjectIcon(key)) {
+        "code" -> code
+        "terminal" -> bash
+        "server" -> server
+        "music" -> audio
+        "globe" -> web
+        "bot" -> bot
+        "database" -> database
+        "flask" -> flask
+        "wrench" -> tool
+        "rocket" -> rocket
+        "book" -> book
+        "cart" -> cart
+        "home" -> home
+        "cpu" -> cpu
+        "shield" -> shield
+        else -> folder
+    }
 }

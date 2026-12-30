@@ -25,6 +25,8 @@ data class Swarm(
     /** Members still working: starting, running or asking. */
     val busy get() = members.count { it.state in ACTIVE }
     val asking get() = members.any { it.state == "asking" }
+    /** Settled, stopped, or closed with no active or asking members left. */
+    val isFinished get() = status !in setOf("running", "paused") && busy == 0 && !asking
 }
 
 fun JSONObject.swarmMember() = SwarmMember(

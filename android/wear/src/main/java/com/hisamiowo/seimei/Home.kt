@@ -88,8 +88,6 @@ val LOG_TOP = 31.dp
 @Composable
 fun Home(vm: Model) {
     val pager = rememberPagerState(initialPage = vm.homePage) { 2 }
-    val scope = rememberCoroutineScope()
-    var goto by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(pager) { snapshotFlow { pager.currentPage }.collect { vm.pageShown(it) } }
     LaunchedEffect(vm.homePage) { if (pager.currentPage != vm.homePage) pager.animateScrollToPage(vm.homePage) }
     HorizontalPagerScaffold(
@@ -103,10 +101,8 @@ fun Home(vm: Model) {
         },
     ) {
         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 0) { p ->
-            if (p == 0) ChatPage(vm, pager.currentPage == 0) { key ->
-                goto = key
-                scope.launch { pager.animateScrollToPage(1) }
-            } else TrajectoryPage(vm, pager.currentPage == 1, goto) { goto = null }
+            if (p == 0) ChatPage(vm, pager.currentPage == 0)
+            else TrajectoryPage(vm, pager.currentPage == 1)
         }
     }
 }
@@ -177,7 +173,7 @@ fun Log(
 }
 
 @Composable
-fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
+fun ChatPage(vm: Model, active: Boolean) {
     val t = LocalT.current
     val list = rememberLazyListState()
     val lift = rememberLift(false)
@@ -200,11 +196,11 @@ fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
                         Bubble(p.text, dim = !p.failed, failed = p.failed, onClick = if (p.failed) ({ vm.retrySend(p) }) else null)
                     }
                     if (liveSplit >= 0) {
-                        items(rows.subList(0, liveSplit), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
+                        items(rows.subList(0, liveSplit), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c") }
                         item("live") { Md(vm.live, live = true) }
-                        items(rows.subList(liveSplit, rows.size), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
+                        items(rows.subList(liveSplit, rows.size), key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c") }
                     } else {
-                        items(rows, key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c", onFold) }
+                        items(rows, key = { it.key }, contentType = { it::class }) { ItemRow(it, vm, "c") }
                     }
                 }
                 JumpDown(list, follow, openIdx)
@@ -221,16 +217,10 @@ fun ChatPage(vm: Model, active: Boolean, onFold: (String) -> Unit) {
 }
 
 @Composable
-fun TrajectoryPage(vm: Model, active: Boolean, goto: String?, done: () -> Unit) {
+fun TrajectoryPage(vm: Model, active: Boolean) {
     val list = rememberLazyListState()
     val lift = rememberLift(true)
     val rows = vm.trail.asReversed()
-    LaunchedEffect(goto, rows.size) {
-        if (goto == null) return@LaunchedEffect
-        val i = rows.indexOfFirst { it.key == goto || it.key == "g$goto" }
-        if (i >= 0) list.scrollToItem(i)
-        done()
-    }
     val liveHere by remember { derivedStateOf { vm.live.isNotEmpty() && vm.liveLane == "t" } }
     val follow = rememberFollow(list, if (liveHere) "live" else rows.firstOrNull()?.key, 0)
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {

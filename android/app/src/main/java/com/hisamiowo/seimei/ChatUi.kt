@@ -32,9 +32,6 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -195,7 +192,7 @@ fun ChatTab(vm: Seimei, lane: String) {
             vm.focus = null
         } else if ((if (traj) vm.items else vm.trail).any { it.key == "e$id" }) vm.showLane(if (traj) "c" else "t")
     }
-    // A fold line or an anchor was tapped: go to the row it names and flash it.
+    // An anchor or search hit was tapped: go to the row it names and flash it.
     var flashing by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(vm.goto) {
         // Only the lane on screen takes it (the one sliding out doesn't)
@@ -291,7 +288,7 @@ fun ChatTab(vm: Seimei, lane: String) {
                     Modifier.size(64.dp).clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.primaryContainer),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.thread, null, Modifier.size(30.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                    Icon(Icons.projectIcon(thread.str("icon")), null, Modifier.size(30.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
                 }
                 Text(thread.str("name").ifEmpty { "Thread" }, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Medium)
                 val sub = thread.str("cwd").takeIf { it.isNotEmpty() }?.let(::home)
@@ -337,34 +334,6 @@ fun ChatTab(vm: Seimei, lane: String) {
     }
     }
     zoom?.let { Zoom(vm, it) { zoom = null } }
-}
-
-/** Chat | Trajectory | Tasks: the conversation, what happened on its own, and seimei's board. */
-@Composable
-fun LaneTabs(vm: Seimei) {
-    Row(Modifier.fillMaxWidth().background(barColor(vm)).padding(start = 12.dp, end = 12.dp, bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        LaneTab("Chat", vm.lane == "c") { vm.showLane("c") }
-        LaneTab("Trajectory", vm.lane == "t") { vm.showLane("t") }
-        LaneTab("Tasks", vm.lane == "k") { vm.showLane("k") }
-    }
-}
-
-@Composable
-fun LaneTab(label: String, on: Boolean, click: () -> Unit) {
-    val cs = MaterialTheme.colorScheme
-    Column(
-        Modifier.width(IntrinsicSize.Max).clip(RoundedCornerShape(12.dp)).clickable(onClick = click)
-            .semantics(mergeDescendants = true) {
-                role = Role.Tab
-                selected = on
-            }
-            .padding(horizontal = 12.dp),
-    ) {
-        Row(Modifier.height(45.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(label, style = MaterialTheme.typography.labelLarge, color = if (on) cs.onSurface else LocalExtra.current.text3)
-        }
-        Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp)).background(if (on) cs.primary else Color.Transparent))
-    }
 }
 
 /** A chip quoting the message this one answers; a tap goes to it. */
@@ -418,21 +387,6 @@ fun SwipeReply(onReply: () -> Unit, content: @Composable () -> Unit) {
     }
 }
 
-/** A run of trajectory events, as one line in the chat. */
-@Composable
-fun FoldPill(f: Item.Fold, vm: Seimei) {
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(28.dp)).background(MaterialTheme.colorScheme.surfaceContainer)
-            .clickable { vm.showLane("t", f.goto) }.padding(horizontal = 20.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(f.text, Modifier.weight(1f), fontSize = 14.sp, lineHeight = 20.sp, color = LocalExtra.current.text3,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Spacer(Modifier.width(12.dp))
-        Text("Trajectory", fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.primary)
-    }
-}
-
 @Composable
 fun TrigRow(t: Item.Trig) {
     // The line alone, no dot
@@ -446,7 +400,6 @@ fun Row(item: Item, vm: Seimei, live: JSONObject? = null, chat: Boolean = false,
         is Item.Msg -> if (item.role == "user" && item.fromWorker.isNotEmpty()) PeerMsg(item, vm)
             else if (item.role == "user") UserMsg(item, vm, onPicture)
             else AssistantMsg(item, vm, chat)
-        is Item.Fold -> FoldPill(item, vm)
         is Item.Trig -> TrigRow(item)
         is Item.Note -> NotePill(item.text + if (item.n > 1) "  ×${item.n}" else "", item.level)
         is Item.Activity -> ActivityChip(item, live)
@@ -1552,7 +1505,6 @@ fun ApprovalCard(a: Item.Approval, vm: Seimei) {
         }
         a.action == "browser" -> "Browser action"
         a.action == "desktop" -> "Desktop action"
-        a.action == "computer" -> "Computer action"
         else -> null
     }
     val (bg, fg) = when (a.outcome) {

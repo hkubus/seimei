@@ -734,6 +734,11 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
             "chat" -> {
                 if (page == null && activeThreadId == null) unread = 0
             }
+            "tasks" -> {
+                taskArchOpen = false
+                tasksShowAllProjects = true
+                if (board == null) loadBoard()
+            }
             "agents" -> refreshAll(force = true)
             "watches" -> loadWatches()
             "files" -> loadGallery()
@@ -846,12 +851,12 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     // ---------- project threads ----------
 
-    /** Switches the unified Chat/Trajectory/Tasks shell between Main (`null`) and a project thread. */
+    /** Switches the Chat/Trajectory shell between Main (`null`) and a project thread; resets to Chat unless [targetLane] is set. */
     fun selectThread(target: String?, targetLane: String? = null, gotoKey: String? = null) {
         if (page != null) closePage()
         if (swarmOpen != null) closeSwarm()
         tab = "chat"
-        if (targetLane != null) lane = targetLane
+        lane = targetLane ?: "c"
         if (activeThreadId != target) {
             swapActiveThread(target)
             attachments = emptyList()
@@ -959,10 +964,20 @@ class Seimei(app: Application) : BaseSeimeiModel<Prefs>(app, Prefs(app)) {
 
     suspend fun updateProjectThread(id: String, body: JSONObject): String? = try {
         val r = api.patch("api/threads/$id", body)
-        threadRow(r.optJSONObject("thread") ?: r)
+        val row = r.optJSONObject("thread") ?: r
+        // Clearing icon on PATCH causes the server to omit the key; null it out so merged() drops the previous value.
+        if (body.has("icon") && !row.has("icon")) row.put("icon", JSONObject.NULL)
+        threadRow(row)
         null
     } catch (e: IOException) {
         errorOf(e)
+    }
+
+    fun setThreadIcon(id: String, icon: String) {
+        viewModelScope.launch {
+            val err = updateProjectThread(id, JSONObject().put("icon", icon))
+            if (err != null) snack = err
+        }
     }
 
     fun toggleThreadPinned(id: String, pinned: Boolean) {

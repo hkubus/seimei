@@ -94,11 +94,10 @@ import kotlin.math.abs
 import org.json.JSONObject
 import java.time.LocalDate
 
-// The navigation drawer (M3 modal look, its own swipe): Main, search, full scrollable Threads list, agents, watches, files; usage and settings at its foot.
+// The navigation drawer (M3 modal look, its own swipe): Main, Projects, search, tasks, agents, watches, files; usage and settings at its foot.
 // And the drawer's quieter pages: watches, files, settings.
 
-private const val RECENT_AGENTS = 4
-private const val RECENT_WATCHES = 3
+private const val RECENT_AGENTS = 6
 
 /** Total waiting items shown on the menu badge: thread pending cards/unreads, standalone asking agents, and Main unread messages. */
 fun drawerNewsCount(vm: Seimei): Int {
@@ -125,6 +124,25 @@ private fun recentAgents(vm: Seimei): List<Agent> {
     val pool = if (named.isNotEmpty()) named else items
     val rank = mapOf("ask" to 0, "work" to 1)
     return pool.sortedWith(compareBy<Agent> { rank[it.state] ?: 2 }.thenByDescending { it.since }).take(RECENT_AGENTS)
+}
+
+/** Groups sidebar agents by project, keeping urgent and newest groups first and ungrouped items under "Other". */
+fun groupSidebarAgents(agents: List<Agent>): List<Pair<String, List<Agent>>> {
+    if (agents.isEmpty()) return emptyList()
+    val rank = mapOf("ask" to 0, "work" to 1)
+    val buckets = linkedMapOf<String, MutableList<Agent>>()
+    for (a in agents) {
+        val key = a.project.trim().ifEmpty { "Other" }
+        buckets.getOrPut(key) { mutableListOf() }.add(a)
+    }
+    return buckets.entries.map { (project, list) ->
+        project to list.sortedWith(compareBy<Agent> { rank[it.state] ?: 2 }.thenByDescending { it.since })
+    }.sortedWith(
+        compareBy<Pair<String, List<Agent>>> { (_, list) -> list.minOf { rank[it.state] ?: 2 } }
+            .thenBy { (project, _) -> if (project == "Other") 1 else 0 }
+            .thenByDescending { (_, list) -> list.maxOf { it.since } }
+            .thenBy { (project, _) -> project.lowercase() },
+    )
 }
 
 @Composable
@@ -270,6 +288,7 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
+                            Icon(Icons.projectIcon(t.str("icon")), null, Modifier.size(18.dp), tint = rowFg)
                             Text(
                                 t.str("name"),
                                 Modifier.weight(1f),
@@ -320,7 +339,14 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
                                         .clickable { pick { vm.selectThread(tid) } }
                                         .padding(start = 28.dp, end = 16.dp),
                                     verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
+                                    Icon(
+                                        Icons.projectIcon(t.str("icon")),
+                                        null,
+                                        Modifier.size(18.dp),
+                                        tint = if (active) cs.onPrimaryContainer else x.text3,
+                                    )
                                     Text(
                                         t.str("name"),
                                         Modifier.weight(1f),
@@ -338,26 +364,57 @@ fun DrawerSheet(vm: Seimei, pick: (() -> Unit) -> Unit) {
             }
             Rule()
             Item("Search", { Ico(Icons.search) }, on = tab == "search") { vm.show("search") }
+            Item("Tasks", { Ico(Icons.list) }, on = tab == "tasks") { vm.show("tasks") }
             Rule()
             Head("Agents", on = tab == "agents") { vm.show("agents") }
-            for (a in recentAgents(vm)) {
-                Item(
-                    a.name,
-                    { MiniTile(a) },
-                    on = vm.page?.kind == a.kind && vm.page?.id == a.id,
-                    sub = if (a.project.isNotEmpty() && a.project != a.name) a.project else "",
-                    trail = { Text(if (a.state == "done") whenText(a.since) else short(a.since), style = numStyle, color = x.text3) },
+            for ((project, group) in groupSidebarAgents(recentAgents(vm))) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 28.dp, end = 16.dp, top = 6.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    vm.open(a)
+                    Box(Modifier.size(6.dp).clip(CircleShape).background(if (project == "Other") x.text3 else tint(project)))
+                    Text(
+                        project,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = x.text3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                for (a in group) {
+                    Item(
+                        a.name,
+                        { MiniTile(a) },
+                        on = vm.page?.kind == a.kind && vm.page?.id == a.id,
+                        trail = { Text(if (a.state == "done") whenText(a.since) else short(a.since), style = numStyle, color = x.text3) },
+                    ) {
+                        vm.open(a)
+                    }
                 }
             }
             Rule()
-            Head("Watches", on = tab == "watches") { vm.show("watches") }
-            for (w in vm.watches.take(RECENT_WATCHES)) {
-                Item(w.str("title"), { Ico(Icons.watch[w.str("group")] ?: Icons.watch.getValue("ping")) },
-                    trail = if (w.str("group") == "time") ({ Text(due(w.optDouble("at")), style = numStyle, color = x.text3) }) else null) { vm.show("watches") }
-            }
-            Rule()
+            val watchCount = vm.watches.size
+            Item(
+                "Watches",
+                { Ico(Icons.watch.getValue("time")) },
+                on = tab == "watches",
+                trail = if (watchCount > 0) ({
+                    Box(
+                        Modifier.clip(CircleShape)
+                            .background(if (tab == "watches") cs.primary else cs.surfaceContainerHigh)
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            if (watchCount > 99) "99+" else "$watchCount",
+                            style = numStyle,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (tab == "watches") cs.onPrimary else x.text2,
+                        )
+                    }
+                }) else null,
+            ) { vm.show("watches") }
             Item("Files", { Ico(Icons.files) }, on = tab == "files") { vm.show("files") }
         }
         Column(Modifier.navigationBarsPadding().padding(bottom = 12.dp)) {

@@ -152,7 +152,7 @@ fun Drawer(vm: Model) {
         item("h-threads") { Head("Threads", spec, Screen.Threads) }
         items(vm.threads.take(3), key = { "t" + it.str("id") }) { th ->
             val u = th.optInt("unread")
-            ListRow(th.str("name"), spec, lead = { Ico(Icons.thread, 18.dp) }, trail = if (u > 0) ({ CountBadge(u) }) else null) {
+            ListRow(th.str("name"), spec, lead = { Ico(Icons.projectIcon(th.str("icon")), 18.dp) }, trail = if (u > 0) ({ CountBadge(u) }) else null) {
                 vm.go(Screen.Agent("thread", th.str("id")))
             }
         }
@@ -470,7 +470,7 @@ fun Threads(vm: Model) {
 @Composable
 private fun TransformingLazyColumnItemScope.ThreadRow(vm: Model, th: JSONObject, spec: TransformationSpec) {
     val u = th.optInt("unread")
-    ListRow(th.str("name"), spec, lead = { Ico(Icons.thread, 18.dp) }, trail = if (u > 0) ({ CountBadge(u) }) else null) {
+    ListRow(th.str("name"), spec, lead = { Ico(Icons.projectIcon(th.str("icon")), 18.dp) }, trail = if (u > 0) ({ CountBadge(u) }) else null) {
         vm.push(Screen.Agent("thread", th.str("id")))
     }
 }

@@ -187,6 +187,6 @@ fun fromThread(t: JSONObject): Agent {
         "thread", t.str("id"), t.str("name"), t.str("project"), t.context(), state, ts, line,
         fresh = u > 0, archived = t.optBoolean("archived"),
         find = listOf(t.str("name"), t.str("project"), t.str("cwd"), t.str("last")),
-        icon = Icons.thread, pinned = t.optBoolean("pinned"), pendingCards = cards, unread = u,
+        icon = Icons.projectIcon(t.str("icon")), pinned = t.optBoolean("pinned"), pendingCards = cards, unread = u,
     )
 }

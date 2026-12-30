@@ -160,13 +160,12 @@ private fun workerWord(w: Item.Worker): String = when (w.event) {
  * [lane] says where it shows: "c" (the chat), "t" (the trajectory) or "p" (a page).
  */
 @Composable
-fun ItemRow(it: Item, vm: Model, lane: String, onFold: (String) -> Unit = {}) {
+fun ItemRow(it: Item, vm: Model, lane: String) {
     val t = LocalT.current
     when (it) {
         is Item.Day -> T(dayLabel(it.t), Modifier.fillMaxWidth().padding(top = 4.dp), LABEL, t.text3, FontWeight.Medium, 1, align = TextAlign.Center)
         is Item.Msg -> if (it.role == "user") Bubble(it.text + if (it.images.isNotEmpty()) "  [${plural(it.images.size, "photo", "photos")}]" else "")
             else Md(it.text)
-        is Item.Fold -> if (it.text.isNotEmpty()) Chip(it.text.cap(), Icons.list) { onFold(it.goto) }
         is Item.Trig -> T(it.text, size = LABEL, color = t.text3, lines = 1)
         is Item.Note -> T(it.text + if (it.n > 1) " (${it.n}x)" else "", size = SMALL, lines = 3,
             color = when (it.level) { "error" -> t.error; "warn" -> t.warn; else -> t.text3 })

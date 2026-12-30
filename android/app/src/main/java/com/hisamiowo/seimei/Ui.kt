@@ -330,7 +330,6 @@ class MainActivity : ComponentActivity() {
         intent?.removeExtra("thread")
         // "Reply ready": the chat opens at that message.
         intent?.getStringExtra("event")?.toLongOrNull()?.let {
-            if (vm.lane == "k") vm.showLane("c")
             vm.focus = it
         }
         intent?.removeExtra("tab")
@@ -567,9 +566,9 @@ fun status(vm: Seimei): Status = when {
     else -> Status("idle", "")
 }
 
-val TABS = listOf("chat", "search", "agents", "watches", "files", "usage", "settings")
-val TITLES = mapOf("chat" to "meimei", "search" to "Search", "agents" to "Agents", "watches" to "Watches",
-    "files" to "Files", "usage" to "Usage", "settings" to "Settings")
+val TABS = listOf("chat", "search", "tasks", "agents", "watches", "files", "usage", "settings")
+val TITLES = mapOf("chat" to "meimei", "search" to "Search", "tasks" to "Tasks", "agents" to "Agents",
+    "watches" to "Watches", "files" to "Files", "usage" to "Usage", "settings" to "Settings")
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
@@ -656,8 +655,6 @@ fun AppScreen(vm: Seimei) {
     Column(Modifier.fillMaxSize().imePadding()) {
         // Under a page the header can still take a key press: the drawer opens only on the pages themselves
         Header(vm) { if (vm.page == null) drawer.open() }
-        // Lane tabs sit directly below the header on the same bar fill so the sheet's rounded corners never clip them.
-        if (vm.tab == "chat") LaneTabs(vm)
         val bar = barColor(vm)
         val sheetCorner by animateDpAsState(
             if (vm.lifted && vm.page == null) 0.dp else 28.dp,
@@ -680,6 +677,7 @@ fun AppScreen(vm: Seimei) {
                 when (tab) {
                     "chat" -> Lanes(vm, still)
                     "search" -> SearchTab(vm)
+                    "tasks" -> TasksTab(vm)
                     "agents" -> AgentsTab(vm)
                     "watches" -> WatchesTab(vm)
                     "files" -> FilesTab(vm)
@@ -692,7 +690,7 @@ fun AppScreen(vm: Seimei) {
         // The bottom container: the chat's composer on surface-container, 28 corners on top (optically wraps inner pill).
         // A voice call's bar takes the composer's place, and stays on every tab while the call runs.
         val call = CallService.call
-        val composing = vm.tab == "chat" && vm.lane != "k" || call != null
+        val composing = vm.tab == "chat" || call != null
         Column(Modifier.onSizeChanged { vm.barPx = it.height }.background(MaterialTheme.colorScheme.surfaceContainerLow)
             .then(if (composing) Modifier.clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)).background(MaterialTheme.colorScheme.surfaceContainer) else Modifier)) {
             if (call != null) CallBar(vm, call)
@@ -757,18 +755,17 @@ fun AppScreen(vm: Seimei) {
     vm.openArtifact?.let { ArtifactSheet(vm, it) { vm.openArtifact = null } }
 }
 
-/** Chat, Trajectory and Tasks: lateral expressive spatial slide between lanes. */
+/** Chat and Trajectory: lateral expressive spatial slide between lanes. */
 @Composable
 private fun Lanes(vm: Seimei, still: Boolean) {
-    val order = "ctk"
+    val order = "ct"
     AnimatedContent(vm.lane, Modifier.fillMaxSize(), transitionSpec = {
         val dir = if (order.indexOf(targetState) > order.indexOf(initialState)) 1 else -1
         if (still) EnterTransition.None togetherWith ExitTransition.None
         else slideInHorizontally(ExpressiveMotion.defaultSpatial()) { it * dir } togetherWith
             slideOutHorizontally(ExpressiveMotion.defaultSpatial()) { -it * dir }
     }, label = "lane") { l ->
-        if (l == "k") TasksTab(vm)
-        else androidx.compose.runtime.key(vm.activeThreadId) { ChatTab(vm, l) }
+        androidx.compose.runtime.key(vm.activeThreadId) { ChatTab(vm, l) }
     }
 }
 
@@ -862,9 +859,10 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
         }
         val activeThread = vm.activeThread
         val titleText = if (vm.tab == "chat") activeThread?.str("name")?.ifEmpty { null } ?: vm.brand else TITLES[vm.tab]!!
-        val threadSub = if (vm.tab == "chat" && activeThread != null) {
-            val proj = activeThread.str("project")
-            if (proj.isNotEmpty() && proj != titleText) proj else ""
+        val inTraj = vm.tab == "chat" && vm.lane == "t"
+        val threadSub = if (vm.tab == "chat") {
+            val proj = activeThread?.str("project").orEmpty().takeIf { it.isNotEmpty() && it != titleText }
+            listOfNotNull(proj, if (inTraj) "Trajectory" else null).joinToString(" · ")
         } else ""
         Spacer(Modifier.width(4.dp))
         Column(Modifier.weight(1f)) {
@@ -884,10 +882,26 @@ fun Header(vm: Seimei, openDrawer: () -> Unit) {
             ) else if (threadSub.isNotEmpty()) Text(
                 threadSub,
                 style = MaterialTheme.typography.bodySmall,
-                color = LocalExtra.current.text3,
+                color = if (inTraj) cs.primary else LocalExtra.current.text3,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        if (vm.tab == "chat") {
+            IconButton({ vm.showLane(if (inTraj) "c" else "t") }, Modifier.size(48.dp)) {
+                Box(
+                    Modifier.size(36.dp).clip(CircleShape)
+                        .background(if (inTraj) cs.primaryContainer else Color.Transparent),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.trajectory,
+                        if (inTraj) "Show chat" else "Show trajectory",
+                        Modifier.size(20.dp),
+                        tint = if (inTraj) cs.onPrimaryContainer else LocalContentColor.current,
+                    )
+                }
+            }
         }
         if (vm.tab == "chat" && vm.activeThreadId == null && vm.voiceOn && CallService.call == null) HeaderTalkButton(vm)
         if (vm.tab == "chat" && vm.activeThreadId != null) IconButton({ vm.threadSettingsId = vm.activeThreadId }, Modifier.size(48.dp)) {

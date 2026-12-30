@@ -328,10 +328,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
             chat = Chat(asks = asks)
             trailChat = Chat(lane = "t", asks = asks)
             events.forEach { ev ->
-                if (ev.inTraj()) {
-                    trailChat.add(ev)
-                    chat.fold(ev)
-                } else chat.add(ev)
+                if (ev.inTraj()) trailChat.add(ev) else chat.add(ev)
             }
             items = chat.items.toList()
             trail = trailChat.items.toList()
@@ -339,10 +336,7 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         }
 
         fun routeAndPublish(ev: JSONObject) {
-            if (ev.inTraj()) {
-                trailChat.add(ev)
-                chat.fold(ev)
-            } else chat.add(ev)
+            if (ev.inTraj()) trailChat.add(ev) else chat.add(ev)
             items = chat.items.toList()
             trail = trailChat.items.toList()
             waiting = chat.waiting
@@ -751,12 +745,9 @@ abstract class BaseSeimeiModel<P : BasePrefs>(app: Application, val prefs: P) : 
         publish()
     }
 
-    /** One event, drawn where it belongs: the trajectory gets it whole, the chat a fold line. */
+    /** One event, drawn where it belongs: trajectory events stay in the trajectory, chat events in the chat. */
     protected fun route(ev: JSONObject) {
-        if (ev.inTraj()) {
-            trailChat.add(ev)
-            chat.fold(ev)
-        } else chat.add(ev)
+        if (ev.inTraj()) trailChat.add(ev) else chat.add(ev)
     }
 
     protected fun publish() {

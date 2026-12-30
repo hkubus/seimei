@@ -20,8 +20,6 @@ sealed interface Item {
                    val thread: String = "", val threadName: String = "", val sender: String = "", val offer: Boolean = false,
                    val voiced: Boolean = false, val local: List<LocalRef> = emptyList(),
                    val fromWorker: String = "", val fromName: String = "", val peerHop: Int = 0, val peerCap: Int = 0) : Item
-    /** A run of trajectory events, as one line in the chat; goto is the key of the first one. */
-    data class Fold(override val key: String, val text: String, val goto: String) : Item
     /** What started a dispatcher turn in the trajectory: "after app-tester finished". */
     data class Trig(override val key: String, val text: String) : Item
     data class Note(override val key: String, val text: String, val level: String, val n: Int = 1, val t: Double = 0.0) : Item
@@ -113,7 +111,7 @@ data class Anchor(val text: String, val goto: String, val lane: String)
 
 fun anchorText(text: String) = text.replace(WHITESPACE, " ").trim().let { if (it.length > 60) it.take(60) + "…" else it }
 
-/** Events in lane "t" happened on their own (events.rs): the trajectory gets them whole, the chat a fold line.
+/** Events in lane "t" happened on their own (events.rs): the trajectory gets them whole and chat skips them.
  *  A swarm board or lifecycle event is trajectory material too (events.rs apply_lane), so an old event
  *  without the lane tag still never shows as a chat card per hop. */
 fun JSONObject.inTraj() = str("lane") == "t" || str("type") == "swarm"
@@ -155,9 +153,6 @@ data class Call(val id: String, val name: String, val summary: String, val runni
 /** A system line repeated within this many seconds counts up on the first one instead of showing again. */
 const val REPEAT = 900.0
 
-/** Seconds after a card settles in which trajectory events get no fold line under it, as on the web. */
-const val AFTER_CARD = 300.0
-
 fun dayOf(t: Double, zone: ZoneId = ZoneId.systemDefault()): LocalDate =
     Instant.ofEpochMilli((t * 1000).toLong()).atZone(zone).toLocalDate()
 
@@ -179,10 +174,7 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
     val items = ArrayList<Item>()
     /** Texts of messages by event id, for anchors and "Reply in chat". */
     val said = HashMap<Long, String>()
-    // Chat: the open fold line and what it names, the user's last message, and whether something sits after it.
-    private var fold = -1
-    private val reports = ArrayList<String>()
-    private val notesSeen = ArrayList<String>()
+    // Chat: the user's last message, and whether something sits after it.
     private var lastUser = 0L
     private var between = false
     // Recent user message anchors so a late reply from an earlier turn renders before the next user message.
@@ -198,9 +190,6 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
     private val notes = HashMap<String, Int>()
     private val approvals = HashMap<String, Int>()
     private val outcomes = HashMap<String, Done>()
-    private val doneAt = HashMap<String, Double>()
-    /** The approval card drawn last, if nothing came after it, and when it settled (0 while it waits). */
-    private var card: Pair<String, Double>? = null
     /** Where each message sits in items, by event id: an offer marks the reply it is about. */
     private val msgAt = HashMap<Long, Int>()
     private var seq = 0
@@ -215,7 +204,6 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
     private fun put(item: Item): Int {
         items.add(item)
         lastSaid = null
-        card = null
         return items.size - 1
     }
 
@@ -235,7 +223,6 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
 
     private fun insertAt(idx: Int, item: Item): Int {
         items.add(idx, item)
-        if (fold >= idx) fold++
         if (activity >= idx) activity++
         for (k in tools.keys.toList()) tools[k]?.let { if (it >= idx) tools[k] = it + 1 }
         for (k in notes.keys.toList()) notes[k]?.let { if (it >= idx) notes[k] = it + 1 }
@@ -303,41 +290,6 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             || text.startsWith("Compacting older context")
     }
 
-    /** An event of the trajectory, seen from the chat: one line per run, naming the shikigami reports first.
-     * A run with nothing to name (seimei handling the user's sessions on its own, say) leaves no line: the trajectory has it. */
-    fun fold(ev: JSONObject) {
-        val type = ev.str("type")
-        if (type == "tool_result" || type == "approval_done" || isQuietSystem(ev)) return
-        // What a settled card set off right after it stays in the trajectory: the card's state line says enough.
-        card?.let { (_, done) -> if (done > 0 && ev.optDouble("t", 0.0) - done <= AFTER_CARD) return }
-        val label = when (type) {
-            "worker" -> "${ev.str("name")} ${ENDED[ev.str("event")] ?: ev.str("event")}"
-            "peer_message" -> "${ev.str("from_name").ifEmpty { ev.str("from_worker") }} → ${ev.str("to_name").ifEmpty { ev.str("to_worker") }}"
-            "channel_message" -> "${ev.str("from_name").ifEmpty { ev.str("from_worker") }} → #${ev.str("channel")}"
-            "system" -> noteText(ev).removeSuffix(".")
-            "rate_limit" -> limitText(ev)
-            // A reply of the user's turn that seimei marked trajectory:.
-            "assistant" -> if (ev.optLong("re") > 0) "a reply to you" else ""
-            else -> ""
-        }
-        if (label.isEmpty() && fold < 0) return
-        daily(ev.optDouble("t", 0.0).let { if (it.isNaN()) 0.0 else it })
-        val key = keyOf(ev)
-        if (fold < 0) {
-            reports.clear()
-            notesSeen.clear()
-            fold = put(Item.Fold("f$key", "", key))
-            activity = -1
-            between = true
-        }
-        val list = if (type == "worker") reports else notesSeen
-        if (label.isNotEmpty() && label !in list) list.add(label)
-        val all = reports + notesSeen
-        val shown = all.take(maxOf(1, minOf(3, reports.size)))
-        val text = shown.joinToString(", ") + if (all.size > shown.size) "${if (shown.size > 1) "," else ""} and ${all.size - shown.size} more" else ""
-        items[fold] = (items[fold] as Item.Fold).copy(text = text)
-    }
-
     fun add(ev: JSONObject) {
         if (lane != "t" && isQuietSystem(ev)) return
         val type = ev.str("type")
@@ -347,8 +299,6 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
             val aid = ev.str("aid")
             val done = Done(ev.str("outcome"), ev.str("chosen"), ev.str("note"), ev.str("by"))
             outcomes[aid] = done
-            doneAt[aid] = if (t > 0) t else System.currentTimeMillis() / 1000.0
-            if (card?.first == aid) card = aid to doneAt.getValue(aid)
             approvals[aid]?.let { i -> items[i] = (items[i] as Item.Approval).copy(outcome = done.outcome, done = done) }
             return
         }
@@ -359,7 +309,6 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
         val id = ev.optLong("id")
         val re = ev.optLong("re")
         val hoist = if (type == "assistant" && !ev.optBoolean("re_pin") && re > 0L) hoistTarget(re) else null
-        if (type != "tool_result" && hoist == null) fold = -1
         if (hoist == null) daily(t)
         // Each dispatcher turn in the trajectory opens with what started it.
         val turnId = ev.optLong("turn")
@@ -552,7 +501,6 @@ class Chat(private val zone: ZoneId = ZoneId.systemDefault(), private val lane: 
                     ev.optJSONObject("secret")?.let { s ->
                         Secret(s.str("name"), s.str("label"), s.str("reason"), s.optBoolean("multiline"), s.optBoolean("replaces")) },
                     ev.str("worker"), ev.str("swarm_id"), ev.str("swarm_title")))
-                card = aid to (doneAt[aid] ?: 0.0)
             }
             "rate_limit" -> put(Item.Note(key, limitText(ev), if (ev.str("status") == "rejected") "error" else "warn"))
             // A swarm lifecycle or board event (swarm.rs): the card opens the swarm's page.
@@ -608,7 +556,7 @@ fun clock(t: Double): String =
 fun plural(n: Int, one: String, many: String) = if (n == 1) one else "$n $many"
 
 /** Map built-in plugin tool prefixes onto mcp__seimei__ for shared phrasing. */
-private val PLUGIN_TOOL = Regex("^mcp__(desktop|browser|computer|music|queue|watch)__")
+private val PLUGIN_TOOL = Regex("^mcp__(desktop|browser|music|queue|watch)__")
 
 /** "ran 3 commands", "read a file": what a group of tool calls did. */
 fun phrase(tool: String, n: Int): String = phraseOf(PLUGIN_TOOL.replace(tool, "mcp__seimei__"), n)
