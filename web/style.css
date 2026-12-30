@@ -90,7 +90,7 @@ body > .bottom { grid-row: 3; }
 .msg.user .re { margin-left: auto; background: color-mix(in srgb, var(--on-primary-container) 12%, transparent); color: var(--on-primary-container); white-space: nowrap; }
 .flash { animation: flash 1.2s var(--effects); }
 .ping-flash { animation: pingFlash 1.4s var(--effects); }
-.msg.assistant:not(.quick).ping-flash { border-radius: 12px; }
+.msg.assistant.ping-flash { border-radius: 12px; }
 @keyframes pingFlash {
   0%, 35% { box-shadow: 0 0 0 2px var(--primary), 0 0 0 6px color-mix(in srgb, var(--primary) 16%, transparent); }
   100% { box-shadow: 0 0 0 2px transparent, 0 0 0 6px transparent; }
@@ -108,7 +108,6 @@ body > .bottom { grid-row: 3; }
 .older::before { content: ""; position: absolute; inset: -4px 0; }
 .note[data-n]::after { content: attr(data-n); margin-left: 6px; opacity: .7; font-variant-numeric: tabular-nums; }
 .note.error { color: var(--error); }
-.note.handoff { background: var(--container-high); color: var(--text-2); }
 
 .msg-tag {
   display: inline-flex; align-items: center; gap: 4px; width: fit-content;
@@ -120,14 +119,6 @@ body > .bottom { grid-row: 3; }
   background: color-mix(in srgb, var(--on-primary-container) 14%, transparent);
   color: var(--on-primary-container);
 }
-.msg.assistant.quick {
-  padding: 10px 14px; border-radius: 16px;
-  background: var(--container); box-shadow: inset 3px 0 0 var(--primary);
-}
-.msg.assistant.quick .msg-tag {
-  background: var(--primary-container); color: var(--on-primary-container);
-}
-.msg.assistant.quick > .rbtn { top: 6px; right: 6px; }
 
 .msg { overflow-wrap: anywhere; }
 .msg:not(.live) { content-visibility: auto; contain-intrinsic-size: auto 72px; }

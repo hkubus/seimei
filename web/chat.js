@@ -18,7 +18,7 @@ const traj = $('traj');
 const older = $('older'), olderT = $('older-t'), working = $('working');
 const input = $('input'), sendBtn = $('send'), stopBtn = $('stop');
 
-// Active streaming replies by stream id ("main" for the dispatcher, "q:<id>" for concurrent quick replies).
+// Active streaming reply by stream id ("main" for the dispatcher).
 const streams = new Map();
 
 export const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 120;
@@ -1629,15 +1629,8 @@ function message(ev) {
   const node = el('div', `msg ${ev.type}`);
   if (ev.type === 'assistant') {
     rich(node, ev.text);
-    if (ev.quick) {
-      node.classList.add('quick');
-      node.prepend(el('span', 'msg-tag quick', 'Alongside'));
-    }
   } else {
-    if (ev.parallel) {
-      node.classList.add('parallel');
-      node.append(el('span', 'msg-tag parallel', 'Alongside'));
-    } else if (ev.queued) {
+    if (ev.queued) {
       node.classList.add('queued');
       node.append(el('span', 'msg-tag queued', 'Queued'));
     }
@@ -1849,8 +1842,6 @@ export class Renderer {
     this.turns = new Map();
     this.liveActivities = new Map();
     this.seenFrom = new Map();
-    this.handoffNotes = new Map();
-    this.userNodes = new Map();
     this.legacy = null;
     this.day = null;
     this.activity = null;
@@ -1882,8 +1873,6 @@ export class Renderer {
     this.turns.clear();
     this.liveActivities.clear();
     this.seenFrom.clear();
-    this.handoffNotes.clear();
-    this.userNodes.clear();
     this.legacy = null;
     this.day = null;
     this.activity = null;
@@ -1968,24 +1957,6 @@ export class Renderer {
     else this.insertHeader(finalNode, trace.node);
   }
 
-  upgradeUserHandoff(userId, action = 'queue') {
-    if (userId == null) return;
-    const node = this.userNodes.get(userId) || this.target.querySelector(`.msg.user[data-id="${userId}"]`);
-    if (!node) return;
-    const isSteer = action === 'steer';
-    const cls = isSteer ? 'steered' : 'queued';
-    const label = isSteer ? 'Steered' : 'Queued';
-    node.classList.remove('parallel', 'queued', 'steered');
-    node.classList.add(cls);
-    let tag = node.querySelector(':scope > .msg-tag');
-    if (tag) {
-      tag.className = `msg-tag ${cls}`;
-      tag.textContent = label;
-    } else {
-      node.prepend(el('span', `msg-tag ${cls}`, label));
-    }
-  }
-
   setAssistantContent(node, text, t, rootId) {
     const tag = node.querySelector(':scope > .msg-tag');
     const re = node.querySelector(':scope > .re');
@@ -2062,15 +2033,6 @@ export class Renderer {
       if (entry.baseWhy) tnode.dataset.why = entry.baseWhy;
       entry.node.before(tnode);
       entry.trigNode = tnode;
-    }
-  }
-
-  pruneAdjacentQuickAnchors() {
-    for (const q of this.target.querySelectorAll('.msg.assistant.quick[data-re]')) {
-      const prev = q.previousElementSibling;
-      if (prev?.dataset?.id != null && String(prev.dataset.id) === String(q.dataset.re)) {
-        q.querySelector(':scope > .re')?.remove();
-      }
     }
   }
 
@@ -2267,7 +2229,6 @@ export class Renderer {
     }
     capMap(this.completed, 128);
     if (this.activity && allTids.includes(this.activity.turnId)) this.activity = null;
-    this.pruneAdjacentQuickAnchors();
   }
 
   // Merge trace events from an older history page into turns that already settled on a newer page.
@@ -2486,23 +2447,6 @@ export class Renderer {
       return;
     }
     this.cur = ev.id;
-    if (ev.type === 'system' && ev.handoff) {
-      this.daily(ev);
-      this.upgradeUserHandoff(ev.re, ev.handoff_action || 'queue');
-      if (ev.turn_id != null) {
-        const pre = this.turns.get(ev.turn_id)?.items || [];
-        for (const it of pre) it.node?.remove();
-        this.releaseAdopted(pre);
-        this.turns.delete(ev.turn_id);
-        this.liveActivities.delete(ev.turn_id);
-      }
-      const node = this.put(el('div', 'note handoff', noteText(ev)));
-      if (ev.re != null) {
-        this.handoffNotes.set(ev.re, node);
-        capMap(this.handoffNotes, 128);
-      }
-      return;
-    }
     if (ev.watch_id) {
       if (ev.turn_id != null) {
         this.turnWatchId.set(ev.turn_id, ev.watch_id);
@@ -2523,7 +2467,7 @@ export class Renderer {
         capMap(this.turnWhy, 256);
       }
     }
-    const hoist = ev.type === 'assistant' && !ev.re_pin && !ev.quick && ev.re ? this.hoistTarget(ev.re) : null;
+    const hoist = ev.type === 'assistant' && !ev.re_pin && ev.re ? this.hoistTarget(ev.re) : null;
     // The part of an event turn that came to the chat (a picture, a reply for the user) says what started it once per turn.
     const willReplaceInPlace = ev.type === 'assistant' && this.compact && ev.replaces != null && (
       (ev.watch_id && !!this.findWatchEntry(ev.watch_id, ev.replaces))
@@ -2579,7 +2523,7 @@ export class Renderer {
       }
       return;
     }
-    if (!hoist && !ev.parallel && !ev.quick && !ev.command) this.activity = null;
+    if (!hoist && !ev.command) this.activity = null;
     // A voice call flows into the chat like typed messages, with a voice mark: no card, no summary.
     if (ev.type === 'voice_end' || ev.type === 'voice_summary') return;
     // A Phonic call's own lines, from before direct calls: the user's words and the partner's, as messages.
@@ -2589,13 +2533,9 @@ export class Renderer {
       return;
     }
     if (ev.type === 'user' || ev.type === 'assistant') {
-      if (ev.type === 'user' && this.compact && !ev.parallel) {
+      if (ev.type === 'user' && this.compact) {
         this.finishLegacy();
         this.legacy = { userId: ev.id, items: [], broken: false };
-      }
-      if (ev.type === 'assistant' && !ev.quick && ev.re != null && this.handoffNotes.has(ev.re)) {
-        this.handoffNotes.get(ev.re)?.remove();
-        this.handoffNotes.delete(ev.re);
       }
       if (ev.type === 'assistant' && ev.turn_id != null) {
         this.liveActivities.delete(ev.turn_id);
@@ -2686,10 +2626,6 @@ export class Renderer {
       }
       const node = this.put(message(ev), { before: hoist ? hoist.start : this.before });
       userStart ??= node;
-      if (ev.type === 'user' && ev.id != null) {
-        this.userNodes.set(ev.id, node);
-        capMap(this.userNodes, 256);
-      }
       if (ev.type === 'assistant' && ev.id != null) {
         const entry = {
           type: 'assistant',
@@ -2733,7 +2669,7 @@ export class Renderer {
       }
       if (ev.type === 'assistant' && this.compact) {
         if (ev.turn_id != null) this.trackTurn(ev.turn_id, { kind: 'assistant', ev, node, t: ev.t || 0 });
-        else if (!ev.quick && this.legacy && (!ev.re || ev.re === this.legacy.userId || (ev.from && ev.from === this.legacy.fromId))) {
+        else if (this.legacy && (!ev.re || ev.re === this.legacy.userId || (ev.from && ev.from === this.legacy.fromId))) {
           this.trackTurn(null, { kind: 'assistant', ev, node, t: ev.t || 0 });
         }
       }
@@ -2743,23 +2679,12 @@ export class Renderer {
       }
       if (ev.voice || (ev.type === 'assistant' && this.spoken.has(ev.re))) node.classList.add('voiced');
       if (ev.type === 'user') {
-        if (this.lane === 'c' && ev.id && !ev.parallel) {
+        if (this.lane === 'c' && ev.id) {
           this.users.push({ id: ev.id, start: userStart, prevUser: this.lastUser, prevBetween: this.between });
           if (this.users.length > 64) this.users.shift();
         }
-        if (ev.parallel) {
-          this.between = true;
-        } else {
-          this.lastUser = ev.id;
-          this.between = false;
-        }
-      } else if (ev.quick) {
-        if (ev.re != null) node.dataset.re = String(ev.re);
-        const prev = node.previousElementSibling;
-        const prevIsRe = ev.re != null && prev?.dataset?.id != null && String(prev.dataset.id) === String(ev.re);
-        if (!prevIsRe && ev.re && ((this.global && said.has(ev.re)) || ev.re_text)) {
-          this.insertHeader(node, anchor((this.global && said.get(ev.re)) || ev.re_text, ev.re, 'c'));
-        }
+        this.lastUser = ev.id;
+        this.between = false;
       } else if (hoist) {
         if (ev.re > this.maxAnsweredRe) this.maxAnsweredRe = ev.re;
         if ((hoist.prevUser !== ev.re || hoist.prevBetween) && ((this.global && said.has(ev.re)) || ev.re_text)) {
@@ -2886,15 +2811,15 @@ export function updateComposer() {
     if (stopping) clearStopping();
   }
   const waiting = waitingApprovals().length > 0;
-  const parallelBusy = !!(S.session.busy && !waiting);
+  const queueBusy = !!(S.session.busy && !waiting);
   const typing = input.value.trim() !== '' || attachments.length > 0;
   const stop = !!(S.session.busy && !typing);
   // Keep Send in the composer slot so an empty double-tap never triggers a voice call.
   const send = !stop;
   const who = activeThreadObj()?.name || brand();
-  const placeholder = parallelBusy ? 'Send alongside or follow up\u2026'
+  const placeholder = queueBusy ? 'Queue a follow-up\u2026'
     : S.lane === 't' ? `Message ${who} (switches to Chat)` : `Message ${who}`;
-  const key = `${typing}:${stop}:${send}:${stopping}:${parallelBusy}:${S.lane}:${placeholder}`;
+  const key = `${typing}:${stop}:${send}:${stopping}:${queueBusy}:${S.lane}:${placeholder}`;
   if (key === lastComposer) return;
   lastComposer = key;
   stopBtn.hidden = !stop;
@@ -2919,7 +2844,7 @@ function anyLiveIn(parent) {
 function syncWorking() {
   const waiting = waitingApprovals().length > 0;
   const curParent = S.lane === 't' ? traj : thread;
-  const busy = !!(S.session.busy || (S.session.quick_busy > 0));
+  const busy = !!S.session.busy;
   const hide = !(S.online && busy && !anyLiveIn(curParent)) || waiting;
   if (working.hidden === hide) return;
   working.hidden = hide;
@@ -2927,7 +2852,7 @@ function syncWorking() {
 }
 
 export function render() {
-  const busy = !!(S.session.busy || (S.session.quick_busy > 0));
+  const busy = !!S.session.busy;
   const s = !S.online ? (S.awaySince ? 'away' : 'connecting')
     : (!S.activeThread && !S.session.connected) ? 'starting'
     : waitingApprovals().length ? 'waiting'
@@ -3006,10 +2931,6 @@ export function clearLive(streamKey = null) {
   };
   if (streamKey === null) {
     for (const [k, s] of [...streams.entries()]) drop(k, s);
-  } else if (streamKey === 'quick') {
-    for (const [k, s] of [...streams.entries()]) {
-      if (k.startsWith('q:')) drop(k, s);
-    }
   } else if (streams.has(streamKey)) {
     drop(streamKey, streams.get(streamKey));
   }
@@ -3024,29 +2945,19 @@ function appendLiveNodes() {
   }
 }
 
-// Streaming text of a running turn ("main" for the dispatcher, "q:<id>" for a concurrent quick reply).
-export function onDelta(text, lane, streamKey = 'main', re = null) {
+// Streaming text of a running turn.
+export function onDelta(text, lane, re = null) {
+  const streamKey = 'main';
   let s = streams.get(streamKey);
   if (!s) {
     const parent = lane === 't' ? traj : thread;
-    const isQuick = streamKey !== 'main';
-    const node = el('div', `msg assistant live${isQuick ? ' quick' : ''}`);
+    const node = el('div', 'msg assistant live');
     node.hidden = lane !== (S.lane === 't' ? 't' : 'c');
     const stick = pinned;
     const liveRe = typeof re === 'number' && re > 0 ? re : null;
-    let frozenNodes = 0;
-    if (isQuick) {
-      node.append(el('span', 'msg-tag quick', 'Alongside'));
-      frozenNodes++;
-      const last = parent.lastElementChild;
-      if (liveRe && said.has(liveRe) && String(last?.dataset?.id) !== String(liveRe)) {
-        node.append(anchor(said.get(liveRe), liveRe, 'c'));
-        frozenNodes++;
-      }
-    }
-    s = { node, text, lane: lane === 't' ? 't' : 'c', re: liveRe, frame: 0, timer: 0, dirty: false, lastFlush: 0, stick, frozenAt: 0, frozenNodes };
+    s = { node, text, lane: lane === 't' ? 't' : 'c', re: liveRe, frame: 0, timer: 0, dirty: false, lastFlush: 0, stick, frozenAt: 0, frozenNodes: 0 };
     streams.set(streamKey, s);
-    if (!isQuick && lane !== 't' && liveRe) {
+    if (lane !== 't' && liveRe) {
       const before = main.hoistTarget(liveRe)?.start
         || (pending.size && main.lastUser === liveRe ? thread.querySelector(':scope > .msg.user.pending') : null);
       parent.insertBefore(node, before);
@@ -3138,9 +3049,9 @@ export function addEvent(ev, replaying = false) {
   // The user's own message always comes into view, even sent while scrolled up.
   const stick = nearBottom() || ev.type === 'user';
   if (ev.type === 'assistant' && !ev.command) {
-    clearLive(ev.quick ? `q:${ev.turn_id ?? ev.re}` : 'main');
+    clearLive('main');
   }
-  const firstPending = ev.type === 'assistant' && !ev.re_pin && !ev.quick && ev.re && !inTraj(ev) && pending.size > 0 && main.lastUser === ev.re
+  const firstPending = ev.type === 'assistant' && !ev.re_pin && ev.re && !inTraj(ev) && pending.size > 0 && main.lastUser === ev.re
     ? thread.querySelector(':scope > .msg.user.pending')
     : null;
   if (firstPending) main.before = firstPending;
@@ -3570,10 +3481,7 @@ const pending = new Map();
 
 function pendingBubble(cid, text, sending, reply, mode = null) {
   const node = el('div', 'msg user pending');
-  if (mode === 'parallel') {
-    node.classList.add('parallel');
-    node.append(el('span', 'msg-tag parallel', 'Alongside'));
-  } else if (mode === 'queue') {
+  if (mode === 'queue') {
     node.classList.add('queued');
     node.append(el('span', 'msg-tag queued', 'Queued'));
   }
@@ -3599,7 +3507,7 @@ async function deliver(text, sending, reply = null, retryCid = null) {
   const targetThread = S.activeThread;
   const cid = retryCid || Math.random().toString(36).slice(2, 12);
   const isCmd = !sending.length && isKnownCommand(text);
-  const mode = (S.session.busy && waitingApprovals().length === 0) ? 'parallel' : 'steer';
+  const mode = (S.session.busy && waitingApprovals().length === 0) ? 'queue' : 'steer';
   const node = pendingBubble(cid, text, sending, reply, (!isCmd && S.session.busy) ? mode : null);
   pending.set(cid, node);
   if (S.lane !== 'c') {

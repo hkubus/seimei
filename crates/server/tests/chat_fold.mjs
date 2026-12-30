@@ -381,10 +381,12 @@ registerHooks({
 });
 
 const root = new URL('../../../', import.meta.url);
+const { S } = await import('./util.js');
 const {
   Renderer,
   addEvent,
   loadHistory,
+  updateComposer,
 } = await import(new URL('web/chat.js', root));
 
 const fails = [];
@@ -546,16 +548,18 @@ function makePair(opts = {}) {
   check('scrollback newer: untouched by the older page', [], newer.folds());
 }
 
-// 7. Trajectory reply before an interleaved Alongside Q&A still keeps the main reply's quote anchor, with no pills.
+// 7. Historical parallel/quick events deserialize and render cleanly with no fold pills and no Alongside badge.
 {
   const p = makePair();
   p.route({ id: 700, type: 'user', text: 'main task', lane: 'c', t: 1700000700 });
   p.route({ id: 701, type: 'assistant', text: 'working', lane: 't', re: 700, why: 'your message', turn: 701, t: 1700000701 });
-  p.route({ id: 702, type: 'user', text: 'quick q', lane: 'c', parallel: true, t: 1700000702 });
-  p.route({ id: 703, type: 'assistant', text: 'quick a', lane: 'c', re: 702, quick: true, turn_id: 702, t: 1700000703 });
+  p.route({ id: 702, type: 'user', text: 'legacy q', lane: 'c', parallel: true, t: 1700000702 });
+  p.route({ id: 703, type: 'assistant', text: 'legacy a', lane: 'c', re: 702, quick: true, turn_id: 702, t: 1700000703 });
   p.route({ id: 704, type: 'assistant', text: 'Main done.', lane: 'c', re: 700, turn_id: 700, t: 1700000704 });
-  check('interleaved parallel: zero fold pills', [], p.folds());
-  check('interleaved parallel: main reply keeps quote anchor because parallel msg intervened', true, p.msgs().at(-1).hasAnchor);
+  check('historical parallel/quick: zero fold pills', [], p.folds());
+  check('historical parallel/quick: messages render cleanly in order', ['700', '702', '703', '704'], p.msgs().map((m) => m.id));
+  check('historical parallel/quick: main reply keeps quote anchor', true, p.msgs().at(-1).hasAnchor);
+  check('historical parallel/quick: no Alongside tag rendered', 0, p.chatBox.querySelectorAll('.msg-tag.parallel, .msg-tag.quick').length);
 }
 
 // 8. Instant send echo clears pending immediately, preserves interleaved lower-id SSE events, and deduplicates the SSE echo.
@@ -605,6 +609,22 @@ function makePair(opts = {}) {
   resolvePost({ ok: true, mode: 'dispatcher', id: 903, event: { ...userEv2 } });
   await new Promise((r) => setTimeout(r, 0));
   check('reverse race: late POST response does not duplicate bubble', 1, thread.querySelectorAll('.msg.user[data-id="903"]').length);
+
+  // Busy send defaults to mode: "queue" (never "parallel") with "Queue a follow-up..." placeholder and "Queued" pending tag.
+  S.session = { connected: true, busy: true };
+  updateComposer();
+  check('busy composer: placeholder prompts to queue a follow-up', 'Queue a follow-up\u2026', input.placeholder);
+  input.value = 'follow up while busy';
+  composer.dispatchEvent({ type: 'submit', preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 0));
+  check('busy send: defaults to mode queue', 'queue', sentBody?.body?.mode);
+  const pendingTag = thread.querySelector('.msg.user.pending')?.querySelector('.msg-tag.queued');
+  check('busy send: pending bubble shows Queued tag', 'Queued', pendingTag?.textContent ?? null);
+  const busyEv = { id: 904, type: 'user', lane: 'c', text: 'follow up while busy', queued: true, cid: sentBody.body.cid, t: 1700000904 };
+  resolvePost({ ok: true, mode: 'queue', id: 904, event: busyEv });
+  await new Promise((r) => setTimeout(r, 0));
+  S.session = { connected: true, busy: false };
+  updateComposer();
   globalThis.__postMock = null;
 }
 

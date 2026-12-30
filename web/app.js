@@ -232,7 +232,6 @@ async function selectThread(id, { focusComposer = false, gotoLane = null, gotoEv
       if (entry.raw.length > 2 * KEEP_CHAT) entry.raw = entry.raw.slice(-KEEP_CHAT);
       S.session = entry.session;
       if (!S.session.busy) clearLive('main');
-      if (!(S.session.quick_busy > 0)) clearLive('quick');
       if (added) renderSoon();
       else render();
     }
@@ -267,7 +266,6 @@ async function refreshActiveThread() {
     if (entry.raw.length > 2 * KEEP_CHAT) entry.raw = entry.raw.slice(-KEEP_CHAT);
     S.session = entry.session;
     if (!S.session.busy) clearLive('main');
-    if (!(S.session.quick_busy > 0)) clearLive('quick');
     render();
   }
   saveThreadChat(id, entry);
@@ -501,11 +499,10 @@ function handle(ev) {
     if (S.activeThread === null) {
       S.session = ev;
       if (!ev.busy) clearLive('main');
-      if (!(ev.quick_busy > 0)) clearLive('quick');
       render();
     }
   } else if (ev.type === 'delta') {
-    if (S.activeThread === null) onDelta(ev.text, ev.lane, ev.stream || 'main', ev.re ?? null);
+    if (S.activeThread === null) onDelta(ev.text, ev.lane, ev.re ?? null);
   } else if (ev.type === 'workers') {
     setWorkers(ev);
   } else if (ev.type === 'w') {
@@ -536,7 +533,7 @@ function handle(ev) {
     }
   } else if (ev.type === 'w_delta') {
     if (S.activeThread === ev.worker) {
-      onDelta(ev.text, ev.lane || 'c', ev.stream || 'main', ev.re ?? null);
+      onDelta(ev.text, ev.lane || 'c', ev.re ?? null);
     } else {
       sheetDelta(ev);
     }
@@ -546,7 +543,6 @@ function handle(ev) {
     if (S.activeThread === ev.thread) {
       S.session = ev;
       if (!ev.busy) clearLive('main');
-      if (!(ev.quick_busy > 0)) clearLive('quick');
       render();
     }
   } else if (ev.type === 't_thinking') {
