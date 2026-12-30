@@ -19,8 +19,8 @@ use seimei_client::format::{
 use seimei_client::models::{EventRecord, ThreadInfo, UserSessionInfo, WorkerInfo, doing_line, session_doing_line};
 use serde_json::Value;
 
+use crate::app::SeimeiApp;
 use crate::app::header::spage_back_badge;
-use crate::app::{SeimeiApp, local_image_api_path};
 use crate::assets::{Icon, icon};
 use crate::components::markdown::{render_markdown, render_selectable_text};
 use crate::components::widgets::{
@@ -32,8 +32,7 @@ use crate::motion::{
 };
 use crate::shapes::{circular_ring_animated, morph_loader, shaped_badge};
 use crate::state::{
-    ConfirmAction, ConfirmDialog, DetailContextMenu, DetailKind, DetailPageState, QuoteReply, RowContextMenu,
-    RowMenuKind,
+    ConfirmAction, ConfirmDialog, DetailContextMenu, DetailKind, DetailPageState, RowContextMenu, RowMenuKind,
 };
 use crate::theme::{
     AlphaExt, M3Shape, M3Type, SeimeiTheme, mix_hsla, mono_font, state_layer_hover, state_layer_press, tabular_font,
@@ -414,19 +413,9 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
             }
         } else {
             if !query_raw.is_empty() {
-                content = content.child(
-                    M3Type::TITLE_SM
-                        .apply(div().mt(px(4.0)).mb(px(8.0)).px(px(16.0)).text_color(t.text_3))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Matches"),
-                );
+                content = content.child(agent_section_heading("Matches", 4.0, t.text_3));
             }
-            let n = items.len();
-            let mut grp = div().flex().flex_col().gap(px(2.0));
-            for (i, item) in items.iter().enumerate() {
-                grp = grp.child(render_agent_row(app, item, i, n, now, &query_raw, pause_anim, cx));
-            }
-            content = content.child(grp);
+            content = content.child(agent_row_group(app, &items, now, &query_raw, pause_anim, cx));
         }
     } else if items.is_empty() && archived_count == 0 && app.state.swarms.is_empty() && thread_groups.is_empty() {
         content = content.child(empty_state("No shikigami or sessions yet", "", t));
@@ -443,59 +432,41 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
         let paused_items: Vec<&AgentRowData> = items.iter().copied().filter(|x| is_paused_agent_row(x)).collect();
         for (sec_state, title, color) in [("ask", "Needs you", t.warn), ("work", "Working", t.primary)] {
             let group_items: Vec<&AgentRowData> = items.iter().copied().filter(|x| x.state == sec_state).collect();
-            if group_items.is_empty() {
-                continue;
+            if !group_items.is_empty() {
+                content = content.child(agent_section_heading(title, 18.0, color)).child(agent_row_group(
+                    app,
+                    &group_items,
+                    now,
+                    "",
+                    pause_anim,
+                    cx,
+                ));
             }
-            content = content.child(
-                M3Type::TITLE_SM
-                    .apply(div().mt(px(18.0)).mb(px(8.0)).px(px(16.0)).text_color(color))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            );
-            let mut grp = div().flex().flex_col().gap(px(2.0));
-            let n = group_items.len();
-            for (i, item) in group_items.iter().enumerate() {
-                grp = grp.child(render_agent_row(app, item, i, n, now, "", pause_anim, cx));
-            }
-            content = content.child(grp);
         }
         if !paused_items.is_empty() {
-            content = content.child(
-                M3Type::TITLE_SM
-                    .apply(div().mt(px(18.0)).mb(px(8.0)).px(px(16.0)).text_color(t.text_3))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Paused"),
-            );
-            let mut grp = div().flex().flex_col().gap(px(2.0));
-            let n = paused_items.len();
-            for (i, item) in paused_items.iter().enumerate() {
-                grp = grp.child(render_agent_row(app, item, i, n, now, "", pause_anim, cx));
-            }
-            content = content.child(grp);
+            content = content.child(agent_section_heading("Paused", 18.0, t.text_3)).child(agent_row_group(
+                app,
+                &paused_items,
+                now,
+                "",
+                pause_anim,
+                cx,
+            ));
         }
         let idle_items: Vec<&AgentRowData> = items.iter().copied().filter(|x| x.state == "idle").collect();
         if !idle_items.is_empty() {
-            content = content.child(
-                M3Type::TITLE_SM
-                    .apply(div().mt(px(18.0)).mb(px(8.0)).px(px(16.0)).text_color(t.text_3))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Idle"),
-            );
-            let mut grp = div().flex().flex_col().gap(px(2.0));
-            let n = idle_items.len();
-            for (i, item) in idle_items.iter().enumerate() {
-                grp = grp.child(render_agent_row(app, item, i, n, now, "", pause_anim, cx));
-            }
-            content = content.child(grp);
+            content = content.child(agent_section_heading("Idle", 18.0, t.text_3)).child(agent_row_group(
+                app,
+                &idle_items,
+                now,
+                "",
+                pause_anim,
+                cx,
+            ));
         }
 
         if !thread_groups.is_empty() {
-            content = content.child(
-                M3Type::TITLE_SM
-                    .apply(div().mt(px(18.0)).mb(px(8.0)).px(px(16.0)).text_color(t.text_3))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Threads"),
-            );
+            content = content.child(agent_section_heading("Threads", 18.0, t.text_3));
             let mut groups_col = div().w_full().flex().flex_col().gap(px(8.0));
             for tg in &thread_groups {
                 let tid = tg.thread_id.clone();
@@ -1525,6 +1496,56 @@ fn render_detail_activity_group(
     card
 }
 
+fn agent_section_heading(title: &'static str, mt: f32, color: Hsla) -> Div {
+    M3Type::TITLE_SM
+        .apply(div().mt(px(mt)).mb(px(8.0)).px(px(16.0)).text_color(color))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title)
+}
+
+fn agent_row_group(
+    app: &SeimeiApp,
+    items: &[&AgentRowData],
+    now: f64,
+    query: &str,
+    pause_anim: bool,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    let n = items.len();
+    let mut grp = div().flex().flex_col().gap(px(2.0));
+    for (i, item) in items.iter().enumerate() {
+        grp = grp.child(render_agent_row(app, item, i, n, now, query, pause_anim, cx));
+    }
+    grp
+}
+
+fn attach_detail_msg_handlers(
+    el: gpui::Stateful<Div>,
+    ev_key: String,
+    text: String,
+    cx: &mut Context<SeimeiApp>,
+) -> gpui::Stateful<Div> {
+    el.on_click(cx.listener(move |app, _, _, cx| {
+        if let Some(d) = &mut app.state.detail {
+            if !d.expanded_timestamps.remove(&ev_key) {
+                d.expanded_timestamps.insert(ev_key.clone());
+            }
+            cx.notify();
+        }
+    }))
+    .on_mouse_down(
+        MouseButton::Right,
+        cx.listener(move |app, mev: &gpui::MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            if let Some(d) = &mut app.state.detail {
+                d.detail_context_menu =
+                    Some(DetailContextMenu { text: text.clone(), x: mev.position.x.into(), y: mev.position.y.into() });
+                cx.notify();
+            }
+        }),
+    )
+}
+
 pub(crate) fn render_detail_context_menu(
     app: &SeimeiApp,
     menu: &DetailContextMenu,
@@ -1533,111 +1554,39 @@ pub(crate) fn render_detail_context_menu(
 ) -> gpui::Stateful<Div> {
     let t = &app.theme;
     let copy_text = menu.text.clone();
-    let reply_id = menu.event_id;
-    let reply_preview: String = menu.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
-    let can_reply = menu.can_reply && reply_id > 0;
-    let hover = state_layer_hover(t.text, t.container_high);
     let menu_w = 184.0;
-    let menu_h = if can_reply { 92.0 } else { 52.0 };
     let (left, top) = crate::components::widgets::clamp_context_menu_pos(
         menu.x,
         menu.y,
         menu_w,
-        menu_h,
+        52.0,
         viewport.width.into(),
         viewport.height.into(),
     );
 
-    div()
-        .id("det-msg-ctx-scrim")
-        .absolute()
-        .inset_0()
-        .occlude()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|app, _, _, cx| {
+    let box_el = crate::views::threads::ctx_menu_surface(left, top, menu_w, t).child(
+        crate::views::threads::ctx_menu_item("det-ctx-copy", Icon::Copy, 16.0, "Copy", false, t).on_click(cx.listener(
+            move |app, _, _, cx| {
+                crate::app::chat_actions::write_clipboard_text(copy_text.clone(), cx);
                 if let Some(d) = &mut app.state.detail {
                     d.detail_context_menu = None;
                 }
-                cx.notify();
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|app, _, _, cx| {
-                if let Some(d) = &mut app.state.detail {
-                    d.detail_context_menu = None;
-                }
-                cx.notify();
-            }),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .w(px(menu_w))
-                .p(px(6.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.container_high)
-                .border_1()
-                .border_color(t.outline_variant)
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .when(can_reply, |el| {
-                    el.child(
-                        div()
-                            .id("det-ctx-reply")
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(M3Shape::SM))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover))
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                if let Some(d) = &mut app.state.detail {
-                                    d.detail_context_menu = None;
-                                    d.quote = Some(QuoteReply {
-                                        event_id: reply_id,
-                                        preview: reply_preview.clone(),
-                                        lane: String::new(),
-                                    });
-                                }
-                                cx.notify();
-                            }))
-                            .child(icon(Icon::Reply, 16.0, t.text_2))
-                            .child(M3Type::BODY_MD.apply(div().text_color(t.text)).child("Reply")),
-                    )
-                })
-                .child(
-                    div()
-                        .id("det-ctx-copy")
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(M3Shape::SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            crate::app::chat_actions::write_clipboard_text(copy_text.clone(), cx);
-                            if let Some(d) = &mut app.state.detail {
-                                d.detail_context_menu = None;
-                            }
-                            app.show_snack("Copied".into(), None, cx);
-                        }))
-                        .child(icon(Icon::Copy, 16.0, t.text_2))
-                        .child(M3Type::BODY_MD.apply(div().text_color(t.text)).child("Copy")),
-                ),
-        )
+                app.show_snack("Copied".into(), None, cx);
+            },
+        )),
+    );
+
+    crate::views::threads::ctx_menu_scrim(
+        "det-msg-ctx-scrim",
+        box_el,
+        |app, cx| {
+            if let Some(d) = &mut app.state.detail {
+                d.detail_context_menu = None;
+            }
+            cx.notify();
+        },
+        cx,
+    )
 }
 
 /// Responsive `#spage` detail view for a shikigami worker or user session.
@@ -2021,28 +1970,7 @@ pub fn render_detail_page_responsive(
                             let is_pending = SeimeiApp::is_pending_detail_event(ev);
                             let failed_msg = ev.extra.get("__failed").and_then(Value::as_str).map(String::from);
                             let quote_preview = ev.str_field("quote").unwrap_or("");
-                            let from_sender: Option<String> = None;
-                            let mut pic_items: Vec<(String, Option<String>)> = ev
-                                .extra
-                                .get("images")
-                                .and_then(serde_json::Value::as_array)
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|v| {
-                                    v.as_str()
-                                        .map(|f| (format!("api/files/{f}"), Some(format!("api/files/{f}?w=thumb"))))
-                                })
-                                .collect();
-                            if let Some(atts) = ev.extra.get("attachments").and_then(serde_json::Value::as_array) {
-                                for a in atts {
-                                    if a["kind"].as_str() == Some("image")
-                                        && let Some(p) = a["path"].as_str()
-                                        && !p.is_empty()
-                                    {
-                                        pic_items.push((local_image_api_path(p), None));
-                                    }
-                                }
-                            }
+                            let (pic_items, _) = chat_view::event_pic_items(ev);
                             let files: Vec<String> = ev
                                 .extra
                                 .get("files")
@@ -2076,37 +2004,7 @@ pub fn render_detail_page_responsive(
                                 bubble = bubble.border_2().border_color(t.primary);
                             }
                             if !is_pending {
-                                let k_ts = ev_key.clone();
-                                let eid_ctx = ev.id;
-                                let txt_ctx = text.to_string();
-                                let can_reply = false;
-                                bubble = bubble
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        if let Some(d) = &mut app.state.detail {
-                                            if !d.expanded_timestamps.remove(&k_ts) {
-                                                d.expanded_timestamps.insert(k_ts.clone());
-                                            }
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(move |app, mev: &gpui::MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            let x: f32 = mev.position.x.into();
-                                            let y: f32 = mev.position.y.into();
-                                            if let Some(d) = &mut app.state.detail {
-                                                d.detail_context_menu = Some(DetailContextMenu {
-                                                    event_id: eid_ctx,
-                                                    text: txt_ctx.clone(),
-                                                    x,
-                                                    y,
-                                                    can_reply,
-                                                });
-                                                cx.notify();
-                                            }
-                                        }),
-                                    );
+                                bubble = attach_detail_msg_handlers(bubble, ev_key.clone(), text.to_string(), cx);
                             }
                             if !quote_preview.is_empty() {
                                 bubble = bubble.child(
@@ -2124,40 +2022,14 @@ pub fn render_detail_page_responsive(
                                 );
                             }
                             if !pic_items.is_empty() {
-                                let mut row = div().flex().flex_wrap().gap(px(6.0));
-                                for (ii, (full_path, thumb_path)) in pic_items.into_iter().enumerate() {
-                                    let cached = thumb_path
-                                        .as_deref()
-                                        .and_then(|p| app.media.get(p))
-                                        .or_else(|| app.media.get(&full_path));
-                                    let mut thumb = div()
-                                        .id(ElementId::Name(SharedString::from(format!("det-uimg-{ev_key}-{ii}"))))
-                                        .size(px(112.0))
-                                        .rounded(px(M3Shape::MD))
-                                        .bg(t.surface_lowest)
-                                        .overflow_hidden()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |app, _, _, cx| {
-                                            cx.stop_propagation();
-                                            app.open_lightbox(full_path.clone(), thumb_path.clone(), cx);
-                                        }));
-                                    if let Some(p) = cached {
-                                        thumb = thumb.child(
-                                            gpui::img(p)
-                                                .size_full()
-                                                .rounded(px(M3Shape::MD))
-                                                .object_fit(gpui::ObjectFit::Cover),
-                                        );
-                                    } else {
-                                        thumb = thumb.flex().items_center().justify_center().child(icon(
-                                            Icon::Files,
-                                            20.0,
-                                            t.text_3,
-                                        ));
-                                    }
-                                    row = row.child(thumb);
-                                }
-                                bubble = bubble.child(row);
+                                bubble = bubble.child(chat_view::render_thumb_grid(
+                                    app,
+                                    pic_items,
+                                    &format!("det-uimg-{ev_key}"),
+                                    Some(112.0),
+                                    t,
+                                    cx,
+                                ));
                             }
                             if !files.is_empty() {
                                 let mut frow = div().flex().flex_wrap().gap(px(4.0));
@@ -2182,14 +2054,7 @@ pub fn render_detail_page_responsive(
                                 ));
                             }
 
-                            let mut wrap = div().w_full().flex().flex_col().items_end().gap(px(3.0));
-                            // Right-aligned `trig sender` label above Side Thread user bubbles carrying `ev.from` (`P1-F18`).
-                            if let Some(sender) = from_sender {
-                                wrap = wrap.child(
-                                    M3Type::LABEL_SM.apply(div().pr(px(4.0)).text_color(t.text_3)).child(sender),
-                                );
-                            }
-                            wrap = wrap.child(bubble);
+                            let mut wrap = div().w_full().flex().flex_col().items_end().gap(px(3.0)).child(bubble);
                             if let Some(err_str) = failed_msg {
                                 let cid = ev.cid.clone().unwrap_or_default();
                                 let cid_r = cid.clone();
@@ -2289,46 +2154,27 @@ pub fn render_detail_page_responsive(
                             ));
                         }
                         "assistant" if !text.is_empty() => {
-                            let k_ts = ev_key.clone();
-                            let eid_ctx = ev.id;
-                            let txt_ctx = text.to_string();
-                            let can_reply = false;
-
-                            let mut msg_wrap = div()
-                                .id(ElementId::Name(SharedString::from(format!("det-amsg-{ev_key}"))))
-                                .w_full()
-                                .rounded(px(M3Shape::MD))
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .when(is_flashed, |el| el.p(px(6.0)).bg(t.primary_container.with_alpha(0.32)))
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    if let Some(d) = &mut app.state.detail {
-                                        if !d.expanded_timestamps.remove(&k_ts) {
-                                            d.expanded_timestamps.insert(k_ts.clone());
-                                        }
-                                        cx.notify();
-                                    }
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |app, mev: &gpui::MouseDownEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        let x: f32 = mev.position.x.into();
-                                        let y: f32 = mev.position.y.into();
-                                        if let Some(d) = &mut app.state.detail {
-                                            d.detail_context_menu = Some(DetailContextMenu {
-                                                event_id: eid_ctx,
-                                                text: txt_ctx.clone(),
-                                                x,
-                                                y,
-                                                can_reply,
-                                            });
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                                .child(render_markdown(text, false, &format!("det-{ev_key}"), t, &app.media, cx));
+                            let mut msg_wrap = attach_detail_msg_handlers(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!("det-amsg-{ev_key}"))))
+                                    .w_full()
+                                    .rounded(px(M3Shape::MD))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .when(is_flashed, |el| el.p(px(6.0)).bg(t.primary_container.with_alpha(0.32))),
+                                ev_key.clone(),
+                                text.to_string(),
+                                cx,
+                            )
+                            .child(render_markdown(
+                                text,
+                                false,
+                                &format!("det-{ev_key}"),
+                                t,
+                                &app.media,
+                                cx,
+                            ));
                             if show_ts {
                                 msg_wrap = msg_wrap.child(
                                     div()
@@ -2336,35 +2182,6 @@ pub fn render_detail_page_responsive(
                                         .text_size(px(11.0))
                                         .text_color(t.text_3)
                                         .child(clock_local(ev.t)),
-                                );
-                            }
-                            if can_reply && ev.id > 0 {
-                                let eid = ev.id;
-                                let preview: String =
-                                    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
-                                msg_wrap = msg_wrap.child(
-                                    div()
-                                        .id(ElementId::Name(SharedString::from(format!("det-reply-{ev_key}"))))
-                                        .self_start()
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .text_size(px(11.5))
-                                        .text_color(t.text_3)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(t.container).text_color(t.text))
-                                        .on_click(cx.listener(move |app, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(d) = &mut app.state.detail {
-                                                d.quote = Some(QuoteReply {
-                                                    event_id: eid,
-                                                    preview: preview.clone(),
-                                                    lane: String::new(),
-                                                });
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child("Reply"),
                                 );
                             }
                             timeline = timeline.child(msg_wrap);

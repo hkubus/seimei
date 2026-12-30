@@ -872,36 +872,12 @@ pub(crate) fn render_message_context_menu(
         viewport.width.into(),
         viewport.height.into(),
     );
-    let hover = state_layer_hover(t.text, t.container_high);
-
-    let mut items = div()
-        .w(px(196.0))
-        .p(px(6.0))
-        .rounded(px(M3Shape::MD))
-        .bg(t.container_high)
-        .border_1()
-        .border_color(t.outline_variant)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    let mut items = crate::views::threads::ctx_menu_surface(left, top, menu_w, t);
 
     if menu.can_reply {
         items = items.child(
-            div()
-                .id("ctx-msg-reply")
-                .h(px(38.0))
-                .px(px(12.0))
-                .rounded(px(M3Shape::SM))
-                .hover(move |s| s.bg(hover))
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .text_size(px(14.0))
-                .text_color(t.text)
-                .cursor_pointer()
-                .on_click(cx.listener(move |app, _, window, cx| {
+            crate::views::threads::ctx_menu_item("ctx-msg-reply", Icon::Reply, 17.0, "Reply", false, t).on_click(
+                cx.listener(move |app, _, window, cx| {
                     app.state.chat_context_menu = None;
                     app.state.quote =
                         Some(QuoteReply { event_id: eid, preview: preview.clone(), lane: lane_str.into() });
@@ -909,54 +885,29 @@ pub(crate) fn render_message_context_menu(
                     let focus = app.composer_input.read(cx).focus_handle(cx);
                     window.focus(&focus, cx);
                     cx.notify();
-                }))
-                .child(icon(Icon::Reply, 17.0, t.text_2))
-                .child("Reply"),
+                }),
+            ),
         );
     }
 
-    items = items.child(
-        div()
-            .id("ctx-msg-copy")
-            .h(px(38.0))
-            .px(px(12.0))
-            .rounded(px(M3Shape::SM))
-            .hover(move |s| s.bg(hover))
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .text_size(px(14.0))
-            .text_color(t.text)
-            .cursor_pointer()
-            .on_click(cx.listener(move |app, _, _, cx| {
+    items =
+        items.child(crate::views::threads::ctx_menu_item("ctx-msg-copy", Icon::Copy, 17.0, "Copy", false, t).on_click(
+            cx.listener(move |app, _, _, cx| {
                 app.state.chat_context_menu = None;
                 crate::app::chat_actions::write_clipboard_text(text_copy.clone(), cx);
                 app.show_snack("Copied".into(), None, cx);
-            }))
-            .child(icon(Icon::Copy, 17.0, t.text_2))
-            .child("Copy"),
-    );
+            }),
+        ));
 
-    div()
-        .id("chat-ctx-scrim")
-        .absolute()
-        .inset_0()
-        .occlude()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|app, _, _, cx| {
-                app.state.chat_context_menu = None;
-                cx.notify();
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|app, _, _, cx| {
-                app.state.chat_context_menu = None;
-                cx.notify();
-            }),
-        )
-        .child(div().absolute().left(px(left)).top(px(top)).child(items))
+    crate::views::threads::ctx_menu_scrim(
+        "chat-ctx-scrim",
+        items,
+        |app, cx| {
+            app.state.chat_context_menu = None;
+            cx.notify();
+        },
+        cx,
+    )
 }
 
 fn wrap_rise_if_newest(el: Div, event_id: u64, newest_id: u64, reduced_motion: bool) -> AnyElement {
@@ -1432,57 +1383,9 @@ fn render_user_bubble(
         );
     }
 
-    // Images grid (`n1`/`n2`/`n3` matching web/chat.js:1615-1622).
-    let mut pic_items: Vec<(String, Option<String>)> = Vec::new();
-    if let Some(arr) = ev.extra.get("images").and_then(Value::as_array) {
-        for fname in arr.iter().filter_map(Value::as_str) {
-            pic_items.push((format!("api/files/{fname}"), Some(format!("api/files/{fname}?w=thumb"))));
-        }
-    }
-    let mut doc_attachments: Vec<&Value> = Vec::new();
-    if let Some(atts) = ev.extra.get("attachments").and_then(Value::as_array) {
-        for a in atts {
-            if a["kind"].as_str() == Some("image")
-                && let Some(p) = a["path"].as_str()
-                && !p.is_empty()
-            {
-                pic_items.push((local_image_api_path(p), None));
-            } else {
-                doc_attachments.push(a);
-            }
-        }
-    }
+    let (pic_items, doc_attachments) = event_pic_items(ev);
     if !pic_items.is_empty() {
-        let n = pic_items.len();
-        let (cell_w, cell_h) = match n {
-            1 => (260.0, 220.0),
-            2 => (148.0, 148.0),
-            _ => (108.0, 108.0),
-        };
-        let mut grid = div().flex().flex_wrap().gap(px(6.0));
-        for (ii, (full_path, thumb_path)) in pic_items.into_iter().enumerate() {
-            let cached = thumb_path.as_deref().and_then(|p| app.media.get(p)).or_else(|| app.media.get(&full_path));
-            let mut thumb = div()
-                .id(ElementId::Name(SharedString::from(format!("chat-uimg-{}-{ii}", ev.id))))
-                .w(px(cell_w))
-                .h(px(cell_h))
-                .rounded(px(M3Shape::MD))
-                .bg(t.surface_lowest)
-                .overflow_hidden()
-                .cursor_pointer()
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    cx.stop_propagation();
-                    app.open_lightbox(full_path.clone(), thumb_path.clone(), cx);
-                }));
-            if let Some(p) = cached {
-                thumb =
-                    thumb.child(gpui::img(p).size_full().rounded(px(M3Shape::MD)).object_fit(gpui::ObjectFit::Cover));
-            } else {
-                thumb = thumb.flex().items_center().justify_center().child(icon(Icon::Files, 20.0, t.text_3));
-            }
-            grid = grid.child(thumb);
-        }
-        bubble = bubble.child(grid);
+        bubble = bubble.child(render_thumb_grid(app, pic_items, &format!("chat-uimg-{}", ev.id), None, t, cx));
     }
 
     // Uploaded files & non-image host attachments chips.
@@ -2602,75 +2505,45 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
         let revealed = app.state.secret_revealed.contains(&aid);
         let aid_eye = aid.clone();
 
-        if sec_multiline {
-            card = card.child(
-                div()
-                    .w_full()
-                    .min_h(px(92.0))
-                    .p(px(12.0))
-                    .rounded(px(M3Shape::MD))
-                    .bg(t.surface_lowest)
-                    .border_1()
-                    .border_color(t.outline_variant)
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(input_entity.clone())
-                    .child(
-                        div().flex().justify_end().child(
-                            icon_btn(
-                                ElementId::Name(SharedString::from(format!("{prefix}-sec-eye-{}", ev.id))),
-                                if revealed { Icon::EyeOff } else { Icon::Eye },
-                                18.0,
-                                t.text_3,
-                            )
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                let next_rev = !app.state.secret_revealed.remove(&aid_eye);
-                                if next_rev {
-                                    app.state.secret_revealed.insert(aid_eye.clone());
-                                }
-                                if let Some(inp) = app.secret_inputs.get(&aid_eye) {
-                                    inp.update(cx, |i, cx| i.set_masked(!next_rev, cx));
-                                }
-                                cx.notify();
-                            })),
-                        ),
-                    ),
-            );
+        let eye_btn = icon_btn(
+            ElementId::Name(SharedString::from(format!("{prefix}-sec-eye-{}", ev.id))),
+            if revealed { Icon::EyeOff } else { Icon::Eye },
+            18.0,
+            t.text_3,
+        )
+        .on_click(cx.listener(move |app, _, _, cx| {
+            let next_rev = !app.state.secret_revealed.remove(&aid_eye);
+            if next_rev {
+                app.state.secret_revealed.insert(aid_eye.clone());
+            }
+            if let Some(inp) = app.secret_inputs.get(&aid_eye) {
+                inp.update(cx, |i, cx| i.set_masked(!next_rev, cx));
+            }
+            cx.notify();
+        }));
+        let input_box = div()
+            .w_full()
+            .rounded(px(M3Shape::MD))
+            .bg(t.surface_lowest)
+            .border_1()
+            .border_color(t.outline_variant)
+            .flex()
+            .gap(px(8.0));
+        card = card.child(if sec_multiline {
+            input_box
+                .min_h(px(92.0))
+                .p(px(12.0))
+                .flex_col()
+                .child(input_entity.clone())
+                .child(div().flex().justify_end().child(eye_btn))
         } else {
-            card = card.child(
-                div()
-                    .w_full()
-                    .min_h(px(48.0))
-                    .px(px(12.0))
-                    .rounded(px(M3Shape::MD))
-                    .bg(t.surface_lowest)
-                    .border_1()
-                    .border_color(t.outline_variant)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(div().flex_1().min_w_0().child(input_entity.clone()))
-                    .child(
-                        icon_btn(
-                            ElementId::Name(SharedString::from(format!("{prefix}-sec-eye-{}", ev.id))),
-                            if revealed { Icon::EyeOff } else { Icon::Eye },
-                            18.0,
-                            t.text_3,
-                        )
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            let next_rev = !app.state.secret_revealed.remove(&aid_eye);
-                            if next_rev {
-                                app.state.secret_revealed.insert(aid_eye.clone());
-                            }
-                            if let Some(inp) = app.secret_inputs.get(&aid_eye) {
-                                inp.update(cx, |i, cx| i.set_masked(!next_rev, cx));
-                            }
-                            cx.notify();
-                        })),
-                    ),
-            );
-        }
+            input_box
+                .min_h(px(48.0))
+                .px(px(12.0))
+                .items_center()
+                .child(div().flex_1().min_w_0().child(input_entity.clone()))
+                .child(eye_btn)
+        });
 
         card = card.child(
             div()
@@ -2688,20 +2561,7 @@ fn render_secret_card(app: &SeimeiApp, ev: &EventRecord, prefix: &str, cx: &mut 
         let aid_deny = aid.clone();
         let aid_give = aid.clone();
         let give_disabled = val_empty || inflight;
-        let mut foot = div().flex().items_center().gap(px(8.0)).mt(px(4.0));
-        if expires > 0.0 {
-            let (exp_txt, exp_tone) = format_expiry(expires, now_secs());
-            let exp_col = match exp_tone {
-                "urgent" => t.error,
-                "soon" => t.warn,
-                _ => t.text_3,
-            };
-            foot = foot.child(
-                div().flex_1().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(exp_col).child(exp_txt),
-            );
-        } else {
-            foot = foot.child(div().flex_1());
-        }
+        let foot = div().flex().items_center().gap(px(8.0)).mt(px(4.0)).child(card_expiry_label(expires, false, t));
 
         let mut refuse_btn = tonal_pill_disabled(
             ElementId::Name(SharedString::from(format!("{prefix}-sec-deny-{}", ev.id))),
@@ -2927,22 +2787,15 @@ pub(crate) fn render_approval_card_with_prefix(
             );
         }
         if is_long {
-            card = card.child(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!("{prefix}-card-more-{}", ev.id))))
-                    .self_start()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.primary)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if !app.state.expanded_cards.remove(&eid_exp) {
-                            app.state.expanded_cards.insert(eid_exp);
-                        }
-                        cx.notify();
-                    }))
-                    .child(if expanded { "Show less" } else { "Show more" }),
-            );
+            card = card.child(expand_more_btn(
+                format!("{prefix}-card-more-{}", ev.id),
+                eid_exp,
+                expanded,
+                t.primary,
+                false,
+                t,
+                cx,
+            ));
         }
     }
 
@@ -3213,26 +3066,8 @@ pub(crate) fn render_approval_card_with_prefix(
             let aid_allow = aid.clone();
             let actor_owned = actor.to_string();
 
-            let mut foot = div().flex().items_center().gap(px(8.0)).mt(px(4.0));
-            if expires > 0.0 {
-                let (exp_txt, exp_tone) = format_expiry(expires, now_secs());
-                let exp_col = match exp_tone {
-                    "urgent" => t.error,
-                    "soon" => t.warn,
-                    _ => t.text_3,
-                };
-                foot = foot.child(
-                    div()
-                        .flex_1()
-                        .font(tabular_font())
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(exp_col)
-                        .child(exp_txt),
-                );
-            } else {
-                foot = foot.child(div().flex_1());
-            }
+            let mut foot =
+                div().flex().items_center().gap(px(8.0)).mt(px(4.0)).child(card_expiry_label(expires, true, t));
 
             // Guard Note pen button strictly on `Array.isArray(ev.options)` (P3-E01, web/chat.js:1054).
             if is_perm {
@@ -3484,24 +3319,15 @@ fn render_worker_card(
             if !shown_body.is_empty() {
                 card = card.child(render_markdown(&shown_body, false, &format!("wask-s-{}", ev.id), t, &app.media, cx));
                 if is_long {
-                    card = card.child(
-                        div()
-                            .id(ElementId::Name(SharedString::from(format!("wc-ask-s-more-{}", ev.id))))
-                            .self_start()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.primary)
-                            .cursor_pointer()
-                            .tab_index(0)
-                            .focus_visible(|s| focus_ring_style(s, t))
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                if !app.state.expanded_cards.remove(&eid) {
-                                    app.state.expanded_cards.insert(eid);
-                                }
-                                cx.notify();
-                            }))
-                            .child(if expanded { "Show less" } else { "Show more" }),
-                    );
+                    card = card.child(expand_more_btn(
+                        format!("wc-ask-s-more-{}", ev.id),
+                        eid,
+                        expanded,
+                        t.primary,
+                        true,
+                        t,
+                        cx,
+                    ));
                 }
             }
             return card.into_any_element();
@@ -3587,24 +3413,15 @@ fn render_worker_card(
         if !shown_body.is_empty() {
             card = card.child(render_markdown(&shown_body, false, &format!("wask-{}", ev.id), t, &app.media, cx));
             if is_long {
-                card = card.child(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!("wc-ask-more-{}", ev.id))))
-                        .self_start()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.on_warn_container)
-                        .cursor_pointer()
-                        .tab_index(0)
-                        .focus_visible(|s| focus_ring_style(s, t))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            if !app.state.expanded_cards.remove(&eid) {
-                                app.state.expanded_cards.insert(eid);
-                            }
-                            cx.notify();
-                        }))
-                        .child(if expanded { "Show less" } else { "Show more" }),
-                );
+                card = card.child(expand_more_btn(
+                    format!("wc-ask-more-{}", ev.id),
+                    eid,
+                    expanded,
+                    t.on_warn_container,
+                    true,
+                    t,
+                    cx,
+                ));
             }
         }
         let mut ans_btn = div()
@@ -3819,22 +3636,15 @@ fn render_worker_card(
             .gap(px(6.0))
             .child(render_markdown(&shown_body, false, &format!("wrep-{}", ev.id), t, &app.media, cx));
         if is_long {
-            body_box = body_box.child(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!("wc-rep-more-{}", ev.id))))
-                    .self_start()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.primary)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if !app.state.expanded_cards.remove(&eid) {
-                            app.state.expanded_cards.insert(eid);
-                        }
-                        cx.notify();
-                    }))
-                    .child(if expanded { "Show less" } else { "Show more" }),
-            );
+            body_box = body_box.child(expand_more_btn(
+                format!("wc-rep-more-{}", ev.id),
+                eid,
+                expanded,
+                t.primary,
+                false,
+                t,
+                cx,
+            ));
         }
         wrap = wrap.child(body_box);
     }
@@ -3847,6 +3657,116 @@ fn render_worker_card(
     }
 
     wrap.into_any_element()
+}
+
+pub(crate) fn event_pic_items(ev: &EventRecord) -> (Vec<(String, Option<String>)>, Vec<&Value>) {
+    let mut pic_items: Vec<(String, Option<String>)> = ev
+        .extra
+        .get("images")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|f| (format!("api/files/{f}"), Some(format!("api/files/{f}?w=thumb"))))
+        .collect();
+    let mut doc_attachments = Vec::new();
+    if let Some(atts) = ev.extra.get("attachments").and_then(Value::as_array) {
+        for a in atts {
+            if a["kind"].as_str() == Some("image")
+                && let Some(p) = a["path"].as_str()
+                && !p.is_empty()
+            {
+                pic_items.push((local_image_api_path(p), None));
+            } else {
+                doc_attachments.push(a);
+            }
+        }
+    }
+    (pic_items, doc_attachments)
+}
+
+pub(crate) fn render_thumb_grid(
+    app: &SeimeiApp,
+    pic_items: Vec<(String, Option<String>)>,
+    id_prefix: &str,
+    fixed_size: Option<f32>,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    let (cell_w, cell_h) = match fixed_size {
+        Some(sz) => (sz, sz),
+        None => match pic_items.len() {
+            1 => (260.0, 220.0),
+            2 => (148.0, 148.0),
+            _ => (108.0, 108.0),
+        },
+    };
+    let mut grid = div().flex().flex_wrap().gap(px(6.0));
+    for (ii, (full_path, thumb_path)) in pic_items.into_iter().enumerate() {
+        let cached = thumb_path.as_deref().and_then(|p| app.media.get(p)).or_else(|| app.media.get(&full_path));
+        let mut thumb = div()
+            .id(ElementId::Name(SharedString::from(format!("{id_prefix}-{ii}"))))
+            .w(px(cell_w))
+            .h(px(cell_h))
+            .rounded(px(M3Shape::MD))
+            .bg(t.surface_lowest)
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_click(cx.listener(move |app, _, _, cx| {
+                cx.stop_propagation();
+                app.open_lightbox(full_path.clone(), thumb_path.clone(), cx);
+            }));
+        thumb = if let Some(p) = cached {
+            thumb.child(gpui::img(p).size_full().rounded(px(M3Shape::MD)).object_fit(gpui::ObjectFit::Cover))
+        } else {
+            thumb.flex().items_center().justify_center().child(icon(Icon::Files, 20.0, t.text_3))
+        };
+        grid = grid.child(thumb);
+    }
+    grid
+}
+
+fn card_expiry_label(expires: f64, tabular: bool, t: &SeimeiTheme) -> Div {
+    if expires <= 0.0 {
+        return div().flex_1();
+    }
+    let (exp_txt, exp_tone) = format_expiry(expires, now_secs());
+    let exp_col = match exp_tone {
+        "urgent" => t.error,
+        "soon" => t.warn,
+        _ => t.text_3,
+    };
+    let mut el = div().flex_1().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(exp_col);
+    if tabular {
+        el = el.font(tabular_font());
+    }
+    el.child(exp_txt)
+}
+
+fn expand_more_btn(
+    id: String,
+    eid: u64,
+    expanded: bool,
+    color: gpui::Hsla,
+    focusable: bool,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(ElementId::Name(SharedString::from(id)))
+        .self_start()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .cursor_pointer()
+        .when(focusable, |el| el.tab_index(0).focus_visible(|s| focus_ring_style(s, t)))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            if !app.state.expanded_cards.remove(&eid) {
+                app.state.expanded_cards.insert(eid);
+            }
+            cx.notify();
+        }))
+        .child(if expanded { "Show less" } else { "Show more" })
 }
 
 // ---------------------------------------------------------------------------

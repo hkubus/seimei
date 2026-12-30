@@ -24,7 +24,7 @@ use crate::components::widgets::{
 };
 use crate::motion::{effects_fast, fade_in_fast_animation, is_reduced_motion, spatial_fast};
 use crate::shapes::shaped_badge;
-use crate::state::{ActiveSheet, ConfirmAction, ConfirmDialog};
+use crate::state::{ActiveSheet, ConfirmAction};
 use crate::theme::{AlphaExt, M3Shape, mono_font, state_layer_hover, tabular_font};
 use crate::views::{
     error_banner, group_by_day, icon_tile, loading_block, page_scroll, section_header, section_header_spaced,
@@ -1105,14 +1105,14 @@ pub fn render_settings(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Int
         .when(auth, |el| {
             el.child(setting_row("set-logout", Icon::Logout, "Log out", false, true, 0, 1).on_click(cx.listener(
                 |app, _, _, cx| {
-                    app.state.confirm = Some(ConfirmDialog {
-                        headline: "Log out?".into(),
-                        body: "You will need your password or pairing to sign back in.".into(),
-                        confirm_label: "Log out".into(),
-                        danger: true,
-                        action: ConfirmAction::Logout,
-                    });
-                    cx.notify();
+                    app.confirm(
+                        "Log out?",
+                        "You will need your password or pairing to sign back in.",
+                        "Log out",
+                        true,
+                        ConfirmAction::Logout,
+                        cx,
+                    );
                 },
             )))
         });
@@ -1306,14 +1306,14 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                     .child(
                         text_btn(ElementId::Name(SharedString::from(format!("rev-{}", d.id))), "Unpair", true, t)
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                app.state.confirm = Some(ConfirmDialog {
-                                    headline: format!("Unpair {dname}?"),
-                                    body: "This device will lose access immediately.".into(),
-                                    confirm_label: "Unpair".into(),
-                                    danger: true,
-                                    action: ConfirmAction::RevokeDevice(did.clone()),
-                                });
-                                cx.notify();
+                                app.confirm(
+                                    format!("Unpair {dname}?"),
+                                    "This device will lose access immediately.",
+                                    "Unpair",
+                                    true,
+                                    ConfirmAction::RevokeDevice(did.clone()),
+                                    cx,
+                                );
                             })),
                     ),
                 );
@@ -1529,16 +1529,16 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                     .child(
                         text_btn(ElementId::Name(SharedString::from(format!("del-sec-{}", s.name))), "Delete", true, t)
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                app.state.confirm = Some(ConfirmDialog {
-                                    headline: format!("Delete {sname}?"),
-                                    body: format!(
+                                app.confirm(
+                                    format!("Delete {sname}?"),
+                                    format!(
                                         "Deletes the secret file. Running plugins keep cached values until {brand_c} restarts. Revoke it with the provider if compromised."
                                     ),
-                                    confirm_label: "Delete".into(),
-                                    danger: true,
-                                    action: ConfirmAction::DeleteSecret(sname.clone()),
-                                });
-                                cx.notify();
+                                    "Delete",
+                                    true,
+                                    ConfirmAction::DeleteSecret(sname.clone()),
+                                    cx,
+                                );
                             })),
                     ),
                 );
@@ -1671,14 +1671,14 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                     .cursor_pointer()
                     .hover(move |s| s.bg(rm_hover))
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.state.confirm = Some(ConfirmDialog {
-                            headline: "Remove watch?".into(),
-                            body: format!("Stops this watch rule on the server. {brand_notify_dlg}"),
-                            confirm_label: "Remove".into(),
-                            danger: true,
-                            action: ConfirmAction::RemoveWatch(wid.clone()),
-                        });
-                        cx.notify();
+                        app.confirm(
+                            "Remove watch?",
+                            format!("Stops this watch rule on the server. {brand_notify_dlg}"),
+                            "Remove",
+                            true,
+                            ConfirmAction::RemoveWatch(wid.clone()),
+                            cx,
+                        );
                     }))
                     .child(
                         div()

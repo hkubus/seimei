@@ -250,15 +250,7 @@ pub(crate) fn render_swarm_card(
     if !roll.is_empty() {
         meta_items.push(roll);
     }
-    if s.max_hops > 0 {
-        meta_items.push(format!("hops {}/{}", s.hop_count, s.max_hops));
-    }
-    if s.cost_usd > 0.0 {
-        meta_items.push(fmt_usd_short(s.cost_usd));
-    }
-    if s.tokens > 0 {
-        meta_items.push(fmt_tokens_short(s.tokens));
-    }
+    meta_items.extend(swarm_meta_parts(s));
 
     let id_open = s.id.clone();
     let hover = state_layer_hover(t.text, t.container);
@@ -324,12 +316,26 @@ pub(crate) fn render_swarm_card(
     card
 }
 
-/// Renders a `[swarm: title]` pill for approval and worker cards in Chat.
-pub(crate) fn render_swarm_pill(
+fn swarm_meta_parts(s: &SwarmInfo) -> Vec<String> {
+    let mut parts = Vec::new();
+    if s.max_hops > 0 {
+        parts.push(format!("hops {}/{}", s.hop_count, s.max_hops));
+    }
+    if s.cost_usd > 0.0 {
+        parts.push(fmt_usd_short(s.cost_usd));
+    }
+    if s.tokens > 0 {
+        parts.push(fmt_tokens_short(s.tokens));
+    }
+    parts
+}
+
+fn swarm_chip(
     app: &SeimeiApp,
     swarm_id: &str,
     title_hint: Option<&str>,
-    id_key: String,
+    elem_id: String,
+    compact: bool,
     cx: &mut Context<SeimeiApp>,
 ) -> Option<gpui::Stateful<Div>> {
     if swarm_id.is_empty() {
@@ -339,29 +345,42 @@ pub(crate) fn render_swarm_pill(
     let t = &app.theme;
     let sid = swarm_id.to_string();
     let hover = state_layer_hover(t.on_primary_container, t.primary_container);
+    let label = if compact { title } else { format!("swarm: {title}") };
     Some(
         div()
-            .id(ElementId::Name(SharedString::from(format!("swpill-{id_key}"))))
+            .id(ElementId::Name(SharedString::from(elem_id)))
             .flex_none()
-            .min_h(px(24.0))
-            .px(px(10.0))
+            .min_h(px(if compact { 22.0 } else { 24.0 }))
+            .px(px(if compact { 8.0 } else { 10.0 }))
             .py(px(1.0))
             .rounded_full()
             .bg(t.primary_container)
             .text_color(t.on_primary_container)
-            .text_size(px(12.0))
+            .text_size(px(if compact { 11.5 } else { 12.0 }))
             .line_height(px(16.0))
             .font_weight(FontWeight::MEDIUM)
             .flex()
             .items_center()
+            .when(compact, |el| el.gap(px(4.0)).child(icon(Icon::Swarm, 12.0, t.on_primary_container)))
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .on_click(cx.listener(move |app, _, _, cx| {
                 cx.stop_propagation();
                 app.open_swarm_detail(sid.clone(), cx);
             }))
-            .child(format!("swarm: {title}")),
+            .child(label),
     )
+}
+
+/// Renders a `[swarm: title]` pill for approval and worker cards in Chat.
+pub(crate) fn render_swarm_pill(
+    app: &SeimeiApp,
+    swarm_id: &str,
+    title_hint: Option<&str>,
+    id_key: String,
+    cx: &mut Context<SeimeiApp>,
+) -> Option<gpui::Stateful<Div>> {
+    swarm_chip(app, swarm_id, title_hint, format!("swpill-{id_key}"), false, cx)
 }
 
 /// Renders a compact swarm chip on a Tasks board row.
@@ -372,38 +391,7 @@ pub(crate) fn render_swarm_task_chip(
     id_key: String,
     cx: &mut Context<SeimeiApp>,
 ) -> Option<gpui::Stateful<Div>> {
-    if swarm_id.is_empty() {
-        return None;
-    }
-    let title = resolve_swarm_title(app, swarm_id, title_hint)?;
-    let t = &app.theme;
-    let sid = swarm_id.to_string();
-    let hover = state_layer_hover(t.on_primary_container, t.primary_container);
-    Some(
-        div()
-            .id(ElementId::Name(SharedString::from(format!("swchip-{id_key}"))))
-            .flex_none()
-            .min_h(px(22.0))
-            .px(px(8.0))
-            .py(px(1.0))
-            .rounded_full()
-            .bg(t.primary_container)
-            .text_color(t.on_primary_container)
-            .text_size(px(11.5))
-            .line_height(px(16.0))
-            .font_weight(FontWeight::MEDIUM)
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .on_click(cx.listener(move |app, _, _, cx| {
-                cx.stop_propagation();
-                app.open_swarm_detail(sid.clone(), cx);
-            }))
-            .child(icon(Icon::Swarm, 12.0, t.on_primary_container))
-            .child(title),
-    )
+    swarm_chip(app, swarm_id, title_hint, format!("swchip-{id_key}"), true, cx)
 }
 
 /// Renders a compact Trajectory row for a swarm tool call or `type == "swarm"` event.
@@ -455,16 +443,7 @@ pub(crate) fn render_swarm_page(
     let margin_x = if wide_margins { 24.0 } else { 0.0 };
     let title = if swarm.title.is_empty() { "Swarm" } else { swarm.title.as_str() };
 
-    let mut meta_parts = Vec::new();
-    if swarm.max_hops > 0 {
-        meta_parts.push(format!("hops {}/{}", swarm.hop_count, swarm.max_hops));
-    }
-    if swarm.cost_usd > 0.0 {
-        meta_parts.push(fmt_usd_short(swarm.cost_usd));
-    }
-    if swarm.tokens > 0 {
-        meta_parts.push(fmt_tokens_short(swarm.tokens));
-    }
+    let meta_parts = swarm_meta_parts(swarm);
 
     let sub_row = div()
         .w_full()

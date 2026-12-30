@@ -15,7 +15,7 @@ use crate::components::widgets::{
     text_btn, tonal_pill,
 };
 use crate::motion::{effects_fast, is_reduced_motion, spatial_fast};
-use crate::state::{ActiveSheet, ConfirmAction, ConfirmDialog, DetailKind, RowMenuKind};
+use crate::state::{ActiveSheet, ConfirmAction, DetailKind, RowMenuKind};
 use crate::theme::{AlphaExt, M3Shape, M3Type, SeimeiTheme, mix_hsla, state_layer_hover, state_layer_press};
 use crate::views::{disabled_pill, field_label, kv_row};
 
@@ -701,14 +701,14 @@ pub fn render_detail_info_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) ->
                         t,
                     )
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.state.confirm = Some(ConfirmDialog {
-                            headline: "Stop agent?".into(),
-                            body: "Interrupts the running shikigami immediately.".into(),
-                            confirm_label: "Stop".into(),
-                            danger: true,
-                            action: ConfirmAction::StopWorker(wid_stop.clone()),
-                        });
-                        cx.notify();
+                        app.confirm(
+                            "Stop agent?",
+                            "Interrupts the running shikigami immediately.",
+                            "Stop",
+                            true,
+                            ConfirmAction::StopWorker(wid_stop.clone()),
+                            cx,
+                        );
                     })),
                 );
             }
@@ -1168,14 +1168,14 @@ pub fn render_thread_settings_sheet(app: &SeimeiApp, thread_id: &str, cx: &mut C
             .child(
                 action_stack_btn("th-set-del", Icon::Close, "Delete thread".into(), ActionBtnTone::Danger, false, t)
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.state.confirm = Some(ConfirmDialog {
-                            headline: format!("Delete {del_name}?"),
-                            body: "Removes this project thread and its log permanently. Running shikigami, swarms, and watches move back to Main.".into(),
-                            confirm_label: "Delete".into(),
-                            danger: true,
-                            action: ConfirmAction::DeleteThread(tid_del.clone()),
-                        });
-                        cx.notify();
+                        app.confirm(
+                            format!("Delete {del_name}?"),
+                            "Removes this project thread and its log permanently. Running shikigami, swarms, and watches move back to Main.",
+                            "Delete",
+                            true,
+                            ConfirmAction::DeleteThread(tid_del.clone()),
+                            cx,
+                        );
                     })),
             );
         box_el = box_el.child(acts);

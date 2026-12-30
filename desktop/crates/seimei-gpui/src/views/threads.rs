@@ -8,7 +8,7 @@ use crate::app::SeimeiApp;
 use crate::assets::{Icon, icon, project_icon};
 use crate::components::widgets::{focus_ring_style, tooltip_view};
 use crate::motion::{effects_fast, is_reduced_motion};
-use crate::state::{ConfirmAction, ConfirmDialog, RowContextMenu, RowMenuKind};
+use crate::state::{ConfirmAction, RowContextMenu, RowMenuKind};
 use crate::theme::{M3Shape, M3Type, SeimeiTheme, state_layer_hover, state_layer_press};
 
 /// Renders the shared 16-icon project picker grid (2 rows of 8); clicking the active icon clears back to default folder.
@@ -98,6 +98,67 @@ pub(crate) fn highlight_query_text(text: &str, query: &str, t: &SeimeiTheme) -> 
     StyledText::new(text.to_string()).with_highlights(ranges)
 }
 
+pub(crate) fn ctx_menu_surface(left: f32, top: f32, width: f32, t: &SeimeiTheme) -> Div {
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(width))
+        .p(px(6.0))
+        .rounded(px(M3Shape::MD))
+        .bg(t.container_high)
+        .border_1()
+        .border_color(t.outline_variant)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+pub(crate) fn ctx_menu_item(
+    id: &'static str,
+    ic: Icon,
+    icon_size: f32,
+    label: &str,
+    danger: bool,
+    t: &SeimeiTheme,
+) -> gpui::Stateful<Div> {
+    let fg = if danger { t.error } else { t.text };
+    let ic_col = if danger { t.error } else { t.text_2 };
+    let hover = state_layer_hover(fg, t.container_high);
+    div()
+        .id(id)
+        .w_full()
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(M3Shape::SM))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(icon(ic, icon_size, ic_col))
+        .child(M3Type::BODY_MD.apply(div().text_color(fg)).child(label.to_string()))
+}
+
+pub(crate) fn ctx_menu_scrim(
+    id: &'static str,
+    menu_el: Div,
+    on_dismiss: impl Fn(&mut SeimeiApp, &mut Context<SeimeiApp>) + Clone + 'static,
+    cx: &mut Context<SeimeiApp>,
+) -> gpui::Stateful<Div> {
+    let d1 = on_dismiss.clone();
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, cx.listener(move |app, _, _, cx| d1(app, cx)))
+        .on_mouse_down(MouseButton::Right, cx.listener(move |app, _, _, cx| on_dismiss(app, cx)))
+        .child(menu_el)
+}
+
 /// Renders the floating right-click row context menu shared by Agents and Drawer project threads.
 pub(crate) fn render_row_context_menu(
     app: &SeimeiApp,
@@ -126,21 +187,7 @@ pub(crate) fn render_row_context_menu(
         viewport.height.into(),
     );
 
-    let mut box_el = div()
-        .absolute()
-        .left(px(left))
-        .top(px(top))
-        .w(px(menu_w))
-        .p(px(6.0))
-        .rounded(px(M3Shape::MD))
-        .bg(t.container_high)
-        .border_1()
-        .border_color(t.outline_variant)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    let mut box_el = ctx_menu_surface(left, top, menu_w, t);
 
     match &menu.kind {
         RowMenuKind::Thread(tid) => {
@@ -152,98 +199,44 @@ pub(crate) fn render_row_context_menu(
             let title_del = menu.title.clone();
             let archived = menu.archived;
             let pinned = menu.pinned;
-            let danger_hover = state_layer_hover(t.error, t.container_high);
 
             box_el = box_el
+                .child(ctx_menu_item("row-ctx-pin", Icon::Pin, 18.0, if pinned { "Unpin" } else { "Pin" }, false, t)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.toggle_thread_pinned(tid_pin.clone(), !pinned, cx);
+                    })))
+                .child(ctx_menu_item("row-ctx-settings", Icon::Settings, 18.0, "Thread settings", false, t).on_click(
+                    cx.listener(move |app, _, _, cx| {
+                        app.open_thread_settings_sheet(tid_set.clone(), cx);
+                    }),
+                ))
                 .child(
-                    div()
-                        .id("row-ctx-pin")
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(M3Shape::SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.toggle_thread_pinned(tid_pin.clone(), !pinned, cx);
-                        }))
-                        .child(icon(Icon::Pin, 18.0, t.text_2))
-                        .child(M3Type::BODY_MD.apply(div().text_color(t.text)).child(if pinned {
-                            "Unpin"
-                        } else {
-                            "Pin"
-                        })),
+                    ctx_menu_item(
+                        "row-ctx-arch",
+                        Icon::Archive,
+                        18.0,
+                        if archived { "Unarchive" } else { "Archive" },
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.archive_target(kind_arch.clone(), title_arch.clone(), !archived, true, cx);
+                    })),
                 )
-                .child(
-                    div()
-                        .id("row-ctx-settings")
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(M3Shape::SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.open_thread_settings_sheet(tid_set.clone(), cx);
-                        }))
-                        .child(icon(Icon::Settings, 18.0, t.text_2))
-                        .child(M3Type::BODY_MD.apply(div().text_color(t.text)).child("Thread settings")),
-                )
-                .child(
-                    div()
-                        .id("row-ctx-arch")
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(M3Shape::SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.archive_target(kind_arch.clone(), title_arch.clone(), !archived, true, cx);
-                        }))
-                        .child(icon(Icon::Archive, 18.0, t.text_2))
-                        .child(M3Type::BODY_MD.apply(div().text_color(t.text)).child(if archived {
-                            "Unarchive"
-                        } else {
-                            "Archive"
-                        })),
-                )
-                .child(
-                    div()
-                        .id("row-ctx-del")
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(M3Shape::SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(danger_hover))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.state.agent_row_menu = None;
-                            let name = if title_del.is_empty() { "this thread".into() } else { title_del.clone() };
-                            app.state.confirm = Some(ConfirmDialog {
-                                headline: format!("Delete {name}?"),
-                                body: "Removes this project thread and its log permanently. Running shikigami, swarms, and watches move back to Main.".into(),
-                                confirm_label: "Delete".into(),
-                                danger: true,
-                                action: ConfirmAction::DeleteThread(tid_del.clone()),
-                            });
-                            cx.notify();
-                        }))
-                        .child(icon(Icon::Close, 18.0, t.error))
-                        .child(M3Type::BODY_MD.apply(div().text_color(t.error)).child("Delete thread")),
-                );
+                .child(ctx_menu_item("row-ctx-del", Icon::Close, 18.0, "Delete thread", true, t).on_click(
+                    cx.listener(move |app, _, _, cx| {
+                        app.state.agent_row_menu = None;
+                        let name = if title_del.is_empty() { "this thread".into() } else { title_del.clone() };
+                        app.confirm(
+                            format!("Delete {name}?"),
+                            "Removes this project thread and its log permanently. Running shikigami, swarms, and watches move back to Main.",
+                            "Delete",
+                            true,
+                            ConfirmAction::DeleteThread(tid_del.clone()),
+                            cx,
+                        );
+                    }),
+                ));
         }
         RowMenuKind::Worker(_) | RowMenuKind::Session(_) => {
             let kind_arch = menu.kind.clone();
@@ -290,50 +283,26 @@ pub(crate) fn render_row_context_menu(
                                 }),
                         ),
                 )
-                .child(
-                    div()
-                        .id("row-ctx-open")
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(M3Shape::SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.state.agent_row_menu = None;
-                            match &kind_open {
-                                RowMenuKind::Worker(id) => app.open_worker_detail(id.clone(), cx),
-                                RowMenuKind::Session(pid) => app.open_session_detail(*pid, cx),
-                                RowMenuKind::Thread(id) => app.select_thread(Some(id.clone()), false, None, cx),
-                            }
-                        }))
-                        .child(icon(Icon::ChevronRight, 18.0, t.text_2))
-                        .child(M3Type::BODY_MD.apply(div().text_color(t.text)).child("Open")),
-                );
+                .child(ctx_menu_item("row-ctx-open", Icon::ChevronRight, 18.0, "Open", false, t).on_click(
+                    cx.listener(move |app, _, _, cx| {
+                        app.state.agent_row_menu = None;
+                        match &kind_open {
+                            RowMenuKind::Worker(id) => app.open_worker_detail(id.clone(), cx),
+                            RowMenuKind::Session(pid) => app.open_session_detail(*pid, cx),
+                            RowMenuKind::Thread(id) => app.select_thread(Some(id.clone()), false, None, cx),
+                        }
+                    }),
+                ));
         }
     }
 
-    div()
-        .id("row-ctx-scrim")
-        .absolute()
-        .inset_0()
-        .occlude()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|app, _, _, cx| {
-                app.state.agent_row_menu = None;
-                cx.notify();
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|app, _, _, cx| {
-                app.state.agent_row_menu = None;
-                cx.notify();
-            }),
-        )
-        .child(box_el)
+    ctx_menu_scrim(
+        "row-ctx-scrim",
+        box_el,
+        |app, cx| {
+            app.state.agent_row_menu = None;
+            cx.notify();
+        },
+        cx,
+    )
 }

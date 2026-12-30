@@ -322,6 +322,36 @@ pub fn apply_stateful_group_radii(
     apply_group_radii(el, index, count, outer, inner)
 }
 
+fn apply_interactive_state(
+    mut el: Stateful<Div>,
+    fg: Hsla,
+    bg: Hsla,
+    disabled: bool,
+    morph_radius: bool,
+    focus_theme: Option<&SeimeiTheme>,
+) -> Stateful<Div> {
+    if disabled {
+        return el.opacity(0.38);
+    }
+    let reduced = is_reduced_motion();
+    let (hover, press) = (state_layer_hover(fg, bg), state_layer_press(fg, bg));
+    el = el.cursor_pointer().tab_index(0).hover(move |s| s.bg(hover)).active(move |s| {
+        let s = s.bg(press);
+        if morph_radius && !reduced { s.rounded(px(M3Shape::MD)) } else { s }
+    });
+    if let Some(t) = focus_theme {
+        el = el.focus_visible(|s| focus_ring_style(s, t));
+    }
+    if !reduced {
+        el = if morph_radius {
+            el.transitions(|t| t.rounded(spatial_fast()).bg(effects_fast()))
+        } else {
+            el.transitions(|t| t.bg(effects_fast()))
+        };
+    }
+    el
+}
+
 fn pill_btn(
     id: impl Into<ElementId>,
     label: impl Into<String>,
@@ -331,7 +361,6 @@ fn pill_btn(
     disabled: bool,
     theme: &SeimeiTheme,
 ) -> Stateful<Div> {
-    let reduced = is_reduced_motion();
     let mut el = M3Type::LABEL_LG.apply(
         div()
             .id(id)
@@ -348,25 +377,7 @@ fn pill_btn(
     if semibold {
         el = el.font_weight(FontWeight::SEMIBOLD);
     }
-    if disabled {
-        el = el.opacity(0.38);
-    } else {
-        let hover = state_layer_hover(fg, bg);
-        let press = state_layer_press(fg, bg);
-        el = el
-            .cursor_pointer()
-            .tab_index(0)
-            .focus_visible(|s| focus_ring_style(s, theme))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| {
-                let s = s.bg(press);
-                if reduced { s } else { s.rounded(px(M3Shape::MD)) }
-            });
-        if !reduced {
-            el = el.transitions(|t| t.rounded(spatial_fast()).bg(effects_fast()));
-        }
-    }
-    el.child(label.into())
+    apply_interactive_state(el, fg, bg, disabled, true, Some(theme)).child(label.into())
 }
 
 /// M3E filled primary pill button (`.btn.filled`, 48px height, morphs corner radius on active).
@@ -422,36 +433,19 @@ pub fn text_btn_disabled(
     } else {
         crate::theme::ensure_contrast(theme.primary, theme.container, theme.text, 4.5)
     };
-    let base_bg = fg.with_alpha(0.0);
-    let reduced = is_reduced_motion();
-    let mut el = M3Type::LABEL_LG.apply(
+    let el = M3Type::LABEL_LG.apply(
         div()
             .id(id)
             .h(px(48.0))
             .px(px(16.0))
             .rounded(px(24.0))
-            .bg(base_bg)
+            .bg(fg.with_alpha(0.0))
             .text_color(fg)
             .flex()
             .items_center()
             .justify_center(),
     );
-    if disabled {
-        el = el.opacity(0.38);
-    } else {
-        let hover = state_layer_hover(fg, gpui::transparent_black());
-        let press = state_layer_press(fg, gpui::transparent_black());
-        el = el
-            .cursor_pointer()
-            .tab_index(0)
-            .focus_visible(|s| focus_ring_style(s, theme))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(press));
-        if !reduced {
-            el = el.transitions(|t| t.bg(effects_fast()));
-        }
-    }
-    el.child(label.into())
+    apply_interactive_state(el, fg, gpui::transparent_black(), disabled, false, Some(theme)).child(label.into())
 }
 
 /// Circular 48x48 header / toolbar icon button (`.icon-btn`) with M3E hover/press state layers.
@@ -467,21 +461,17 @@ pub fn icon_btn_disabled(
     color: Hsla,
     disabled: bool,
 ) -> Stateful<Div> {
-    let base_bg = color.with_alpha(0.0);
-    let reduced = is_reduced_motion();
-    let mut el =
-        div().id(id).size(px(48.0)).flex_none().rounded_full().bg(base_bg).flex().items_center().justify_center();
-    if disabled {
-        el = el.opacity(0.38);
-    } else {
-        let hover = state_layer_hover(color, gpui::transparent_black());
-        let press = state_layer_press(color, gpui::transparent_black());
-        el = el.cursor_pointer().tab_index(0).hover(move |s| s.bg(hover)).active(move |s| s.bg(press));
-        if !reduced {
-            el = el.transitions(|t| t.bg(effects_fast()));
-        }
-    }
-    el.child(icon(kind, icon_size, color))
+    let el = div()
+        .id(id)
+        .size(px(48.0))
+        .flex_none()
+        .rounded_full()
+        .bg(color.with_alpha(0.0))
+        .flex()
+        .items_center()
+        .justify_center();
+    apply_interactive_state(el, color, gpui::transparent_black(), disabled, false, None)
+        .child(icon(kind, icon_size, color))
 }
 
 /// Circular 48x48 header / toolbar icon button with `:focus-visible` ring and M3 hover tooltip (`P3-C05`).

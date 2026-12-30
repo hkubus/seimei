@@ -335,11 +335,9 @@ pub struct RowContextMenu {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetailContextMenu {
-    pub event_id: u64,
     pub text: String,
     pub x: f32,
     pub y: f32,
-    pub can_reply: bool,
 }
 
 pub struct UiState {
