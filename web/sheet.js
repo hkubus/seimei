@@ -1,5 +1,5 @@
 // One bottom sheet, filled with a details view, a picker, or a menu.
-import { $, el, reduced, focusTrap } from './util.js';
+import { $, el, svg, reduced, focusTrap } from './util.js';
 
 export const sheet = { wrap: $('sheet-wrap'), body: $('sheet-body'), view: null, beforeClose: null };
 const panel = $('sheet');
@@ -133,6 +133,14 @@ panel.addEventListener('touchend', (e) => {
   if (dragging && dy > 72) closeSheet();
   dragging = false;
 }, { passive: true });
+
+export function menuOpt(icon, label, run) {
+  const b = el('button', 'mopt sl');
+  b.type = 'button';
+  b.append(svg(icon, 22), el('span', null, label));
+  b.addEventListener('click', () => { closeSheet(); run(); });
+  return b;
+}
 
 export function sheetSeg(values, pick, set, labelOf) {
   const box = el('div', 'seg');

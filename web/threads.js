@@ -1,6 +1,6 @@
 // Project threads: setup modal, thread settings/details sheet, and quick menu.
 import { S, hooks, el, svg, at, home, humanEffort, humanModel, harnessModels, harnessEfforts, getJSON, snack, ask, keep, ICON, THREAD_ICONS, threadIcon } from './util.js';
-import { sheet, showSheet, closeSheet, sheetSeg, sheetForm } from './sheet.js';
+import { sheet, showSheet, closeSheet, sheetSeg, sheetForm, menuOpt } from './sheet.js';
 import { postJSON, patchJSON, deleteJSON, ARCH, LOCK, MODE_LABEL, MODE_NOTE, workerMetrics } from './agents.js';
 
 // Two speech bubbles: a project thread.
@@ -422,33 +422,25 @@ export function threadSettingsSheet(t) {
   });
   actions.append(pinBtn);
 
-  const freshBtn = el('button', 'dbtn tonal sl');
-  freshBtn.type = 'button';
-  freshBtn.disabled = !!r.busy;
-  freshBtn.append(svg(FRESH, 18), el('span', null, 'Start fresh session (/new)'));
-  freshBtn.addEventListener('click', async () => {
-    freshBtn.disabled = true;
-    const res = await postJSON(`api/threads/${encodeURIComponent(r.id)}/new`, {});
-    freshBtn.disabled = false;
-    if (!res.ok) return snack(res.error || "Couldn't reset session");
-    closeSheet();
-    snack(res.text || 'Started a fresh session.');
-  });
-  actions.append(freshBtn);
-
-  const compactBtn = el('button', 'dbtn tonal sl');
-  compactBtn.type = 'button';
-  compactBtn.disabled = !!r.busy;
-  compactBtn.append(svg('M4 12h16M8 8l-4 4 4 4M16 8l4 4-4 4', 18), el('span', null, 'Compact context'));
-  compactBtn.addEventListener('click', async () => {
-    compactBtn.disabled = true;
-    const res = await postJSON(`api/threads/${encodeURIComponent(r.id)}/compact`, {});
-    compactBtn.disabled = false;
-    if (!res.ok) return snack(res.error || "Couldn't compact");
-    closeSheet();
-    snack(res.text || 'Compacting context now.');
-  });
-  actions.append(compactBtn);
+  const threadAction = (icon, label, action, errMsg, okMsg) => {
+    const b = el('button', 'dbtn tonal sl');
+    b.type = 'button';
+    b.disabled = !!r.busy;
+    b.append(svg(icon, 18), el('span', null, label));
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      const res = await postJSON(`api/threads/${encodeURIComponent(r.id)}/${action}`, {});
+      b.disabled = false;
+      if (!res.ok) return snack(res.error || errMsg);
+      closeSheet();
+      snack(res.text || okMsg);
+    });
+    return b;
+  };
+  actions.append(
+    threadAction(FRESH, 'Start fresh session (/new)', 'new', "Couldn't reset session", 'Started a fresh session.'),
+    threadAction('M4 12h16M8 8l-4 4 4 4M16 8l4 4-4 4', 'Compact context', 'compact', "Couldn't compact", 'Compacting context now.'),
+  );
 
   const archBtn = el('button', 'dbtn tonal sl');
   archBtn.type = 'button';
@@ -574,19 +566,12 @@ export async function confirmDeleteThread(r) {
 }
 
 export function threadRowMenu(t) {
-  const opt = (icon, label, run) => {
-    const b = el('button', 'mopt sl');
-    b.type = 'button';
-    b.append(svg(icon, 22), el('span', null, label));
-    b.addEventListener('click', () => { closeSheet(); run(); });
-    return b;
-  };
   sheet.body.replaceChildren(
     el('div', 'mwho', t.name),
-    opt(PIN, t.pinned ? 'Unpin' : 'Pin to top', () => patchThread(t.id, { pinned: !t.pinned })),
-    opt('M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4z', 'Thread settings', () => threadSettingsSheet(t)),
-    opt(ARCH, t.archived ? 'Unarchive' : 'Archive', () => toggleThreadArchived(t, !t.archived)),
-    opt('M4 7h16M10 11v6M14 11v6M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13M9 7V4h6v3', 'Delete', () => confirmDeleteThread(t)),
+    menuOpt(PIN, t.pinned ? 'Unpin' : 'Pin to top', () => patchThread(t.id, { pinned: !t.pinned })),
+    menuOpt('M4 7h9M17 7h3M4 17h3M11 17h9M15 5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4z', 'Thread settings', () => threadSettingsSheet(t)),
+    menuOpt(ARCH, t.archived ? 'Unarchive' : 'Archive', () => toggleThreadArchived(t, !t.archived)),
+    menuOpt('M4 7h16M10 11v6M14 11v6M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13M9 7V4h6v3', 'Delete', () => confirmDeleteThread(t)),
   );
   showSheet('rowmenu');
 }

@@ -1,5 +1,6 @@
 // Full-screen overlay, 2x PNG copy/download, and table wrapper helpers for charts and markdown tables.
-import { say, focusTrap } from './util.js';
+import * as util from './util.js';
+const { el, say, focusTrap } = util;
 
 const NS = 'http://www.w3.org/2000/svg';
 const ICON = {
@@ -11,36 +12,12 @@ const ICON = {
   plus: 'M12 5v14M5 12h14',
 };
 
-function makeEl(tag, cls, text) {
-  const node = document.createElement(tag);
-  if (cls) node.className = cls;
-  if (text != null) node.textContent = text;
-  return node;
-}
-
-function makeIcon(path, size = 16) {
-  const s = document.createElementNS(NS, 'svg');
-  s.setAttribute('width', String(size));
-  s.setAttribute('height', String(size));
-  s.setAttribute('viewBox', '0 0 24 24');
-  s.setAttribute('fill', 'none');
-  s.setAttribute('stroke', 'currentColor');
-  s.setAttribute('stroke-width', '2');
-  s.setAttribute('stroke-linecap', 'round');
-  s.setAttribute('stroke-linejoin', 'round');
-  s.setAttribute('aria-hidden', 'true');
-  const p = document.createElementNS(NS, 'path');
-  p.setAttribute('d', path);
-  s.append(p);
-  return s;
-}
-
 function toolBtn(iconPath, label, cls = '') {
-  const btn = makeEl('button', `card-tool-btn sl${cls ? ` ${cls}` : ''}`);
+  const btn = el('button', `card-tool-btn sl${cls ? ` ${cls}` : ''}`);
   btn.type = 'button';
   btn.title = label;
   btn.setAttribute('aria-label', label);
-  btn.append(makeIcon(iconPath, 18));
+  btn.append(util.svg(iconPath, 18));
   return btn;
 }
 
@@ -49,13 +26,13 @@ function flashBtn(btn, text, ok = true) {
   const origLabel = btn.dataset.label || btn.getAttribute('aria-label') || 'Copy as image';
   btn.dataset.label = origLabel;
   btn.dataset.state = ok ? 'ok' : 'err';
-  btn.replaceChildren(makeIcon(ok ? ICON.check : ICON.close, 16), makeEl('span', 'card-tool-lbl', text));
+  btn.replaceChildren(util.svg(ok ? ICON.check : ICON.close, 16), el('span', 'card-tool-lbl', text));
   btn.setAttribute('aria-label', text);
   btn.title = text;
   say(text);
   btn._resetTimer = setTimeout(() => {
     delete btn.dataset.state;
-    btn.replaceChildren(makeIcon(ICON.copy, 18));
+    btn.replaceChildren(util.svg(ICON.copy, 18));
     btn.setAttribute('aria-label', origLabel);
     btn.title = origLabel;
   }, 1600);
@@ -106,6 +83,35 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.arcTo(x, y + h, x, y, rr);
   ctx.arcTo(x, y, x + w, y, rr);
   ctx.closePath();
+}
+
+function canvasBase(totalW, totalH, theme, title, pad, titleH, radius = 14, frame = true) {
+  const scale = 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(totalW * scale);
+  canvas.height = Math.round(totalH * scale);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(scale, scale);
+
+  ctx.fillStyle = frame ? theme.bg : theme.container;
+  ctx.fillRect(0, 0, totalW, totalH);
+  if (frame) {
+    roundRect(ctx, 0.5, 0.5, totalW - 1, totalH - 1, radius);
+    ctx.strokeStyle = theme.containerHighest;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  let y = pad;
+  if (title) {
+    ctx.fillStyle = theme.text;
+    ctx.font = `600 14px ${theme.sans}`;
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    ctx.fillText(title, pad, y);
+    y += titleH;
+  }
+  return { canvas, ctx, y };
 }
 
 function canvasToBlob(canvas) {
@@ -207,7 +213,6 @@ async function renderSvgChartPng(source, theme) {
   const legendH = legendItems.length ? 22 : 0;
   const totalW = Math.max(svgW + pad * 2, 240);
   const totalH = pad + titleH + legendH + svgH + pad;
-  const scale = 2;
 
   const clone = svg.cloneNode(true);
   clone.setAttribute('xmlns', NS);
@@ -227,28 +232,7 @@ async function renderSvgChartPng(source, theme) {
       im.src = svgUrl;
     });
 
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(totalW * scale);
-    canvas.height = Math.round(totalH * scale);
-    const ctx = canvas.getContext('2d');
-    ctx.scale(scale, scale);
-
-    ctx.fillStyle = theme.bg;
-    ctx.fillRect(0, 0, totalW, totalH);
-    roundRect(ctx, 0.5, 0.5, totalW - 1, totalH - 1, 14);
-    ctx.strokeStyle = theme.containerHighest;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    let y = pad;
-    if (title) {
-      ctx.fillStyle = theme.text;
-      ctx.font = `600 14px ${theme.sans}`;
-      ctx.textBaseline = 'top';
-      ctx.textAlign = 'left';
-      ctx.fillText(title, pad, y);
-      y += titleH;
-    }
+    let { canvas, ctx, y } = canvasBase(totalW, totalH, theme, title, pad, titleH);
     if (legendItems.length) {
       let lx = pad;
       ctx.font = `400 12px ${theme.sans}`;
@@ -302,29 +286,8 @@ async function renderMeterPng(source, theme) {
   const rowH = 38;
   const totalW = Math.max(360, Math.min(640, Math.ceil(source.getBoundingClientRect().width || 480))) + pad * 2;
   const totalH = pad + titleH + rows.length * rowH - 8 + pad;
-  const scale = 2;
 
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.round(totalW * scale);
-  canvas.height = Math.round(totalH * scale);
-  const ctx = canvas.getContext('2d');
-  ctx.scale(scale, scale);
-
-  ctx.fillStyle = theme.bg;
-  ctx.fillRect(0, 0, totalW, totalH);
-  roundRect(ctx, 0.5, 0.5, totalW - 1, totalH - 1, 14);
-  ctx.strokeStyle = theme.containerHighest;
-  ctx.lineWidth = 1;
-  ctx.stroke();
-
-  let y = pad;
-  if (title) {
-    ctx.fillStyle = theme.text;
-    ctx.font = `600 14px ${theme.sans}`;
-    ctx.textBaseline = 'top';
-    ctx.fillText(title, pad, y);
-    y += titleH;
-  }
+  let { canvas, ctx, y } = canvasBase(totalW, totalH, theme, title, pad, titleH);
   const innerW = totalW - pad * 2;
   for (const row of rows) {
     ctx.font = `400 14px ${theme.sans}`;
@@ -435,33 +398,8 @@ async function renderTablePng(source, theme) {
   const tableH = laid.reduce((a, r) => a + r.height, 0);
   const totalW = tableW + outerPad * 2;
   const totalH = tableH + outerPad * 2 + titleH + noteH;
-  const scale = 2;
 
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.round(totalW * scale);
-  canvas.height = Math.round(totalH * scale);
-  const ctx = canvas.getContext('2d');
-  ctx.scale(scale, scale);
-
-  // Outer card surface.
-  ctx.fillStyle = title || note ? theme.bg : theme.container;
-  ctx.fillRect(0, 0, totalW, totalH);
-  if (title || note) {
-    roundRect(ctx, 0.5, 0.5, totalW - 1, totalH - 1, 16);
-    ctx.strokeStyle = theme.containerHighest;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-  }
-
-  let y = outerPad;
-  if (title) {
-    ctx.fillStyle = theme.text;
-    ctx.font = `600 14px ${theme.sans}`;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    ctx.fillText(title, outerPad, y);
-    y += titleH;
-  }
+  const { canvas, ctx, y } = canvasBase(totalW, totalH, theme, title, outerPad, titleH, 16, Boolean(title || note));
 
   // Rounded table container clipped so cell shading respects corners.
   const tx = outerPad;
@@ -598,28 +536,28 @@ function setZoom(next) {
 
 function ensureModal() {
   if (modal) return;
-  modal = makeEl('div', 'tbl-modal');
+  modal = el('div', 'tbl-modal');
   modal.hidden = true;
   modal.setAttribute('role', 'dialog');
   modal.setAttribute('aria-modal', 'true');
   modal.setAttribute('aria-labelledby', 'tbl-modal-title');
 
-  const scrim = makeEl('button', 'tbl-scrim');
+  const scrim = el('button', 'tbl-scrim');
   scrim.type = 'button';
   scrim.setAttribute('aria-label', 'Close');
   scrim.addEventListener('click', () => closeTableModal());
 
-  const panel = makeEl('section', 'tbl-panel');
-  const head = makeEl('header', 'tbl-head');
-  titleNode = makeEl('h2', 'tbl-title');
+  const panel = el('section', 'tbl-panel');
+  const head = el('header', 'tbl-head');
+  titleNode = el('h2', 'tbl-title');
   titleNode.id = 'tbl-modal-title';
 
-  const actions = makeEl('div', 'tbl-actions');
-  const zoomGrp = makeEl('div', 'tbl-zoom-grp');
+  const actions = el('div', 'tbl-actions');
+  const zoomGrp = el('div', 'tbl-zoom-grp');
   zoomGrp.setAttribute('role', 'group');
   zoomGrp.setAttribute('aria-label', 'Zoom');
   const zoomOut = toolBtn(ICON.minus, 'Zoom out', 'tbl-zoom-btn');
-  zoomLabel = makeEl('button', 'tbl-zoom-lbl sl', '100%');
+  zoomLabel = el('button', 'tbl-zoom-lbl sl', '100%');
   zoomLabel.type = 'button';
   zoomLabel.title = 'Reset zoom';
   const zoomIn = toolBtn(ICON.plus, 'Zoom in', 'tbl-zoom-btn');
@@ -639,7 +577,7 @@ function ensureModal() {
   actions.append(zoomGrp, copyModalBtn, closeBtn);
   head.append(titleNode, actions);
 
-  stage = makeEl('div', 'tbl-stage');
+  stage = el('div', 'tbl-stage');
   stage.addEventListener('click', (e) => {
     if (e.target === stage) closeTableModal();
   });
@@ -679,7 +617,7 @@ export function openTableModal(source) {
     svg.removeAttribute('tabindex');
   }
 
-  zoomBox = makeEl('div', 'tbl-zoom-box');
+  zoomBox = el('div', 'tbl-zoom-box');
   zoomBox.append(clone);
   stage.replaceChildren(zoomBox);
   applyZoom();
@@ -707,7 +645,7 @@ export function closeTableModal(fromHistory = false) {
 // ---------- public attachment helpers ----------
 
 export function createCardTools(source) {
-  const bar = makeEl('div', 'card-tools');
+  const bar = el('div', 'card-tools');
   const copyBtn = toolBtn(ICON.copy, 'Copy as image');
   const fullBtn = toolBtn(ICON.expand, 'Full screen');
   copyBtn.addEventListener('click', (e) => {
@@ -730,8 +668,8 @@ export function enhanceTables(root) {
   for (const box of nodes) {
     if (box.closest('.chart, .tbl-modal')) continue;
     box.classList.add('table-enhanced');
-    const wrap = makeEl('div', 'table-wrap');
-    const head = makeEl('div', 'table-head');
+    const wrap = el('div', 'table-wrap');
+    const head = el('div', 'table-head');
     head.append(createCardTools(wrap));
     box.parentNode?.insertBefore(wrap, box);
     wrap.append(head, box);

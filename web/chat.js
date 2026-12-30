@@ -4,7 +4,8 @@ import { drawCharts, unobserveCharts } from './chart.js';
 import { drawMaths } from './tex.js';
 import { $, S, hooks, brand, whoName, el, svg, clock, dayKey, dayLabel, fmtPct, home, humanEffort, humanModel, plural, post, view, snack, finePointer, toLogin, ICON, wearShape, say, enter, leave, reduced, flash, scrollToBottom, cancelScrollToBottom, copyText } from './util.js';
 import { openWorker } from './agents.js';
-import { sheet, showSheet, closeSheet } from './sheet.js';
+import * as sheetMod from './sheet.js';
+const { sheet, showSheet, closeSheet } = sheetMod;
 import { artifactCard } from './artifact.js';
 import { sentDictated } from './mic.js';
 import { tintLoader } from './loader.js';
@@ -612,16 +613,7 @@ function richLive(s) {
     const frag = tpl.content;
     restoreDrawn(frag);
     const added = frag.childNodes.length;
-    const hasChart = frozenHtml.includes('class="chart"');
-    const hasTex = frozenHtml.includes('class="tex"');
-    const inserted = (hasChart || hasTex) ? [...frag.children] : null;
-    node.append(frag);
-    if (inserted) {
-      for (const elNode of inserted) {
-        if (hasChart) drawCharts(elNode);
-        if (hasTex) drawMaths(elNode);
-      }
-    }
+    appendRich(node, frag, frozenHtml);
     s.frozenNodes = keepFrom + added;
     // Advance frozenAt in normalized coordinates by matching the raw prefix consumed.
     const consumed = blocks[freezeCount - 1].endChar;
@@ -635,18 +627,22 @@ function richLive(s) {
     tpl.innerHTML = liveHtml;
     const frag = tpl.content;
     restoreDrawn(frag);
-    const hasChart = liveHtml.includes('class="chart"');
-    const hasTex = liveHtml.includes('class="tex"');
-    const inserted = (hasChart || hasTex) ? [...frag.children] : null;
-    node.append(frag);
-    if (inserted) {
-      for (const elNode of inserted) {
-        if (hasChart) drawCharts(elNode);
-        if (hasTex) drawMaths(elNode);
-      }
-    }
+    appendRich(node, frag, liveHtml);
   }
   for (const leftover of drawn.values()) unobserveCharts(leftover);
+}
+
+function appendRich(node, frag, html) {
+  const hasChart = html.includes('class="chart"');
+  const hasTex = html.includes('class="tex"');
+  const inserted = (hasChart || hasTex) ? [...frag.children] : null;
+  node.append(frag);
+  if (inserted) {
+    for (const elNode of inserted) {
+      if (hasChart) drawCharts(elNode);
+      if (hasTex) drawMaths(elNode);
+    }
+  }
 }
 
 // A quiet line naming a shikigami, one tap from its page: what seimei's own sentence above didn't say.
@@ -735,17 +731,7 @@ export function unobserveClips(root) {
   for (const b of root.querySelectorAll('.rbody, .body')) clipWatch.unobserve(b);
 }
 
-function syncClip(card, body) {
-  if (!card || !body || !body.isConnected || !body.clientHeight) return;
-  if (card.classList.contains('open')) {
-    const more = card.querySelector(':scope > .more');
-    if (more) {
-      more.hidden = false;
-      more.textContent = 'Show less';
-    }
-    return;
-  }
-  const clipped = body.scrollHeight > body.clientHeight + 4;
+function clipMore(card, body, clipped) {
   card.classList.toggle('clipped', clipped);
   let more = card.querySelector(':scope > .more');
   if (clipped && !more) {
@@ -759,8 +745,21 @@ function syncClip(card, body) {
   }
   if (more) {
     more.hidden = !clipped;
-    more.textContent = 'Show more';
+    if (!card.classList.contains('open')) more.textContent = 'Show more';
   }
+}
+
+function syncClip(card, body) {
+  if (!card || !body || !body.isConnected || !body.clientHeight) return;
+  if (card.classList.contains('open')) {
+    const more = card.querySelector(':scope > .more');
+    if (more) {
+      more.hidden = false;
+      more.textContent = 'Show less';
+    }
+    return;
+  }
+  clipMore(card, body, body.scrollHeight > body.clientHeight + 4);
 }
 
 const clipWatch = new ResizeObserver((entries) => {
@@ -775,23 +774,7 @@ const clipWatch = new ResizeObserver((entries) => {
     if (!card || !body.clientHeight || card.classList.contains('open')) continue;
     updates.push([card, body, body.scrollHeight > body.clientHeight + 4]);
   }
-  for (const [card, body, clipped] of updates) {
-    card.classList.toggle('clipped', clipped);
-    let more = card.querySelector(':scope > .more');
-    if (clipped && !more) {
-      more = el('button', 'more sl', 'Show more');
-      more.type = 'button';
-      more.addEventListener('click', () => {
-        card.classList.toggle('open');
-        more.textContent = card.classList.contains('open') ? 'Show less' : 'Show more';
-      });
-      body.after(more);
-    }
-    if (more) {
-      more.hidden = !clipped;
-      if (!card.classList.contains('open')) more.textContent = 'Show more';
-    }
-  }
+  for (const [card, body, clipped] of updates) clipMore(card, body, clipped);
 });
 
 function capMap(map, limit, keep = null) {
@@ -845,15 +828,23 @@ function renderExpiry(card) {
   }
 }
 
-function trackApproval(aid, card) {
-  let set = approvals.get(aid);
+function trackApproval(ev, card) {
+  card.expires = ev.expires || 0;
+  let set = approvals.get(ev.aid);
   if (!set) {
     set = new Set();
-    approvals.set(aid, set);
+    approvals.set(ev.aid, set);
   }
   for (const n of set) if (!n.isConnected) set.delete(n);
   set.add(card);
   capMap(approvals, 256, (k) => openApprovals.has(k));
+  if (outcomes.has(ev.aid)) settleCard(card, outcomes.get(ev.aid));
+  else {
+    openApprovals.add(ev.aid);
+    renderExpiry(card);
+    syncExpiryTimer();
+  }
+  return card;
 }
 
 function firstApproval(aid) {
@@ -1056,15 +1047,7 @@ function secretCard(ev) {
       give.click();
     }
   });
-  card.expires = ev.expires || 0;
-  trackApproval(ev.aid, card);
-  if (outcomes.has(ev.aid)) settleCard(card, outcomes.get(ev.aid));
-  else {
-    openApprovals.add(ev.aid);
-    renderExpiry(card);
-    syncExpiryTimer();
-  }
-  return card;
+  return trackApproval(ev, card);
 }
 
 function approvalCard(ev) {
@@ -1197,15 +1180,7 @@ function approvalCard(ev) {
   if (!question) foot.append(ok);
   card.append(foot);
   // 0 for a shikigami's permission card, which waits.
-  card.expires = ev.expires || 0;
-  trackApproval(ev.aid, card);
-  if (outcomes.has(ev.aid)) settleCard(card, outcomes.get(ev.aid));
-  else {
-    openApprovals.add(ev.aid);
-    renderExpiry(card);
-    syncExpiryTimer();
-  }
-  return card;
+  return trackApproval(ev, card);
 }
 
 const openApprovals = new Set();
@@ -1943,6 +1918,24 @@ export class Renderer {
     }
   }
 
+  activityFor(ev) {
+    const tid = ev.turn_id ?? null;
+    let act = tid != null ? this.liveActivities.get(tid) : (this.activity?.turnId === null ? this.activity : null);
+    if (act && !act.node.parentNode) act = null;
+    if (!act) {
+      act = new Activity();
+      act.turnId = tid;
+      this.put(act.node);
+      if (tid != null) {
+        this.liveActivities.set(tid, act);
+        capMap(this.liveActivities, 64);
+      }
+      this.trackTurn(tid, { kind: 'activity', act, node: act.node, t: ev.t || 0 });
+    }
+    if (tid == null) this.activity = act;
+    return act;
+  }
+
   // Preserves an in-place overwritten interim reply chronologically so turn_done folds it into the trace.
   recordDetachedInterim(turnId, targetNode, prevId, prevText, prevT) {
     if (!this.compact || turnId == null) return;
@@ -2565,20 +2558,7 @@ export class Renderer {
     // The summoned and question cards already say it.
     if (ev.type === 'tool' && (ev.name === 'mcp__seimei__summon' || ev.name === 'AskUserQuestion' || ev.name === 'mcp__seimei__ask')) return;
     if (ev.type === 'tool') {
-      const tid = ev.turn_id ?? null;
-      let act = tid != null ? this.liveActivities.get(tid) : (this.activity?.turnId === null ? this.activity : null);
-      if (act && !act.node.parentNode) act = null;
-      if (!act) {
-        act = new Activity();
-        act.turnId = tid;
-        this.put(act.node);
-        if (tid != null) {
-          this.liveActivities.set(tid, act);
-          capMap(this.liveActivities, 64);
-        }
-        this.trackTurn(tid, { kind: 'activity', act, node: act.node, t: ev.t || 0 });
-      }
-      if (tid == null) this.activity = act;
+      const act = this.activityFor(ev);
       act.add(ev);
       this.tools.set(ev.tool_id, act);
       capMap(this.tools, 512);
@@ -2592,21 +2572,7 @@ export class Renderer {
     if (ev.type === 'update' || ev.type === 'reasoning') {
       const text = (ev.text || '').trim();
       if (!text) return;
-      const tid = ev.turn_id ?? null;
-      let act = tid != null ? this.liveActivities.get(tid) : (this.activity?.turnId === null ? this.activity : null);
-      if (act && !act.node.parentNode) act = null;
-      if (!act) {
-        act = new Activity();
-        act.turnId = tid;
-        this.put(act.node);
-        if (tid != null) {
-          this.liveActivities.set(tid, act);
-          capMap(this.liveActivities, 64);
-        }
-        this.trackTurn(tid, { kind: 'activity', act, node: act.node, t: ev.t || 0 });
-      }
-      if (tid == null) this.activity = act;
-      const span = act.addThought(text);
+      const span = this.activityFor(ev).addThought(text);
       if (ev.id != null) {
         this.byId.set(String(ev.id), { type: ev.type, span });
         capMap(this.byId, 512);
@@ -4127,17 +4093,10 @@ traj.addEventListener('click', onTap);
 export const COPY = 'M10 8h8.5A1.5 1.5 0 0 1 20 9.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 8 18.5V10a2 2 0 0 1 2-2zM16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8';
 function msgMenu(id) {
   const q = quotable.get(id) || { text: said.get(id) || '' };
-  const opt = (icon, label, run) => {
-    const b = el('button', 'mopt sl');
-    b.type = 'button';
-    b.append(svg(icon, 22), el('span', null, label));
-    b.addEventListener('click', () => { closeSheet(); run(); });
-    return b;
-  };
   const flat = q.text.replace(/\s+/g, ' ').trim();
   const opts = [
-    opt(REPLY, 'Reply', () => replyIn(id)),
-    opt(COPY, 'Copy', async () => snack(await copyText(q.text) ? 'Copied' : 'Copy failed')),
+    sheetMod.menuOpt(REPLY, 'Reply', () => replyIn(id)),
+    sheetMod.menuOpt(COPY, 'Copy', async () => snack(await copyText(q.text) ? 'Copied' : 'Copy failed')),
   ];
   sheet.body.replaceChildren(el('div', 'mwho', flat.length > 90 ? `${flat.slice(0, 90)}…` : flat), ...opts);
   showSheet('rowmenu');

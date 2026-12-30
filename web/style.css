@@ -1915,7 +1915,6 @@ body:not([data-tab="chat"]) .jump, body.spage-open .jump { display: none; }
 .flist .fchip:first-child, .flist .achip:first-child { border-top-left-radius: var(--shape-lg-inc); border-top-right-radius: var(--shape-lg-inc); }
 .flist .fchip:last-child, .flist .achip:last-child { border-bottom-left-radius: var(--shape-lg-inc); border-bottom-right-radius: var(--shape-lg-inc); }
 #watches .agroup:first-child { margin-top: 8px; }
-.offerbtn { align-self: flex-start; display: inline-flex; align-items: center; gap: 8px; }
 .seg { display: flex; gap: 2px; flex: none; }
 .sfield {
   flex: none; width: 100%; box-sizing: border-box; padding: 10px 14px; border: 1.5px solid var(--outline); border-radius: 12px; background: none; color: var(--text);
@@ -1925,14 +1924,6 @@ body:not([data-tab="chat"]) .jump, body.spage-open .jump { display: none; }
 .sfield.mono { font: 14px/20px var(--mono); }
 textarea.sfield { min-height: 120px; max-height: 40dvh; overflow-y: auto; }
 .sfoot { position: relative; }
-.squote {
-  display: flex; align-items: center; gap: 8px; margin: 0 4px 8px; padding: 8px 12px; border-radius: var(--shape-md); background: var(--container); color: var(--text-3);
-  font-size: 12px; line-height: 16px;
-}
-.squote span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.squote svg { flex: none; }
-.squote button { position: relative; overflow: visible; flex: none; width: 28px; height: 28px; margin: -6px -4px -6px 0; border: 0; border-radius: 14px; background: none; color: inherit; display: grid; place-items: center; }
-.squote button::before { content: ""; position: absolute; inset: -10px; }
 .sbar .back {
   flex: none; width: 48px; height: 48px; border-radius: 24px; border: 0; background: none; display: grid; place-items: center; color: var(--text); position: relative;
   overflow: visible;
@@ -2073,9 +2064,6 @@ body:not([data-tab="chat"]) .up-ping, body[data-lane="t"] .up-ping, body.spage-o
 .wcard.approval > .more[hidden] { display: none; }
 
 /* ---------- swarms (web/swarms.js) ---------- */
-
-/* The host of the swarm cards on the Agents page, above the worker groups. */
-.swarms-host { display: flex; flex-direction: column; gap: 8px; margin-bottom: 4px; }
 
 /* One swarm card: tile, title and goal, status badge, then the roll-up line. */
 .swarm-card {

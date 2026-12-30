@@ -725,26 +725,16 @@ async function answer(body, btn) {
   return true;
 }
 
-export async function postJSON(path, body) {
-  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
+async function requestJSON(path, opts) {
+  const r = await fetch(path, opts).catch(() => null);
   if (r?.status === 401) toLogin();
   const j = await r?.json().catch(() => null);
   return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true } : { ok: false, error: j?.error || (r ? `Request failed (HTTP ${r.status}).` : "Can't reach server.") };
 }
 
-export async function patchJSON(path, body) {
-  const r = await fetch(path, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
-  if (r?.status === 401) toLogin();
-  const j = await r?.json().catch(() => null);
-  return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true } : { ok: false, error: j?.error || (r ? `Request failed (HTTP ${r.status}).` : "Can't reach server.") };
-}
-
-export async function deleteJSON(path) {
-  const r = await fetch(path, { method: 'DELETE' }).catch(() => null);
-  if (r?.status === 401) toLogin();
-  const j = await r?.json().catch(() => null);
-  return r?.ok ? { ...(j && typeof j === 'object' ? j : {}), ok: true } : { ok: false, error: j?.error || (r ? `Request failed (HTTP ${r.status}).` : "Can't reach server.") };
-}
+export const postJSON = (path, body) => requestJSON(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+export const patchJSON = (path, body) => requestJSON(path, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+export const deleteJSON = (path) => requestJSON(path, { method: 'DELETE' });
 
 function note(text, cls = 'error') {
   if (!P) return;
@@ -871,9 +861,7 @@ function sendState() {
   P.stop.setAttribute('aria-label', P.stopping ? 'Stopping' : 'Stop');
 }
 
-async function stopPage() {
-  if (!P || P.stopping) return;
-  const p = P;
+function armStop(p) {
   p.stopping = true;
   sendState();
   clearTimeout(p.stopTimer);
@@ -884,6 +872,12 @@ async function stopPage() {
       sendState();
     }
   }, 3000);
+}
+
+async function stopPage() {
+  if (!P || P.stopping) return;
+  const p = P;
+  armStop(p);
   const path = p.kind === 'worker' ? `api/workers/${encodeURIComponent(p.id)}/stop`
     : `api/sessions/${p.id}/stop`;
   const r = await postJSON(path, {});
@@ -1656,16 +1650,7 @@ function stopButton(w, kind, id) {
       return snack(r.error || "Couldn't stop right now");
     }
     if (P && P.kind === kind && String(P.id) === String(id)) {
-      const p = P;
-      p.stopping = true;
-      sendState();
-      clearTimeout(p.stopTimer);
-      p.stopTimer = setTimeout(() => {
-        if (P === p && p.stopping) {
-          clearStopping(p);
-          sendState();
-        }
-      }, 3000);
+      armStop(P);
       if (kind === 'session') poll(true);
     }
     closeSheet();

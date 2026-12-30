@@ -20,8 +20,6 @@ const ECHO_S = 0.3;
 const ECHO_KEY = 'seimei.voiceEcho';
 // The page's own numbers go to the server log this often, and at hang-up.
 const STATS_MS = 10000;
-// The debug panel stays open between calls once opened (a tap on the pill).
-const DEBUG_KEY = 'seimei.voiceDebug';
 // A phone may play nothing from one way out and fine from another: the panel's beeps try each, and the partner follows the last one tried.
 const PATHS = { page: 'the page audio', element: 'an audio element', fresh: 'a new audio context', stream: 'an audio stream' };
 // The stream plays outside the browser's audio graph, so its echo canceller never sees it and the partner hears itself.
