@@ -1026,6 +1026,24 @@ pub fn render_thread_settings_sheet(app: &SeimeiApp, thread_id: &str, cx: &mut C
         }
         box_el = box_el.child(grp);
 
+        let tid_icon = th.id.clone();
+        box_el = box_el.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Icon"))
+                .child(crate::views::threads::render_project_icon_picker(
+                    "th-set-icon",
+                    th.icon.as_deref(),
+                    t,
+                    cx,
+                    move |app, next_icon, cx| {
+                        app.patch_thread_icon(tid_icon.clone(), next_icon, cx);
+                    },
+                )),
+        );
+
         let mut fact_rows: Vec<(&'static str, String, bool)> = Vec::new();
         if let Some(h) = th.harness.as_deref().filter(|s| !s.is_empty()) {
             fact_rows.push(("Harness", h.to_string(), true));
@@ -1264,7 +1282,24 @@ pub fn render_thread_form_sheet(app: &SeimeiApp, editing_id: Option<&str>, cx: &
 
     body = body
         .child(field_box("Project", app.thread_project_input.clone()))
-        .child(field_box("Folder", app.thread_cwd_input.clone()));
+        .child(field_box("Folder", app.thread_cwd_input.clone()))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child("Icon"))
+                .child(crate::views::threads::render_project_icon_picker(
+                    "tf-icon",
+                    form.icon.as_deref(),
+                    t,
+                    cx,
+                    |app, next_icon, cx| {
+                        app.state.thread_form.icon = next_icon;
+                        cx.notify();
+                    },
+                )),
+        );
 
     if is_edit {
         body = body.child(field_box("Display name", app.thread_name_input.clone()));

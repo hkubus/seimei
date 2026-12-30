@@ -41,8 +41,6 @@ use crate::theme::{
 use crate::views::chat as chat_view;
 use crate::views::threads::highlight_query_text;
 
-const FINISHED_CAP: usize = 15;
-
 struct AgentRowData {
     key: String,
     is_worker: bool,
@@ -58,6 +56,14 @@ struct AgentRowData {
     fresh: bool,
     since: f64,
     search_haystack: String,
+}
+
+fn is_finished_agent_row(row: &AgentRowData) -> bool {
+    row.state == "done" && row.end != "paused"
+}
+
+fn is_paused_agent_row(row: &AgentRowData) -> bool {
+    row.state == "done" && row.end == "paused"
 }
 
 fn event_stable_key(ev: &EventRecord, idx: usize) -> String {
@@ -425,16 +431,17 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
     } else if items.is_empty() && archived_count == 0 && app.state.swarms.is_empty() && thread_groups.is_empty() {
         content = content.child(empty_state("No shikigami or sessions yet", "", t));
     } else {
-        if !app.state.swarms.is_empty() {
+        let (live_swarms, finished_swarms): (Vec<_>, Vec<_>) =
+            app.state.swarms.iter().partition(|s| !crate::views::swarms::is_swarm_settled(&s.status));
+        if !live_swarms.is_empty() {
             let mut host = div().w_full().mt(px(12.0)).mb(px(4.0)).flex().flex_col().gap(px(8.0));
-            for s in &app.state.swarms {
+            for s in live_swarms {
                 host = host.child(crate::views::swarms::render_swarm_card(app, s, false, cx));
             }
             content = content.child(host);
         }
-        for (sec_state, title, color) in
-            [("ask", "Needs you", t.warn), ("work", "Working", t.primary), ("idle", "Idle", t.text_3)]
-        {
+        let paused_items: Vec<&AgentRowData> = items.iter().copied().filter(|x| is_paused_agent_row(x)).collect();
+        for (sec_state, title, color) in [("ask", "Needs you", t.warn), ("work", "Working", t.primary)] {
             let group_items: Vec<&AgentRowData> = items.iter().copied().filter(|x| x.state == sec_state).collect();
             if group_items.is_empty() {
                 continue;
@@ -448,6 +455,35 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
             let mut grp = div().flex().flex_col().gap(px(2.0));
             let n = group_items.len();
             for (i, item) in group_items.iter().enumerate() {
+                grp = grp.child(render_agent_row(app, item, i, n, now, "", pause_anim, cx));
+            }
+            content = content.child(grp);
+        }
+        if !paused_items.is_empty() {
+            content = content.child(
+                M3Type::TITLE_SM
+                    .apply(div().mt(px(18.0)).mb(px(8.0)).px(px(16.0)).text_color(t.text_3))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Paused"),
+            );
+            let mut grp = div().flex().flex_col().gap(px(2.0));
+            let n = paused_items.len();
+            for (i, item) in paused_items.iter().enumerate() {
+                grp = grp.child(render_agent_row(app, item, i, n, now, "", pause_anim, cx));
+            }
+            content = content.child(grp);
+        }
+        let idle_items: Vec<&AgentRowData> = items.iter().copied().filter(|x| x.state == "idle").collect();
+        if !idle_items.is_empty() {
+            content = content.child(
+                M3Type::TITLE_SM
+                    .apply(div().mt(px(18.0)).mb(px(8.0)).px(px(16.0)).text_color(t.text_3))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Idle"),
+            );
+            let mut grp = div().flex().flex_col().gap(px(2.0));
+            let n = idle_items.len();
+            for (i, item) in idle_items.iter().enumerate() {
                 grp = grp.child(render_agent_row(app, item, i, n, now, "", pause_anim, cx));
             }
             content = content.child(grp);
@@ -574,46 +610,58 @@ pub fn render_agents_list(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl 
             content = content.child(groups_col);
         }
 
-        let done_items: Vec<&AgentRowData> = items.iter().copied().filter(|x| x.state == "done").collect();
-        if !done_items.is_empty() {
-            content = content.child(
-                M3Type::TITLE_SM
-                    .apply(div().mt(px(18.0)).mb(px(8.0)).px(px(16.0)).text_color(t.text_3))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Finished"),
-            );
-            let total_in_group = done_items.len();
-            let cap =
-                if !app.state.agents_show_all_finished { FINISHED_CAP.min(total_in_group) } else { total_in_group };
-            let shown = &done_items[..cap];
-            let mut grp = div().flex().flex_col().gap(px(2.0));
-            let n = shown.len();
-            for (i, item) in shown.iter().enumerate() {
-                grp = grp.child(render_agent_row(app, item, i, n, now, "", pause_anim, cx));
+        let done_items: Vec<&AgentRowData> = items.iter().copied().filter(|x| is_finished_agent_row(x)).collect();
+        let finished_count = finished_swarms.len() + done_items.len();
+        if finished_count > 0 {
+            let is_open = app.state.agents_finished_open;
+            let hdr_hover = state_layer_hover(t.text, t.container);
+            let toggle = div()
+                .id("agents-finished-toggle")
+                .w_full()
+                .min_h(px(52.0))
+                .px(px(14.0))
+                .py(px(8.0))
+                .rounded_tl(px(M3Shape::LG))
+                .rounded_tr(px(M3Shape::LG))
+                .rounded_bl(px(if is_open { M3Shape::XS } else { M3Shape::LG }))
+                .rounded_br(px(if is_open { M3Shape::XS } else { M3Shape::LG }))
+                .bg(t.container)
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hdr_hover))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.state.agents_finished_open = !app.state.agents_finished_open;
+                    cx.notify();
+                }))
+                .child(icon(Icon::Archive, 18.0, t.text_3))
+                .child(
+                    M3Type::TITLE_MD
+                        .apply(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).text_color(t.text))
+                        .child(format!("Finished ({finished_count})")),
+                )
+                .child(icon(if is_open { Icon::ChevronDown } else { Icon::ChevronRight }, 18.0, t.text_3));
+
+            let mut fin_box = div().w_full().mt(px(16.0)).flex().flex_col().gap(px(8.0)).child(toggle);
+            if is_open {
+                if !finished_swarms.is_empty() {
+                    let mut shost = div().w_full().flex().flex_col().gap(px(8.0));
+                    for s in finished_swarms {
+                        shost = shost.child(crate::views::swarms::render_swarm_card(app, s, false, cx));
+                    }
+                    fin_box = fin_box.child(shost);
+                }
+                if !done_items.is_empty() {
+                    let mut grp = div().w_full().flex().flex_col().gap(px(2.0));
+                    let n = done_items.len();
+                    for (i, item) in done_items.iter().enumerate() {
+                        grp = grp.child(render_agent_row(app, item, i, n, now, "", pause_anim, cx));
+                    }
+                    fin_box = fin_box.child(grp);
+                }
             }
-            content = content.child(grp);
-            if total_in_group > cap {
-                content = content.child(
-                    div()
-                        .id("agents-show-all-done")
-                        .self_center()
-                        .mt(px(10.0))
-                        .px(px(16.0))
-                        .py(px(8.0))
-                        .rounded_full()
-                        .bg(t.container)
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.primary)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(state_layer_hover(t.primary, t.container)))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            app.state.agents_show_all_finished = true;
-                            cx.notify();
-                        }))
-                        .child(format!("Show all {total_in_group}")),
-                );
-            }
+            content = content.child(fin_box);
         }
 
         if archived_count > 0 {
@@ -3163,5 +3211,67 @@ mod tests {
         let hits: Vec<&str> =
             runs.iter().filter(|(_, s)| s.background_color.is_some()).map(|(r, _)| &full[r.clone()]).collect();
         assert_eq!(hits, vec!["line", "line"]);
+    }
+
+    #[test]
+    fn finished_disclosure_collects_done_workers_and_settled_swarms_but_keeps_paused_live() {
+        let live = vec![
+            WorkerInfo {
+                id: "w1".into(),
+                name: "ask".into(),
+                state: "asking".into(),
+                updated: 50.0,
+                ..Default::default()
+            },
+            WorkerInfo {
+                id: "w2".into(),
+                name: "run".into(),
+                state: "running".into(),
+                updated: 40.0,
+                ..Default::default()
+            },
+        ];
+        let all = vec![
+            live[0].clone(),
+            live[1].clone(),
+            WorkerInfo {
+                id: "w3".into(),
+                name: "hold".into(),
+                state: "paused".into(),
+                updated: 30.0,
+                ..Default::default()
+            },
+            WorkerInfo {
+                id: "w4".into(),
+                name: "done1".into(),
+                state: "done".into(),
+                updated: 20.0,
+                ..Default::default()
+            },
+            WorkerInfo {
+                id: "w5".into(),
+                name: "fail1".into(),
+                state: "failed".into(),
+                updated: 10.0,
+                ..Default::default()
+            },
+        ];
+        let swarms = vec![
+            seimei_client::models::SwarmInfo { id: "s1".into(), status: "running".into(), ..Default::default() },
+            seimei_client::models::SwarmInfo { id: "s2".into(), status: "paused".into(), ..Default::default() },
+            seimei_client::models::SwarmInfo { id: "s3".into(), status: "done".into(), ..Default::default() },
+            seimei_client::models::SwarmInfo { id: "s4".into(), status: "closed".into(), ..Default::default() },
+        ];
+        let (rows, _) = collect_agent_rows(&live, &all, &[], &swarms, &UiPrefs::default(), false, 100.0);
+        let paused: Vec<&str> = rows.iter().filter(|r| is_paused_agent_row(r)).map(|r| r.name.as_str()).collect();
+        let finished: Vec<&str> = rows.iter().filter(|r| is_finished_agent_row(r)).map(|r| r.name.as_str()).collect();
+        let (live_swarms, finished_swarms): (Vec<_>, Vec<_>) =
+            swarms.iter().partition(|s| !crate::views::swarms::is_swarm_settled(&s.status));
+
+        assert_eq!(paused, vec!["hold"]);
+        assert_eq!(finished, vec!["done1", "fail1"]);
+        assert_eq!(live_swarms.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["s1", "s2"]);
+        assert_eq!(finished_swarms.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["s3", "s4"]);
+        assert!(!crate::state::UiState::default().agents_finished_open);
     }
 }

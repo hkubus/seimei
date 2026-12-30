@@ -84,6 +84,46 @@ pub enum Icon {
     FileAudio,
     FileVideo,
     FileImage,
+    Tasks,
+    Trajectory,
+    ProjFolder,
+    ProjCode,
+    ProjTerminal,
+    ProjServer,
+    ProjMusic,
+    ProjGlobe,
+    ProjBot,
+    ProjDatabase,
+    ProjFlask,
+    ProjWrench,
+    ProjRocket,
+    ProjBook,
+    ProjCart,
+    ProjHome,
+    ProjCpu,
+    ProjShield,
+}
+
+/// Maps any of the 16 shared project thread icon keys onto its embedded SVG icon, defaulting to folder.
+pub fn project_icon(raw: Option<&str>) -> Icon {
+    match seimei_client::models::normalize_thread_icon_key(raw) {
+        "code" => Icon::ProjCode,
+        "terminal" => Icon::ProjTerminal,
+        "server" => Icon::ProjServer,
+        "music" => Icon::ProjMusic,
+        "globe" => Icon::ProjGlobe,
+        "bot" => Icon::ProjBot,
+        "database" => Icon::ProjDatabase,
+        "flask" => Icon::ProjFlask,
+        "wrench" => Icon::ProjWrench,
+        "rocket" => Icon::ProjRocket,
+        "book" => Icon::ProjBook,
+        "cart" => Icon::ProjCart,
+        "home" => Icon::ProjHome,
+        "cpu" => Icon::ProjCpu,
+        "shield" => Icon::ProjShield,
+        _ => Icon::ProjFolder,
+    }
 }
 
 impl Icon {
@@ -147,6 +187,24 @@ impl Icon {
             Icon::FileAudio => "icons/file-audio.svg",
             Icon::FileVideo => "icons/file-video.svg",
             Icon::FileImage => "icons/file-image.svg",
+            Icon::Tasks => "icons/tasks.svg",
+            Icon::Trajectory => "icons/trajectory.svg",
+            Icon::ProjFolder => "icons/proj-folder.svg",
+            Icon::ProjCode => "icons/proj-code.svg",
+            Icon::ProjTerminal => "icons/proj-terminal.svg",
+            Icon::ProjServer => "icons/proj-server.svg",
+            Icon::ProjMusic => "icons/proj-music.svg",
+            Icon::ProjGlobe => "icons/proj-globe.svg",
+            Icon::ProjBot => "icons/proj-bot.svg",
+            Icon::ProjDatabase => "icons/proj-database.svg",
+            Icon::ProjFlask => "icons/proj-flask.svg",
+            Icon::ProjWrench => "icons/proj-wrench.svg",
+            Icon::ProjRocket => "icons/proj-rocket.svg",
+            Icon::ProjBook => "icons/proj-book.svg",
+            Icon::ProjCart => "icons/proj-cart.svg",
+            Icon::ProjHome => "icons/proj-home.svg",
+            Icon::ProjCpu => "icons/proj-cpu.svg",
+            Icon::ProjShield => "icons/proj-shield.svg",
         }
     }
 }
@@ -234,6 +292,24 @@ const ALL_ICON_PATHS: &[&str] = &[
     "icons/file-audio.svg",
     "icons/file-video.svg",
     "icons/file-image.svg",
+    "icons/tasks.svg",
+    "icons/trajectory.svg",
+    "icons/proj-folder.svg",
+    "icons/proj-code.svg",
+    "icons/proj-terminal.svg",
+    "icons/proj-server.svg",
+    "icons/proj-music.svg",
+    "icons/proj-globe.svg",
+    "icons/proj-bot.svg",
+    "icons/proj-database.svg",
+    "icons/proj-flask.svg",
+    "icons/proj-wrench.svg",
+    "icons/proj-rocket.svg",
+    "icons/proj-book.svg",
+    "icons/proj-cart.svg",
+    "icons/proj-home.svg",
+    "icons/proj-cpu.svg",
+    "icons/proj-shield.svg",
 ];
 
 pub struct EmbeddedAssets;
@@ -404,6 +480,73 @@ impl AssetSource for EmbeddedAssets {
                 r#"<path d="M6.5 4.5h11a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-11a3 3 0 0 1-3-3v-9a3 3 0 0 1 3-3zM20.5 15.5l-4.2-4.2a1.5 1.5 0 0 0-2.1 0L5.5 19.5"/>"#,
                 "2"
             )),
+            "icons/tasks.svg" => Some(stroke_svg!(
+                r#"<path d="M4.5 5.5l1.5 1.5 2.5-2.5M11 6h9M4.5 12l1.5 1.5 2.5-2.5M11 12.5h9M4.5 18.5l1.5 1.5 2.5-2.5M11 19h6"/>"#,
+                "2"
+            )),
+            "icons/trajectory.svg" => Some(stroke_svg!(r#"<path d="M3 12h4l3-8 4 16 3-8h4"/>"#, "2")),
+            // 16 shared project thread icons matching web/util.js THREAD_ICONS.
+            "icons/proj-folder.svg" => Some(stroke_svg!(
+                r#"<path d="M3.5 7a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>"#,
+                "2"
+            )),
+            "icons/proj-code.svg" => {
+                Some(stroke_svg!(r#"<path d="M8.5 8 4.5 12l4 4M15.5 8l4 4-4 4M13.5 5l-3 14"/>"#, "2"))
+            }
+            "icons/proj-terminal.svg" => {
+                Some(stroke_svg!(r#"<path d="M4 5.5h16v13H4zM7.5 9.5l3 2.5-3 2.5M12.5 15h4"/>"#, "2"))
+            }
+            "icons/proj-server.svg" => Some(stroke_svg!(
+                r#"<path d="M4 5.5h16V11H4zM4 13h16v5.5H4zM7 8.25v.01M7 15.75v.01M11 8.25h5M11 15.75h5"/>"#,
+                "2"
+            )),
+            "icons/proj-music.svg" => Some(stroke_svg!(
+                r#"<path d="M9 17.5V5.5l10-2v11M9 17.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0zM19 14.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z"/>"#,
+                "2"
+            )),
+            "icons/proj-globe.svg" => Some(stroke_svg!(
+                r#"<path d="M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17zM3.5 12h17M12 3.5c2.4 2.3 3.7 5.1 3.7 8.5s-1.3 6.2-3.7 8.5c-2.4-2.3-3.7-5.1-3.7-8.5s1.3-6.2 3.7-8.5z"/>"#,
+                "2"
+            )),
+            "icons/proj-bot.svg" => Some(stroke_svg!(
+                r#"<path d="M12 2.5V7M4.5 10.5v3M19.5 10.5v3M7.5 7h9A2.5 2.5 0 0 1 19 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 5 16.5v-7A2.5 2.5 0 0 1 7.5 7zM9.5 12v.01M14.5 12v.01M9.5 15.5h5"/>"#,
+                "2"
+            )),
+            "icons/proj-database.svg" => Some(stroke_svg!(
+                r#"<path d="M12 4c-4.1 0-7 1.3-7 3s2.9 3 7 3 7-1.3 7-3-2.9-3-7-3zM5 7v10c0 1.7 2.9 3 7 3s7-1.3 7-3V7M5 12c0 1.7 2.9 3 7 3s7-1.3 7-3"/>"#,
+                "2"
+            )),
+            "icons/proj-flask.svg" => Some(stroke_svg!(
+                r#"<path d="M9.5 3h5M10 3v5.5L4.8 18a1.6 1.6 0 0 0 1.4 2.4h11.6a1.6 1.6 0 0 0 1.4-2.4L14 8.5V3M7.2 14.5h9.6"/>"#,
+                "2"
+            )),
+            "icons/proj-wrench.svg" => Some(stroke_svg!(
+                r#"<path d="M14.5 6.5a3.5 3.5 0 0 1 4.8 4.8l-3 3-1.8-1.8 3-3a3.5 3.5 0 0 0-4.8-4.8l2.6 2.6-1.4 1.4-2.6-2.6zM12.5 9.5 5 17a1.8 1.8 0 0 0 2.5 2.5l7.5-7.5"/>"#,
+                "2"
+            )),
+            "icons/proj-rocket.svg" => Some(stroke_svg!(
+                r#"<path d="M12 3.5c2.5 1.5 4 4 4 7l-2 2.5H10L8 10.5c0-3 1.5-5.5 4-7zM12 8a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM10 13l-2.5 3.5L10 16M14 13l2.5 3.5L14 16M12 16.5V20"/>"#,
+                "2"
+            )),
+            "icons/proj-book.svg" => Some(stroke_svg!(
+                r#"<path d="M5.5 4.5A1.5 1.5 0 0 1 7 3h11.5v15H7a1.5 1.5 0 0 0-1.5 1.5zM5.5 19.5A1.5 1.5 0 0 0 7 21h11.5v-3M9 7.5h6"/>"#,
+                "2"
+            )),
+            "icons/proj-cart.svg" => Some(stroke_svg!(
+                r#"<path d="M3.5 4.5h2l2.2 10.5h10l2-7.5H7M9 20a1.25 1.25 0 1 1 0-2.5A1.25 1.25 0 0 1 9 20zM17 20a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5z"/>"#,
+                "2"
+            )),
+            "icons/proj-home.svg" => {
+                Some(stroke_svg!(r#"<path d="M4 11.5 12 4l8 7.5M6.5 9.5V20h11V9.5M10 20v-5.5h4V20"/>"#, "2"))
+            }
+            "icons/proj-cpu.svg" => Some(stroke_svg!(
+                r#"<path d="M8 8h8v8H8zM9.5 9.5h5v5h-5zM12 3.5V6M12 18v2.5M3.5 12H6M18 12h2.5M7.5 5.5V7M16.5 5.5V7M7.5 17v1.5M16.5 17v1.5M5.5 7.5H7M17 7.5h1.5M5.5 16.5H7M17 16.5h1.5"/>"#,
+                "2"
+            )),
+            "icons/proj-shield.svg" => Some(stroke_svg!(
+                r#"<path d="M12 3.5 19 6v5.5c0 4.2-2.8 7.2-7 9-4.2-1.8-7-4.8-7-9V6zM9 12l2.2 2.2L15.5 10"/>"#,
+                "2"
+            )),
             _ => None,
         };
         Ok(bytes)
@@ -535,5 +678,15 @@ mod tests {
         }
         let reboot = String::from_utf8(assets.load(Icon::Reboot.path()).unwrap().unwrap().into_owned()).unwrap();
         assert!(reboot.contains("M12 3v8M7 6.5a7 7 0 1 0 10 0"));
+
+        let mut seen = std::collections::HashSet::new();
+        for key in seimei_client::models::THREAD_ICON_KEYS {
+            let ic = project_icon(Some(key));
+            assert!(seen.insert(ic.path()), "duplicate project icon path for {key}");
+            assert!(assets.load(ic.path()).unwrap().is_some(), "missing svg for {key}");
+        }
+        assert_eq!(project_icon(None), Icon::ProjFolder);
+        assert_eq!(project_icon(Some("")), Icon::ProjFolder);
+        assert_eq!(project_icon(Some("nonexistent")), Icon::ProjFolder);
     }
 }

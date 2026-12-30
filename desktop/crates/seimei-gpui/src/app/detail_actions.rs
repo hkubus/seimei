@@ -475,7 +475,8 @@ impl SeimeiApp {
         self.state.chat_context_menu = None;
         self.state.tab = Tab::Chat;
 
-        if self.state.active_thread != target {
+        let switched_thread = self.state.active_thread != target;
+        if switched_thread {
             self.park_active_conversation(cx);
             self.state.quote = None;
             self.state.attachments.clear();
@@ -533,6 +534,9 @@ impl SeimeiApp {
         if let Some((lane, _)) = goto {
             self.state.lane = lane;
             self.on_chat_lane_changed(lane, cx);
+        } else if switched_thread && self.state.lane != ChatLane::Chat {
+            self.state.lane = ChatLane::Chat;
+            self.on_chat_lane_changed(ChatLane::Chat, cx);
         }
 
         let Some(tid) = target else {
@@ -763,6 +767,7 @@ impl SeimeiApp {
 
         self.state.thread_form = ThreadFormState {
             editing_id: None,
+            icon: None,
             harness,
             model,
             effort,
@@ -789,6 +794,7 @@ impl SeimeiApp {
         let Some(th) = self.state.find_thread(&tid).cloned() else { return };
         self.state.thread_form = ThreadFormState {
             editing_id: Some(tid.clone()),
+            icon: th.icon,
             harness: th.harness.unwrap_or_default(),
             model: th.model.unwrap_or_default(),
             effort: th.effort.unwrap_or_default(),
@@ -822,29 +828,33 @@ impl SeimeiApp {
         let Some(c) = self.client.clone() else { return };
         let instructions = self.thread_instructions_input.read(cx).value().trim().to_string();
         let form = self.state.thread_form.clone();
-        let mut body = json!({
-            "name": name,
-            "cwd": cwd,
-            "project": resolved_proj,
-            "mode": if form.mode.is_empty() { "default" } else { form.mode.as_str() },
-            "effort": if form.effort.is_empty() { Value::Null } else { json!(form.effort) },
-            "instructions": if instructions.is_empty() { Value::Null } else { json!(instructions) },
-        });
-        if !form.harness.is_empty() {
-            body["harness"] = json!(form.harness);
-        }
-        if !form.model.is_empty() {
-            body["model"] = json!(form.model);
-        }
+        let mode = if form.mode.is_empty() { "default".to_string() } else { form.mode.clone() };
+        let effort = (!form.effort.is_empty()).then(|| form.effort.clone());
+        let instructions_opt = (!instructions.is_empty()).then_some(instructions);
+        let harness = (!form.harness.is_empty()).then(|| form.harness.clone());
+        let model = (!form.model.is_empty()).then(|| form.model.clone());
+        let clean_icon = form.icon.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
 
         self.state.thread_form.submitting = true;
         self.state.thread_form.error = None;
         cx.notify();
 
         if let Some(tid) = form.editing_id {
+            let req = seimei_client::models::ThreadPatchRequest {
+                name: Some(name),
+                cwd: Some(cwd),
+                project: Some(resolved_proj),
+                icon: Some(clean_icon.unwrap_or_default()),
+                mode: Some(mode),
+                harness,
+                model,
+                effort: Some(effort),
+                instructions: Some(instructions_opt),
+                ..Default::default()
+            };
             let tid_req = tid.clone();
             let rx =
-                self.runtime.dispatch(async move { c.thread_update(&tid_req, body).await.map_err(|e| e.to_string()) });
+                self.runtime.dispatch(async move { c.thread_patch(&tid_req, &req).await.map_err(|e| e.to_string()) });
             self.spawn_bg(rx, cx, move |app, res, cx| {
                 app.state.thread_form.submitting = false;
                 match res {
@@ -860,7 +870,19 @@ impl SeimeiApp {
                 }
             });
         } else {
-            let rx = self.runtime.dispatch(async move { c.thread_create(body).await.map_err(|e| e.to_string()) });
+            let req = seimei_client::models::ThreadCreateRequest {
+                name,
+                cwd,
+                project: resolved_proj,
+                icon: clean_icon,
+                mode,
+                harness,
+                model,
+                effort,
+                instructions: instructions_opt,
+            };
+            let rx =
+                self.runtime.dispatch(async move { c.thread_create_request(&req).await.map_err(|e| e.to_string()) });
             self.spawn_bg(rx, cx, move |app, res, cx| {
                 app.state.thread_form.submitting = false;
                 match res {
@@ -883,6 +905,38 @@ impl SeimeiApp {
                 }
             });
         }
+    }
+
+    pub fn patch_thread_icon(&mut self, tid: String, icon: Option<String>, cx: &mut Context<Self>) {
+        let Some(c) = self.client.clone() else { return };
+        let prev = self.state.find_thread(&tid).and_then(|t| t.icon.clone());
+        let next_clean = icon.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        for th in self.state.threads.iter_mut().chain(self.state.threads_all.iter_mut()) {
+            if th.id == tid {
+                th.icon = next_clean.clone();
+            }
+        }
+        cx.notify();
+        let req = seimei_client::models::ThreadPatchRequest {
+            icon: Some(next_clean.unwrap_or_default()),
+            ..Default::default()
+        };
+        let tid_req = tid.clone();
+        let rx = self.runtime.dispatch(async move { c.thread_patch(&tid_req, &req).await.map_err(|e| e.to_string()) });
+        self.spawn_bg(rx, cx, move |app, res, cx| match res {
+            Ok(v) => {
+                let row = if v["thread"].is_object() { v["thread"].clone() } else { v };
+                app.apply_updated_thread_row(&tid, row, cx);
+            }
+            Err(e) => {
+                for th in app.state.threads.iter_mut().chain(app.state.threads_all.iter_mut()) {
+                    if th.id == tid {
+                        th.icon = prev.clone();
+                    }
+                }
+                app.show_snack(e, None, cx);
+            }
+        });
     }
 
     pub fn toggle_thread_pinned(&mut self, tid: String, pinned: bool, cx: &mut Context<Self>) {

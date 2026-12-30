@@ -114,7 +114,6 @@ fn lane_order(lane: ChatLane) -> u64 {
     match lane {
         ChatLane::Chat => 0,
         ChatLane::Trajectory => 1,
-        ChatLane::Tasks => 2,
     }
 }
 
@@ -404,12 +403,7 @@ impl SeimeiApp {
             self.state.stop_pending = false;
             self.state.stop_retry_at = None;
         }
-        if !was_busy
-            && now_busy
-            && self.state.tab == crate::state::Tab::Chat
-            && self.state.lane != ChatLane::Tasks
-            && self.state.chat_pinned
-        {
+        if !was_busy && now_busy && self.state.tab == crate::state::Tab::Chat && self.state.chat_pinned {
             self.scroll_lane_to_bottom_soon(self.state.lane == ChatLane::Trajectory, cx);
         }
         self.sync_composer_placeholder(cx);

@@ -65,7 +65,7 @@ fn estimate_item_height(item: &TimelineItem, content_w: f32) -> f32 {
     match item {
         TimelineItem::DayDivider(_) => 32.0,
         TimelineItem::SystemNote { .. } | TimelineItem::Trigger { .. } => 40.0,
-        TimelineItem::TrajectoryFold { .. } | TimelineItem::Activity(_) | TimelineItem::Swarm(_) => 48.0,
+        TimelineItem::Activity(_) | TimelineItem::Swarm(_) => 48.0,
         TimelineItem::User { event, .. } => estimate_text_height(event.text.as_deref().unwrap_or(""), content_w * 0.78),
         TimelineItem::Assistant { event, .. } => estimate_text_height(event.text.as_deref().unwrap_or(""), content_w),
         TimelineItem::Worker { .. } | TimelineItem::Approval(_) => 140.0,
@@ -250,7 +250,6 @@ fn timeline_item_event_ids(item: &TimelineItem) -> (Option<u64>, Option<u64>) {
         TimelineItem::Worker { event, .. } => (Some(event.id), None),
         TimelineItem::Swarm(ev) => (Some(ev.id), None),
         TimelineItem::Artifact(ev) | TimelineItem::Image(ev) | TimelineItem::File(ev) => (Some(ev.id), None),
-        TimelineItem::TrajectoryFold { first_id, .. } => (Some(*first_id), None),
         TimelineItem::DayDivider(_) | TimelineItem::Trigger { .. } | TimelineItem::SystemNote { .. } => (None, None),
     }
 }
@@ -1048,9 +1047,6 @@ fn render_timeline_item(
                 .child(text.clone())
                 .into_any_element(),
         ),
-        TimelineItem::TrajectoryFold { first_id, goto_id, label } => {
-            Some(render_trajectory_fold(*first_id, *goto_id, label, t, cx).into_any_element())
-        }
         TimelineItem::User { event, handoff_tag, voiced } => {
             let is_flashed = flashed == Some(event.id);
             let el = render_user_bubble(app, event, *handoff_tag, *voiced, is_flashed, cx);
@@ -4265,31 +4261,6 @@ pub(crate) fn render_file_event(ev: &EventRecord, t: &SeimeiTheme) -> Div {
         .when(!expired, |el| el.child(icon(Icon::Download, 18.0, t.text_3)))
 }
 
-fn render_trajectory_fold(
-    first_id: u64,
-    goto_id: u64,
-    label: &str,
-    t: &SeimeiTheme,
-    cx: &mut Context<SeimeiApp>,
-) -> impl IntoElement {
-    div()
-        .id(ElementId::Name(SharedString::from(format!("fold-{first_id}"))))
-        .w_full()
-        .min_h(px(48.0))
-        .px(px(18.0))
-        .py(px(12.0))
-        .rounded(px(M3Shape::XL))
-        .bg(t.container)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .cursor_pointer()
-        .on_click(cx.listener(move |app, _, _, cx| app.jump_to_chat_event_in_lane("t", goto_id, cx)))
-        .child(div().text_size(px(14.0)).text_color(t.text_3).child(label.to_string()))
-        .child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).text_color(t.primary).child("Trajectory"))
-}
-
 fn render_hello(app: &SeimeiApp) -> Div {
     let t = &app.theme;
     let (badge_icon, title, subtitle) = if let Some(th) = app.state.active_thread_info() {
@@ -4300,7 +4271,7 @@ fn render_hello(app: &SeimeiApp) -> Div {
             .map(home_path)
             .or_else(|| th.project.clone().filter(|s| !s.is_empty()))
             .unwrap_or_else(|| "Project thread".into());
-        (Icon::Thread, th.name.clone(), sub)
+        (crate::assets::project_icon(th.icon.as_deref()), th.name.clone(), sub)
     } else {
         (Icon::Mark, app.state.brand.clone(), "Ask anything, or hand off a task".into())
     };
@@ -5095,7 +5066,6 @@ mod timeline {
     use seimei_client::models::EventRecord;
 
     const REPEAT_WINDOW_SECS: f64 = 900.0;
-    const AFTER_CARD_SECS: f64 = 300.0;
 
     #[derive(Clone, Debug)]
     pub struct ToolCallRow {
@@ -5302,11 +5272,6 @@ mod timeline {
         Trigger {
             text: String,
         },
-        TrajectoryFold {
-            first_id: u64,
-            goto_id: u64,
-            label: String,
-        },
         User {
             event: EventRecord,
             handoff_tag: Option<&'static str>,
@@ -5362,38 +5327,6 @@ mod timeline {
         applied_ids: HashSet<u64>,
     }
 
-    struct FoldState {
-        slot_idx: usize,
-        reports: Vec<String>,
-        notes: Vec<String>,
-        reply_res: HashSet<u64>,
-        goto_id: u64,
-        other_goto: Option<u64>,
-    }
-
-    impl FoldState {
-        fn label(&self) -> String {
-            let mut all: Vec<&str> = Vec::new();
-            for r in &self.reports {
-                all.push(r.as_str());
-            }
-            for n in &self.notes {
-                all.push(n.as_str());
-            }
-            if all.is_empty() {
-                return String::new();
-            }
-            let show_n = self.reports.len().clamp(1, 3).min(all.len());
-            let shown = all[..show_n].join(", ");
-            if all.len() > show_n {
-                let sep = if show_n > 1 { "," } else { "" };
-                format!("{shown}{sep} and {} more", all.len() - show_n)
-            } else {
-                shown
-            }
-        }
-    }
-
     struct LegacyTurn {
         user_id: Option<u64>,
         from_id: Option<u64>,
@@ -5428,14 +5361,9 @@ mod timeline {
         let mut handoff_notes: HashMap<u64, usize> = HashMap::new();
         let mut recent_notes: HashMap<String, (usize, f64)> = HashMap::new();
         let mut open_worker_asks: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut chat_replied_to: HashSet<u64> = HashSet::new();
-        let mut reply_folds: HashMap<u64, usize> = HashMap::new();
-        let mut active_fold: Option<FoldState> = None;
         let mut cur_traj_turn: Option<String> = None;
         let mut last_user_id: Option<u64> = None;
         let mut between_user = false;
-        let mut last_card_done: Option<(String, f64)> = None;
-        let mut approval_cards: HashMap<String, usize> = HashMap::new();
         let mut legacy: Option<LegacyTurn> = None;
         let mut last_said_label: Option<String> = None;
 
@@ -5534,20 +5462,6 @@ mod timeline {
                 }
             };
 
-        let flush_fold = |active_fold: &mut Option<FoldState>, slots: &mut [Slot]| {
-            if let Some(f) = active_fold.take() {
-                let lbl = f.label();
-                if lbl.is_empty() {
-                    slots[f.slot_idx] = Slot::Removed;
-                } else if let Some(Slot::Item(TimelineItem::TrajectoryFold { goto_id, label, .. })) =
-                    slots.get_mut(f.slot_idx)
-                {
-                    *goto_id = f.goto_id;
-                    *label = lbl;
-                }
-            }
-        };
-
         for raw_ev in events {
             // Dedup by event id key.
             let key = raw_ev.id_key();
@@ -5566,71 +5480,12 @@ mod timeline {
                 raw_ev
             };
 
-            // Lane filtering: Trajectory only shows `lane == "t"`. Chat folds `lane == "t"` into TrajectoryFold pills.
+            // Lane filtering: Trajectory only shows `lane == "t"`, Chat drops `lane == "t"` without fold pills.
             if is_traj {
                 if !ev.is_trajectory() {
                     continue;
                 }
             } else if ev.is_trajectory() {
-                if ev.kind == "tool_result" || ev.kind == "approval_done" || is_quiet_system(ev) {
-                    continue;
-                }
-                if let Some((_, done_t)) = &last_card_done
-                    && ev.t > 0.0
-                    && (ev.t - *done_t) <= AFTER_CARD_SECS
-                {
-                    continue;
-                }
-                let reply_re = if ev.kind == "assistant" { ev.re.filter(|&r| r > 0) } else { None };
-                if let Some(r) = reply_re
-                    && (chat_replied_to.contains(&r) || reply_folds.contains_key(&r))
-                {
-                    continue;
-                }
-                let lbl = fold_label(ev);
-                if lbl.is_none() && active_fold.is_none() {
-                    continue;
-                }
-                push_day(ev.t, &mut last_day, &mut slots);
-                if active_fold.is_none() {
-                    let slot_idx = slots.len();
-                    slots.push(Slot::Item(TimelineItem::TrajectoryFold {
-                        first_id: ev.id,
-                        goto_id: ev.id,
-                        label: String::new(),
-                    }));
-                    active_fold = Some(FoldState {
-                        slot_idx,
-                        reports: Vec::new(),
-                        notes: Vec::new(),
-                        reply_res: HashSet::new(),
-                        goto_id: ev.id,
-                        other_goto: None,
-                    });
-                    cur_activity = None;
-                    between_user = true;
-                }
-                if let Some(f) = active_fold.as_mut() {
-                    if let Some(r) = reply_re {
-                        f.reply_res.insert(r);
-                        reply_folds.insert(r, f.slot_idx);
-                    } else if lbl.is_some() && f.other_goto.is_none() {
-                        f.other_goto = Some(ev.id);
-                    }
-                    if let Some(l) = lbl {
-                        let list = if ev.kind == "worker" { &mut f.reports } else { &mut f.notes };
-                        if !list.contains(&l) {
-                            list.push(l);
-                        }
-                    }
-                    let txt = f.label();
-                    if let Some(Slot::Item(TimelineItem::TrajectoryFold { label, goto_id, .. })) =
-                        slots.get_mut(f.slot_idx)
-                    {
-                        *label = txt;
-                        *goto_id = f.goto_id;
-                    }
-                }
                 continue;
             }
 
@@ -5639,13 +5494,8 @@ mod timeline {
                 continue;
             }
 
-            // approval_done settles cards (handled via state.approval_outcomes), track timestamp for AFTER_CARD.
+            // approval_done settles cards via state.approval_outcomes.
             if ev.kind == "approval_done" {
-                if let Some(aid) = ev.str_field("aid")
-                    && approval_cards.contains_key(aid)
-                {
-                    last_card_done = Some((aid.to_string(), if ev.t > 0.0 { ev.t } else { now }));
-                }
                 continue;
             }
 
@@ -5912,7 +5762,6 @@ mod timeline {
 
             // System handoff event: upgrade referenced user bubble to Steered/Queued and emit handoff note.
             if ev.kind == "system" && ev.bool_field("handoff") {
-                flush_fold(&mut active_fold, &mut slots);
                 push_day(ev.t, &mut last_day, &mut slots);
                 if let Some(re_id) = ev.re
                     && let Some(&u_slot) = user_slots.get(&re_id)
@@ -6017,7 +5866,6 @@ mod timeline {
             let will_replace = will_replace_watch || will_replace_plain;
 
             if !will_replace {
-                flush_fold(&mut active_fold, &mut slots);
                 push_day(ev.t, &mut last_day, &mut slots);
             }
 
@@ -6146,23 +5994,6 @@ mod timeline {
                     last_said_label = None;
                 }
                 "assistant" => {
-                    if !is_traj {
-                        if let Some(re_id) = ev.re.filter(|&r| r > 0) {
-                            chat_replied_to.insert(re_id);
-                            if let Some(f_idx) = reply_folds.remove(&re_id)
-                                && let Some(Slot::Item(TimelineItem::TrajectoryFold { label, .. })) =
-                                    slots.get_mut(f_idx)
-                                && label == "a reply to you"
-                            {
-                                slots[f_idx] = Slot::Removed;
-                            }
-                        }
-                        if ev.from.is_none()
-                            && let Some(tid) = ev.turn_id.filter(|&t| t > 0)
-                        {
-                            chat_replied_to.insert(tid);
-                        }
-                    }
                     if !ev.quick
                         && let Some(re_id) = ev.re
                         && let Some(h_idx) = handoff_notes.remove(&re_id)
@@ -6366,11 +6197,6 @@ mod timeline {
                     last_said_label = None;
                 }
                 "approval" => {
-                    if let Some(aid) = ev.str_field("aid")
-                        && !aid.is_empty()
-                    {
-                        approval_cards.insert(aid.to_string(), slots.len());
-                    }
                     slots.push(Slot::Item(TimelineItem::Approval(ev.clone())));
                     last_said_label = None;
                 }
@@ -6404,13 +6230,13 @@ mod timeline {
                     if st == "asking" && !wid.is_empty() {
                         open_worker_asks.entry(wid).or_default().push(idx);
                     }
-                    last_said_label = fold_label(ev);
+                    last_said_label = said_label(ev);
                 }
                 "swarm" => {
                     if is_traj {
                         slots.push(Slot::Item(TimelineItem::Swarm(ev.clone())));
                     }
-                    last_said_label = fold_label(ev);
+                    last_said_label = said_label(ev);
                 }
                 "artifact" => {
                     slots.push(Slot::Item(TimelineItem::Artifact(ev.clone())));
@@ -6465,7 +6291,6 @@ mod timeline {
             }
         }
 
-        flush_fold(&mut active_fold, &mut slots);
         if !busy {
             finish_legacy(&mut legacy, &mut slots, &mut cur_activity);
         }
@@ -6568,7 +6393,7 @@ mod timeline {
         Some("on its own".into())
     }
 
-    pub fn fold_label(ev: &EventRecord) -> Option<String> {
+    fn said_label(ev: &EventRecord) -> Option<String> {
         match ev.kind.as_str() {
             "worker" => {
                 let name = ev.str_field("name").unwrap_or("shikigami");
@@ -6586,19 +6411,6 @@ mod timeline {
             "swarm" => {
                 let what = ev.str_field("event").unwrap_or("").trim();
                 Some(if what.is_empty() { "swarm".into() } else { format!("swarm {what}") })
-            }
-            "assistant" => {
-                if ev.re.is_some_and(|r| r > 0) {
-                    Some("a reply to you".into())
-                } else if let Some(why) = ev.str_field("why").filter(|s| !s.is_empty()) {
-                    Some(why.to_string())
-                } else {
-                    Some("a note".into())
-                }
-            }
-            "system" | "note" => {
-                let t = ev.text.as_deref().unwrap_or("").trim();
-                if t.is_empty() { None } else { Some("a note".into()) }
             }
             _ => None,
         }
@@ -7083,6 +6895,38 @@ mod timeline {
             assert!(crate::state::is_expired(995.0, 1000.0));
             assert_eq!(super::super::format_expiry(1000.0, 1000.0), ("Expired".into(), "urgent"));
             assert_eq!(super::super::format_expiry(995.0, 1000.0), ("Expired".into(), "urgent"));
+        }
+
+        #[test]
+        fn chat_lane_omits_trajectory_events_without_fold_pills() {
+            let events = vec![
+                ev(json!({"id": 1, "type": "user", "t": 100.0, "text": "hello"})),
+                ev(
+                    json!({"id": 2, "type": "worker", "lane": "t", "t": 101.0, "worker_id": "w1", "name": "deploy-build", "state": "done"}),
+                ),
+                ev(json!({"id": 3, "type": "assistant", "lane": "t", "t": 102.0, "text": "internal note"})),
+                ev(json!({"id": 4, "type": "assistant", "t": 103.0, "text": "real reply"})),
+            ];
+            let chat_tl = reduce_timeline(&events, false, "meimei", 200.0, false);
+            assert!(
+                !chat_tl.items.iter().any(|it| matches!(it, TimelineItem::Worker { .. })),
+                "lane=t worker events must not leak into chat"
+            );
+            let assistants: Vec<u64> = chat_tl
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    TimelineItem::Assistant { event, .. } => Some(event.id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(assistants, vec![4]);
+
+            let traj_tl = reduce_timeline(&events, true, "meimei", 200.0, false);
+            assert!(traj_tl.items.iter().any(|it| matches!(it, TimelineItem::Worker { event, .. } if event.id == 2)));
+            assert!(
+                traj_tl.items.iter().any(|it| matches!(it, TimelineItem::Assistant { event, .. } if event.id == 3))
+            );
         }
     }
 }

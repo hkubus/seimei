@@ -542,9 +542,19 @@ impl SeimeiClient {
         self.post_value("api/threads", body).await
     }
 
+    pub async fn thread_create_request(&self, req: &crate::models::ThreadCreateRequest) -> Result<Value, ApiError> {
+        let body = serde_json::to_value(req).map_err(|e| ApiError::Decode(e.to_string()))?;
+        self.thread_create(body).await
+    }
+
     pub async fn thread_update(&self, id: &str, body: Value) -> Result<Value, ApiError> {
         let enc = encode_path_segment(id);
         self.patch_value(&format!("api/threads/{enc}"), body).await
+    }
+
+    pub async fn thread_patch(&self, id: &str, req: &crate::models::ThreadPatchRequest) -> Result<Value, ApiError> {
+        let body = serde_json::to_value(req).map_err(|e| ApiError::Decode(e.to_string()))?;
+        self.thread_update(id, body).await
     }
 
     pub async fn thread_history(&self, id: &str, before: Option<u64>, after: Option<u64>) -> Result<Value, ApiError> {
@@ -1007,5 +1017,32 @@ mod tests {
         assert!(reload);
         let req2 = h2.await.unwrap();
         assert!(req2.starts_with("GET /api/history?limit=0 HTTP/1.1"), "got: {req2}");
+    }
+
+    #[tokio::test]
+    async fn thread_create_and_patch_send_icon_and_clear_with_empty_string() {
+        let (base, h1) =
+            spawn_one_shot_server("200 OK", br#"{"thread":{"id":"t1","name":"Api","icon":"rocket"}}"#).await;
+        let create = crate::models::ThreadCreateRequest {
+            name: "Api".into(),
+            cwd: "/srv/api".into(),
+            project: "api".into(),
+            icon: Some("rocket".into()),
+            mode: "default".into(),
+            ..Default::default()
+        };
+        SeimeiClient::new(base, AuthMode::none()).thread_create_request(&create).await.unwrap();
+        let req1 = h1.await.unwrap();
+        assert!(req1.starts_with("POST /api/threads HTTP/1.1"), "got: {req1}");
+        let body1: Value = serde_json::from_str(req1.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body1["icon"], json!("rocket"));
+
+        let (base2, h2) = spawn_one_shot_server("200 OK", br#"{"thread":{"id":"t1","name":"Api"}}"#).await;
+        let patch = crate::models::ThreadPatchRequest { icon: Some(String::new()), ..Default::default() };
+        SeimeiClient::new(base2, AuthMode::none()).thread_patch("t1", &patch).await.unwrap();
+        let req2 = h2.await.unwrap();
+        assert!(req2.starts_with("PATCH /api/threads/t1 HTTP/1.1"), "got: {req2}");
+        let body2: Value = serde_json::from_str(req2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body2, json!({"icon": ""}));
     }
 }

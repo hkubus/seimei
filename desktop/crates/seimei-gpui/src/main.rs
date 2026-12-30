@@ -151,11 +151,11 @@ fn parse_args() -> CliLaunch {
             }
             "--lane" if i + 1 < args.len() => {
                 i += 1;
-                cfg.initial_lane = match args[i].as_str() {
-                    "trajectory" | "t" => Some(ChatLane::Trajectory),
-                    "tasks" | "k" => Some(ChatLane::Tasks),
-                    _ => Some(ChatLane::Chat),
-                };
+                match args[i].as_str() {
+                    "trajectory" | "t" => cfg.initial_lane = Some(ChatLane::Trajectory),
+                    "tasks" | "k" => cfg.initial_route = Some("tasks".into()),
+                    _ => cfg.initial_lane = Some(ChatLane::Chat),
+                }
             }
             "--theme" if i + 1 < args.len() => {
                 i += 1;

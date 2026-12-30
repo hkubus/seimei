@@ -1,12 +1,68 @@
 //! Shared row context menu and query highlight helpers for Drawer, Agents, and Tasks.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, HighlightStyle, MouseButton, StyledText, div, px};
+use gpui::{Context, Div, ElementId, HighlightStyle, MouseButton, SharedString, StyledText, div, px};
+use seimei_client::models::THREAD_ICON_KEYS;
 
 use crate::app::SeimeiApp;
-use crate::assets::{Icon, icon};
+use crate::assets::{Icon, icon, project_icon};
+use crate::components::widgets::{focus_ring_style, tooltip_view};
+use crate::motion::{effects_fast, is_reduced_motion};
 use crate::state::{ConfirmAction, ConfirmDialog, RowContextMenu, RowMenuKind};
-use crate::theme::{M3Shape, M3Type, SeimeiTheme, state_layer_hover};
+use crate::theme::{M3Shape, M3Type, SeimeiTheme, state_layer_hover, state_layer_press};
+
+/// Renders the shared 16-icon project picker grid (2 rows of 8); clicking the active icon clears back to default folder.
+pub(crate) fn render_project_icon_picker(
+    id_prefix: &'static str,
+    selected: Option<&str>,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+    on_pick: impl Fn(&mut SeimeiApp, Option<String>, &mut Context<SeimeiApp>) + Clone + 'static,
+) -> Div {
+    let active_key = selected.map(str::trim).filter(|s| !s.is_empty());
+    let reduced = is_reduced_motion();
+    let mut grid = div().w_full().flex().flex_col().gap(px(6.0));
+    for chunk in THREAD_ICON_KEYS.chunks(8) {
+        let mut row = div().w_full().flex().items_center().gap(px(6.0));
+        for &key in chunk {
+            let is_on = active_key == Some(key);
+            let (bg, fg, border_col) = if is_on {
+                (t.primary_container, t.on_primary_container, t.primary)
+            } else {
+                (t.surface_low, t.text_2, t.outline_variant)
+            };
+            let hover = state_layer_hover(fg, bg);
+            let press = state_layer_press(fg, bg);
+            let next_val = if is_on { None } else { Some(key.to_string()) };
+            let on_pick_cb = on_pick.clone();
+            let mut cell = div()
+                .id(ElementId::Name(SharedString::from(format!("{id_prefix}-{key}"))))
+                .flex_1()
+                .h(px(40.0))
+                .rounded(px(M3Shape::MD))
+                .bg(bg)
+                .border_1()
+                .border_color(border_col)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| focus_ring_style(s, t))
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(press))
+                .tooltip(tooltip_view(key, t))
+                .child(icon(project_icon(Some(key)), 20.0, fg))
+                .on_click(cx.listener(move |app, _, _, cx| on_pick_cb(app, next_val.clone(), cx)));
+            if !reduced {
+                cell = cell.transitions(|tr| tr.bg(effects_fast()).border_color(effects_fast()));
+            }
+            row = row.child(cell);
+        }
+        grid = grid.child(row);
+    }
+    grid
+}
 
 /// Highlights case-insensitive occurrences of `query` in `text` using GPUI `StyledText`.
 pub(crate) fn highlight_query_text(text: &str, query: &str, t: &SeimeiTheme) -> StyledText {

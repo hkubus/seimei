@@ -582,6 +582,61 @@ pub struct UserSessionInfo {
     pub extra: serde_json::Map<String, Value>,
 }
 
+/// The 16 shared project thread icon keys supported across all clients; unset or unknown falls back to `"folder"`.
+pub const THREAD_ICON_KEYS: [&str; 16] = [
+    "folder", "code", "terminal", "server", "music", "globe", "bot", "database", "flask", "wrench", "rocket", "book",
+    "cart", "home", "cpu", "shield",
+];
+
+/// Resolves an optional thread icon key to one of the 16 shared keys, defaulting to `"folder"`.
+pub fn normalize_thread_icon_key(raw: Option<&str>) -> &'static str {
+    let key = raw.map(str::trim).unwrap_or("");
+    THREAD_ICON_KEYS.iter().copied().find(|&k| k == key).unwrap_or("folder")
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ThreadCreateRequest {
+    pub name: String,
+    pub cwd: String,
+    pub project: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub instructions: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ThreadPatchRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// `Some("")` clears the icon on the server; `None` leaves the icon unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ThreadInfo {
     pub id: String,
@@ -589,6 +644,8 @@ pub struct ThreadInfo {
     pub name: String,
     #[serde(default)]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub state: String,
     #[serde(default)]
@@ -1093,6 +1150,44 @@ mod tests {
             serde_json::from_str(r#"{"id":"t2","worker_id":"w8","context_pct":0.5}"#).expect("legacy thread decodes");
         assert_eq!(legacy.worker_id.as_deref(), Some("w8"));
         assert_eq!(legacy.context_pct, Some(0.5));
+        assert_eq!(legacy.icon, None);
+        assert!(serde_json::to_value(&legacy).unwrap().get("icon").is_none());
+    }
+
+    #[test]
+    fn thread_icon_normalization_and_payloads_match_server_contract() {
+        assert_eq!(THREAD_ICON_KEYS.len(), 16);
+        for key in THREAD_ICON_KEYS {
+            assert_eq!(normalize_thread_icon_key(Some(key)), key);
+        }
+        assert_eq!(normalize_thread_icon_key(Some("  rocket  ")), "rocket");
+        assert_eq!(normalize_thread_icon_key(None), "folder");
+        assert_eq!(normalize_thread_icon_key(Some("")), "folder");
+        assert_eq!(normalize_thread_icon_key(Some("unknown-key")), "folder");
+
+        let th: ThreadInfo = serde_json::from_str(r#"{"id":"t1","name":"Api","icon":"rocket"}"#).unwrap();
+        assert_eq!(th.icon.as_deref(), Some("rocket"));
+        assert_eq!(serde_json::to_value(&th).unwrap()["icon"], serde_json::json!("rocket"));
+
+        let create = ThreadCreateRequest {
+            name: "Api".into(),
+            cwd: "/srv/api".into(),
+            project: "api".into(),
+            icon: Some("server".into()),
+            mode: "default".into(),
+            ..Default::default()
+        };
+        let cv = serde_json::to_value(&create).unwrap();
+        assert_eq!(cv["icon"], serde_json::json!("server"));
+
+        let create_unset = ThreadCreateRequest { name: "Api".into(), ..Default::default() };
+        assert!(serde_json::to_value(&create_unset).unwrap().get("icon").is_none());
+
+        let clear = ThreadPatchRequest { icon: Some(String::new()), ..Default::default() };
+        assert_eq!(serde_json::to_value(&clear).unwrap()["icon"], serde_json::json!(""));
+
+        let keep = ThreadPatchRequest { pinned: Some(true), ..Default::default() };
+        assert!(serde_json::to_value(&keep).unwrap().get("icon").is_none());
     }
 
     #[test]

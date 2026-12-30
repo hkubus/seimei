@@ -16,6 +16,7 @@ use serde_json::Value;
 pub enum Tab {
     Chat,
     Search,
+    Tasks,
     Agents,
     Watches,
     Files,
@@ -27,6 +28,7 @@ impl Tab {
     pub fn from_slug(s: &str) -> Self {
         match s.trim_start_matches('#') {
             "search" => Tab::Search,
+            "tasks" => Tab::Tasks,
             "agents" => Tab::Agents,
             "watches" => Tab::Watches,
             "files" => Tab::Files,
@@ -40,6 +42,7 @@ impl Tab {
         match self {
             Tab::Chat => "chat",
             Tab::Search => "search",
+            Tab::Tasks => "tasks",
             Tab::Agents => "agents",
             Tab::Watches => "watches",
             Tab::Files => "files",
@@ -52,6 +55,7 @@ impl Tab {
         match self {
             Tab::Chat => brand.to_string(),
             Tab::Search => "Search".into(),
+            Tab::Tasks => "Tasks".into(),
             Tab::Agents => "Agents".into(),
             Tab::Watches => "Watches".into(),
             Tab::Files => "Files".into(),
@@ -65,7 +69,6 @@ impl Tab {
 pub enum ChatLane {
     Chat,
     Trajectory,
-    Tasks,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +106,7 @@ pub struct ProjectSuggestion {
 #[derive(Clone, Debug, Default)]
 pub struct ThreadFormState {
     pub editing_id: Option<String>,
+    pub icon: Option<String>,
     pub harness: String,
     pub model: String,
     pub effort: String,
@@ -419,7 +423,7 @@ pub struct UiState {
     pub thread_metrics: Option<Value>,
     pub open_agent_thread_groups: HashMap<String, bool>,
     pub agents_show_archived: bool,
-    pub agents_show_all_finished: bool,
+    pub agents_finished_open: bool,
     pub agents_archive_query: String,
     pub agent_row_menu: Option<RowContextMenu>,
     pub detail_drafts: HashMap<String, String>,
@@ -594,7 +598,7 @@ impl Default for UiState {
             thread_metrics: None,
             open_agent_thread_groups: HashMap::new(),
             agents_show_archived: false,
-            agents_show_all_finished: false,
+            agents_finished_open: false,
             agents_archive_query: String::new(),
             agent_row_menu: None,
             detail_drafts: HashMap::new(),

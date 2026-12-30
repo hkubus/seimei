@@ -9,7 +9,7 @@ use seimei_client::format::now_secs;
 use serde_json::Value;
 
 use super::SeimeiApp;
-use crate::state::{ChatLane, Tab};
+use crate::state::Tab;
 
 const USAGE_CACHE_TTL: Duration = Duration::from_secs(15);
 const TASKS_CACHE_KEY: &str = "tasks";
@@ -229,7 +229,7 @@ impl SeimeiApp {
 
     /// Exits the Tasks archive sub-view on Escape when active; returns true if handled.
     pub(crate) fn handle_tasks_escape(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.state.tab == Tab::Chat && self.state.lane == ChatLane::Tasks && self.state.tasks_show_archived {
+        if self.state.tab == Tab::Tasks && self.state.tasks_show_archived {
             self.close_tasks_archive(cx);
             return true;
         }

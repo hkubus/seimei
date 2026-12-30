@@ -1615,7 +1615,7 @@ impl SeimeiApp {
     /// Reconciles stale views and metadata when SSE transitions from away back to online (`P1-A06`).
     fn on_stream_reconnected(&mut self, cx: &mut Context<Self>) {
         self.update_presence(None);
-        if self.state.tab == Tab::Chat && self.state.lane == ChatLane::Tasks {
+        if self.state.tab == Tab::Tasks {
             self.refresh_tasks(cx);
         }
         if self.state.commands.is_empty()
@@ -1722,7 +1722,6 @@ impl SeimeiApp {
                 match self.state.lane {
                     ChatLane::Chat => self.scroll_chat_to_bottom_soon(cx),
                     ChatLane::Trajectory => self.scroll_traj_to_bottom_soon(cx),
-                    ChatLane::Tasks => {}
                 }
             }
         } else if tab == Tab::Search && self.search_input.read(cx).value().trim().is_empty() {
@@ -1741,7 +1740,6 @@ impl SeimeiApp {
         match lane {
             ChatLane::Chat if self.state.chat_pinned => self.scroll_chat_to_bottom_soon(cx),
             ChatLane::Trajectory if self.state.chat_pinned => self.scroll_traj_to_bottom_soon(cx),
-            ChatLane::Tasks => self.refresh_tasks(cx),
             _ => {}
         }
         cx.notify();
@@ -1749,7 +1747,7 @@ impl SeimeiApp {
 
     pub(super) fn on_tab_entered(&mut self, tab: Tab, cx: &mut Context<Self>) {
         match tab {
-            Tab::Chat if self.state.lane == ChatLane::Tasks => self.refresh_tasks(cx),
+            Tab::Tasks => self.refresh_tasks(cx),
             Tab::Watches => self.refresh_watches(cx),
             Tab::Files => self.refresh_gallery(cx),
             Tab::Usage => self.refresh_usage(cx),
@@ -1820,7 +1818,6 @@ impl SeimeiApp {
                             match app.state.lane {
                                 ChatLane::Chat => app.chat_scroll.scroll_to_bottom(),
                                 ChatLane::Trajectory => app.traj_scroll.scroll_to_bottom(),
-                                ChatLane::Tasks => {}
                             }
                         }
                         cx.notify();
@@ -2076,8 +2073,7 @@ impl SeimeiApp {
                 editable_focused: self.is_editable_focused(window, cx),
                 on_tasks: self.state.detail.is_none()
                     && self.state.open_swarm_id.is_none()
-                    && self.state.tab == Tab::Chat
-                    && self.state.lane == ChatLane::Tasks,
+                    && self.state.tab == Tab::Tasks,
                 voice_call_active: self.state.voice_call.as_ref().is_some_and(|v| v.active),
                 offline: !self.state.online,
                 has_open_secret_card: has_open_secret_card(evs, &self.state.approval_outcomes),
@@ -2127,7 +2123,7 @@ impl SeimeiApp {
         }
     }
     fn update_scrolled_flag(&mut self) {
-        let chat_near_bottom = if self.state.tab == Tab::Chat && self.state.lane != ChatLane::Tasks {
+        let chat_near_bottom = if self.state.tab == Tab::Chat {
             let handle = if self.state.lane == ChatLane::Trajectory { &self.traj_scroll } else { &self.chat_scroll };
             let max_y: f32 = handle.max_offset().y.into();
             let cur_y: f32 = (-handle.offset().y).into();
@@ -2136,8 +2132,7 @@ impl SeimeiApp {
             true
         };
         let page_scroll_top_px: f32 = (-self.page_scroll.offset().y).into();
-        self.state.scrolled =
-            header::compute_scrolled(self.state.tab, self.state.lane, chat_near_bottom, page_scroll_top_px);
+        self.state.scrolled = header::compute_scrolled(self.state.tab, chat_near_bottom, page_scroll_top_px);
     }
     pub(crate) fn clear_before_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
@@ -2220,8 +2215,7 @@ impl Render for SeimeiApp {
         }
 
         let voice_call_active = self.state.voice_call.as_ref().is_some_and(|v| v.active);
-        let chat_shows_callbar =
-            self.state.tab == Tab::Chat && self.state.lane != ChatLane::Tasks && !self.state.has_open_page();
+        let chat_shows_callbar = self.state.tab == Tab::Chat && !self.state.has_open_page();
 
         let content_pane = div()
             .relative()
@@ -2232,7 +2226,6 @@ impl Render for SeimeiApp {
             .flex_col()
             .bg(theme.surface)
             .child(header::render_header_responsive(self, viewport, cx))
-            .when(self.state.tab == Tab::Chat, |el| el.child(header::render_lane_tabs_responsive(self, viewport, cx)))
             .child(self.screen_view.clone())
             .when(voice_call_active && !chat_shows_callbar && !self.state.has_open_page(), |el| {
                 el.child(
@@ -2274,7 +2267,6 @@ impl Render for SeimeiApp {
                 root = root.child(views::agents::render_detail_context_menu(self, menu, viewport, cx));
             }
         } else if self.state.tab == Tab::Chat
-            && self.state.lane != ChatLane::Tasks
             && let Some(menu) = &self.state.chat_context_menu
         {
             let is_traj = self.state.lane == ChatLane::Trajectory;
@@ -2355,8 +2347,7 @@ impl Render for SeimeiApp {
         }
 
         if let Some(snack) = self.state.snack.clone() {
-            let has_composer =
-                self.state.has_open_page() || (self.state.tab == Tab::Chat && self.state.lane != ChatLane::Tasks);
+            let has_composer = self.state.has_open_page() || self.state.tab == Tab::Chat;
             let bottom_px = snackbar_bottom_offset(has_composer, None, voice_call_active);
             root = root.child(snackbar_view_positioned(
                 snack,
@@ -2628,7 +2619,9 @@ mod tests {
         }
 
         // 5. All tabs + archive inputs + overlays (Search, Agents, Tasks, Usage, Watches, Files, Settings).
-        for tab in [Tab::Chat, Tab::Agents, Tab::Usage, Tab::Search, Tab::Watches, Tab::Files, Tab::Settings] {
+        for tab in
+            [Tab::Chat, Tab::Tasks, Tab::Agents, Tab::Usage, Tab::Search, Tab::Watches, Tab::Files, Tab::Settings]
+        {
             win.update(|app, _, cx| {
                 app.state.authenticated = true;
                 app.state.tab = tab;
@@ -3068,6 +3061,54 @@ mod tests {
             (max_end + off_end).abs() <= 2.0,
             "expected animate_to_bottom to settle at bottom, max={max_end} off={off_end}"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn switching_threads_resets_trajectory_lane_to_chat() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-traj-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.threads.push(seimei_client::models::ThreadInfo {
+                id: "t1".into(),
+                name: "Alpha".into(),
+                icon: Some("rocket".into()),
+                ..Default::default()
+            });
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Trajectory;
+            app
+        });
+
+        win.update(|app, _, cx| {
+            app.select_thread(Some("t1".into()), false, None, cx);
+            assert_eq!(app.state.active_thread.as_deref(), Some("t1"));
+            assert_eq!(app.state.lane, ChatLane::Chat);
+
+            app.set_lane(ChatLane::Trajectory, cx);
+            assert_eq!(app.state.lane, ChatLane::Trajectory);
+
+            app.select_thread(None, false, None, cx);
+            assert_eq!(app.state.active_thread, None);
+            assert_eq!(app.state.lane, ChatLane::Chat);
+
+            // Explicit goto preserves Trajectory.
+            app.select_thread(Some("t1".into()), false, Some((ChatLane::Trajectory, 1)), cx);
+            assert_eq!(app.state.lane, ChatLane::Trajectory);
+        });
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

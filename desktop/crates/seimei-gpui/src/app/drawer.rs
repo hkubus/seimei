@@ -7,11 +7,11 @@ use gpui::{
     AnimationExt, AnyElement, Context, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent, SharedString, Stateful,
     div, linear_color_stop, linear_gradient, px,
 };
-use seimei_client::format::{now_ms, now_secs, phase_ms, reset_clock_local, shape_of, short_elapsed, when_local};
+use seimei_client::format::{now_ms, now_secs, phase_ms, shape_of, short_elapsed, when_local};
 
 use crate::app::SeimeiApp;
 use crate::app::header::{main_pending_cards_count, seimei_news_count};
-use crate::assets::{Icon, icon};
+use crate::assets::{Icon, icon, project_icon};
 use crate::components::widgets::{count_badge, focus_ring_style, handle_tab_traversal, tooltip_view};
 use crate::motion::{drawer_enter_animation, effects_fast, is_reduced_motion, scrim_fade_animation};
 use crate::shapes::{circular_ring_animated, shaped_badge};
@@ -19,7 +19,6 @@ use crate::state::{ChatLane, DetailKind, RowContextMenu, RowMenuKind, Tab, UiSta
 use crate::theme::{AlphaExt, M3Shape, M3Type, SeimeiTheme, state_layer_hover, state_layer_press, tabular_font};
 
 const RECENT_AGENTS: usize = 4;
-const RECENT_WATCHES: usize = 3;
 const WATCH_REFRESH_THROTTLE_MS: u64 = 3000;
 
 static LAST_WATCH_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
@@ -44,7 +43,6 @@ pub fn scroll_active_tab_to_rest(app: &mut SeimeiApp, cx: &mut Context<SeimeiApp
             ChatLane::Trajectory => {
                 crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::TRAJ, &app.traj_scroll, cx)
             }
-            ChatLane::Tasks => crate::smooth_scroll::animate_to_top(crate::smooth_scroll::PAGE, &app.page_scroll, cx),
         }
     } else {
         crate::smooth_scroll::animate_to_top(crate::smooth_scroll::PAGE, &app.page_scroll, cx);
@@ -403,6 +401,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                         .active(move |s| s.bg(press_bg)),
                 )
                 .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .child(icon(project_icon(th.icon.as_deref()), 20.0, lbl_col))
                 .child(div().flex_1().min_w_0().truncate().child(th.name.clone()))
                 .on_click(cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)))
                 .on_mouse_down(
@@ -517,6 +516,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                                 .active(move |s| s.bg(press_bg)),
                         )
                         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                        .child(icon(project_icon(th.icon.as_deref()), 20.0, fg))
                         .child(div().flex_1().min_w_0().truncate().child(th.name.clone()))
                         .on_click(
                             cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)),
@@ -547,7 +547,7 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
         list = list.child(tree);
     }
 
-    // Search item.
+    // Search and Tasks items.
     list = list.child(divider(t));
     let search_on = tab == Tab::Search && !has_open_page;
     list = list.child(
@@ -556,85 +556,86 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
             .child(div().flex_1().truncate().child("Search"))
             .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Search, cx))),
     );
+    let tasks_on = tab == Tab::Tasks && !has_open_page;
+    list = list.child(
+        drawer_item("nav-tasks", tasks_on, t)
+            .child(icon(Icon::Tasks, 22.0, if tasks_on { t.on_primary_container } else { t.text_3 }))
+            .child(div().flex_1().truncate().child("Tasks"))
+            .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Tasks, cx))),
+    );
 
-    // Agents section (top 4 prioritized: ask -> work -> newest; swarm members collapse into their swarm row).
+    // Agents section (top 4 prioritized: ask -> work -> newest, grouped under compact project subheadings).
     list = list.child(divider(t)).child(
         section_head("nav-agents", "Agents", tab == Tab::Agents && !has_open_page, t)
             .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Agents, cx))),
     );
-    for ag in recent_drawer_agents(app) {
-        let active = match (&ag.kind, open, open_swarm) {
-            (AgentRef::Worker(id), Some(DetailKind::Worker(oid)), _) => id == oid,
-            (AgentRef::Session(pid), Some(DetailKind::Session(opid)), _) => pid == opid,
-            (AgentRef::Swarm(id), _, Some(oid)) => id == oid,
-            _ => false,
-        };
-        let time_txt = if ag.state == "done" { when_local(ag.since, now) } else { short_elapsed(ag.since, now) };
-        let badge = mini_agent_tile(&ag, t, app.freeze_motion);
-        let name_color = if ag.state == "ask" { t.warn } else { t.text };
-        let kind_click = ag.kind.clone();
-        let row = drawer_item(ElementId::Name(SharedString::from(format!("nav-ag-{}", ag.key))), active, t)
-            .child(badge)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_color(name_color)
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .child(ag.name),
-                    )
-                    .when(!ag.project.is_empty(), |el| {
-                        el.child(
+    for (proj, agents) in group_drawer_agents(recent_drawer_agents(app)) {
+        list = list.child(
+            M3Type::LABEL_SM
+                .apply(div().w_full().px(px(16.0)).pt(px(8.0)).pb(px(2.0)).text_color(t.text_3).truncate())
+                .child(proj),
+        );
+        for ag in agents {
+            let active = match (&ag.kind, open, open_swarm) {
+                (AgentRef::Worker(id), Some(DetailKind::Worker(oid)), _) => id == oid,
+                (AgentRef::Session(pid), Some(DetailKind::Session(opid)), _) => pid == opid,
+                (AgentRef::Swarm(id), _, Some(oid)) => id == oid,
+                _ => false,
+            };
+            let time_txt = if ag.state == "done" { when_local(ag.since, now) } else { short_elapsed(ag.since, now) };
+            let badge = mini_agent_tile(&ag, t, app.freeze_motion);
+            let name_color = if ag.state == "ask" { t.warn } else { t.text };
+            let kind_click = ag.kind.clone();
+            let row = drawer_item(ElementId::Name(SharedString::from(format!("nav-ag-{}", ag.key))), active, t)
+                .child(badge)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(6.0))
+                        .child(
                             div()
-                                .flex_1()
-                                .min_w(px(40.0))
-                                .text_size(px(12.0))
-                                .line_height(px(16.0))
-                                .text_color(t.text_2)
+                                .min_w_0()
+                                .text_color(name_color)
+                                .font_weight(FontWeight::MEDIUM)
                                 .truncate()
-                                .child(ag.project),
+                                .child(ag.name),
                         )
-                    }),
-            )
-            .child(trailing_meta(time_txt, t.text_3))
-            .on_click(cx.listener(move |app, _, _, cx| match &kind_click {
-                AgentRef::Worker(id) => app.open_worker_detail(id.clone(), cx),
-                AgentRef::Session(pid) => app.open_session_detail(*pid, cx),
-                AgentRef::Swarm(id) => app.open_swarm_detail(id.clone(), cx),
-            }));
-        list = list.child(row);
+                        .when(!ag.sub.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(40.0))
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .text_color(t.text_2)
+                                    .truncate()
+                                    .child(ag.sub),
+                            )
+                        }),
+                )
+                .child(trailing_meta(time_txt, t.text_3))
+                .on_click(cx.listener(move |app, _, _, cx| match &kind_click {
+                    AgentRef::Worker(id) => app.open_worker_detail(id.clone(), cx),
+                    AgentRef::Session(pid) => app.open_session_detail(*pid, cx),
+                    AgentRef::Swarm(id) => app.open_swarm_detail(id.clone(), cx),
+                }));
+            list = list.child(row);
+        }
     }
 
-    // Watches section (22px icons + trailing due(w.at) on timers matching web/drawer.js:195-206).
-    list = list.child(divider(t)).child(
-        section_head("nav-watches", "Watches", tab == Tab::Watches && !has_open_page, t)
-            .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Watches, cx))),
-    );
-    for w in app.state.watches.iter().take(RECENT_WATCHES) {
-        let ic = match w.group.as_str() {
-            "time" => Icon::Timer,
-            "exits" => Icon::Terminal,
-            "hook" => Icon::Webhook,
-            "reboot" => Icon::Reboot,
-            _ => Icon::Bell,
-        };
-        let due_txt = if w.group == "time" { w.at.map(|ts| reset_clock_local(ts, now)) } else { None };
-        let mut row = drawer_item(ElementId::Name(SharedString::from(format!("nav-watch-{}", w.id))), false, t)
-            .child(icon(ic, 22.0, t.text_3))
-            .child(div().flex_1().min_w_0().truncate().child(w.title.clone()))
-            .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Watches, cx)));
-        if let Some(due) = due_txt {
-            row = row.child(trailing_meta(due, t.text_3));
-        }
-        list = list.child(row);
+    // Collapsed Watches row with count badge when non-empty.
+    let watches_on = tab == Tab::Watches && !has_open_page;
+    let mut watches_row = drawer_item("nav-watches", watches_on, t)
+        .child(icon(Icon::Bell, 22.0, if watches_on { t.on_primary_container } else { t.text_3 }))
+        .child(div().flex_1().truncate().child("Watches"))
+        .on_click(cx.listener(|app, _, _, cx| handle_nav_tab_click(app, Tab::Watches, cx)));
+    if !app.state.watches.is_empty() {
+        watches_row = watches_row.child(count_badge(app.state.watches.len() as u32, false, t));
     }
+    list = list.child(divider(t)).child(watches_row);
 
     // Files item.
     let files_on = tab == Tab::Files && !has_open_page;
@@ -709,10 +710,36 @@ struct DrawerAgent {
     kind: AgentRef,
     name: String,
     project: String,
+    sub: String,
     state: &'static str,
     end: String,
     bad: bool,
     since: f64,
+}
+
+fn group_drawer_agents(agents: Vec<DrawerAgent>) -> Vec<(String, Vec<DrawerAgent>)> {
+    let mut groups: Vec<(String, Vec<DrawerAgent>)> = Vec::new();
+    for ag in agents {
+        let proj = ag.project.trim();
+        let key = if proj.is_empty() { "general" } else { proj };
+        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| k == key) {
+            list.push(ag);
+        } else {
+            groups.push((key.to_string(), vec![ag]));
+        }
+    }
+    groups
+}
+
+fn swarm_project_label(s: &seimei_client::models::SwarmInfo) -> String {
+    if let Some(name) = s.owner_thread_name.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        return name.to_string();
+    }
+    let cwd = s.cwd.trim().trim_end_matches(['/', '\\']);
+    if let Some(base) = cwd.rsplit(['/', '\\']).next().filter(|v| !v.is_empty()) {
+        return base.to_string();
+    }
+    String::new()
 }
 
 #[derive(Clone, Copy)]
@@ -786,7 +813,8 @@ fn recent_drawer_agents(app: &SeimeiApp) -> Vec<DrawerAgent> {
                     key: format!("sw:{}", s.id),
                     kind: AgentRef::Swarm(s.id.clone()),
                     name: if s.title.is_empty() { "Swarm".into() } else { s.title.clone() },
-                    project: sub,
+                    project: swarm_project_label(s),
+                    sub,
                     state,
                     end: s.status.clone(),
                     bad: s.status == "stopped",
@@ -795,12 +823,19 @@ fn recent_drawer_agents(app: &SeimeiApp) -> Vec<DrawerAgent> {
             }
             DrawerEntryKind::Worker => {
                 let w = &app.state.workers[idx];
-                let proj = w.project.as_deref().unwrap_or("");
+                let proj = w
+                    .project
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| w.owner_thread_name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                    .unwrap_or("");
                 DrawerAgent {
                     key: format!("w:{}", w.id),
                     kind: AgentRef::Worker(w.id.clone()),
                     name: w.name.clone(),
-                    project: if proj == w.name { String::new() } else { proj.to_string() },
+                    project: proj.to_string(),
+                    sub: String::new(),
                     state,
                     end: w.state.clone(),
                     bad: w.state == "failed",
@@ -809,12 +844,13 @@ fn recent_drawer_agents(app: &SeimeiApp) -> Vec<DrawerAgent> {
             }
             DrawerEntryKind::Session => {
                 let s = &app.state.sessions[idx];
-                let proj = s.project.as_deref().unwrap_or("");
+                let proj = s.project.as_deref().map(str::trim).unwrap_or("");
                 DrawerAgent {
                     key: format!("s:{}", s.pid),
                     kind: AgentRef::Session(s.pid),
                     name: s.name.clone(),
-                    project: if proj == s.name { String::new() } else { proj.to_string() },
+                    project: proj.to_string(),
+                    sub: String::new(),
                     state,
                     end: s.state.clone(),
                     bad: s.state == "failed",
@@ -897,5 +933,29 @@ mod tests {
 
         s.tab = Tab::Agents;
         assert!(!should_scroll_tab_to_rest(&s, Tab::Agents));
+    }
+
+    #[test]
+    fn group_drawer_agents_groups_by_project_preserving_priority_order() {
+        let mk = |key: &str, name: &str, project: &str| DrawerAgent {
+            key: key.into(),
+            kind: AgentRef::Worker(key.into()),
+            name: name.into(),
+            project: project.into(),
+            sub: String::new(),
+            state: "work",
+            end: "running".into(),
+            bad: false,
+            since: 1.0,
+        };
+        let grouped = group_drawer_agents(vec![
+            mk("w1", "a", "seimei"),
+            mk("w2", "b", ""),
+            mk("w3", "c", "seimei"),
+            mk("w4", "d", "infra"),
+        ]);
+        let summary: Vec<(&str, Vec<&str>)> =
+            grouped.iter().map(|(p, xs)| (p.as_str(), xs.iter().map(|x| x.name.as_str()).collect())).collect();
+        assert_eq!(summary, vec![("seimei", vec!["a", "c"]), ("general", vec!["b"]), ("infra", vec!["d"])]);
     }
 }
