@@ -1005,15 +1005,15 @@
     "properties": {
      "name": {
       "type": "string",
-      "description": "its file name: a-z, 0-9, _ and -, like ha_token"
+      "description": "its file name: a-z, 0-9, _ and -, like api_token"
      },
      "label": {
       "type": "string",
-      "description": "what it is, as the card names it: Home Assistant token"
+      "description": "what it is, as the card names it: Service API token"
      },
      "reason": {
       "type": "string",
-      "description": "what it is for: for the homeassistant plugin's token_file"
+      "description": "what it is for: for a plugin's token_file"
      },
      "multiline": {
       "type": "boolean",

@@ -1,4 +1,0 @@
-# The Home Assistant plugin, built into seimei: the harness starts `seimei plugin homeassistant` for each session that has it.
-name = "homeassistant"
-command = "seimei"
-args = ["plugin", "homeassistant"]

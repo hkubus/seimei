@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn names_are_plain_file_names() {
-        for good in ["ha_token", "pbs-key", "a", "x1"] {
+        for good in ["api_token", "peer-key", "a", "x1"] {
             assert_eq!(check_name(good), Ok(()), "{good}");
         }
         let long = "a".repeat(41);

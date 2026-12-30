@@ -1925,14 +1925,9 @@ dependencies = [
  "seimei-core",
  "seimei-plugin-browser",
  "seimei-plugin-desktop",
- "seimei-plugin-homeassistant",
  "seimei-plugin-music",
- "seimei-plugin-pbs",
  "seimei-plugin-peers",
- "seimei-plugin-proxmox",
  "seimei-plugin-queue",
- "seimei-plugin-t3code",
- "seimei-plugin-uptimekuma",
  "seimei-plugin-watch",
  "seimei-server",
  "serde",
@@ -1998,19 +1993,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "seimei-plugin-homeassistant"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "regex",
- "reqwest",
- "seimei-core",
- "serde_json",
- "tokio",
- "toml",
-]
-
-[[package]]
 name = "seimei-plugin-music"
 version = "0.3.2"
 dependencies = [
@@ -2018,19 +2000,6 @@ dependencies = [
  "seimei-core",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "seimei-plugin-pbs"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "openssl",
- "seimei-core",
- "seimei-plugin-proxmox",
- "serde_json",
- "tokio",
- "toml",
 ]
 
 [[package]]
@@ -2050,26 +2019,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "seimei-plugin-proxmox"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "chrono",
- "form_urlencoded",
- "futures-util",
- "http-body-util",
- "hyper",
- "hyper-util",
- "native-tls",
- "openssl",
- "seimei-core",
- "serde_json",
- "tokio",
- "tokio-native-tls",
- "toml",
-]
-
-[[package]]
 name = "seimei-plugin-queue"
 version = "0.3.2"
 dependencies = [
@@ -2078,33 +2027,6 @@ dependencies = [
  "seimei-core",
  "serde_json",
  "tokio",
- "toml",
-]
-
-[[package]]
-name = "seimei-plugin-t3code"
-version = "0.1.0"
-dependencies = [
- "seimei-core",
- "serde_json",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "seimei-plugin-uptimekuma"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "native-tls",
- "openssl",
- "regex",
- "reqwest",
- "seimei-core",
- "serde_json",
- "tokio",
- "tokio-native-tls",
- "tokio-tungstenite",
  "toml",
 ]
 

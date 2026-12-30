@@ -623,7 +623,6 @@ fn main() {
                     seimei_core::agy::evict_idle();
                     seimei_core::vibe::evict_idle();
                     seimei_core::transcripts::evict_idle();
-                    seimei_core::t3_code::evict_idle();
                     seimei_core::sessions::evict_idle();
                     seimei_core::workers::harness::evict_idle();
                     if let Some(asr) = &trim_app.asr {

@@ -1,4 +1,0 @@
-# The Proxmox Backup Server plugin, built into seimei: the harness starts `seimei plugin pbs` for each session that has it.
-name = "pbs"
-command = "seimei"
-args = ["plugin", "pbs"]

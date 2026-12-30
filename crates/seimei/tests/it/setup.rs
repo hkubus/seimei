@@ -77,8 +77,8 @@ fn text(o: &Output) -> String {
 #[test]
 fn setup_first_run_then_again() {
     let h = Home::new("first");
-    // port, origin, about, plan, terminal, eleven plugins (desktop, browser, music, queue, watch, homeassistant, proxmox, pbs, uptimekuma, t3code, peers: only music), a too-short password, then a good one twice, the terminal bridge, start now.
-    let answers = "9100\nhttps://seimei.example.net\ntest box\npro\nfoot -D {cwd} -T {title}\nn\nn\ny\n\n\nn\nn\nn\nn\nn\nn\nshort\nshort\n\
+    // port, origin, about, plan, terminal, six plugins (desktop, browser, music, queue, watch, peers: only music), a too-short password, then a good one twice, the terminal bridge, start now.
+    let answers = "9100\nhttps://seimei.example.net\ntest box\npro\nfoot -D {cwd} -T {title}\nn\nn\ny\n\n\nn\nshort\nshort\n\
                    correct horse\ncorrect horse\ny\ny\n";
     let o = h.run(&["setup"], answers);
     let out = text(&o);
@@ -86,22 +86,7 @@ fn setup_first_run_then_again() {
     assert!(out.contains("Claude Code 2.1.296 found"), "{out}");
     // Every built-in is asked, in its order, and nothing else is: a plugin left out or added would shift the answers.
     let names = seimei::BUILTINS.map(|f| f.name);
-    assert_eq!(
-        names,
-        [
-            "desktop",
-            "browser",
-            "music",
-            "queue",
-            "watch",
-            "homeassistant",
-            "proxmox",
-            "pbs",
-            "uptimekuma",
-            "t3code",
-            "peers"
-        ]
-    );
+    assert_eq!(names, ["desktop", "browser", "music", "queue", "watch", "peers"]);
     let asked = String::from_utf8_lossy(&o.stderr);
     let mut rest = &asked[..];
     for f in &seimei::BUILTINS {
@@ -111,7 +96,7 @@ fn setup_first_run_then_again() {
         let enable = rest.starts_with(". Enable [y/N]: ") || rest.starts_with(" (found). Enable [y/N]: ");
         assert!(enable, "{} is asked whether to enable it: {rest}", f.name);
     }
-    assert_eq!(asked.matches(". Enable [y/N]: ").count(), 11, "{asked}");
+    assert_eq!(asked.matches(". Enable [y/N]: ").count(), 6, "{asked}");
     // Both short ones are refused, and only they: the plugins' answers end where the password's begin.
     assert_eq!(out.matches("use at least 8 characters").count(), 2, "{out}");
 

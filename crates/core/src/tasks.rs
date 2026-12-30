@@ -104,18 +104,6 @@ pub struct Task {
     /// When seimei asked whether this paused item is dead, or the user kept it (an update with just the id): it is not asked about again until it moves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<f64>,
-    /// External provider mirroring this item (e.g. "t3code"); None for manual and shikigami tasks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-    /// Provider's own stable unique id, used to deduplicate mirrored items across sync ticks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_id: Option<String>,
-    /// Git branch or worktree name associated with a mirrored item, when known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    /// Synthetic session key for a live mirrored session so clients can open its page.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_pid: Option<i64>,
     /// Crisp 1-line resume state or parked reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -315,8 +303,6 @@ impl Board {
                         t.title.as_str(),
                         t.project.as_str(),
                         t.owner.as_str(),
-                        t.branch.as_deref().unwrap_or(""),
-                        t.source.as_deref().unwrap_or(""),
                         t.note.as_deref().unwrap_or(""),
                     ]
                     .iter()
@@ -420,10 +406,6 @@ impl Board {
             updated: at,
             shipped: false,
             asked: None,
-            source: None,
-            external_id: None,
-            branch: None,
-            session_pid: None,
             note,
             note_manual,
             drift_reminded: None,
@@ -839,157 +821,6 @@ impl Board {
         self.changed();
     }
 
-    // ---------- mirroring external sources ----------
-
-    fn external_index(&self, source: &str, external_id: &str) -> Option<usize> {
-        self.data
-            .tasks
-            .iter()
-            .position(|t| t.source.as_deref() == Some(source) && t.external_id.as_deref() == Some(external_id))
-    }
-
-    fn restore_external(&mut self, source: &str, external_id: &str) -> Option<usize> {
-        if self.archived_count == 0 {
-            return None;
-        }
-        let mut archive = self.load_archive();
-        let a = archive
-            .iter()
-            .position(|t| t.source.as_deref() == Some(source) && t.external_id.as_deref() == Some(external_id))?;
-        let t = archive.remove(a);
-        self.archived_count = archive.len();
-        self.save_archive(&archive);
-        self.project(&t.project.clone());
-        self.data.tasks.push(t);
-        Some(self.data.tasks.len() - 1)
-    }
-
-    fn unique_external_id(&self, base: &str) -> String {
-        let mut candidate = base.to_string();
-        let mut n = 2u32;
-        while self.data.tasks.iter().any(|t| t.id == candidate) {
-            candidate = format!("{base}-{n}");
-            n += 1;
-        }
-        candidate
-    }
-
-    /// Reconcile active mirrored items from `source` against the board without touching manual or shikigami tasks.
-    /// Items absent from `items` are marked done; unchanged ticks write nothing and emit no board event.
-    pub fn sync_external(&mut self, source: &str, items: &[ExternalTask]) -> bool {
-        let at = now();
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let mut touched_projects: Vec<String> = vec![];
-        let mut touch = |proj: &str| {
-            if !touched_projects.iter().any(|p| p == proj) {
-                touched_projects.push(proj.to_string());
-            }
-        };
-        let mut changed = false;
-
-        for item in items {
-            if item.external_id.is_empty() || item.id.is_empty() || !STATES.contains(&item.state.as_str()) {
-                continue;
-            }
-            if !seen.insert(item.external_id.as_str()) {
-                continue;
-            }
-            let existing = match self.external_index(source, &item.external_id) {
-                Some(i) => Some(i),
-                None => self.restore_external(source, &item.external_id).inspect(|_| {
-                    changed = true;
-                }),
-            };
-            if let Some(i) = existing {
-                let needs_update = {
-                    let t = &self.data.tasks[i];
-                    t.title != item.title
-                        || t.project != item.project
-                        || t.owner != item.owner
-                        || t.state != item.state
-                        || t.branch != item.branch
-                        || t.session_pid != item.session_pid
-                };
-                if !needs_update {
-                    continue;
-                }
-                let old_project = self.data.tasks[i].project.clone();
-                if self.data.tasks[i].owner != item.owner {
-                    self.data.tasks[i].pos = self.last(&item.owner) + 1;
-                }
-                let t = &mut self.data.tasks[i];
-                t.title = item.title.clone();
-                t.project = item.project.clone();
-                t.owner = item.owner.clone();
-                t.branch = item.branch.clone();
-                t.session_pid = item.session_pid;
-                set_state(t, &item.state);
-                t.updated = at;
-                if old_project != item.project {
-                    touch(&old_project);
-                }
-                self.project(&item.project);
-                touch(&item.project);
-                changed = true;
-            } else {
-                let id = self.unique_external_id(&item.id);
-                let pos = self.last(&item.owner) + 1;
-                self.project(&item.project);
-                self.data.tasks.push(Task {
-                    id,
-                    title: item.title.clone(),
-                    project: item.project.clone(),
-                    owner: item.owner.clone(),
-                    state: item.state.clone(),
-                    done_at: (item.state == "done").then_some(at),
-                    worker: None,
-                    linked: None,
-                    wstate: None,
-                    steps: vec![],
-                    pos,
-                    since: Some(at),
-                    created: at,
-                    updated: at,
-                    shipped: false,
-                    asked: None,
-                    source: Some(source.into()),
-                    external_id: Some(item.external_id.clone()),
-                    branch: item.branch.clone(),
-                    session_pid: item.session_pid,
-                    note: None,
-                    note_manual: false,
-                    drift_reminded: None,
-                    swarm_id: None,
-                    swarm_title: None,
-                    other: Map::new(),
-                });
-                touch(&item.project);
-                changed = true;
-            }
-        }
-
-        for t in &mut self.data.tasks {
-            if t.source.as_deref() != Some(source) || t.state == "done" {
-                continue;
-            }
-            if t.external_id.as_deref().is_none_or(|eid| !seen.contains(eid)) {
-                set_state(t, "done");
-                t.session_pid = None;
-                t.updated = at;
-                touch(&t.project);
-                changed = true;
-            }
-        }
-
-        if changed {
-            for proj in &touched_projects {
-                self.trim(proj);
-            }
-            self.changed();
-        }
-        changed
-    }
-
     fn check_worker_drift(
         &mut self,
         workers: &[(String, String, String)],
@@ -1027,11 +858,7 @@ impl Board {
 
     fn check_review_stale(t: &mut Task, at: f64, out: &mut Vec<String>) -> bool {
         let since = t.since.unwrap_or(t.updated);
-        if t.source.is_none()
-            && t.state == "review"
-            && at - since > REVIEW_STALE
-            && t.drift_reminded.is_none_or(|r| at - r >= DRIFT_REMIND)
-        {
+        if t.state == "review" && at - since > REVIEW_STALE && t.drift_reminded.is_none_or(|r| at - r >= DRIFT_REMIND) {
             let note = t.note.as_deref().map(|n| format!(" [{n}]")).unwrap_or_default();
             out.push(format!("{} has waited for review {:.0} h{note}", t.id, (at - since) / 3600.0));
             t.drift_reminded = Some(at);
@@ -1161,9 +988,6 @@ impl Board {
         let held: Vec<String> = self.data.projects.iter().filter(|p| p.paused).map(|p| p.name.clone()).collect();
         let mut out = vec![];
         for t in &mut self.data.tasks {
-            if t.source.is_some() {
-                continue;
-            }
             let parked = t.state == "paused" || (t.state != "done" && held.contains(&t.project));
             if parked && at - touched(t) > PAUSED_STALE && t.asked.is_none() {
                 t.asked = Some(at);
@@ -1243,21 +1067,20 @@ impl Board {
             for t in live {
                 let next = if nexts.contains(&t.id) { " (next)" } else { "" };
                 let worker = t.worker.as_ref().map(|w| format!(", shikigami {w}")).unwrap_or_default();
-                let branch = t.branch.as_ref().map(|b| format!(", branch {b}")).unwrap_or_default();
                 let done = t.steps.iter().filter(|s| s.state == "completed").count();
                 let steps =
                     if t.steps.is_empty() { String::new() } else { format!(", {done}/{} steps", t.steps.len()) };
                 let parked = t.state == "paused" || p.paused;
                 let idle = at - touched(t);
                 // Once asked about or kept, it is quiet here too.
-                let stale = if t.source.is_none() && parked && idle > PAUSED_STALE && t.asked.is_none() {
+                let stale = if parked && idle > PAUSED_STALE && t.asked.is_none() {
                     format!(", untouched {} days", (idle / 86400.0) as u64)
                 } else {
                     String::new()
                 };
                 let note = t.note.as_deref().map(|n| format!(" [{n}]")).unwrap_or_default();
                 out.push(format!(
-                    "  {} {}{next}: {} ({} #{}{worker}{branch}{steps}{stale}){note}",
+                    "  {} {}{next}: {} ({} #{}{worker}{steps}{stale}){note}",
                     t.id, t.state, t.title, t.owner, t.pos
                 ));
             }
@@ -1468,21 +1291,6 @@ impl<'a> NewTask<'a> {
     }
 }
 
-/// One active item mirrored from an external source onto the task board.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExternalTask {
-    /// Board id for this item (must not collide with #NN or tNN).
-    pub id: String,
-    /// Provider's own stable unique id, used for deduplication across sync ticks.
-    pub external_id: String,
-    pub title: String,
-    pub project: String,
-    pub owner: String,
-    pub state: String,
-    pub branch: Option<String>,
-    pub session_pid: Option<i64>,
-}
-
 /// What an update changes; None leaves a field as it is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fields {
@@ -1560,18 +1368,6 @@ fn set_state(t: &mut Task, state: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn temp_ext_board() -> (PathBuf, Board) {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let id = N.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("seimei-tasks-ext-{}-{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("tasks.json");
-        let board = Board::open(&path, None);
-        (dir, board)
-    }
 
     fn temp_board(name: &str) -> (Board, PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("seimei-tasks-{name}-{}", crate::util::uuid4()));
@@ -1579,62 +1375,6 @@ mod tests {
         let path = dir.join("tasks.json");
         let b = Board::open(&path, None);
         (b, path, dir)
-    }
-
-    fn ext(eid: &str, id: &str, title: &str, project: &str, state: &str) -> ExternalTask {
-        ExternalTask {
-            id: id.into(),
-            external_id: eid.into(),
-            title: title.into(),
-            project: project.into(),
-            owner: "t3code (model-a)".into(),
-            state: state.into(),
-            branch: Some("feat/sync".into()),
-            session_pid: Some(42),
-        }
-    }
-
-    #[test]
-    fn sync_external_upserts_dedups_and_is_quiet_when_unchanged() {
-        let (dir, mut board) = temp_ext_board();
-        let counters_before = board.counters();
-        let items = vec![
-            ext("th-1", "t3:11111111", "First thread", "seimei", "running"),
-            ext("th-1", "t3:11111111", "Duplicate in batch", "seimei", "review"),
-        ];
-        assert!(board.sync_external("t3code", &items));
-        assert_eq!(board.tasks().len(), 1);
-        assert_eq!(board.counters(), counters_before);
-        let t = &board.tasks()[0];
-        assert_eq!(t.id, "t3:11111111");
-        assert_eq!(t.title, "First thread");
-        assert_eq!(t.state, "running");
-        assert_eq!(t.branch.as_deref(), Some("feat/sync"));
-        assert_eq!(t.session_pid, Some(42));
-        assert_eq!(t.source.as_deref(), Some("t3code"));
-        assert_eq!(t.external_id.as_deref(), Some("th-1"));
-        assert!(t.worker.is_none());
-
-        // Identical tick performs no write and returns false.
-        assert!(!board.sync_external("t3code", &items[..1]));
-
-        // State and metadata update in place without duplicating.
-        let mut updated = ext("th-1", "t3:11111111", "Renamed thread", "other-proj", "asks");
-        updated.owner = "t3code (model-b)".into();
-        updated.branch = Some("feat/renamed".into());
-        assert!(board.sync_external("t3code", &[updated]));
-        assert_eq!(board.tasks().len(), 1);
-        let t = &board.tasks()[0];
-        assert_eq!(t.id, "t3:11111111");
-        assert_eq!(t.title, "Renamed thread");
-        assert_eq!(t.project, "other-proj");
-        assert_eq!(t.owner, "t3code (model-b)");
-        assert_eq!(t.state, "asks");
-        assert_eq!(t.branch.as_deref(), Some("feat/renamed"));
-        // Old project with no tasks left is dropped cleanly.
-        assert!(!board.projects().iter().any(|p| p.name == "seimei"));
-        assert!(board.projects().iter().any(|p| p.name == "other-proj"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1722,87 +1462,6 @@ mod tests {
         assert!(!b.find("#1").unwrap().note_manual);
         b.follow_with_note("w1", "done", Some("Ready for review"));
         assert_eq!(b.find("#1").unwrap().note.as_deref(), Some("Ready for review"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sync_external_preserves_manual_and_shikigami_tasks_and_skips_drift() {
-        let (dir, mut board) = temp_ext_board();
-        let manual = board.add(NewTask::new("Manual item", "seimei", YOU)).unwrap();
-        let unnumbered =
-            board.add(NewTask { numbered: false, ..NewTask::new("Note item", "seimei", "seimei") }).unwrap();
-        let shiki = board.attach("w1", "dev", "Fix tests", "seimei", "Fix tests", None).unwrap();
-
-        let items = vec![
-            ext("th-1", "t3:aaaaaaaa", "Thread in review", "seimei", "review"),
-            ext("th-2", "t3:bbbbbbbb", "Paused thread", "seimei", "paused"),
-            // Deliberately propose an id already taken by a manual task to verify disambiguation.
-            ext("th-3", &unnumbered.id, "Collision check", "seimei", "running"),
-        ];
-        assert!(board.sync_external("t3code", &items));
-        assert_eq!(board.tasks().len(), 6);
-        assert_eq!(board.find(&manual.id).unwrap().title, "Manual item");
-        assert_eq!(board.find(&unnumbered.id).unwrap().title, "Note item");
-        assert_eq!(board.find(&shiki.id).unwrap().worker.as_deref(), Some("w1"));
-        let disambiguated = board.tasks().iter().find(|t| t.external_id.as_deref() == Some("th-3")).unwrap();
-        assert_ne!(disambiguated.id, unnumbered.id);
-
-        // External tasks never trigger review drift or paused stale prompts.
-        let far_future = now() + 5.0 * 86400.0;
-        let workers = vec![("w1".into(), "dev".into(), "running".into())];
-        assert_eq!(board.drift(&workers, far_future), None);
-        assert_eq!(board.stale_note(far_future), None);
-
-        // Settling all external tasks leaves manual and shikigami tasks untouched.
-        assert!(board.sync_external("t3code", &[]));
-        assert_eq!(board.find(&manual.id).unwrap().state, "open");
-        assert_eq!(board.find(&unnumbered.id).unwrap().state, "open");
-        assert_eq!(board.find(&shiki.id).unwrap().state, "running");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sync_external_marks_settled_done_and_reopens_from_board_or_archive() {
-        let (dir, mut board) = temp_ext_board();
-        let t1 = ext("th-1", "t3:deadbeef", "Ship feature", "seimei", "running");
-        assert!(board.sync_external("t3code", std::slice::from_ref(&t1)));
-        assert_eq!(board.find("t3:deadbeef").unwrap().state, "running");
-
-        // Thread settles and disappears from the active list -> marked done and session_pid cleared.
-        assert!(board.sync_external("t3code", &[]));
-        let done = board.find("t3:deadbeef").unwrap();
-        assert_eq!(done.state, "done");
-        assert!(done.done_at.is_some());
-        assert_eq!(done.session_pid, None);
-
-        // Repeating empty sync is a no-op.
-        assert!(!board.sync_external("t3code", &[]));
-
-        // Unsettling while still done on the board reopens in place with no duplicate.
-        let mut reopened = t1.clone();
-        reopened.state = "review".into();
-        assert!(board.sync_external("t3code", std::slice::from_ref(&reopened)));
-        assert_eq!(board.tasks().len(), 1);
-        let live = board.find("t3:deadbeef").unwrap();
-        assert_eq!(live.state, "review");
-        assert_eq!(live.done_at, None);
-        assert_eq!(live.session_pid, Some(42));
-
-        // Settle again, age past DONE_SHOWN so it moves to tasks-archive.json, then unsettle again.
-        assert!(board.sync_external("t3code", &[]));
-        board.data.tasks[0].done_at = Some(now() - DONE_SHOWN - 60.0);
-        board.tidy();
-        assert!(board.tasks().is_empty());
-        assert_eq!(board.archived("Ship feature", 10).len(), 1);
-
-        assert!(board.sync_external("t3code", &[t1]));
-        assert_eq!(board.tasks().len(), 1);
-        assert_eq!(board.archived("Ship feature", 10).len(), 0);
-        let restored = board.find("t3:deadbeef").unwrap();
-        assert_eq!(restored.state, "running");
-        assert_eq!(restored.session_pid, Some(42));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

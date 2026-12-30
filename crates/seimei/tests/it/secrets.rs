@@ -96,15 +96,16 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
 
     // The dispatcher asks through its harness (the fake agent CLI): the card names it, and the value is not in it.
     let from = app.events.last_id();
-    let args = json!({"name": "ha_token", "label": "Home Assistant token", "reason": "for the homeassistant plugin's token_file"});
+    let args =
+        json!({"name": "api_token", "label": "Service API token", "reason": "for the service plugin's token_file"});
     app.dispatcher.send(&format!("!call secret {args}"), &[], vec![], &[], None, None);
     let c = card(&app, from).await;
     let aid = c["aid"].as_str().unwrap().to_string();
     assert_eq!(
         (&c["who"], &c["secret"]["name"], &c["secret"]["replaces"]),
-        (&json!("seimei"), &json!("ha_token"), &json!(false))
+        (&json!("seimei"), &json!("api_token"), &json!(false))
     );
-    assert!(c["detail"].as_str().unwrap().starts_with("Home Assistant token\nfor the homeassistant"), "{c}");
+    assert!(c["detail"].as_str().unwrap().starts_with("Service API token\nfor the service"), "{c}");
     assert!(c["expires"].as_f64().is_some(), "{c}");
 
     // The POST needs a login, seimei's own page and an open card; approving it with no value is refused.
@@ -133,13 +134,13 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     let two = json!({"value": "two\nlines"}).to_string();
     let r = http(port, "POST", give(&aid), with(&["Sec-Fetch-Site: same-origin"]), two).await;
     assert_eq!(r.status, 400, "{}", r.body);
-    assert!(!secrets.join("ha_token").exists(), "a refused value writes nothing, and the card stays open");
+    assert!(!secrets.join("api_token").exists(), "a refused value writes nothing, and the card stays open");
     let r = http(port, "POST", give(&aid), with(&["Sec-Fetch-Site: same-origin"]), body.clone()).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(http(port, "POST", give(&aid), with(&[]), body.clone()).await.status, 409, "answered already");
 
     // The file holds the value, without the trailing line break; the agent gets its path, never the value.
-    let file = secrets.join("ha_token");
+    let file = secrets.join("api_token");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), VALUE);
     assert_eq!((mode(&file), mode(&secrets)), (0o600, 0o700));
     let done = || after(&app, from).into_iter().any(|e| e["type"] == "assistant");
@@ -152,7 +153,7 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     let outcome = after(&app, from).into_iter().find(|e| e["type"] == "approval_done").unwrap();
     assert_eq!(outcome["outcome"], "approved");
     let note = after(&app, from).into_iter().find(|e| e["type"] == "system").unwrap();
-    assert_eq!(note["text"], "Saved secret ha_token via Firefox on Linux.");
+    assert_eq!(note["text"], "Saved secret api_token via Firefox on Linux.");
 
     // Nowhere else: the event log, the history, the events stream, the audit log, Settings' list.
     let read = |name: &str| std::fs::read_to_string(state.join(name)).unwrap();
@@ -161,26 +162,26 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     assert!(history.status == 200 && history.body.contains("ask you for a secret"), "{}", history.body);
     assert!(!history.body.contains(VALUE));
     let streamed = stream(port, cookie.clone()).await;
-    assert!(streamed.contains("Saved secret ha_token") && !streamed.contains(VALUE), "{streamed}");
+    assert!(streamed.contains("Saved secret api_token") && !streamed.contains(VALUE), "{streamed}");
     let audit = read("audit.jsonl");
     let line = audit.lines().find(|l| l.contains("mcp__seimei__secret")).expect("the call is audited");
-    assert!(line.contains("ha_token") && line.contains("Home Assistant token"), "{line}");
+    assert!(line.contains("api_token") && line.contains("Service API token"), "{line}");
     assert!(!audit.contains(VALUE));
     let listed = http(port, "GET", "/api/secrets".into(), with(&[]), String::new()).await;
     let listed: Value = serde_json::from_str(&listed.body).unwrap();
     let row = &listed["secrets"][0];
     assert_eq!(
         (&row["name"], &row["label"], &row["by"]),
-        (&json!("ha_token"), &json!("Home Assistant token"), &json!("Firefox on Linux"))
+        (&json!("api_token"), &json!("Service API token"), &json!("Firefox on Linux"))
     );
     assert!(!listed.to_string().contains(VALUE));
 
     // Asked again under the same name, the card says it replaces the value; a key of many lines keeps them.
     let from = app.events.last_id();
-    let task = ask(&app, json!({"name": "ha_token", "label": "New token", "reason": "rotated", "multiline": true}));
+    let task = ask(&app, json!({"name": "api_token", "label": "New token", "reason": "rotated", "multiline": true}));
     let c = card(&app, from).await;
     assert_eq!((&c["secret"]["replaces"], &c["secret"]["multiline"]), (&json!(true), &json!(true)));
-    assert!(c["detail"].as_str().unwrap().ends_with("It replaces the secret given before as ha_token."), "{c}");
+    assert!(c["detail"].as_str().unwrap().ends_with("It replaces the secret given before as api_token."), "{c}");
     let pem = "-----BEGIN KEY-----\r\nAAAA\r\n-----END KEY-----";
     let r = http(port, "POST", give(c["aid"].as_str().unwrap()), with(&[]), json!({"value": pem}).to_string()).await;
     assert_eq!(r.status, 200, "{}", r.body);
@@ -262,15 +263,15 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
     }
 
     // Settings' Delete: the file goes and the chat says so; another site cannot start it.
-    let del = "/api/secrets/ha_token/delete".to_string();
+    let del = "/api/secrets/api_token/delete".to_string();
     let r = http(port, "POST", del.clone(), with(&["Sec-Fetch-Site: cross-site"]), "{}".into()).await;
     assert_eq!(r.status, 403, "{}", r.body);
     let from = app.events.last_id();
     assert_eq!(http(port, "POST", del.clone(), with(&[]), "{}".into()).await.status, 200);
     assert!(!file.exists());
     let note = after(&app, from).into_iter().find(|e| e["type"] == "system").unwrap();
-    assert_eq!(note["text"], "Deleted secret ha_token via Firefox on Linux.");
+    assert_eq!(note["text"], "Deleted secret api_token via Firefox on Linux.");
     assert_eq!(http(port, "POST", del, with(&[]), "{}".into()).await.status, 404);
     let listed = http(port, "GET", "/api/secrets".into(), with(&[]), String::new()).await;
-    assert!(!listed.body.contains("ha_token"), "{}", listed.body);
+    assert!(!listed.body.contains("api_token"), "{}", listed.body);
 }

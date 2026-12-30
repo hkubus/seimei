@@ -238,7 +238,7 @@ pub fn secrets(config: &toml::Table, config_dirs: &[PathBuf], data: &Path, state
     for (k, v) in config {
         walk(v, k, k, &mut out);
     }
-    // A plugin keeps its token or password there by default, as proxmox-token or uptimekuma-token, when its config names no file.
+    // A plugin keeps its token or password there by default, as service-token or monitor-token, when its config names no file.
     for e in config_dirs.iter().flat_map(std::fs::read_dir).flatten().flatten() {
         if secret_name(&e.file_name().to_string_lossy()) {
             out.extend(small_text(&e.path(), MAX_KEY_FILE).map(|t| t.trim().to_string()));
@@ -512,16 +512,16 @@ mod tests {
         std::fs::write(dir.join("kitty-rc.conf"), "remote_control_password \"kitty-pass\" ls\n").unwrap();
         let key = dir.join("openrouter-key");
         std::fs::write(&key, "sk-or-v1-secretvalue\n").unwrap();
-        std::fs::write(dir.join("kuma.tok"), "uk1_kuma-api-key\n").unwrap();
-        std::fs::write(dir.join("kuma.pw"), "kuma-admin-pw\n").unwrap();
+        std::fs::write(dir.join("monitor.tok"), "uk1_monitor-api-key\n").unwrap();
+        std::fs::write(dir.join("monitor.pw"), "monitor-admin-pw\n").unwrap();
         std::fs::write(dir.join("ca.pem"), "not-a-secret-certificate\n").unwrap();
         // The plugins' tokens at their default paths: beside config.toml, or in ~/.config/seimei when XDG_CONFIG_HOME moves config.toml.
-        std::fs::write(dir.join("homeassistant-token"), "ha-long-lived-token\n").unwrap();
+        std::fs::write(dir.join("service-token"), "svc-long-lived-token\n").unwrap();
         let home = dir.join("home-config");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("proxmox-token"), "seimei@pve!seimei=0f1e2d3c-pve-secret\n").unwrap();
-        std::fs::write(home.join("pbs-token"), "seimei@pbs!seimei:0a1b2c3d-pbs-secret\n").unwrap();
-        std::fs::write(home.join("pbs.pem"), "not-a-secret-either\n").unwrap();
+        std::fs::write(home.join("cluster-token"), "seimei@cluster!seimei=0f1e2d3c-cluster-secret\n").unwrap();
+        std::fs::write(home.join("backup-token"), "seimei@backup!seimei:0a1b2c3d-backup-secret\n").unwrap();
+        std::fs::write(home.join("backup.pem"), "not-a-secret-either\n").unwrap();
         // Every key file in the temp folder: the test reads none of the user's.
         let cfg: toml::Table = toml::from_str(&format!(
             r#"
@@ -537,9 +537,9 @@ mod tests {
             headers = {{ Authorization = "Bearer scout_app_abcdef", Accept = "application/json", X-Trace = "Token tr4ce-value" }}
             [plugins.deals]
             url = "https://deals.example/k3y-in-the-path-0123456789/mcp?x=1"
-            [plugins.uptimekuma]
-            token_file = "{none}/kuma.tok"
-            password_file = "{none}/kuma.pw"
+            [plugins.monitor]
+            token_file = "{none}/monitor.tok"
+            password_file = "{none}/monitor.pw"
             ca_file = "{none}/ca.pem"
             [agents.gem]
             command = "gemini"
@@ -565,11 +565,11 @@ mod tests {
             "sk-or-v1-secretvalue",
             "screen-pass",
             "kitty-pass",
-            "uk1_kuma-api-key",
-            "kuma-admin-pw",
-            "ha-long-lived-token",
-            "seimei@pve!seimei=0f1e2d3c-pve-secret",
-            "seimei@pbs!seimei:0a1b2c3d-pbs-secret",
+            "uk1_monitor-api-key",
+            "monitor-admin-pw",
+            "svc-long-lived-token",
+            "seimei@cluster!seimei=0f1e2d3c-cluster-secret",
+            "seimei@backup!seimei:0a1b2c3d-backup-secret",
         ];
         for want in want {
             assert!(got.contains(&want.to_string()), "{want} in {got:?}");
