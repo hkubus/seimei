@@ -227,6 +227,90 @@ fn trailing_meta(text: String, color: gpui::Hsla) -> Div {
     div().flex_none().font(tabular_font()).text_size(px(12.0)).line_height(px(16.0)).text_color(color).child(text)
 }
 
+fn thread_nav_row(
+    th: &seimei_client::models::ThreadInfo,
+    active: bool,
+    archived: bool,
+    reduced: bool,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+) -> Stateful<Div> {
+    let tid = th.id.clone();
+    let is_working = !archived && (th.busy || matches!(th.state.as_str(), "running" | "starting"));
+    let has_cards = !archived && th.pending_cards > 0;
+    let has_unread = !archived && th.unread > 0 && !active;
+    let (base_bg, lbl_col) = if active {
+        (t.primary_container, t.on_primary_container)
+    } else if has_cards {
+        (t.warn_container, t.on_warn_container)
+    } else if archived {
+        (t.text.with_alpha(0.0), t.text_3)
+    } else {
+        (t.text.with_alpha(0.0), t.text_2)
+    };
+    let hover_bg = state_layer_hover(lbl_col, base_bg);
+    let press_bg = state_layer_press(lbl_col, base_bg);
+    let ctx_id = th.id.clone();
+    let ctx_title = th.name.clone();
+    let ctx_pinned = th.pinned;
+    let elem_id = if archived { format!("nav-thread-arch-{}", th.id) } else { format!("nav-thread-{}", th.id) };
+
+    let mut row = M3Type::LABEL_LG
+        .apply(
+            div()
+                .id(ElementId::Name(SharedString::from(elem_id)))
+                .w_full()
+                .min_h(px(48.0))
+                .pl(px(if archived { 28.0 } else { 16.0 }))
+                .pr(px(16.0))
+                .rounded_full()
+                .bg(base_bg)
+                .text_color(lbl_col)
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .cursor_pointer()
+                .focus_visible(|s| focus_ring_style(s, t))
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(press_bg)),
+        )
+        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+        .child(icon(project_icon(th.icon.as_deref()), 20.0, lbl_col))
+        .child(div().flex_1().min_w_0().truncate().child(th.name.clone()))
+        .on_click(cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)))
+        .on_mouse_down(
+            gpui::MouseButton::Right,
+            cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                app.state.agent_row_menu = Some(RowContextMenu {
+                    kind: RowMenuKind::Thread(ctx_id.clone()),
+                    title: ctx_title.clone(),
+                    archived,
+                    pinned: ctx_pinned,
+                    x: ev.position.x.into(),
+                    y: ev.position.y.into(),
+                });
+                cx.notify();
+            }),
+        );
+    if let Some(cwd) = th.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        row = row.tooltip(tooltip_view(cwd.to_string(), t));
+    }
+    if is_working && !has_cards {
+        row = row.child(div().flex_none().size(px(8.0)).rounded_full().bg(if active {
+            t.on_primary_container
+        } else {
+            t.primary
+        }));
+    }
+    if has_cards {
+        row = row.child(count_badge(th.pending_cards, true, t));
+    } else if has_unread {
+        row = row.child(count_badge(th.unread, false, t));
+    }
+    if reduced { row } else { row.transitions(|tr| tr.bg(effects_fast())) }
+}
+
 fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<Div> {
     let t = &app.theme;
     let tab = app.state.tab;
@@ -363,79 +447,9 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
     if has_tree && !collapsed {
         let mut tree = div().w_full().mb(px(4.0)).flex().flex_col().gap(px(2.0));
         for th in open_threads {
-            let tid = th.id.clone();
             let active =
                 tab == Tab::Chat && app.state.active_thread.as_deref() == Some(th.id.as_str()) && !has_open_page;
-            let is_working = th.busy || matches!(th.state.as_str(), "running" | "starting");
-            let has_cards = th.pending_cards > 0;
-            let has_unread = th.unread > 0 && !active;
-            let (base_bg, lbl_col) = if active {
-                (t.primary_container, t.on_primary_container)
-            } else if has_cards {
-                (t.warn_container, t.on_warn_container)
-            } else {
-                (t.text.with_alpha(0.0), t.text_2)
-            };
-            let hover_bg = state_layer_hover(lbl_col, base_bg);
-            let press_bg = state_layer_press(lbl_col, base_bg);
-            let ctx_id = th.id.clone();
-            let ctx_title = th.name.clone();
-            let ctx_pinned = th.pinned;
-
-            let mut row = M3Type::LABEL_LG
-                .apply(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!("nav-thread-{}", th.id))))
-                        .w_full()
-                        .min_h(px(48.0))
-                        .px(px(16.0))
-                        .rounded_full()
-                        .bg(base_bg)
-                        .text_color(lbl_col)
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .cursor_pointer()
-                        .focus_visible(|s| focus_ring_style(s, t))
-                        .hover(move |s| s.bg(hover_bg))
-                        .active(move |s| s.bg(press_bg)),
-                )
-                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                .child(icon(project_icon(th.icon.as_deref()), 20.0, lbl_col))
-                .child(div().flex_1().min_w_0().truncate().child(th.name.clone()))
-                .on_click(cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)))
-                .on_mouse_down(
-                    gpui::MouseButton::Right,
-                    cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        app.state.agent_row_menu = Some(RowContextMenu {
-                            kind: RowMenuKind::Thread(ctx_id.clone()),
-                            title: ctx_title.clone(),
-                            archived: false,
-                            pinned: ctx_pinned,
-                            x: ev.position.x.into(),
-                            y: ev.position.y.into(),
-                        });
-                        cx.notify();
-                    }),
-                );
-            if let Some(cwd) = th.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                row = row.tooltip(tooltip_view(cwd.to_string(), t));
-            }
-            if is_working && !has_cards {
-                row = row.child(div().flex_none().size(px(8.0)).rounded_full().bg(if active {
-                    t.on_primary_container
-                } else {
-                    t.primary
-                }));
-            }
-            if has_cards {
-                row = row.child(count_badge(th.pending_cards, true, t));
-            } else if has_unread {
-                row = row.child(count_badge(th.unread, false, t));
-            }
-            let row = if reduced { row } else { row.transitions(|tr| tr.bg(effects_fast())) };
-            tree = tree.child(row);
+            tree = tree.child(thread_nav_row(th, active, false, reduced, t, cx));
         }
 
         if app.state.threads_archived_count > 0 {
@@ -482,65 +496,10 @@ fn drawer_scroll_body(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Stateful<
                     tb.total_cmp(&ta)
                 });
                 for th in archived_threads {
-                    let tid = th.id.clone();
                     let active = tab == Tab::Chat
                         && app.state.active_thread.as_deref() == Some(th.id.as_str())
                         && !has_open_page;
-                    let ctx_id = th.id.clone();
-                    let ctx_title = th.name.clone();
-                    let ctx_pinned = th.pinned;
-                    let (base_bg, fg) = if active {
-                        (t.primary_container, t.on_primary_container)
-                    } else {
-                        (t.text.with_alpha(0.0), t.text_3)
-                    };
-                    let hover_bg = state_layer_hover(fg, base_bg);
-                    let press_bg = state_layer_press(fg, base_bg);
-                    let mut arow = M3Type::LABEL_LG
-                        .apply(
-                            div()
-                                .id(ElementId::Name(SharedString::from(format!("nav-thread-arch-{}", th.id))))
-                                .w_full()
-                                .min_h(px(48.0))
-                                .pl(px(28.0))
-                                .pr(px(16.0))
-                                .rounded_full()
-                                .bg(base_bg)
-                                .text_color(fg)
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .cursor_pointer()
-                                .focus_visible(|s| focus_ring_style(s, t))
-                                .hover(move |s| s.bg(hover_bg))
-                                .active(move |s| s.bg(press_bg)),
-                        )
-                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                        .child(icon(project_icon(th.icon.as_deref()), 20.0, fg))
-                        .child(div().flex_1().min_w_0().truncate().child(th.name.clone()))
-                        .on_click(
-                            cx.listener(move |app, _, _, cx| app.select_thread(Some(tid.clone()), false, None, cx)),
-                        )
-                        .on_mouse_down(
-                            gpui::MouseButton::Right,
-                            cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                app.state.agent_row_menu = Some(RowContextMenu {
-                                    kind: RowMenuKind::Thread(ctx_id.clone()),
-                                    title: ctx_title.clone(),
-                                    archived: true,
-                                    pinned: ctx_pinned,
-                                    x: ev.position.x.into(),
-                                    y: ev.position.y.into(),
-                                });
-                                cx.notify();
-                            }),
-                        );
-                    if let Some(cwd) = th.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        arow = arow.tooltip(tooltip_view(cwd.to_string(), t));
-                    }
-                    let arow = if reduced { arow } else { arow.transitions(|tr| tr.bg(effects_fast())) };
-                    tree = tree.child(arow);
+                    tree = tree.child(thread_nav_row(th, active, true, reduced, t, cx));
                 }
             }
         }

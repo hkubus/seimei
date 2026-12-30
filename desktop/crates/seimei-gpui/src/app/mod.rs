@@ -65,7 +65,6 @@ type MetaPrefetchTuple = (
     Option<seimei_client::models::AsrStatus>,
     Option<seimei_client::models::VoiceStatus>,
 );
-type MetaPrefetchRx = tokio::sync::oneshot::Receiver<Result<MetaPrefetchTuple, String>>;
 
 /// Retained sidebar view so chat scrolling reuses cached sidebar layout and paint output.
 struct RailView {
@@ -620,11 +619,7 @@ impl SeimeiApp {
                 }
                 match res {
                     Ok(row) => {
-                        if let Some(slot) = app.state.swarms.iter_mut().find(|s| s.id == row.id) {
-                            *slot = row;
-                        } else {
-                            app.state.swarms.push(row);
-                        }
+                        app.upsert_swarm(row, true);
                         if app.state.open_swarm_id.as_deref() == Some(id.as_str()) {
                             app.scroll_swarm_to_bottom_soon(cx);
                         }
@@ -681,11 +676,7 @@ impl SeimeiApp {
                     if let Ok(updated) = serde_json::from_value::<seimei_client::models::SwarmInfo>(v["swarm"].clone())
                         && !updated.id.is_empty()
                     {
-                        if let Some(slot) = app.state.swarms.iter_mut().find(|s| s.id == updated.id) {
-                            *slot = updated;
-                        } else {
-                            app.state.swarms.push(updated);
-                        }
+                        app.upsert_swarm(updated, true);
                     }
                     crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::SWARM, &app.swarm_scroll, cx);
                 }
@@ -703,40 +694,72 @@ impl SeimeiApp {
         cx.notify();
     }
 
-    pub fn request_pause_swarm(&mut self, id: String, cx: &mut Context<Self>) {
-        let body = self.state.swarms.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_default();
+    pub fn confirm(
+        &mut self,
+        headline: impl Into<String>,
+        body: impl Into<String>,
+        confirm_label: impl Into<String>,
+        danger: bool,
+        action: ConfirmAction,
+        cx: &mut Context<Self>,
+    ) {
         self.state.confirm = Some(ConfirmDialog {
-            headline: "Pause this swarm?".into(),
-            body,
-            confirm_label: "Pause".into(),
-            danger: false,
-            action: ConfirmAction::PauseSwarm(id),
+            headline: headline.into(),
+            body: body.into(),
+            confirm_label: confirm_label.into(),
+            danger,
+            action,
         });
         cx.notify();
+    }
+
+    fn upsert_swarm(&mut self, row: seimei_client::models::SwarmInfo, insert: bool) {
+        if let Some(slot) = self.state.swarms.iter_mut().find(|s| s.id == row.id) {
+            *slot = row;
+        } else if insert {
+            self.state.swarms.push(row);
+        }
+    }
+
+    fn spawn_swarm_action<F>(&mut self, err_msg: &'static str, fut: F, cx: &mut Context<Self>)
+    where
+        F: std::future::Future<Output = Result<seimei_client::models::SwarmInfo, seimei_client::api::ApiError>>
+            + Send
+            + 'static,
+    {
+        let auth_gen_at_start = self.auth_gen;
+        let rx = self.runtime.dispatch(async move { fut.await.map_err(|e| e.to_string()) });
+        self.spawn_bg(rx, cx, move |app, res, cx| {
+            if app.auth_gen != auth_gen_at_start {
+                return;
+            }
+            match res {
+                Ok(row) => {
+                    app.upsert_swarm(row, false);
+                    cx.notify();
+                }
+                Err(_) => app.show_snack(err_msg.into(), None, cx),
+            }
+        });
+    }
+
+    fn swarm_title(&self, id: &str) -> String {
+        self.state.swarms.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_default()
+    }
+
+    pub fn request_pause_swarm(&mut self, id: String, cx: &mut Context<Self>) {
+        let body = self.swarm_title(&id);
+        self.confirm("Pause this swarm?", body, "Pause", false, ConfirmAction::PauseSwarm(id), cx);
     }
 
     pub fn request_resume_swarm(&mut self, id: String, cx: &mut Context<Self>) {
-        let body = self.state.swarms.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_default();
-        self.state.confirm = Some(ConfirmDialog {
-            headline: "Resume this swarm?".into(),
-            body,
-            confirm_label: "Resume".into(),
-            danger: false,
-            action: ConfirmAction::ResumeSwarm(id),
-        });
-        cx.notify();
+        let body = self.swarm_title(&id);
+        self.confirm("Resume this swarm?", body, "Resume", false, ConfirmAction::ResumeSwarm(id), cx);
     }
 
     pub fn request_stop_swarm(&mut self, id: String, cx: &mut Context<Self>) {
-        let body = self.state.swarms.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_default();
-        self.state.confirm = Some(ConfirmDialog {
-            headline: "Stop every running member?".into(),
-            body,
-            confirm_label: "Stop".into(),
-            danger: true,
-            action: ConfirmAction::StopSwarm(id),
-        });
-        cx.notify();
+        let body = self.swarm_title(&id);
+        self.confirm("Stop every running member?", body, "Stop", true, ConfirmAction::StopSwarm(id), cx);
     }
 
     pub fn request_close_swarm(&mut self, id: String, cx: &mut Context<Self>) {
@@ -744,17 +767,18 @@ impl SeimeiApp {
         let has_worktrees = swarm.is_some_and(|s| s.members.iter().any(|m| m.workspace == "worktree"));
         if has_worktrees {
             self.state.sheet = Some(ActiveSheet::CloseSwarm { swarm_id: id });
+            cx.notify();
         } else {
             let title = swarm.map(|s| s.title.as_str()).filter(|s| !s.is_empty()).unwrap_or("swarm");
-            self.state.confirm = Some(ConfirmDialog {
-                headline: format!("Close \"{title}\"?"),
-                body: "The swarm leaves the board. Its shikigami keep running outside it.".into(),
-                confirm_label: "Close".into(),
-                danger: true,
-                action: ConfirmAction::CloseSwarm { id, remove_worktrees: false },
-            });
+            self.confirm(
+                format!("Close \"{title}\"?"),
+                "The swarm leaves the board. Its shikigami keep running outside it.",
+                "Close",
+                true,
+                ConfirmAction::CloseSwarm { id, remove_worktrees: false },
+                cx,
+            );
         }
-        cx.notify();
     }
 
     pub fn execute_close_swarm(&mut self, id: String, remove_worktrees: bool, cx: &mut Context<Self>) {
@@ -1139,7 +1163,7 @@ impl SeimeiApp {
         });
 
         self.spawn_bg(rx, cx, move |app, res, cx| {
-            app.finish_bootstrap_history(res, client_done, attempt, None, cx);
+            app.finish_bootstrap_history(res, client_done, attempt, cx);
         });
     }
 
@@ -1187,7 +1211,6 @@ impl SeimeiApp {
         res: Result<(seimei_client::models::HistoryResponse, bool), String>,
         client: SeimeiClient,
         attempt: u32,
-        prefetched_meta: Option<MetaPrefetchRx>,
         cx: &mut Context<Self>,
     ) {
         let client_retry = client.clone();
@@ -1258,39 +1281,24 @@ impl SeimeiApp {
                 cx.notify();
 
                 // Secondary metadata runs concurrently in one parallel batch so it never blocks first chat render.
-                if let Some(mut rx) = prefetched_meta {
-                    match rx.try_recv() {
-                        Ok(Ok(meta)) => self.apply_bootstrap_metadata(meta, cx),
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                            self.spawn_bg(rx, cx, move |app, res, cx| {
-                                if let Ok(meta) = res {
-                                    app.apply_bootstrap_metadata(meta, cx);
-                                    cx.notify();
-                                }
-                            });
-                        }
-                        _ => {}
+                let meta_rx = self.runtime.dispatch(async move {
+                    let (me, tasks, swarms, watches, usage, asr, voice) = tokio::join!(
+                        client_meta.me(),
+                        client_meta.tasks(),
+                        client_meta.swarms(),
+                        client_meta.watches(),
+                        client_meta.usage(),
+                        client_meta.asr_status(),
+                        client_meta.voice_status(),
+                    );
+                    Ok((me.ok(), tasks.ok(), swarms.ok(), watches.ok(), usage.ok(), asr.ok(), voice.ok()))
+                });
+                self.spawn_bg(meta_rx, cx, move |app, res, cx| {
+                    if let Ok(meta) = res {
+                        app.apply_bootstrap_metadata(meta, cx);
+                        cx.notify();
                     }
-                } else {
-                    let meta_rx = self.runtime.dispatch(async move {
-                        let (me, tasks, swarms, watches, usage, asr, voice) = tokio::join!(
-                            client_meta.me(),
-                            client_meta.tasks(),
-                            client_meta.swarms(),
-                            client_meta.watches(),
-                            client_meta.usage(),
-                            client_meta.asr_status(),
-                            client_meta.voice_status(),
-                        );
-                        Ok((me.ok(), tasks.ok(), swarms.ok(), watches.ok(), usage.ok(), asr.ok(), voice.ok()))
-                    });
-                    self.spawn_bg(meta_rx, cx, move |app, res, cx| {
-                        if let Ok(meta) = res {
-                            app.apply_bootstrap_metadata(meta, cx);
-                            cx.notify();
-                        }
-                    });
-                }
+                });
             }
             Err(e) if e == "UNAUTHORIZED" || e.contains("Session expired") || e.contains("401") => {
                 self.handle_auth_loss(Some("Sign in to continue.".into()), cx);
@@ -1951,61 +1959,13 @@ impl SeimeiApp {
                 });
             }
             ConfirmAction::PauseSwarm(id) => {
-                let auth_gen_at_start = self.auth_gen;
-                let rx = self.runtime.dispatch(async move { c.swarm_pause(&id).await.map_err(|e| e.to_string()) });
-                self.spawn_bg(rx, cx, move |app, res, cx| {
-                    // P1 re-gate fix 4: bail if auth generation changed.
-                    if app.auth_gen != auth_gen_at_start {
-                        return;
-                    }
-                    match res {
-                        Ok(row) => {
-                            if let Some(slot) = app.state.swarms.iter_mut().find(|s| s.id == row.id) {
-                                *slot = row;
-                            }
-                            cx.notify();
-                        }
-                        Err(_) => app.show_snack("Couldn't pause the swarm".into(), None, cx),
-                    }
-                });
+                self.spawn_swarm_action("Couldn't pause the swarm", async move { c.swarm_pause(&id).await }, cx);
             }
             ConfirmAction::ResumeSwarm(id) => {
-                let auth_gen_at_start = self.auth_gen;
-                let rx = self.runtime.dispatch(async move { c.swarm_resume(&id).await.map_err(|e| e.to_string()) });
-                self.spawn_bg(rx, cx, move |app, res, cx| {
-                    // P1 re-gate fix 4: bail if auth generation changed.
-                    if app.auth_gen != auth_gen_at_start {
-                        return;
-                    }
-                    match res {
-                        Ok(row) => {
-                            if let Some(slot) = app.state.swarms.iter_mut().find(|s| s.id == row.id) {
-                                *slot = row;
-                            }
-                            cx.notify();
-                        }
-                        Err(_) => app.show_snack("Couldn't resume the swarm".into(), None, cx),
-                    }
-                });
+                self.spawn_swarm_action("Couldn't resume the swarm", async move { c.swarm_resume(&id).await }, cx);
             }
             ConfirmAction::StopSwarm(id) => {
-                let auth_gen_at_start = self.auth_gen;
-                let rx = self.runtime.dispatch(async move { c.swarm_stop(&id).await.map_err(|e| e.to_string()) });
-                self.spawn_bg(rx, cx, move |app, res, cx| {
-                    // P1 re-gate fix 4: bail if auth generation changed.
-                    if app.auth_gen != auth_gen_at_start {
-                        return;
-                    }
-                    match res {
-                        Ok(row) => {
-                            if let Some(slot) = app.state.swarms.iter_mut().find(|s| s.id == row.id) {
-                                *slot = row;
-                            }
-                            cx.notify();
-                        }
-                        Err(_) => app.show_snack("Couldn't stop the swarm".into(), None, cx),
-                    }
-                });
+                self.spawn_swarm_action("Couldn't stop the swarm", async move { c.swarm_stop(&id).await }, cx);
             }
             ConfirmAction::CloseSwarm { id, remove_worktrees } => {
                 self.execute_close_swarm(id, remove_worktrees, cx);
@@ -2488,7 +2448,7 @@ mod tests {
     use seimei_client::models::{ConfigResponse, EventRecord, SlashCommand};
 
     use super::*;
-    use crate::state::{ActiveSheet, ConfirmAction, ConfirmDialog, DetailKind, DetailPageState};
+    use crate::state::{ActiveSheet, ConfirmAction, DetailKind, DetailPageState};
 
     static WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -2665,14 +2625,7 @@ mod tests {
 
         win.update(|app, _, cx| {
             app.state.sheet = None;
-            app.state.confirm = Some(ConfirmDialog {
-                headline: "Test?".into(),
-                body: "Body".into(),
-                confirm_label: "OK".into(),
-                danger: false,
-                action: ConfirmAction::Logout,
-            });
-            cx.notify();
+            app.confirm("Test?", "Body", "OK", false, ConfirmAction::Logout, cx);
         });
         win.draw();
         for k in ["a", "tab", "escape"] {

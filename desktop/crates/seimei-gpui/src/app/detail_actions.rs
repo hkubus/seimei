@@ -369,6 +369,13 @@ fn last_numeric_event_id(events: &[EventRecord]) -> u64 {
     events.iter().filter(|e| !is_pending_detail_event(e) && e.id > 0).map(|e| e.id).max().unwrap_or(0)
 }
 
+fn parse_events(v: &Value) -> Vec<EventRecord> {
+    v["events"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
+        .unwrap_or_default()
+}
+
 impl SeimeiApp {
     /// Splits SSE/history live open threads (`list`) from `/api/threads` full history (`threads`) without clobbering either.
     pub fn apply_threads_value(&mut self, v: &Value) {
@@ -584,47 +591,7 @@ impl SeimeiApp {
                 return;
             }
             if let Ok(v) = res {
-                if v["thread"].is_object() {
-                    app.apply_updated_thread_row(&tid, v["thread"].clone(), cx);
-                }
-                if v["state"].is_object()
-                    && let Ok(st) = serde_json::from_value::<DispatcherState>(v["state"].clone())
-                {
-                    let was_busy = app.state.session.busy || app.state.session.quick_busy > 0;
-                    app.state.session = st;
-                    app.on_chat_state_updated(was_busy, cx);
-                }
-                let incoming: Vec<EventRecord> = v["events"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
-                    .unwrap_or_default();
-                app.record_approval_outcomes(&incoming);
-                let imgs = collect_event_images(&incoming);
-                let is_reset = v["reset"].as_bool().unwrap_or(false) || after_cursor.is_none();
-                if is_reset {
-                    app.state.events = incoming;
-                } else {
-                    merge_worker_thread_events(&mut app.state.events, incoming);
-                }
-                let server_last = v["last"].as_u64().unwrap_or(0);
-                let ev_last = last_numeric_event_id(&app.state.events);
-                app.state.last_id = server_last.max(ev_last).max(app.state.last_id);
-                app.state.chat_has_more = first_numeric_event_id(&app.state.events) > 1;
-                app.state.events_rev = app.state.events_rev.wrapping_add(1);
-                app.write_thread_disk_cache(&tid, &app.state.events);
-                if app.state.last_id > 0 {
-                    app.schedule_thread_seen(tid.clone(), app.state.last_id, cx);
-                }
-                if !imgs.is_empty() {
-                    app.prefetch_media(imgs, cx);
-                }
-                if let Some((lane, eid)) = goto {
-                    app.jump_to_search_chat_event(eid, lane == ChatLane::Trajectory, cx);
-                } else {
-                    app.scroll_chat_to_bottom_soon(cx);
-                    app.scroll_traj_to_bottom_soon(cx);
-                }
-                cx.notify();
+                app.apply_thread_history(&tid, v, true, after_cursor, goto, cx);
             }
         });
         cx.notify();
@@ -642,42 +609,65 @@ impl SeimeiApp {
             if app.state.active_thread.as_deref() != Some(tid.as_str()) {
                 return;
             }
-            let Ok(v) = res else { return };
-            if v["thread"].is_object() {
-                app.apply_updated_thread_row(&tid, v["thread"].clone(), cx);
-            }
-            if v["state"].is_object()
-                && let Ok(st) = serde_json::from_value::<DispatcherState>(v["state"].clone())
-            {
-                let was_busy = app.state.session.busy || app.state.session.quick_busy > 0;
-                app.state.session = st;
-                app.on_chat_state_updated(was_busy, cx);
-            }
-            let incoming: Vec<EventRecord> = v["events"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
-                .unwrap_or_default();
-            if !incoming.is_empty() || v["reset"].as_bool().unwrap_or(false) {
-                app.record_approval_outcomes(&incoming);
-                let imgs = collect_event_images(&incoming);
-                if v["reset"].as_bool().unwrap_or(false) {
-                    app.state.events = incoming;
-                } else {
-                    merge_worker_thread_events(&mut app.state.events, incoming);
-                }
-                let ev_last = last_numeric_event_id(&app.state.events);
-                app.state.last_id = v["last"].as_u64().unwrap_or(0).max(ev_last).max(app.state.last_id);
-                app.state.events_rev = app.state.events_rev.wrapping_add(1);
-                app.write_thread_disk_cache(&tid, &app.state.events);
-                if app.state.last_id > 0 {
-                    app.schedule_thread_seen(tid.clone(), app.state.last_id, cx);
-                }
-                if !imgs.is_empty() {
-                    app.prefetch_media(imgs, cx);
-                }
-                cx.notify();
+            if let Ok(v) = res {
+                app.apply_thread_history(&tid, v, false, after, None, cx);
             }
         });
+    }
+
+    fn apply_thread_history(
+        &mut self,
+        tid: &str,
+        v: Value,
+        is_switch: bool,
+        after_cursor: Option<u64>,
+        goto: Option<(ChatLane, u64)>,
+        cx: &mut Context<Self>,
+    ) {
+        if v["thread"].is_object() {
+            self.apply_updated_thread_row(tid, v["thread"].clone(), cx);
+        }
+        if v["state"].is_object()
+            && let Ok(st) = serde_json::from_value::<DispatcherState>(v["state"].clone())
+        {
+            let was_busy = self.state.session.busy || self.state.session.quick_busy > 0;
+            self.state.session = st;
+            self.on_chat_state_updated(was_busy, cx);
+        }
+        let incoming = parse_events(&v);
+        let reset_flag = v["reset"].as_bool().unwrap_or(false);
+        if !is_switch && incoming.is_empty() && !reset_flag {
+            return;
+        }
+        self.record_approval_outcomes(&incoming);
+        let imgs = collect_event_images(&incoming);
+        if reset_flag || (is_switch && after_cursor.is_none()) {
+            self.state.events = incoming;
+        } else {
+            merge_worker_thread_events(&mut self.state.events, incoming);
+        }
+        let ev_last = last_numeric_event_id(&self.state.events);
+        self.state.last_id = v["last"].as_u64().unwrap_or(0).max(ev_last).max(self.state.last_id);
+        if is_switch {
+            self.state.chat_has_more = first_numeric_event_id(&self.state.events) > 1;
+        }
+        self.state.events_rev = self.state.events_rev.wrapping_add(1);
+        self.write_thread_disk_cache(tid, &self.state.events);
+        if self.state.last_id > 0 {
+            self.schedule_thread_seen(tid.to_string(), self.state.last_id, cx);
+        }
+        if !imgs.is_empty() {
+            self.prefetch_media(imgs, cx);
+        }
+        if is_switch {
+            if let Some((lane, eid)) = goto {
+                self.jump_to_search_chat_event(eid, lane == ChatLane::Trajectory, cx);
+            } else {
+                self.scroll_chat_to_bottom_soon(cx);
+                self.scroll_traj_to_bottom_soon(cx);
+            }
+        }
+        cx.notify();
     }
 
     /// Applies one live SSE `"w"` sub-event belonging to project thread `tid`.
@@ -1201,10 +1191,7 @@ impl SeimeiApp {
                 return;
             }
             let Ok(v) = res else { return };
-            let events: Vec<EventRecord> = v["events"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
-                .unwrap_or_default();
+            let events = parse_events(&v);
             app.record_approval_outcomes(&events);
             let imgs = collect_event_images(&events);
             let pinned_now = app.is_detail_near_bottom();
@@ -1272,10 +1259,7 @@ impl SeimeiApp {
             }
             match res {
                 Ok(v) => {
-                    let older: Vec<EventRecord> = v["events"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
-                        .unwrap_or_default();
+                    let older = parse_events(&v);
                     app.record_approval_outcomes(&older);
                     let imgs = collect_event_images(&older);
                     if let Some(detail) = &mut app.state.detail
@@ -1511,10 +1495,7 @@ impl SeimeiApp {
             }
             match res {
                 Ok(v) => {
-                    let events: Vec<EventRecord> = v["events"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
-                        .unwrap_or_default();
+                    let events = parse_events(&v);
                     app.record_approval_outcomes(&events);
                     let imgs = collect_event_images(&events);
                     if let Some(detail) = &mut app.state.detail {
@@ -1728,10 +1709,7 @@ impl SeimeiApp {
                             }
                             detail.ask = if v["ask"].is_null() { None } else { Some(v["ask"].clone()) };
 
-                            let incoming: Vec<EventRecord> = v["events"]
-                                .as_array()
-                                .map(|a| a.iter().filter_map(|x| EventRecord::from_value(x.clone())).collect())
-                                .unwrap_or_default();
+                            let incoming = parse_events(&v);
                             let inc_count = incoming.len();
                             let imgs = collect_event_images(&incoming);
                             let is_reset =

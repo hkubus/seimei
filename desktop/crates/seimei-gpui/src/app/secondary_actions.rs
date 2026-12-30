@@ -277,30 +277,51 @@ impl SeimeiApp {
         cx.notify();
     }
 
+    fn spawn_download<F>(
+        &mut self,
+        dest: PathBuf,
+        open_file_msgs: Option<(String, String)>,
+        err_prefix: &'static str,
+        fut: F,
+        cx: &mut Context<Self>,
+    ) where
+        F: std::future::Future<Output = Result<u64, ApiError>> + Send + 'static,
+    {
+        let rx = self.runtime.dispatch(async move { Ok(fut.await.map(|_| dest)) });
+        self.spawn_bg(rx, cx, move |app, res, cx| match res {
+            Ok(Ok(path)) => {
+                if let Some((ok_msg, err_saved)) = open_file_msgs {
+                    match util::open(&path.to_string_lossy()) {
+                        Ok(()) => app.show_snack(ok_msg, None, cx),
+                        Err(e) => app.show_snack(format!("{err_saved}, couldn't open: {e}"), None, cx),
+                    }
+                } else {
+                    let _ = util::open(&path.parent().unwrap_or(&path).to_string_lossy());
+                    app.show_snack(format!("Saved {}", path.display()), None, cx);
+                }
+            }
+            Ok(Err(err)) => {
+                if let Some(msg) = app.handle_api_error(err, cx) {
+                    app.show_snack(format!("{err_prefix}: {msg}"), None, cx);
+                }
+            }
+            Err(e) => app.show_snack(format!("{err_prefix}: {e}"), None, cx),
+        });
+    }
+
     /// Downloads an uploaded file from the Files gallery through the authenticated client and opens it locally.
     pub fn download_gallery_upload(&mut self, file_id: String, name: String, cx: &mut Context<Self>) {
         let Some(c) = self.client.clone() else { return };
         let safe = sanitize_filename(&name, &sanitize_filename(&file_id, "file", None), None);
         let dest = downloads_dir(&self.data_dir).join(&safe);
         let dest_c = dest.clone();
-        let rx = self.runtime.dispatch(async move {
-            match c.upload_download(&file_id, &dest_c).await {
-                Ok(_) => Ok(Ok(dest_c)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(Ok(path)) => match util::open(&path.to_string_lossy()) {
-                Ok(()) => app.show_snack(format!("Opened {safe}"), None, cx),
-                Err(e) => app.show_snack(format!("Saved {safe}, couldn't open: {e}"), None, cx),
-            },
-            Ok(Err(err)) => {
-                if let Some(msg) = app.handle_api_error(err, cx) {
-                    app.show_snack(format!("Download failed: {msg}"), None, cx);
-                }
-            }
-            Err(e) => app.show_snack(format!("Download failed: {e}"), None, cx),
-        });
+        self.spawn_download(
+            dest,
+            Some((format!("Opened {safe}"), format!("Saved {safe}"))),
+            "Download failed",
+            async move { c.upload_download(&file_id, &dest_c).await },
+            cx,
+        );
     }
 
     /// Downloads the active lightbox image through the authenticated client and opens the saved local file.
@@ -309,54 +330,23 @@ impl SeimeiApp {
         let safe = filename_from_api_path(&download_path, "image.png");
         let dest = downloads_dir(&self.data_dir).join(&safe);
         let dest_c = dest.clone();
-        let rx = self.runtime.dispatch(async move {
-            match c.download_to_file(&download_path, &dest_c).await {
-                Ok(_) => Ok(Ok(dest_c)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(Ok(path)) => match util::open(&path.to_string_lossy()) {
-                Ok(()) => app.show_snack(format!("Saved and opened {safe}"), None, cx),
-                Err(e) => app.show_snack(format!("Saved to {}, couldn't open: {e}", path.display()), None, cx),
-            },
-            Ok(Err(err)) => {
-                if let Some(msg) = app.handle_api_error(err, cx) {
-                    app.show_snack(format!("Download failed: {msg}"), None, cx);
-                }
-            }
-            Err(e) => app.show_snack(format!("Download failed: {e}"), None, cx),
-        });
+        let err_saved = format!("Saved to {}", dest.display());
+        self.spawn_download(
+            dest,
+            Some((format!("Saved and opened {safe}"), err_saved)),
+            "Download failed",
+            async move { c.download_to_file(&download_path, &dest_c).await },
+            cx,
+        );
     }
 
     /// Downloads `api/export` through the authenticated client into local downloads and opens the folder.
     pub fn download_export(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.client.clone() else { return };
-        let stamp = now_secs() as u64;
-        let filename = format!("seimei-export-{stamp}.jsonl.gz");
-        let dir = downloads_dir(&self.data_dir);
-        let dest = dir.join(&filename);
+        let dest = downloads_dir(&self.data_dir).join(format!("seimei-export-{}.jsonl.gz", now_secs() as u64));
         let dest_c = dest.clone();
         self.show_snack("Downloading data export...".into(), None, cx);
-        let rx = self.runtime.dispatch(async move {
-            match c.download_export(&dest_c).await {
-                Ok(_) => Ok(Ok(dest_c)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(Ok(path)) => {
-                let target = path.parent().unwrap_or(&path);
-                let _ = util::open(&target.to_string_lossy());
-                app.show_snack(format!("Saved {}", path.display()), None, cx);
-            }
-            Ok(Err(err)) => {
-                if let Some(msg) = app.handle_api_error(err, cx) {
-                    app.show_snack(format!("Export failed: {msg}"), None, cx);
-                }
-            }
-            Err(e) => app.show_snack(format!("Export failed: {e}"), None, cx),
-        });
+        self.spawn_download(dest, None, "Export failed", async move { c.download_export(&dest_c).await }, cx);
     }
 
     /// Downloads the Android APK from `api/app/seimei.apk` through the authenticated client.
@@ -365,25 +355,13 @@ impl SeimeiApp {
         let dest = downloads_dir(&self.data_dir).join("seimei.apk");
         let dest_c = dest.clone();
         self.show_snack("Downloading Android APK...".into(), None, cx);
-        let rx = self.runtime.dispatch(async move {
-            match c.download_to_file("api/app/seimei.apk", &dest_c).await {
-                Ok(_) => Ok(Ok(dest_c)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(Ok(path)) => {
-                let target = path.parent().unwrap_or(&path);
-                let _ = util::open(&target.to_string_lossy());
-                app.show_snack(format!("Saved {}", path.display()), None, cx);
-            }
-            Ok(Err(err)) => {
-                if let Some(msg) = app.handle_api_error(err, cx) {
-                    app.show_snack(format!("Download failed: {msg}"), None, cx);
-                }
-            }
-            Err(e) => app.show_snack(format!("Download failed: {e}"), None, cx),
-        });
+        self.spawn_download(
+            dest,
+            None,
+            "Download failed",
+            async move { c.download_to_file("api/app/seimei.apk", &dest_c).await },
+            cx,
+        );
     }
 
     /// Downloads a local server file through `api/local?download=1` and opens it locally.
@@ -393,24 +371,14 @@ impl SeimeiApp {
         let safe = sanitize_filename(if name.trim().is_empty() { fallback } else { &name }, "file", None);
         let dest = downloads_dir(&self.data_dir).join(&safe);
         let dest_c = dest.clone();
-        let rx = self.runtime.dispatch(async move {
-            match c.local_download(&path, &dest_c).await {
-                Ok(_) => Ok(Ok(dest_c)),
-                Err(e) => Ok(Err(e)),
-            }
-        });
-        self.spawn_bg(rx, cx, move |app, res, cx| match res {
-            Ok(Ok(local_path)) => match util::open(&local_path.to_string_lossy()) {
-                Ok(()) => app.show_snack(format!("Downloaded and opened {safe}"), None, cx),
-                Err(e) => app.show_snack(format!("Saved {}, couldn't open: {e}", local_path.display()), None, cx),
-            },
-            Ok(Err(err)) => {
-                if let Some(msg) = app.handle_api_error(err, cx) {
-                    app.show_snack(format!("Download failed: {msg}"), None, cx);
-                }
-            }
-            Err(e) => app.show_snack(format!("Download failed: {e}"), None, cx),
-        });
+        let err_saved = format!("Saved {}", dest.display());
+        self.spawn_download(
+            dest,
+            Some((format!("Downloaded and opened {safe}"), err_saved)),
+            "Download failed",
+            async move { c.local_download(&path, &dest_c).await },
+            cx,
+        );
     }
 
     // ---------- pairing & devices ----------
