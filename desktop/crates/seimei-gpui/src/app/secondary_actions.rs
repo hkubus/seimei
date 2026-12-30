@@ -151,10 +151,12 @@ impl SeimeiApp {
         });
         self.spawn_bg(rx, cx, |app, res, cx| match res {
             Ok(Ok(client)) => {
+                app.auth_gen = app.auth_gen.wrapping_add(1);
                 app.login_password_input.update(cx, |i, cx| i.set_value(String::new(), cx));
                 app.state.authenticated = true;
                 app.state.auth_busy = false;
                 app.client = Some(client.clone());
+                app.persist_session(&client);
                 app.load_initial_after_auth(client, cx);
             }
             Ok(Err(err)) => {

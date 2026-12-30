@@ -1,8 +1,9 @@
 //! Small shared utilities: the user agent, server address normalization, atomic file writes, and opening links.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 pub const AGENT: &str = concat!("seimei-desktop/", env!("CARGO_PKG_VERSION"));
@@ -33,11 +34,19 @@ pub fn normalize(input: &str) -> Result<String, String> {
     Ok(format!("{}{}", url.origin().ascii_serialization(), url.path().trim_end_matches('/')))
 }
 
-/// Writes a file whole through a rename; a private one is readable by its owner only.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Writes a file atomically via a freshly created same-dir temp file; a private file is 0600 from creation.
 pub fn write(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+    let tmp = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::OpenOptionsExt;
@@ -50,7 +59,13 @@ pub fn write(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
         f.write_all(bytes)?;
         f.sync_all()
     });
-    done.and_then(|_| fs::rename(&tmp, path)).map_err(|e| format!("{}: {e}", path.display()))
+    match done.and_then(|_| fs::rename(&tmp, path)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(format!("{}: {e}", path.display()))
+        }
+    }
 }
 
 /// Opens a link in the default browser.

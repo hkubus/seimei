@@ -270,7 +270,12 @@ impl SeimeiApp {
         let weak_th_inst = weak.clone();
         let weak_tasks_arch = weak.clone();
 
-        let initial_server = cfg.server.clone().or_else(|| prefs.last_server.clone());
+        let saved_session = cache::load_saved_session(&data_dir);
+        let initial_server = cfg
+            .server
+            .clone()
+            .or_else(|| saved_session.as_ref().map(|s| s.server.clone()))
+            .or_else(|| prefs.last_server.clone());
         let login_server_input = cx.new(|cx| {
             let mut i = TextInput::new("https://seimei.example", cx).on_submit(move |_, window, cx| {
                 let _ = weak_srv.update(cx, |app, cx| app.submit_password_login(window, cx));
@@ -527,7 +532,7 @@ impl SeimeiApp {
         app.start_relative_clock_ticker(cx);
         app.start_host_event_pump(cx);
 
-        // Boot connection: a CLI --server takes precedence over the login screen.
+        // Boot connection: CLI --server takes precedence, then any saved session on disk.
         if let Some(server) = cfg.server {
             if let Some(pw) = cfg.password {
                 app.state.auth_busy = true;
@@ -537,10 +542,12 @@ impl SeimeiApp {
                 });
                 app.spawn_bg(rx, cx, move |app, res, cx| match res {
                     Ok(client) => {
+                        app.auth_gen = app.auth_gen.wrapping_add(1);
                         app.state.authenticated = true;
                         app.state.auth_busy = false;
                         app.client = Some(client.clone());
                         app.remember_last_server(&server_save);
+                        app.persist_session(&client);
                         app.load_initial_after_auth(client, cx);
                     }
                     Err(e) => {
@@ -551,9 +558,19 @@ impl SeimeiApp {
                 });
             } else {
                 app.remember_last_server(&server);
-                let client = SeimeiClient::new(server, AuthMode::none());
+                let auth = saved_session
+                    .filter(|s| s.server == server)
+                    .and_then(|s| s.cookie)
+                    .map(AuthMode::cookie)
+                    .unwrap_or_else(AuthMode::none);
+                let client = SeimeiClient::new(server, auth);
                 app.attach_client(client, window, cx);
             }
+        } else if let Some(saved) = saved_session {
+            app.remember_last_server(&saved.server);
+            let auth = saved.cookie.map(AuthMode::cookie).unwrap_or_else(AuthMode::none);
+            let client = SeimeiClient::new(saved.server, auth);
+            app.attach_client(client, window, cx);
         } else {
             app.state.connecting = false;
         }
@@ -569,6 +586,12 @@ impl SeimeiApp {
         }
         self.prefs.last_server = Some(trimmed.to_string());
         self.runtime.write_prefs(self.data_dir.clone(), self.prefs.clone());
+    }
+
+    /// Saves the active server URL and optional session cookie (never a password) in `data_dir`.
+    pub(crate) fn persist_session(&self, client: &SeimeiClient) {
+        let session = cache::SavedSession { server: client.base().to_string(), cookie: client.auth().cookie_value() };
+        let _ = cache::save_session(&self.data_dir, &session);
     }
 
     /// Wakes a sleeping SSE reconnect loop immediately (for `"Try now"` buttons or manual retry).
@@ -1024,9 +1047,18 @@ impl SeimeiApp {
         self.thread_seen_tasks.clear();
         self.search_debounce_task = None;
 
+        if self.login_server_input.read(cx).value().trim().is_empty()
+            && let Some(server) =
+                self.client.as_ref().map(|c| c.base().to_string()).or_else(|| self.prefs.last_server.clone())
+        {
+            self.login_server_input.update(cx, |i, cx| i.set_value(server, cx));
+        }
+
         self.client = None;
+        cache::clear_saved_session(&self.data_dir);
         cache::clear_cached_chat(&self.data_dir);
         cache::clear_cached_pages(&self.data_dir);
+        views::login::request_password_refocus();
         self.media = MediaMap::default();
         self.media_inflight.clear();
         self.last_id_atomic.store(0, Ordering::SeqCst);
@@ -1162,6 +1194,7 @@ impl SeimeiApp {
 
     fn bootstrap_session_attempt(&mut self, client: SeimeiClient, attempt: u32, cx: &mut Context<Self>) {
         self.state.connecting = true;
+        let auth_gen_at_start = self.auth_gen;
         let cached_last = self.state.last_id;
         let client_done = client.clone();
         // Critical path: fetch history first so the chat renders in one round-trip without waiting on secondary tabs.
@@ -1180,6 +1213,9 @@ impl SeimeiApp {
         });
 
         self.spawn_bg(rx, cx, move |app, res, cx| {
+            if app.auth_gen != auth_gen_at_start {
+                return;
+            }
             app.finish_bootstrap_history(res, client_done, attempt, cx);
         });
     }
@@ -1298,6 +1334,7 @@ impl SeimeiApp {
                 cx.notify();
 
                 // Secondary metadata runs concurrently in one parallel batch so it never blocks first chat render.
+                let auth_gen_at_start = self.auth_gen;
                 let meta_rx = self.runtime.dispatch(async move {
                     let (me, tasks, swarms, watches, usage, asr, voice) = tokio::join!(
                         client_meta.me(),
@@ -1311,6 +1348,9 @@ impl SeimeiApp {
                     Ok((me.ok(), tasks.ok(), swarms.ok(), watches.ok(), usage.ok(), asr.ok(), voice.ok()))
                 });
                 self.spawn_bg(meta_rx, cx, move |app, res, cx| {
+                    if app.auth_gen != auth_gen_at_start {
+                        return;
+                    }
                     if let Ok(meta) = res {
                         app.apply_bootstrap_metadata(meta, cx);
                         cx.notify();
@@ -1352,6 +1392,7 @@ impl SeimeiApp {
         if let Some(h) = self.stream_abort.take() {
             h.abort();
         }
+        let auth_gen_at_start = self.auth_gen;
         let (mut rx, abort, _wake) = self.runtime.start_stream_with_wake(client, self.last_id_atomic.clone());
         self.stream_abort = Some(abort);
         self._stream_pump = Some(cx.spawn(async move |weak, cx| {
@@ -1361,12 +1402,19 @@ impl SeimeiApp {
                     batch.push(more);
                 }
                 let alive = weak.update(cx, |app, cx| {
+                    if app.auth_gen != auth_gen_at_start {
+                        return false;
+                    }
                     for ev in batch {
+                        if app.auth_gen != auth_gen_at_start {
+                            return false;
+                        }
                         app.handle_stream_event(ev, cx);
                     }
                     cx.notify();
+                    true
                 });
-                if alive.is_err() {
+                if !alive.unwrap_or(false) {
                     break;
                 }
             }
@@ -1860,12 +1908,17 @@ impl SeimeiApp {
         let Some(c) = self.client.clone() else { return };
         match action {
             ConfirmAction::Logout => {
+                // Remove the saved cookie before the network call so quitting mid-logout still clears it.
+                cache::clear_saved_session(&self.data_dir);
+                let auth_gen_at_start = self.auth_gen;
                 let rx = self.runtime.dispatch(async move {
                     let _ = c.logout().await;
                     Ok(())
                 });
-                self.spawn_bg(rx, cx, |app, _, cx| {
-                    app.handle_auth_loss(None, cx);
+                self.spawn_bg(rx, cx, move |app, _, cx| {
+                    if app.auth_gen == auth_gen_at_start {
+                        app.handle_auth_loss(None, cx);
+                    }
                 });
             }
             ConfirmAction::RemoveWatch(id) => {
@@ -3934,6 +3987,356 @@ mod tests {
             "expected virtualized swarm board to remain bounded while scrolling, got {blocks_mid}"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    type RecordedRequest = (String, String, Option<String>);
+
+    struct MockAuthServer {
+        base: String,
+        requests: Arc<std::sync::Mutex<Vec<RecordedRequest>>>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockAuthServer {
+        fn start(expected_cookie: &'static str) -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::AtomicBool;
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock auth server");
+            let addr = listener.local_addr().expect("mock server local addr");
+            listener.set_nonblocking(true).expect("set nonblocking");
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let reqs_bg = requests.clone();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_bg = shutdown.clone();
+            let logged_out = Arc::new(AtomicBool::new(false));
+
+            let handle = std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !shutdown_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let reqs = reqs_bg.clone();
+                            let sd = shutdown_bg.clone();
+                            let lo = logged_out.clone();
+                            workers.push(std::thread::spawn(move || {
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                let mut buf = Vec::new();
+                                let mut tmp = [0u8; 4096];
+                                while let Ok(n) = stream.read(&mut tmp) {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        let head = String::from_utf8_lossy(&buf[..pos]);
+                                        let content_len = head
+                                            .lines()
+                                            .find_map(|l| {
+                                                let (k, v) = l.split_once(':')?;
+                                                k.eq_ignore_ascii_case("content-length")
+                                                    .then(|| v.trim().parse::<usize>().ok())
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(0);
+                                        if buf.len() >= pos + 4 + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                let raw = String::from_utf8_lossy(&buf);
+                                let mut lines = raw.lines();
+                                let first = lines.next().unwrap_or("");
+                                let mut parts = first.split_whitespace();
+                                let method = parts.next().unwrap_or("").to_string();
+                                let path = parts.next().unwrap_or("").to_string();
+                                let cookie = raw.lines().find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("cookie").then(|| v.trim().to_string())
+                                });
+                                reqs.lock().unwrap().push((method.clone(), path.clone(), cookie.clone()));
+
+                                let is_authed =
+                                    !lo.load(Ordering::Relaxed) && cookie.as_deref() == Some(expected_cookie);
+
+                                if method == "POST" && path == "/api/auth/password" {
+                                    lo.store(false, Ordering::Relaxed);
+                                    let body = r#"{"ok":true}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: {expected_cookie}; HttpOnly; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    return;
+                                }
+
+                                if !is_authed {
+                                    let body = r#"{"error":"unauthorized"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    return;
+                                }
+
+                                if method == "POST" && path == "/api/auth/logout" {
+                                    lo.store(true, Ordering::Relaxed);
+                                    let body = r#"{"ok":true}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    return;
+                                }
+
+                                if path.starts_with("/api/stream") {
+                                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: ping\n\n";
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.flush();
+                                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                                    while !sd.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                                        std::thread::sleep(Duration::from_millis(10));
+                                    }
+                                    return;
+                                }
+
+                                let body = if path.starts_with("/api/history") {
+                                    r#"{"events":[],"last":0,"name":"TestSeimei","state":{"connected":true,"busy":false}}"#
+                                } else if path == "/api/auth/me" {
+                                    r#"{"auth":true,"passkeys":0,"name":"TestSeimei"}"#
+                                } else {
+                                    r#"{}"#
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            }));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for w in workers {
+                    let _ = w.join();
+                }
+            });
+
+            MockAuthServer { base: format!("http://{addr}"), requests, shutdown, handle: Some(handle) }
+        }
+
+        fn requests(&self) -> Vec<(String, String, Option<String>)> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MockAuthServer {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn pump_until(cx: &mut TestApp, cond: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.run_until_parked();
+        cond()
+    }
+
+    #[test]
+    fn boot_auto_login_restores_saved_session_and_sends_cookie_header() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let server = MockAuthServer::start("seimei=persisted-tok");
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-autologin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let saved = cache::SavedSession { server: server.base.clone(), cookie: Some("seimei=persisted-tok".into()) };
+        cache::save_session(&tmp, &saved).unwrap();
+
+        let mut cx = TestApp::new();
+        let data_dir = tmp.clone();
+        let expected_base = server.base.clone();
+        let win = cx.open_window(move |window, cx| {
+            let app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            );
+            assert_eq!(app.login_server_input.read(cx).value(), expected_base);
+            assert!(app.state.authenticated);
+            assert!(app.state.connecting);
+            assert!(app.client.is_some());
+            app
+        });
+
+        let settled = pump_until(&mut cx, || {
+            win.read(|app, _| app.state.online && !app.state.connecting && app.state.auth_enabled)
+        });
+        assert!(settled, "expected saved session auto-login to complete bootstrap");
+        assert_eq!(win.read(|app, _| app.state.brand.clone()), "TestSeimei");
+        assert!(win.read(|app, _| app.state.auth_error.is_none()));
+
+        let reqs = server.requests();
+        assert!(
+            reqs.iter().any(|(m, p, c)| m == "GET"
+                && p.starts_with("/api/history")
+                && c.as_deref() == Some("seimei=persisted-tok")),
+            "expected GET /api/history with saved Cookie header, got: {reqs:?}"
+        );
+        assert!(
+            !reqs.iter().any(|(_, p, _)| p == "/api/auth/password"),
+            "auto-login must not prompt or post password, got: {reqs:?}"
+        );
+        assert_eq!(cache::load_saved_session(&tmp), Some(saved));
+
+        drop(win);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn boot_with_expired_saved_session_clears_file_and_returns_to_login() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let server = MockAuthServer::start("seimei=fresh-tok");
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-expired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let stale = cache::SavedSession { server: server.base.clone(), cookie: Some("seimei=expired-tok".into()) };
+        cache::save_session(&tmp, &stale).unwrap();
+
+        let mut cx = TestApp::new();
+        let data_dir = tmp.clone();
+        let mut win = cx.open_window(move |window, cx| {
+            SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            )
+        });
+
+        let fell_back = pump_until(&mut cx, || win.read(|app, _| !app.state.authenticated));
+        assert!(fell_back, "expected 401 on boot to reset back to login screen");
+        win.draw();
+
+        let (srv_val, pw_focused, has_client, connecting, has_err) = win.update(|app, window, cx| {
+            (
+                app.login_server_input.read(cx).value().to_string(),
+                app.login_password_input.read(cx).focus_handle(cx).is_focused(window),
+                app.client.is_some(),
+                app.state.connecting,
+                app.state.auth_error.is_some(),
+            )
+        });
+        assert_eq!(srv_val, server.base);
+        assert!(pw_focused, "expected login password input to be focused after 401");
+        assert!(!has_client);
+        assert!(!connecting);
+        assert!(has_err);
+        assert_eq!(cache::load_saved_session(&tmp), None, "expired session.json must be removed on 401");
+
+        // Verify no retry loop runs after falling back to login.
+        std::thread::sleep(Duration::from_millis(50));
+        cx.run_until_parked();
+        let history_hits = server.requests().iter().filter(|(_, p, _)| p.starts_with("/api/history")).count();
+        assert_eq!(history_hits, 1, "expired session must not retry /api/history in a loop");
+
+        drop(win);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn password_login_persists_session_and_logout_or_sse_401_clears_it() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let server = MockAuthServer::start("seimei=login-tok");
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-logout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut cx = TestApp::new();
+        let data_dir = tmp.clone();
+        let mut win = cx.open_window(move |window, cx| {
+            SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            )
+        });
+
+        assert!(!win.read(|app, _| app.state.authenticated));
+        assert!(win.read(|app, _| app.client.is_none()));
+
+        let base = server.base.clone();
+        win.update(|app, window, cx| {
+            app.login_server_input.update(cx, |i, cx| i.set_value(base, cx));
+            app.login_password_input.update(cx, |i, cx| i.set_value("super-secret-pw", cx));
+            app.submit_password_login(window, cx);
+        });
+
+        let logged_in = pump_until(&mut cx, || win.read(|app, _| app.state.authenticated && app.state.online));
+        assert!(logged_in, "expected password login to authenticate and finish bootstrap");
+
+        let expected = cache::SavedSession { server: server.base.clone(), cookie: Some("seimei=login-tok".into()) };
+        assert_eq!(cache::load_saved_session(&tmp), Some(expected.clone()));
+        let raw_file = std::fs::read_to_string(cache::session_file_path(&tmp)).unwrap();
+        assert!(!raw_file.contains("super-secret-pw"), "plaintext password must never be written to session.json");
+        assert!(win.read(|app, cx| app.login_password_input.read(cx).value().is_empty()));
+
+        // SSE StreamStatus::Unauthorized clears the saved session and returns to login.
+        win.update(|app, _, cx| {
+            app.handle_stream_event(StreamEvent::Status(StreamStatus::Unauthorized), cx);
+        });
+        assert!(!win.read(|app, _| app.state.authenticated));
+        assert_eq!(cache::load_saved_session(&tmp), None);
+        assert_eq!(win.read(|app, cx| app.login_server_input.read(cx).value().to_string()), server.base);
+
+        // Log back in and verify explicit logout calls /api/auth/logout and clears session.json.
+        win.update(|app, window, cx| {
+            app.login_password_input.update(cx, |i, cx| i.set_value("super-secret-pw", cx));
+            app.submit_password_login(window, cx);
+        });
+        let relogged = pump_until(&mut cx, || win.read(|app, _| app.state.authenticated && app.state.online));
+        assert!(relogged);
+        assert_eq!(cache::load_saved_session(&tmp), Some(expected));
+
+        win.update(|app, _, cx| {
+            app.run_confirm_action(ConfirmAction::Logout, cx);
+        });
+        // Saved session is cleared immediately even before the logout HTTP round-trip completes.
+        assert_eq!(cache::load_saved_session(&tmp), None);
+
+        let logged_out = pump_until(&mut cx, || win.read(|app, _| !app.state.authenticated));
+        assert!(logged_out, "expected explicit logout to reset auth state");
+        assert_eq!(cache::load_saved_session(&tmp), None);
+        assert!(win.read(|app, _| app.client.is_none()));
+        assert_eq!(win.read(|app, cx| app.login_server_input.read(cx).value().to_string()), server.base);
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|(m, p, c)| m == "POST" && p == "/api/auth/logout" && c.as_deref() == Some("seimei=login-tok")),
+            "expected POST /api/auth/logout with session cookie"
+        );
+
+        drop(win);
+        drop(server);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

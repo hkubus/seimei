@@ -19,11 +19,16 @@ impl AuthMode {
         AuthMode::Cookie(Arc::new(RwLock::new(Some(pair))))
     }
 
-    /// Resolves the HTTP `Cookie` header for a request.
-    pub fn auth_header(&self) -> Option<(&'static str, String)> {
+    /// Returns the stored session cookie pair (`name=value`), if any.
+    pub fn cookie_value(&self) -> Option<String> {
         match self {
             AuthMode::None => None,
-            AuthMode::Cookie(lock) => lock.read().unwrap().clone().map(|c| ("Cookie", c)),
+            AuthMode::Cookie(lock) => lock.read().unwrap().clone(),
         }
+    }
+
+    /// Resolves the HTTP `Cookie` header for a request.
+    pub fn auth_header(&self) -> Option<(&'static str, String)> {
+        self.cookie_value().map(|c| ("Cookie", c))
     }
 }
