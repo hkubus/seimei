@@ -31,17 +31,7 @@ where
     })
 }
 
-/// Returns true when an SSE delta `stream` key belongs to the quick-reply lane (`"quick"` or `"q:<id>"`).
-pub fn is_quick_stream(stream: &str) -> bool {
-    stream == "quick" || stream.starts_with("q:")
-}
-
-/// Extracts the referenced event ID from a `"q:<id>"` quick-reply stream key.
-pub fn quick_stream_re(stream: &str) -> Option<u64> {
-    stream.strip_prefix("q:").and_then(|s| s.parse().ok())
-}
-
-/// Buffered streaming text for one active SSE delta stream (`"main"` or `"q:<id>"`).
+/// Buffered streaming text for one active SSE delta stream.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveStream {
     pub text: String,
@@ -156,8 +146,6 @@ pub struct DispatcherState {
     #[serde(default, deserialize_with = "null_default")]
     pub starting: bool,
     #[serde(default, deserialize_with = "null_default")]
-    pub quick_busy: u32,
-    #[serde(default, deserialize_with = "null_default")]
     pub queued: u32,
     #[serde(default)]
     pub harness: Option<String>,
@@ -206,16 +194,12 @@ struct EventRecordWire {
     who: Option<String>,
     #[serde(default)]
     voice: Option<bool>,
-    #[serde(default, deserialize_with = "null_default")]
-    quick: bool,
     #[serde(default)]
     thread: Option<String>,
     #[serde(default)]
     thread_name: Option<String>,
     #[serde(default)]
     from: Option<Value>,
-    #[serde(default, deserialize_with = "null_default")]
-    parallel: bool,
     #[serde(default, deserialize_with = "null_default")]
     queued: bool,
     #[serde(default, deserialize_with = "null_default")]
@@ -254,11 +238,9 @@ pub struct EventRecord {
     pub mode: Option<String>,
     pub who: Option<String>,
     pub voice: Option<bool>,
-    pub quick: bool,
     pub thread: Option<String>,
     pub thread_name: Option<String>,
     pub from: Option<Value>,
-    pub parallel: bool,
     pub queued: bool,
     pub steered: bool,
     pub quote: Option<String>,
@@ -308,11 +290,9 @@ impl From<EventRecordWire> for EventRecord {
             mode: w.mode,
             who: w.who,
             voice: w.voice,
-            quick: w.quick,
             thread: w.thread,
             thread_name: w.thread_name,
             from: w.from,
-            parallel: w.parallel,
             queued: w.queued,
             steered: w.steered,
             quote: w.quote,
@@ -373,8 +353,6 @@ impl EventRecord {
 
     pub fn bool_field(&self, key: &str) -> bool {
         match key {
-            "quick" => self.quick,
-            "parallel" => self.parallel,
             "queued" => self.queued,
             "steered" => self.steered,
             "voice" => self.voice.unwrap_or(false),
@@ -658,8 +636,6 @@ pub struct ThreadInfo {
     pub busy: bool,
     #[serde(default, deserialize_with = "null_default")]
     pub connected: bool,
-    #[serde(default, deserialize_with = "null_default")]
-    pub quick_busy: u32,
     #[serde(default, deserialize_with = "null_default")]
     pub queued: u32,
     #[serde(default, deserialize_with = "null_default")]
@@ -1084,14 +1060,13 @@ mod tests {
             }"#,
         )
         .expect("rich event decodes");
+        // Legacy `quick`/`parallel` fields in historical logs remain tolerated via `extra`.
         assert_eq!(int_ev.id, 99);
         assert_eq!(int_ev.raw_id, "99");
-        assert!(int_ev.quick);
         assert_eq!(int_ev.thread.as_deref(), Some("th1"));
         assert_eq!(int_ev.from_u64(), Some(17));
         assert_eq!(int_ev.from_str(), None);
         assert_eq!(int_ev.voice, Some(true));
-        assert!(int_ev.parallel);
         assert!(int_ev.steered);
         assert_eq!(int_ev.quote.as_deref(), Some("earlier text"));
         assert_eq!(int_ev.str_field("quote"), Some("earlier text"));

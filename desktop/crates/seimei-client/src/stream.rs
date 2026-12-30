@@ -11,9 +11,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::api::SeimeiClient;
 use crate::format::now_ms;
-use crate::models::{
-    DispatcherState, EventRecord, StreamEvent, StreamStatus, ThemeSeedRecord, WorkerInfo, quick_stream_re,
-};
+use crate::models::{DispatcherState, EventRecord, StreamEvent, StreamStatus, ThemeSeedRecord, WorkerInfo};
 
 /// Server pings every 15s; 40s of silence marks the connection away and reconnects.
 const SILENT_TIMEOUT: Duration = Duration::from_secs(40);
@@ -84,10 +82,7 @@ pub fn parse_sse_payload(payload: &str) -> Option<StreamEvent> {
         "state" => serde_json::from_value::<DispatcherState>(v).ok().map(StreamEvent::State),
         "delta" => {
             let stream = v["stream"].as_str().unwrap_or("main").to_string();
-            let re = v["re"]
-                .as_u64()
-                .or_else(|| v["re"].as_str().and_then(|s| s.parse().ok()))
-                .or_else(|| quick_stream_re(&stream));
+            let re = v["re"].as_u64().or_else(|| v["re"].as_str().and_then(|s| s.parse().ok()));
             Some(StreamEvent::Delta {
                 text: v["text"].as_str().unwrap_or_default().to_string(),
                 lane: v["lane"].as_str().map(String::from),
@@ -104,10 +99,7 @@ pub fn parse_sse_payload(payload: &str) -> Option<StreamEvent> {
         "w" => Some(StreamEvent::WorkerEvent(v)),
         "w_delta" => {
             let stream = v["stream"].as_str().unwrap_or("main").to_string();
-            let re = v["re"]
-                .as_u64()
-                .or_else(|| v["re"].as_str().and_then(|s| s.parse().ok()))
-                .or_else(|| quick_stream_re(&stream));
+            let re = v["re"].as_u64().or_else(|| v["re"].as_str().and_then(|s| s.parse().ok()));
             Some(StreamEvent::WorkerDelta {
                 worker: v["worker"].as_str().unwrap_or_default().to_string(),
                 text: v["text"].as_str().unwrap_or_default().to_string(),
@@ -265,7 +257,6 @@ mod tests {
 
     use super::*;
     use crate::auth::AuthMode;
-    use crate::models::is_quick_stream;
 
     #[test]
     fn parses_sse_variants() {
@@ -281,39 +272,17 @@ mod tests {
         let state = parse_sse_payload(r#"{"type":"state","connected":true,"busy":true}"#).unwrap();
         assert!(matches!(state, StreamEvent::State(s) if s.connected && s.busy));
         let wdelta =
-            parse_sse_payload(r#"{"type":"w_delta","worker":"abc","text":"tok","stream":"q:5","lane":"c"}"#).unwrap();
+            parse_sse_payload(r#"{"type":"w_delta","worker":"abc","text":"tok","stream":"main","lane":"c","re":5}"#)
+                .unwrap();
         assert!(matches!(
             wdelta,
             StreamEvent::WorkerDelta { worker, text, lane, stream, re }
-                if worker == "abc" && text == "tok" && lane.as_deref() == Some("c") && stream == "q:5" && re == Some(5)
+                if worker == "abc" && text == "tok" && lane.as_deref() == Some("c") && stream == "main" && re == Some(5)
         ));
         let tstate = parse_sse_payload(r#"{"type":"t_state","thread":"t1","connected":true,"busy":true}"#).unwrap();
         assert!(
             matches!(tstate, StreamEvent::ThreadState { thread, state } if thread == "t1" && state.connected && state.busy)
         );
-    }
-
-    #[test]
-    fn parses_quick_stream_delta_with_re_and_lane() {
-        let q = parse_sse_payload(r#"{"type":"delta","text":"fast","stream":"q:42","lane":"c"}"#).unwrap();
-        match q {
-            StreamEvent::Delta { text, lane, stream, re } => {
-                assert_eq!(text, "fast");
-                assert_eq!(lane.as_deref(), Some("c"));
-                assert_eq!(stream, "q:42");
-                assert!(is_quick_stream(&stream));
-                assert_eq!(re, Some(42));
-            }
-            other => panic!("expected Delta, got {other:?}"),
-        }
-
-        let explicit_re =
-            parse_sse_payload(r#"{"type":"delta","text":"traj","stream":"q:99","lane":"t","re":77}"#).unwrap();
-        assert!(matches!(
-            explicit_re,
-            StreamEvent::Delta { lane, stream, re, .. }
-                if lane.as_deref() == Some("t") && stream == "q:99" && re == Some(77)
-        ));
     }
 
     #[test]

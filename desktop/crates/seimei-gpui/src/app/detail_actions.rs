@@ -439,7 +439,6 @@ impl SeimeiApp {
             last_id: self.state.last_id,
             session: std::mem::take(&mut self.state.session),
             live_main: std::mem::take(&mut self.state.live_main),
-            live_quick: std::mem::take(&mut self.state.live_quick),
             live_streams: std::mem::take(&mut self.state.live_streams),
             pending_messages: std::mem::take(&mut self.state.pending_messages),
             has_more: self.state.chat_has_more,
@@ -509,7 +508,6 @@ impl SeimeiApp {
                             last_id,
                             session: DispatcherState::default(),
                             live_main: String::new(),
-                            live_quick: String::new(),
                             live_streams: Vec::new(),
                             pending_messages: Vec::new(),
                             has_more,
@@ -526,7 +524,6 @@ impl SeimeiApp {
             self.state.last_id = next.last_id;
             self.state.session = next.session;
             self.state.live_main = next.live_main;
-            self.state.live_quick = next.live_quick;
             self.state.live_streams = next.live_streams;
             self.state.pending_messages = next.pending_messages;
             self.state.chat_has_more = next.has_more;
@@ -630,7 +627,7 @@ impl SeimeiApp {
         if v["state"].is_object()
             && let Ok(st) = serde_json::from_value::<DispatcherState>(v["state"].clone())
         {
-            let was_busy = self.state.session.busy || self.state.session.quick_busy > 0;
+            let was_busy = self.state.session.busy;
             self.state.session = st;
             self.on_chat_state_updated(was_busy, cx);
         }

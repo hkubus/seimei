@@ -23,7 +23,7 @@ use seimei_client::api::{ApiError, SeimeiClient};
 use seimei_client::auth::AuthMode;
 use seimei_client::cache::{self, UiPrefs};
 use seimei_client::format::now_ms;
-use seimei_client::models::{EventRecord, LiveStream, StreamEvent, StreamStatus, is_quick_stream};
+use seimei_client::models::{EventRecord, LiveStream, StreamEvent, StreamStatus};
 use seimei_client::util;
 use serde_json::Value;
 
@@ -1044,7 +1044,6 @@ impl SeimeiApp {
         self.state.events_rev = self.state.events_rev.wrapping_add(1);
         self.state.last_id = 0;
         self.state.live_main.clear();
-        self.state.live_quick.clear();
         self.state.live_streams.clear();
         self.state.pending_messages.clear();
         self.state.approval_outcomes.clear();
@@ -1458,21 +1457,13 @@ impl SeimeiApp {
                         self.state.main_cache.live_main.clear();
                         self.state.main_cache.live_streams.retain(|(k, _)| k != "main");
                     }
-                    if s.quick_busy == 0 {
-                        self.state.main_cache.live_quick.clear();
-                        self.state.main_cache.live_streams.retain(|(k, _)| !is_quick_stream(k));
-                    }
                     self.state.main_cache.session = s;
                     return;
                 }
-                let was_busy = self.state.session.busy || self.state.session.quick_busy > 0;
+                let was_busy = self.state.session.busy;
                 if !s.busy {
                     self.state.live_main.clear();
                     self.state.live_streams.retain(|(k, _)| k != "main");
-                }
-                if s.quick_busy == 0 {
-                    self.state.live_quick.clear();
-                    self.state.live_streams.retain(|(k, _)| !is_quick_stream(k));
                 }
                 self.state.session = s;
                 self.on_chat_state_updated(was_busy, cx);
@@ -1581,14 +1572,10 @@ impl SeimeiApp {
             }
             StreamEvent::ThreadState { thread, state } => {
                 if self.state.active_thread.as_deref() == Some(thread.as_str()) {
-                    let was_busy = self.state.session.busy || self.state.session.quick_busy > 0;
+                    let was_busy = self.state.session.busy;
                     if !state.busy {
                         self.state.live_main.clear();
                         self.state.live_streams.retain(|(k, _)| k != "main");
-                    }
-                    if state.quick_busy == 0 {
-                        self.state.live_quick.clear();
-                        self.state.live_streams.retain(|(k, _)| !is_quick_stream(k));
                     }
                     self.state.session = state;
                     self.on_chat_state_updated(was_busy, cx);
@@ -1597,10 +1584,6 @@ impl SeimeiApp {
                     if !state.busy {
                         entry.live_main.clear();
                         entry.live_streams.retain(|(k, _)| k != "main");
-                    }
-                    if state.quick_busy == 0 {
-                        entry.live_quick.clear();
-                        entry.live_streams.retain(|(k, _)| !is_quick_stream(k));
                     }
                     entry.session = state;
                 }
@@ -1664,11 +1647,10 @@ impl SeimeiApp {
     fn push_active_live_delta(&mut self, text: String, lane: Option<String>, stream: String, re: Option<u64>) {
         let is_traj_delta = lane.as_deref() == Some("t");
         let key = if stream.is_empty() { "main".to_string() } else { stream };
-        if is_quick_stream(&key) {
-            self.state.live_quick.push_str(&text);
-        } else {
-            self.state.live_main.push_str(&text);
+        if key != "main" {
+            return;
         }
+        self.state.live_main.push_str(&text);
         if let Some((_, entry)) = self.state.live_streams.iter_mut().find(|(k, _)| k == &key) {
             entry.text.push_str(&text);
             if lane.is_some() {
@@ -1683,23 +1665,9 @@ impl SeimeiApp {
         self.on_chat_delta_received(is_traj_delta);
     }
 
-    fn clear_matching_live_stream(&mut self, rec: &EventRecord) {
-        let is_quick = rec.quick || rec.parallel || rec.mode.as_deref() == Some("parallel");
-        if is_quick {
-            let re = rec.quote_id.or_else(|| rec.u64_field("re"));
-            if let Some(re_id) = re {
-                let target_key = format!("q:{re_id}");
-                self.state.live_streams.retain(|(k, ls)| k != &target_key && ls.re != Some(re_id));
-            } else {
-                self.state.live_streams.retain(|(k, _)| !is_quick_stream(k));
-            }
-            if !self.state.live_streams.iter().any(|(k, _)| is_quick_stream(k)) {
-                self.state.live_quick.clear();
-            }
-        } else {
-            self.state.live_streams.retain(|(k, _)| k != "main");
-            self.state.live_main.clear();
-        }
+    fn clear_matching_live_stream(&mut self, _rec: &EventRecord) {
+        self.state.live_streams.retain(|(k, _)| k != "main");
+        self.state.live_main.clear();
     }
 
     // ---------- navigation, presence & media ----------

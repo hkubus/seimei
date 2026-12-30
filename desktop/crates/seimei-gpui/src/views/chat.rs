@@ -12,7 +12,7 @@ use gpui::{
     MouseButton, MouseDownEvent, SharedString, Window, div, px,
 };
 use seimei_client::format::{clock_local, format_bytes, home_path, now_ms, now_secs, phase_ms, shape_of};
-use seimei_client::models::{EventRecord, is_quick_stream};
+use seimei_client::models::EventRecord;
 use serde_json::Value;
 
 use crate::app::{SeimeiApp, local_image_api_path};
@@ -643,69 +643,17 @@ pub fn render_chat_or_trajectory_with_window(
             }
         }
 
-        // Streaming assistant text from `state.live_streams` (`"main"` + `"q:<id>"` quick replies) (P0-E10, P2-E01).
+        // Streaming assistant text from `state.live_streams` (P0-E10, P2-E01).
         for (key, stream) in &app.state.live_streams {
             if stream.text.is_empty() || stream.is_trajectory() != is_traj {
                 continue;
             }
-            if is_quick_stream(key) {
-                let mut qbox = div()
-                    .w_full()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(M3Shape::LG))
-                    .bg(t.container)
-                    .border_l(px(3.0))
-                    .border_color(t.primary)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .self_start()
-                            .px(px(8.0))
-                            .py(px(1.0))
-                            .rounded_full()
-                            .bg(t.primary_container)
-                            .text_color(t.on_primary_container)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Alongside"),
-                    );
-                if let Some(re_id) = stream.re {
-                    let preview = app
-                        .state
-                        .events
-                        .iter()
-                        .find(|e| e.id == re_id)
-                        .and_then(|e| e.text.as_deref())
-                        .unwrap_or("Message")
-                        .chars()
-                        .take(80)
-                        .collect::<String>();
-                    qbox = qbox.child(render_quote_anchor(
-                        format!("live-re-{key}"),
-                        &preview,
-                        re_id,
-                        if is_traj { "t" } else { "c" },
-                        t.text_2,
-                        t.container_high,
-                        cx,
-                    ));
-                }
-                qbox = qbox.child(render_markdown(&stream.text, true, &format!("live-{key}"), t, &app.media, cx));
-                thread = thread.child(qbox);
-            } else {
-                thread = thread.child(render_markdown(&stream.text, true, &format!("live-{key}"), t, &app.media, cx));
-            }
+            thread = thread.child(render_markdown(&stream.text, true, &format!("live-{key}"), t, &app.media, cx));
         }
 
         // Working indicator: 40px morph_loader, hidden while offline, streaming in lane, or approvals open (P1-E06, P2-E01).
         let open_approvals = app.open_approval_count();
-        let show_working = app.state.online
-            && (app.state.session.busy || app.state.session.quick_busy > 0)
-            && !has_live_in_lane
-            && open_approvals == 0;
+        let show_working = app.state.online && app.state.session.busy && !has_live_in_lane && open_approvals == 0;
         if show_working {
             thread = thread.child(
                 div()
@@ -1059,9 +1007,9 @@ fn render_timeline_item(
                 .child(text.clone())
                 .into_any_element(),
         ),
-        TimelineItem::User { event, handoff_tag, voiced } => {
+        TimelineItem::User { event, voiced } => {
             let is_flashed = flashed == Some(event.id);
-            let el = render_user_bubble(app, event, *handoff_tag, *voiced, is_flashed, cx);
+            let el = render_user_bubble(app, event, *voiced, is_flashed, cx);
             Some(wrap_rise_if_newest(el, event.id, newest_id, reduced_motion))
         }
         TimelineItem::Assistant { event, root_id, trace, re_quote, voiced, has_offer: _, watch_trig } => {
@@ -1128,25 +1076,20 @@ fn render_timeline_item(
         }
         TimelineItem::Image(ev) => Some(render_image_event(app, ev, cx).into_any_element()),
         TimelineItem::File(ev) => Some(render_file_event_interactive(app, ev, cx).into_any_element()),
-        TimelineItem::SystemNote { text, level, count, handoff, .. } => {
+        TimelineItem::SystemNote { text, level, count, .. } => {
             let color = match level.as_str() {
                 "error" => t.error,
                 "warn" => t.warn,
                 _ => t.text_3,
             };
             let display = if *count > 1 { format!("{text} \u{00D7}{count}") } else { text.clone() };
-            let mut el = div()
+            let el = div()
                 .self_center()
-                .px(px(if *handoff { 10.0 } else { 0.0 }))
-                .py(px(if *handoff { 4.0 } else { 0.0 }))
                 .rounded_full()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color)
                 .child(display);
-            if *handoff {
-                el = el.bg(t.container);
-            }
             Some(el.into_any_element())
         }
     }
@@ -1292,7 +1235,6 @@ fn render_quote_anchor(
 fn render_user_bubble(
     app: &SeimeiApp,
     ev: &EventRecord,
-    handoff_tag: Option<&'static str>,
     voiced: bool,
     flashed: bool,
     cx: &mut Context<SeimeiApp>,
@@ -1374,23 +1316,18 @@ fn render_user_bubble(
             app.toggle_timestamp_expanded(eid, cx);
         }));
 
-    // Tag: handoff upgrade (`Steered`/`Queued`) or `ev.parallel` / `ev.queued` / `ev.steered` / `ev.mode`.
-    let tag = handoff_tag.or({
-        if ev.steered {
-            Some("Steered")
-        } else if ev.parallel {
-            Some("Alongside")
-        } else if ev.queued {
-            Some("Queued")
-        } else {
-            match ev.mode.as_deref() {
-                Some("parallel") => Some("Alongside"),
-                Some("queued") => Some("Queued"),
-                Some("steered") => Some("Steered"),
-                _ => None,
-            }
+    // Tag from `ev.queued` / `ev.steered` / `ev.mode`.
+    let tag = if ev.steered {
+        Some("Steered")
+    } else if ev.queued {
+        Some("Queued")
+    } else {
+        match ev.mode.as_deref() {
+            Some("queued") => Some("Queued"),
+            Some("steered") => Some("Steered"),
+            _ => None,
         }
-    });
+    };
     if let Some(label) = tag {
         bubble = bubble.child(
             div()
@@ -1621,7 +1558,6 @@ fn render_pending_bubble(app: &SeimeiApp, pm: &PendingMessage, cx: &mut Context<
 
     if let Some(mode) = pm.mode.as_deref() {
         let lbl = match mode {
-            "parallel" => "Alongside",
             "queue" | "queued" => "Queued",
             _ => "Steered",
         };
@@ -1741,7 +1677,6 @@ fn render_assistant_message(
 ) -> Div {
     let t = &app.theme;
     let text = ev.text.as_deref().unwrap_or("");
-    let is_quick = ev.quick || ev.mode.as_deref() == Some("parallel") || ev.str_field("stream") == Some("quick");
     let show_time = app.is_timestamp_expanded(root_id);
     let preview: String = text.chars().take(120).collect();
     let ctx_text = text.to_string();
@@ -1784,28 +1719,6 @@ fn render_assistant_message(
         .on_click(cx.listener(move |app, _, _, cx| {
             app.toggle_timestamp_expanded(root_id, cx);
         }));
-
-    if is_quick {
-        box_el = box_el
-            .px(px(14.0))
-            .py(px(10.0))
-            .rounded(px(M3Shape::LG))
-            .bg(t.container)
-            .border_l(px(3.0))
-            .border_color(t.primary)
-            .child(
-                div()
-                    .self_start()
-                    .px(px(8.0))
-                    .py(px(1.0))
-                    .rounded_full()
-                    .bg(t.primary_container)
-                    .text_color(t.on_primary_container)
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Alongside"),
-            );
-    }
 
     if let Some((re_id, re_preview, re_lane)) = re_quote {
         box_el = box_el.child(
@@ -5255,7 +5168,6 @@ mod timeline {
         },
         User {
             event: EventRecord,
-            handoff_tag: Option<&'static str>,
             voiced: bool,
         },
         Assistant {
@@ -5281,7 +5193,6 @@ mod timeline {
             text: String,
             level: String,
             count: usize,
-            handoff: bool,
         },
     }
 
@@ -5327,7 +5238,6 @@ mod timeline {
         let mut seen_ids: HashSet<String> = HashSet::new();
         let mut said: HashMap<u64, String> = HashMap::new();
         let mut by_id: HashMap<u64, usize> = HashMap::new();
-        let mut user_slots: HashMap<u64, usize> = HashMap::new();
         let mut spoken_users: HashSet<u64> = HashSet::new();
         let mut tool_to_activity: HashMap<String, usize> = HashMap::new();
         let mut live_activities: HashMap<u64, usize> = HashMap::new();
@@ -5339,12 +5249,10 @@ mod timeline {
         let mut watch_entries: HashMap<String, WatchEntry> = HashMap::new();
         let mut watch_by_msg: HashMap<u64, String> = HashMap::new();
         let mut replaced_map: HashMap<u64, usize> = HashMap::new();
-        let mut handoff_notes: HashMap<u64, usize> = HashMap::new();
         let mut recent_notes: HashMap<String, (usize, f64)> = HashMap::new();
         let mut open_worker_asks: HashMap<String, Vec<usize>> = HashMap::new();
         let mut cur_traj_turn: Option<String> = None;
         let mut last_user_id: Option<u64> = None;
-        let mut between_user = false;
         let mut legacy: Option<LegacyTurn> = None;
         let mut last_said_label: Option<String> = None;
 
@@ -5741,40 +5649,6 @@ mod timeline {
                 continue;
             }
 
-            // System handoff event: upgrade referenced user bubble to Steered/Queued and emit handoff note.
-            if ev.kind == "system" && ev.bool_field("handoff") {
-                push_day(ev.t, &mut last_day, &mut slots);
-                if let Some(re_id) = ev.re
-                    && let Some(&u_slot) = user_slots.get(&re_id)
-                    && let Some(Slot::Item(TimelineItem::User { handoff_tag, .. })) = slots.get_mut(u_slot)
-                {
-                    let action = ev.str_field("handoff_action").unwrap_or("queue");
-                    *handoff_tag = Some(if action == "steer" { "Steered" } else { "Queued" });
-                }
-                if let Some(tid) = ev.turn_id {
-                    if let Some(pre) = turn_slots.remove(&tid) {
-                        for si in pre {
-                            slots[si] = Slot::Removed;
-                        }
-                    }
-                    live_activities.remove(&tid);
-                }
-                let txt = note_text(ev);
-                if !txt.is_empty() {
-                    let idx = slots.len();
-                    slots.push(Slot::Item(TimelineItem::SystemNote {
-                        text: txt,
-                        level: String::new(),
-                        count: 1,
-                        handoff: true,
-                    }));
-                    if let Some(re_id) = ev.re {
-                        handoff_notes.insert(re_id, idx);
-                    }
-                }
-                continue;
-            }
-
             // Record watch_id & why metadata for turns.
             if let Some(wid) = ev.watch_id.as_deref() {
                 if let Some(tid) = ev.turn_id {
@@ -5939,9 +5813,7 @@ mod timeline {
                 continue;
             }
 
-            if !ev.parallel
-                && !ev.quick
-                && !ev.bool_field("command")
+            if !ev.bool_field("command")
                 && let Some(idx) = cur_activity.take()
                 && let Some(Slot::Item(TimelineItem::Activity(act))) = slots.get_mut(idx)
             {
@@ -5955,32 +5827,17 @@ mod timeline {
                     {
                         said.insert(ev.id, t.to_string());
                     }
-                    if !ev.parallel {
-                        finish_legacy(&mut legacy, &mut slots, &mut cur_activity);
-                        legacy = Some(LegacyTurn { user_id: Some(ev.id), from_id: None, slots: Vec::new() });
-                        last_user_id = Some(ev.id);
-                        between_user = false;
-                    } else {
-                        between_user = true;
-                    }
+                    finish_legacy(&mut legacy, &mut slots, &mut cur_activity);
+                    legacy = Some(LegacyTurn { user_id: Some(ev.id), from_id: None, slots: Vec::new() });
+                    last_user_id = Some(ev.id);
                     let voiced = ev.voice == Some(true);
                     if voiced {
                         spoken_users.insert(ev.id);
                     }
-                    let idx = slots.len();
-                    slots.push(Slot::Item(TimelineItem::User { event: ev.clone(), handoff_tag: None, voiced }));
-                    if ev.id > 0 {
-                        user_slots.insert(ev.id, idx);
-                    }
+                    slots.push(Slot::Item(TimelineItem::User { event: ev.clone(), voiced }));
                     last_said_label = None;
                 }
                 "assistant" => {
-                    if !ev.quick
-                        && let Some(re_id) = ev.re
-                        && let Some(h_idx) = handoff_notes.remove(&re_id)
-                    {
-                        slots[h_idx] = Slot::Removed;
-                    }
                     if let Some(tid) = ev.turn_id {
                         live_activities.remove(&tid);
                     }
@@ -6072,25 +5929,12 @@ mod timeline {
                         continue;
                     }
 
-                    // Quote anchor on assistant replies (quick replies or non-adjacent / pinned `re`).
-                    let prev_id = slots.iter().rev().find_map(|s| match s {
-                        Slot::Item(TimelineItem::User { event, .. })
-                        | Slot::Item(TimelineItem::Assistant { event, .. }) => Some(event.id),
-                        _ => None,
+                    // Quote anchor on assistant replies (non-adjacent or pinned `re`).
+                    let re_pin = ev.bool_field("re_pin");
+                    let re_quote = ev.re.filter(|&r| re_pin || Some(r) != last_user_id).and_then(|r| {
+                        let txt = said.get(&r).cloned().or_else(|| ev.str_field("re_text").map(String::from))?;
+                        Some((r, txt, "c".to_string()))
                     });
-                    let re_quote = if ev.quick {
-                        ev.re.filter(|&r| Some(r) != prev_id).and_then(|r| {
-                            let txt = said.get(&r).cloned().or_else(|| ev.str_field("re_text").map(String::from))?;
-                            Some((r, txt, "c".to_string()))
-                        })
-                    } else {
-                        let re_pin = ev.bool_field("re_pin");
-                        ev.re.filter(|&r| re_pin || Some(r) != last_user_id || between_user).and_then(|r| {
-                            let txt = said.get(&r).cloned().or_else(|| ev.str_field("re_text").map(String::from))?;
-                            between_user = false;
-                            Some((r, txt, "c".to_string()))
-                        })
-                    };
 
                     // Fallback pre-attached `ev.extra["trace"]` array if present.
                     let fallback_trace =
@@ -6165,9 +6009,7 @@ mod timeline {
                     }
                     if let Some(tid) = ev.turn_id {
                         turn_slots.entry(tid).or_default().push(idx);
-                    } else if !ev.quick
-                        && let Some(leg) = legacy.as_mut()
-                    {
+                    } else if let Some(leg) = legacy.as_mut() {
                         let matches_leg = ev.re.is_none()
                             || ev.re == leg.user_id
                             || (ev.from_u64().is_some() && ev.from_u64() == leg.from_id);
@@ -6239,12 +6081,7 @@ mod timeline {
                             Some("allowed") => "",
                             _ => "warn",
                         };
-                        slots.push(Slot::Item(TimelineItem::SystemNote {
-                            text,
-                            level: level.into(),
-                            count: 1,
-                            handoff: false,
-                        }));
+                        slots.push(Slot::Item(TimelineItem::SystemNote { text, level: level.into(), count: 1 }));
                     }
                     last_said_label = None;
                 }
@@ -6264,7 +6101,7 @@ mod timeline {
                     }
                     let level = ev.str_field("level").or_else(|| ev.str_field("tone")).unwrap_or("").to_string();
                     let idx = slots.len();
-                    slots.push(Slot::Item(TimelineItem::SystemNote { text, level, count: 1, handoff: false }));
+                    slots.push(Slot::Item(TimelineItem::SystemNote { text, level, count: 1 }));
                     recent_notes.insert(raw.to_string(), (idx, ev.t));
                     last_said_label = None;
                 }

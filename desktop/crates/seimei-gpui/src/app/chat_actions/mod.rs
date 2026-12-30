@@ -400,7 +400,7 @@ impl SeimeiApp {
 
     /// Hook for `app/mod.rs` (`StreamEvent::State`): clears `stop_pending`, keeps Working visible, and syncs placeholder.
     pub(crate) fn on_chat_state_updated(&mut self, was_busy: bool, cx: &mut Context<Self>) {
-        let now_busy = self.state.session.busy || self.state.session.quick_busy > 0;
+        let now_busy = self.state.session.busy;
         if !self.state.session.busy {
             self.state.stop_pending = false;
             self.state.stop_retry_at = None;
@@ -437,7 +437,7 @@ impl SeimeiApp {
         if self.state.lane == ChatLane::Trajectory {
             format!("Message {who} (switches to Chat)")
         } else if self.state.session.busy && self.open_approval_count() == 0 {
-            "Send alongside or follow up\u{2026}".into()
+            "Queue a follow-up\u{2026}".into()
         } else {
             format!("Message {who}")
         }
@@ -835,7 +835,7 @@ impl SeimeiApp {
         let is_cmd = images.is_empty() && files.is_empty() && self.is_known_slash_command(&text);
         let busy = self.state.session.busy;
         let mode = if busy && !is_cmd {
-            if self.open_approval_count() == 0 { Some("parallel".to_string()) } else { Some("steer".to_string()) }
+            if self.open_approval_count() == 0 { Some("queue".to_string()) } else { Some("steer".to_string()) }
         } else {
             None
         };
@@ -1577,7 +1577,7 @@ impl SeimeiApp {
             return;
         }
         Self::spawn_poll_loop(&LIVE_CLOCK_TICKER_RUNNING, Duration::from_secs(1), cx, |app, cx| {
-            let active = app.state.session.busy || app.state.session.quick_busy > 0;
+            let active = app.state.session.busy;
             if active && app.state.tab == Tab::Chat && !app.state.has_open_page() {
                 cx.notify();
             }
