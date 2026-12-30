@@ -1004,6 +1004,20 @@ impl SeimeiApp {
         dist <= 120.0
     }
 
+    /// Updates `detail.pinned` and clears missed counts immediately on wheel or trackpad scroll.
+    pub(crate) fn sync_detail_scroll_pin(&mut self, cx: &mut Context<Self>) {
+        let near_bottom = self.is_detail_near_bottom();
+        if let Some(d) = &mut self.state.detail
+            && (d.pinned != near_bottom || (near_bottom && d.missed > 0))
+        {
+            d.pinned = near_bottom;
+            if near_bottom {
+                d.missed = 0;
+            }
+            cx.notify();
+        }
+    }
+
     /// Computes whether a session composer is blocked (`P1-F10`).
     pub(crate) fn detail_blocked(detail: &DetailPageState, sess: Option<&UserSessionInfo>) -> Option<String> {
         detail_blocked(detail, sess)
@@ -1086,7 +1100,7 @@ impl SeimeiApp {
             }
         }
         if should_scroll {
-            self.detail_scroll.scroll_to_bottom();
+            crate::smooth_scroll::follow_bottom(crate::smooth_scroll::DETAIL, &self.detail_scroll);
         }
         if !prefetch.is_empty() {
             self.prefetch_media(prefetch, cx);
@@ -1112,7 +1126,7 @@ impl SeimeiApp {
             should_scroll = detail.pinned;
         }
         if should_scroll {
-            self.detail_scroll.scroll_to_bottom();
+            crate::smooth_scroll::follow_bottom(crate::smooth_scroll::DETAIL, &self.detail_scroll);
         }
     }
 
@@ -1214,7 +1228,7 @@ impl SeimeiApp {
                 }
             }
             if should_scroll {
-                app.detail_scroll.scroll_to_bottom();
+                crate::smooth_scroll::follow_bottom(crate::smooth_scroll::DETAIL, &app.detail_scroll);
             }
             if !imgs.is_empty() {
                 app.prefetch_media(imgs, cx);
@@ -1512,7 +1526,7 @@ impl SeimeiApp {
                     app.sync_open_detail_placeholder(cx);
                     app.write_open_detail_cache();
                     app.prefetch_media(imgs, cx);
-                    app.detail_scroll.scroll_to_bottom();
+                    crate::smooth_scroll::scroll_to_bottom(crate::smooth_scroll::DETAIL, &app.detail_scroll);
                     cx.notify();
                 }
                 Err(e) => {
@@ -1746,7 +1760,7 @@ impl SeimeiApp {
                                 app.prefetch_media(imgs, cx);
                             }
                             if should_scroll {
-                                app.detail_scroll.scroll_to_bottom();
+                                crate::smooth_scroll::follow_bottom(crate::smooth_scroll::DETAIL, &app.detail_scroll);
                             }
                             cx.notify();
                             ControlFlow::Continue(wait)
@@ -1812,7 +1826,7 @@ impl SeimeiApp {
                     d.pinned = true;
                     d.missed = 0;
                 }
-                self.detail_scroll.scroll_to_bottom();
+                crate::smooth_scroll::scroll_to_bottom(crate::smooth_scroll::DETAIL, &self.detail_scroll);
                 let fopt = if files.is_empty() { None } else { Some(files) };
                 let text_send = text.clone();
                 let cid_cb = cid.clone();

@@ -1265,7 +1265,7 @@ impl SeimeiApp {
                 self.state.stream_error = None;
                 if self.state.chat_pinned {
                     self.scroll_chat_to_bottom_soon(cx);
-                    self.traj_scroll.scroll_to_bottom();
+                    crate::smooth_scroll::scroll_to_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll);
                 }
                 if self.stream_abort.is_none() {
                     self.start_sse_pump(cx);
@@ -1601,7 +1601,7 @@ impl SeimeiApp {
                     self.state.stream_error = None;
                     if was_connecting && self.state.chat_pinned {
                         self.scroll_chat_to_bottom_soon(cx);
-                        self.traj_scroll.scroll_to_bottom();
+                        crate::smooth_scroll::scroll_to_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll);
                     }
                     if was_offline {
                         self.on_stream_reconnected(cx);
@@ -1824,8 +1824,12 @@ impl SeimeiApp {
                     if changed {
                         if app.state.tab == Tab::Chat && !app.state.has_open_page() && app.state.chat_pinned {
                             match app.state.lane {
-                                ChatLane::Chat => app.chat_scroll.scroll_to_bottom(),
-                                ChatLane::Trajectory => app.traj_scroll.scroll_to_bottom(),
+                                ChatLane::Chat => {
+                                    crate::smooth_scroll::follow_bottom(crate::smooth_scroll::CHAT, &app.chat_scroll);
+                                }
+                                ChatLane::Trajectory => {
+                                    crate::smooth_scroll::follow_bottom(crate::smooth_scroll::TRAJ, &app.traj_scroll);
+                                }
                             }
                         }
                         cx.notify();
@@ -3543,6 +3547,272 @@ mod tests {
             assert_eq!(app.thread_seen_tasks.get("t1").map(|(ev, _)| *ev), Some(12));
             assert_eq!(app.thread_seen_tasks.get("t2").map(|(ev, _)| *ev), Some(5));
         });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn expanding_thinking_while_working_scrolls_to_bottom_without_bouncing() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _motion = crate::motion::TestReducedMotionGuard::new(false);
+        crate::smooth_scroll::clear_caches();
+        crate::views::chat::clear_caches();
+        let clock = crate::smooth_scroll::TestClockGuard::new();
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-think-scroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: false, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            app.state.session.busy = true;
+            for i in 1..=60u64 {
+                if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                    "id": i,
+                    "t": 1700000000.0 + i as f64,
+                    "type": if i % 2 == 0 { "assistant" } else { "user" },
+                    "text": format!("History message {i}: {}", "filler text ".repeat(14)),
+                })) {
+                    app.state.events.push(ev);
+                }
+            }
+            // Live working activity group with many reasoning thoughts + running tool call.
+            for idx in 0..20u64 {
+                let id = 61 + idx;
+                if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                    "id": id,
+                    "t": 1700000100.0 + id as f64,
+                    "type": "reasoning",
+                    "turn_id": 99,
+                    "text": format!("Investigating root cause step {idx} in scroll pipeline."),
+                })) {
+                    app.state.events.push(ev);
+                }
+            }
+            if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                "id": 81u64,
+                "t": 1700000181.0,
+                "type": "tool",
+                "turn_id": 99,
+                "tool_id": "t1",
+                "name": "Bash",
+                "summary": "run tests",
+                "cmd": "cargo test",
+            })) {
+                app.state.events.push(ev);
+            }
+            app.state.last_id = 81;
+            app.state.events_rev = 1;
+            app.chat_scroll.scroll_to_bottom();
+            app
+        });
+
+        win.draw();
+        win.draw();
+        let (max_before, off_before) =
+            win.update(|app, _, _| (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y)));
+        assert!((max_before + off_before).abs() <= 2.0, "expected chat at bottom before expand");
+
+        // Expand the live thinking/activity block (id = 61).
+        win.update(|app, _, cx| {
+            app.state.expanded_activities.insert(61);
+            cx.notify();
+        });
+        win.draw();
+        let max_after_expand: f32 = win.update(|app, _, _| app.chat_scroll.max_offset().y.into());
+        assert!(
+            max_after_expand > max_before + 300.0,
+            "expanding thinking should grow scroll height: before={max_before}, after={max_after_expand}"
+        );
+
+        // Scroll all the way down via mouse wheel while streaming deltas and new thoughts arrive.
+        let mut prev_off_y: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
+        let mut next_ev_id = 82u64;
+        for step in 0..24 {
+            win.simulate_event(ScrollWheelEvent {
+                position: point(px(600.0), px(400.0)),
+                delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                modifiers: Default::default(),
+                touch_phase: TouchPhase::Moved,
+            });
+            if step == 6 {
+                // Completing the running tool removes its live tail box while the expanded group straddles the viewport.
+                let ev_id = next_ev_id;
+                next_ev_id += 1;
+                win.update(|app, _, cx| {
+                    if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                        "id": ev_id,
+                        "t": 1700000250.0,
+                        "type": "tool_result",
+                        "turn_id": 99,
+                        "tool_id": "t1",
+                        "output": "ok",
+                    })) {
+                        app.state.events.push(ev.clone());
+                        app.state.last_id = ev_id;
+                        app.state.events_rev = app.state.events_rev.wrapping_add(1);
+                        app.on_chat_event_added(&ev, false, cx);
+                        cx.notify();
+                    }
+                });
+            } else if step % 3 == 0 {
+                let ev_id = next_ev_id;
+                next_ev_id += 1;
+                win.update(|app, _, cx| {
+                    if let Some(ev) = EventRecord::from_value(serde_json::json!({
+                        "id": ev_id,
+                        "t": 1700000200.0 + ev_id as f64,
+                        "type": "reasoning",
+                        "turn_id": 99,
+                        "text": format!("Additional live thought {ev_id}.\n").repeat(6),
+                    })) {
+                        app.state.events.push(ev.clone());
+                        app.state.last_id = ev_id;
+                        app.state.events_rev = app.state.events_rev.wrapping_add(1);
+                        app.on_chat_event_added(&ev, false, cx);
+                        cx.notify();
+                    }
+                });
+            }
+            if step % 2 == 1 {
+                win.update(|app, _, cx| {
+                    app.push_active_live_delta(
+                        format!("Streaming chunk {step} with more detail.\n"),
+                        None,
+                        "main".into(),
+                        None,
+                    );
+                    cx.notify();
+                });
+            }
+            for _ in 0..3 {
+                clock.advance(Duration::from_millis(16));
+                cx.run_until_parked();
+                win.draw();
+                let (cur_max_y, cur_off_y) = win.update(|app, _, _| {
+                    (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y))
+                });
+                // Offset moves negative when scrolling down; it may only become less negative when clamped at a smaller bottom.
+                let at_bottom = (cur_max_y + cur_off_y).abs() <= 2.0;
+                assert!(
+                    cur_off_y <= prev_off_y + 2.0 || at_bottom,
+                    "downward scroll bounced back up away from bottom at step={step}: prev={prev_off_y}, cur={cur_off_y}, max={cur_max_y}"
+                );
+                prev_off_y = cur_off_y;
+            }
+        }
+
+        // Let the final downward glide settle and confirm we stay pinned at the very bottom.
+        for _ in 0..40 {
+            clock.advance(Duration::from_millis(16));
+            cx.run_until_parked();
+            win.draw();
+            let cur_off_y: f32 = win.update(|app, _, _| app.chat_scroll.offset().y.into());
+            assert!(
+                cur_off_y <= prev_off_y + 2.0,
+                "settling downward scroll bounced back up: prev={prev_off_y}, cur={cur_off_y}"
+            );
+            prev_off_y = cur_off_y;
+            if !crate::smooth_scroll::has_active() {
+                break;
+            }
+        }
+        let (max_end, off_end, pinned_end) = win.update(|app, _, _| {
+            (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y), app.state.chat_pinned)
+        });
+        assert!(
+            (max_end + off_end).abs() <= 4.0 && pinned_end,
+            "expected expanded thinking live-scroll to reach and stay at bottom: max={max_end}, off={off_end}, pinned={pinned_end}"
+        );
+
+        // Also verify Worker Detail (#spage) expanded thinking + live delta scroll-to-bottom without bouncing.
+        win.update(|app, _, cx| {
+            let mut d = DetailPageState::new(
+                DetailKind::Worker("w-think".into()),
+                false,
+                serde_json::json!({ "name": "worker-think", "state": "running" }),
+            );
+            d.loading = false;
+            d.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 1,
+                    "t": 1700000001.0,
+                    "type": "task",
+                    "text": "Investigate scroll bounce"
+                }))
+                .unwrap(),
+            );
+            d.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 2,
+                    "t": 1700000002.0,
+                    "type": "reasoning",
+                    "text": "Deep worker thinking line.\n".repeat(60)
+                }))
+                .unwrap(),
+            );
+            app.state.detail = Some(d);
+            app.detail_scroll.scroll_to_bottom();
+            cx.notify();
+        });
+        win.draw();
+        win.draw();
+        // Expand the worker detail activity group ("act-2").
+        win.update(|app, _, cx| {
+            let mut h = DefaultHasher::new();
+            "act-2".hash(&mut h);
+            app.state.expanded_activities.insert(h.finish());
+            cx.notify();
+        });
+        win.draw();
+        let mut prev_det_y: f32 = win.update(|app, _, _| app.detail_scroll.offset().y.into());
+        for step in 0..20 {
+            win.simulate_event(ScrollWheelEvent {
+                position: point(px(600.0), px(400.0)),
+                delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                modifiers: Default::default(),
+                touch_phase: TouchPhase::Moved,
+            });
+            win.update(|app, _, cx| {
+                app.on_worker_delta("w-think", &format!("Worker stream line {step}.\n"), cx);
+                cx.notify();
+            });
+            for _ in 0..3 {
+                clock.advance(Duration::from_millis(16));
+                cx.run_until_parked();
+                win.draw();
+                let cur_y: f32 = win.update(|app, _, _| app.detail_scroll.offset().y.into());
+                assert!(
+                    cur_y <= prev_det_y + 2.0,
+                    "detail downward scroll bounced up at step={step}: prev={prev_det_y}, cur={cur_y}"
+                );
+                prev_det_y = cur_y;
+            }
+        }
+        for _ in 0..40 {
+            clock.advance(Duration::from_millis(16));
+            cx.run_until_parked();
+            win.draw();
+            if !crate::smooth_scroll::has_active() {
+                break;
+            }
+        }
+        let (det_max, det_off) = win
+            .update(|app, _, _| (f32::from(app.detail_scroll.max_offset().y), f32::from(app.detail_scroll.offset().y)));
+        assert!(
+            (det_max + det_off).abs() <= 4.0,
+            "expected detail view to settle at bottom: max={det_max}, off={det_off}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

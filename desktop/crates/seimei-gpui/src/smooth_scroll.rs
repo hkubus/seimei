@@ -40,7 +40,7 @@ enum ScrollTarget {
 }
 
 enum ScrollAnim {
-    Glide { handle: ScrollHandle, target_y: f32, last_t: Instant },
+    Glide { handle: ScrollHandle, target_y: f32, last_t: Instant, track_bottom: bool },
     EaseTo { handle: ScrollHandle, start_y: f32, target: ScrollTarget, started_at: Instant, duration_s: f32 },
 }
 
@@ -202,20 +202,28 @@ pub fn on_wheel(key: &'static str, handle: &ScrollHandle, event: &ScrollWheelEve
     }
     let now = clock_now();
     let step_y = delta_y * WHEEL_MULTIPLIER;
-    let target_y = SCROLL_ANIMS.with(|m| {
+    let (target_y, track_bottom) = SCROLL_ANIMS.with(|m| {
         let map = m.borrow();
         let base = match map.get(key) {
-            Some(ScrollAnim::Glide { target_y, .. }) => {
-                let rem = *target_y - cur_y;
-                if rem.abs() > 0.5 && rem.signum() == step_y.signum() { *target_y } else { cur_y }
+            Some(ScrollAnim::Glide { target_y, track_bottom, .. }) => {
+                let effective_target = if *track_bottom { -max_y } else { *target_y };
+                let rem = effective_target - cur_y;
+                if rem.abs() > 0.5 && rem.signum() == step_y.signum() { effective_target } else { cur_y }
             }
             _ => cur_y,
         };
-        (base + step_y).round().clamp(-max_y, 0.0)
+        let raw = (base + step_y).round();
+        // Downward wheel events hitting the bottom edge track live max_offset growth during streaming.
+        let hit_bottom = step_y < 0.0 && raw <= -max_y + 1.0;
+        (raw.clamp(-max_y, 0.0), hit_bottom)
     });
 
     if (target_y - cur_y).abs() < SETTLE_EPS_PX {
-        handle.set_offset(point(off.x, px(target_y)));
+        if track_bottom {
+            handle.scroll_to_bottom();
+        } else {
+            handle.set_offset(point(off.x, px(target_y)));
+        }
         cancel(key);
         return;
     }
@@ -227,13 +235,19 @@ pub fn on_wheel(key: &'static str, handle: &ScrollHandle, event: &ScrollWheelEve
     SCROLL_ANIMS.with(|m| {
         let mut map = m.borrow_mut();
         match map.get_mut(key) {
-            Some(ScrollAnim::Glide { handle: existing_handle, target_y: existing_target, .. }) => {
+            Some(ScrollAnim::Glide {
+                handle: existing_handle,
+                target_y: existing_target,
+                track_bottom: existing_track_bottom,
+                ..
+            }) => {
                 *existing_handle = handle.clone();
                 *existing_target = target_y;
+                *existing_track_bottom = track_bottom;
             }
             _ => {
                 let seed_t = now.checked_sub(Duration::from_secs_f32(INITIAL_STEP_SECS)).unwrap_or(now);
-                map.insert(key, ScrollAnim::Glide { handle: handle.clone(), target_y, last_t: seed_t });
+                map.insert(key, ScrollAnim::Glide { handle: handle.clone(), target_y, last_t: seed_t, track_bottom });
             }
         }
     });
@@ -302,11 +316,27 @@ pub fn animate_to_bottom(key: &'static str, handle: &ScrollHandle, cx: &mut App)
 /// Returns the intended Y offset, using the active glide target so upward scrolls unpin immediately.
 pub fn effective_offset_y(key: &'static str, handle: &ScrollHandle) -> f32 {
     SCROLL_ANIMS.with(|m| match m.borrow().get(key) {
+        Some(ScrollAnim::Glide { track_bottom: true, .. }) => -f32::from(handle.max_offset().y).max(0.0),
         Some(ScrollAnim::Glide { target_y, .. }) => *target_y,
         Some(ScrollAnim::EaseTo { target: ScrollTarget::Offset(y), .. }) => *y,
         Some(ScrollAnim::EaseTo { target: ScrollTarget::Bottom, .. }) => -f32::from(handle.max_offset().y).max(0.0),
         None => f32::from(handle.offset().y),
     })
+}
+
+/// Immediately jumps to the bottom after cancelling any active glide so stale glide targets cannot pull back up.
+pub fn scroll_to_bottom(key: &'static str, handle: &ScrollHandle) {
+    cancel(key);
+    handle.scroll_to_bottom();
+}
+
+/// Keeps a pinned viewport following live growth without cancelling an active bottom-tracking glide or ease.
+pub fn follow_bottom(key: &'static str, handle: &ScrollHandle) {
+    if is_animating_to_bottom(key) {
+        return;
+    }
+    cancel(key);
+    handle.scroll_to_bottom();
 }
 
 /// Shifts any active smooth-scroll animation for `key` by `delta_y` when virtualized content above the viewport resizes.
@@ -317,8 +347,10 @@ pub fn shift_offset(key: &'static str, delta_y: f32) {
     SCROLL_ANIMS.with(|m| {
         if let Some(anim) = m.borrow_mut().get_mut(key) {
             match anim {
-                ScrollAnim::Glide { target_y, .. } => {
-                    *target_y = (*target_y + delta_y).min(0.0);
+                ScrollAnim::Glide { target_y, track_bottom, .. } => {
+                    if !*track_bottom {
+                        *target_y = (*target_y + delta_y).min(0.0);
+                    }
                 }
                 ScrollAnim::EaseTo { start_y, target, .. } => {
                     *start_y = (*start_y + delta_y).min(0.0);
@@ -338,9 +370,16 @@ pub fn cancel(key: &'static str) {
     });
 }
 
-/// Returns true while `key` is easing toward the bottom so "Latest" badges do not flicker mid-flight.
+/// Returns true while `key` is gliding or easing toward the bottom so "Latest" badges do not flicker mid-flight.
 pub fn is_animating_to_bottom(key: &'static str) -> bool {
-    SCROLL_ANIMS.with(|m| matches!(m.borrow().get(key), Some(ScrollAnim::EaseTo { target: ScrollTarget::Bottom, .. })))
+    SCROLL_ANIMS.with(|m| {
+        matches!(
+            m.borrow().get(key),
+            Some(
+                ScrollAnim::EaseTo { target: ScrollTarget::Bottom, .. } | ScrollAnim::Glide { track_bottom: true, .. }
+            )
+        )
+    })
 }
 
 /// Advances all active smooth scroll animations once per frame and schedules the next VSync frame if needed.
@@ -363,15 +402,23 @@ pub fn pump(window: &mut Window) -> PumpResult {
                 _ => {}
             }
             let done = match anim {
-                ScrollAnim::Glide { handle, target_y, last_t } => {
+                ScrollAnim::Glide { handle, target_y, last_t, track_bottom } => {
                     let dt = now.saturating_duration_since(*last_t).as_secs_f32().clamp(MIN_DT_SECS, MAX_DT_SECS);
                     *last_t = now;
                     let max_y = f32::from(handle.max_offset().y).max(0.0);
-                    *target_y = target_y.clamp(-max_y, 0.0);
+                    if *track_bottom {
+                        *target_y = -max_y;
+                    } else {
+                        *target_y = target_y.clamp(-max_y, 0.0);
+                    }
                     let off = handle.offset();
                     let cur_y: f32 = off.y.into();
                     let (next_y, settled) = step_glide(cur_y, *target_y, dt);
-                    handle.set_offset(point(off.x, px(next_y.clamp(-max_y, 0.0))));
+                    if settled && *track_bottom {
+                        handle.scroll_to_bottom();
+                    } else {
+                        handle.set_offset(point(off.x, px(next_y.clamp(-max_y, 0.0))));
+                    }
                     settled
                 }
                 ScrollAnim::EaseTo { handle, start_y, target, started_at, duration_s } => {
@@ -550,8 +597,10 @@ mod tests {
     fn shift_offset_moves_active_glide_target_in_lockstep() {
         let h = ScrollHandle::new();
         SCROLL_ANIMS.with(|m| {
-            m.borrow_mut()
-                .insert(CHAT, ScrollAnim::Glide { handle: h.clone(), target_y: -500.0, last_t: Instant::now() });
+            m.borrow_mut().insert(
+                CHAT,
+                ScrollAnim::Glide { handle: h.clone(), target_y: -500.0, last_t: Instant::now(), track_bottom: false },
+            );
         });
         assert_eq!(effective_offset_y(CHAT, &h), -500.0);
         shift_offset(CHAT, -200.0);
@@ -559,6 +608,30 @@ mod tests {
         shift_offset(CHAT, 900.0);
         assert_eq!(effective_offset_y(CHAT, &h), 0.0);
         cancel(CHAT);
+    }
+
+    #[test]
+    fn follow_bottom_cancels_stale_fixed_glide_but_preserves_bottom_tracking() {
+        let h = ScrollHandle::new();
+        SCROLL_ANIMS.with(|m| {
+            m.borrow_mut().insert(
+                CHAT,
+                ScrollAnim::Glide { handle: h.clone(), target_y: -500.0, last_t: Instant::now(), track_bottom: false },
+            );
+        });
+        follow_bottom(CHAT, &h);
+        assert!(!has_active(), "stale fixed glide must be cancelled before scroll_to_bottom");
+
+        SCROLL_ANIMS.with(|m| {
+            m.borrow_mut().insert(
+                CHAT,
+                ScrollAnim::Glide { handle: h.clone(), target_y: -500.0, last_t: Instant::now(), track_bottom: true },
+            );
+        });
+        follow_bottom(CHAT, &h);
+        assert!(is_animating_to_bottom(CHAT), "bottom-tracking glide should remain active");
+        scroll_to_bottom(CHAT, &h);
+        assert!(!has_active(), "explicit scroll_to_bottom must cancel any active animation");
     }
 
     #[test]

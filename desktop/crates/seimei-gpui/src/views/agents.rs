@@ -1881,7 +1881,8 @@ pub fn render_detail_page_responsive(
     };
 
     // Timeline scroll area.
-    let mut timeline = div().w_full().max_w(px(720.0)).mx_auto().mt_auto().flex().flex_col().gap(px(12.0));
+    let mut timeline =
+        div().w_full().max_w(px(720.0)).flex_shrink_0().mx_auto().mt_auto().flex().flex_col().gap(px(12.0));
 
     if detail.loading {
         timeline = timeline.child(div().py(px(80.0)).flex().justify_center().child(morph_loader(
@@ -2386,24 +2387,27 @@ pub fn render_detail_page_responsive(
         None
     };
 
-    let stl = crate::smooth_scroll::bind(
-        div()
-            .id("spage-scroll")
-            .flex_1()
-            .min_h_0()
-            .mx(px(margin_x))
-            .rounded_t(px(M3Shape::XL))
-            .bg(t.surface_low)
-            .overflow_y_scroll()
-            .px(px(16.0))
-            .pt(px(12.0))
-            .pb(px(40.0))
-            .flex()
-            .flex_col()
-            .child(timeline),
-        crate::smooth_scroll::DETAIL,
-        &app.detail_scroll,
-    );
+    crate::smooth_scroll::track(crate::smooth_scroll::DETAIL, &app.detail_scroll);
+    let detail_wheel_handle = app.detail_scroll.clone();
+    let stl = div()
+        .id("spage-scroll")
+        .track_scroll(&app.detail_scroll)
+        .on_scroll_wheel(cx.listener(move |app, ev, window, cx| {
+            crate::smooth_scroll::on_wheel(crate::smooth_scroll::DETAIL, &detail_wheel_handle, ev, window, cx);
+            app.sync_detail_scroll_pin(cx);
+        }))
+        .flex_1()
+        .min_h_0()
+        .mx(px(margin_x))
+        .rounded_t(px(M3Shape::XL))
+        .bg(t.surface_low)
+        .overflow_y_scroll()
+        .px(px(16.0))
+        .pt(px(12.0))
+        .pb(px(40.0))
+        .flex()
+        .flex_col()
+        .child(timeline);
 
     // Floating `"Latest [N]"` `.sjump` pill when unpinned / scrolled up (`P1-F09`).
     let show_jump = !detail.loading && (!app.is_detail_near_bottom() || detail.missed > 0);

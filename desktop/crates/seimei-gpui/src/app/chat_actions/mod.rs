@@ -362,7 +362,9 @@ impl SeimeiApp {
                 self.state.chat_pinned = true;
                 self.state.chat_missed = 0;
                 if ev_is_traj {
-                    self.traj_scroll.scroll_to_bottom();
+                    crate::smooth_scroll::follow_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll);
+                } else if crate::smooth_scroll::is_animating_to_bottom(crate::smooth_scroll::CHAT) {
+                    crate::smooth_scroll::follow_bottom(crate::smooth_scroll::CHAT, &self.chat_scroll);
                 } else {
                     self.scroll_chat_to_bottom_soon(cx);
                 }
@@ -389,9 +391,9 @@ impl SeimeiApp {
         self.state.chat_pinned = pinned;
         if pinned {
             if is_traj_delta {
-                self.traj_scroll.scroll_to_bottom();
+                crate::smooth_scroll::follow_bottom(crate::smooth_scroll::TRAJ, &self.traj_scroll);
             } else {
-                self.chat_scroll.scroll_to_bottom();
+                crate::smooth_scroll::follow_bottom(crate::smooth_scroll::CHAT, &self.chat_scroll);
             }
         }
     }
@@ -1072,9 +1074,9 @@ impl SeimeiApp {
                     let still_pinned = app.state.chat_pinned && app.chat_scroll_metrics(is_traj).0;
                     if still_pinned {
                         if is_traj {
-                            app.traj_scroll.scroll_to_bottom();
+                            crate::smooth_scroll::follow_bottom(crate::smooth_scroll::TRAJ, &app.traj_scroll);
                         } else {
-                            app.chat_scroll.scroll_to_bottom();
+                            crate::smooth_scroll::follow_bottom(crate::smooth_scroll::CHAT, &app.chat_scroll);
                         }
                         cx.notify();
                     }
