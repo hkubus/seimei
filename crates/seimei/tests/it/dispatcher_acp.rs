@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use seimei_core::workers::Agent;
 use serde_json::{Value, json};
 
-use crate::dispatcher::{after, saved, turn, until};
+use crate::dispatcher::{after, run_with_env, saved, turn, until};
+use crate::shikigami::fake_acp_agent;
 
 /// What the fake got and said, oldest first.
 fn log(fake: &Path) -> Vec<Value> {
@@ -31,41 +31,18 @@ fn prompts(fake: &Path) -> Vec<(String, Vec<Value>)> {
 /// The dispatcher on the fake ACP agent; no_load: an agent that can neither load nor resume a session.
 fn app(state: &Path, work: &Path, fake: &Path, no_load: bool) -> seimei_server::App {
     let app = crate::dispatcher::app_on(state, work, "harness = \"acp:fake\"");
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    let agent = Agent {
-        command: root.join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-            ("FAKE_ACP_EARLY_MCP".into(), "seimei".into()),
-        ]
-        .into_iter()
-        .chain(no_load.then(|| ("FAKE_ACP_NO_LOAD".to_string(), "1".to_string())))
-        .collect(),
-        protocol: "acp".into(),
-        ..Agent::default()
+    let extra: &[(&str, &str)] = if no_load {
+        &[("FAKE_ACP_EARLY_MCP", "seimei"), ("FAKE_ACP_NO_LOAD", "1")]
+    } else {
+        &[("FAKE_ACP_EARLY_MCP", "seimei")]
     };
-    app.pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
+    app.pool.agents.set(BTreeMap::from([("fake".to_string(), fake_acp_agent(fake, extra))])).unwrap();
     app
 }
 
 #[test]
 fn dispatcher_on_the_fake_acp_agent() {
-    let base = std::env::temp_dir().join(format!("seimei-dispatcher-acp-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
-    for d in [&state, &work, &fake, &base.join("agent"), &base.join("cfg/seimei"), &base.join("run")] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let mut env = crate::env::Env::lock();
-    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run(state, work.canonicalize().unwrap(), fake));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("dispatcher-acp", &["fake"], false, &[], |base, state, work| run(state, work, base.join("fake")));
 }
 
 async fn run(state: PathBuf, work: PathBuf, fake: PathBuf) {
@@ -250,20 +227,7 @@ async fn run(state: PathBuf, work: PathBuf, fake: PathBuf) {
 
 #[test]
 fn rollover_on_the_fake_acp_agent() {
-    let base = std::env::temp_dir().join(format!("seimei-rollover-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
-    for d in [&state, &work, &fake, &base.join("agent"), &base.join("cfg/seimei"), &base.join("run")] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let mut env = crate::env::Env::lock();
-    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(rollover(state, work.canonicalize().unwrap(), fake));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("rollover", &["fake"], false, &[], |base, state, work| rollover(state, work, base.join("fake")));
 }
 
 /// Start the dispatcher and wait until its session says it is new.
@@ -342,36 +306,12 @@ async fn rollover(state: PathBuf, work: PathBuf, fake: PathBuf) {
 
 #[test]
 fn steer_mid_turn_on_antigravity_acp() {
-    let base = std::env::temp_dir().join(format!("seimei-steer-acp-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
-    for d in [&state, &work, &fake, &base.join("agent"), &base.join("cfg/seimei"), &base.join("run")] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let mut env = crate::env::Env::lock();
-    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run_steer(state, work.canonicalize().unwrap(), fake));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("steer-acp", &["fake"], false, &[], |base, state, work| run_steer(state, work, base.join("fake")));
 }
 
 async fn run_steer(state: PathBuf, work: PathBuf, fake: PathBuf) {
     let d = crate::dispatcher::app_on(&state, &work, "harness = \"acp:steer\"");
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    let agent = Agent {
-        command: root.join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-            ("FAKE_ACP_STEER".into(), "1".into()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
+    let agent = fake_acp_agent(&fake, &[("FAKE_ACP_STEER", "1")]);
     d.pool.agents.set(BTreeMap::from([("steer".to_string(), agent)])).unwrap();
     let task = tokio::spawn(d.dispatcher.clone().run());
 
@@ -408,37 +348,14 @@ async fn run_steer(state: PathBuf, work: PathBuf, fake: PathBuf) {
 
 #[test]
 fn dispatcher_and_shikigami_share_one_acp_process() {
-    let base = std::env::temp_dir().join(format!("seimei-disp-mux-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let (state, work, wwork, fake) =
-        (base.join("state"), base.join("work"), base.join("worker-work"), base.join("fake"));
-    for d in [&state, &work, &wwork, &fake, &base.join("agent"), &base.join("cfg/seimei"), &base.join("run")] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let mut env = crate::env::Env::lock();
-    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run_shared(state, work.canonicalize().unwrap(), wwork.canonicalize().unwrap(), fake));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("disp-mux", &["worker-work", "fake"], false, &[], |base, state, work| {
+        run_shared(state, work, base.join("worker-work"), base.join("fake"))
+    });
 }
 
 async fn run_shared(state: PathBuf, work: PathBuf, wwork: PathBuf, fake: PathBuf) {
     let app = crate::dispatcher::app_on(&state, &work, "harness = \"acp:mux\"");
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    let agent = Agent {
-        command: root.join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-            ("FAKE_ACP_MUX".into(), "1".into()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
+    let agent = fake_acp_agent(&fake, &[("FAKE_ACP_MUX", "1")]);
     app.pool.agents.set(BTreeMap::from([("mux".to_string(), agent)])).unwrap();
     tokio::spawn(app.pool.plugins.clone().listen(app.approvals.clone()));
     let task = tokio::spawn(app.dispatcher.clone().run());
@@ -448,32 +365,12 @@ async fn run_shared(state: PathBuf, work: PathBuf, wwork: PathBuf, fake: PathBuf
     assert!(evs.iter().any(|e| e["type"] == "assistant" && e["text"].as_str().unwrap().contains("dispatcher ready")));
 
     let summon = |name: &str, cwd: &Path| seimei_core::workers::Summon {
-        account: None,
         name: name.into(),
         task: "!pwd".into(),
         cwd: cwd.display().to_string(),
-        model: String::new(),
-        effort: None,
         context: "256k".into(),
-        subagents: String::new(),
-        project: None,
-        link: None,
-        tools: vec![],
-        mode: None,
         harness: Some("acp:mux".into()),
-        worktree: None,
-        quiet: false,
-        ephemeral: false,
-        timeout_mins: None,
-        handoff_from: None,
-        role: None,
-        can_message: vec![],
-        max_peer_turns: None,
-        swarm: None,
-        swarm_member: None,
-        owner_thread: None,
-        channels: vec![],
-        max_channel_messages: None,
+        ..seimei_core::workers::Summon::default()
     };
     let (w, other) = tokio::join!(app.pool.summon(summon("muxw", &work)), app.pool.summon(summon("muxo", &wwork)));
     let (w, other) = (w.unwrap(), other.unwrap());

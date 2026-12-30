@@ -3,50 +3,17 @@
 //! State and work folders are temp ones, no phone sees a card.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
-use seimei_core::approvals::Approvals;
-use seimei_core::audit::Audit;
-use seimei_core::events::EventLog;
 use seimei_core::plugins::Plugins;
-use seimei_core::tasks::Board;
-use seimei_core::usage::Usage;
-use seimei_core::workers::{Agent, Parts, Pool, Summon, Worker};
-use serde_json::{Value, json};
+use seimei_core::workers::{Agent, Pool, Summon, Worker};
+use serde_json::json;
 
-async fn until(secs: u64, f: impl Fn() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(secs);
-    while Instant::now() < end {
-        if f() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    f()
-}
-
-fn said(w: &Worker, from: usize) -> Vec<String> {
-    (w.log.after(0).iter().skip(from))
-        .filter(|e| e["type"] == "assistant")
-        .map(|e| e["text"].as_str().unwrap_or("").to_string())
-        .collect()
-}
+use crate::live::Checks;
+use crate::shikigami::{pool_parts, said, spawn_decider, until};
 
 fn idle(w: &Worker) -> bool {
     ["done", "failed", "stopped", "asking"].contains(&w.state().as_str())
-}
-
-#[derive(Default)]
-struct Checks(Mutex<Vec<bool>>);
-
-impl Checks {
-    fn check(&self, name: &str, ok: bool, detail: impl std::fmt::Debug) {
-        self.0.lock().unwrap().push(ok);
-        let d = format!("{detail:?}");
-        let d: String = d.chars().take(600).collect();
-        println!("{} {name} {}", if ok { "PASS" } else { "FAIL" }, if ok { "" } else { &d });
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -58,19 +25,9 @@ async fn dsh_shikigami_live() {
     for d in [&state, &work] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let approvals = Arc::new(Approvals::new(events.clone()));
     let plugins =
         Arc::new(Plugins::load_at(&toml::Table::new(), &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
-    let parts = Parts {
-        events: events.clone(),
-        board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
-        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-        approvals: approvals.clone(),
-        audit: Arc::new(Audit::new(&state)),
-        terminal: String::new(),
-        plugins,
-    };
+    let (events, approvals, _board, parts) = pool_parts(&state, plugins);
     let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
     let dsh = Agent {
         command: "dsh".into(),
@@ -85,51 +42,19 @@ async fn dsh_shikigami_live() {
     assert!(until(5, || sock.exists()).await);
 
     // The scripted user: a card for rm is denied, any other is allowed once.
-    let cards = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let (ev, a, got) = (events.clone(), approvals.clone(), cards.clone());
-    tokio::spawn(async move {
-        let mut q = ev.subscribe();
-        while let Some(e) = q.recv().await {
-            if e["type"] == "approval" && e["aid"].is_string() {
-                got.lock().unwrap().push((*e).clone());
-                let yes = !e["detail"].as_str().unwrap_or("").contains("rm ");
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                a.decide(e["aid"].as_str().unwrap(), yes, None, None);
-            }
-        }
-    });
+    let cards = spawn_decider(events, approvals, 300, |e| !e["detail"].as_str().unwrap_or("").contains("rm "));
 
     // 1. A command: a card, allowed, the file is there, a reply, done.
     let task = "Run this shell command in your working folder: echo kingfisher > bird.txt\n\
                 Then reply with one short sentence saying what you did.";
     let w = pool
         .summon(Summon {
-            account: None,
             name: "dshy".into(),
             task: task.into(),
             cwd: work.display().to_string(),
-            model: String::new(),
-            effort: None,
             context: "256k".into(),
-            subagents: String::new(),
-            project: None,
-            link: None,
-            tools: vec![],
-            mode: None,
             harness: Some("acp:dsh".into()),
-            worktree: None,
-            quiet: false,
-            ephemeral: false,
-            timeout_mins: None,
-            handoff_from: None,
-            role: None,
-            can_message: vec![],
-            max_peer_turns: None,
-            swarm: None,
-            swarm_member: None,
-            owner_thread: None,
-            channels: vec![],
-            max_channel_messages: None,
+            ..Summon::default()
         })
         .await
         .unwrap();
@@ -209,9 +134,6 @@ async fn dsh_shikigami_live() {
     for e in cards.lock().unwrap().iter() {
         println!("{}", json!({"action": e["action"], "detail": e["detail"], "target": e["target"]}));
     }
-    let r = c.0.lock().unwrap();
-    let passed = r.iter().filter(|ok| **ok).count();
-    println!("{passed}/{} passed", r.len());
     let _ = std::fs::remove_dir_all(&base);
-    assert_eq!(passed, r.len());
+    c.done();
 }

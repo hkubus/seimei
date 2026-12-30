@@ -6,57 +6,20 @@ use std::sync::Arc;
 use seimei_core::workers::{Summon, Worker};
 use serde_json::Value;
 
-use crate::dispatcher::{after, app, turn, until};
+use crate::dispatcher::{after, app, run_with_env, turn, until};
 
 #[test]
 fn an_asks_card_settles() {
-    let base = std::env::temp_dir().join(format!("seimei-asks-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let (state, work, agent) = (base.join("state"), base.join("work"), base.join("agent"));
-    for d in [&state, &work, &agent, &base.join("cfg/seimei"), &base.join("run")] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut env = crate::env::Env::lock();
-    env.set("SEIMEI_CLAUDE", root.join("tests/fakes/claude.py"));
-    env.set("CLAUDE_CONFIG_DIR", &agent);
-    env.set("FAKE_CLAUDE_LOG", base.join("heard.jsonl"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run(state, work.canonicalize().unwrap()));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("asks", &[], true, &[], |_, state, work| run(state, work));
 }
 
 async fn asking(app: &seimei_server::App, name: &str, work: &Path) -> Arc<Worker> {
     let s = Summon {
-        account: None,
         name: name.into(),
         task: "!ask".into(),
         cwd: work.display().to_string(),
-        model: String::new(),
-        effort: None,
         context: "256k".into(),
-        subagents: String::new(),
-        project: None,
-        link: None,
-        tools: vec![],
-        mode: None,
-        harness: None,
-        worktree: None,
-        quiet: false,
-        ephemeral: false,
-        timeout_mins: None,
-        handoff_from: None,
-        role: None,
-        can_message: vec![],
-        max_peer_turns: None,
-        swarm: None,
-        swarm_member: None,
-        owner_thread: None,
-        channels: vec![],
-        max_channel_messages: None,
+        ..Summon::default()
     };
     let w = app.pool.summon(s).await.unwrap();
     let w2 = w.clone();

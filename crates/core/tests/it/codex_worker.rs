@@ -3,18 +3,12 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use seimei_core::approvals::Approvals;
-use seimei_core::audit::Audit;
-use seimei_core::events::EventLog;
 use seimei_core::plugins::Plugins;
-use seimei_core::tasks::Board;
-use seimei_core::usage::Usage;
-use seimei_core::workers::{Parts, Pool, Summon};
+use seimei_core::workers::{Pool, Summon};
 use serde_json::Value;
 
-use crate::shikigami::{log, root, said, turn, until};
+use crate::shikigami::{log, pool_parts, root, said, spawn_decider, turn, until};
 
 /// The methods the fake was sent, in order.
 fn sent(fake: &Path) -> Vec<String> {
@@ -33,19 +27,9 @@ async fn codex_shikigami() {
         std::fs::create_dir_all(d).unwrap();
     }
     let work = work.canonicalize().unwrap();
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let approvals = Arc::new(Approvals::new(events.clone()));
     let cfg: toml::Table = "enabled = [\"music\"]".parse().unwrap();
     let plugins = Arc::new(Plugins::load_at(&cfg, &state, "seimei", &[crate::builtin::MUSIC]));
-    let parts = Parts {
-        events: events.clone(),
-        board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
-        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-        approvals: approvals.clone(),
-        audit: Arc::new(Audit::new(&state)),
-        terminal: String::new(),
-        plugins,
-    };
+    let (events, approvals, _board, parts) = pool_parts(&state, plugins);
     let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
     let agents: toml::Table = format!(
         "[codex]\ncommand = \"{}\"\nprotocol = \"codex\"\nenv = {{ FAKE_CODEX_DIR = \"{}\", FAKE_CODEX_LOG = \"{}\" }}",
@@ -60,47 +44,17 @@ async fn codex_shikigami() {
     pool.agents.set(agents).unwrap();
 
     let answers = Arc::new(Mutex::new(Vec::<bool>::new()));
-    let cards = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let (ev, a, got, ans) = (events.clone(), approvals.clone(), cards.clone(), answers.clone());
-    tokio::spawn(async move {
-        let mut q = ev.subscribe();
-        while let Some(e) = q.recv().await {
-            if e["type"] == "approval" && e["aid"].is_string() {
-                got.lock().unwrap().push((*e).clone());
-                let yes = { ans.lock().unwrap().pop().unwrap_or(false) };
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                a.decide(e["aid"].as_str().unwrap(), yes, None, None);
-            }
-        }
-    });
+    let ans = answers.clone();
+    let cards = spawn_decider(events, approvals, 100, move |_| ans.lock().unwrap().pop().unwrap_or(false));
 
     let summon = Summon {
         name: "codexy".into(),
         task: "hello there".into(),
         cwd: work.display().to_string(),
-        model: String::new(),
-        effort: None,
         context: "256k".into(),
-        subagents: String::new(),
-        project: None,
-        link: None,
         tools: vec!["music".into()],
-        mode: None,
         harness: Some("acp:codex".into()),
-        account: None,
-        worktree: None,
-        quiet: false,
-        ephemeral: false,
-        timeout_mins: None,
-        handoff_from: None,
-        role: None,
-        can_message: vec![],
-        max_peer_turns: None,
-        swarm: None,
-        swarm_member: None,
-        owner_thread: None,
-        channels: vec![],
-        max_channel_messages: None,
+        ..Summon::default()
     };
 
     // 1. Its task is its first turn, with the prompt; the thread id goes on the record.

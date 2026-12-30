@@ -11,14 +11,62 @@ use seimei_core::plugins::Plugins;
 use seimei_core::push::{Apns, Fcm, Push, WebPush};
 use serde_json::{Value, json};
 
-pub(crate) async fn until(secs: u64, f: impl Fn() -> bool) -> bool {
-    for _ in 0..secs * 20 {
-        if f() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+pub(crate) use crate::shikigami::until;
+
+/// Binds an HTTP listener, starts the plugin socket, and serves `app_on`.
+pub(crate) async fn start_app(
+    state: &Path,
+    work: &Path,
+    keys: &str,
+) -> (Arc<seimei_server::App>, u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut app = app_on(state, work, keys);
+    app.origins.insert(format!("http://localhost:{port}"));
+    let app = Arc::new(app);
+    if let Some(sock) = app.pool.plugins.bind_socket() {
+        tokio::spawn(app.pool.plugins.clone().listen_on(sock, app.approvals.clone()));
     }
-    f()
+    let handle = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let _ = axum::serve(listener, seimei_server::router(app)).await;
+        }
+    });
+    (app, port, handle)
+}
+
+/// Temp directory, isolated env lock, and multi-thread runtime for fake-agent integration tests.
+pub(crate) fn run_with_env<F, Fut>(prefix: &str, extra_dirs: &[&str], fake_cli: bool, extra_env: &[(&str, &str)], f: F)
+where
+    F: FnOnce(PathBuf, PathBuf, PathBuf) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let base = std::env::temp_dir().join(format!("seimei-{prefix}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for d in ["state", "work", "agent", "cfg/seimei", "run", "data"].into_iter().chain(extra_dirs.iter().copied()) {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let base = base.canonicalize().unwrap();
+    let (state, work) = (base.join("state"), base.join("work"));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut env = crate::env::Env::lock();
+    if fake_cli {
+        env.set("SEIMEI_CLAUDE", root.join("tests/fakes/claude.py"));
+        env.set("FAKE_CLAUDE_LOG", base.join("heard.jsonl"));
+    }
+    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
+    env.set("XDG_CONFIG_HOME", base.join("cfg"));
+    env.set("XDG_RUNTIME_DIR", base.join("run"));
+    env.set("XDG_DATA_HOME", base.join("data"));
+    for (k, v) in extra_env {
+        env.set(k, v);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(f(base.clone(), state, work));
+    drop(rt);
+    drop(env);
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// The server's wiring of the dispatcher, on the state in `state`.
@@ -102,23 +150,10 @@ pub(crate) async fn turn(app: &seimei_server::App, text: &str) -> Vec<Value> {
 
 #[test]
 fn dispatcher_on_the_fake_cli() {
-    let base = std::env::temp_dir().join(format!("seimei-dispatcher-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let (state, work, agent) = (base.join("state"), base.join("work"), base.join("agent"));
-    for d in [&state, &work, &agent, &base.join("cfg/seimei"), &base.join("run")] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut env = crate::env::Env::lock();
-    env.set("SEIMEI_CLAUDE", root.join("tests/fakes/claude.py"));
-    env.set("CLAUDE_CONFIG_DIR", &agent);
-    env.set("FAKE_CLAUDE_LOG", base.join("heard.jsonl"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run(base.clone(), state, work.canonicalize().unwrap(), agent));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("dispatcher", &[], true, &[], |base, state, work| {
+        let agent = base.join("agent");
+        run(base, state, work, agent)
+    });
 }
 
 async fn run(base: PathBuf, state: PathBuf, work: PathBuf, agent: PathBuf) {
@@ -235,32 +270,11 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf, agent: PathBuf) {
     let w = first
         .pool
         .summon(seimei_core::workers::Summon {
-            account: None,
             name: "cutter".into(),
             task: "the first task".into(),
             cwd: work.display().to_string(),
-            model: String::new(),
-            effort: None,
             context: "256k".into(),
-            subagents: String::new(),
-            project: None,
-            link: None,
-            tools: vec![],
-            mode: None,
-            harness: None,
-            worktree: None,
-            quiet: false,
-            ephemeral: false,
-            timeout_mins: None,
-            handoff_from: None,
-            role: None,
-            can_message: vec![],
-            max_peer_turns: None,
-            swarm: None,
-            swarm_member: None,
-            owner_thread: None,
-            channels: vec![],
-            max_channel_messages: None,
+            ..seimei_core::workers::Summon::default()
         })
         .await
         .unwrap();

@@ -5,16 +5,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use seimei_core::approvals::Approvals;
-use seimei_core::audit::Audit;
-use seimei_core::events::EventLog;
 use seimei_core::plugins::Plugins;
-use seimei_core::tasks::Board;
-use seimei_core::usage::Usage;
-use seimei_core::workers::{Agent, Parts, Pool, Summon};
+use seimei_core::workers::{Agent, Pool, Summon};
 use serde_json::{Value, json};
 
-use crate::shikigami::{log, root, said, turn, until};
+use crate::shikigami::{fake_acp_agent, log, pool_parts, said, spawn_decider, turn, until};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn acp_shikigami() {
@@ -28,8 +23,6 @@ async fn acp_shikigami() {
     std::fs::create_dir_all(config.join("seimei")).unwrap();
     let mut env = crate::env::Env::lock();
     env.set("XDG_CONFIG_HOME", &config);
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let approvals = Arc::new(Approvals::new(events.clone()));
     // A built-in, an external stdio server and an HTTP one: an ACP agent gets the stdio ones.
     let cfg: toml::Table = "enabled = [\"music\", \"acptest-notes\", \"acptest-web\"]\n\
                             acptest-notes = { command = \"/bin/true\", args = [\"x\"] }\n\
@@ -37,29 +30,11 @@ async fn acp_shikigami() {
         .parse()
         .unwrap();
     let plugins = Arc::new(Plugins::load_at(&cfg, &state, "seimei", &[crate::builtin::MUSIC]));
-    let parts = Parts {
-        events: events.clone(),
-        board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
-        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-        approvals: approvals.clone(),
-        audit: Arc::new(Audit::new(&state)),
-        terminal: String::new(),
-        plugins,
-    };
+    let (events, approvals, _board, parts) = pool_parts(&state, plugins);
     let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
-    let agent = Agent {
-        command: root().join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
+    let agent = fake_acp_agent(&fake, &[]);
     let broken = Agent { command: "/nonexistent/acp-agent".into(), ..agent.clone() };
-    let mut steer = agent.clone();
-    steer.env.push(("FAKE_ACP_STEER".into(), "1".into()));
+    let steer = fake_acp_agent(&fake, &[("FAKE_ACP_STEER", "1")]);
     pool.agents
         .set(BTreeMap::from([
             ("fake".to_string(), agent),
@@ -70,48 +45,17 @@ async fn acp_shikigami() {
 
     // Cards: answered from this list in order (true approves), each kept.
     let answers = Arc::new(Mutex::new(Vec::<bool>::new()));
-    let cards = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let (ev, a, got, ans) = (events.clone(), approvals.clone(), cards.clone(), answers.clone());
-    tokio::spawn(async move {
-        let mut q = ev.subscribe();
-        while let Some(e) = q.recv().await {
-            if e["type"] == "approval" && e["aid"].is_string() {
-                got.lock().unwrap().push((*e).clone());
-                let yes = { ans.lock().unwrap().pop().unwrap_or(false) };
-                // The card's task is waiting by now; let it.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                a.decide(e["aid"].as_str().unwrap(), yes, None, None);
-            }
-        }
-    });
+    let ans = answers.clone();
+    let cards = spawn_decider(events.clone(), approvals, 100, move |_| ans.lock().unwrap().pop().unwrap_or(false));
 
     let summon = |harness: &str| Summon {
         name: "fakey".into(),
         task: "hello there".into(),
         cwd: work.display().to_string(),
-        model: String::new(),
-        effort: None,
         context: "256k".into(),
-        subagents: String::new(),
-        project: None,
-        link: None,
         tools: vec!["music".into(), "acptest-notes".into(), "acptest-web".into()],
-        mode: None,
         harness: Some(harness.into()),
-        account: None,
-        worktree: None,
-        quiet: false,
-        ephemeral: false,
-        timeout_mins: None,
-        handoff_from: None,
-        role: None,
-        can_message: vec![],
-        max_peer_turns: None,
-        swarm: None,
-        swarm_member: None,
-        owner_thread: None,
-        channels: vec![],
-        max_channel_messages: None,
+        ..Summon::default()
     };
     let e = pool.summon(summon("acp:nope")).await.err().unwrap();
     assert!(e.contains("acp:fake"), "{e}");
@@ -469,73 +413,22 @@ async fn acp_multiplexed_shikigami() {
     std::fs::create_dir_all(config.join("seimei")).unwrap();
     let mut env = crate::env::Env::lock();
     env.set("XDG_CONFIG_HOME", &config);
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let approvals = Arc::new(Approvals::new(events.clone()));
     let plugins = Arc::new(Plugins::load_at(&toml::Table::new(), &state, "seimei", &[]));
-    let parts = Parts {
-        events: events.clone(),
-        board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
-        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-        approvals: approvals.clone(),
-        audit: Arc::new(Audit::new(&state)),
-        terminal: String::new(),
-        plugins,
-    };
+    let (events, approvals, _board, parts) = pool_parts(&state, plugins);
     let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
-    let mux = Agent {
-        command: root().join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-            ("FAKE_ACP_MUX".into(), "1".into()),
-            ("FAKE_ACP_STEER".into(), "1".into()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
+    let mux = fake_acp_agent(&fake, &[("FAKE_ACP_MUX", "1"), ("FAKE_ACP_STEER", "1")]);
     pool.agents.set(BTreeMap::from([("mux".to_string(), mux)])).unwrap();
 
     // Approve worker A's cards and deny worker B's cards based on worker name.
-    let (ev, a) = (events.clone(), approvals.clone());
-    tokio::spawn(async move {
-        let mut q = ev.subscribe();
-        while let Some(e) = q.recv().await {
-            if e["type"] == "approval" && e["aid"].is_string() {
-                let yes = e["who"] == "mux-a";
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                a.decide(e["aid"].as_str().unwrap(), yes, None, None);
-            }
-        }
-    });
+    let _cards = spawn_decider(events, approvals, 50, |e| e["who"] == "mux-a");
 
     let make = |name: &str, task: &str, cwd: &std::path::Path| Summon {
         name: name.into(),
         task: task.into(),
         cwd: cwd.display().to_string(),
-        model: String::new(),
-        effort: None,
         context: "256k".into(),
-        subagents: String::new(),
-        project: None,
-        link: None,
-        tools: vec![],
-        mode: None,
         harness: Some("acp:mux".into()),
-        account: None,
-        worktree: None,
-        quiet: false,
-        ephemeral: false,
-        timeout_mins: None,
-        handoff_from: None,
-        role: None,
-        can_message: vec![],
-        max_peer_turns: None,
-        swarm: None,
-        swarm_member: None,
-        owner_thread: None,
-        channels: vec![],
-        max_channel_messages: None,
+        ..Summon::default()
     };
 
     // 1. Two concurrent shikigami in one folder share one OS process.

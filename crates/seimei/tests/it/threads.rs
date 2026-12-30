@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use seimei_core::threads::{CreateThread, ProjectThread, UpdateThread};
-use seimei_core::workers::{Agent, Summon};
+use seimei_core::workers::Summon;
 use serde_json::{Value, json};
 
-use crate::dispatcher::{after, app, app_on, turn, until};
+use crate::dispatcher::{after, app, app_on, run_with_env, turn, until};
+use crate::shikigami::fake_acp_agent;
 
 fn log(t: &ProjectThread) -> Vec<Value> {
     t.log.after(0).iter().map(|e| (**e).clone()).collect()
@@ -34,24 +35,7 @@ async fn thread_turn(t: &Arc<ProjectThread>, text: &str) -> Vec<Value> {
 
 #[test]
 fn threads_on_the_fake_cli() {
-    let base = std::env::temp_dir().join(format!("seimei-threads-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let (state, work, agent) = (base.join("state"), base.join("work"), base.join("agent"));
-    for d in [&state, &work, &agent, &base.join("cfg/seimei"), &base.join("run")] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut env = crate::env::Env::lock();
-    env.set("SEIMEI_CLAUDE", root.join("tests/fakes/claude.py"));
-    env.set("CLAUDE_CONFIG_DIR", &agent);
-    env.set("FAKE_CLAUDE_LOG", base.join("heard.jsonl"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    env.set("SEIMEI_BATCH", "0.2");
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run(base.clone(), state, work.canonicalize().unwrap()));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("threads", &[], true, &[("SEIMEI_BATCH", "0.2")], run);
 }
 
 fn heard(base: &Path) -> Vec<String> {
@@ -186,26 +170,10 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
             model: "sonnet".into(),
             effort: Some("low".into()),
             context: "256k".into(),
-            subagents: String::new(),
             project: Some(t.project()),
-            link: None,
-            tools: vec![],
-            mode: None,
-            harness: None,
-            account: None,
-            worktree: None,
-            quiet: false,
             ephemeral: true,
-            timeout_mins: None,
-            handoff_from: None,
-            role: None,
-            can_message: vec![],
-            max_peer_turns: None,
-            channels: vec![],
-            max_channel_messages: None,
-            swarm: None,
-            swarm_member: None,
             owner_thread: Some(t.id.clone()),
+            ..Summon::default()
         })
         .await
         .unwrap();
@@ -268,40 +236,18 @@ async fn run(base: PathBuf, state: PathBuf, work: PathBuf) {
 
 #[test]
 fn acp_threads_on_the_fake_agent() {
-    let base = std::env::temp_dir().join(format!("seimei-threads-acp-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
-    for d in [&state, &work, &fake, &base.join("agent"), &base.join("cfg/seimei"), &base.join("run")] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let mut env = crate::env::Env::lock();
-    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    env.set("SEIMEI_BATCH", "0.2");
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run_acp(state, work.canonicalize().unwrap(), fake));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("threads-acp", &["fake"], false, &[("SEIMEI_BATCH", "0.2")], |base, state, work| {
+        run_acp(state, work, base.join("fake"))
+    });
 }
 
 async fn run_acp(state: PathBuf, work: PathBuf, fake: PathBuf) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
     let denied = state.join("auth.json");
     let make = || {
         let app = app_on(&state, &work, "harness = \"acp:fake\"");
-        let agent = Agent {
-            account_command: None,
-            command: root.join("tests/fakes/acp.py").display().to_string(),
-            args: vec![],
-            env: vec![
-                ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-                ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-            ],
-            protocol: "acp".into(),
-            model: Some("agent-default".into()),
-            models: vec!["agent-default".into(), "opus".into()],
-        };
+        let mut agent = fake_acp_agent(&fake, &[]);
+        agent.model = Some("agent-default".into());
+        agent.models = vec!["agent-default".into(), "opus".into()];
         app.pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
         app.pool.deny_paths.set(vec![denied.display().to_string()]).unwrap();
         app

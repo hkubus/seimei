@@ -1,7 +1,7 @@
 //! A direct voice call through /api/voice/ws (docs/voice-direct.md), with the fake agent CLI as the dispatcher.
 //! Covers both the OpenRouter + HeyGen fallback path and direct Google Gemini Live (`gemini-transcribe-live-1`) + Gemini 3.8 TTS, plus streaming dictation (`/api/asr/ws`), `POST /api/asr` and `asr.sock`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,7 +9,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::dispatcher::{after, app_full, until};
+use crate::dispatcher::{after, app_full, run_with_env, until};
+use crate::shikigami::fake_acp_agent;
 
 const WORDS: &str = "Is the lantern benchmark done? Also tell me what the board says about the kiln run, the open tasks, the release notes, the recent test runs, and whether any shikigami left a summary waiting in the thread before we wrap up today.";
 /// What a short clause is heard as: words that trail off, so the turn waits for more.
@@ -21,23 +22,65 @@ const BYE: &str = "Okay, that's all for now, bye.";
 
 #[test]
 fn a_direct_voice_call_on_the_fakes() {
-    let base = std::env::temp_dir().join(format!("seimei-voice-direct-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    for d in ["state", "work", "agent", "cfg/seimei", "run", "data", "keys"] {
-        std::fs::create_dir_all(base.join(d)).unwrap();
+    run_with_env("voice-direct", &["keys"], true, &[], |base, _, _| run(base));
+}
+
+fn wav_16k(sample: i16, count: usize) -> Vec<u8> {
+    let data = (count * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend_from_slice(&16_000u32.to_le_bytes());
+    wav.extend_from_slice(&32_000u32.to_le_bytes());
+    wav.extend_from_slice(b"\x02\0\x10\0data");
+    wav.extend_from_slice(&data.to_le_bytes());
+    for _ in 0..count {
+        wav.extend_from_slice(&sample.to_le_bytes());
     }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut env = crate::env::Env::lock();
-    env.set("SEIMEI_CLAUDE", root.join("tests/fakes/claude.py"));
-    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
-    env.set("FAKE_CLAUDE_LOG", base.join("heard.jsonl"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    env.set("XDG_DATA_HOME", base.join("data"));
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run(base.canonicalize().unwrap()));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    wav
+}
+
+type VoiceSink = futures_util::stream::SplitSink<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    Message,
+>;
+
+async fn connect_voice_ws(
+    server: u16,
+    stamp_bytes: bool,
+) -> (VoiceSink, Arc<Mutex<(Vec<Value>, usize)>>, tokio::task::JoinHandle<()>) {
+    let (sock, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{server}/api/voice/ws")).await.unwrap();
+    let (tx, mut rx) = sock.split();
+    let got: Arc<Mutex<(Vec<Value>, usize)>> = Arc::default();
+    let reader = {
+        let got = got.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = rx.next().await {
+                match msg {
+                    Message::Binary(b) => got.lock().unwrap().1 += b.len(),
+                    Message::Text(t) => {
+                        let mut got = got.lock().unwrap();
+                        let mut m: Value = serde_json::from_str(&t).unwrap();
+                        if stamp_bytes {
+                            m["_bytes"] = json!(got.1);
+                        }
+                        got.0.push(m);
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        })
+    };
+    (tx, got, reader)
+}
+
+async fn send_paced(tx: &mut VoiceSink, talk: impl IntoIterator<Item = Vec<u8>>, pace_ms: u64) {
+    for f in talk {
+        tx.send(Message::Binary(f.into())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(pace_ms)).await;
+    }
 }
 
 /// What the fake OpenRouter was asked, by path.
@@ -138,36 +181,12 @@ async fn run(base: PathBuf) {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let from = app.events.last_id();
 
-    let (sock, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{server}/api/voice/ws")).await.unwrap();
-    let (mut tx, mut rx) = sock.split();
-    let got: Arc<Mutex<(Vec<Value>, usize)>> = Arc::default();
-    let reader = {
-        let got = got.clone();
-        tokio::spawn(async move {
-            while let Some(Ok(msg)) = rx.next().await {
-                match msg {
-                    Message::Binary(b) => got.lock().unwrap().1 += b.len(),
-                    Message::Text(t) => {
-                        // Each message notes how much audio came before it.
-                        let mut got = got.lock().unwrap();
-                        let mut m: Value = serde_json::from_str(&t).unwrap();
-                        m["_bytes"] = json!(got.1);
-                        got.0.push(m);
-                    }
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-        })
-    };
+    let (mut tx, got, reader) = connect_voice_ws(server, true).await;
     // In real time, so pre-think's guess lands while the user still talks: a 1.6 s turn gets a window at 1.2 s of its clause.
     let mut talk = frames(1000, false);
     talk.extend(frames(1600, true));
     talk.extend(frames(1400, false));
-    for f in talk {
-        tx.send(Message::Binary(f.into())).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    send_paced(&mut tx, talk, 20).await;
     let msgs = || got.lock().unwrap().0.clone();
     let said = |who: &str| msgs().into_iter().filter(|m| m["type"] == "said" && m["who"] == who).count();
     assert!(until(20, || said("partner") >= 1).await, "no reply ended: {:?}", msgs());
@@ -403,23 +422,7 @@ async fn fake_google(seen_setup: Arc<Mutex<Vec<Value>>>, seen_tts: Arc<Mutex<Vec
 
 #[test]
 fn google_live_call_and_streaming_dictation() {
-    let base = std::env::temp_dir().join(format!("seimei-google-voice-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    for d in ["state", "work", "agent", "cfg/seimei", "run", "data", "keys"] {
-        std::fs::create_dir_all(base.join(d)).unwrap();
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut env = crate::env::Env::lock();
-    env.set("SEIMEI_CLAUDE", root.join("tests/fakes/claude.py"));
-    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
-    env.set("FAKE_CLAUDE_LOG", base.join("heard.jsonl"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    env.set("XDG_DATA_HOME", base.join("data"));
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run_google(base.canonicalize().unwrap()));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("google-voice", &["keys"], true, &[], |base, _, _| run_google(base));
 }
 
 async fn run_google(base: PathBuf) {
@@ -494,17 +497,7 @@ async fn run_google(base: PathBuf) {
     assert!(asr_msgs.iter().any(|m| m["type"] == "final" && m["text"] == WORDS), "{asr_msgs:?}");
 
     // 3. One-shot POST /api/asr works through gemini-transcribe-live-1.
-    let wav_samples = vec![400i16; 3200];
-    let data = (wav_samples.len() * 2) as u32;
-    let mut wav = Vec::with_capacity(44 + data as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-    wav.extend_from_slice(&16_000u32.to_le_bytes());
-    wav.extend_from_slice(&32_000u32.to_le_bytes());
-    wav.extend_from_slice(b"\x02\0\x10\0data");
-    wav.extend_from_slice(&data.to_le_bytes());
-    wav.extend(wav_samples.iter().flat_map(|s| s.to_le_bytes()));
+    let wav = wav_16k(400, 3200);
     let post_res: Value = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{server}/api/asr"))
         .header("content-type", "audio/wav")
@@ -536,29 +529,11 @@ async fn run_google(base: PathBuf) {
     assert!(resp_str.contains(WORDS), "{resp_str}");
 
     // 5. Direct voice call over /api/voice/ws streams live to gemini-transcribe-live-1 and speaks via direct Gemini TTS.
-    let (vsock, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{server}/api/voice/ws")).await.unwrap();
-    let (mut vtx, mut vrx) = vsock.split();
-    let got: Arc<Mutex<(Vec<Value>, usize)>> = Arc::default();
-    let reader = {
-        let got = got.clone();
-        tokio::spawn(async move {
-            while let Some(Ok(msg)) = vrx.next().await {
-                match msg {
-                    Message::Binary(b) => got.lock().unwrap().1 += b.len(),
-                    Message::Text(t) => got.lock().unwrap().0.push(serde_json::from_str(&t).unwrap()),
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-        })
-    };
+    let (mut vtx, got, reader) = connect_voice_ws(server, false).await;
     let mut talk = frames(1000, false);
     talk.extend(frames(1000, true));
     talk.extend(frames(2700, false));
-    for f in talk {
-        vtx.send(Message::Binary(f.into())).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    send_paced(&mut vtx, talk, 10).await;
     let msgs = || got.lock().unwrap().0.clone();
     assert!(
         until(20, || msgs().iter().any(|m| m["type"] == "said" && m["who"] == "partner")).await,
@@ -586,24 +561,10 @@ async fn run_google(base: PathBuf) {
 
 #[test]
 fn native_audio_call_inline_acp_and_voice_notes() {
-    let base = std::env::temp_dir().join(format!("seimei-native-audio-acp-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    for d in ["state", "work", "fake", "agent", "cfg/seimei", "run", "data", "keys"] {
-        std::fs::create_dir_all(base.join(d)).unwrap();
-    }
-    let mut env = crate::env::Env::lock();
-    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    env.set("XDG_DATA_HOME", base.join("data"));
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run_native_acp(base.canonicalize().unwrap()));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("native-audio-acp", &["fake", "keys"], false, &[], |base, _, _| run_native_acp(base));
 }
 
 async fn run_native_acp(base: PathBuf) {
-    use seimei_core::workers::Agent;
     use std::collections::BTreeMap;
 
     let seen_setup: Arc<Mutex<Vec<Value>>> = Arc::default();
@@ -632,19 +593,7 @@ async fn run_native_acp(base: PathBuf) {
         Some(asr),
     );
     app.origins.insert("http://localhost:8417".into());
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    let fake = base.join("fake");
-    let agent = Agent {
-        command: root.join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-            ("FAKE_ACP_AUDIO".into(), "1".into()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
+    let agent = fake_acp_agent(&base.join("fake"), &[("FAKE_ACP_AUDIO", "1")]);
     app.pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
     let app = Arc::new(app);
     tokio::spawn(app.dispatcher.clone().run());
@@ -662,17 +611,7 @@ async fn run_native_acp(base: PathBuf) {
     assert_eq!(status["mode"], "voice_note");
 
     // 2. Composer voice note: upload WAV via /api/upload and post via /api/send -> delivered inline as audio/wav to ACP.
-    let wav_samples = vec![500i16; 3200];
-    let data = (wav_samples.len() * 2) as u32;
-    let mut wav = Vec::with_capacity(44 + data as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-    wav.extend_from_slice(&16_000u32.to_le_bytes());
-    wav.extend_from_slice(&32_000u32.to_le_bytes());
-    wav.extend_from_slice(b"\x02\0\x10\0data");
-    wav.extend_from_slice(&data.to_le_bytes());
-    wav.extend(wav_samples.iter().flat_map(|s| s.to_le_bytes()));
+    let wav = wav_16k(500, 3200);
     let client = reqwest::Client::new();
     let up: Value = client
         .post(format!("http://127.0.0.1:{server}/api/upload?name=voice-note.wav"))
@@ -709,29 +648,11 @@ async fn run_native_acp(base: PathBuf) {
 
     // 3. Direct native-audio call over /api/voice/ws -> zero ASR calls, inline audio/wav to ACP, direct Gemini TTS with custom voice ID.
     let from_call = app.events.last_id();
-    let (vsock, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{server}/api/voice/ws")).await.unwrap();
-    let (mut vtx, mut vrx) = vsock.split();
-    let got: Arc<Mutex<(Vec<Value>, usize)>> = Arc::default();
-    let reader = {
-        let got = got.clone();
-        tokio::spawn(async move {
-            while let Some(Ok(msg)) = vrx.next().await {
-                match msg {
-                    Message::Binary(b) => got.lock().unwrap().1 += b.len(),
-                    Message::Text(t) => got.lock().unwrap().0.push(serde_json::from_str(&t).unwrap()),
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-        })
-    };
+    let (mut vtx, got, reader) = connect_voice_ws(server, false).await;
     let mut talk = frames(1000, false);
     talk.extend(frames(900, true));
     talk.extend(frames(1600, false));
-    for f in talk {
-        vtx.send(Message::Binary(f.into())).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    send_paced(&mut vtx, talk, 10).await;
     let msgs = || got.lock().unwrap().0.clone();
     assert!(
         until(20, || msgs().iter().any(|m| m["type"] == "said" && m["who"] == "partner")).await,
@@ -763,23 +684,7 @@ async fn run_native_acp(base: PathBuf) {
 
 #[test]
 fn native_audio_call_falls_back_to_read_file_path() {
-    let base = std::env::temp_dir().join(format!("seimei-native-audio-path-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    for d in ["state", "work", "agent", "cfg/seimei", "run", "data", "keys"] {
-        std::fs::create_dir_all(base.join(d)).unwrap();
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut env = crate::env::Env::lock();
-    env.set("SEIMEI_CLAUDE", root.join("tests/fakes/claude.py"));
-    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
-    env.set("FAKE_CLAUDE_LOG", base.join("heard.jsonl"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    env.set("XDG_DATA_HOME", base.join("data"));
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run_native_path(base.canonicalize().unwrap()));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("native-audio-path", &["keys"], true, &[], |base, _, _| run_native_path(base));
 }
 
 async fn run_native_path(base: PathBuf) {
@@ -806,29 +711,11 @@ async fn run_native_path(base: PathBuf) {
     let router = seimei_server::router(app.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    let (vsock, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{server}/api/voice/ws")).await.unwrap();
-    let (mut vtx, mut vrx) = vsock.split();
-    let got: Arc<Mutex<(Vec<Value>, usize)>> = Arc::default();
-    let reader = {
-        let got = got.clone();
-        tokio::spawn(async move {
-            while let Some(Ok(msg)) = vrx.next().await {
-                match msg {
-                    Message::Binary(b) => got.lock().unwrap().1 += b.len(),
-                    Message::Text(t) => got.lock().unwrap().0.push(serde_json::from_str(&t).unwrap()),
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-        })
-    };
+    let (mut vtx, got, reader) = connect_voice_ws(server, false).await;
     let mut talk = frames(1000, false);
     talk.extend(frames(900, true));
     talk.extend(frames(1600, false));
-    for f in talk {
-        vtx.send(Message::Binary(f.into())).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    send_paced(&mut vtx, talk, 10).await;
     let msgs = || got.lock().unwrap().0.clone();
     assert!(until(20, || msgs().iter().any(|m| m["type"] == "said" && m["who"] == "partner")).await, "{:?}", msgs());
     assert!(seen_setup.lock().unwrap().is_empty());

@@ -6,7 +6,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use seimei_core::approvals::Approvals;
-use seimei_core::audit::Audit;
 use seimei_core::events::EventLog;
 use seimei_core::plugins::Plugins;
 use seimei_core::push::{Apns, Fcm, Push, WebPush};
@@ -14,10 +13,10 @@ use seimei_core::swarm::Swarms;
 use seimei_core::tasks::Board;
 use seimei_core::tools::Tools;
 use seimei_core::usage::Usage;
-use seimei_core::workers::{Agent, Parts, Pool, Summon, Worker};
+use seimei_core::workers::{Pool, Summon, Worker};
 use serde_json::{Value, json};
 
-use crate::shikigami::{root, said, turn, until};
+use crate::shikigami::{fake_acp_agent, pool_parts, said, turn, until};
 
 fn said_from(w: &Worker, from: usize) -> Vec<String> {
     said(w, from)
@@ -44,43 +43,79 @@ struct Rig {
     swarms: Arc<Swarms>,
     events: Arc<EventLog>,
     board: Arc<Mutex<Board>>,
+    approvals: Arc<Approvals>,
+    plugins: Arc<Plugins>,
+    http_base: Option<String>,
+    server: Option<tokio::task::JoinHandle<()>>,
 }
 
-fn rig(name: &str) -> Rig {
-    let base = std::env::temp_dir().join(format!("seimei-swarm-{name}-{}", std::process::id()));
+fn rig_with(name: &str, extra_env: &[(&str, &str)], models: Option<(&str, &[&str])>) -> Rig {
+    let base = std::env::temp_dir().join(format!("seimei-swarm-{name}-{}", seimei_core::util::uuid4()));
     let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
     for d in [&state, &work, &fake] {
         std::fs::create_dir_all(d).unwrap();
     }
     let work = work.canonicalize().unwrap();
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let approvals = Arc::new(Approvals::new(events.clone()));
     let plugins =
         Arc::new(Plugins::load_at(&toml::Table::new(), &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
-    let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
-    let parts = Parts {
-        events: events.clone(),
-        board: board.clone(),
-        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-        approvals: approvals.clone(),
-        audit: Arc::new(Audit::new(&state)),
-        terminal: String::new(),
-        plugins: plugins.clone(),
-    };
+    let (events, approvals, board, parts) = pool_parts(&state, plugins.clone());
+    build_rig(base, state, work, fake, events, approvals, board, plugins, parts, extra_env, models, None, None)
+}
+
+async fn rig_http(name: &str, extra_env: &[(&str, &str)]) -> Rig {
+    let base = std::env::temp_dir().join(format!("seimei-swarm-{name}-{}", seimei_core::util::uuid4()));
+    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
+    for d in [&state, &work, &fake] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let work = work.canonicalize().unwrap();
+    let plugins =
+        Arc::new(Plugins::load_at(&toml::Table::new(), &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
+    let (events, approvals, board, parts) = pool_parts(&state, plugins.clone());
+    let (http_base, server) = start_http_mcp(plugins.clone(), approvals.clone()).await;
+    plugins.set_http_base(http_base.clone());
+    build_rig(
+        base,
+        state,
+        work,
+        fake,
+        events,
+        approvals,
+        board,
+        plugins,
+        parts,
+        extra_env,
+        None,
+        Some(http_base),
+        Some(server),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rig(
+    base: std::path::PathBuf,
+    state: std::path::PathBuf,
+    work: std::path::PathBuf,
+    fake: std::path::PathBuf,
+    events: Arc<EventLog>,
+    approvals: Arc<Approvals>,
+    board: Arc<Mutex<Board>>,
+    plugins: Arc<Plugins>,
+    parts: seimei_core::workers::Parts,
+    extra_env: &[(&str, &str)],
+    models: Option<(&str, &[&str])>,
+    http_base: Option<String>,
+    server: Option<tokio::task::JoinHandle<()>>,
+) -> Rig {
     let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
     let swarms = Swarms::open(&state.join("swarms.json"), events.clone());
     swarms.set_pool(&pool);
     let _ = pool.swarms.set(swarms.clone());
-    let agent = Agent {
-        command: root().join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
+    let mut agent = fake_acp_agent(&fake, extra_env);
+    if let Some((default_model, list)) = models {
+        agent.model = Some(default_model.into());
+        agent.models = list.iter().map(|s| (*s).into()).collect();
+    }
     pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
     let push = Push::new(
         events.clone(),
@@ -107,13 +142,22 @@ fn rig(name: &str) -> Rig {
         memory: Arc::new(seimei_core::memory::MemoryIndex::new(state.join("memory"), state.join("notes.md"))),
         ask: false,
     });
-    // The plugin socket serves the shikigami server the fake agent starts for its own tools.
-    tokio::spawn(plugins.listen(approvals));
-    Rig { base, state, work, pool, tools, swarms, events, board }
+    if http_base.is_none() {
+        // The plugin socket serves the shikigami server the fake agent starts for its own tools.
+        tokio::spawn(plugins.clone().listen(approvals.clone()));
+    }
+    Rig { base, state, work, pool, tools, swarms, events, board, approvals, plugins, http_base, server }
+}
+
+fn rig(name: &str) -> Rig {
+    rig_with(name, &[], None)
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
+        if let Some(s) = self.server.take() {
+            s.abort();
+        }
         let _ = std::fs::remove_dir_all(&self.base);
     }
 }
@@ -135,29 +179,10 @@ fn summon(work: &Path, name: &str, task: &str, swarm: Option<String>) -> Summon 
         name: name.into(),
         task: task.into(),
         cwd: work.display().to_string(),
-        model: String::new(),
-        effort: None,
         context: "256k".into(),
-        subagents: String::new(),
-        project: None,
-        link: None,
-        tools: vec![],
-        mode: None,
         harness: Some("acp:fake".into()),
-        account: None,
-        worktree: None,
-        quiet: false,
-        ephemeral: false,
-        timeout_mins: None,
-        handoff_from: None,
-        role: None,
-        can_message: vec![],
-        max_peer_turns: None,
-        channels: vec![],
-        max_channel_messages: None,
         swarm,
-        swarm_member: None,
-        owner_thread: None,
+        ..Summon::default()
     }
 }
 
@@ -516,74 +541,12 @@ async fn start_http_mcp(plugins: Arc<Plugins>, approvals: Arc<Approvals>) -> (St
 /// shikigami tools into swarm members, and `tools/list` during `session/new` returns swarm tools.
 #[tokio::test(flavor = "multi_thread")]
 async fn swarm_mcp_urls_and_early_tools_list_isolate_caches_from_standalone_workers() {
-    let base_dir = std::env::temp_dir().join(format!("seimei-swarm-http-{}", seimei_core::util::uuid4()));
-    let (state, work, fake) = (base_dir.join("state"), base_dir.join("work"), base_dir.join("fake"));
-    for d in [&state, &work, &fake] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let work = work.canonicalize().unwrap();
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let approvals = Arc::new(Approvals::new(events.clone()));
-    let plugins =
-        Arc::new(Plugins::load_at(&toml::Table::new(), &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
-    let (http_base, server) = start_http_mcp(plugins.clone(), approvals.clone()).await;
-    plugins.set_http_base(http_base.clone());
-
-    let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
-    let parts = Parts {
-        events: events.clone(),
-        board: board.clone(),
-        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-        approvals: approvals.clone(),
-        audit: Arc::new(Audit::new(&state)),
-        terminal: String::new(),
-        plugins: plugins.clone(),
-    };
-    let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
-    let swarms = Swarms::open(&state.join("swarms.json"), events.clone());
-    swarms.set_pool(&pool);
-    let _ = pool.swarms.set(swarms.clone());
-    let agent = Agent {
-        command: root().join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_HTTP".into(), "1".into()),
-            ("FAKE_ACP_EARLY_MCP".into(), "shikigami".into()),
-            ("FAKE_ACP_MUX".into(), "1".into()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
-    pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
-    let push = Push::new(
-        events.clone(),
-        None,
-        Fcm::new(state.join("fcm.json")),
-        WebPush::new(state.join("vapid.pem"), "http://localhost"),
-        Apns::new(state.join("apns")),
-    );
-    let tools = Arc::new(Tools {
-        line: Default::default(),
-        adopter: seimei_core::adopt::Adopter::new(pool.clone(), approvals.clone(), &state),
-        watches: Arc::new(seimei_core::watches::Watches::new(&state.join("w.json"), push.clone(), Box::new(|_| {}))),
-        files: pool.files.clone(),
-        uploads: pool.uploads.clone(),
-        artifacts: pool.artifacts.clone(),
-        pool: pool.clone(),
-        worker_events: Arc::new(seimei_core::metrics::WorkerEvents::new(events.clone())),
-        events: events.clone(),
-        board: board.clone(),
-        usage: Arc::new(Usage::new(&state, None)),
-        cost: Arc::new(seimei_core::cost::Cost::new(&state)),
-        push,
-        secrets: Arc::new(seimei_core::secrets::Secrets::new(&state, events.clone(), approvals.clone())),
-        memory: Arc::new(seimei_core::memory::MemoryIndex::new(state.join("memory"), state.join("notes.md"))),
-        ask: false,
-    });
+    let rig =
+        rig_http("http", &[("FAKE_ACP_HTTP", "1"), ("FAKE_ACP_EARLY_MCP", "shikigami"), ("FAKE_ACP_MUX", "1")]).await;
+    let (work, pool, swarms, tools) = (&rig.work, &rig.pool, &rig.swarms, &rig.tools);
 
     // 1. Summon a standalone worker first (simulates priming a client descriptor cache).
-    let plain = pool.summon(summon(&work, "plain", "!say ready", None)).await.unwrap();
+    let plain = pool.summon(summon(work, "plain", "!say ready", None)).await.unwrap();
     let plain_c = plain.clone();
     assert!(until(20, || plain_c.state() == "done").await, "{}", plain.state());
     let (from, ok) = turn(&plain, "!mcp", "done").await;
@@ -600,15 +563,13 @@ async fn swarm_mcp_urls_and_early_tools_list_isolate_caches_from_standalone_work
     assert!(!plain_tools.contains(&"swarm_post".into()), "{plain_tools:?}");
 
     // 2. Create a swarm and add two members sharing the same multiplexed ACP process.
-    let r = swarm(
-        &tools,
-        json!({"action": "create", "title": "cache-iso", "goal": "g", "cwd": work.display().to_string()}),
-    )
-    .await;
+    let r =
+        swarm(tools, json!({"action": "create", "title": "cache-iso", "goal": "g", "cwd": work.display().to_string()}))
+            .await;
     assert_eq!(r["isError"], false, "{r}");
     let sid = swarms.all()[0].id.clone();
     let r = swarm(
-        &tools,
+        tools,
         json!({
             "action": "add",
             "swarm_id": sid,
@@ -661,82 +622,24 @@ async fn swarm_mcp_urls_and_early_tools_list_isolate_caches_from_standalone_work
     }
 
     pool.acp.close_all().await;
-    server.abort();
-    let _ = std::fs::remove_dir_all(&base_dir);
 }
 
 /// Proves ACP v1 configOptions propagate both model and effort on swarm add and live tune,
 /// and worker thoughts emit `type: "update"` events to both the worker log and live SSE feed.
 #[tokio::test(flavor = "multi_thread")]
 async fn swarm_acp_config_options_propagate_model_effort_and_reasoning_events() {
-    let base_dir = std::env::temp_dir().join(format!("seimei-swarm-cfg-{}", seimei_core::util::uuid4()));
-    let (state, work, fake) = (base_dir.join("state"), base_dir.join("work"), base_dir.join("fake"));
-    for d in [&state, &work, &fake] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let work = work.canonicalize().unwrap();
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let approvals = Arc::new(Approvals::new(events.clone()));
-    let plugins =
-        Arc::new(Plugins::load_at(&toml::Table::new(), &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
-    let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
-    let parts = Parts {
-        events: events.clone(),
-        board: board.clone(),
-        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-        approvals: approvals.clone(),
-        audit: Arc::new(Audit::new(&state)),
-        terminal: String::new(),
-        plugins: plugins.clone(),
-    };
-    let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
-    let swarms = Swarms::open(&state.join("swarms.json"), events.clone());
-    swarms.set_pool(&pool);
-    let _ = pool.swarms.set(swarms.clone());
-    let agent = Agent {
-        command: root().join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![("FAKE_ACP_DIR".into(), fake.display().to_string()), ("FAKE_ACP_CONFIG_OPTIONS".into(), "1".into())],
-        protocol: "acp".into(),
-        model: Some("model-a".into()),
-        models: vec!["model-a".into(), "model-b".into(), "model-c".into()],
-        account_command: None,
-    };
-    pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
-    let push = Push::new(
-        events.clone(),
-        None,
-        Fcm::new(state.join("fcm.json")),
-        WebPush::new(state.join("vapid.pem"), "http://localhost"),
-        Apns::new(state.join("apns")),
-    );
-    let tools = Arc::new(Tools {
-        line: Default::default(),
-        adopter: seimei_core::adopt::Adopter::new(pool.clone(), approvals.clone(), &state),
-        watches: Arc::new(seimei_core::watches::Watches::new(&state.join("w.json"), push.clone(), Box::new(|_| {}))),
-        files: pool.files.clone(),
-        uploads: pool.uploads.clone(),
-        artifacts: pool.artifacts.clone(),
-        pool: pool.clone(),
-        worker_events: Arc::new(seimei_core::metrics::WorkerEvents::new(events.clone())),
-        events: events.clone(),
-        board: board.clone(),
-        usage: Arc::new(Usage::new(&state, None)),
-        cost: Arc::new(seimei_core::cost::Cost::new(&state)),
-        push,
-        secrets: Arc::new(seimei_core::secrets::Secrets::new(&state, events.clone(), approvals.clone())),
-        memory: Arc::new(seimei_core::memory::MemoryIndex::new(state.join("memory"), state.join("notes.md"))),
-        ask: false,
-    });
+    let rig =
+        rig_with("cfg", &[("FAKE_ACP_CONFIG_OPTIONS", "1")], Some(("model-a", &["model-a", "model-b", "model-c"])));
+    let (work, events, pool, swarms, tools) = (&rig.work, &rig.events, &rig.pool, &rig.swarms, &rig.tools);
 
     let mut live_sub = events.subscribe_client();
-    let r = swarm(&tools, json!({"action": "create", "title": "cfg", "goal": "g", "cwd": work.display().to_string()}))
-        .await;
+    let r =
+        swarm(tools, json!({"action": "create", "title": "cfg", "goal": "g", "cwd": work.display().to_string()})).await;
     assert_eq!(r["isError"], false, "{r}");
     let sid = swarms.all()[0].id.clone();
 
     let r = swarm(
-        &tools,
+        tools,
         json!({
             "action": "add",
             "swarm_id": sid,
@@ -785,91 +688,26 @@ async fn swarm_acp_config_options_propagate_model_effort_and_reasoning_events() 
     w.tune(Some("low"), None, None, None, None, "test").await.unwrap();
     let cfg_after = call_tool(&w, "!config").await;
     assert_eq!(cfg_after, json!({"model": "model-b", "thinking": "low"}));
-
-    let _ = std::fs::remove_dir_all(&base_dir);
 }
 
 /// Concurrent swarm members sharing a multiplexed HTTP MCP client that fingerprints servers by
 /// (url, header_names) without header values must each get their own exact `board[].from` name.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_swarm_members_keep_exact_board_from_attribution() {
-    let base_dir = std::env::temp_dir().join(format!("seimei-swarm-from-{}", seimei_core::util::uuid4()));
-    let (state, work, fake) = (base_dir.join("state"), base_dir.join("work"), base_dir.join("fake"));
-    for d in [&state, &work, &fake] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let work = work.canonicalize().unwrap();
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let approvals = Arc::new(Approvals::new(events.clone()));
-    let plugins =
-        Arc::new(Plugins::load_at(&toml::Table::new(), &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
-    let (http_base, server) = start_http_mcp(plugins.clone(), approvals.clone()).await;
-    plugins.set_http_base(http_base.clone());
+    let rig = rig_http("from", &[("FAKE_ACP_HTTP", "1"), ("FAKE_ACP_MUX", "1")]).await;
+    let (work, approvals, plugins, swarms, tools) = (&rig.work, &rig.approvals, &rig.plugins, &rig.swarms, &rig.tools);
+    let http_base = rig.http_base.as_ref().unwrap().clone();
 
-    let board = Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone()))));
-    let parts = Parts {
-        events: events.clone(),
-        board: board.clone(),
-        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-        approvals: approvals.clone(),
-        audit: Arc::new(Audit::new(&state)),
-        terminal: String::new(),
-        plugins: plugins.clone(),
-    };
-    let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
-    let swarms = Swarms::open(&state.join("swarms.json"), events.clone());
-    swarms.set_pool(&pool);
-    let _ = pool.swarms.set(swarms.clone());
-    let agent = Agent {
-        command: root().join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_HTTP".into(), "1".into()),
-            ("FAKE_ACP_MUX".into(), "1".into()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
-    pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
-    let push = Push::new(
-        events.clone(),
-        None,
-        Fcm::new(state.join("fcm.json")),
-        WebPush::new(state.join("vapid.pem"), "http://localhost"),
-        Apns::new(state.join("apns")),
-    );
-    let tools = Arc::new(Tools {
-        line: Default::default(),
-        adopter: seimei_core::adopt::Adopter::new(pool.clone(), approvals.clone(), &state),
-        watches: Arc::new(seimei_core::watches::Watches::new(&state.join("w.json"), push.clone(), Box::new(|_| {}))),
-        files: pool.files.clone(),
-        uploads: pool.uploads.clone(),
-        artifacts: pool.artifacts.clone(),
-        pool: pool.clone(),
-        worker_events: Arc::new(seimei_core::metrics::WorkerEvents::new(events.clone())),
-        events: events.clone(),
-        board: board.clone(),
-        usage: Arc::new(Usage::new(&state, None)),
-        cost: Arc::new(seimei_core::cost::Cost::new(&state)),
-        push,
-        secrets: Arc::new(seimei_core::secrets::Secrets::new(&state, events.clone(), approvals.clone())),
-        memory: Arc::new(seimei_core::memory::MemoryIndex::new(state.join("memory"), state.join("notes.md"))),
-        ask: false,
-    });
-
-    let r = swarm(
-        &tools,
-        json!({"action": "create", "title": "audit", "goal": "check", "cwd": work.display().to_string()}),
-    )
-    .await;
+    let r =
+        swarm(tools, json!({"action": "create", "title": "audit", "goal": "check", "cwd": work.display().to_string()}))
+            .await;
     assert_eq!(r["isError"], false, "{r}");
     let sid = swarms.all()[0].id.clone();
 
     let names = ["ux-1", "ux-2", "ux-3", "ux-4"];
     for name in names {
         let r = swarm(
-            &tools,
+            tools,
             json!({"action": "add", "swarm_id": sid, "name": name, "task": "stand by", "harness": "acp:fake"}),
         )
         .await;
@@ -951,11 +789,8 @@ async fn concurrent_swarm_members_keep_exact_board_from_attribution() {
             Some(scope_0),
             wrong_tok,
             json!({"jsonrpc": "2.0", "id": 99, "method": "tools/list"}),
-            &approvals,
+            approvals,
         )
         .await;
     assert!(matches!(err, Err(seimei_core::plugins::McpError::Forbidden)), "{err:?}");
-
-    server.abort();
-    let _ = std::fs::remove_dir_all(&base_dir);
 }

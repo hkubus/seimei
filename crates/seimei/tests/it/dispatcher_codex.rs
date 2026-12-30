@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use seimei_core::workers::Agent;
 use serde_json::{Value, json};
 
-use crate::dispatcher::{after, saved, turn, until};
+use crate::dispatcher::{after, run_with_env, saved, turn, until};
 
 /// What the fake got, oldest first.
 fn got(fake: &Path) -> Vec<Value> {
@@ -42,20 +42,7 @@ fn app(state: &Path, work: &Path, fake: &Path) -> seimei_server::App {
 
 #[test]
 fn dispatcher_on_the_fake_codex() {
-    let base = std::env::temp_dir().join(format!("seimei-dispatcher-codex-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
-    for d in [&state, &work, &fake, &base.join("agent"), &base.join("cfg/seimei"), &base.join("run")] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let mut env = crate::env::Env::lock();
-    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run(state, work.canonicalize().unwrap(), fake));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("dispatcher-codex", &["fake"], false, &[], |base, state, work| run(state, work, base.join("fake")));
 }
 
 async fn run(state: PathBuf, work: PathBuf, fake: PathBuf) {

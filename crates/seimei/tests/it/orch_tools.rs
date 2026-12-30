@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::dispatcher::{app, until};
+use crate::dispatcher::{app, run_with_env, until};
 
 /// One tools/call to the dispatcher's own server: its text, and whether it is an error.
 async fn call(app: &seimei_server::App, tool: &str, args: Value) -> (String, bool) {
@@ -30,32 +30,18 @@ fn summon(name: &str, task: &str, cwd: &Path) -> Value {
 
 #[test]
 fn orchestration_tools_on_the_fake_cli() {
-    let base = std::env::temp_dir().join(format!("seimei-orch-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let (state, work, agent) = (base.join("state"), base.join("work"), base.join("agent"));
-    for d in [&state, &work, &agent, &base.join("cfg/seimei"), &base.join("run")] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut env = crate::env::Env::lock();
-    env.set("SEIMEI_CLAUDE", root.join("tests/fakes/claude.py"));
-    env.set("CLAUDE_CONFIG_DIR", &agent);
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
     // The user's own git config (signing, hooks) stays out of the test repo.
-    env.set("GIT_CONFIG_GLOBAL", "/dev/null");
-    env.set("GIT_CONFIG_NOSYSTEM", "1");
-    env.set("GIT_AUTHOR_NAME", "test");
-    env.set("GIT_AUTHOR_EMAIL", "test@example.invalid");
-    env.set("GIT_COMMITTER_NAME", "test");
-    env.set("GIT_COMMITTER_EMAIL", "test@example.invalid");
-    env.set("SEIMEI_TIMEOUT_UNIT", "0.25");
-    env.set("SEIMEI_TIMEOUT_GRACE", "0.25");
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run(state, work.canonicalize().unwrap()));
-    drop(rt);
-    drop(env);
-    let _ = std::fs::remove_dir_all(&base);
+    let git_env = [
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_AUTHOR_NAME", "test"),
+        ("GIT_AUTHOR_EMAIL", "test@example.invalid"),
+        ("GIT_COMMITTER_NAME", "test"),
+        ("GIT_COMMITTER_EMAIL", "test@example.invalid"),
+        ("SEIMEI_TIMEOUT_UNIT", "0.25"),
+        ("SEIMEI_TIMEOUT_GRACE", "0.25"),
+    ];
+    run_with_env("orch", &[], true, &git_env, |_, state, work| run(state, work));
 }
 
 async fn run(state: PathBuf, work: PathBuf) {

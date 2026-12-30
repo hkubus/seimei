@@ -11,33 +11,18 @@ use seimei_core::auth::Auth;
 use serde_json::{Value, json};
 
 use crate::access::{Reply, call, call_raw, post_json};
-use crate::dispatcher::{after, app, until};
+use crate::dispatcher::{after, app, run_with_env, until};
 
 const VALUE: &str = "hunter2-sekrit-7781";
 const FIREFOX: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
 
 #[test]
 fn a_secret_goes_to_its_file_and_nowhere_else() {
-    let base = std::env::temp_dir().join(format!("seimei-secrets-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
     // The state folder is the data folder, so the default deny_paths name its secrets/.
-    let (state, work, agent) = (base.join("data/seimei"), base.join("work"), base.join("agent"));
-    for d in [&state, &work, &agent, &base.join("cfg/seimei"), &base.join("run")] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut env = crate::env::Env::lock();
-    env.set("SEIMEI_CLAUDE", root.join("tests/fakes/claude.py"));
-    env.set("CLAUDE_CONFIG_DIR", &agent);
-    env.set("FAKE_CLAUDE_LOG", base.join("heard.jsonl"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_DATA_HOME", base.join("data"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run(base.clone(), state, work.canonicalize().unwrap()));
-    drop(rt);
-    drop(env);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("secrets", &["data/seimei"], true, &[], |base, _, work| {
+        let state = base.join("data/seimei");
+        run(base, state, work)
+    });
 }
 
 /// A blocking HTTP call off the runtime's threads.

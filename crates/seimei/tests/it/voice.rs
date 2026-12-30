@@ -9,7 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::dispatcher::{app_with, until};
+use crate::dispatcher::{app_with, run_with_env, until};
 
 const SECRET: &str = "sk-ant-api03-AAAABBBBCCCCDDDDEEEE1234";
 
@@ -27,23 +27,8 @@ fn call(id: &str, tool: &str, params: Value) -> Vec<Value> {
 
 #[test]
 fn a_voice_call_on_the_fakes() {
-    let base = std::env::temp_dir().join(format!("seimei-voice-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    for d in ["state", "work", "agent", "cfg/seimei", "run", "data", "keys", "memory", "proj"] {
-        std::fs::create_dir_all(base.join(d)).unwrap();
-    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut env = crate::env::Env::lock();
-    env.set("SEIMEI_CLAUDE", root.join("tests/fakes/claude.py"));
-    env.set("CLAUDE_CONFIG_DIR", base.join("agent"));
-    env.set("FAKE_CLAUDE_LOG", base.join("heard.jsonl"));
-    env.set("XDG_CONFIG_HOME", base.join("cfg"));
-    env.set("XDG_RUNTIME_DIR", base.join("run"));
-    env.set("XDG_DATA_HOME", base.join("data"));
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    rt.block_on(run(base.canonicalize().unwrap(), root));
-    drop(rt);
-    let _ = std::fs::remove_dir_all(&base);
+    run_with_env("voice", &["keys", "memory", "proj"], true, &[], |base, _, _| run(base, root));
 }
 
 /// The state the pack and the lookups read, with planted facts and files the lookups must refuse.

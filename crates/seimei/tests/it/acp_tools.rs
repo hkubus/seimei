@@ -2,109 +2,104 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use seimei_core::approvals::Approvals;
-use seimei_core::audit::Audit;
 use seimei_core::events::EventLog;
 use seimei_core::plugins::Plugins;
 use seimei_core::push::{Apns, Fcm, Push, WebPush};
-use seimei_core::tasks::Board;
-use seimei_core::usage::Usage;
 use seimei_core::watches::Watches;
-use seimei_core::workers::{Agent, Parts, Pool, Summon, Worker};
+use seimei_core::workers::{Pool, Summon, Worker};
 use serde_json::{Value, json};
 
-async fn until(secs: u64, f: impl Fn() -> bool) -> bool {
-    for _ in 0..secs * 20 {
-        if f() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    f()
-}
+use crate::shikigami::{fake_acp_agent, pool_parts, root, until};
 
 fn said(w: &Worker) -> Vec<String> {
-    (w.log.after(0).iter())
-        .filter(|e| e["type"] == "assistant")
-        .map(|e| e["text"].as_str().unwrap().to_string())
-        .collect()
+    crate::shikigami::said(w, 0)
+}
+
+struct Spy {
+    wakes: Arc<Mutex<Vec<String>>>,
+    notes: Arc<Mutex<Vec<String>>>,
+}
+
+impl seimei_core::workers::Listener for Spy {
+    fn wake(&self, text: &str) {
+        self.wakes.lock().unwrap().push(text.to_string());
+    }
+    fn note(&self, text: &str, _key: Option<&str>) {
+        self.notes.lock().unwrap().push(text.to_string());
+    }
+    fn rate_limit(&self, _info: &Value, _harness: &str, _who: &str, _session: &str) {}
+    fn session_id(&self) -> Option<String> {
+        None
+    }
+}
+
+struct AcpRig {
+    base: PathBuf,
+    state: PathBuf,
+    work: PathBuf,
+    fake: PathBuf,
+    socket: PathBuf,
+    events: Arc<EventLog>,
+    pool: Arc<Pool>,
+    wakes: Arc<Mutex<Vec<String>>>,
+    notes: Arc<Mutex<Vec<String>>>,
+}
+
+impl AcpRig {
+    async fn new(prefix: &str, with_spy: bool) -> Self {
+        let base = std::env::temp_dir().join(format!("seimei-{prefix}-{}", seimei_core::util::uuid4()));
+        let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
+        for d in [&state, &work, &fake] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let plugins =
+            Arc::new(Plugins::load_at(&toml::Table::new(), &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
+        let (events, approvals, _board, parts) = pool_parts(&state, plugins);
+        let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
+        let wakes: Arc<Mutex<Vec<String>>> = Arc::default();
+        let notes: Arc<Mutex<Vec<String>>> = Arc::default();
+        if with_spy {
+            let _ = pool.dispatcher.set(Arc::new(Spy { wakes: wakes.clone(), notes: notes.clone() }));
+        }
+        pool.agents.set(BTreeMap::from([("fake".to_string(), fake_acp_agent(&fake, &[]))])).unwrap();
+        tokio::spawn(pool.plugins.clone().listen(approvals));
+        let socket = state.join("plugins.sock");
+        let s2 = socket.clone();
+        assert!(until(5, || s2.exists()).await);
+        Self { base, state, work, fake, socket, events, pool, wakes, notes }
+    }
+
+    fn summon(&self, name: &str, task: &str) -> Summon {
+        Summon {
+            name: name.into(),
+            task: task.into(),
+            cwd: self.work.display().to_string(),
+            context: "256k".into(),
+            harness: Some("acp:fake".into()),
+            ..Summon::default()
+        }
+    }
+}
+
+impl Drop for AcpRig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn acp_own_tools() {
-    let base = std::env::temp_dir().join(format!("seimei-acpt-{}", std::process::id()));
-    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
-    for d in [&state, &work, &fake] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let approvals = Arc::new(Approvals::new(events.clone()));
-    let plugins =
-        Arc::new(Plugins::load_at(&toml::Table::new(), &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
-    let parts = Parts {
-        events: events.clone(),
-        board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
-        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-        approvals: approvals.clone(),
-        audit: Arc::new(Audit::new(&state)),
-        terminal: String::new(),
-        plugins,
-    };
-    let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    let agent = Agent {
-        command: root.join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
-    pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
-    tokio::spawn(pool.plugins.clone().listen(approvals.clone()));
-    let socket = state.join("plugins.sock");
-    let s2 = socket.clone();
-    assert!(until(5, || s2.exists()).await);
+    let rig = AcpRig::new("acpt", false).await;
+    let (state, fake, socket, events, pool) = (&rig.state, &rig.fake, &rig.socket, &rig.events, &rig.pool);
+    let root = root();
 
     // ask: it waits on the user; the answer is its next message.
     let task = "!call shikigami ask {\"question\": \"Blue or green?\"}";
-    let w = pool
-        .summon(Summon {
-            account: None,
-            name: "asker".into(),
-            task: task.into(),
-            cwd: work.display().to_string(),
-            model: String::new(),
-            effort: None,
-            context: "256k".into(),
-            subagents: String::new(),
-            project: None,
-            link: None,
-            tools: vec![],
-            mode: None,
-            harness: Some("acp:fake".into()),
-            worktree: None,
-            quiet: false,
-            ephemeral: false,
-            timeout_mins: None,
-            handoff_from: None,
-            role: None,
-            can_message: vec![],
-            max_peer_turns: None,
-            swarm: None,
-            swarm_member: None,
-            owner_thread: None,
-            channels: vec![],
-            max_channel_messages: None,
-        })
-        .await
-        .unwrap();
+    let w = pool.summon(rig.summon("asker", task)).await.unwrap();
     let w2 = w.clone();
     assert!(until(20, || said(&w2).len() == 1).await, "{:?}", w.log.after(0));
     let got: Value = serde_json::from_str(&said(&w)[0]).unwrap();
@@ -179,102 +174,23 @@ async fn acp_own_tools() {
     assert_eq!(&args[..3], &[json!("plugin"), json!("shikigami"), json!("--scope")]);
     assert_eq!(args.len(), 4);
     let token = (own["env"].as_array().unwrap().iter()).find(|e| e["name"] == "SEIMEI_TOKEN").unwrap()["value"].clone();
-    let mut sock = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    let mut sock = std::os::unix::net::UnixStream::connect(socket).unwrap();
     let req = json!({"token": token, "op": "call", "plugin": "shikigami", "tool": "ask", "args": {"question": "x"}});
     sock.write_all(format!("{req}\n").as_bytes()).unwrap();
     let mut line = String::new();
     BufReader::new(&sock).read_line(&mut line).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"error": "not this session's process"}));
     assert_eq!(w.rec().question, None, "the outside call asked nothing");
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
-    let base = std::env::temp_dir().join(format!("seimei-acpp-{}", seimei_core::util::uuid4()));
-    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
-    for d in [&state, &work, &fake] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let approvals = Arc::new(Approvals::new(events.clone()));
-    let plugins =
-        Arc::new(Plugins::load_at(&toml::Table::new(), &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
-    let parts = Parts {
-        events: events.clone(),
-        board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
-        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-        approvals: approvals.clone(),
-        audit: Arc::new(Audit::new(&state)),
-        terminal: String::new(),
-        plugins,
-    };
-    let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
-    let wakes: Arc<Mutex<Vec<String>>> = Arc::default();
-    let notes: Arc<Mutex<Vec<String>>> = Arc::default();
-    struct Spy {
-        wakes: Arc<Mutex<Vec<String>>>,
-        notes: Arc<Mutex<Vec<String>>>,
-    }
-    impl seimei_core::workers::Listener for Spy {
-        fn wake(&self, text: &str) {
-            self.wakes.lock().unwrap().push(text.to_string());
-        }
-        fn note(&self, text: &str, _key: Option<&str>) {
-            self.notes.lock().unwrap().push(text.to_string());
-        }
-        fn rate_limit(&self, _info: &Value, _harness: &str, _who: &str, _session: &str) {}
-        fn session_id(&self) -> Option<String> {
-            None
-        }
-    }
-    let _ = pool.dispatcher.set(Arc::new(Spy { wakes: wakes.clone(), notes: notes.clone() }));
-
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    let agent = Agent {
-        command: root.join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
-    pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
-    tokio::spawn(pool.plugins.clone().listen(approvals.clone()));
-    let socket = state.join("plugins.sock");
-    let s2 = socket.clone();
-    assert!(until(5, || s2.exists()).await);
-
+    let rig = AcpRig::new("acpp", true).await;
+    let (events, pool, wakes, notes) = (&rig.events, &rig.pool, &rig.wakes, &rig.notes);
     let make = |name: &str, task: &str, can_message: Vec<String>, max_peer_turns: Option<u32>| Summon {
-        account: None,
-        name: name.into(),
-        task: task.into(),
-        cwd: work.display().to_string(),
-        model: String::new(),
-        effort: None,
-        context: "256k".into(),
-        subagents: String::new(),
-        project: None,
-        link: None,
-        tools: vec![],
-        mode: None,
-        harness: Some("acp:fake".into()),
-        worktree: None,
-        quiet: false,
-        ephemeral: false,
-        timeout_mins: None,
-        handoff_from: None,
-        role: None,
         can_message,
         max_peer_turns,
-        swarm: None,
-        swarm_member: None,
-        owner_thread: None,
-        channels: vec![],
-        max_channel_messages: None,
+        ..rig.summon(name, task)
     };
 
     // Unlinked worker does not see message_peer in tools/list over stdio MCP.
@@ -394,94 +310,17 @@ async fn acp_peer_messaging_bidirectional_rotate_and_cap() {
     );
 
     pool.close_all().await;
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// Group channels: summon/tune membership, broadcast fan-out excluding sender, direct channel peer message, structured events, and cap escalation.
 #[tokio::test(flavor = "multi_thread")]
 async fn acp_group_channel_broadcast_direct_tune_and_cap_escalation() {
-    let base = std::env::temp_dir().join(format!("seimei-acp-chan-{}", seimei_core::util::uuid4()));
-    let (state, work, fake) = (base.join("state"), base.join("work"), base.join("fake"));
-    for d in [&state, &work, &fake] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
-    let approvals = Arc::new(Approvals::new(events.clone()));
-    let plugins =
-        Arc::new(Plugins::load_at(&toml::Table::new(), &state, env!("CARGO_BIN_EXE_seimei"), &seimei::BUILTINS));
-    let parts = Parts {
-        events: events.clone(),
-        board: Arc::new(Mutex::new(Board::open(&state.join("tasks.json"), Some(events.clone())))),
-        usage: Arc::new(Usage::new(&state, Some(events.clone()))),
-        approvals: approvals.clone(),
-        audit: Arc::new(Audit::new(&state)),
-        terminal: String::new(),
-        plugins,
-    };
-    let pool = Pool::new(&state, "default", "test machine", parts).unwrap();
-    let wakes: Arc<Mutex<Vec<String>>> = Arc::default();
-    let notes: Arc<Mutex<Vec<String>>> = Arc::default();
-    struct Spy {
-        wakes: Arc<Mutex<Vec<String>>>,
-        notes: Arc<Mutex<Vec<String>>>,
-    }
-    impl seimei_core::workers::Listener for Spy {
-        fn wake(&self, text: &str) {
-            self.wakes.lock().unwrap().push(text.to_string());
-        }
-        fn note(&self, text: &str, _key: Option<&str>) {
-            self.notes.lock().unwrap().push(text.to_string());
-        }
-        fn rate_limit(&self, _info: &Value, _harness: &str, _who: &str, _session: &str) {}
-        fn session_id(&self) -> Option<String> {
-            None
-        }
-    }
-    let _ = pool.dispatcher.set(Arc::new(Spy { wakes: wakes.clone(), notes: notes.clone() }));
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    let agent = Agent {
-        command: root.join("tests/fakes/acp.py").display().to_string(),
-        args: vec![],
-        env: vec![
-            ("FAKE_ACP_DIR".into(), fake.display().to_string()),
-            ("FAKE_ACP_LOG".into(), fake.join("log.jsonl").display().to_string()),
-        ],
-        protocol: "acp".into(),
-        ..Agent::default()
-    };
-    pool.agents.set(BTreeMap::from([("fake".to_string(), agent)])).unwrap();
-    tokio::spawn(pool.plugins.clone().listen(approvals.clone()));
-    let socket = state.join("plugins.sock");
-    let s2 = socket.clone();
-    assert!(until(5, || s2.exists()).await);
-
+    let rig = AcpRig::new("acp-chan", true).await;
+    let (events, pool, wakes, notes) = (&rig.events, &rig.pool, &rig.wakes, &rig.notes);
     let make = |name: &str, task: &str, channels: Vec<String>, max_channel_messages: Option<u32>| Summon {
-        account: None,
-        name: name.into(),
-        task: task.into(),
-        cwd: work.display().to_string(),
-        model: String::new(),
-        effort: None,
-        context: "256k".into(),
-        subagents: String::new(),
-        project: None,
-        link: None,
-        tools: vec![],
-        mode: None,
-        harness: Some("acp:fake".into()),
-        worktree: None,
-        quiet: false,
-        ephemeral: false,
-        timeout_mins: None,
-        handoff_from: None,
-        role: None,
-        can_message: vec![],
-        max_peer_turns: None,
-        swarm: None,
-        swarm_member: None,
-        owner_thread: None,
         channels,
         max_channel_messages,
+        ..rig.summon(name, task)
     };
 
     // alpha and beta join #team-x on summon (cap 2); gamma starts outside any channel.
@@ -607,5 +446,4 @@ async fn acp_group_channel_broadcast_direct_tune_and_cap_escalation() {
     );
 
     pool.close_all().await;
-    let _ = std::fs::remove_dir_all(&base);
 }
