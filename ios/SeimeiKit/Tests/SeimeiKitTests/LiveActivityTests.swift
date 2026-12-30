@@ -406,6 +406,17 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertNil(LiveActivityRoute.parse(URL(string: "https://example.com/chat")!))
         XCTAssertNil(LiveActivityRoute.parse(URL(string: "seimei://unknown")!))
 
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://")!), .chat(threadId: nil))
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://chat")!), .chat(threadId: nil))
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://chat?thread=338b0d0c")!), .chat(threadId: "338b0d0c"))
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://chat#thread=cba03419")!), .chat(threadId: "cba03419"))
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://thread/338b0d0c")!), .chat(threadId: "338b0d0c"))
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "SEIMEI://AGENTS")!), .agents)
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://tasks")!), .tasks)
+        XCTAssertEqual(DeepLinkRoute.parse(URL(string: "seimei://watches")!), .watches)
+        XCTAssertNil(DeepLinkRoute.parse(URL(string: "https://example.com/chat")!))
+        XCTAssertNil(DeepLinkRoute.parse(URL(string: "seimei://unknown")!))
+
         let snap = LiveActivitySnapshot(
             title: "meimei",
             detail: "Running tests",

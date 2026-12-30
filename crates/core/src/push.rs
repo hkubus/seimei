@@ -591,10 +591,13 @@ impl NtfyConfig {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    Some(validate_http_url(trimmed).ok_or("[ntfy] click_url must be an http:// or https:// address")?)
+                    Some(
+                        validate_click_url(trimmed)
+                            .ok_or("[ntfy] click_url must be an http://, https://, or custom app:// URL")?,
+                    )
                 }
             }
-            None => default_click_url.and_then(|u| validate_http_url(u.trim())),
+            None => default_click_url.and_then(|u| validate_click_url(u.trim())),
         };
         Ok(Some(NtfyConfig {
             url: url.trim_end_matches('/').to_string(),
@@ -681,6 +684,7 @@ impl Ntfy {
             (t, chars(raw_body, 3000))
         };
         let title_header = encode_header_utf8(&title);
+        let click = cfg.click_url.as_deref().map(|base| ntfy_click_url(base, data));
         Some(NtfyMessage {
             endpoint: format!("{}/{}", cfg.url.trim_end_matches('/'), cfg.topic),
             title,
@@ -688,7 +692,7 @@ impl Ntfy {
             body,
             priority: ntfy_priority(data),
             tags: ntfy_tags(data).into(),
-            click: cfg.click_url.clone(),
+            click,
         })
     }
 
@@ -767,12 +771,68 @@ fn is_one(v: Option<&Value>) -> bool {
     matches!(v, Some(Value::String(s)) if s == "1") || matches!(v, Some(Value::Number(n)) if n.as_i64() == Some(1))
 }
 
+const DISALLOWED_CLICK_SCHEMES: &[&str] =
+    &["javascript", "data", "file", "vbscript", "blob", "about", "mailto", "tel", "sms", "ftp", "ws", "wss"];
+
 fn validate_http_url(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.chars().any(|c| c.is_control()) {
         return None;
     }
     let u = url::Url::parse(raw).ok()?;
     if matches!(u.scheme(), "http" | "https") && u.host().is_some() { Some(raw.to_string()) } else { None }
+}
+
+/// Validates `[ntfy] click_url`: allows `http://`, `https://`, and safe custom app deep-link schemes like `seimei://`.
+fn validate_click_url(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let u = url::Url::parse(raw).ok()?;
+    let scheme = u.scheme();
+    if matches!(scheme, "http" | "https") {
+        return u.host().is_some().then(|| raw.to_string());
+    }
+    if DISALLOWED_CLICK_SCHEMES.contains(&scheme) {
+        return None;
+    }
+    // Custom app deep links must use authority syntax (e.g. `seimei://chat` or `seimei://`).
+    let prefix = format!("{scheme}://");
+    (raw.len() >= prefix.len() && raw[..prefix.len()].eq_ignore_ascii_case(&prefix)).then(|| raw.to_string())
+}
+
+/// Builds the per-notification ntfy Click URL, targeting a project thread when present.
+fn ntfy_click_url(base: &str, data: &Data) -> String {
+    let thread = data.get("thread").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let tab = data.get("tab").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let Ok(mut u) = url::Url::parse(base) else { return base.to_string() };
+    let scheme = u.scheme();
+    if scheme.eq_ignore_ascii_case("seimei") {
+        if u.query().is_some() || u.fragment().is_some() {
+            return base.to_string();
+        }
+        let host = u.host_str().unwrap_or("");
+        if let Some(tid) = thread {
+            if host.is_empty() || host.eq_ignore_ascii_case("chat") {
+                let mut target = url::Url::parse("seimei://chat").expect("valid seimei url");
+                target.query_pairs_mut().append_pair("thread", tid);
+                return target.into();
+            }
+            return base.to_string();
+        }
+        if host.is_empty() {
+            return if tab == Some("agents") { "seimei://agents".into() } else { "seimei://chat".into() };
+        }
+        return base.to_string();
+    }
+    if matches!(scheme, "http" | "https")
+        && let Some(tid) = thread
+        && u.fragment().is_none()
+    {
+        let encoded: String = url::form_urlencoded::byte_serialize(tid.as_bytes()).collect();
+        u.set_fragment(Some(&format!("thread={encoded}")));
+        return u.into();
+    }
+    base.to_string()
 }
 
 fn single_line(s: &str) -> String {
@@ -1844,7 +1904,7 @@ mod tests {
         assert_eq!(cfg.token_file, Some(PathBuf::from(crate::paths::expand("~/ntfy-token"))));
         assert!(cfg.enabled);
 
-        // Explicit click_url overrides origin; empty string clears it.
+        // Explicit click_url overrides origin; custom app deep links work and empty string clears it.
         let custom = parse_ntfy(
             "url = \"https://ntfy.example\"\ntopic = \"t\"\nclick_url = \"https://app.example/chat\"\n",
             Some("https://seimei.example"),
@@ -1852,6 +1912,16 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(custom.click_url.as_deref(), Some("https://app.example/chat"));
+
+        for deep in ["seimei://", "seimei://chat", "seimei://agents", "seimei://chat?thread=t1"] {
+            let parsed = parse_ntfy(
+                &format!("url = \"https://ntfy.example\"\ntopic = \"t\"\nclick_url = \"{deep}\"\n"),
+                Some("https://seimei.example"),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(parsed.click_url.as_deref(), Some(deep));
+        }
 
         let cleared = parse_ntfy(
             "url = \"https://ntfy.example\"\ntopic = \"t\"\nclick_url = \"\"\n",
@@ -1868,7 +1938,19 @@ mod tests {
         assert!(parse_ntfy("url = \"ftp://ntfy.sh\"\ntopic = \"t\"\n", None).is_err());
         assert!(parse_ntfy("url = \"https://ntfy.sh\"\ntopic = \"a/b\"\n", None).is_err());
         assert!(parse_ntfy("url = \"https://ntfy.sh\"\ntopic = \"has space\"\n", None).is_err());
-        assert!(parse_ntfy("url = \"https://ntfy.sh\"\ntopic = \"t\"\nclick_url = \"javascript:x\"\n", None).is_err());
+        for bad_click in [
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "file:///etc/passwd",
+            "vbscript:msgbox(1)",
+            "ftp://example.com/a",
+            "seimei:chat",
+            "seimei://chat\\nX-Bad: 1",
+            "seimei://chat with space",
+        ] {
+            let raw = format!("url = \"https://ntfy.sh\"\ntopic = \"t\"\nclick_url = \"{bad_click}\"\n");
+            assert!(parse_ntfy(&raw, None).is_err(), "must reject {bad_click}");
+        }
 
         // Ntfy::from_toml degrades invalid config to disabled without panicking.
         let bad: toml::Value = toml::from_str("url = \"not-a-url\"\ntopic = \"t\"\n").unwrap();
@@ -1949,6 +2031,47 @@ mod tests {
         assert_eq!(utf8.title, "kuro: ビルド完了");
         assert!(utf8.title_header.starts_with("=?utf-8?B?") && utf8.title_header.ends_with("?="));
         assert!(utf8.title_header.is_ascii());
+
+        // Thread notifications append a deep-link thread target on both seimei:// and https:// click URLs.
+        let deep_ntfy = Ntfy::new(NtfyConfig {
+            url: "https://ntfy.example".into(),
+            topic: "alerts".into(),
+            token_file: None,
+            click_url: Some("seimei://chat".into()),
+            enabled: true,
+        });
+        let main_m = deep_ntfy
+            .build_message(&mk(json!({"kind": "ping", "title": "done", "body": "ok", "tab": "chat"})), "kuro")
+            .unwrap();
+        assert_eq!(main_m.click.as_deref(), Some("seimei://chat"));
+        let thread_m = deep_ntfy
+            .build_message(
+                &mk(json!({"kind": "ping", "title": "scout", "body": "sold", "thread": "338b0d0c", "tab": "chat"})),
+                "kuro",
+            )
+            .unwrap();
+        assert_eq!(thread_m.click.as_deref(), Some("seimei://chat?thread=338b0d0c"));
+
+        let bare_deep = Ntfy::new(NtfyConfig {
+            url: "https://ntfy.example".into(),
+            topic: "alerts".into(),
+            token_file: None,
+            click_url: Some("seimei://".into()),
+            enabled: true,
+        });
+        let bare_main = bare_deep
+            .build_message(&mk(json!({"kind": "ping", "title": "done", "body": "ok", "tab": "chat"})), "kuro")
+            .unwrap();
+        assert_eq!(bare_main.click.as_deref(), Some("seimei://chat"));
+        let bare_thread = bare_deep
+            .build_message(&mk(json!({"kind": "ping", "title": "scout", "body": "sold", "thread": "t1"})), "kuro")
+            .unwrap();
+        assert_eq!(bare_thread.click.as_deref(), Some("seimei://chat?thread=t1"));
+
+        let web_thread = ntfy
+            .build_message(&mk(json!({"kind": "ping", "title": "scout", "body": "sold", "thread": "338b0d0c"})), "kuro")
+            .unwrap();
+        assert_eq!(web_thread.click.as_deref(), Some("https://seimei.example/#thread=338b0d0c"));
     }
 
     #[test]

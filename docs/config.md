@@ -75,7 +75,7 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | `[ntfy]` | `url` | none | ntfy server base URL |
 | | `topic` | none | ntfy topic name to publish to |
 | | `token_file` | none | file with a Bearer token for protected topics |
-| | `click_url` | `[server] origin` | URL opened when tapping a notification |
+| | `click_url` | `[server] origin` | URL or app deep link (e.g. `seimei://chat`) opened on tap |
 | | `enabled` | `true` | turn ntfy off while keeping its keys |
 | `[asr]` | `mode` | `transcribe` | `transcribe` for text, or `voice_note` for native WAV |
 | | `google_key_file` | none | direct Gemini API key for live streaming (`gemini-transcribe-live-1`) |
@@ -165,7 +165,7 @@ Notes on the keys:
 - `[voice] multilingual_mode` is `auto` to follow the language of each turn, `request` to switch when the user asks, or `initial` to keep the first turn's language. `auto` takes at most two additional languages: with more, calls use `request` and the log says so.
 - `[voice] pronounce` is a table such as `{ HRX = "H R X" }`. Phonic takes plain respellings, no IPA.
 - Without a key in `search_key_file`, the partner gets no web tools.
-- `[ntfy]` sends approval cards, pings, watch pings and test notifications to an ntfy topic over HTTP. Set `chmod 600` on `token_file`; leave `click_url` empty (`""`) to omit the tap URL.
+- `[ntfy]` sends approval cards, pings, watch pings and test notifications to an ntfy topic over HTTP. Set `chmod 600` on `token_file`. Set `click_url = "seimei://chat"` to open the iOS app directly (thread notifications append `?thread=<id>`). Leave `click_url` empty to omit the tap URL.
 
 ## Permission modes
 

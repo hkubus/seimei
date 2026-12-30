@@ -386,7 +386,7 @@ final class Model {
     @ObservationIgnored private let backgroundKeepAlive = BackgroundKeepAlive()
     @ObservationIgnored private var keepAliveTimedOut = false
     @ObservationIgnored private var currentScenePhase: ScenePhase = .inactive
-    @ObservationIgnored private var pendingDeepLink: LiveActivityRoute?
+    @ObservationIgnored private var pendingDeepLink: DeepLinkRoute?
     @ObservationIgnored private var loadingHistory = false
     @ObservationIgnored private var batchingLiveActivitySync = false
     @ObservationIgnored private var lastPresenceKey: String?
@@ -3306,7 +3306,7 @@ final class Model {
     }
 
     func handleDeepLink(_ url: URL) {
-        guard let route = LiveActivityRoute.parse(url) else { return }
+        guard let route = DeepLinkRoute.parse(url) else { return }
         if phase == .open {
             applyDeepLink(route)
         } else {
@@ -3322,13 +3322,17 @@ final class Model {
         applyDeepLink(route)
     }
 
-    private func applyDeepLink(_ route: LiveActivityRoute) {
+    private func applyDeepLink(_ route: DeepLinkRoute) {
         pendingDeepLink = nil
         switch route {
-        case .chat:
-            showLane("c")
+        case .chat(let threadId):
+            selectThread(threadId, lane: "c")
         case .agents:
             navigate(to: .agents)
+        case .tasks:
+            navigate(to: .tasks)
+        case .watches:
+            navigate(to: .watches)
         }
     }
 

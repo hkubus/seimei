@@ -1023,3 +1023,27 @@ async fn thread_notify_suppresses_duplicate_reply_push_and_exact_dups_are_droppe
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+#[tokio::test]
+async fn ntfy_emits_seimei_app_click_header_with_thread_target() {
+    let (f, addr) = fake().await;
+    let ntfy = Ntfy::new(NtfyConfig {
+        url: format!("http://{addr}/ntfy"),
+        topic: "ios-deep".into(),
+        token_file: None,
+        click_url: Some("seimei://chat".into()),
+        enabled: true,
+    });
+
+    let main_ping = msg(json!({"kind": "ping", "alert": "1", "title": "done", "body": "all green", "tab": "chat"}));
+    assert_eq!(ntfy.send(&main_ping, "kuro").await, "ok");
+    let got = took_ntfy(&f);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1.get("click").unwrap().to_str().unwrap(), "seimei://chat");
+
+    let thread_ping = msg(json!({"kind": "ping", "alert": "1", "title": "scout", "body": "sold",
+                                 "thread": "338b0d0c", "tab": "chat"}));
+    assert_eq!(ntfy.send(&thread_ping, "kuro").await, "ok");
+    let got = took_ntfy(&f);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1.get("click").unwrap().to_str().unwrap(), "seimei://chat?thread=338b0d0c");
+}
