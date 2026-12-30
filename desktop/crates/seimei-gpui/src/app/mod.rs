@@ -2638,6 +2638,7 @@ mod tests {
     #[test]
     fn live_motion_stop_turn_and_copy_paste_never_panic() {
         let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _motion = crate::motion::TestReducedMotionGuard::new(false);
         let mut cx = TestApp::new();
         let tmp = std::env::temp_dir().join(format!("seimei-gpui-crashtest-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
@@ -2899,6 +2900,9 @@ mod tests {
     #[test]
     fn smooth_scroll_does_not_double_step_or_rubber_band_in_virtualized_chat() {
         let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _motion = crate::motion::TestReducedMotionGuard::new(false);
+        crate::smooth_scroll::clear_caches();
+        crate::views::chat::clear_caches();
         let clock = crate::smooth_scroll::TestClockGuard::new();
         let mut cx = TestApp::new();
         let tmp = std::env::temp_dir().join(format!("seimei-gpui-scroll-reg-{}", std::process::id()));
