@@ -23,9 +23,13 @@ use crate::components::widgets::{
     m3_switch, modal_sheet, text_btn, text_btn_disabled, tonal_pill, tonal_pill_disabled,
 };
 use crate::motion::{effects_fast, fade_in_fast_animation, is_reduced_motion, spatial_fast};
-use crate::shapes::{morph_loader, shaped_badge};
+use crate::shapes::shaped_badge;
 use crate::state::{ActiveSheet, ConfirmAction, ConfirmDialog};
 use crate::theme::{AlphaExt, M3Shape, mono_font, state_layer_hover, tabular_font};
+use crate::views::{
+    error_banner, group_by_day, icon_tile, loading_block, page_scroll, section_header, section_header_spaced,
+    settings_row,
+};
 
 const UPLOAD_KEEP_SECS: f64 = 30.0 * 86_400.0;
 const LOCAL_FILE_LINE_HEIGHT: f32 = 19.0;
@@ -67,22 +71,6 @@ fn toggle_artifact_source(id: &str) {
         }
         set.insert(id.to_string());
     }
-}
-
-fn group_by_day<'a, T>(items: &'a [T], ts_of: impl Fn(&T) -> f64, now: f64) -> Vec<(String, Vec<(usize, &'a T)>)> {
-    let mut groups: Vec<(String, Vec<(usize, &'a T)>)> = Vec::new();
-    let mut prev_day: Option<(i32, i32)> = None;
-    for (idx, item) in items.iter().enumerate() {
-        let ts = ts_of(item);
-        let dk = day_key(ts);
-        if prev_day != Some(dk) {
-            prev_day = Some(dk);
-            groups.push((day_label(ts, now), vec![(idx, item)]));
-        } else if let Some(last) = groups.last_mut() {
-            last.1.push((idx, item));
-        }
-    }
-    groups
 }
 
 /// Resolves the display title for a search hit, falling back to `brand` for main-chat hits.
@@ -335,33 +323,12 @@ pub fn render_search_with_window(app: &SeimeiApp, window: &Window, cx: &mut Cont
     let mut content = div().w_full().max_w(px(720.0)).mx_auto().flex().flex_col().child(bar);
 
     if let Some(err) = &app.state.search_error {
-        content = content.child(
-            div()
-                .w_full()
-                .mb(px(12.0))
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.error_container)
-                .text_size(px(13.0))
-                .text_color(t.on_error_container)
-                .child(err.clone()),
-        );
+        content = content.child(error_banner(err.clone(), t).mb(px(12.0)));
     }
 
     if app.state.search_hits.is_empty() {
         if app.state.search_loading {
-            content = content.child(
-                div()
-                    .w_full()
-                    .py(px(64.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(morph_loader(36.0, t.container_high, t.primary, app.freeze_motion))
-                    .child(div().text_size(px(14.0)).text_color(t.text_3).child("Searching...")),
-            );
+            content = content.child(loading_block("Searching...", t, app.freeze_motion));
         } else if query_val.trim().is_empty() {
             content = content.child(empty_state("Search your history", "Search messages, threads, and agents", t));
         } else {
@@ -468,17 +435,7 @@ pub fn render_search_with_window(app: &SeimeiApp, window: &Window, cx: &mut Cont
                 .cursor_pointer()
                 .hover(move |s| s.bg(row_hover))
                 .on_click(cx.listener(move |app, _, _, cx| app.jump_to_search_hit(hit_clone.clone(), cx)))
-                .child(
-                    div()
-                        .size(px(40.0))
-                        .flex_none()
-                        .rounded(px(M3Shape::MD))
-                        .bg(t.container_high)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(source_icon, 20.0, t.text_2)),
-                )
+                .child(icon_tile(source_icon, 20.0, 40.0, t.container_high, t.text_2, M3Shape::MD))
                 .child(
                     div().flex_1().min_w_0().flex().flex_col().gap(px(4.0)).child(title_row).child(
                         div()
@@ -515,19 +472,7 @@ pub fn render_search_with_window(app: &SeimeiApp, window: &Window, cx: &mut Cont
         }
     }
 
-    crate::smooth_scroll::bind(
-        div()
-            .id("search-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(16.0))
-            .pt(px(12.0))
-            .pb(px(40.0))
-            .child(content),
-        crate::smooth_scroll::PAGE,
-        &app.page_scroll,
-    )
+    page_scroll("search-scroll", content, 12.0, 40.0, app)
 }
 
 pub fn render_watches(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoElement {
@@ -536,17 +481,7 @@ pub fn render_watches(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
     let mut content = div().w_full().max_w(px(720.0)).mx_auto().flex().flex_col();
 
     if app.state.watches.is_empty() && app.state.watches_loading {
-        content = content.child(
-            div()
-                .w_full()
-                .py(px(64.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(12.0))
-                .child(morph_loader(36.0, t.container_high, t.primary, app.freeze_motion))
-                .child(div().text_size(px(14.0)).text_color(t.text_3).child("Loading watches...")),
-        );
+        content = content.child(loading_block("Loading watches...", t, app.freeze_motion));
     } else if app.state.watches.is_empty() {
         content = content.child(empty_state("No watches", "Timers and active triggers appear here.", t));
     } else {
@@ -723,19 +658,7 @@ pub fn render_watches(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
         }
     }
 
-    crate::smooth_scroll::bind(
-        div()
-            .id("watches-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(16.0))
-            .pt(px(8.0))
-            .pb(px(40.0))
-            .child(content),
-        crate::smooth_scroll::PAGE,
-        &app.page_scroll,
-    )
+    page_scroll("watches-scroll", content, 8.0, 40.0, app)
 }
 
 pub fn render_files(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoElement {
@@ -780,14 +703,7 @@ pub fn render_files(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
         }
 
         for (gi, GalleryDayGroup { label: day_lbl, images, files, .. }) in groups.into_iter().enumerate() {
-            content = content.child(
-                div()
-                    .px(px(16.0))
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_2)
-                    .child(day_lbl),
-            );
+            content = content.child(section_header(day_lbl, t));
             if !images.is_empty() {
                 let mut grid = div().w_full().grid().grid_cols(3).gap(px(4.0));
                 for (ii, item) in images.iter().enumerate() {
@@ -863,33 +779,24 @@ pub fn render_files(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
                         frow = frow.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
                     }
                     fgrp = fgrp.child(
-                        frow.child(
-                            div()
-                                .size(px(36.0))
-                                .rounded(px(10.0))
-                                .bg(t.container_high)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(ic, 18.0, t.text_2)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.text)
-                                        .truncate()
-                                        .child(name),
-                                )
-                                .child(div().text_size(px(12.0)).text_color(t.text_3).child(sub)),
-                        )
-                        .when(!expired, |el| el.child(icon(Icon::Download, 18.0, t.text_3))),
+                        frow.child(icon_tile(ic, 18.0, 36.0, t.container_high, t.text_2, 10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text)
+                                            .truncate()
+                                            .child(name),
+                                    )
+                                    .child(div().text_size(px(12.0)).text_color(t.text_3).child(sub)),
+                            )
+                            .when(!expired, |el| el.child(icon(Icon::Download, 18.0, t.text_3))),
                     );
                 }
                 content = content.child(fgrp);
@@ -897,19 +804,7 @@ pub fn render_files(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
         }
     }
 
-    crate::smooth_scroll::bind(
-        div()
-            .id("files-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(16.0))
-            .pt(px(12.0))
-            .pb(px(40.0))
-            .child(content),
-        crate::smooth_scroll::PAGE,
-        &app.page_scroll,
-    )
+    page_scroll("files-scroll", content, 12.0, 40.0, app)
 }
 
 /// Renders the image lightbox sized to `viewport - 24px` (`P1-H05`, `P2-H02`).
@@ -1120,42 +1015,10 @@ pub fn render_settings(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Int
     let t = &app.theme;
     let auth = app.state.auth_enabled;
 
-    let group_header = |lbl: &'static str| {
-        div()
-            .mt(px(4.0))
-            .mb(px(6.0))
-            .px(px(16.0))
-            .text_size(px(14.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(t.text_2)
-            .child(lbl)
-    };
-
-    let reduced = is_reduced_motion();
+    let group_header = |lbl: &'static str| section_header_spaced(lbl, 4.0, 6.0, t);
     let setting_row =
         |id: &'static str, ic: Icon, label: &'static str, has_chevron: bool, danger: bool, idx: usize, total: usize| {
-            let fg = if danger { t.error } else { t.text };
-            let ic_col = if danger { t.error } else { t.text_2 };
-            let hover = state_layer_hover(fg, t.container);
-            let mut row = apply_stateful_group_radii(
-                div().id(id).w_full().min_h(px(56.0)).px(px(16.0)).py(px(12.0)).bg(t.container),
-                idx,
-                total,
-                M3Shape::LG_INC,
-                M3Shape::XS,
-            )
-            .flex()
-            .items_center()
-            .gap(px(14.0))
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .child(icon(ic, 22.0, ic_col))
-            .child(div().flex_1().text_size(px(16.0)).text_color(fg).child(label))
-            .when(has_chevron, |el| el.child(icon(Icon::ChevronRight, 20.0, t.text_3)));
-            if !reduced {
-                row = row.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
-            }
-            row
+            settings_row(id, ic, label, has_chevron, danger, idx, total, t)
         };
 
     let content = div()
@@ -1254,19 +1117,7 @@ pub fn render_settings(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Int
             )))
         });
 
-    crate::smooth_scroll::bind(
-        div()
-            .id("settings-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(16.0))
-            .pt(px(12.0))
-            .pb(px(48.0))
-            .child(content),
-        crate::smooth_scroll::PAGE,
-        &app.page_scroll,
-    )
+    page_scroll("settings-scroll", content, 12.0, 48.0, app)
 }
 
 pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Context<SeimeiApp>) -> Div {

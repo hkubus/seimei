@@ -13,17 +13,185 @@ pub mod threads;
 pub mod usage;
 
 use gpui::{
-    AnimationExt, AnyElement, App, Context, Div, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Styled, Window, div, px,
+    AnimationExt, AnyElement, App, Context, Div, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use seimei_client::markdown::percent_decode;
 
 use crate::app::SeimeiApp;
 use crate::app::header::has_wide_margins;
+use crate::assets::{Icon, icon};
 use crate::components::widgets::with_sheet_viewport;
 use crate::motion::{effects_standard, is_reduced_motion, page_enter_animation};
+use crate::shapes::morph_loader;
 use crate::state::{ActiveSheet, ChatLane, Tab, UiState};
-use crate::theme::M3Shape;
+use crate::theme::{AlphaExt, M3Shape, M3Type, SeimeiTheme, mono_font, tabular_font};
+
+/// Standard section header label (`px(16) + text_size(14) + SEMIBOLD + text_2`).
+pub fn section_header(label: impl Into<String>, t: &SeimeiTheme) -> Div {
+    div().px(px(16.0)).text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_2).child(label.into())
+}
+
+/// Section header with explicit top/bottom margins.
+pub fn section_header_spaced(label: impl Into<String>, mt: f32, mb: f32, t: &SeimeiTheme) -> Div {
+    section_header(label, t).mt(px(mt)).mb(px(mb))
+}
+
+/// Centered loading spinner with a message label.
+pub fn loading_block(msg: impl Into<String>, t: &SeimeiTheme, freeze_motion: bool) -> Div {
+    div()
+        .w_full()
+        .py(px(64.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(12.0))
+        .child(morph_loader(36.0, t.container_high, t.primary, freeze_motion))
+        .child(div().text_size(px(14.0)).text_color(t.text_3).child(msg.into()))
+}
+
+/// Rounded-square icon tile with a centered icon.
+pub fn icon_tile(ic: Icon, icon_size: f32, tile_size: f32, bg: Hsla, fg: Hsla, corner_radius: f32) -> Div {
+    div()
+        .size(px(tile_size))
+        .flex_none()
+        .rounded(px(corner_radius))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(ic, icon_size, fg))
+}
+
+/// Key-value fact row: fixed-width label column + flexible value (mono or tabular).
+pub fn kv_row(label: &'static str, value: String, is_mono: bool, t: &SeimeiTheme) -> Div {
+    let mut val_el = M3Type::BODY_MD.apply(div().flex_1().min_w_0().text_color(t.text)).child(value);
+    val_el = if is_mono { val_el.font(mono_font()).text_size(px(12.5)) } else { val_el.font(tabular_font()) };
+    div()
+        .w_full()
+        .flex()
+        .items_start()
+        .gap(px(12.0))
+        .py(px(3.0))
+        .child(M3Type::BODY_MD.apply(div().w(px(108.0)).flex_none().text_color(t.text_3)).child(label))
+        .child(val_el)
+}
+
+/// Standard page scroll container wrapping content in the shared smooth-scroll page handle.
+pub fn page_scroll(id: &'static str, content: Div, pt: f32, pb: f32, app: &SeimeiApp) -> gpui::Stateful<Div> {
+    crate::smooth_scroll::bind(
+        div().id(id).flex_1().min_h_0().overflow_y_scroll().px(px(16.0)).pt(px(pt)).pb(px(pb)).child(content),
+        crate::smooth_scroll::PAGE,
+        &app.page_scroll,
+    )
+}
+
+/// Disabled pill-shaped submit button (40px height, dimmed colors).
+pub fn disabled_pill(id: &'static str, label: impl Into<String>, t: &SeimeiTheme) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(40.0))
+        .px(px(24.0))
+        .rounded(px(20.0))
+        .bg(t.text.with_alpha(0.12))
+        .text_color(t.text.with_alpha(0.38))
+        .text_size(px(14.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(label.into())
+}
+
+/// Field label above a form input (`LABEL_MD` + text_3).
+pub fn field_label(label: &'static str, t: &SeimeiTheme) -> Div {
+    M3Type::LABEL_MD.apply(div().text_color(t.text_3)).child(label)
+}
+
+/// Section heading with a trailing tabular count badge.
+pub fn section_heading_with_count(title: &'static str, count: usize, color: Hsla) -> Div {
+    div()
+        .mt(px(20.0))
+        .mb(px(8.0))
+        .px(px(16.0))
+        .flex()
+        .items_baseline()
+        .gap(px(8.0))
+        .child(M3Type::TITLE_SM.apply(div().font_weight(FontWeight::SEMIBOLD).text_color(color)).child(title))
+        .child(
+            M3Type::TITLE_SM
+                .apply(div().font(tabular_font()).text_color(color.with_alpha(0.75)))
+                .child(count.to_string()),
+        )
+}
+
+/// Compact error banner: rounded MD error_container with padded message.
+pub fn error_banner(message: impl Into<String>, t: &SeimeiTheme) -> Div {
+    div()
+        .w_full()
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(M3Shape::MD))
+        .bg(t.error_container)
+        .text_size(px(13.0))
+        .text_color(t.on_error_container)
+        .child(message.into())
+}
+
+/// Settings list row: icon + label + optional chevron, with grouped radii and hover states.
+#[allow(clippy::too_many_arguments)]
+pub fn settings_row(
+    id: &'static str,
+    ic: Icon,
+    label: &'static str,
+    has_chevron: bool,
+    danger: bool,
+    idx: usize,
+    total: usize,
+    t: &SeimeiTheme,
+) -> gpui::Stateful<Div> {
+    let fg = if danger { t.error } else { t.text };
+    let ic_col = if danger { t.error } else { t.text_2 };
+    let hover = crate::theme::state_layer_hover(fg, t.container);
+    let mut row = crate::components::widgets::apply_stateful_group_radii(
+        div().id(id).w_full().min_h(px(56.0)).px(px(16.0)).py(px(12.0)).bg(t.container),
+        idx,
+        total,
+        M3Shape::LG_INC,
+        M3Shape::XS,
+    )
+    .flex()
+    .items_center()
+    .gap(px(14.0))
+    .cursor_pointer()
+    .hover(move |s| s.bg(hover))
+    .child(icon(ic, 22.0, ic_col))
+    .child(div().flex_1().text_size(px(16.0)).text_color(fg).child(label));
+    if has_chevron {
+        row = row.child(icon(Icon::ChevronRight, 20.0, t.text_3));
+    }
+    if !is_reduced_motion() {
+        row = row.transitions(|tr| tr.bg(crate::motion::effects_fast()).rounded(crate::motion::spatial_fast()));
+    }
+    row
+}
+
+/// Groups items by local calendar day, preserving order.
+pub fn group_by_day<'a, T>(items: &'a [T], ts_of: impl Fn(&T) -> f64, now: f64) -> Vec<(String, Vec<(usize, &'a T)>)> {
+    let mut groups: Vec<(String, Vec<(usize, &'a T)>)> = Vec::new();
+    let mut prev_day: Option<(i32, i32)> = None;
+    for (idx, item) in items.iter().enumerate() {
+        let ts = ts_of(item);
+        let dk = seimei_client::format::day_key(ts);
+        if prev_day != Some(dk) {
+            prev_day = Some(dk);
+            groups.push((seimei_client::format::day_label(ts, now), vec![(idx, item)]));
+        } else if let Some(last) = groups.last_mut() {
+            last.1.push((idx, item));
+        }
+    }
+    groups
+}
 
 /// Parsed in-app deep link matching `web/app.js:140-163` (`#thread=<id>`, `#worker/<id>`, `#session/<pid>`, `#swarm/<id>`).
 #[derive(Clone, Debug, PartialEq, Eq)]

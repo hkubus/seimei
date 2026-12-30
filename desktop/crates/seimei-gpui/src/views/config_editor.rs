@@ -708,6 +708,102 @@ fn render_toggle_field(
         )))
 }
 
+fn draft_val<'a>(d: &'a Value, path: &[&str]) -> &'a Value {
+    path.iter().fold(d, |cur, k| &cur[*k])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draft_text(
+    app: &SeimeiApp,
+    d: &Value,
+    key: &str,
+    label: &str,
+    placeholder: &str,
+    path: &'static [&'static str],
+    default: &str,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    let val = draft_val(d, path).as_str().unwrap_or(default);
+    render_text_field(
+        app,
+        key,
+        label,
+        placeholder,
+        val,
+        move |app, v| set_draft_path(&mut app.state.config_form_draft, path, json!(v)),
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draft_choice(
+    app: &SeimeiApp,
+    d: &Value,
+    id: &str,
+    label: &str,
+    path: &'static [&'static str],
+    default: &str,
+    options: &[(&str, &str)],
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    let val = draft_val(d, path).as_str().unwrap_or(default);
+    render_choice_field(
+        app,
+        id,
+        label,
+        val,
+        options,
+        move |app, v| set_draft_path(&mut app.state.config_form_draft, path, json!(v)),
+        cx,
+    )
+}
+
+fn draft_toggle(
+    app: &SeimeiApp,
+    d: &Value,
+    id: &str,
+    label: &str,
+    path: &'static [&'static str],
+    default: bool,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    let checked = draft_val(d, path).as_bool().unwrap_or(default);
+    render_toggle_field(
+        app,
+        id,
+        label,
+        checked,
+        move |app, v| set_draft_path(&mut app.state.config_form_draft, path, json!(v)),
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn agent_text(
+    app: &SeimeiApp,
+    a: &Value,
+    idx: usize,
+    id_suffix: &str,
+    label: &str,
+    placeholder: &str,
+    field: &'static str,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    render_text_field(
+        app,
+        &format!("ag.{idx}.{id_suffix}"),
+        label,
+        placeholder,
+        s_str(a, field, ""),
+        move |app, v| {
+            if let Some(slot) = app.state.config_form_draft["agents"].get_mut(idx) {
+                slot[field] = json!(v);
+            }
+        },
+        cx,
+    )
+}
+
 fn render_section(
     app: &SeimeiApp,
     sec_id: &'static str,
@@ -821,17 +917,7 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
     }
 
     if let Some(err) = &app.state.config_error {
-        body = body.child(
-            div()
-                .w_full()
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(M3Shape::MD))
-                .bg(t.error_container)
-                .text_size(px(13.0))
-                .text_color(t.on_error_container)
-                .child(err.clone()),
-        );
+        body = body.child(crate::views::error_banner(err.clone(), t));
     }
 
     if let Some(act) = pending_confirm {
@@ -927,78 +1013,55 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                             .flex()
                             .flex_col()
                             .gap(px(10.0))
-                            .child(render_text_field(
+                            .child(draft_text(app, d, "srv.name", "Brand name", "seimei", &["server", "name"], "", cx))
+                            .child(draft_text(app, d, "srv.port", "Port", "8417", &["server", "port"], "8417", cx))
+                            .child(draft_text(
                                 app,
-                                "srv.name",
-                                "Brand name",
-                                "seimei",
-                                s_str(&d["server"], "name", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["server", "name"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
-                                "srv.port",
-                                "Port",
-                                "8417",
-                                s_str(&d["server"], "port", "8417"),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["server", "port"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
+                                d,
                                 "srv.origin",
                                 "Origin",
                                 "https://...",
-                                s_str(&d["server"], "origin", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["server", "origin"], json!(v))
-                                },
+                                &["server", "origin"],
+                                "",
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "srv.adb",
                                 "Watch ADB port (0 to disable)",
                                 "5590",
-                                s_str(&d["server"], "adb", "5590"),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["server", "adb"], json!(v)),
+                                &["server", "adb"],
+                                "5590",
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "host.about",
                                 "Host description",
                                 "computer",
-                                s_str(&d["host"], "about", "computer"),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["host", "about"], json!(v)),
+                                &["host", "about"],
+                                "computer",
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "sess.terminal",
                                 "Session terminal command",
                                 "auto",
-                                s_str(&d["sessions"], "terminal", ""),
-                                |app, v| {
-                                    set_draft_path(
-                                        &mut app.state.config_form_draft,
-                                        &["sessions", "terminal"],
-                                        json!(v),
-                                    )
-                                },
+                                &["sessions", "terminal"],
+                                "",
                                 cx,
                             ))
-                            .child(render_toggle_field(
+                            .child(draft_toggle(
                                 app,
+                                d,
                                 "cfg-srv-web",
                                 "Serve web & phone API",
-                                b_or(&d["server"], "web", true),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["server", "web"], json!(v)),
+                                &["server", "web"],
+                                true,
                                 cx,
                             ))
                     },
@@ -1014,64 +1077,64 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                             .flex()
                             .flex_col()
                             .gap(px(10.0))
-                            .child(render_choice_field(
+                            .child(draft_choice(
                                 app,
+                                d,
                                 "cfg-th-preset",
                                 "Preset",
-                                s_str(&d["theme"], "preset", "catppuccin"),
+                                &["theme", "preset"],
+                                "catppuccin",
                                 &THEME_PRESETS,
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["theme", "preset"], json!(v))
-                                },
                                 cx,
                             ))
-                            .child(render_choice_field(
+                            .child(draft_choice(
                                 app,
+                                d,
                                 "cfg-th-mode",
                                 "Default mode",
-                                s_str(&d["theme"], "mode", "system"),
+                                &["theme", "mode"],
+                                "system",
                                 &THEME_MODES,
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["theme", "mode"], json!(v)),
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "th.accent",
                                 "Accent (name or #RRGGBB)",
                                 "mauve",
-                                s_str(&d["theme"], "accent", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["theme", "accent"], json!(v))
-                                },
+                                &["theme", "accent"],
+                                "",
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "th.primary",
                                 "Primary hex (#RRGGBB)",
                                 "#cba6f7",
-                                s_str(&d["theme"], "primary", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["theme", "primary"], json!(v))
-                                },
+                                &["theme", "primary"],
+                                "",
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "th.seed",
                                 "Material You seed (#RRGGBB)",
                                 "#6750a4",
-                                s_str(&d["theme"], "seed", ""),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["theme", "seed"], json!(v)),
+                                &["theme", "seed"],
+                                "",
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "th.name",
                                 "Custom theme name",
                                 "Custom",
-                                s_str(&d["theme"], "name", ""),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["theme", "name"], json!(v)),
+                                &["theme", "name"],
+                                "",
                                 cx,
                             ))
                     },
@@ -1087,145 +1150,114 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                             .flex()
                             .flex_col()
                             .gap(px(10.0))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "disp.harness",
                                 "Dispatcher harness",
                                 "default or acp:<name>",
-                                s_str(&d["dispatcher"], "harness", ""),
-                                |app, v| {
-                                    set_draft_path(
-                                        &mut app.state.config_form_draft,
-                                        &["dispatcher", "harness"],
-                                        json!(v),
-                                    )
-                                },
+                                &["dispatcher", "harness"],
+                                "",
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "disp.model",
                                 "Dispatcher model",
                                 "uses work model",
-                                s_str(&d["dispatcher"], "model", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["dispatcher", "model"], json!(v))
-                                },
+                                &["dispatcher", "model"],
+                                "",
                                 cx,
                             ))
-                            .child(render_choice_field(
+                            .child(draft_choice(
                                 app,
+                                d,
                                 "cfg-disp-effort",
                                 "Reasoning effort",
-                                s_str(&d["dispatcher"], "effort", ""),
+                                &["dispatcher", "effort"],
+                                "",
                                 &EFFORTS,
-                                |app, v| {
-                                    set_draft_path(
-                                        &mut app.state.config_form_draft,
-                                        &["dispatcher", "effort"],
-                                        json!(v),
-                                    )
-                                },
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "disp.cwd",
                                 "Working directory",
                                 "~",
-                                s_str(&d["dispatcher"], "cwd", "~"),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["dispatcher", "cwd"], json!(v))
-                                },
+                                &["dispatcher", "cwd"],
+                                "~",
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "disp.compact",
                                 "Compact window (tokens)",
                                 "400000",
-                                s_str(&d["dispatcher"], "compact_window", "400000"),
-                                |app, v| {
-                                    set_draft_path(
-                                        &mut app.state.config_form_draft,
-                                        &["dispatcher", "compact_window"],
-                                        json!(v),
-                                    )
-                                },
+                                &["dispatcher", "compact_window"],
+                                "400000",
                                 cx,
                             ))
-                            .child(render_choice_field(
+                            .child(draft_choice(
                                 app,
+                                d,
                                 "cfg-mod-work",
                                 "Work model",
-                                s_str(&d["models"], "work", "opus"),
+                                &["models", "work"],
+                                "opus",
                                 &MODEL_TIERS,
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["models", "work"], json!(v))
-                                },
                                 cx,
                             ))
-                            .child(render_choice_field(
+                            .child(draft_choice(
                                 app,
+                                d,
                                 "cfg-mod-routine",
                                 "Routine model",
-                                s_str(&d["models"], "routine", "sonnet"),
+                                &["models", "routine"],
+                                "sonnet",
                                 &MODEL_TIERS,
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["models", "routine"], json!(v))
-                                },
                                 cx,
                             ))
-                            .child(render_choice_field(
+                            .child(draft_choice(
                                 app,
+                                d,
                                 "cfg-mod-quick",
                                 "Quick model",
-                                s_str(&d["models"], "quick", "haiku"),
+                                &["models", "quick"],
+                                "haiku",
                                 &MODEL_TIERS,
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["models", "quick"], json!(v))
-                                },
                                 cx,
                             ))
-                            .child(render_choice_field(
+                            .child(draft_choice(
                                 app,
+                                d,
                                 "cfg-mod-ctx",
                                 "Max context",
-                                s_str(&d["models"], "context", "1m"),
+                                &["models", "context"],
+                                "1m",
                                 &CONTEXT_SIZES,
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["models", "context"], json!(v))
-                                },
                                 cx,
                             ))
-                            .child(render_choice_field(
+                            .child(draft_choice(
                                 app,
+                                d,
                                 "cfg-appr-disp",
                                 "Dispatcher approvals",
-                                s_str(&d["approvals"], "dispatcher", "default"),
+                                &["approvals", "dispatcher"],
+                                "default",
                                 &PERM_MODES,
-                                |app, v| {
-                                    set_draft_path(
-                                        &mut app.state.config_form_draft,
-                                        &["approvals", "dispatcher"],
-                                        json!(v),
-                                    )
-                                },
                                 cx,
                             ))
-                            .child(render_choice_field(
+                            .child(draft_choice(
                                 app,
+                                d,
                                 "cfg-appr-shiki",
                                 "Shikigami ceiling",
-                                s_str(&d["approvals"], "shikigami", "default"),
+                                &["approvals", "shikigami"],
+                                "default",
                                 &PERM_MODES,
-                                |app, v| {
-                                    set_draft_path(
-                                        &mut app.state.config_form_draft,
-                                        &["approvals", "shikigami"],
-                                        json!(v),
-                                    )
-                                },
                                 cx,
                             ))
                     },
@@ -1237,15 +1269,14 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                     "agents",
                     "Agents & workers",
                     |cx| {
-                        let mut box_el = div().flex().flex_col().gap(px(10.0)).child(render_text_field(
+                        let mut box_el = div().flex().flex_col().gap(px(10.0)).child(draft_text(
                             app,
+                            d,
                             "workers.harness",
                             "Default worker harness",
                             "default or acp:<name>",
-                            s_str(&d["workers"], "harness", ""),
-                            |app, v| {
-                                set_draft_path(&mut app.state.config_form_draft, &["workers", "harness"], json!(v))
-                            },
+                            &["workers", "harness"],
+                            "",
                             cx,
                         ));
                         let agents = d["agents"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -1299,43 +1330,16 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                                             )),
                                         ),
                                 )
-                                .child(render_text_field(
+                                .child(agent_text(app, a, idx, "name", "Name", "agent", "name", cx))
+                                .child(agent_text(app, a, idx, "cmd", "Command", "dsh", "command", cx))
+                                .child(agent_text(
                                     app,
-                                    &format!("ag.{idx}.name"),
-                                    "Name",
-                                    "agent",
-                                    s_str(a, "name", ""),
-                                    move |app, v| {
-                                        if let Some(slot) = app.state.config_form_draft["agents"].get_mut(idx) {
-                                            slot["name"] = json!(v);
-                                        }
-                                    },
-                                    cx,
-                                ))
-                                .child(render_text_field(
-                                    app,
-                                    &format!("ag.{idx}.cmd"),
-                                    "Command",
-                                    "dsh",
-                                    s_str(a, "command", ""),
-                                    move |app, v| {
-                                        if let Some(slot) = app.state.config_form_draft["agents"].get_mut(idx) {
-                                            slot["command"] = json!(v);
-                                        }
-                                    },
-                                    cx,
-                                ))
-                                .child(render_text_field(
-                                    app,
-                                    &format!("ag.{idx}.args"),
+                                    a,
+                                    idx,
+                                    "args",
                                     "Arguments (space-separated)",
                                     "--profile acp",
-                                    s_str(a, "args", ""),
-                                    move |app, v| {
-                                        if let Some(slot) = app.state.config_form_draft["agents"].get_mut(idx) {
-                                            slot["args"] = json!(v);
-                                        }
-                                    },
+                                    "args",
                                     cx,
                                 ))
                                 .child(render_choice_field(
@@ -1351,32 +1355,8 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                                     },
                                     cx,
                                 ))
-                                .child(render_text_field(
-                                    app,
-                                    &format!("ag.{idx}.model"),
-                                    "Default model",
-                                    "",
-                                    s_str(a, "model", ""),
-                                    move |app, v| {
-                                        if let Some(slot) = app.state.config_form_draft["agents"].get_mut(idx) {
-                                            slot["model"] = json!(v);
-                                        }
-                                    },
-                                    cx,
-                                ))
-                                .child(render_text_field(
-                                    app,
-                                    &format!("ag.{idx}.models"),
-                                    "Models (comma-separated)",
-                                    "",
-                                    s_str(a, "models", ""),
-                                    move |app, v| {
-                                        if let Some(slot) = app.state.config_form_draft["agents"].get_mut(idx) {
-                                            slot["models"] = json!(v);
-                                        }
-                                    },
-                                    cx,
-                                ));
+                                .child(agent_text(app, a, idx, "model", "Default model", "", "model", cx))
+                                .child(agent_text(app, a, idx, "models", "Models (comma-separated)", "", "models", cx));
                             box_el = box_el.child(card);
                         }
                         box_el.child(tonal_pill("cfg-ag-add", "Add agent", t).h(px(38.0)).self_start().on_click(
@@ -1448,13 +1428,14 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                                     .child(p),
                             );
                         }
-                        div().flex().flex_col().gap(px(10.0)).child(chips).child(render_text_field(
+                        div().flex().flex_col().gap(px(10.0)).child(chips).child(draft_text(
                             app,
+                            d,
                             "plugins.extra",
                             "Extra external plugins (comma-separated)",
                             "",
-                            s_str(d, "extra_plugins", ""),
-                            |app, v| set_draft_path(&mut app.state.config_form_draft, &["extra_plugins"], json!(v)),
+                            &["extra_plugins"],
+                            "",
                             cx,
                         ))
                     },
@@ -1466,9 +1447,7 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                     "asr_voice",
                     "Dictation & Voice",
                     |cx| {
-                        let asr = &d["asr"];
-                        let src = &asr["sources"];
-                        let voice = &d["voice"];
+                        let src = &d["asr"]["sources"];
                         let mut sec = div()
                             .flex()
                             .flex_col()
@@ -1480,74 +1459,64 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                                     .text_color(t.text_2)
                                     .child("Dictation"),
                             )
-                            .child(render_choice_field(
+                            .child(draft_choice(
                                 app,
+                                d,
                                 "cfg-asr-mode",
                                 "Mic mode",
-                                s_str(asr, "mode", "transcribe"),
+                                &["asr", "mode"],
+                                "transcribe",
                                 &ASR_MODES,
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["asr", "mode"], json!(v)),
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "asr.gmodel",
                                 "Google live model",
                                 "",
-                                s_str(asr, "google_model", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["asr", "google_model"], json!(v))
-                                },
+                                &["asr", "google_model"],
+                                "",
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "asr.model",
                                 "Transcription model",
                                 "",
-                                s_str(asr, "model", ""),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["asr", "model"], json!(v)),
+                                &["asr", "model"],
+                                "",
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(
                                 app,
+                                d,
                                 "asr.fallback",
                                 "Fallback model",
                                 "",
-                                s_str(asr, "fallback", ""),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["asr", "fallback"], json!(v))
-                                },
+                                &["asr", "fallback"],
+                                "",
                                 cx,
                             ))
-                            .child(render_text_field(
+                            .child(draft_text(app, d, "asr.lang", "Language", "en", &["asr", "language"], "en", cx))
+                            .child(draft_text(
                                 app,
-                                "asr.lang",
-                                "Language",
-                                "en",
-                                s_str(asr, "language", "en"),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["asr", "language"], json!(v))
-                                },
-                                cx,
-                            ))
-                            .child(render_text_field(
-                                app,
+                                d,
                                 "asr.vocab",
                                 "Vocabulary limit (0-1000)",
                                 "100",
-                                s_str(asr, "vocab_max", "100"),
-                                |app, v| {
-                                    set_draft_path(&mut app.state.config_form_draft, &["asr", "vocab_max"], json!(v))
-                                },
+                                &["asr", "vocab_max"],
+                                "100",
                                 cx,
                             ))
-                            .child(render_toggle_field(
+                            .child(draft_toggle(
                                 app,
+                                d,
                                 "cfg-asr-zdr",
                                 "Zero-data-retention providers only",
-                                b_or(asr, "zdr", false),
-                                |app, v| set_draft_path(&mut app.state.config_form_draft, &["asr", "zdr"], json!(v)),
+                                &["asr", "zdr"],
+                                false,
                                 cx,
                             ));
                         for (id, label, key) in ASR_SOURCE_FIELDS {
@@ -1570,111 +1539,84 @@ pub fn render_server_config_sheet(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) 
                                 .text_color(t.text_2)
                                 .child("Voice calls"),
                         )
-                        .child(render_toggle_field(
+                        .child(draft_toggle(app, d, "cfg-voice-on", "Enable voice mode", &["voice", "on"], false, cx))
+                        .child(draft_choice(
                             app,
-                            "cfg-voice-on",
-                            "Enable voice mode",
-                            b_or(voice, "on", false),
-                            |app, v| set_draft_path(&mut app.state.config_form_draft, &["voice", "on"], json!(v)),
-                            cx,
-                        ))
-                        .child(render_choice_field(
-                            app,
+                            d,
                             "cfg-voice-eng",
                             "Engine",
-                            s_str(voice, "engine", "phonic"),
+                            &["voice", "engine"],
+                            "phonic",
                             &VOICE_ENGINES,
-                            |app, v| set_draft_path(&mut app.state.config_form_draft, &["voice", "engine"], json!(v)),
                             cx,
                         ))
-                        .child(render_toggle_field(
+                        .child(draft_toggle(
                             app,
+                            d,
                             "cfg-voice-native",
                             "Native audio (zero ASR)",
-                            b_or(voice, "native_audio", false),
-                            |app, v| {
-                                set_draft_path(&mut app.state.config_form_draft, &["voice", "native_audio"], json!(v))
-                            },
+                            &["voice", "native_audio"],
+                            false,
                             cx,
                         ))
-                        .child(render_text_field(
+                        .child(draft_text(app, d, "voice.voice", "Voice ID", "", &["voice", "voice"], "", cx))
+                        .child(draft_choice(
                             app,
-                            "voice.voice",
-                            "Voice ID",
-                            "",
-                            s_str(voice, "voice", ""),
-                            |app, v| set_draft_path(&mut app.state.config_form_draft, &["voice", "voice"], json!(v)),
-                            cx,
-                        ))
-                        .child(render_choice_field(
-                            app,
+                            d,
                             "cfg-voice-turn",
                             "Turn taking",
-                            s_str(voice, "turn_taking", "eager"),
+                            &["voice", "turn_taking"],
+                            "eager",
                             &TURN_TAKING,
-                            |app, v| {
-                                set_draft_path(&mut app.state.config_form_draft, &["voice", "turn_taking"], json!(v))
-                            },
                             cx,
                         ))
-                        .child(render_choice_field(
+                        .child(draft_choice(
                             app,
+                            d,
                             "cfg-voice-intel",
                             "Intelligence",
-                            s_str(voice, "intelligence_level", "standard"),
+                            &["voice", "intelligence_level"],
+                            "standard",
                             &INTELLIGENCE,
-                            |app, v| {
-                                set_draft_path(
-                                    &mut app.state.config_form_draft,
-                                    &["voice", "intelligence_level"],
-                                    json!(v),
-                                )
-                            },
                             cx,
                         ))
-                        .child(render_text_field(
+                        .child(draft_text(
                             app,
+                            d,
                             "voice.speed",
                             "Audio speed (0.5-1.5)",
                             "1.0",
-                            s_str(voice, "audio_speed", "1.0"),
-                            |app, v| {
-                                set_draft_path(&mut app.state.config_form_draft, &["voice", "audio_speed"], json!(v))
-                            },
+                            &["voice", "audio_speed"],
+                            "1.0",
                             cx,
                         ))
-                        .child(render_text_field(
+                        .child(draft_text(
                             app,
+                            d,
                             "voice.lang",
                             "Default language",
                             "en",
-                            s_str(voice, "default_language", "en"),
-                            |app, v| {
-                                set_draft_path(
-                                    &mut app.state.config_form_draft,
-                                    &["voice", "default_language"],
-                                    json!(v),
-                                )
-                            },
+                            &["voice", "default_language"],
+                            "en",
                             cx,
                         ))
-                        .child(render_text_field(
+                        .child(draft_text(
                             app,
+                            d,
                             "voice.idle",
                             "Idle timeout (s)",
                             "300",
-                            s_str(voice, "idle", "300"),
-                            |app, v| set_draft_path(&mut app.state.config_form_draft, &["voice", "idle"], json!(v)),
+                            &["voice", "idle"],
+                            "300",
                             cx,
                         ))
-                        .child(render_toggle_field(
+                        .child(draft_toggle(
                             app,
+                            d,
                             "cfg-voice-fb",
                             "TTS fallback on OpenRouter",
-                            b_or(voice, "tts_fallback", true),
-                            |app, v| {
-                                set_draft_path(&mut app.state.config_form_draft, &["voice", "tts_fallback"], json!(v))
-                            },
+                            &["voice", "tts_fallback"],
+                            true,
                             cx,
                         ))
                     },

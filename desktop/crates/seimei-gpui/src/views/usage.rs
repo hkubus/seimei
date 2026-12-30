@@ -18,6 +18,7 @@ use crate::state::Tab;
 use crate::theme::{
     AlphaExt, M3Shape, M3Type, SeimeiTheme, mix_hsla, mono_font, state_layer_hover, state_layer_press, tabular_font,
 };
+use crate::views::page_scroll;
 
 const STALE_SEC: f64 = 15.0 * 60.0;
 const SESSION_LIMIT: usize = 5;
@@ -256,6 +257,39 @@ fn scope_toggle(
         )
 }
 
+fn ugrp_toggle_shell(
+    id: impl Into<ElementId>,
+    idx: usize,
+    open_flags: &[bool],
+    is_open: bool,
+    interactive: bool,
+    t: &SeimeiTheme,
+) -> gpui::Stateful<Div> {
+    let mut btn = apply_ugrp_btn_radii(div().id(id).w_full().bg(t.container), idx, open_flags, is_open);
+    if interactive {
+        let hover = state_layer_hover(t.text, t.container);
+        let press = state_layer_press(t.text, t.container);
+        btn = btn
+            .cursor_pointer()
+            .focus_visible(|s| focus_ring_style(s, t))
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(press));
+        if !is_reduced_motion() {
+            btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
+        }
+    }
+    btn
+}
+
+fn ugrp_seg_shell(id: impl Into<ElementId>, idx: usize, open_flags: &[bool], t: &SeimeiTheme) -> gpui::Stateful<Div> {
+    apply_ugrp_seg_stateful(
+        div().id(id).w_full().bg(t.container).flex().flex_col(),
+        idx,
+        open_flags,
+        is_reduced_motion(),
+    )
+}
+
 /// Renders the Usage view with responsive 2-column vs 4-column detail grids at `<= 390px`.
 pub fn render_usage_responsive(app: &SeimeiApp, viewport_width: f32, cx: &mut Context<SeimeiApp>) -> impl IntoElement {
     let t = &app.theme;
@@ -329,20 +363,7 @@ pub fn render_usage_responsive(app: &SeimeiApp, viewport_width: f32, cx: &mut Co
         );
     }
 
-    crate::smooth_scroll::bind(
-        div()
-            .id("usage-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(16.0))
-            .pt(px(16.0))
-            .pb(px(48.0))
-            .child(content),
-        crate::smooth_scroll::PAGE,
-        &app.page_scroll,
-    )
-    .into_any_element()
+    page_scroll("usage-scroll", content, 16.0, 48.0, app).into_any_element()
 }
 
 fn quota_tone(win: &Value, util: f64) -> &'static str {
@@ -479,28 +500,21 @@ fn render_quota_section(app: &SeimeiApp, h_obj: Option<&Value>, harness: &str, c
                 head_tx = head_tx.child(sums);
             }
 
-            let hover = state_layer_hover(t.text, t.container);
-            let press = state_layer_press(t.text, t.container);
-            let mut btn = apply_ugrp_btn_radii(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!("upool-{ei}-{pname}"))))
-                    .w_full()
-                    .min_h(px(56.0))
-                    .py(px(12.0))
-                    .pl(px(20.0))
-                    .pr(px(16.0))
-                    .bg(t.container),
+            let btn = ugrp_toggle_shell(
+                ElementId::Name(SharedString::from(format!("upool-{ei}-{pname}"))),
                 idx,
                 &open_flags,
                 is_open,
+                true,
+                t,
             )
+            .min_h(px(56.0))
+            .py(px(12.0))
+            .pl(px(20.0))
+            .pr(px(16.0))
             .flex()
             .items_center()
             .gap(px(12.0))
-            .cursor_pointer()
-            .focus_visible(|s| focus_ring_style(s, t))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(press))
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.state.usage_open_extra_pools = false;
                 if !app.state.usage_open_sections.remove(&toggle_key) {
@@ -516,20 +530,12 @@ fn render_quota_section(app: &SeimeiApp, h_obj: Option<&Value>, harness: &str, c
                 t.text_3,
                 app.freeze_motion,
             ));
-            if !reduced {
-                btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-            }
 
-            let mut seg = apply_ugrp_seg_stateful(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!("upool-seg-{ei}-{pname}"))))
-                    .w_full()
-                    .bg(t.container)
-                    .flex()
-                    .flex_col(),
+            let mut seg = ugrp_seg_shell(
+                ElementId::Name(SharedString::from(format!("upool-seg-{ei}-{pname}"))),
                 idx,
                 &open_flags,
-                reduced,
+                t,
             )
             .child(btn);
             if is_open && let Some(ws) = p_windows {
@@ -1148,8 +1154,6 @@ fn render_agents_sessions_section(
 
     let mut grp = div().w_full().flex().flex_col().gap(px(2.0));
     let reduced = is_reduced_motion();
-    let hover = state_layer_hover(t.text, t.container);
-    let press = state_layer_press(t.text, t.container);
 
     for (i, s) in sessions.iter().take(shown).enumerate() {
         let sid = s["id"].as_str().unwrap_or("").to_string();
@@ -1207,25 +1211,20 @@ fn render_agents_sessions_section(
             );
         }
 
-        let mut btn = apply_ugrp_btn_radii(
-            div()
-                .id(ElementId::Name(SharedString::from(format!("us-row-{i}-{sid}"))))
-                .w_full()
-                .min_h(px(68.0))
-                .px(px(14.0))
-                .py(px(12.0))
-                .bg(t.container),
+        let btn = ugrp_toggle_shell(
+            ElementId::Name(SharedString::from(format!("us-row-{i}-{sid}"))),
             i,
             &open_flags,
             is_open,
+            true,
+            t,
         )
+        .min_h(px(68.0))
+        .px(px(14.0))
+        .py(px(12.0))
         .flex()
         .items_center()
         .gap(px(12.0))
-        .cursor_pointer()
-        .focus_visible(|s| focus_ring_style(s, t))
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(press))
         .on_click(cx.listener(move |app, _, _, cx| {
             if !sid_click.is_empty() {
                 if app.state.usage_open_session.as_deref() == Some(sid_click.as_str()) {
@@ -1271,22 +1270,10 @@ fn render_agents_sessions_section(
             t.text_3,
             app.freeze_motion,
         ));
-        if !reduced {
-            btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-        }
 
-        let mut seg = apply_ugrp_seg_stateful(
-            div()
-                .id(ElementId::Name(SharedString::from(format!("us-seg-{i}-{sid}"))))
-                .w_full()
-                .bg(t.container)
-                .flex()
-                .flex_col(),
-            i,
-            &open_flags,
-            reduced,
-        )
-        .child(btn);
+        let mut seg =
+            ugrp_seg_shell(ElementId::Name(SharedString::from(format!("us-seg-{i}-{sid}"))), i, &open_flags, t)
+                .child(btn);
         if is_open {
             seg = seg.child(render_session_detail(app, s, narrow, cx));
         }
@@ -1556,132 +1543,117 @@ fn render_api_equivalent_section(app: &SeimeiApp, cost_root: &Value, hc: &Value,
     };
 
     let model_split = week["model_split"].as_str().unwrap_or("");
-    let hover = state_layer_hover(t.text, t.container);
-    let press = state_layer_press(t.text, t.container);
-    let reduced = is_reduced_motion();
-
-    let mut hero_btn = apply_ugrp_btn_radii(
-        div().id("api-week-toggle").w_full().px(px(20.0)).py(px(18.0)).bg(t.container),
-        0,
-        &open_flags,
-        open_flags[0],
-    )
-    .flex()
-    .flex_col()
-    .gap(px(12.0))
-    .child(
-        div()
-            .w_full()
-            .flex()
-            .items_end()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
+    let mut hero_btn = ugrp_toggle_shell("api-week-toggle", 0, &open_flags, open_flags[0], week_expandable, t)
+        .px(px(20.0))
+        .py(px(18.0))
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_end()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .text_color(t.text_3)
+                                .child(week_label.to_string()),
+                        )
+                        .child(
+                            div()
+                                .font(tabular_font())
+                                .text_size(px(36.0))
+                                .line_height(px(44.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(fmt_usd(week["usd"].as_f64().unwrap_or(0.0))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .line_height(px(16.0))
+                                        .text_color(t.text_3)
+                                        .child(proj_lbl),
+                                )
+                                .child(if proj_primary {
+                                    div()
+                                        .font(tabular_font())
+                                        .text_size(px(22.0))
+                                        .line_height(px(28.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.primary)
+                                        .child(proj_val)
+                                } else {
+                                    div()
+                                        .font(tabular_font())
+                                        .text_size(px(14.0))
+                                        .line_height(px(20.0))
+                                        .text_color(t.text_3)
+                                        .child(proj_val)
+                                }),
+                        )
+                        .when(week_expandable, |el| {
+                            el.child(animated_chevron("uch-api-week", open_flags[0], 20.0, t.text_3, app.freeze_motion))
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .pt(px(10.0))
+                .border_t_1()
+                .border_color(t.outline.with_alpha(0.22))
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .font(tabular_font())
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .text_color(t.text_2)
+                        .child(foot_left),
+                )
+                .when(!open_flags[0] && !model_split.is_empty(), |el| {
+                    el.child(
                         div()
                             .text_size(px(12.0))
                             .line_height(px(16.0))
                             .text_color(t.text_3)
-                            .child(week_label.to_string()),
+                            .truncate()
+                            .child(model_split.to_string()),
                     )
-                    .child(
-                        div()
-                            .font(tabular_font())
-                            .text_size(px(36.0))
-                            .line_height(px(44.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(fmt_usd(week["usd"].as_f64().unwrap_or(0.0))),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .child(div().text_size(px(12.0)).line_height(px(16.0)).text_color(t.text_3).child(proj_lbl))
-                            .child(if proj_primary {
-                                div()
-                                    .font(tabular_font())
-                                    .text_size(px(22.0))
-                                    .line_height(px(28.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.primary)
-                                    .child(proj_val)
-                            } else {
-                                div()
-                                    .font(tabular_font())
-                                    .text_size(px(14.0))
-                                    .line_height(px(20.0))
-                                    .text_color(t.text_3)
-                                    .child(proj_val)
-                            }),
-                    )
-                    .when(week_expandable, |el| {
-                        el.child(animated_chevron("uch-api-week", open_flags[0], 20.0, t.text_3, app.freeze_motion))
-                    }),
-            ),
-    )
-    .child(
-        div()
-            .w_full()
-            .pt(px(10.0))
-            .border_t_1()
-            .border_color(t.outline.with_alpha(0.22))
-            .flex()
-            .items_baseline()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .font(tabular_font())
-                    .text_size(px(14.0))
-                    .line_height(px(20.0))
-                    .text_color(t.text_2)
-                    .child(foot_left),
-            )
-            .when(!open_flags[0] && !model_split.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(t.text_3)
-                        .truncate()
-                        .child(model_split.to_string()),
-                )
-            }),
-    );
+                }),
+        );
 
     if week_expandable {
-        hero_btn = hero_btn
-            .cursor_pointer()
-            .focus_visible(|s| focus_ring_style(s, t))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(press))
-            .on_click(cx.listener(|app, _, _, cx| {
-                app.state.usage_open_week_models = !app.state.usage_open_week_models;
-                cx.notify();
-            }));
-        if !reduced {
-            hero_btn = hero_btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-        }
+        hero_btn = hero_btn.on_click(cx.listener(|app, _, _, cx| {
+            app.state.usage_open_week_models = !app.state.usage_open_week_models;
+            cx.notify();
+        }));
     }
 
-    let mut hero_seg = apply_ugrp_seg_stateful(
-        div().id("api-week-seg").w_full().bg(t.container).flex().flex_col(),
-        0,
-        &open_flags,
-        reduced,
-    )
-    .child(hero_btn);
+    let mut hero_seg = ugrp_seg_shell("api-week-seg", 0, &open_flags, t).child(hero_btn);
     if open_flags[0] {
         hero_seg = hero_seg.child(render_model_breakdown(week, t));
     }
@@ -1782,77 +1754,58 @@ fn render_period_seg(
     toggle: impl Fn(&mut SeimeiApp) + 'static,
 ) -> gpui::Stateful<Div> {
     let is_open = open_flags[idx];
-    let hover = state_layer_hover(t.text, t.container);
-    let press = state_layer_press(t.text, t.container);
-    let reduced = is_reduced_motion();
-
-    let mut btn = apply_ugrp_btn_radii(
-        div().id(id).w_full().min_h(px(64.0)).px(px(20.0)).py(px(12.0)).bg(t.container),
-        idx,
-        open_flags,
-        is_open,
-    )
-    .flex()
-    .items_center()
-    .justify_between()
-    .gap(px(12.0))
-    .child(
-        div()
-            .flex()
-            .flex_col()
-            .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child(title))
-            .when(!since.is_empty(), |el| {
-                el.child(M3Type::BODY_SM.apply(div().font(tabular_font()).text_color(t.text_3)).child(since))
-            }),
-    )
-    .child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .child(
-                        M3Type::TITLE_MD
-                            .apply(div().font(tabular_font()).font_weight(FontWeight::SEMIBOLD).text_color(t.text))
-                            .child(fmt_usd(obj["usd"].as_f64().unwrap_or(0.0))),
-                    )
-                    .child(
-                        M3Type::BODY_SM
-                            .apply(div().font(tabular_font()).text_color(t.text_3))
-                            .child(format!("{} tok", fmt_tokens(period_tokens(obj)))),
-                    ),
-            )
-            .when(expandable, |el| {
-                el.child(animated_chevron(format!("uch-{id}"), is_open, 20.0, t.text_3, freeze_motion))
-            }),
-    );
+    let mut btn = ugrp_toggle_shell(id, idx, open_flags, is_open, expandable, t)
+        .min_h(px(64.0))
+        .px(px(20.0))
+        .py(px(12.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child(title))
+                .when(!since.is_empty(), |el| {
+                    el.child(M3Type::BODY_SM.apply(div().font(tabular_font()).text_color(t.text_3)).child(since))
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .child(
+                            M3Type::TITLE_MD
+                                .apply(div().font(tabular_font()).font_weight(FontWeight::SEMIBOLD).text_color(t.text))
+                                .child(fmt_usd(obj["usd"].as_f64().unwrap_or(0.0))),
+                        )
+                        .child(
+                            M3Type::BODY_SM
+                                .apply(div().font(tabular_font()).text_color(t.text_3))
+                                .child(format!("{} tok", fmt_tokens(period_tokens(obj)))),
+                        ),
+                )
+                .when(expandable, |el| {
+                    el.child(animated_chevron(format!("uch-{id}"), is_open, 20.0, t.text_3, freeze_motion))
+                }),
+        );
 
     if expandable {
-        btn = btn
-            .cursor_pointer()
-            .focus_visible(|s| focus_ring_style(s, t))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(press))
-            .on_click(cx.listener(move |app, _, _, cx| {
-                toggle(app);
-                cx.notify();
-            }));
-        if !reduced {
-            btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-        }
+        btn = btn.on_click(cx.listener(move |app, _, _, cx| {
+            toggle(app);
+            cx.notify();
+        }));
     }
 
-    let mut seg = apply_ugrp_seg_stateful(
-        div().id(ElementId::Name(SharedString::from(format!("{id}-seg")))).w_full().bg(t.container).flex().flex_col(),
-        idx,
-        open_flags,
-        reduced,
-    )
-    .child(btn);
+    let mut seg =
+        ugrp_seg_shell(ElementId::Name(SharedString::from(format!("{id}-seg"))), idx, open_flags, t).child(btn);
     if is_open {
         seg = seg.child(render_model_breakdown(obj, t));
     }
@@ -1971,71 +1924,58 @@ fn render_cache_section(
             }),
     );
 
-    let hover = state_layer_hover(t.text, t.container);
-    let press = state_layer_press(t.text, t.container);
-    let reduced = is_reduced_motion();
     let inv_open = open_flags[1];
-    let mut inv_btn = apply_ugrp_btn_radii(
-        div().id("cache-inv-toggle").w_full().min_h(px(56.0)).pl(px(20.0)).pr(px(16.0)).py(px(12.0)).bg(t.container),
-        1,
-        open_flags,
-        inv_open,
-    )
-    .flex()
-    .items_center()
-    .justify_between()
-    .gap(px(12.0))
-    .cursor_pointer()
-    .focus_visible(|s| focus_ring_style(s, t))
-    .hover(move |s| s.bg(hover))
-    .active(move |s| s.bg(press))
-    .on_click(cx.listener(|app, _, _, cx| {
-        app.state.usage_open_invalidations = !app.state.usage_open_invalidations;
-        cx.notify();
-    }))
-    .child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
-                div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Invalidations"),
-            )
-            .child(
-                div()
-                    .font(tabular_font())
-                    .text_size(px(12.0))
-                    .text_color(tone_text(inv_tone, t.text_3, t))
-                    .child(format!("{inv_pct} of turns")),
-            ),
-    )
-    .child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .when(!inv_open, |el| {
-                el.child(
+    let inv_btn = ugrp_toggle_shell("cache-inv-toggle", 1, open_flags, inv_open, true, t)
+        .min_h(px(56.0))
+        .pl(px(20.0))
+        .pr(px(16.0))
+        .py(px(12.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .on_click(cx.listener(|app, _, _, cx| {
+            app.state.usage_open_invalidations = !app.state.usage_open_invalidations;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text)
+                        .child("Invalidations"),
+                )
+                .child(
                     div()
                         .font(tabular_font())
-                        .text_size(px(13.0))
-                        .font_weight(if inv_sum_hot { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                        .text_color(if inv_sum_hot { tone_text(inv_tone, t.text_2, t) } else { t.text_3 })
-                        .child(inv_sum_text.to_string()),
-                )
-            })
-            .child(animated_chevron("uch-cache-inv", inv_open, 20.0, t.text_3, app.freeze_motion)),
-    );
-    if !reduced {
-        inv_btn = inv_btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-    }
-    let mut inv_seg = apply_ugrp_seg_stateful(
-        div().id("cache-inv-seg").w_full().bg(t.container).flex().flex_col(),
-        1,
-        open_flags,
-        reduced,
-    )
-    .child(inv_btn);
+                        .text_size(px(12.0))
+                        .text_color(tone_text(inv_tone, t.text_3, t))
+                        .child(format!("{inv_pct} of turns")),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .when(!inv_open, |el| {
+                    el.child(
+                        div()
+                            .font(tabular_font())
+                            .text_size(px(13.0))
+                            .font_weight(if inv_sum_hot { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .text_color(if inv_sum_hot { tone_text(inv_tone, t.text_2, t) } else { t.text_3 })
+                            .child(inv_sum_text.to_string()),
+                    )
+                })
+                .child(animated_chevron("uch-cache-inv", inv_open, 20.0, t.text_3, app.freeze_motion)),
+        );
+    let mut inv_seg = ugrp_seg_shell("cache-inv-seg", 1, open_flags, t).child(inv_btn);
 
     if inv_open {
         let mut grid = div()
@@ -2083,64 +2023,43 @@ fn render_cache_section(
         let first_pct = flagged[0]["cache_pct"].as_str().unwrap_or("");
         let title = format!("{} low-cache {}", flagged.len(), if flagged.len() == 1 { "session" } else { "sessions" });
 
-        let mut flag_btn = apply_ugrp_btn_radii(
-            div()
-                .id("cache-flag-toggle")
-                .w_full()
-                .min_h(px(56.0))
-                .pl(px(20.0))
-                .pr(px(16.0))
-                .py(px(12.0))
-                .bg(t.container),
-            2,
-            open_flags,
-            flag_open,
-        )
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .cursor_pointer()
-        .focus_visible(|s| focus_ring_style(s, t))
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(press))
-        .on_click(cx.listener(|app, _, _, cx| {
-            app.state.usage_open_flagged = !app.state.usage_open_flagged;
-            cx.notify();
-        }))
-        .child(
-            div()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tone_text(first_tone, t.text, t))
-                .child(title),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .when(!flag_open, |el| {
-                    el.child(
-                        div()
-                            .font(tabular_font())
-                            .text_size(px(12.0))
-                            .text_color(t.text_3)
-                            .child(format!("{first_name} {first_pct}")),
-                    )
-                })
-                .child(animated_chevron("uch-cache-flag", flag_open, 20.0, t.text_3, app.freeze_motion)),
-        );
-        if !reduced {
-            flag_btn = flag_btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
-        }
-        let mut flag_seg = apply_ugrp_seg_stateful(
-            div().id("cache-flag-seg").w_full().bg(t.container).flex().flex_col(),
-            2,
-            open_flags,
-            reduced,
-        )
-        .child(flag_btn);
+        let flag_btn = ugrp_toggle_shell("cache-flag-toggle", 2, open_flags, flag_open, true, t)
+            .min_h(px(56.0))
+            .pl(px(20.0))
+            .pr(px(16.0))
+            .py(px(12.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.state.usage_open_flagged = !app.state.usage_open_flagged;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tone_text(first_tone, t.text, t))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .when(!flag_open, |el| {
+                        el.child(
+                            div()
+                                .font(tabular_font())
+                                .text_size(px(12.0))
+                                .text_color(t.text_3)
+                                .child(format!("{first_name} {first_pct}")),
+                        )
+                    })
+                    .child(animated_chevron("uch-cache-flag", flag_open, 20.0, t.text_3, app.freeze_motion)),
+            );
+        let mut flag_seg = ugrp_seg_shell("cache-flag-seg", 2, open_flags, t).child(flag_btn);
 
         if flag_open {
             let mut body = div()
@@ -2226,7 +2145,7 @@ fn render_cache_section(
                             )
                             .child(icon(Icon::ChevronRight, 18.0, t.text_3)),
                     );
-                if !reduced {
+                if !is_reduced_motion() {
                     frow = frow.transitions(|tr| tr.bg(effects_fast()));
                 }
                 body = body.child(frow);

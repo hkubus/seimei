@@ -20,6 +20,7 @@ use crate::components::widgets::{
 use crate::motion::{effects_fast, is_reduced_motion, spatial_fast};
 use crate::shapes::{animated_chevron, shaped_badge, shaped_badge_arrive, wavy_progress};
 use crate::theme::{AlphaExt, M3Shape, M3Type, SeimeiTheme, state_layer_hover, state_layer_press, tabular_font};
+use crate::views::{page_scroll, section_heading_with_count};
 
 const STALE_SECS: f64 = 3.0 * 86_400.0;
 const SWIPE_LOCK_PX: f32 = 12.0;
@@ -593,22 +594,14 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
                     .flex()
                     .flex_col()
                     .child(switcher)
-                    .child(
-                        div()
-                            .w_full()
-                            .py(px(48.0))
-                            .px(px(24.0))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(12.0))
-                            .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child("Couldn't load tasks"))
-                            .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(err.clone()))
-                            .child(
-                                tonal_pill("tasks-retry", "Retry", t)
-                                    .on_click(cx.listener(|app, _, _, cx| app.refresh_tasks(cx))),
-                            ),
-                    )
+                    .child(load_error_card(
+                        "Couldn't load tasks",
+                        err,
+                        "tasks-retry",
+                        |app, cx| app.refresh_tasks(cx),
+                        t,
+                        cx,
+                    ))
                     .into_any_element()
             } else {
                 div()
@@ -624,13 +617,7 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
             let all_items = collect_tasks(data);
             let archived_count = data["archived"].as_u64().unwrap_or(0);
             if all_items.is_empty() && archived_count == 0 {
-                div()
-                    .w_full()
-                    .py(px(64.0))
-                    .flex()
-                    .justify_center()
-                    .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child("No tasks"))
-                    .into_any_element()
+                centered_status("No tasks", 64.0, t).into_any_element()
             } else {
                 let mut wrap = div().w_full().flex().flex_col().child(switcher);
                 if let Some(err) = &app.state.tasks_error
@@ -682,18 +669,12 @@ pub fn render_tasks(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl IntoEl
         }
     };
 
-    crate::smooth_scroll::bind(
-        div()
-            .id("tasks-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(16.0))
-            .pt(px(12.0))
-            .pb(px(bottom_pad))
-            .child(div().w_full().max_w(px(720.0)).mx_auto().flex().flex_col().child(content)),
-        crate::smooth_scroll::PAGE,
-        &app.page_scroll,
+    page_scroll(
+        "tasks-scroll",
+        div().w_full().max_w(px(720.0)).mx_auto().flex().flex_col().child(content),
+        12.0,
+        bottom_pad,
+        app,
     )
 }
 
@@ -1485,48 +1466,26 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
     let mut col = div().w_full().flex().flex_col().child(header).child(search_bar);
 
     if app.state.tasks_archive_loading && hits.is_empty() {
-        return col.child(
-            div()
-                .w_full()
-                .py(px(48.0))
-                .flex()
-                .justify_center()
-                .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child("Loading archive...")),
-        );
+        return col.child(centered_status("Loading archive...", 48.0, t));
     }
 
     if let Some(err) = &app.state.tasks_archive_error
         && hits.is_empty()
     {
-        return col.child(
-            div()
-                .w_full()
-                .py(px(48.0))
-                .px(px(24.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(12.0))
-                .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child("Couldn't load archive"))
-                .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(err.clone()))
-                .child(
-                    tonal_pill("tasks-archive-retry", "Retry", t)
-                        .on_click(cx.listener(|app, _, _, cx| app.refresh_tasks_archive(cx))),
-                ),
-        );
+        return col.child(load_error_card(
+            "Couldn't load archive",
+            err,
+            "tasks-archive-retry",
+            |app, cx| app.refresh_tasks_archive(cx),
+            t,
+            cx,
+        ));
     }
 
     if hits.is_empty() {
         let msg =
             if query_raw.is_empty() { "Nothing done yet. Done items move here a day after." } else { "No matches" };
-        return col.child(
-            div()
-                .w_full()
-                .py(px(48.0))
-                .flex()
-                .justify_center()
-                .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(msg)),
-        );
+        return col.child(centered_status(msg, 48.0, t));
     }
 
     let mut groups: Vec<(String, Vec<&Value>)> = Vec::new();
@@ -1569,20 +1528,57 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
     col
 }
 
-fn section_heading(title: &'static str, count: usize, color: Hsla) -> Div {
+fn centered_status(msg: &str, py: f32, t: &SeimeiTheme) -> Div {
     div()
-        .mt(px(20.0))
-        .mb(px(8.0))
-        .px(px(16.0))
+        .w_full()
+        .py(px(py))
         .flex()
-        .items_baseline()
-        .gap(px(8.0))
-        .child(M3Type::TITLE_SM.apply(div().font_weight(FontWeight::SEMIBOLD).text_color(color)).child(title))
-        .child(
-            M3Type::TITLE_SM
-                .apply(div().font(tabular_font()).text_color(color.with_alpha(0.75)))
-                .child(count.to_string()),
-        )
+        .justify_center()
+        .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(msg.to_string()))
+}
+
+fn load_error_card(
+    title: &'static str,
+    err: &str,
+    retry_id: &'static str,
+    on_retry: impl Fn(&mut SeimeiApp, &mut Context<SeimeiApp>) + 'static,
+    t: &SeimeiTheme,
+    cx: &mut Context<SeimeiApp>,
+) -> Div {
+    div()
+        .w_full()
+        .py(px(48.0))
+        .px(px(24.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(12.0))
+        .child(M3Type::TITLE_MD.apply(div().text_color(t.text)).child(title))
+        .child(M3Type::BODY_MD.apply(div().text_color(t.text_3)).child(err.to_string()))
+        .child(tonal_pill(retry_id, "Retry", t).on_click(cx.listener(move |app, _, _, cx| on_retry(app, cx))))
+}
+
+fn swipe_state(app: &SeimeiApp, eligible: bool, id: &str) -> (f32, bool, bool) {
+    let dx = if eligible && app.state.tasks_swipe_tid.as_deref() == Some(id) { app.state.tasks_swipe_dx } else { 0.0 };
+    (dx, dx > 0.0, dx >= SWIPE_ARM_PX)
+}
+
+fn swipe_overlay(armed: bool, t: &SeimeiTheme) -> Div {
+    div()
+        .absolute()
+        .left(px(20.0))
+        .top_0()
+        .bottom_0()
+        .flex()
+        .items_center()
+        .text_size(px(14.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(t.on_ok_container.with_alpha(if armed { 1.0 } else { 0.55 }))
+        .child("Done")
+}
+
+fn section_heading(title: &'static str, count: usize, color: Hsla) -> Div {
+    section_heading_with_count(title, count, color)
 }
 
 fn render_needs_row(
@@ -1618,14 +1614,7 @@ fn render_needs_row(
         .into_any_element()
     };
 
-    let swipe_dx =
-        if kind == TaskKind::You && state != "done" && app.state.tasks_swipe_tid.as_deref() == Some(id.as_str()) {
-            app.state.tasks_swipe_dx
-        } else {
-            0.0
-        };
-    let swiping_this = swipe_dx > 0.0;
-    let armed = swipe_dx >= SWIPE_ARM_PX;
+    let (swipe_dx, swiping_this, armed) = swipe_state(app, kind == TaskKind::You && state != "done", &id);
 
     let inner = apply_group_radii(
         div().w_full().min_h(px(64.0)).px(px(16.0)).py(px(12.0)).ml(px(swipe_dx)).bg(t.warn_container),
@@ -1666,21 +1655,7 @@ fn render_needs_row(
         M3Shape::SM,
     )
     .focus_visible(|s| focus_ring_style(s, t))
-    .when(swiping_this, |el| {
-        el.child(
-            div()
-                .absolute()
-                .left(px(20.0))
-                .top_0()
-                .bottom_0()
-                .flex()
-                .items_center()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(t.on_ok_container.with_alpha(if armed { 1.0 } else { 0.55 }))
-                .child("Done"),
-        )
-    })
+    .when(swiping_this, |el| el.child(swipe_overlay(armed, t)))
     .child(inner);
 
     if kind == TaskKind::You && state != "done" && !id.is_empty() {
@@ -1827,13 +1802,7 @@ fn render_task_row(
         None
     };
 
-    let swipe_dx = if owner == "you" && !done && app.state.tasks_swipe_tid.as_deref() == Some(id.as_str()) {
-        app.state.tasks_swipe_dx
-    } else {
-        0.0
-    };
-    let swiping_this = swipe_dx > 0.0;
-    let armed = swipe_dx >= SWIPE_ARM_PX;
+    let (swipe_dx, swiping_this, armed) = swipe_state(app, owner == "you" && !done, &id);
 
     let mut tx_col =
         div().flex_1().min_w_0().flex().flex_col().justify_center().gap(px(2.0)).child(
@@ -1891,21 +1860,7 @@ fn render_task_row(
         M3Shape::XS,
     )
     .focus_visible(|s| focus_ring_style(s, t))
-    .when(swiping_this, |el| {
-        el.child(
-            div()
-                .absolute()
-                .left(px(20.0))
-                .top_0()
-                .bottom_0()
-                .flex()
-                .items_center()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(t.on_ok_container.with_alpha(if armed { 1.0 } else { 0.55 }))
-                .child("Done"),
-        )
-    })
+    .when(swiping_this, |el| el.child(swipe_overlay(armed, t)))
     .child(inner);
 
     if owner == "you" && !done && !id.is_empty() {
