@@ -102,17 +102,22 @@ pub async fn run_thread(app: &Arc<App>, t: &Arc<ProjectThread>, name: &'static s
     }
 }
 
-async fn cmd_thread_model(app: &Arc<App>, t: &Arc<ProjectThread>, arg: &str) -> String {
-    let (current_model, current_effort) = t.dispatcher.current_model();
-    let models = t.dispatcher.available_models();
-    let efforts = t.dispatcher.available_efforts();
-    let harness = t.dispatcher.config().harness;
+enum ModelArg {
+    Reply(String),
+    Switch(Option<String>, Option<String>),
+}
+
+fn parse_model_arg(disp: &seimei_core::dispatcher::Dispatcher, label: &str, arg: &str) -> ModelArg {
+    let (current_model, current_effort) = disp.current_model();
+    let models = disp.available_models();
+    let efforts = disp.available_efforts();
+    let harness = disp.config().harness;
 
     let arg = arg.trim();
     if arg.is_empty() {
         let effort_shown = current_effort.as_deref().unwrap_or("default");
         let mut lines =
-            vec![format!("Thread model: `{current_model}` | effort: `{effort_shown}` (harness: `{harness}`)")];
+            vec![format!("{label} model: `{current_model}` | effort: `{effort_shown}` (harness: `{harness}`)")];
         if !models.is_empty() {
             let list: Vec<String> = models.iter().map(|m| format!("`{m}`")).collect();
             lines.push(format!("Models: {}", list.join(", ")));
@@ -124,11 +129,11 @@ async fn cmd_thread_model(app: &Arc<App>, t: &Arc<ProjectThread>, arg: &str) -> 
         } else if !models.is_empty() {
             lines.push("Switch with `/model <name>`.".into());
         }
-        return lines.join("\n");
+        return ModelArg::Reply(lines.join("\n"));
     }
     let tokens: Vec<&str> = arg.split_whitespace().collect();
     if tokens.len() > 2 {
-        return model_usage(&models, efforts);
+        return ModelArg::Reply(model_usage(&models, efforts));
     }
     let mut chosen_model: Option<String> = None;
     let mut chosen_effort: Option<String> = None;
@@ -136,34 +141,38 @@ async fn cmd_thread_model(app: &Arc<App>, t: &Arc<ProjectThread>, arg: &str) -> 
         if let Some(e) = raw.strip_prefix("effort=") {
             if let Some(matched) = efforts.iter().find(|x| x.eq_ignore_ascii_case(e)) {
                 if chosen_effort.is_some() {
-                    return model_usage(&models, efforts);
+                    return ModelArg::Reply(model_usage(&models, efforts));
                 }
                 chosen_effort = Some((*matched).to_string());
                 continue;
             }
-            return format!("Unknown effort `{e}`.\n{}", model_usage(&models, efforts));
+            return ModelArg::Reply(format!("Unknown effort `{e}`.\n{}", model_usage(&models, efforts)));
         }
         if let Some(m) = models.iter().find(|x| x.eq_ignore_ascii_case(raw)) {
             if chosen_model.is_some() {
-                return model_usage(&models, efforts);
+                return ModelArg::Reply(model_usage(&models, efforts));
             }
             chosen_model = Some(m.clone());
             continue;
         }
         if let Some(e) = efforts.iter().find(|x| x.eq_ignore_ascii_case(raw)) {
             if chosen_effort.is_some() {
-                return model_usage(&models, efforts);
+                return ModelArg::Reply(model_usage(&models, efforts));
             }
             chosen_effort = Some((*e).to_string());
             continue;
         }
-        return format!("Unknown model or effort `{raw}`.\n{}", model_usage(&models, efforts));
+        return ModelArg::Reply(format!("Unknown model or effort `{raw}`.\n{}", model_usage(&models, efforts)));
     }
-    let patch = UpdateThread {
-        model: chosen_model.clone(),
-        effort: chosen_effort.clone().map(Some),
-        ..UpdateThread::default()
+    ModelArg::Switch(chosen_model, chosen_effort)
+}
+
+async fn cmd_thread_model(app: &Arc<App>, t: &Arc<ProjectThread>, arg: &str) -> String {
+    let (model, effort) = match parse_model_arg(&t.dispatcher, "Thread", arg) {
+        ModelArg::Reply(s) => return s,
+        ModelArg::Switch(m, e) => (m, e),
     };
+    let patch = UpdateThread { model, effort: effort.map(Some), ..UpdateThread::default() };
     match app.threads.update(&t.id, patch).await {
         Ok(updated) => {
             let (m, e) = updated.dispatcher.current_model();
@@ -215,66 +224,11 @@ async fn cmd_stop(app: &Arc<App>, arg: &str) -> String {
 }
 
 async fn cmd_model(app: &Arc<App>, arg: &str) -> String {
-    let (current_model, current_effort) = app.dispatcher.current_model();
-    let models = app.dispatcher.available_models();
-    let efforts = app.dispatcher.available_efforts();
-    let harness = &app.dispatcher.config().harness;
-
-    let arg = arg.trim();
-    if arg.is_empty() {
-        let effort_shown = current_effort.as_deref().unwrap_or("default");
-        let mut lines =
-            vec![format!("Dispatcher model: `{current_model}` | effort: `{effort_shown}` (harness: `{harness}`)")];
-        if !models.is_empty() {
-            let list: Vec<String> = models.iter().map(|m| format!("`{m}`")).collect();
-            lines.push(format!("Models: {}", list.join(", ")));
-        }
-        if !efforts.is_empty() {
-            let list: Vec<String> = efforts.iter().map(|e| format!("`{e}`")).collect();
-            lines.push(format!("Efforts: {}", list.join(", ")));
-            lines.push("Switch with `/model <name>`, `/model <effort>`, or `/model <name> <effort>`.".into());
-        } else if !models.is_empty() {
-            lines.push("Switch with `/model <name>`.".into());
-        }
-        return lines.join("\n");
-    }
-
-    let tokens: Vec<&str> = arg.split_whitespace().collect();
-    if tokens.len() > 2 {
-        return model_usage(&models, efforts);
-    }
-
-    let mut chosen_model: Option<String> = None;
-    let mut chosen_effort: Option<String> = None;
-    for raw in tokens {
-        if let Some(e) = raw.strip_prefix("effort=") {
-            if let Some(matched) = efforts.iter().find(|x| x.eq_ignore_ascii_case(e)) {
-                if chosen_effort.is_some() {
-                    return model_usage(&models, efforts);
-                }
-                chosen_effort = Some((*matched).to_string());
-                continue;
-            }
-            return format!("Unknown effort `{e}`.\n{}", model_usage(&models, efforts));
-        }
-        if let Some(m) = models.iter().find(|x| x.eq_ignore_ascii_case(raw)) {
-            if chosen_model.is_some() {
-                return model_usage(&models, efforts);
-            }
-            chosen_model = Some(m.clone());
-            continue;
-        }
-        if let Some(e) = efforts.iter().find(|x| x.eq_ignore_ascii_case(raw)) {
-            if chosen_effort.is_some() {
-                return model_usage(&models, efforts);
-            }
-            chosen_effort = Some((*e).to_string());
-            continue;
-        }
-        return format!("Unknown model or effort `{raw}`.\n{}", model_usage(&models, efforts));
-    }
-
-    match app.dispatcher.tune(chosen_model, chosen_effort).await {
+    let (model, effort) = match parse_model_arg(&app.dispatcher, "Dispatcher", arg) {
+        ModelArg::Reply(s) => return s,
+        ModelArg::Switch(m, e) => (m, e),
+    };
+    match app.dispatcher.tune(model, effort).await {
         Ok(msg) => msg,
         Err(why) => format!("Could not switch model: {why}."),
     }

@@ -7,16 +7,11 @@ use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use seimei_core::dispatcher;
-use seimei_core::quick::QuickRequest;
 use seimei_core::threads::{CreateThread, ProjectThread, UpdateThread};
 use seimei_core::util::{as_text, chars, flag};
 use serde_json::{Value, json};
 
-use crate::{
-    ApiResult, App, MAX_FILES, MAX_IMAGES, blocking_json, body, commands, conflict, decode_images, event_log_page, ok,
-    text,
-};
+use crate::{ApiResult, App, blocking_json, body, conflict, event_log_page, ok, send_message, text};
 
 type Shared = State<Arc<App>>;
 
@@ -196,7 +191,7 @@ pub async fn create(State(app): Shared, bytes: Bytes) -> ApiResult {
     let has_images = b["images"].as_array().is_some_and(|a| !a.is_empty());
     let has_files = b["files"].as_array().is_some_and(|a| !a.is_empty());
     if has_text || has_images || has_files {
-        let _ = send_to_thread(&app, &t, &mut b).await?;
+        let _ = send_message(&app, Some(&t), &mut b).await?;
     }
     Ok(ok(json!({"thread": app.threads.row(&t)})))
 }
@@ -284,131 +279,7 @@ pub async fn send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes
     let t = thread_of(&app, &id)?;
     let mut b = body(&bytes)?;
     drop(bytes);
-    let resp = send_to_thread(&app, &t, &mut b).await?;
-    Ok(ok(resp))
-}
-
-async fn send_to_thread(app: &Arc<App>, t: &Arc<ProjectThread>, b: &mut Value) -> Result<Value, Response> {
-    let said = as_text(&b["text"]).trim().to_string();
-    let take_list = |b: &mut Value, k: &str| match b[k].take() {
-        Value::Null => Some(vec![]),
-        Value::Array(a) => Some(a),
-        _ => None,
-    };
-    let (Some(images), Some(attached)) = (take_list(b, "images"), take_list(b, "files")) else {
-        return Err(text(
-            StatusCode::BAD_REQUEST,
-            &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files"),
-        ));
-    };
-    if (said.is_empty() && images.is_empty() && attached.is_empty())
-        || images.len() > MAX_IMAGES
-        || attached.len() > MAX_FILES
-    {
-        return Err(text(
-            StatusCode::BAD_REQUEST,
-            &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files"),
-        ));
-    }
-    let id_of = |v: &Value| v.as_str().map_or_else(|| v.to_string(), String::from);
-    let ids: Vec<String> = attached.iter().map(id_of).collect();
-    let uploads = app.uploads.clone();
-    let infos: Option<Vec<Value>> =
-        tokio::task::spawn_blocking(move || ids.iter().map(|i| uploads.model_info(i)).collect()).await.ok().flatten();
-    let Some(mut infos) = infos else { return Err(text(StatusCode::BAD_REQUEST, "unknown file")) };
-    let (names, saved) = decode_images(app, images, &mut infos).await?;
-    let cid = Some(chars(&as_text(&b["cid"]), 40)).filter(|c| !c.is_empty());
-
-    // Unarchive automatically if the user writes to an archived thread.
-    if t.archived() {
-        let _ = app.threads.update(&t.id, UpdateThread { archived: Some(false), ..UpdateThread::default() }).await;
-    }
-
-    if names.is_empty()
-        && infos.is_empty()
-        && let Some((cmd_name, cmd_arg)) = commands::parse(&said)
-    {
-        let mut uev = json!({"type": "user", "text": said, "lane": "c"});
-        if let Some(c) = cid.as_deref() {
-            uev["cid"] = json!(c);
-        }
-        let user_ev = t.log.add(uev).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-        let user_id = user_ev["id"].as_i64().unwrap_or(0);
-        let reply_text = commands::run_thread(app, t, cmd_name, cmd_arg).await;
-        let reply_ev = t
-            .log
-            .add(json!({
-                "type": "assistant",
-                "text": reply_text,
-                "lane": "c",
-                "re": user_id,
-                "command": cmd_name,
-            }))
-            .map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-        app.threads.touch_activity(&t.id);
-        return Ok(json!({
-            "ok": true,
-            "mode": "command",
-            "command": cmd_name,
-            "id": user_id,
-            "event": app.sized(&user_ev),
-            "reply": app.sized(&reply_ev),
-        }));
-    }
-
-    let reply_id = match &b["reply"] {
-        Value::Number(n) => n.as_i64(),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    };
-    let reply = match reply_id {
-        Some(n) => {
-            let log = t.log.clone();
-            tokio::task::spawn_blocking(move || log.get(n))
-                .await
-                .ok()
-                .flatten()
-                .filter(|ev| !dispatcher::quoted(ev).0.is_empty())
-        }
-        None => None,
-    };
-
-    let mode = b["mode"].as_str().unwrap_or("");
-    if t.dispatcher.busy() && !app.approvals.open_for(Some(&t.id)) {
-        if mode.is_empty() || mode == "parallel" {
-            let quick = app.quick.for_dispatcher(t.dispatcher.clone(), t.log.clone());
-            let ev = quick.send(QuickRequest {
-                text: said,
-                names,
-                images: saved,
-                files: infos,
-                cid,
-                reply: reply.map(|e| (*e).clone()),
-            });
-            let id = ev["id"].as_i64().unwrap_or(0);
-            let mode = if ev["parallel"].as_bool().unwrap_or(false) {
-                "parallel"
-            } else if ev["queued"].as_bool().unwrap_or(false) {
-                "queue"
-            } else {
-                "dispatcher"
-            };
-            app.threads.touch_activity(&t.id);
-            return Ok(json!({"ok": true, "mode": mode, "id": id, "event": app.sized(&ev)}));
-        }
-        if mode == "queue" {
-            let ev = t.dispatcher.queue(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
-            let id = ev["id"].as_i64().unwrap_or(0);
-            app.threads.touch_activity(&t.id);
-            return Ok(json!({"ok": true, "mode": "queue", "id": id, "event": app.sized(&ev)}));
-        }
-    }
-
-    app.approvals.chat_for(Some(&t.id));
-    let ev = t.dispatcher.send(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
-    let id = ev["id"].as_i64().unwrap_or(0);
-    app.threads.touch_activity(&t.id);
-    Ok(json!({"ok": true, "mode": "dispatcher", "id": id, "event": app.sized(&ev)}))
+    Ok(ok(send_message(&app, Some(&t), &mut b).await?))
 }
 
 pub async fn stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {

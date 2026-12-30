@@ -990,13 +990,13 @@ impl Board {
         changed
     }
 
-    /// Where the board and the shikigami disagree, as one line for seimei; None when they agree.
-    /// An item marked as worked on that nobody works on goes back to the queue (one whose shikigami is gone loses it too).
-    /// `workers`:
-    /// id, name and state of each.
-    pub fn drift(&mut self, workers: &[(String, String, String)], at: f64) -> Option<String> {
-        let worker_map: std::collections::HashMap<&str, (&str, &str)> =
-            workers.iter().map(|(id, name, st)| (id.as_str(), (name.as_str(), st.as_str()))).collect();
+    fn check_worker_drift(
+        &mut self,
+        workers: &[(String, String, String)],
+        at: f64,
+        retain_stale: bool,
+        out: &mut Vec<String>,
+    ) {
         let active_workers: std::collections::HashSet<&str> = self
             .data
             .tasks
@@ -1004,7 +1004,6 @@ impl Board {
             .filter(|t| matches!(t.state.as_str(), "running" | "asks" | "open"))
             .filter_map(|t| t.worker.as_deref())
             .collect();
-        let mut out = vec![];
         let mut live_drifting: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (wid, name, state) in workers {
             // One open on the server is the user's to drive: it needs no task.
@@ -1021,7 +1020,43 @@ impl Board {
                 }
             }
         }
-        self.worker_drift.retain(|wid, _| live_drifting.contains(wid));
+        if retain_stale {
+            self.worker_drift.retain(|wid, _| live_drifting.contains(wid));
+        }
+    }
+
+    fn check_review_stale(t: &mut Task, at: f64, out: &mut Vec<String>) -> bool {
+        let since = t.since.unwrap_or(t.updated);
+        if t.source.is_none()
+            && t.state == "review"
+            && at - since > REVIEW_STALE
+            && t.drift_reminded.is_none_or(|r| at - r >= DRIFT_REMIND)
+        {
+            let note = t.note.as_deref().map(|n| format!(" [{n}]")).unwrap_or_default();
+            out.push(format!("{} has waited for review {:.0} h{note}", t.id, (at - since) / 3600.0));
+            t.drift_reminded = Some(at);
+            return true;
+        }
+        false
+    }
+
+    fn format_drift(out: &[String]) -> Option<String> {
+        if out.is_empty() {
+            return None;
+        }
+        let more = if out.len() > 6 { format!(" (+{} more)", out.len() - 6) } else { String::new() };
+        Some(format!("[seimei] Board drift: {}{more}.", out[..out.len().min(6)].join("; ")))
+    }
+
+    /// Where the board and the shikigami disagree, as one line for seimei; None when they agree.
+    /// An item marked as worked on that nobody works on goes back to the queue (one whose shikigami is gone loses it too).
+    /// `workers`:
+    /// id, name and state of each.
+    pub fn drift(&mut self, workers: &[(String, String, String)], at: f64) -> Option<String> {
+        let worker_map: std::collections::HashMap<&str, (&str, &str)> =
+            workers.iter().map(|(id, name, st)| (id.as_str(), (name.as_str(), st.as_str()))).collect();
+        let mut out = vec![];
+        self.check_worker_drift(workers, at, true, &mut out);
         let mut moved = false;
         let mut reminded = false;
         for t in &mut self.data.tasks {
@@ -1041,15 +1076,8 @@ impl Board {
                     moved = true;
                 }
             }
-            let since = t.since.unwrap_or(t.updated);
-            if t.source.is_none() && t.state == "review" && at - since > REVIEW_STALE {
-                let due = t.drift_reminded.is_none_or(|r| at - r >= DRIFT_REMIND);
-                if due {
-                    let note = t.note.as_deref().map(|n| format!(" [{n}]")).unwrap_or_default();
-                    out.push(format!("{} has waited for review {:.0} h{note}", t.id, (at - since) / 3600.0));
-                    t.drift_reminded = Some(at);
-                    reminded = true;
-                }
+            if Self::check_review_stale(t, at, &mut out) {
+                reminded = true;
             }
         }
         if moved {
@@ -1057,11 +1085,7 @@ impl Board {
         } else if reminded {
             self.save();
         }
-        if out.is_empty() {
-            return None;
-        }
-        let more = if out.len() > 6 { format!(" (+{} more)", out.len() - 6) } else { String::new() };
-        Some(format!("[seimei] Board drift: {}{more}.", out[..out.len().min(6)].join("; ")))
+        Self::format_drift(&out)
     }
 
     /// Scoped recall block of open board items for one project (or all projects when `project` is None).
@@ -1106,27 +1130,8 @@ impl Board {
             .collect();
         let worker_map: std::collections::HashMap<&str, (&str, &str)> =
             workers.iter().map(|(id, name, st)| (id.as_str(), (name.as_str(), st.as_str()))).collect();
-        let active_workers: std::collections::HashSet<&str> = self
-            .data
-            .tasks
-            .iter()
-            .filter(|t| matches!(t.state.as_str(), "running" | "asks" | "open"))
-            .filter_map(|t| t.worker.as_deref())
-            .collect();
         let mut out = vec![];
-        for (wid, name, state) in &workers {
-            if LIVE.contains(&state.as_str()) && state != "laptop" && !active_workers.contains(wid.as_str()) {
-                let due = match self.worker_drift.get(wid) {
-                    Some((prev, last)) => prev != state || at - *last >= DRIFT_REMIND,
-                    None => true,
-                };
-                if due {
-                    let does = if state == "asking" { "asks" } else { "works" };
-                    out.push(format!("shikigami {name} ({wid}) {does} with no open task"));
-                    self.worker_drift.insert(wid.clone(), (state.clone(), at));
-                }
-            }
-        }
+        self.check_worker_drift(&workers, at, false, &mut out);
         let mut reminded = false;
         for t in &mut self.data.tasks {
             if let Some(p) = project
@@ -1140,25 +1145,14 @@ impl Board {
             {
                 out.push(format!("{} linked to {name} ({state})", t.id));
             }
-            let since = t.since.unwrap_or(t.updated);
-            if t.source.is_none() && t.state == "review" && at - since > REVIEW_STALE {
-                let due = t.drift_reminded.is_none_or(|r| at - r >= DRIFT_REMIND);
-                if due {
-                    let note = t.note.as_deref().map(|n| format!(" [{n}]")).unwrap_or_default();
-                    out.push(format!("{} has waited for review {:.0} h{note}", t.id, (at - since) / 3600.0));
-                    t.drift_reminded = Some(at);
-                    reminded = true;
-                }
+            if Self::check_review_stale(t, at, &mut out) {
+                reminded = true;
             }
         }
         if reminded {
             self.save();
         }
-        if out.is_empty() {
-            return None;
-        }
-        let more = if out.len() > 6 { format!(" (+{} more)", out.len() - 6) } else { String::new() };
-        Some(format!("[seimei] Board drift: {}{more}.", out[..out.len().min(6)].join("; ")))
+        Self::format_drift(&out)
     }
 
     /// Paused items nobody touched for PAUSED_STALE (paused ones, and the live ones of a paused project), as one line for seimei to ask the user whether they are dead; each once, and not after the user kept it (both mark it asked).

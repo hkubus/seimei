@@ -1712,105 +1712,75 @@ pub fn patch_toml(existing: &str, old_table: &toml::Table, new_table: &toml::Tab
     result
 }
 
+/// Finds the byte index of `target` outside double/single quotes, optionally aborting on an unquoted `#` comment.
+fn find_unquoted(s: &str, target: char, stop_on_comment: bool) -> Option<usize> {
+    let (mut in_dq, mut in_sq, mut esc) = (false, false, false);
+    for (idx, c) in s.char_indices() {
+        if in_dq {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_dq = false;
+            }
+        } else if in_sq {
+            if c == '\'' {
+                in_sq = false;
+            }
+        } else if c == '"' {
+            in_dq = true;
+        } else if c == '\'' {
+            in_sq = true;
+        } else if c == target {
+            return Some(idx);
+        } else if stop_on_comment && c == '#' {
+            return None;
+        }
+    }
+    None
+}
+
 fn parse_section_header(trimmed: &str) -> Option<Vec<String>> {
     if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
         return None;
     }
     let rest = &trimmed[1..];
-    let mut in_dq = false;
-    let mut in_sq = false;
-    let mut esc = false;
-    let mut close = None;
-    for (idx, c) in rest.char_indices() {
-        if in_dq {
-            if esc {
-                esc = false;
-            } else if c == '\\' {
-                esc = true;
-            } else if c == '"' {
-                in_dq = false;
-            }
-        } else if in_sq {
-            if c == '\'' {
-                in_sq = false;
-            }
-        } else {
-            match c {
-                '"' => in_dq = true,
-                '\'' => in_sq = true,
-                ']' => {
-                    close = Some(idx);
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-    let close = close?;
+    let close = find_unquoted(rest, ']', false)?;
     let after = rest[close + 1..].trim();
     if !after.is_empty() && !after.starts_with('#') {
         return None;
     }
-    let inner = &rest[..close];
-    parse_dotted_key(inner)
+    parse_dotted_key(&rest[..close])
 }
 
 fn parse_assignment_key(trimmed: &str) -> Option<String> {
-    let mut in_dq = false;
-    let mut in_sq = false;
-    let mut esc = false;
-    let mut eq = None;
-    for (idx, c) in trimmed.char_indices() {
-        if in_dq {
-            if esc {
-                esc = false;
-            } else if c == '\\' {
-                esc = true;
-            } else if c == '"' {
-                in_dq = false;
-            }
-        } else if in_sq {
-            if c == '\'' {
-                in_sq = false;
-            }
-        } else {
-            match c {
-                '"' => in_dq = true,
-                '\'' => in_sq = true,
-                '=' => {
-                    eq = Some(idx);
-                    break;
-                }
-                '#' => return None,
-                _ => {}
-            }
-        }
-    }
-    let eq = eq?;
+    let eq = find_unquoted(trimmed, '=', true)?;
     let parts = parse_dotted_key(trimmed[..eq].trim())?;
     (parts.len() == 1).then(|| parts.into_iter().next().unwrap())
 }
 
 fn parse_dotted_key(s: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
-    let mut cur = String::new();
     let mut chars = s.trim().chars().peekable();
     while let Some(&c) = chars.peek() {
         if c.is_whitespace() {
             chars.next();
             continue;
         }
-        if c == '"' {
+        let mut cur = String::new();
+        if c == '"' || c == '\'' {
+            let quote = c;
             chars.next();
             let mut esc = false;
             let mut closed = false;
             for ch in chars.by_ref() {
-                if esc {
+                if quote == '"' && esc {
                     cur.push(ch);
                     esc = false;
-                } else if ch == '\\' {
+                } else if quote == '"' && ch == '\\' {
                     esc = true;
-                } else if ch == '"' {
+                } else if ch == quote {
                     closed = true;
                     break;
                 } else {
@@ -1818,37 +1788,6 @@ fn parse_dotted_key(s: &str) -> Option<Vec<String>> {
                 }
             }
             if !closed {
-                return None;
-            }
-            parts.push(std::mem::take(&mut cur));
-            while chars.peek().is_some_and(|x| x.is_whitespace()) {
-                chars.next();
-            }
-            if chars.peek() == Some(&'.') {
-                chars.next();
-            } else if chars.peek().is_some() {
-                return None;
-            }
-        } else if c == '\'' {
-            chars.next();
-            let mut closed = false;
-            for ch in chars.by_ref() {
-                if ch == '\'' {
-                    closed = true;
-                    break;
-                }
-                cur.push(ch);
-            }
-            if !closed {
-                return None;
-            }
-            parts.push(std::mem::take(&mut cur));
-            while chars.peek().is_some_and(|x| x.is_whitespace()) {
-                chars.next();
-            }
-            if chars.peek() == Some(&'.') {
-                chars.next();
-            } else if chars.peek().is_some() {
                 return None;
             }
         } else {
@@ -1862,15 +1801,15 @@ fn parse_dotted_key(s: &str) -> Option<Vec<String>> {
             if cur.is_empty() {
                 return None;
             }
-            parts.push(std::mem::take(&mut cur));
-            while chars.peek().is_some_and(|x| x.is_whitespace()) {
-                chars.next();
-            }
-            if chars.peek() == Some(&'.') {
-                chars.next();
-            } else if chars.peek().is_some() {
-                return None;
-            }
+        }
+        parts.push(cur);
+        while chars.peek().is_some_and(|x| x.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek() == Some(&'.') {
+            chars.next();
+        } else if chars.peek().is_some() {
+            return None;
         }
     }
     (!parts.is_empty()).then_some(parts)

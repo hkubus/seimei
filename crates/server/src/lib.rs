@@ -2526,13 +2526,22 @@ pub(crate) async fn decode_images(
 async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
     let mut b = body(&bytes)?;
     drop(bytes);
+    Ok(ok(send_message(&app, None, &mut b).await?))
+}
+
+/// Shared send handler for Main (`thread = None`) and project threads (`thread = Some(t)`).
+pub(crate) async fn send_message(
+    app: &Arc<App>,
+    thread: Option<&Arc<seimei_core::threads::ProjectThread>>,
+    b: &mut Value,
+) -> Result<Value, Response> {
     let said = as_text(&b["text"]).trim().to_string();
     let take_list = |b: &mut Value, k: &str| match b[k].take() {
         Value::Null => Some(vec![]),
         Value::Array(a) => Some(a),
         _ => None,
     };
-    let (Some(images), Some(attached)) = (take_list(&mut b, "images"), take_list(&mut b, "files")) else {
+    let (Some(images), Some(attached)) = (take_list(b, "images"), take_list(b, "files")) else {
         return Err(text(
             StatusCode::BAD_REQUEST,
             &format!("text, up to {MAX_IMAGES} images or up to {MAX_FILES} files"),
@@ -2553,8 +2562,29 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
     let infos: Option<Vec<Value>> =
         tokio::task::spawn_blocking(move || ids.iter().map(|i| uploads.model_info(i)).collect()).await.ok().flatten();
     let Some(mut infos) = infos else { return Err(text(StatusCode::BAD_REQUEST, "unknown file")) };
-    let (names, saved) = decode_images(&app, images, &mut infos).await?;
+    let (names, saved) = decode_images(app, images, &mut infos).await?;
     let cid = Some(seimei_core::util::chars(&as_text(&b["cid"]), 40)).filter(|c| !c.is_empty());
+
+    // Unarchive automatically if the user writes to an archived thread.
+    if let Some(t) = thread
+        && t.archived()
+    {
+        let patch = seimei_core::threads::UpdateThread {
+            archived: Some(false),
+            ..seimei_core::threads::UpdateThread::default()
+        };
+        let _ = app.threads.update(&t.id, patch).await;
+    }
+
+    let log = thread.map_or_else(|| &app.events, |t| &t.log);
+    let disp = thread.map_or_else(|| &app.dispatcher, |t| &t.dispatcher);
+    let tid = thread.map(|t| t.id.as_str());
+    let touch = || {
+        if let Some(id) = tid {
+            app.threads.touch_activity(id);
+        }
+    };
+
     if names.is_empty()
         && infos.is_empty()
         && let Some((cmd_name, cmd_arg)) = commands::parse(&said)
@@ -2563,11 +2593,13 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
         if let Some(c) = cid.as_deref() {
             uev["cid"] = json!(c);
         }
-        let user_ev = app.events.add(uev).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        let user_ev = log.add(uev).map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
         let user_id = user_ev["id"].as_i64().unwrap_or(0);
-        let reply_text = commands::run(&app, cmd_name, cmd_arg).await;
-        let reply_ev = app
-            .events
+        let reply_text = match thread {
+            Some(t) => commands::run_thread(app, t, cmd_name, cmd_arg).await,
+            None => commands::run(app, cmd_name, cmd_arg).await,
+        };
+        let reply_ev = log
             .add(json!({
                 "type": "assistant",
                 "text": reply_text,
@@ -2576,14 +2608,15 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
                 "command": cmd_name,
             }))
             .map_err(|e| text(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-        return Ok(ok(json!({
+        touch();
+        return Ok(json!({
             "ok": true,
             "mode": "command",
             "command": cmd_name,
             "id": user_id,
             "event": app.sized(&user_ev),
             "reply": app.sized(&reply_ev),
-        })));
+        }));
     }
     // A reply: the message of seimei's or the card (a report, a question, an approval) this one answers.
     let reply_id = match &b["reply"] {
@@ -2593,7 +2626,7 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
     };
     let reply = match reply_id {
         Some(n) => {
-            let ev = app.events.clone();
+            let ev = log.clone();
             tokio::task::spawn_blocking(move || ev.get(n))
                 .await
                 .ok()
@@ -2603,9 +2636,13 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
         None => None,
     };
     let mode = b["mode"].as_str().unwrap_or("");
-    if app.dispatcher.busy() && !app.approvals.dispatcher_open() {
+    if disp.busy() && !app.approvals.open_for(tid) {
         if mode.is_empty() || mode == "parallel" {
-            let ev = app.quick.send(QuickRequest {
+            let quick = match thread {
+                Some(t) => app.quick.for_dispatcher(t.dispatcher.clone(), t.log.clone()),
+                None => app.quick.clone(),
+            };
+            let ev = quick.send(QuickRequest {
                 text: said,
                 names,
                 images: saved,
@@ -2621,18 +2658,21 @@ async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
             } else {
                 "dispatcher"
             };
-            return Ok(ok(json!({"ok": true, "mode": mode, "id": id, "event": app.sized(&ev)})));
+            touch();
+            return Ok(json!({"ok": true, "mode": mode, "id": id, "event": app.sized(&ev)}));
         }
         if mode == "queue" {
-            let ev = app.dispatcher.queue(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
+            let ev = disp.queue(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
             let id = ev["id"].as_i64().unwrap_or(0);
-            return Ok(ok(json!({"ok": true, "mode": "queue", "id": id, "event": app.sized(&ev)})));
+            touch();
+            return Ok(json!({"ok": true, "mode": "queue", "id": id, "event": app.sized(&ev)}));
         }
     }
-    app.approvals.chat();
-    let ev = app.dispatcher.send(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
+    app.approvals.chat_for(tid);
+    let ev = disp.send(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
     let id = ev["id"].as_i64().unwrap_or(0);
-    Ok(ok(json!({"ok": true, "mode": "dispatcher", "id": id, "event": app.sized(&ev)})))
+    touch();
+    Ok(json!({"ok": true, "mode": "dispatcher", "id": id, "event": app.sized(&ev)}))
 }
 
 async fn interrupt(State(app): Shared) -> Response {
