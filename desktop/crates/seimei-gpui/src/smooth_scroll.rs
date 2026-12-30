@@ -60,6 +60,49 @@ thread_local! {
     static PUMP_ENTITY: RefCell<Option<EntityId>> = const { RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CLOCK: RefCell<Option<Instant>> = const { RefCell::new(None) };
+}
+
+fn clock_now() -> Instant {
+    #[cfg(test)]
+    {
+        TEST_CLOCK.with(|c| c.borrow().unwrap_or_else(Instant::now))
+    }
+    #[cfg(not(test))]
+    {
+        Instant::now()
+    }
+}
+
+/// Scoped manual clock for deterministic smooth-scroll tests regardless of OS timer granularity.
+#[cfg(test)]
+pub(crate) struct TestClockGuard;
+
+#[cfg(test)]
+impl TestClockGuard {
+    pub(crate) fn new() -> Self {
+        TEST_CLOCK.with(|c| *c.borrow_mut() = Some(Instant::now()));
+        Self
+    }
+
+    pub(crate) fn advance(&self, delta: Duration) {
+        TEST_CLOCK.with(|c| {
+            if let Some(t) = c.borrow_mut().as_mut() {
+                *t += delta;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestClockGuard {
+    fn drop(&mut self) {
+        TEST_CLOCK.with(|c| *c.borrow_mut() = None);
+    }
+}
+
 /// Clears retained smooth-scroll animations and handles when closing the window.
 pub(crate) fn clear_caches() {
     SCROLL_ANIMS.with(|m| m.borrow_mut().clear());
@@ -157,7 +200,7 @@ pub fn on_wheel(key: &'static str, handle: &ScrollHandle, event: &ScrollWheelEve
     if delta_y.abs() < 0.01 {
         return;
     }
-    let now = Instant::now();
+    let now = clock_now();
     let step_y = delta_y * WHEEL_MULTIPLIER;
     let target_y = SCROLL_ANIMS.with(|m| {
         let map = m.borrow();
@@ -217,7 +260,7 @@ pub fn animate_to(key: &'static str, handle: &ScrollHandle, target_y: f32, cx: &
                 handle: handle.clone(),
                 start_y: cur_y,
                 target: ScrollTarget::Offset(clamped),
-                started_at: Instant::now(),
+                started_at: clock_now(),
                 duration_s,
             },
         );
@@ -248,7 +291,7 @@ pub fn animate_to_bottom(key: &'static str, handle: &ScrollHandle, cx: &mut App)
                 handle: handle.clone(),
                 start_y: cur_y,
                 target: ScrollTarget::Bottom,
-                started_at: Instant::now(),
+                started_at: clock_now(),
                 duration_s,
             },
         );
@@ -303,7 +346,7 @@ pub fn is_animating_to_bottom(key: &'static str) -> bool {
 /// Advances all active smooth scroll animations once per frame and schedules the next VSync frame if needed.
 /// Must only be called from within `render()` (where `current_view()` is valid), not from event handlers.
 pub fn pump(window: &mut Window) -> PumpResult {
-    let now = Instant::now();
+    let now = clock_now();
     let mut result = PumpResult::default();
     let still_active = SCROLL_ANIMS.with(|m| {
         let mut map = m.borrow_mut();

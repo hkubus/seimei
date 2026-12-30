@@ -2946,6 +2946,7 @@ mod tests {
     #[test]
     fn smooth_scroll_does_not_double_step_or_rubber_band_in_virtualized_chat() {
         let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let clock = crate::smooth_scroll::TestClockGuard::new();
         let mut cx = TestApp::new();
         let tmp = std::env::temp_dir().join(format!("seimei-gpui-scroll-reg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3026,14 +3027,15 @@ mod tests {
         });
 
         // Draw frames until the upward glide settles and verify distance from bottom increased cleanly.
-        for _ in 0..25 {
-            std::thread::sleep(Duration::from_millis(16));
+        for _ in 0..40 {
+            clock.advance(Duration::from_millis(16));
             cx.run_until_parked();
             win.draw();
             if !crate::smooth_scroll::has_active() {
                 break;
             }
         }
+        assert!(!crate::smooth_scroll::has_active(), "expected upward glide to settle within 40 frames");
         let (max_after, off_after) =
             win.update(|app, _, _| (f32::from(app.chat_scroll.max_offset().y), f32::from(app.chat_scroll.offset().y)));
         assert!(
@@ -3047,8 +3049,8 @@ mod tests {
             crate::smooth_scroll::animate_to_bottom(crate::smooth_scroll::CHAT, &app.chat_scroll, cx);
         });
         assert!(crate::smooth_scroll::has_active());
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(16));
+        for _ in 0..40 {
+            clock.advance(Duration::from_millis(16));
             cx.run_until_parked();
             win.draw();
             if !crate::smooth_scroll::has_active() {
