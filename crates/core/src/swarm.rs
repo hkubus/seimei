@@ -55,7 +55,6 @@ pub struct Swarm {
     pub board: Vec<SwarmPost>,
     pub hop_count: u32,
     pub max_hops: u32,
-    pub timeout_mins: Option<u32>,
     pub created_at: f64,
     pub updated_at: f64,
     /// Owning project thread id; None for swarms created from Main.
@@ -151,15 +150,8 @@ impl Swarms {
         let _ = log.add(ev);
     }
 
-    pub fn create(
-        &self,
-        title: &str,
-        goal: &str,
-        cwd: &str,
-        max_hops: Option<u32>,
-        timeout_mins: Option<u32>,
-    ) -> Result<Swarm, String> {
-        self.create_for(title, goal, cwd, max_hops, timeout_mins, None)
+    pub fn create(&self, title: &str, goal: &str, cwd: &str, max_hops: Option<u32>) -> Result<Swarm, String> {
+        self.create_for(title, goal, cwd, max_hops, None)
     }
 
     pub fn create_for(
@@ -168,7 +160,6 @@ impl Swarms {
         goal: &str,
         cwd: &str,
         max_hops: Option<u32>,
-        timeout_mins: Option<u32>,
         owner_thread: Option<String>,
     ) -> Result<Swarm, String> {
         let title = title.trim();
@@ -188,7 +179,6 @@ impl Swarms {
             cwd: cwd.trim().into(),
             status: "running".into(),
             max_hops,
-            timeout_mins: timeout_mins.filter(|&m| m >= 1),
             created_at: at,
             updated_at: at,
             owner_thread,
@@ -377,7 +367,7 @@ pub fn row(s: &Swarm, pool: &Pool) -> Value {
     let owner_thread_name = s.owner_thread.as_deref().and_then(|id| pool.thread_name(id));
     json!({"id": s.id, "title": s.title, "goal": s.goal, "cwd": s.cwd, "status": s.status,
         "members": members, "board": s.board, "hop_count": s.hop_count, "max_hops": s.max_hops,
-        "timeout_mins": s.timeout_mins, "created_at": s.created_at, "updated_at": s.updated_at,
+        "created_at": s.created_at, "updated_at": s.updated_at,
         "settled_at": s.settled_at, "capped_at": s.capped_at, "cost_usd": cost, "tokens": tokens,
         "owner_thread": s.owner_thread, "owner_thread_name": owner_thread_name})
 }
@@ -467,7 +457,7 @@ mod tests {
         let path = dir.join("swarms.json");
         let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
         let swarms = Swarms::open(&path, events.clone());
-        let s = swarms.create("demo", "goal here", "/tmp", None, Some(30)).unwrap();
+        let s = swarms.create("demo", "goal here", "/tmp", None).unwrap();
         assert_eq!(s.max_hops, DEFAULT_MAX_HOPS);
         swarms
             .add_member(
@@ -492,7 +482,24 @@ mod tests {
         assert_eq!(back.members.len(), 1);
         assert_eq!(back.board.len(), 1);
         assert_eq!(back.board[0].mentions, vec!["coordinator".to_string()]);
-        assert_eq!(back.timeout_mins, Some(30));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_timeout_mins_field_is_ignored() {
+        let dir = std::env::temp_dir().join(format!("seimei-swarm-legacy-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("swarms.json");
+        let legacy = json!([{
+            "id": "abc", "title": "demo", "goal": "g", "cwd": "/tmp", "status": "running",
+            "max_hops": 24, "timeout_mins": 30, "created_at": 1.0, "updated_at": 1.0
+        }]);
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let swarms = Swarms::open(&path, events);
+        let s = swarms.get("abc").expect("legacy swarm loads");
+        assert_eq!(s.title, "demo");
+        assert_eq!(s.max_hops, 24);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -503,8 +510,8 @@ mod tests {
         let path = dir.join("swarms.json");
         let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
         let swarms = Swarms::open(&path, events);
-        let s = swarms.create("demo", "g", "/tmp", Some(2), None).unwrap();
-        assert!(swarms.create("bad", "g", "/tmp", Some(HARD_MAX_HOPS + 1), None).is_err());
+        let s = swarms.create("demo", "g", "/tmp", Some(2)).unwrap();
+        assert!(swarms.create("bad", "g", "/tmp", Some(HARD_MAX_HOPS + 1)).is_err());
         let (_, capped) = swarms.post(&s.id, "coordinator", "one", vec![]).unwrap();
         assert!(!capped);
         let (_, capped) = swarms.post(&s.id, "coordinator", "two", vec![]).unwrap();
@@ -523,7 +530,7 @@ mod tests {
         let path = dir.join("swarms.json");
         let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
         let swarms = Swarms::open(&path, events);
-        let s = swarms.create("demo", "g", "/tmp", None, None).unwrap();
+        let s = swarms.create("demo", "g", "/tmp", None).unwrap();
         swarms.set_status(&s.id, "paused").unwrap();
         // A paused swarm takes no posts.
         assert!(swarms.post(&s.id, "coordinator", "hi", vec![]).is_err());
@@ -550,7 +557,7 @@ mod tests {
         let path = dir.join("swarms.json");
         let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
         let swarms = Swarms::open(&path, events);
-        let s = swarms.create("demo", "g", "/tmp", None, None).unwrap();
+        let s = swarms.create("demo", "g", "/tmp", None).unwrap();
         assert!(swarms.mark_settled(&s.id, Some(now())));
         assert!(!swarms.mark_settled(&s.id, Some(now())));
         assert_eq!(swarms.get(&s.id).unwrap().status, "done");

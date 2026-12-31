@@ -1055,21 +1055,7 @@ impl Tools {
                         None => return text("Could not create the swarm: max_hops must be an integer.", true),
                     },
                 };
-                let timeout_mins = match a.get("timeout_mins") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
-                        Some(n) => Some(n),
-                        None => return text("Could not create the swarm: timeout_mins must be an integer.", true),
-                    },
-                };
-                match swarms.create_for(
-                    &arg(a, "title"),
-                    &arg(a, "goal"),
-                    &arg(a, "cwd"),
-                    max_hops,
-                    timeout_mins,
-                    thread_id,
-                ) {
+                match swarms.create_for(&arg(a, "title"), &arg(a, "goal"), &arg(a, "cwd"), max_hops, thread_id) {
                     Ok(s) => text(
                         &format!(
                             "Swarm \"{}\" ({}) created. Add members with action=add; they see the goal and the board.",
@@ -1130,7 +1116,6 @@ impl Tools {
                         worktree: (workspace == "worktree").then_some(branch.clone()),
                         quiet,
                         ephemeral: false,
-                        timeout_mins: s.timeout_mins,
                         handoff_from: None,
                         role: Some(role.clone()).filter(|r| !r.is_empty()),
                         can_message: vec![],
@@ -1303,16 +1288,6 @@ impl Tools {
                 true,
             );
         }
-        let timeout_mins = match a.get("timeout_mins") {
-            None | Some(Value::Null) => None,
-            Some(v) => {
-                let parsed = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
-                match parsed.and_then(|n| u32::try_from(n).ok()).filter(|&n| n >= 1) {
-                    Some(n) => Some(n),
-                    None => return text("Could not summon: timeout_mins must be a positive integer (minutes).", true),
-                }
-            }
-        };
         let tools = (a["tools"].as_array().into_iter().flatten()).map(as_text).collect();
         let can_message: Vec<String> = match a.get("can_message") {
             None | Some(Value::Null) => vec![],
@@ -1365,7 +1340,6 @@ impl Tools {
             worktree: opt("worktree"),
             quiet: flag(&a["quiet"]),
             ephemeral: flag(&a["ephemeral"]),
-            timeout_mins,
             handoff_from: opt("handoff_from"),
             role: opt("role"),
             can_message,
@@ -1400,9 +1374,6 @@ impl Tools {
         }
         if r.ephemeral {
             said += " Ephemeral (not on the board).";
-        }
-        if let Some(mins) = r.timeout_mins {
-            said += &format!(" Timeout {mins} min.");
         }
         if !r.can_message.is_empty() {
             let peers: Vec<String> = r

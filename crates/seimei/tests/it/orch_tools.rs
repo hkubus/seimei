@@ -38,8 +38,6 @@ fn orchestration_tools_on_the_fake_cli() {
         ("GIT_AUTHOR_EMAIL", "test@example.invalid"),
         ("GIT_COMMITTER_NAME", "test"),
         ("GIT_COMMITTER_EMAIL", "test@example.invalid"),
-        ("SEIMEI_TIMEOUT_UNIT", "0.25"),
-        ("SEIMEI_TIMEOUT_GRACE", "0.25"),
     ];
     run_with_env("orch", &[], true, &git_env, |_, state, work| run(state, work));
 }
@@ -295,30 +293,6 @@ async fn run(state: PathBuf, work: PathBuf) {
     assert_eq!(app.pool.current(&fu.id).map(|(_, t)| t).as_deref(), Some("Finish integration checks"));
     let fu2 = fu.clone();
     assert!(until(20, || fu2.state() == "done").await, "{}", fu.state());
-
-    // timeout_mins validates >= 1, nudges on deadline, then stops after grace if still running.
-    let mut bad_to = summon("bad-to", "!run", &work);
-    bad_to["timeout_mins"] = json!(0);
-    let (said, error) = call(&app, "summon", bad_to).await;
-    assert!(error && said.contains("positive integer"), "{said}");
-
-    let mut timed = summon("timed", "!run", &work);
-    timed["timeout_mins"] = json!(1);
-    timed["ephemeral"] = json!(true);
-    let (said, error) = call(&app, "summon", timed).await;
-    assert!(!error && said.contains("Timeout 1 min."), "{said}");
-    let tw = app.pool.find("timed").unwrap();
-    let tw2 = tw.clone();
-    assert!(until(10, || tw2.state() == "stopped").await, "{}", tw.state());
-    assert_eq!(tw.rec().summary, "Stopped (time budget reached).");
-    assert!(
-        tw.log
-            .after(0)
-            .iter()
-            .any(|e| e["type"] == "system" && e["text"] == "Time budget reached; nudging to wrap up."),
-        "{:?}",
-        tw.log.after(0)
-    );
 
     // session_spawn / session_close validation stays hermetic (never spawns or kills real desktop sessions).
     let (said, error) = call(&app, "session_spawn", json!({})).await;

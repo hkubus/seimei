@@ -134,21 +134,6 @@ const TRIVIAL: [&str; 2] = ["", "No response requested."];
 const SHELL_GRACE: Duration = Duration::from_secs(20);
 const SHELLS_DONE: &str = "seimei: your background commands have finished. Check their output, then finish the task \
      with your report.";
-/// Polite wrap-up prompt sent when a worker's `timeout_mins` wall-clock budget elapses.
-const TIMEOUT_NUDGE: &str = "seimei: time budget reached: stop exploring and report your verified findings now.";
-/// Grace period after `TIMEOUT_NUDGE` before stopping a worker that is still running.
-fn timeout_grace() -> Duration {
-    let s = std::env::var("SEIMEI_TIMEOUT_GRACE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0);
-    Duration::from_secs_f64(s.max(0.05))
-}
-fn timeout_unit_secs() -> f64 {
-    std::env::var("SEIMEI_TIMEOUT_UNIT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0).max(0.05)
-}
-fn deadline_instant(timeout_at: Option<f64>) -> Option<Instant> {
-    let at = timeout_at?;
-    let left = (at - now()).max(0.0);
-    Some(Instant::now() + Duration::from_secs_f64(left))
-}
 /// An ACP agent's text chunks are one event; this long without another, what came so far is said.
 const CHUNK_PAUSE: Duration = Duration::from_millis(500);
 /// A worker cut off by a restart is resumed with this; one resumed this often within the window stays interrupted instead (a crash loop would otherwise keep poking it).
@@ -373,12 +358,6 @@ pub struct Record {
     /// When true, no board item is filed for it and it never triggers board drift.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ephemeral: bool,
-    /// Optional wall-clock budget in minutes; when reached while running, nudge then stop after grace.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_mins: Option<u32>,
-    /// Unix timestamp when the wall-clock timeout fires.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_at: Option<f64>,
     /// Optional worker role ("build" or "gate").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -1909,10 +1888,6 @@ struct Session {
     steps: HashMap<String, String>,
     grace: Option<Instant>,
     idle: Option<Instant>,
-    /// Wall-clock deadline for `timeout_mins`, and whether the wrap-up nudge already went out.
-    timeout_due: Option<Instant>,
-    timeout_nudged: bool,
-    timed_out: bool,
     /// Tracks consecutive `manage_task`/`schedule`-only tool rounds to steer reactive waiting once.
     polling: PollingDetector,
     /// True while a turn-boundary cap compaction `/compact` runs on an Antigravity worker.
@@ -2074,7 +2049,6 @@ async fn next<T>(recv: Option<impl Future<Output = Option<T>>>) -> Option<T> {
 
 impl Session {
     fn new(w: Arc<Worker>) -> Session {
-        let timeout_due = deadline_instant(w.rec().timeout_at);
         Session {
             pool: w.pool(),
             w,
@@ -2095,9 +2069,6 @@ impl Session {
             steps: HashMap::new(),
             grace: None,
             idle: None,
-            timeout_due,
-            timeout_nudged: false,
-            timed_out: false,
             polling: PollingDetector::default(),
             compacting_cap: false,
             just_compacted: false,
@@ -2109,8 +2080,7 @@ impl Session {
 
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
         loop {
-            let (grace, idle, chunk, stop_due, timeout_due) =
-                (self.grace, self.idle, self.chunk_until, self.stop_due, self.timeout_due);
+            let (grace, idle, chunk, stop_due) = (self.grace, self.idle, self.chunk_until, self.stop_due);
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(c) => self.command(c).await,
@@ -2123,7 +2093,6 @@ impl Session {
                 _ = sleep_until(grace.unwrap_or_else(far)), if grace.is_some() => self.settle(),
                 _ = sleep_until(chunk.unwrap_or_else(far)), if chunk.is_some() => self.flush_chunk(),
                 _ = sleep_until(stop_due.unwrap_or_else(far)), if stop_due.is_some() => self.stop_timed_out().await,
-                _ = sleep_until(timeout_due.unwrap_or_else(far)), if timeout_due.is_some() => self.on_timeout().await,
                 _ = sleep_until(idle.unwrap_or_else(far)), if idle.is_some() => {
                     // Close an idle session's process; the next message resumes it.
                     self.idle = None;
@@ -2133,27 +2102,6 @@ impl Session {
                 }
             }
         }
-    }
-
-    async fn on_timeout(&mut self) {
-        self.timeout_due = None;
-        if !stoppable(&self.w.state()) {
-            return;
-        }
-        if !self.timeout_nudged {
-            self.timeout_nudged = true;
-            self.timeout_due = Some(Instant::now() + timeout_grace());
-            self.w.add(json!({"type": "system", "text": "Time budget reached; nudging to wrap up."}));
-            if let Some(h) = self.session.as_mut()
-                && let Err(e) = h.send(TIMEOUT_NUDGE, &[])
-            {
-                eprintln!("seimei: timeout nudge for {}: {e}", self.w.name());
-            }
-            return;
-        }
-        self.timed_out = true;
-        self.w.add(json!({"type": "system", "text": "Time budget exceeded after wrap-up grace; stopping."}));
-        self.stop().await;
     }
 
     async fn close(&mut self) {
@@ -2172,9 +2120,6 @@ impl Session {
         self.streamed = false;
         self.shells.clear();
         self.shell_wait = false;
-        self.timeout_due = None;
-        self.timeout_nudged = false;
-        self.timed_out = false;
         self.compacting_cap = false;
         while let Some(d) = self.deferred_sends.pop_front() {
             let _ = d.done.send(Err("its session ended".into()));
@@ -2364,11 +2309,6 @@ impl Session {
         if !was_turn {
             self.last_text.clear();
             self.message.clear();
-            if self.timeout_due.is_none() {
-                self.timeout_due = deadline_instant(self.w.rec().timeout_at);
-                self.timeout_nudged = false;
-                self.timed_out = false;
-            }
         }
         self.w.add(ev);
         self.w.set("running", |r| r.question = None);
@@ -2943,9 +2883,8 @@ impl Session {
 
     /// Stopped: its record and its report.
     fn stopped(&self) {
-        let summary = if self.timed_out { "Stopped (time budget reached)." } else { "Stopped." };
         self.w.set("stopped", |r| {
-            r.summary = summary.into();
+            r.summary = "Stopped.".into();
             r.question = None;
         });
         self.pool.report(&self.w, "stopped", "");
@@ -2968,12 +2907,6 @@ impl Session {
         self.turn = false;
         self.stopping = false;
         self.stop_due = None;
-        if !ACTIVE.contains(&self.w.state().as_str()) {
-            self.timeout_due = None;
-            self.timeout_nudged = false;
-            self.timed_out = false;
-            self.w.edit(|r| r.timeout_at = None);
-        }
         self.schedule_idle();
     }
 
@@ -3134,8 +3067,6 @@ pub struct Summon {
     pub quiet: bool,
     /// When true, no board item is filed for it and it never triggers board drift.
     pub ephemeral: bool,
-    /// Optional wall-clock budget in minutes; when reached while running, nudge then stop after grace.
-    pub timeout_mins: Option<u32>,
     /// Optional worker id or name whose final summary and edited file list are prepended as a handoff section.
     pub handoff_from: Option<String>,
     /// Optional worker role ("build" or "gate").
@@ -3633,7 +3564,7 @@ impl Pool {
             "context_cap": r.context_cap, "subagents": r.subagents, "created": r.created,
             "updated": r.updated, "summary": r.summary, "question": r.question, "doing": r.doing, "card": r.card,
             "tunes": r.tunes, "effort_next": r.effort_next, "mode": mode, "quiet": r.quiet, "ephemeral": r.ephemeral,
-            "timeout_mins": r.timeout_mins, "started": r.started, "archived": self.archive.worker(r), "worktree": r.worktree});
+            "started": r.started, "archived": self.archive.worker(r), "worktree": r.worktree});
         if !r.can_message.is_empty() {
             out["can_message"] = json!(r.can_message);
             out["max_peer_turns"] = json!(r.max_peer_turns.unwrap_or(DEFAULT_MAX_PEER_TURNS));
@@ -4224,7 +4155,6 @@ impl Pool {
             worktree: None,
             quiet: rec.quiet,
             ephemeral: rec.ephemeral && link.is_none(),
-            timeout_mins: rec.timeout_mins,
             handoff_from: Some(prev.id.clone()),
             role: rec.role.clone(),
             can_message: vec![],
@@ -4376,9 +4306,7 @@ impl Pool {
                 format!("{block}\n\n---\n\n{}", s.task)
             }
         };
-        let timeout_mins = s.timeout_mins.filter(|&m| m >= 1);
         let at = now();
-        let timeout_at = timeout_mins.map(|m| at + f64::from(m) * timeout_unit_secs());
         let model = match (harness, agent) {
             (Some(h), Some(a)) if !a.models.is_empty() => {
                 if s.model.is_empty() {
@@ -4476,8 +4404,6 @@ impl Pool {
             mode: s.mode.clone(),
             quiet: s.quiet,
             ephemeral: s.ephemeral,
-            timeout_mins,
-            timeout_at,
             role,
             can_message: peer_ids.clone(),
             max_peer_turns,
@@ -5174,6 +5100,40 @@ mod tests {
         let pool = Pool::new(&dir, "default", "test", parts).unwrap();
         let resumed = pool.startup();
         assert_eq!(resumed, vec!["booter".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_timeout_fields_load_cleanly() {
+        let dir = std::env::temp_dir().join(format!("seimei-legacy-timeout-{}", crate::util::uuid4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let recs = json!([{
+            "id": "w1",
+            "name": "legacy",
+            "state": "done",
+            "task": "old timeout record",
+            "cwd": dir.display().to_string(),
+            "model": "sonnet",
+            "session_id": "s1",
+            "started": true,
+            "timeout_mins": 30,
+            "timeout_at": 1800001800.0,
+            "created": now(),
+            "updated": now()
+        }]);
+        std::fs::write(dir.join("workers.json"), recs.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events, board, usage, approvals, audit, terminal: "xterm".into(), plugins };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let w = pool.get("w1").expect("legacy worker loads");
+        assert_eq!(w.rec().name, "legacy");
+        assert!(pool.info(&w.rec()).get("timeout_mins").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5924,7 +5884,6 @@ mod tests {
                 worktree: None,
                 quiet: false,
                 ephemeral: true,
-                timeout_mins: None,
                 handoff_from: None,
                 role: None,
                 can_message: vec!["wb".into()],
@@ -6280,7 +6239,6 @@ mod tests {
                 worktree: None,
                 quiet: false,
                 ephemeral: false,
-                timeout_mins: None,
                 handoff_from: None,
                 role: None,
                 can_message: vec![],
@@ -6323,7 +6281,6 @@ mod tests {
                 worktree: None,
                 quiet: false,
                 ephemeral: true,
-                timeout_mins: None,
                 handoff_from: None,
                 role: None,
                 can_message: vec![],
@@ -6407,7 +6364,6 @@ mod tests {
             worktree: Some("feat-retry".into()),
             quiet: false,
             ephemeral: true,
-            timeout_mins: None,
             handoff_from: None,
             role: None,
             can_message: vec![],

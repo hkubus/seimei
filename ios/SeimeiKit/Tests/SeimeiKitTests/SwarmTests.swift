@@ -17,7 +17,7 @@ final class SwarmTests: XCTestCase {
             "board": [
                 ["id": 1, "from": "scout-1", "text": "hello @coordinator", "mentions": ["coordinator"], "ts": 1_700_000_000.0],
             ],
-            "hop_count": 3, "max_hops": 24, "timeout_mins": 30,
+            "hop_count": 3, "max_hops": 24,
             "created_at": 1_700_000_000.0, "updated_at": 1_700_000_100.0,
             "cost_usd": 0.42, "tokens": 12345,
         ]
