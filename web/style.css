@@ -203,9 +203,9 @@ body > .bottom { grid-row: 3; }
   transition: border-radius var(--spring-fast-ms) var(--spring-fast), scale var(--spring-fast-ms) var(--spring-fast), background-color var(--effects-fast-ms) var(--effects-fast), color var(--effects-fast-ms) var(--effects-fast);
 }
 .card-tool-btn::before { content: ""; position: absolute; inset: -7px -1px; }
-.card-tools .card-tool-btn:first-child { border-radius: var(--shape-full) var(--shape-xs) var(--shape-xs) var(--shape-full); }
-.card-tools .card-tool-btn:last-child { border-radius: var(--shape-xs) var(--shape-full) var(--shape-full) var(--shape-xs); }
-.card-tools .card-tool-btn:only-child { border-radius: var(--shape-full); }
+.card-tools .card-tool-btn:first-child:not(:active):not([data-state]) { border-radius: var(--shape-full) var(--shape-xs) var(--shape-xs) var(--shape-full); }
+.card-tools .card-tool-btn:last-child:not(:active):not([data-state]) { border-radius: var(--shape-xs) var(--shape-full) var(--shape-full) var(--shape-xs); }
+.card-tools .card-tool-btn:only-child:not(:active):not([data-state]) { border-radius: var(--shape-full); }
 .card-tool-btn:active { border-radius: var(--shape-sm); scale: .94; }
 .card-tool-btn[data-state="ok"] { padding: 0 12px; border-radius: var(--shape-full); background: var(--ok-container); color: var(--on-ok-container); font-weight: var(--w-emph); }
 .card-tool-btn[data-state="err"] { padding: 0 12px; border-radius: var(--shape-full); background: var(--error-container); color: var(--on-error-container); font-weight: var(--w-emph); }
@@ -241,8 +241,8 @@ body > .bottom { grid-row: 3; }
 }
 .tbl-zoom-btn::before, .tbl-zoom-lbl::before { content: ""; position: absolute; inset: -4px -1px; }
 .tbl-zoom-btn { min-width: 40px; padding: 0; }
-.tbl-zoom-grp .tbl-zoom-btn:first-child { border-radius: var(--shape-full) var(--shape-xs) var(--shape-xs) var(--shape-full); }
-.tbl-zoom-grp .tbl-zoom-btn:last-child { border-radius: var(--shape-xs) var(--shape-full) var(--shape-full) var(--shape-xs); }
+.tbl-zoom-grp .tbl-zoom-btn:first-child:not(:active) { border-radius: var(--shape-full) var(--shape-xs) var(--shape-xs) var(--shape-full); }
+.tbl-zoom-grp .tbl-zoom-btn:last-child:not(:active) { border-radius: var(--shape-xs) var(--shape-full) var(--shape-full) var(--shape-xs); }
 .tbl-zoom-lbl { min-width: 52px; padding: 0 10px; color: var(--text-2); font: var(--type-label-m); font-variant-numeric: tabular-nums; }
 .tbl-zoom-lbl.zoomed { background: var(--primary-container); color: var(--on-primary-container); font-weight: var(--w-emph); }
 .tbl-zoom-btn:active, .tbl-zoom-lbl:active { border-radius: var(--shape-md); scale: .94; }
