@@ -582,6 +582,7 @@ fn render_code_block(lang: &str, code: &str, key: &str, t: &SeimeiTheme, cx: &mu
         Icon::Copy,
         "Copy code",
         Some(&flash_key),
+        charts::ToolBtnSlot::Solo,
         t,
     )
     .on_click(cx.listener(move |_app, _, _, cx| {
@@ -689,17 +690,18 @@ fn render_table(
     // `.table-head` sits outside and above `.table`, ordered `[Copy, Expand]` (P2-D02).
     let table_head = div()
         .w_full()
-        .min_h(px(28.0))
+        .min_h(px(34.0))
         .flex()
         .items_center()
         .justify_end()
-        .gap(px(4.0))
+        .gap(px(2.0))
         .child(
             charts::card_tool_btn(
                 ElementId::Name(SharedString::from(format!("tbl-cp-{key}"))),
                 Icon::Copy,
                 "Copy table",
                 Some(&flash_key),
+                charts::ToolBtnSlot::First,
                 t,
             )
             .on_click(cx.listener(move |_app, _, _, cx| {
@@ -716,6 +718,7 @@ fn render_table(
                 Icon::Expand,
                 "Expand table",
                 None,
+                charts::ToolBtnSlot::Last,
                 t,
             )
             .on_click(cx.listener(move |app, _, _, cx| {

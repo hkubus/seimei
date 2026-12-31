@@ -3489,6 +3489,59 @@ mod tests {
     }
 
     #[test]
+    fn table_and_chart_tool_buttons_use_m3e_connected_group_layout() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cx = TestApp::new();
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-toolsize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let data_dir = tmp.clone();
+
+        let mut win = cx.open_window(move |window, cx| {
+            let mut app = SeimeiApp::new(
+                LaunchConfig { data_dir: Some(data_dir), freeze_motion: true, ..Default::default() },
+                window,
+                cx,
+            );
+            app.state.authenticated = true;
+            app.state.online = true;
+            app.state.connecting = false;
+            app.state.tab = Tab::Chat;
+            app.state.lane = ChatLane::Chat;
+            app.state.events.push(
+                EventRecord::from_value(serde_json::json!({
+                    "id": 203,
+                    "t": 1700000002.0,
+                    "type": "assistant",
+                    "text": "| Col | Val |\n|---|---|\n| a | 1 |\n\n```chart\n{\"type\":\"bar\",\"x\":[\"A\"],\"series\":[{\"name\":\"S\",\"data\":[1]}]}\n```"
+                }))
+                .unwrap(),
+            );
+            app.state.events_rev = 9003;
+            app
+        });
+        win.draw();
+
+        let check_group = |copy_id: &str, expand_id: &str| {
+            let copy = crate::components::charts::test_tool_btn_bounds(copy_id)
+                .unwrap_or_else(|| panic!("expected tool button bounds for '{copy_id}'"));
+            let expand = crate::components::charts::test_tool_btn_bounds(expand_id)
+                .unwrap_or_else(|| panic!("expected tool button bounds for '{expand_id}'"));
+            assert_eq!(f32::from(copy.size.height), 34.0, "height for {copy_id}");
+            assert_eq!(f32::from(expand.size.height), 34.0, "height for {expand_id}");
+            assert!(f32::from(copy.size.width) >= 36.0, "min width for {copy_id}");
+            assert!(f32::from(expand.size.width) >= 36.0, "min width for {expand_id}");
+            assert_eq!(f32::from(copy.origin.y), f32::from(expand.origin.y));
+            let gap = f32::from(expand.origin.x) - f32::from(copy.origin.x + copy.size.width);
+            assert!((gap - 2.0).abs() < 0.01, "expected 2px connected gap, got {gap}");
+        };
+        check_group("tbl-cp-ev-203-b0", "tbl-exp-ev-203-b0");
+        check_group("chart-cp-ev-203-b1", "chart-exp-ev-203-b1");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn cross_block_markdown_drag_selects_and_copies_joined_text() {
         let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cx = TestApp::new();

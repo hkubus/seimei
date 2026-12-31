@@ -12,7 +12,7 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Div, Element, ElementId, FocusHandle, FontWeight,
     GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, RenderImage, SharedString, Stateful, Styled, Window, div,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, RenderImage, SharedString, Stateful, Styled, Svg, Window, div,
     hsla_to_rgba, img, px, swap_rgba_pa_to_bgra,
 };
 use image::{Frame, RgbaImage};
@@ -25,13 +25,15 @@ use seimei_client::markdown::Inline;
 use seimei_client::tex::esc_xml;
 
 use crate::app::SeimeiApp;
-use crate::assets::{Icon, icon, icon_inherited};
+use crate::assets::{Icon, icon};
 use crate::components::markdown::render_styled_segment;
 use crate::components::plain_inlines;
 use crate::components::widgets::{focus_ring_style, modal_sheet, tooltip_view};
-use crate::motion::{effects_fast, is_reduced_motion};
+use crate::motion::{effects_fast, is_reduced_motion, spatial_fast};
 use crate::state::ActiveSheet;
-use crate::theme::{AlphaExt, M3Shape, SeimeiTheme, mono_font, state_layer_press};
+use crate::theme::{
+    AlphaExt, M3Shape, M3Type, SeimeiTheme, mono_font, state_layer_hover, state_layer_press, tabular_font,
+};
 
 const CHAR_W: f64 = 6.6;
 const PLOT_H: f64 = 150.0;
@@ -271,12 +273,153 @@ pub(crate) fn test_tool_btn_bounds(id: &str) -> Option<Bounds<Pixels>> {
     TEST_TOOL_BTN_BOUNDS.get()?.lock().ok()?.get(id).copied()
 }
 
-/// Renders a 28px rounded-8px `container_high` toolbar pill button matching `.card-tool-btn` in web/style.css.
-pub fn card_tool_btn(
+/// Position of a tool button within a connected 2px-gap group (`.card-tools` / `.tbl-zoom-grp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolBtnSlot {
+    Solo,
+    First,
+    Middle,
+    Last,
+}
+
+impl ToolBtnSlot {
+    /// Returns `(top-left, top-right, bottom-left, bottom-right)` corner radii.
+    pub(crate) fn corners(self) -> (f32, f32, f32, f32) {
+        match self {
+            ToolBtnSlot::Solo => (M3Shape::FULL, M3Shape::FULL, M3Shape::FULL, M3Shape::FULL),
+            ToolBtnSlot::First => (M3Shape::FULL, M3Shape::XS, M3Shape::FULL, M3Shape::XS),
+            ToolBtnSlot::Middle => (M3Shape::XS, M3Shape::XS, M3Shape::XS, M3Shape::XS),
+            ToolBtnSlot::Last => (M3Shape::XS, M3Shape::FULL, M3Shape::XS, M3Shape::FULL),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolBtnKind {
+    Card,
+    ModalCopy,
+    ModalClose,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ToolBtnLook {
+    pub min_w: f32,
+    pub height: f32,
+    pub pad_x: f32,
+    pub icon_size: f32,
+    pub gap: f32,
+    pub idle_bg: Hsla,
+    pub idle_fg: Hsla,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ToolBtnAppearance {
+    pub bg: Hsla,
+    pub fg: Hsla,
+    pub hover_bg: Hsla,
+    pub press_bg: Hsla,
+    pub corners: (f32, f32, f32, f32),
+    pub pad_x: f32,
+    pub weight: FontWeight,
+    pub icon: Icon,
+    pub icon_size: f32,
+    pub label: Option<&'static str>,
+}
+
+pub(crate) fn tool_btn_look(kind: ToolBtnKind, t: &SeimeiTheme) -> ToolBtnLook {
+    match kind {
+        ToolBtnKind::Card => ToolBtnLook {
+            min_w: 36.0,
+            height: 34.0,
+            pad_x: 11.0,
+            icon_size: 18.0,
+            gap: 5.0,
+            idle_bg: t.tonal,
+            idle_fg: t.on_tonal,
+        },
+        ToolBtnKind::ModalCopy => ToolBtnLook {
+            min_w: 40.0,
+            height: 40.0,
+            pad_x: 10.0,
+            icon_size: 18.0,
+            gap: 5.0,
+            idle_bg: t.tonal,
+            idle_fg: t.on_tonal,
+        },
+        ToolBtnKind::ModalClose => ToolBtnLook {
+            min_w: 40.0,
+            height: 40.0,
+            pad_x: 0.0,
+            icon_size: 18.0,
+            gap: 5.0,
+            idle_bg: t.container_high,
+            idle_fg: t.text,
+        },
+    }
+}
+
+pub(crate) fn tool_btn_appearance(
+    kind: ToolBtnKind,
+    icon_kind: Icon,
+    slot: ToolBtnSlot,
+    flash: Option<(&'static str, bool)>,
+    t: &SeimeiTheme,
+) -> ToolBtnAppearance {
+    let look = tool_btn_look(kind, t);
+    let (bg, fg, corners, pad_x, weight, icon, icon_size, label) = match flash {
+        Some((text, ok)) => {
+            let (bg, fg, icon_kind) = if ok {
+                (t.ok_container, t.on_ok_container, Icon::Check)
+            } else {
+                (t.error_container, t.on_error_container, Icon::Close)
+            };
+            (
+                bg,
+                fg,
+                (M3Shape::FULL, M3Shape::FULL, M3Shape::FULL, M3Shape::FULL),
+                12.0,
+                FontWeight::SEMIBOLD,
+                icon_kind,
+                16.0,
+                Some(text),
+            )
+        }
+        None => (
+            look.idle_bg,
+            look.idle_fg,
+            slot.corners(),
+            look.pad_x,
+            FontWeight::MEDIUM,
+            icon_kind,
+            look.icon_size,
+            None,
+        ),
+    };
+    ToolBtnAppearance {
+        bg,
+        fg,
+        hover_bg: state_layer_hover(fg, bg),
+        press_bg: state_layer_press(fg, bg),
+        corners,
+        pad_x,
+        weight,
+        icon,
+        icon_size,
+        label,
+    }
+}
+
+pub(crate) fn tool_btn_icon(appearance: &ToolBtnAppearance) -> Svg {
+    icon(appearance.icon, appearance.icon_size, appearance.fg)
+}
+
+fn build_tool_btn(
     id: impl Into<ElementId>,
     icon_kind: Icon,
     title: impl Into<SharedString>,
     flash_key: Option<&str>,
+    kind: ToolBtnKind,
+    slot: ToolBtnSlot,
     t: &SeimeiTheme,
 ) -> Stateful<Div> {
     let elem_id = id.into();
@@ -285,41 +428,45 @@ pub fn card_tool_btn(
         ElementId::Name(name) => name.to_string(),
         other => format!("{other:?}"),
     };
+    let look = tool_btn_look(kind, t);
     let flash = flash_key.and_then(active_flash);
-    let hover_bg = t.container_highest;
-    let press_bg = state_layer_press(t.text, hover_bg);
-    let hover_fg = t.text;
+    let appearance = tool_btn_appearance(kind, icon_kind, slot, flash, t);
     let reduced = is_reduced_motion();
-    let mut btn = div()
-        .id(elem_id)
-        .min_w(px(28.0))
-        .h(px(28.0))
-        .px(px(6.0))
-        .rounded(px(M3Shape::SM))
-        .bg(t.container_high)
-        .text_color(t.text_2)
-        .text_size(px(12.0))
-        .font_weight(FontWeight::MEDIUM)
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(4.0))
-        .cursor_pointer()
-        .tab_index(0)
-        .focus_visible(|s| focus_ring_style(s, t))
-        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-        .active(move |s| s.bg(press_bg).text_color(hover_fg))
-        .tooltip(tooltip_view(title, t));
+    let (tl, tr, bl, br) = appearance.corners;
+    let mut btn = M3Type::LABEL_MD
+        .apply(
+            div()
+                .id(elem_id)
+                .min_w(px(look.min_w))
+                .h(px(look.height))
+                .px(px(appearance.pad_x))
+                .rounded_tl(px(tl))
+                .rounded_tr(px(tr))
+                .rounded_bl(px(bl))
+                .rounded_br(px(br))
+                .bg(appearance.bg)
+                .text_color(appearance.fg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(look.gap))
+                .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| focus_ring_style(s, t))
+                .hover(move |s| s.bg(appearance.hover_bg))
+                .active(move |s| {
+                    let s = s.bg(appearance.press_bg);
+                    if reduced { s } else { s.rounded(px(M3Shape::SM)) }
+                })
+                .tooltip(tooltip_view(title, t)),
+        )
+        .font_weight(appearance.weight);
     if !reduced {
-        btn = btn.transitions(|tr| tr.bg(effects_fast()).text_color(effects_fast()));
+        btn = btn.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()).text_color(effects_fast()));
     }
-
-    if let Some((label, ok)) = flash {
-        let fg = if ok { t.ok } else { t.error };
-        let ic = if ok { Icon::Check } else { Icon::Close };
-        btn = btn.text_color(fg).child(icon(ic, 14.0, fg)).child(div().whitespace_nowrap().text_color(fg).child(label));
-    } else {
-        btn = btn.child(icon_inherited(icon_kind, 15.0));
+    btn = btn.child(tool_btn_icon(&appearance));
+    if let Some(label) = appearance.label {
+        btn = btn.child(div().whitespace_nowrap().text_color(appearance.fg).child(label));
     }
     #[cfg(test)]
     {
@@ -330,6 +477,18 @@ pub fn card_tool_btn(
         });
     }
     btn
+}
+
+/// Renders an M3E tonal card tool button. Connected groups pass `First`/`Last`/`Middle`; solo buttons pass `Solo`.
+pub fn card_tool_btn(
+    id: impl Into<ElementId>,
+    icon_kind: Icon,
+    title: impl Into<SharedString>,
+    flash_key: Option<&str>,
+    slot: ToolBtnSlot,
+    t: &SeimeiTheme,
+) -> Stateful<Div> {
+    build_tool_btn(id, icon_kind, title, flash_key, ToolBtnKind::Card, slot, t)
 }
 
 /// Rasterizes an SVG string into a GPUI RenderImage at the given scale factor using a bounded LRU cache.
@@ -1339,7 +1498,7 @@ fn render_chart_card(
         let tools = div()
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(2.0))
             .flex_none()
             .child(
                 card_tool_btn(
@@ -1347,6 +1506,7 @@ fn render_chart_card(
                     Icon::Copy,
                     "Copy chart",
                     Some(&flash_key),
+                    ToolBtnSlot::First,
                     t,
                 )
                 .on_click(cx.listener(move |_app, _, _, cx| {
@@ -1363,6 +1523,7 @@ fn render_chart_card(
                     Icon::Expand,
                     "Expand chart",
                     None,
+                    ToolBtnSlot::Last,
                     t,
                 )
                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -1374,7 +1535,7 @@ fn render_chart_card(
 
         let head = div()
             .w_full()
-            .min_h(px(28.0))
+            .min_h(px(34.0))
             .flex()
             .items_center()
             .justify_between()
@@ -1490,26 +1651,92 @@ fn render_chart_card(
     card
 }
 
-fn zoom_pill(id: impl Into<ElementId>, label: impl Into<SharedString>, filled: bool, t: &SeimeiTheme) -> Stateful<Div> {
-    let mut el = div()
-        .id(id.into())
-        .min_w(px(if filled { 28.0 } else { 44.0 }))
-        .h(px(28.0))
-        .px(px(6.0))
-        .rounded(px(M3Shape::SM))
-        .text_color(t.text_2)
-        .text_size(px(if filled { 14.0 } else { 12.0 }))
-        .font_weight(FontWeight::MEDIUM)
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer();
-    el = if filled {
-        el.bg(t.container_high).hover(|s| s.bg(t.container_highest).text_color(t.text))
-    } else {
-        el.hover(|s| s.bg(t.container_high).text_color(t.text))
-    };
+fn zoom_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    title: impl Into<SharedString>,
+    slot: ToolBtnSlot,
+    t: &SeimeiTheme,
+) -> Stateful<Div> {
+    let bg = t.container_high;
+    let fg = t.text;
+    let hover = state_layer_hover(fg, bg);
+    let press = state_layer_press(fg, bg);
+    let (tl, tr, bl, br) = slot.corners();
+    let reduced = is_reduced_motion();
+    let mut el = M3Type::LABEL_MD.apply(
+        div()
+            .id(id.into())
+            .min_w(px(40.0))
+            .h(px(40.0))
+            .rounded_tl(px(tl))
+            .rounded_tr(px(tr))
+            .rounded_bl(px(bl))
+            .rounded_br(px(br))
+            .bg(bg)
+            .text_color(fg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|s| focus_ring_style(s, t))
+            .hover(move |s| s.bg(hover))
+            .active(move |s| {
+                let s = s.bg(press);
+                if reduced { s } else { s.rounded(px(M3Shape::MD)) }
+            })
+            .tooltip(tooltip_view(title, t)),
+    );
+    if !reduced {
+        el = el.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()));
+    }
     el.child(label.into())
+}
+
+fn zoom_label(id: impl Into<ElementId>, pct: u32, t: &SeimeiTheme) -> Stateful<Div> {
+    let zoomed = pct != 100;
+    let (bg, fg, weight) = if zoomed {
+        (t.primary_container, t.on_primary_container, FontWeight::SEMIBOLD)
+    } else {
+        (t.container_high, t.text_2, FontWeight::MEDIUM)
+    };
+    let hover = state_layer_hover(fg, bg);
+    let press = state_layer_press(fg, bg);
+    let (tl, tr, bl, br) = ToolBtnSlot::Middle.corners();
+    let reduced = is_reduced_motion();
+    let mut el = M3Type::LABEL_MD
+        .apply(
+            div()
+                .id(id.into())
+                .min_w(px(52.0))
+                .h(px(40.0))
+                .px(px(10.0))
+                .rounded_tl(px(tl))
+                .rounded_tr(px(tr))
+                .rounded_bl(px(bl))
+                .rounded_br(px(br))
+                .bg(bg)
+                .text_color(fg)
+                .font(tabular_font())
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| focus_ring_style(s, t))
+                .hover(move |s| s.bg(hover))
+                .active(move |s| {
+                    let s = s.bg(press);
+                    if reduced { s } else { s.rounded(px(M3Shape::MD)) }
+                })
+                .tooltip(tooltip_view("Reset zoom", t)),
+        )
+        .font_weight(weight);
+    if !reduced {
+        el = el.transitions(|tr| tr.rounded(spatial_fast()).bg(effects_fast()).text_color(effects_fast()));
+    }
+    el.child(format!("{pct}%"))
 }
 
 fn overlay_header(
@@ -1521,21 +1748,30 @@ fn overlay_header(
     t: &SeimeiTheme,
     cx: &mut Context<SeimeiApp>,
 ) -> Div {
-    let zoom_out = zoom_pill(SharedString::from(format!("{prefix}-out")), "-", true, t).on_click({
-        let f = on_zoom.clone();
-        cx.listener(move |app, _, _, cx| f(app, pct.saturating_sub(25).max(50), cx))
-    });
-    let zoom_lbl = zoom_pill(SharedString::from(format!("{prefix}-rst")), format!("{pct}%"), false, t).on_click({
+    let zoom_out = zoom_button(SharedString::from(format!("{prefix}-out")), "-", "Zoom out", ToolBtnSlot::First, t)
+        .on_click({
+            let f = on_zoom.clone();
+            cx.listener(move |app, _, _, cx| f(app, pct.saturating_sub(25).max(50), cx))
+        });
+    let zoom_lbl = zoom_label(SharedString::from(format!("{prefix}-rst")), pct, t).on_click({
         let f = on_zoom.clone();
         cx.listener(move |app, _, _, cx| f(app, 100, cx))
     });
-    let zoom_in = zoom_pill(SharedString::from(format!("{prefix}-in")), "+", true, t)
+    let zoom_in = zoom_button(SharedString::from(format!("{prefix}-in")), "+", "Zoom in", ToolBtnSlot::Last, t)
         .on_click(cx.listener(move |app, _, _, cx| on_zoom(app, (pct + 25).min(300), cx)));
-    let close_btn = card_tool_btn(SharedString::from(format!("{prefix}-close")), Icon::Close, "Close", None, t)
-        .on_click(cx.listener(|app, _, _, cx| {
-            app.state.sheet = None;
-            cx.notify();
-        }));
+    let close_btn = build_tool_btn(
+        SharedString::from(format!("{prefix}-close")),
+        Icon::Close,
+        "Close",
+        None,
+        ToolBtnKind::ModalClose,
+        ToolBtnSlot::Solo,
+        t,
+    )
+    .on_click(cx.listener(|app, _, _, cx| {
+        app.state.sheet = None;
+        cx.notify();
+    }));
     div()
         .w_full()
         .pb(px(10.0))
@@ -1560,10 +1796,8 @@ fn overlay_header(
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(4.0))
-                .child(zoom_out)
-                .child(zoom_lbl)
-                .child(zoom_in)
+                .gap(px(8.0))
+                .child(div().flex().items_center().gap(px(2.0)).child(zoom_out).child(zoom_lbl).child(zoom_in))
                 .child(copy_btn)
                 .child(close_btn),
         )
@@ -1586,17 +1820,24 @@ pub fn render_chart_overlay(src: &str, zoom_pct: u32, t: &SeimeiTheme, cx: &mut 
     let flash_key = "modal-chart-cp".to_string();
     let flash_key_click = flash_key.clone();
 
-    let copy_btn = card_tool_btn("modal-chart-cp-btn", Icon::Copy, "Copy chart", Some(&flash_key), t).on_click(
-        cx.listener(move |_app, _, _, cx| {
-            if let Some(ref sp) = spec_copy {
-                let svg = build_export_svg(sp, 760.0, &theme_copy);
-                let (label, ok) = copy_svg_as_png_2x_outcome(&svg, sp.title.as_deref());
-                trigger_tool_flash(flash_key_click.clone(), label, ok, cx);
-            } else {
-                trigger_tool_flash(flash_key_click.clone(), "Failed", false, cx);
-            }
-        }),
-    );
+    let copy_btn = build_tool_btn(
+        "modal-chart-cp-btn",
+        Icon::Copy,
+        "Copy chart",
+        Some(&flash_key),
+        ToolBtnKind::ModalCopy,
+        ToolBtnSlot::Solo,
+        t,
+    )
+    .on_click(cx.listener(move |_app, _, _, cx| {
+        if let Some(ref sp) = spec_copy {
+            let svg = build_export_svg(sp, 760.0, &theme_copy);
+            let (label, ok) = copy_svg_as_png_2x_outcome(&svg, sp.title.as_deref());
+            trigger_tool_flash(flash_key_click.clone(), label, ok, cx);
+        } else {
+            trigger_tool_flash(flash_key_click.clone(), "Failed", false, cx);
+        }
+    }));
 
     let header = overlay_header(
         modal_title,
@@ -1657,16 +1898,23 @@ pub fn render_table_overlay(
     let flash_key = "modal-tbl-cp".to_string();
     let flash_key_click = flash_key.clone();
 
-    let copy_btn = card_tool_btn("tbl-cp-png", Icon::Copy, "Copy table", Some(&flash_key), t).on_click(cx.listener(
-        move |_app, _, _, cx| {
-            let svg = match &rich_cp {
-                Some(r) => build_rich_table_svg(&r.headers, &r.rows, &theme_cp),
-                None => build_plain_table_svg(&h_cp, &r_cp, &theme_cp),
-            };
-            let (label, ok) = copy_svg_as_png_2x_outcome(&svg, Some("table"));
-            trigger_tool_flash(flash_key_click.clone(), label, ok, cx);
-        },
-    ));
+    let copy_btn = build_tool_btn(
+        "tbl-cp-png",
+        Icon::Copy,
+        "Copy table",
+        Some(&flash_key),
+        ToolBtnKind::ModalCopy,
+        ToolBtnSlot::Solo,
+        t,
+    )
+    .on_click(cx.listener(move |_app, _, _, cx| {
+        let svg = match &rich_cp {
+            Some(r) => build_rich_table_svg(&r.headers, &r.rows, &theme_cp),
+            None => build_plain_table_svg(&h_cp, &r_cp, &theme_cp),
+        };
+        let (label, ok) = copy_svg_as_png_2x_outcome(&svg, Some("table"));
+        trigger_tool_flash(flash_key_click.clone(), label, ok, cx);
+    }));
 
     let header = overlay_header(
         "Table",
@@ -3868,5 +4116,53 @@ mod tests {
         let svg = build_rich_table_svg(&headers, &rows, &t);
         assert!(svg.contains("Roboto Mono"));
         assert!(svg.matches("<text").count() > 4, "long description should wrap into multiple <text> lines");
+    }
+
+    #[test]
+    fn tool_button_slots_define_connected_m3e_corners() {
+        assert_eq!(ToolBtnSlot::Solo.corners(), (M3Shape::FULL, M3Shape::FULL, M3Shape::FULL, M3Shape::FULL));
+        assert_eq!(ToolBtnSlot::First.corners(), (M3Shape::FULL, M3Shape::XS, M3Shape::FULL, M3Shape::XS));
+        assert_eq!(ToolBtnSlot::Last.corners(), (M3Shape::XS, M3Shape::FULL, M3Shape::XS, M3Shape::FULL));
+        assert_eq!(ToolBtnSlot::Middle.corners(), (M3Shape::XS, M3Shape::XS, M3Shape::XS, M3Shape::XS));
+    }
+
+    #[test]
+    fn tool_button_icons_and_flash_states_use_explicit_m3e_colors() {
+        let t = SeimeiTheme::default();
+        let card = tool_btn_look(ToolBtnKind::Card, &t);
+        assert_eq!((card.min_w, card.height, card.pad_x, card.icon_size, card.gap), (36.0, 34.0, 11.0, 18.0, 5.0));
+        assert_eq!((card.idle_bg, card.idle_fg), (t.tonal, t.on_tonal));
+
+        let idle = tool_btn_appearance(ToolBtnKind::Card, Icon::Copy, ToolBtnSlot::First, None, &t);
+        assert_eq!(idle.bg, t.tonal);
+        assert_eq!(idle.fg, t.on_tonal);
+        assert_eq!(idle.hover_bg, state_layer_hover(t.on_tonal, t.tonal));
+        assert_eq!(idle.press_bg, state_layer_press(t.on_tonal, t.tonal));
+        assert_eq!(idle.icon, Icon::Copy);
+        assert_eq!(idle.icon_size, 18.0);
+        assert!(idle.label.is_none());
+        let mut svg = tool_btn_icon(&idle);
+        assert_eq!(svg.style().text.color, Some(t.on_tonal));
+
+        for (text, ok, bg, fg, icon_kind) in [
+            ("Copied", true, t.ok_container, t.on_ok_container, Icon::Check),
+            ("Failed", false, t.error_container, t.on_error_container, Icon::Close),
+        ] {
+            let flash = tool_btn_appearance(ToolBtnKind::Card, Icon::Copy, ToolBtnSlot::First, Some((text, ok)), &t);
+            assert_eq!(flash.bg, bg);
+            assert_eq!(flash.fg, fg);
+            assert_eq!(flash.corners, (M3Shape::FULL, M3Shape::FULL, M3Shape::FULL, M3Shape::FULL));
+            assert_eq!(flash.pad_x, 12.0);
+            assert_eq!(flash.weight, FontWeight::SEMIBOLD);
+            assert_eq!((flash.icon, flash.icon_size), (icon_kind, 16.0));
+            assert_eq!(flash.label, Some(text));
+            let mut svg = tool_btn_icon(&flash);
+            assert_eq!(svg.style().text.color, Some(fg));
+        }
+
+        let modal_copy = tool_btn_look(ToolBtnKind::ModalCopy, &t);
+        assert_eq!((modal_copy.min_w, modal_copy.height, modal_copy.pad_x), (40.0, 40.0, 10.0));
+        let modal_close = tool_btn_look(ToolBtnKind::ModalClose, &t);
+        assert_eq!((modal_close.min_w, modal_close.height, modal_close.idle_bg), (40.0, 40.0, t.container_high));
     }
 }

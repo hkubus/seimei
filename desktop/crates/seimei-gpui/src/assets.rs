@@ -144,13 +144,10 @@ pub fn project_icon(raw: Option<&str>) -> Icon {
     }
 }
 
+/// Renders an embedded icon as a single-color mask in `color`.
+/// GPUI paints `svg()` only when its own `text_color` is set; a parent div's color is not inherited.
 pub fn icon(kind: Icon, size: f32, color: Hsla) -> Svg {
     svg().path(kind.path()).size(px(size)).text_color(color).flex_none()
-}
-
-/// Renders an icon whose stroke color inherits the parent element's `text_color` (including hover/press styles).
-pub fn icon_inherited(kind: Icon, size: f32) -> Svg {
-    svg().path(kind.path()).size(px(size)).flex_none()
 }
 
 macro_rules! stroke_svg {
@@ -544,5 +541,18 @@ mod tests {
         assert_eq!(project_icon(None), Icon::ProjFolder);
         assert_eq!(project_icon(Some("")), Icon::ProjFolder);
         assert_eq!(project_icon(Some("nonexistent")), Icon::ProjFolder);
+    }
+
+    #[test]
+    fn icon_helpers_set_explicit_text_color_for_gpui_svg_paint() {
+        let color = crate::theme::SeimeiTheme::default().on_tonal;
+        let mut filled = icon(Icon::Copy, 18.0, color);
+        assert_eq!(filled.style().text.color, Some(color), "icon must set its own text_color so GPUI paints it");
+        let mut bare = svg().path(Icon::Copy.path()).size(px(18.0));
+        assert_eq!(
+            bare.style().text.color,
+            None,
+            "an unstyled svg element has no text color and GPUI skips painting it"
+        );
     }
 }

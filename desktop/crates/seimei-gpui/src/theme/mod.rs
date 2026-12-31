@@ -185,6 +185,7 @@ impl M3Shape {
     pub const LG: f32 = 16.0;
     pub const LG_INC: f32 = 20.0;
     pub const XL: f32 = 28.0;
+    pub const FULL: f32 = 999.0;
 }
 
 pub trait AlphaExt {
