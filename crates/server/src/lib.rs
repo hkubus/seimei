@@ -6,6 +6,7 @@
 pub mod adb;
 pub mod asr;
 pub mod commands;
+pub mod skills;
 mod voice;
 
 use std::borrow::Cow;
@@ -1566,7 +1567,7 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     buf.extend_from_slice(b",\"name\":");
     let _ = serde_json::to_writer(&mut buf, &app.brand);
     buf.extend_from_slice(b",\"commands\":");
-    let _ = serde_json::to_writer(&mut buf, &commands::list_json());
+    let _ = serde_json::to_writer(&mut buf, &commands::list_json_at(Some(&app.dispatcher.config().cwd)));
     buf.extend_from_slice(b",\"build_commit\":");
     let _ = serde_json::to_writer(&mut buf, seimei_core::build::BUILD_COMMIT);
     buf.extend_from_slice(b",\"client_protocol\":");
@@ -2602,6 +2603,11 @@ pub(crate) async fn send_message(
         }));
     }
     // A reply: the message of seimei's or the card (a report, a question, an approval) this one answers.
+    let skill_cwd = match thread {
+        Some(t) => PathBuf::from(t.cwd()),
+        None => app.dispatcher.config().cwd,
+    };
+    let skill_prompt = commands::parse_skill(&said, Some(&skill_cwd)).map(|inv| commands::skill_prompt(&inv));
     let reply_id = match &b["reply"] {
         Value::Number(n) => n.as_i64(),
         Value::String(t) => t.trim().parse().ok(),
@@ -2620,13 +2626,30 @@ pub(crate) async fn send_message(
     };
     let mode = b["mode"].as_str().unwrap_or("");
     if disp.busy() && !app.approvals.open_for(tid) && (mode.is_empty() || mode == "queue" || mode == "parallel") {
-        let ev = disp.queue_from(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref(), from_pc);
+        let ev = match &skill_prompt {
+            Some(prompt) => disp.queue_with_prompt_from(
+                &said,
+                prompt,
+                &names,
+                saved,
+                &infos,
+                cid.as_deref(),
+                reply.as_deref(),
+                from_pc,
+            ),
+            None => disp.queue_from(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref(), from_pc),
+        };
         let id = ev["id"].as_i64().unwrap_or(0);
         touch();
         return Ok(json!({"ok": true, "mode": "queue", "id": id, "event": app.sized(&ev)}));
     }
     app.approvals.chat_for(tid);
-    let ev = disp.send_from(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref(), from_pc);
+    let ev = match &skill_prompt {
+        Some(prompt) => {
+            disp.send_with_prompt_from(&said, prompt, &names, saved, &infos, cid.as_deref(), reply.as_deref(), from_pc)
+        }
+        None => disp.send_from(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref(), from_pc),
+    };
     let id = ev["id"].as_i64().unwrap_or(0);
     touch();
     Ok(json!({"ok": true, "mode": "dispatcher", "id": id, "event": app.sized(&ev)}))

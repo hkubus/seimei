@@ -3598,7 +3598,7 @@ function isKnownCommand(text) {
   const m = text.trim().match(/^\/([^\s]+)/);
   if (!m) return false;
   const name = m[1].toLowerCase();
-  return slashCommands.some((c) => c.name.toLowerCase() === name);
+  return slashCommands.some((c) => c.name.toLowerCase() === name && c.kind !== 'skill');
 }
 
 function closeSlashMenu() {
@@ -3635,6 +3635,7 @@ function renderSlashMenu() {
     const head = el('span', 'slash-head');
     head.append(el('span', 'slash-name', `/${cmd.name}`));
     if (cmd.args) head.append(el('span', 'slash-args', cmd.args));
+    if (cmd.kind === 'skill') head.append(el('span', 'slash-kind', 'skill'));
     row.append(head);
     if (cmd.summary) row.append(el('span', 'slash-summary', cmd.summary));
     row.addEventListener('mousedown', (e) => e.preventDefault());

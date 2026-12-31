@@ -2,13 +2,53 @@
 
 mod common;
 
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::Mutex;
+
 use common::{http_json, start_server};
 use seimei_core::util::now;
 use seimei_core::watches::NewRule;
 use serde_json::{Map, Value, json};
 
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// Isolates global skill discovery from the user's home for the duration of a test.
+struct SkillsEnv {
+    saved: Option<OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl SkillsEnv {
+    fn set(path: &Path) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var_os("SEIMEI_SKILLS_HOME");
+        // SAFETY: every commands test holds ENV_LOCK while SEIMEI_SKILLS_HOME is set.
+        unsafe { std::env::set_var("SEIMEI_SKILLS_HOME", path) };
+        Self { saved, _lock: lock }
+    }
+}
+
+impl Drop for SkillsEnv {
+    fn drop(&mut self) {
+        // SAFETY: the lock is still held until this guard's fields drop.
+        unsafe {
+            match self.saved.take() {
+                Some(v) => std::env::set_var("SEIMEI_SKILLS_HOME", v),
+                None => std::env::remove_var("SEIMEI_SKILLS_HOME"),
+            }
+        }
+    }
+}
+
 fn temp_dir(name: &str) -> std::path::PathBuf {
     common::temp_dir("cmdtest", name)
+}
+
+fn write_skill(cwd: &Path, dir: &str, content: &str) {
+    let d = cwd.join(".agents/skills").join(dir);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("SKILL.md"), content).unwrap();
 }
 
 async fn send_cmd(port: u16, text: &str, cid: &str) -> Value {
@@ -36,18 +76,50 @@ async fn commands_endpoint_and_bootstrap_list_all_v1_commands() {
     let (state, work) = (base.join("state"), base.join("work"));
     std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&work).unwrap();
+    let _env = SkillsEnv::set(&base.join("home"));
+    write_skill(
+        &work,
+        "demo-skill",
+        "---\nname: demo-skill\ndescription: >-\n  Runs the demo\n  checklist\n---\n# Demo\n",
+    );
+    let home = base.join("home");
+    write_skill(&home, "global-skill", "---\nname: global-skill\ndescription: Available everywhere\n---\n");
     let (_app, port, handle) = start_server(&state, &work).await;
 
     let (status, cmds) = http_json(port, "GET", "/api/commands", None).await;
     assert_eq!(status, 200);
     let arr = cmds.as_array().expect("commands array");
     let names: Vec<&str> = arr.iter().filter_map(|c| c["name"].as_str()).collect();
-    assert_eq!(names, vec!["new", "compact", "stop", "model", "task", "thread", "usage", "workers", "watches", "help"]);
+    assert_eq!(
+        names,
+        vec![
+            "new",
+            "compact",
+            "stop",
+            "model",
+            "task",
+            "thread",
+            "usage",
+            "workers",
+            "watches",
+            "help",
+            "demo-skill",
+            "global-skill"
+        ]
+    );
     for c in arr {
         assert!(c["name"].is_string());
         assert!(c["args"].is_string());
         assert!(!c["summary"].as_str().unwrap_or("").is_empty());
+        assert!(c["kind"] == "builtin" || c["kind"] == "skill");
     }
+    assert_eq!(arr[0]["kind"], "builtin");
+    let demo = arr.iter().find(|c| c["name"] == "demo-skill").unwrap();
+    assert_eq!(demo["kind"], "skill");
+    assert_eq!(demo["args"], "[prompt]");
+    assert_eq!(demo["summary"], "Runs the demo checklist");
+    let global = arr.iter().find(|c| c["name"] == "global-skill").unwrap();
+    assert_eq!(global["summary"], "Available everywhere");
 
     let (hstatus, hist) = http_json(port, "GET", "/api/history?limit=0", None).await;
     assert_eq!(hstatus, 200);
@@ -63,6 +135,8 @@ async fn slash_commands_execute_inline_and_unknown_paths_pass_through() {
     let (state, work) = (base.join("state"), base.join("work"));
     std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&work).unwrap();
+    let _env = SkillsEnv::set(&base.join("home"));
+    write_skill(&work, "help-skill", "---\nname: help-skill\ndescription: Listed by help\n---\n");
 
     // Seed one recent shikigami record so /workers and /stop have a target to inspect.
     let seeded_worker = json!([{
@@ -92,6 +166,8 @@ async fn slash_commands_execute_inline_and_unknown_paths_pass_through() {
     for name in ["new", "compact", "stop", "model", "task", "thread", "usage", "workers", "watches", "help"] {
         assert!(help_text.contains(&format!("/{name}")), "missing /{name} in {help_text}");
     }
+    assert!(help_text.contains("Skills:") && help_text.contains("/help-skill"), "{help_text}");
+    assert!(help_text.contains("Listed by help"), "{help_text}");
 
     // 2. /task (usage + add without waking LLM)
     let r_empty = send_cmd(port, "/task", "c-task-empty").await;
@@ -232,6 +308,93 @@ async fn slash_commands_execute_inline_and_unknown_paths_pass_through() {
     assert_eq!(r_unknown["mode"], "dispatcher");
     assert!(r_unknown.get("reply").is_none());
 
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn skill_dispatch_preserves_user_text_and_works_in_main_and_project_threads() {
+    let base = temp_dir("skills");
+    let (state, work, thread_work) = (base.join("state"), base.join("work"), base.join("thread-work"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&thread_work).unwrap();
+    let _env = SkillsEnv::set(&base.join("home"));
+    write_skill(&work, "main-skill", "---\nname: main-skill\ndescription: Main workspace skill\n---\n");
+    write_skill(&thread_work, "thread-skill", "---\nname: thread-skill\ndescription: Thread skill\n---\n");
+
+    let (app, port, handle) = start_server(&state, &work).await;
+
+    // Main dispatch keeps the typed slash message in the log and goes through the normal dispatcher path.
+    let r = send_cmd(port, "/main-skill review the diff", "c-skill-main").await;
+    assert_eq!(r["mode"], "dispatcher");
+    assert!(r.get("reply").is_none());
+    assert_eq!(r["event"]["type"], "user");
+    assert_eq!(r["event"]["text"], "/main-skill review the diff");
+
+    let r_noargs = send_cmd(port, "/main-skill", "c-skill-main-noargs").await;
+    assert_eq!(r_noargs["mode"], "dispatcher");
+    assert_eq!(r_noargs["event"]["text"], "/main-skill");
+
+    // Path-like messages and unknown slash tokens still pass through untouched.
+    let r_path = send_cmd(port, "/root/seimei/crates/server", "c-skill-path").await;
+    assert_eq!(r_path["mode"], "dispatcher");
+    assert_eq!(r_path["event"]["text"], "/root/seimei/crates/server");
+    let r_unknown = send_cmd(port, "/not-a-skill foo", "c-skill-unknown").await;
+    assert_eq!(r_unknown["mode"], "dispatcher");
+    assert_eq!(r_unknown["event"]["text"], "/not-a-skill foo");
+
+    let (status, created) = http_json(
+        port,
+        "POST",
+        "/api/threads",
+        Some(&json!({"name": "Skills thread", "cwd": thread_work.display().to_string()})),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let tid = created["thread"]["id"].as_str().expect("thread id").to_string();
+
+    // GET /api/commands?thread=<id> uses the thread's cwd; unknown threads fall back to Main.
+    let (status, thread_cmds) = http_json(port, "GET", &format!("/api/commands?thread={tid}"), None).await;
+    assert_eq!(status, 200);
+    let thread_names: Vec<&str> = thread_cmds.as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+    assert!(thread_names.contains(&"thread-skill"), "{thread_cmds}");
+    assert!(!thread_names.contains(&"main-skill"), "{thread_cmds}");
+    let (status, fallback_cmds) = http_json(port, "GET", "/api/commands?thread=missing", None).await;
+    assert_eq!(status, 200);
+    let fallback_names: Vec<&str> =
+        fallback_cmds.as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+    assert!(fallback_names.contains(&"main-skill"), "{fallback_cmds}");
+    assert!(!fallback_names.contains(&"thread-skill"), "{fallback_cmds}");
+
+    // Project-thread dispatch: original text stays in the thread log and the dispatcher receives the turn.
+    let (status, sent) = http_json(
+        port,
+        "POST",
+        &format!("/api/threads/{tid}/send"),
+        Some(&json!({"text": "/thread-skill check status", "cid": "c-skill-thread"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{sent}");
+    assert_eq!(sent["mode"], "dispatcher");
+    assert!(sent.get("reply").is_none());
+    assert_eq!(sent["event"]["text"], "/thread-skill check status");
+
+    // Thread /help includes the thread-local skill.
+    let (status, help) = http_json(
+        port,
+        "POST",
+        &format!("/api/threads/{tid}/send"),
+        Some(&json!({"text": "/help", "cid": "c-skill-thread-help"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{help}");
+    let help_text = help["reply"]["text"].as_str().unwrap();
+    assert!(help_text.contains("/thread-skill") && help_text.contains("Thread skill"), "{help_text}");
+    assert!(!help_text.contains("/main-skill"), "{help_text}");
+
+    // No inline command reply was logged for the skill dispatches.
+    assert!(!app.events.after(0).iter().any(|e| e["type"] == "assistant" && e.get("command").is_some()));
     handle.abort();
     let _ = std::fs::remove_dir_all(&base);
 }

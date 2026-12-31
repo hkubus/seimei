@@ -22,21 +22,26 @@ import { initLoader } from './loader.js';
 let lastPresence = '';
 let replayingReset = false;
 let commandsLoaded = false;
-let commandsInFlight = false;
+let commandsInFlight = null;
+let commandsThread = null;
 function loadCommands() {
-  if (commandsLoaded || commandsInFlight) return;
-  commandsInFlight = true;
-  fetch('api/commands')
+  const thread = S.activeThread || null;
+  if (commandsLoaded && commandsThread === thread) return;
+  if (commandsInFlight === thread) return;
+  commandsInFlight = thread;
+  const path = thread ? `api/commands?thread=${encodeURIComponent(thread)}` : 'api/commands';
+  fetch(path)
     .then((r) => (r.ok ? r.json() : null))
     .then((data) => {
       const list = Array.isArray(data) ? data : data?.commands;
-      if (Array.isArray(list)) {
+      if (Array.isArray(list) && (S.activeThread || null) === thread) {
         setCommands(list);
         commandsLoaded = true;
+        commandsThread = thread;
       }
     })
     .catch(() => {})
-    .finally(() => { commandsInFlight = false; });
+    .finally(() => { if (commandsInFlight === thread) commandsInFlight = null; });
 }
 // Main chat and per-thread caches kept in memory and persisted to localStorage for instant switching.
 const KEEP_CHAT = 300;
@@ -190,6 +195,7 @@ async function selectThread(id, { focusComposer = false, gotoLane = null, gotoEv
     }
     S.unread = 0;
     chrome();
+    loadCommands();
     if (gotoEventId != null) await goToEvent(gotoLane || 'c', gotoEventId);
     if (focusComposer) requestAnimationFrame(() => mainComposer()?.el?.focus());
     return;
@@ -202,6 +208,7 @@ async function selectThread(id, { focusComposer = false, gotoLane = null, gotoEv
     resetChatView({ threadId: target, events: entry.raw, state: entry.session, fromCache: !entry.loaded });
   }
   chrome();
+  loadCommands();
 
   const url = entry.lastId
     ? `api/threads/${encodeURIComponent(target)}?after=${entry.lastId}`
@@ -856,6 +863,7 @@ async function start() {
     if (Array.isArray(r.commands)) {
       setCommands(r.commands);
       commandsLoaded = true;
+      commandsThread = null;
     }
     if (r.harnesses) setHello(r);
     applyServerTheme(r.theme || null);

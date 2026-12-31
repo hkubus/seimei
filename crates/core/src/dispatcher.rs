@@ -1183,7 +1183,23 @@ impl Dispatcher {
         reply: Option<&Value>,
         from_pc: bool,
     ) -> Event {
-        self.post(text, names, images, files, cid, reply, None, None, false, from_pc)
+        self.post(text, None, names, images, files, cid, reply, None, None, false, from_pc)
+    }
+
+    /// Sends a user message whose logged text differs from the prompt delivered to the dispatcher.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_with_prompt_from(
+        &self,
+        text: &str,
+        prompt: &str,
+        names: &[String],
+        images: Vec<(String, String)>,
+        files: &[Value],
+        cid: Option<&str>,
+        reply: Option<&Value>,
+        from_pc: bool,
+    ) -> Event {
+        self.post(text, Some(prompt), names, images, files, cid, reply, None, None, false, from_pc)
     }
 
     /// Logs the user's message with a queued mark and runs it as its own turn after the active turn finishes.
@@ -1211,7 +1227,23 @@ impl Dispatcher {
         reply: Option<&Value>,
         from_pc: bool,
     ) -> Event {
-        self.post(text, names, images, files, cid, reply, None, None, true, from_pc)
+        self.post(text, None, names, images, files, cid, reply, None, None, true, from_pc)
+    }
+
+    /// Queues a user message whose logged text differs from the prompt delivered on the next turn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_with_prompt_from(
+        &self,
+        text: &str,
+        prompt: &str,
+        names: &[String],
+        images: Vec<(String, String)>,
+        files: &[Value],
+        cid: Option<&str>,
+        reply: Option<&Value>,
+        from_pc: bool,
+    ) -> Event {
+        self.post(text, Some(prompt), names, images, files, cid, reply, None, None, true, from_pc)
     }
 
     /// Sends a cross-thread message from Main or another project thread; logged as a user message tagged with `from`.
@@ -1232,12 +1264,14 @@ impl Dispatcher {
 
     /// The voice partner's ask_seimei: the request in the thread as the user's, marked voice, and to the dispatcher with a [voice] tag. Returns its event id: the reply answers it.
     pub fn send_voice(&self, text: &str) -> i64 {
-        self.post(text, &[], vec![], &[], None, None, None, Some(("", false)), false, false)["id"].as_i64().unwrap_or(0)
+        self.post(text, None, &[], vec![], &[], None, None, None, Some(("", false)), false, false)["id"]
+            .as_i64()
+            .unwrap_or(0)
     }
 
     /// What the user said in a direct voice call: in the thread marked spoken, and to the dispatcher with a [voice call] tag and `extra` after it. Returns its event id: the reply answers it.
     pub fn send_spoken(&self, text: &str, extra: &str) -> i64 {
-        self.post(text, &[], vec![], &[], None, None, None, Some((extra, true)), false, false)["id"]
+        self.post(text, None, &[], vec![], &[], None, None, None, Some((extra, true)), false, false)["id"]
             .as_i64()
             .unwrap_or(0)
     }
@@ -1327,6 +1361,7 @@ impl Dispatcher {
     fn post(
         &self,
         text: &str,
+        prompt: Option<&str>,
         names: &[String],
         mut images: Vec<(String, String)>,
         files: &[Value],
@@ -1380,11 +1415,15 @@ impl Dispatcher {
             return ev;
         }
         let id = ev["id"].as_i64().unwrap_or(0);
-        let mut text = match voice {
-            Some(("", false)) => format!("[voice] {text}"),
-            Some(("", true)) => format!("[voice call] {text}"),
-            Some((extra, _)) => format!("[voice call] {text}\n\n{extra}"),
-            None => text.to_string(),
+        let mut text = if let Some(prompt) = prompt {
+            prompt.to_string()
+        } else {
+            match voice {
+                Some(("", false)) => format!("[voice] {text}"),
+                Some(("", true)) => format!("[voice call] {text}"),
+                Some((extra, _)) => format!("[voice call] {text}\n\n{extra}"),
+                None => text.to_string(),
+            }
         };
         if let Some((id, name)) = thread {
             text = format!("[from the side thread \"{name}\" ({id})]\n{text}");
@@ -6010,6 +6049,34 @@ mod tests {
         assert_eq!(replies.len(), 1, "{replies:?}");
         assert_eq!(replies[0]["text"], json!("Back online."));
         assert_eq!(replies[0]["re"], json!(u1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn send_with_prompt_keeps_event_text_and_delivers_skill_prompt() {
+        let (dir, events, t) = test_turns("");
+        let d = t.d;
+        let mut rx = d.rx.lock().unwrap().take().unwrap();
+        let prompt = "[skill: /demo - read and follow /tmp/demo/SKILL.md]\n\nfix it";
+
+        d.send_with_prompt_from("/demo fix it", prompt, &[], vec![], &[], Some("c-skill-1"), None, false);
+        let evs = events.after(0);
+        assert_eq!(evs[0]["type"], json!("user"));
+        assert_eq!(evs[0]["text"], json!("/demo fix it"));
+        match rx.recv().await.unwrap() {
+            super::Cmd::Deliver { text, .. } => assert_eq!(text, prompt),
+            _ => panic!("expected Deliver"),
+        }
+
+        d.queue_with_prompt_from("/demo again", prompt, &[], vec![], &[], Some("c-skill-2"), None, false);
+        let evs = events.after(1);
+        assert_eq!(evs[0]["type"], json!("user"));
+        assert_eq!(evs[0]["text"], json!("/demo again"));
+        assert_eq!(evs[0]["queued"], json!(true));
+        match rx.recv().await.unwrap() {
+            super::Cmd::Queue { text, .. } => assert_eq!(text, prompt),
+            _ => panic!("expected Queue"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

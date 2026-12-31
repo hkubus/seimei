@@ -473,6 +473,10 @@ body.offline .thread { opacity: .45; transition: opacity .4s; }
 .slash-head { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; white-space: nowrap; }
 .slash-name { font: 600 13px/20px var(--mono); color: var(--primary); }
 .slash-args { font: 500 12px/20px var(--mono); color: var(--text-3); }
+.slash-kind {
+  font: 600 10px/16px var(--sans); letter-spacing: .04em; text-transform: uppercase;
+  color: var(--text-3); border: 1px solid var(--outline-variant); border-radius: 4px; padding: 0 4px;
+}
 .slash-summary {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font: 400 13px/20px var(--sans); color: var(--text-2); text-align: left;
