@@ -1,4 +1,4 @@
-//! Who can reach what, against a real `seimei serve --dev` in a throwaway home (docs/security.md): the Host allowlist, the login wall, the Origin and content-type checks on POST, the body caps, the password throttle, the auth.json tripwire and webhook deliveries.
+//! Who can reach what, against a real `seimei serve --dev` in a throwaway home (docs/security.md): the Host allowlist, the login wall, the Origin and content-type checks on POST, the body caps, the password throttle and the auth.json tripwire.
 //! Plain HTTP over a socket, so nothing but the server is under test.
 
 use std::io::{Read, Write};
@@ -318,29 +318,6 @@ fn an_upload_is_stored_and_served() {
     assert_eq!((up["name"].as_str(), up["size"].as_u64()), (Some("notes.txt"), Some(300_000)));
     let back = call(p, "GET", &format!("/api/uploads/{}", up["id"].as_str().unwrap()), &[cookie.as_str()], b"");
     assert_eq!((back.status, back.body.len()), (200, 300_000));
-}
-
-#[test]
-fn a_webhook_delivery_needs_its_secret_and_no_session() {
-    let rule = r#"[{"id": "wabcde", "trigger": "webhook", "target": "*", "title": "Kuma", "body": "", "level": "normal",
-        "key": null, "reply": false, "repeat": true, "created": 0, "expires": null, "auth": "token", "fields": ["msg"],
-        "note": "", "fires": []}]"#;
-    let secret = r#"{"wabcde": {"secret": "s3cret", "seen": {}}}"#;
-    let srv = start_seeded("hook", "", &[("watches.json", rule), ("hooks.json", secret)]);
-    let p = srv.port;
-    // From outside: no Origin, no cookie, and any body type.
-    let form = ["Content-Type: application/x-www-form-urlencoded"];
-    assert_eq!(call(p, "POST", "/hooks/wabcde", &form, br#"{"msg": "up"}"#).status, 401);
-    assert_eq!(call(p, "POST", "/hooks/wnone?token=s3cret", &form, b"{}").status, 404);
-    let bearer = ["Authorization: Bearer s3cret"];
-    assert_eq!(call(p, "POST", "/hooks/wabcde", &bearer, br#"{"msg": "up"}"#).status, 200);
-    assert_eq!(call(p, "POST", "/hooks/wabcde?token=s3cret", &[], br#"{"msg": "down"}"#).status, 200);
-    // A webhook route takes 256 KB at most, and only POST.
-    let big = format!("{{\"msg\": \"{}\"}}", "x".repeat(300 << 10));
-    assert_eq!(call(p, "POST", "/hooks/wabcde?token=s3cret", &[], big.as_bytes()).status, 413);
-    assert_eq!(call(p, "GET", "/hooks/wabcde?token=s3cret", &[], b"").status, 401);
-    let bodies = std::fs::read_dir(srv.home.join("data/seimei/dev/watch")).unwrap().flatten();
-    assert_eq!(bodies.filter(|e| e.file_name().to_string_lossy().ends_with(".body")).count(), 2);
 }
 
 /// An animated GIF keeps its original bytes for chat/downloads and pre-converts an MP4 copy for the model.

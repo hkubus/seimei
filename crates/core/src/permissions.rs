@@ -64,13 +64,12 @@ pub fn configured(cfg: &toml::Table, key: &str) -> String {
 }
 
 /// seimei's own secrets in its data folder, and in the dev server's: always denied, before [approvals] deny_paths.
-pub(crate) const SECRETS: [&str; 11] = [
+pub(crate) const SECRETS: [&str; 10] = [
     "auth.json",
     "unlock",
     "push-vapid.pem",
     "push-vapid.pem.bad",
     "kitty-rc.conf",
-    "hooks.json",
     "signing/",
     "firebase/",
     "apns/",
@@ -511,10 +510,6 @@ mod tests {
         let got = deny_paths(&toml::Table::new());
         assert_eq!(got.len(), SECRETS.len() * 2);
         assert!(got.contains(&format!("{data}/auth.json")) && got.contains(&format!("{data}/dev/signing/")), "{got:?}");
-        assert!(
-            got.contains(&format!("{data}/hooks.json")) && got.contains(&format!("{data}/dev/hooks.json")),
-            "{got:?}"
-        );
         assert!(got.contains(&format!("{data}/apns/")) && got.contains(&format!("{data}/dev/apns/")), "{got:?}");
         assert!(got.contains(&format!("{data}/secrets/")) && got.contains(&format!("{data}/dev/secrets/")), "{got:?}");
     }

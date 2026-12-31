@@ -21,7 +21,6 @@ pub mod events;
 pub mod export;
 pub mod files;
 pub mod harness;
-pub mod hooks;
 pub mod memory;
 pub mod metrics;
 pub mod paths;

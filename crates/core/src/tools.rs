@@ -1966,22 +1966,16 @@ impl Tools {
                     timeout,
                     session: Value::Null,
                     by: String::new(),
-                    auth: arg(a, "auth"),
-                    fields: match &a["fields"] {
-                        Value::Array(f) => f.iter().map(|f| as_text(f).trim().to_string()).collect(),
-                        f => as_text(f).split(',').map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect(),
-                    },
                     shikigami: vec![],
                     sessions: vec![],
                     bundle: flag(&a["bundle"]),
                     owner_thread: thread_id.map(String::from),
                 };
                 let wakes = WAKES.contains(&rule.trigger.as_str());
-                let hook = rule.trigger == "webhook";
                 let note_trigger = NOTE_TRIGGERS.contains(&rule.trigger.as_str());
                 // An unknown trigger is the first thing to hear about, then a missing title or note.
                 let known = self.watches.triggers().iter().any(|(t, _)| *t == rule.trigger);
-                if !wakes && !hook && known {
+                if !wakes && known {
                     if note_trigger {
                         if rule.title.trim().is_empty() && rule.note.trim().is_empty() {
                             return text("A rule needs a title for its ping, or a note to wake you.", true);
@@ -2026,7 +2020,7 @@ impl Tools {
                     Ok(card) => card,
                     Err(e) => return text(&format!("Could not add: {e}"), true),
                 };
-                // A shell command or a door to the internet waits for the user's card, whatever the permission mode, as seimei's other cards do.
+                // A shell command waits for the user's card, whatever the permission mode, as seimei's other cards do.
                 if let Some(card) = card {
                     // A blocking thread: it may wait on the runtime.
                     let who = thread_id.and_then(|id| self.pool.thread_name(id)).unwrap_or_else(|| "seimei".into());
@@ -2051,15 +2045,6 @@ impl Tools {
                 }
                 if wakes {
                     return text(&format!("Added {}.", Watches::wake_line(&r, now())), false);
-                }
-                if hook {
-                    return text(
-                        &format!(
-                            "Added {}.\nThe user finds its URL and secret on their Watches page: tell them to set both in the sender, and never ask for the secret.",
-                            Watches::wake_line(&r, now())
-                        ),
-                        false,
-                    );
                 }
                 text(
                     &format!(

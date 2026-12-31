@@ -72,11 +72,10 @@ fn bad_request() -> Response {
     text(StatusCode::BAD_REQUEST, "Bad request.")
 }
 
-/// Request body caps: plugin webhooks, before login, watch webhooks, for a message with pictures, and for the rest.
+/// Request body caps: plugin webhooks, before login, for a message with pictures, and for the rest.
 const PLUGIN_HOOK_BODY: usize = 16 << 10;
 const PUBLIC_BODY: usize = 64 << 10;
 const SEND_BODY: usize = 40 << 20;
-const HOOK_BODY: usize = 256 << 10;
 const BODY: usize = 1 << 20;
 
 /// Everything else needs a session. The page at / decides between the app and the login screen itself.
@@ -874,7 +873,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/swarms/{id}/close", post(swarms::close))
         .route("/api/watches", get(threads::watches))
         .route("/api/watches/{id}/remove", post(threads::watch_remove))
-        .route("/hooks/{id}", post(hook))
         .route("/api/gallery", get(threads::gallery))
         .route("/api/sessions/{pid}/adopt", post(session_adopt))
         .route("/api/sessions/{pid}", get(session))
@@ -1013,11 +1011,8 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let path_str = req.uri().path();
     let key = (method.as_str(), path_str);
-    // Inbound webhooks bypass user login and Origin checks: watch rules (/hooks/{id}) accept any body type up to 256 KiB, while plugin webhooks (/hooks/{plugin}/{target}) require JSON up to 16 KiB.
-    let hook_tail = if method == Method::POST { path_str.strip_prefix("/hooks/") } else { None };
-    let plugin_hook = hook_tail.is_some_and(|rest| rest.contains('/'));
-    let watch_hook = hook_tail.is_some() && !plugin_hook;
-    let hook = watch_hook || plugin_hook;
+    // Inbound plugin webhooks (/hooks/{plugin}/{target}) bypass user login and Origin checks; each plugin enforces its own auth and requires JSON up to 16 KiB.
+    let plugin_hook = method == Method::POST && path_str.strip_prefix("/hooks/").is_some_and(|rest| rest.contains('/'));
     // In-process MCP over localhost HTTP: never reachable via an external Host, authenticated by its own per-session bearer token.
     let mcp = path_str.starts_with("/_mcp/");
     if mcp && !matches!(host, "127.0.0.1" | "localhost" | "::1") {
@@ -1025,7 +1020,7 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     }
     // Never trust the peer address: cloudflared connects from localhost too.
     let public = mcp
-        || hook
+        || plugin_hook
         || PUBLIC.contains(&key)
         || DEVICE_PUBLIC.contains(&key)
         || (method == Method::GET && path_str.starts_with("/static/"));
@@ -1051,16 +1046,15 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         let key = (method.as_str(), path);
         let declared: usize =
             req.headers().get(header::CONTENT_LENGTH).and_then(|h| h.to_str().ok()?.parse().ok()).unwrap_or(0);
-        let hook_cap = if plugin_hook { PLUGIN_HOOK_BODY } else { HOOK_BODY };
-        if hook && declared > hook_cap {
+        if plugin_hook && declared > PLUGIN_HOOK_BODY {
             return text(StatusCode::PAYLOAD_TOO_LARGE, "too large");
         }
-        if public && !mcp && !hook && declared > PUBLIC_BODY {
+        if public && !mcp && !plugin_hook && declared > PUBLIC_BODY {
             return text(StatusCode::PAYLOAD_TOO_LARGE, "too large");
         }
         // A bearer token is never sent on its own, so the app's calls need no Origin; cookies do.
         let app_call = mcp
-            || hook
+            || plugin_hook
             || DEVICE_PUBLIC.contains(&key)
             || (app.auth.is_some() && Auth::bearer_str(req.headers()).is_some());
         // Uploads stream raw bytes; the Origin check is what keeps other sites out.
@@ -1070,15 +1064,13 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
             _ => "application/json",
         };
         let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
-        if !watch_hook && ((!app_call && !app.origins.contains(origin)) || !content_type_is(req.headers(), body_type)) {
+        if (!app_call && !app.origins.contains(origin)) || !content_type_is(req.headers(), body_type) {
             return text(StatusCode::FORBIDDEN, "forbidden");
         }
         // Body caps that also hold for chunked bodies. Uploads cap their own stream.
         if path != "/api/upload" {
             let cap = if plugin_hook {
                 PLUGIN_HOOK_BODY
-            } else if watch_hook {
-                HOOK_BODY
             } else if public && !mcp {
                 PUBLIC_BODY
             } else if path == "/api/send" || (path.starts_with("/api/threads/") && path.ends_with("/send")) {
@@ -1133,21 +1125,6 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
         h.insert("strict-transport-security", HeaderValue::from_static("max-age=31536000"));
     }
     resp
-}
-
-/// A webhook delivery: its watch rule checks the signature or token, and fires.
-async fn hook(
-    State(app): Shared,
-    UrlPath(id): UrlPath<String>,
-    Query(q): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let headers: Vec<(String, String)> =
-        headers.iter().filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string()))).collect();
-    let d = seimei_core::hooks::Delivery { headers: &headers, token: q.get("token").map(String::as_str), body: &body };
-    let (status, said) = app.watches.delivery(&id, &d, now());
-    text(StatusCode::from_u16(status).unwrap_or(StatusCode::OK), said)
 }
 
 /// The JSON object of a request body; anything else is a 400.

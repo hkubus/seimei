@@ -1,5 +1,5 @@
-//! The watch tool's cards: a rule that runs a shell command (command_exits) or opens a webhook is added only once the user approves it.
-//! A denied or expired card leaves no rule and no webhook secret.
+//! The watch tool's cards: a rule that runs a shell command (command_exits) is added only once the user approves it.
+//! A denied or expired card leaves no rule.
 
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ async fn add(app: &seimei_server::App, mut args: Value, answer: Option<bool>) ->
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rule_that_runs_a_command_or_opens_a_webhook_waits_for_its_card() {
+async fn a_rule_that_runs_a_command_waits_for_its_card() {
     let base = std::env::temp_dir().join(format!("seimei-watchcards-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (state, work) = (base.join("state"), base.join("work"));
@@ -46,24 +46,6 @@ async fn a_rule_that_runs_a_command_or_opens_a_webhook_waits_for_its_card() {
     let short = Duration::from_millis(300);
     let usual = seimei_core::approvals::WAIT;
     let rules = |trigger: &str| app.watches.rules().into_iter().filter(|r| r["trigger"] == trigger).count();
-    let hooks = || std::fs::read_to_string(state.join("hooks.json")).unwrap_or_default();
-
-    // A webhook: denied and expired, nothing is kept; approved, the rule and its secret are.
-    let hook = json!({"trigger": "webhook", "auth": "token", "note": "tell me what broke"});
-    let (said, card) = add(&app, hook.clone(), Some(false)).await;
-    assert_eq!(said, "Not added: the user denied the card.");
-    let card = card.unwrap();
-    assert_eq!(card["target"], "open a webhook that senders outside can call");
-    assert!(card["detail"].as_str().unwrap().contains("Its note to seimei: tell me what broke"), "{card}");
-    wait(short);
-    assert_eq!(add(&app, hook.clone(), None).await.0, "Not added: the user expired the card.");
-    wait(usual);
-    assert_eq!((rules("webhook"), hooks().contains("secret")), (0, false));
-    let (said, _) = add(&app, hook, Some(true)).await;
-    assert!(said.starts_with("Added w"), "{said}");
-    let id = app.watches.rules().into_iter().find(|r| r["trigger"] == "webhook").unwrap()["id"].clone();
-    let secret = app.watches.hooks.secret(id.as_str().unwrap()).unwrap();
-    assert!(hooks().contains(&secret) && !said.contains(&secret));
 
     // A time rule asks nothing.
     let (said, card) = add(&app, json!({"trigger": "time", "target": "10m", "note": "look"}), None).await;
@@ -104,7 +86,6 @@ async fn a_rule_that_runs_a_command_or_opens_a_webhook_waits_for_its_card() {
         "title": "t".repeat(120), "note": "n".repeat(2000)});
     let (said, card) = add(&app, huge, Some(true)).await;
     assert!(said.starts_with("Could not add: the card could not show all of it") && card.is_none(), "{said}");
-    assert_eq!(rules("webhook"), 1);
 
     drop(env);
     let _ = std::fs::remove_dir_all(&base);

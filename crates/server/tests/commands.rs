@@ -172,8 +172,6 @@ async fn slash_commands_execute_inline_and_unknown_paths_pass_through() {
         check: String::new(),
         timeout: None,
         session: Value::Null,
-        auth: String::new(),
-        fields: vec![],
         by: String::new(),
         shikigami: vec![],
         sessions: vec![],
