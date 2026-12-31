@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use http::HeaderMap;
 use openssl::bn::BigNumContext;
 use openssl::derive::Deriver;
 use openssl::ec::{EcGroup, EcKey, EcPoint, PointConversionForm};
@@ -132,6 +133,53 @@ fn es256(input: &str, key: &EcKey<Private>) -> String {
 /// A short url-safe stand-in for a tag as a collapse key: 32 characters of its hash.
 fn tag_hash(tag: &str) -> String {
     b64url(&openssl::sha::sha256(tag.as_bytes())).chars().take(32).collect()
+}
+
+/// Whether an HTTP request originated from a desktop app or desktop web browser rather than a phone or unknown caller.
+/// Unknown or missing headers default to false so tests and CLI callers keep notifications enabled.
+pub fn is_pc_client(headers: &HeaderMap) -> bool {
+    if let Some(client) = headers.get("x-seimei-client").and_then(|v| v.to_str().ok()).map(str::trim) {
+        if client.eq_ignore_ascii_case("desktop") || client.eq_ignore_ascii_case("pc") {
+            return true;
+        }
+        if client.eq_ignore_ascii_case("mobile")
+            || client.eq_ignore_ascii_case("phone")
+            || client.eq_ignore_ascii_case("ios")
+            || client.eq_ignore_ascii_case("android")
+        {
+            return false;
+        }
+    }
+    let Some(ua) = headers.get("user-agent").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let lower = ua.to_ascii_lowercase();
+    if lower.starts_with("seimei-desktop") {
+        return true;
+    }
+    const MOBILE_MARKERS: &[&str] = &[
+        "iphone",
+        "ipad",
+        "ipod",
+        "android",
+        "mobile",
+        "seimei-ios",
+        "seimei-android",
+        "cfnetwork",
+        "darwin",
+        "okhttp",
+        "dalvik",
+    ];
+    if MOBILE_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    lower.contains("mozilla/5.0")
+        && (lower.contains("linux")
+            || lower.contains("windows")
+            || lower.contains("macintosh")
+            || lower.contains("x11")
+            || lower.contains("cros"))
 }
 
 /// A push app's endpoint: https, or http on loopback when `allow_loopback` is enabled (tests).
@@ -1008,6 +1056,10 @@ struct State {
     keyed: HashMap<String, u32>,
     /// Project threads that already sent a push during their current user turn.
     thread_pushed_turn: HashSet<String>,
+    /// Whether the active Main turn originated from a PC client.
+    main_turn_from_pc: bool,
+    /// Project threads whose active turn originated from a PC client.
+    thread_turn_from_pc: HashSet<String>,
     /// Recent non-approval push fingerprints -> timestamp, to drop back-to-back duplicates.
     recent_pushes: HashMap<(String, String, String, String), f64>,
 }
@@ -1175,7 +1227,44 @@ impl Push {
 
     /// Resets per-turn push suppression when a new user turn begins in a project thread.
     pub fn begin_thread_turn(&self, thread: &str) {
-        self.st.lock().unwrap().thread_pushed_turn.remove(thread);
+        self.begin_turn(Some(thread), false);
+    }
+
+    /// Records whether the active turn on Main (`None`) or a project thread (`Some(id)`) started from PC.
+    /// Also clears per-turn duplicate suppression for a project thread.
+    pub fn begin_turn(&self, thread: Option<&str>, from_pc: bool) {
+        let mut s = self.st.lock().unwrap();
+        match thread {
+            Some(id) => {
+                s.thread_pushed_turn.remove(id);
+                if from_pc {
+                    s.thread_turn_from_pc.insert(id.to_string());
+                } else {
+                    s.thread_turn_from_pc.remove(id);
+                }
+            }
+            None => s.main_turn_from_pc = from_pc,
+        }
+    }
+
+    /// Clears the active turn's PC-origin state when a turn finishes or resets.
+    pub fn end_turn(&self, thread: Option<&str>) {
+        let mut s = self.st.lock().unwrap();
+        match thread {
+            Some(id) => {
+                s.thread_turn_from_pc.remove(id);
+            }
+            None => s.main_turn_from_pc = false,
+        }
+    }
+
+    /// Whether the active turn on Main (`None`) or a project thread (`Some(id)`) originated from PC.
+    pub fn turn_from_pc(&self, thread: Option<&str>) -> bool {
+        let s = self.st.lock().unwrap();
+        match thread {
+            Some(id) => s.thread_turn_from_pc.contains(id),
+            None => s.main_turn_from_pc,
+        }
     }
 
     /// Returns false when an identical non-approval push was already dispatched within `DEDUP_WINDOW`.
@@ -1450,6 +1539,9 @@ impl Push {
         key: Option<&str>,
         reply: bool,
     ) -> usize {
+        if reply && self.turn_from_pc(thread) {
+            return 0;
+        }
         let only = if reply {
             let view = match thread {
                 Some(tid) => format!("thread:{tid}"),
@@ -1566,10 +1658,13 @@ impl Push {
     }
 
     /// A project thread's answer, titled with its name, to phones without the app open; Reply answers in the thread.
-    /// Skipped when this thread already sent a push during the current turn (via `notify` or an earlier reply block).
+    /// Skipped when this thread already sent a push during the current turn or the user sent from PC.
     pub fn thread(self: &Arc<Self>, id: &str, name: &str, text: &str) -> usize {
-        if self.st.lock().unwrap().thread_pushed_turn.contains(id) {
-            return 0;
+        {
+            let s = self.st.lock().unwrap();
+            if s.thread_pushed_turn.contains(id) || s.thread_turn_from_pc.contains(id) {
+                return 0;
+            }
         }
         let data = json!({"kind": level_channel("normal"), "tag": format!("thread:{id}"), "thread": id,
                           "title": chars(name, 120), "body": chars(text.trim(), 600), "alert": 1, "tab": "chat"});
@@ -2098,6 +2193,97 @@ mod tests {
         assert!(!err.contains("tk_super_secret"), "token must never appear in error: {err}");
 
         assert!(read_ntfy_token(&dir.join("missing")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn is_pc_client_classifies_desktop_browsers_mobile_and_unknown_headers() {
+        let mk = |pairs: &[(&str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(
+                    http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    http::header::HeaderValue::from_str(v).unwrap(),
+                );
+            }
+            h
+        };
+
+        // Explicit desktop client header and desktop app User-Agent.
+        assert!(is_pc_client(&mk(&[("x-seimei-client", "desktop")])));
+        assert!(is_pc_client(&mk(&[("x-seimei-client", "PC")])));
+        assert!(is_pc_client(&mk(&[("user-agent", "seimei-desktop/0.2.0")])));
+        assert!(is_pc_client(&mk(&[("user-agent", "Seimei-Desktop/1.0")])));
+
+        // Explicit mobile client header overrides a desktop browser User-Agent.
+        assert!(!is_pc_client(&mk(&[
+            ("x-seimei-client", "mobile"),
+            ("user-agent", "Mozilla/5.0 (X11; Linux x86_64) Firefox/128.0"),
+        ])));
+        assert!(!is_pc_client(&mk(&[("x-seimei-client", "ios")])));
+        assert!(!is_pc_client(&mk(&[("x-seimei-client", "android")])));
+
+        // Desktop web browsers on Linux, Windows, macOS, and ChromeOS.
+        for ua in [
+            "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        ] {
+            assert!(is_pc_client(&mk(&[("user-agent", ua)])), "expected PC for {ua}");
+        }
+
+        // Mobile apps, mobile browsers, and unknown/CLI callers stay conservative (false).
+        for ua in [
+            "Seimei/1.0 CFNetwork/1496.0.7 Darwin/23.5.0",
+            "Seimei-iOS/1.0",
+            "Seimei-Android/1.0",
+            "okhttp/4.12.0",
+            "Dalvik/2.1.0 (Linux; U; Android 14; Pixel 8)",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+            "curl/8.5.0",
+            "python-requests/2.32.0",
+            "",
+        ] {
+            assert!(!is_pc_client(&mk(&[("user-agent", ua)])), "expected mobile/unknown for {ua}");
+        }
+        assert!(!is_pc_client(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn turn_origin_tracks_main_and_threads_independently() {
+        let dir = std::env::temp_dir().join(format!("seimei-turn-origin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("e.jsonl")).unwrap());
+        let p = Push::new(
+            events,
+            None,
+            Fcm::new(dir.join("none.json")),
+            WebPush::new(dir.join("vapid.pem"), "x"),
+            Apns::new(dir.join("apns")),
+        );
+
+        assert!(!p.turn_from_pc(None));
+        assert!(!p.turn_from_pc(Some("t1")));
+
+        p.begin_turn(None, true);
+        assert!(p.turn_from_pc(None));
+        assert!(!p.turn_from_pc(Some("t1")));
+
+        p.begin_turn(Some("t1"), true);
+        assert!(p.turn_from_pc(Some("t1")));
+        assert!(!p.turn_from_pc(Some("t2")));
+
+        p.end_turn(None);
+        assert!(!p.turn_from_pc(None));
+        assert!(p.turn_from_pc(Some("t1")));
+
+        p.begin_turn(Some("t1"), false);
+        assert!(!p.turn_from_pc(Some("t1")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

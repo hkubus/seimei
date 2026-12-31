@@ -1729,6 +1729,14 @@ fn sse(ev: &Value) -> Bytes {
     Bytes::from(buf)
 }
 
+/// Stable presence key for a connected client: paired device or cookie session with auth, or a synthetic desktop/client key without auth.
+fn presence_client(app: &App, headers: &HeaderMap) -> Option<String> {
+    match &app.auth {
+        Some(a) => a.client_of(headers),
+        None => Some(if seimei_core::push::is_pc_client(headers) { "anon:pc".into() } else { "anon:client".into() }),
+    }
+}
+
 async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     let last: i64 = headers
         .get("last-event-id")
@@ -1739,8 +1747,8 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
         .unwrap_or(0);
     let mut sub = app.events.subscribe_client();
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
-    // A phone or browser with its stream open has the app on screen, so it gets no pushes meanwhile.
-    let device = app.auth.as_ref().and_then(|a| a.client_of(&headers));
+    // A phone, desktop app, or browser with its stream open has the app on screen, so it gets no pushes meanwhile.
+    let device = presence_client(&app, &headers);
     let alive = tx.clone();
     let opened = app.push.opened(device.as_deref(), Box::new(move || !alive.is_closed()));
     tokio::spawn(async move {
@@ -1987,9 +1995,9 @@ async fn push_ws(
 /// The app tells which view it shows (chat, thread:<id>, another tab, an agent's page): replies skip only the matching view.
 async fn presence(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
     let b = body(&bytes)?;
-    let view = seimei_core::util::chars(&as_text(&b["view"]), 40);
+    let view = seimei_core::util::chars(&as_text(&b["view"]), 80);
     let focused = b.get("focused").and_then(Value::as_bool);
-    let dev = app.auth.as_ref().and_then(|a| a.device_of(&headers).or_else(|| a.browser_of(&headers)));
+    let dev = presence_client(&app, &headers);
     if !view.is_empty() {
         app.push.shows(dev.as_deref(), &view);
     }
@@ -2496,10 +2504,11 @@ pub(crate) async fn decode_images(
     Ok((names, saved))
 }
 
-async fn send(State(app): Shared, bytes: Bytes) -> ApiResult {
+async fn send(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
     let mut b = body(&bytes)?;
     drop(bytes);
-    Ok(ok(send_message(&app, None, &mut b).await?))
+    let from_pc = seimei_core::push::is_pc_client(&headers);
+    Ok(ok(send_message(&app, None, &mut b, from_pc).await?))
 }
 
 /// Shared send handler for Main (`thread = None`) and project threads (`thread = Some(t)`).
@@ -2507,6 +2516,7 @@ pub(crate) async fn send_message(
     app: &Arc<App>,
     thread: Option<&Arc<seimei_core::threads::ProjectThread>>,
     b: &mut Value,
+    from_pc: bool,
 ) -> Result<Value, Response> {
     let said = as_text(&b["text"]).trim().to_string();
     let take_list = |b: &mut Value, k: &str| match b[k].take() {
@@ -2610,13 +2620,13 @@ pub(crate) async fn send_message(
     };
     let mode = b["mode"].as_str().unwrap_or("");
     if disp.busy() && !app.approvals.open_for(tid) && (mode.is_empty() || mode == "queue" || mode == "parallel") {
-        let ev = disp.queue(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
+        let ev = disp.queue_from(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref(), from_pc);
         let id = ev["id"].as_i64().unwrap_or(0);
         touch();
         return Ok(json!({"ok": true, "mode": "queue", "id": id, "event": app.sized(&ev)}));
     }
     app.approvals.chat_for(tid);
-    let ev = disp.send(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref());
+    let ev = disp.send_from(&said, &names, saved, &infos, cid.as_deref(), reply.as_deref(), from_pc);
     let id = ev["id"].as_i64().unwrap_or(0);
     touch();
     Ok(json!({"ok": true, "mode": "dispatcher", "id": id, "event": app.sized(&ev)}))

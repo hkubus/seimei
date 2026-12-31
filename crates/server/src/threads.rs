@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use seimei_core::threads::{CreateThread, ProjectThread, UpdateThread};
 use seimei_core::util::{as_text, chars, flag};
@@ -162,7 +162,7 @@ pub async fn list(State(app): Shared) -> Response {
 }
 
 /// Creates a new project thread immediately ready to chat (no initial message required).
-pub async fn create(State(app): Shared, bytes: Bytes) -> ApiResult {
+pub async fn create(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
     let mut b = body(&bytes)?;
     let name = opt_str(&b, "name").unwrap_or_default();
     let project = opt_str(&b, "project");
@@ -191,7 +191,8 @@ pub async fn create(State(app): Shared, bytes: Bytes) -> ApiResult {
     let has_images = b["images"].as_array().is_some_and(|a| !a.is_empty());
     let has_files = b["files"].as_array().is_some_and(|a| !a.is_empty());
     if has_text || has_images || has_files {
-        let _ = send_message(&app, Some(&t), &mut b).await?;
+        let from_pc = seimei_core::push::is_pc_client(&headers);
+        let _ = send_message(&app, Some(&t), &mut b, from_pc).await?;
     }
     Ok(ok(json!({"thread": app.threads.row(&t)})))
 }
@@ -275,11 +276,12 @@ pub async fn update(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Byt
 }
 
 /// Sends a user message, slash command, or busy-turn queued/steered prompt into a project thread.
-pub async fn send(State(app): Shared, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
+pub async fn send(State(app): Shared, headers: HeaderMap, UrlPath(id): UrlPath<String>, bytes: Bytes) -> ApiResult {
     let t = thread_of(&app, &id)?;
     let mut b = body(&bytes)?;
     drop(bytes);
-    Ok(ok(send_message(&app, Some(&t), &mut b).await?))
+    let from_pc = seimei_core::push::is_pc_client(&headers);
+    Ok(ok(send_message(&app, Some(&t), &mut b, from_pc).await?))
 }
 
 pub async fn stop(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {

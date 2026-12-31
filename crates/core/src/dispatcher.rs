@@ -407,11 +407,26 @@ struct Content {
     images: Vec<(String, String)>,
 }
 
-/// What started a turn: the user's message (its event id) or events (what to call the turn, their class, and optional watch id).
+/// What started a turn: the user's message (its event id, and whether it came from PC) or events (what to call the turn, their class, and optional watch id).
 #[derive(Clone)]
 pub enum Source {
     User(i64),
+    UserPc(i64),
     Event(String, Class, Option<String>),
+}
+
+impl Source {
+    fn user_id(&self) -> Option<(i64, bool)> {
+        match self {
+            Source::User(id) => Some((*id, false)),
+            Source::UserPc(id) => Some((*id, true)),
+            Source::Event(..) => None,
+        }
+    }
+
+    fn is_user(&self) -> bool {
+        matches!(self, Source::User(_) | Source::UserPc(_))
+    }
 }
 
 /// Where an event turn's closing reply goes, by what started it.
@@ -1153,7 +1168,22 @@ impl Dispatcher {
         cid: Option<&str>,
         reply: Option<&Value>,
     ) -> Event {
-        self.post(text, names, images, files, cid, reply, None, None, false)
+        self.send_from(text, names, images, files, cid, reply, false)
+    }
+
+    /// Sends a user message, recording whether it originated from a PC client.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_from(
+        &self,
+        text: &str,
+        names: &[String],
+        images: Vec<(String, String)>,
+        files: &[Value],
+        cid: Option<&str>,
+        reply: Option<&Value>,
+        from_pc: bool,
+    ) -> Event {
+        self.post(text, names, images, files, cid, reply, None, None, false, from_pc)
     }
 
     /// Logs the user's message with a queued mark and runs it as its own turn after the active turn finishes.
@@ -1166,7 +1196,22 @@ impl Dispatcher {
         cid: Option<&str>,
         reply: Option<&Value>,
     ) -> Event {
-        self.post(text, names, images, files, cid, reply, None, None, true)
+        self.queue_from(text, names, images, files, cid, reply, false)
+    }
+
+    /// Queues a user message for the next turn, recording whether it originated from a PC client.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_from(
+        &self,
+        text: &str,
+        names: &[String],
+        images: Vec<(String, String)>,
+        files: &[Value],
+        cid: Option<&str>,
+        reply: Option<&Value>,
+        from_pc: bool,
+    ) -> Event {
+        self.post(text, names, images, files, cid, reply, None, None, true, from_pc)
     }
 
     /// Sends a cross-thread message from Main or another project thread; logged as a user message tagged with `from`.
@@ -1187,12 +1232,14 @@ impl Dispatcher {
 
     /// The voice partner's ask_seimei: the request in the thread as the user's, marked voice, and to the dispatcher with a [voice] tag. Returns its event id: the reply answers it.
     pub fn send_voice(&self, text: &str) -> i64 {
-        self.post(text, &[], vec![], &[], None, None, None, Some(("", false)), false)["id"].as_i64().unwrap_or(0)
+        self.post(text, &[], vec![], &[], None, None, None, Some(("", false)), false, false)["id"].as_i64().unwrap_or(0)
     }
 
     /// What the user said in a direct voice call: in the thread marked spoken, and to the dispatcher with a [voice call] tag and `extra` after it. Returns its event id: the reply answers it.
     pub fn send_spoken(&self, text: &str, extra: &str) -> i64 {
-        self.post(text, &[], vec![], &[], None, None, None, Some((extra, true)), false)["id"].as_i64().unwrap_or(0)
+        self.post(text, &[], vec![], &[], None, None, None, Some((extra, true)), false, false)["id"]
+            .as_i64()
+            .unwrap_or(0)
     }
 
     /// A native-audio turn in a direct voice call (zero ASR): saves the WAV as an upload and shows a voice-message event in chat.
@@ -1289,6 +1336,7 @@ impl Dispatcher {
         // A voice message: what goes to the dispatcher after the text, and whether the user said it in a direct call.
         voice: Option<(&str, bool)>,
         queued: bool,
+        from_pc: bool,
     ) -> Event {
         let (shown, said) = reply.map(quoted).unwrap_or_default();
         let mut ev = json!({"type": "user", "text": text});
@@ -1381,11 +1429,8 @@ impl Dispatcher {
                 text += &listed.join("\n");
             }
         }
-        let cmd = if queued {
-            Cmd::Queue { text, images, src: Some(Source::User(id)) }
-        } else {
-            Cmd::Deliver { text, images, src: Some(Source::User(id)) }
-        };
+        let src = Some(if from_pc { Source::UserPc(id) } else { Source::User(id) });
+        let cmd = if queued { Cmd::Queue { text, images, src } } else { Cmd::Deliver { text, images, src } };
         let _ = self.tx.send(cmd);
         ev
     }
@@ -2649,6 +2694,7 @@ impl Turns {
         self.held = None;
         self.own = None;
         self.events.set_turn(Map::new());
+        self.d.tools.push.end_turn(self.d.thread_id());
     }
 
     /// Whether the active turn is a watch or autonomous event turn whose quiet ack ("ok" or empty) stays silent.
@@ -2694,6 +2740,10 @@ impl Turns {
 
     async fn session_loop(&mut self, h: &mut dyn Harness, rx: &mut mpsc::UnboundedReceiver<Cmd>) -> String {
         self.prepare_raw_pending();
+        if !self.pending.is_empty() {
+            let from_pc = self.inputs.iter().rev().find_map(Source::user_id).is_some_and(|(_, pc)| pc);
+            self.d.tools.push.begin_turn(self.d.thread_id(), from_pc);
+        }
         if let Err(e) = flush_pending(&mut self.pending, h) {
             return e;
         }
@@ -3223,7 +3273,7 @@ impl Turns {
         self.idle_due = None;
         self.idle_disconnect_due = None;
         self.stopping = false;
-        let is_user = matches!(src, Some(Source::User(_)));
+        let is_user = src.as_ref().is_some_and(Source::is_user);
         // While offline, hold raw text without consuming compacted/handoff files or mutating fired_triggers.
         if !self.connected {
             self.set(None, Some(true));
@@ -3237,6 +3287,11 @@ impl Turns {
         let text = self.prepare_text(text, is_user, !images.is_empty(), !self.busy);
         if !self.busy {
             self.direct_tools = 0;
+            if let Some((_, from_pc)) = src.as_ref().and_then(Source::user_id) {
+                self.d.tools.push.begin_turn(self.d.thread_id(), from_pc);
+            } else if matches!(src, Some(Source::Event(..))) {
+                self.d.tools.push.begin_turn(self.d.thread_id(), false);
+            }
         }
         self.just_compacted = false;
         let content = Content { text, images };
@@ -3912,16 +3967,13 @@ impl Turns {
         if !took.is_empty() {
             self.own = None;
         }
-        let user = took.iter().rev().find_map(|s| match s {
-            Source::User(id) => Some(*id),
-            Source::Event(..) => None,
-        });
+        let user = took.iter().rev().find_map(Source::user_id);
         for s in &took {
             if let Source::Event(_, c, _) = s {
                 self.class = self.class.max(*c);
             }
         }
-        if let Some(id) = user {
+        if let Some((id, from_pc)) = user {
             self.route_held(false);
             let mut carried_tools = 0usize;
             let mut carried_thoughts = 0usize;
@@ -3945,9 +3997,7 @@ impl Turns {
                 }
             }
             self.event_turn_started = None;
-            if let Some(ts) = &self.d.scope {
-                self.d.tools.push.begin_thread_turn(&ts.id);
-            }
+            self.d.tools.push.begin_turn(self.d.thread_id(), from_pc);
             let mut turn = Map::new();
             turn.insert("lane".into(), json!("c"));
             turn.insert("re".into(), json!(id));
@@ -3974,6 +4024,7 @@ impl Turns {
                     (self.own.take().unwrap_or_else(|| "a notice from the agent".into()), None)
                 }
             };
+            self.d.tools.push.begin_turn(self.d.thread_id(), false);
             self.event_turn_started = Some(crate::util::now());
             let mut turn = Map::new();
             turn.insert("lane".into(), json!("t"));
@@ -6615,6 +6666,55 @@ mod tests {
                 ("all good".to_string(), true),
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_origin_tracks_pc_mobile_and_event_transitions() {
+        let (dir, events, mut t) = test_turns("");
+        t.connected = true;
+        let push = t.d.tools.push.clone();
+
+        // PC user message sets turn_from_pc on deliver and keeps it across multi-step turns until end/clear_turn.
+        let u1 = events.add(serde_json::json!({"type": "user", "text": "from pc"})).unwrap()["id"].as_i64().unwrap();
+        assert!(t.deliver("from pc".into(), vec![], Some(super::Source::UserPc(u1))).is_some());
+        assert!(push.turn_from_pc(None), "deliver primes pc origin before first step");
+        t.step();
+        assert!(push.turn_from_pc(None));
+        // Second model step in the same turn preserves PC origin.
+        t.step();
+        assert!(push.turn_from_pc(None));
+        let _ = t.end(None, 0);
+        assert!(!push.turn_from_pc(None), "turn end clears pc origin");
+
+        // Subsequent phone message keeps turn_from_pc false.
+        let u2 = events.add(serde_json::json!({"type": "user", "text": "from phone"})).unwrap()["id"].as_i64().unwrap();
+        assert!(t.deliver("from phone".into(), vec![], Some(super::Source::User(u2))).is_some());
+        t.step();
+        assert!(!push.turn_from_pc(None));
+        // Mid-turn steer from PC flips origin to PC once committed by step().
+        let u3 = events.add(serde_json::json!({"type": "user", "text": "steer pc"})).unwrap()["id"].as_i64().unwrap();
+        assert!(t.deliver("steer pc".into(), vec![], Some(super::Source::UserPc(u3))).is_some());
+        assert!(!push.turn_from_pc(None), "busy steer waits for step() before flipping origin");
+        t.step();
+        assert!(push.turn_from_pc(None));
+        let _ = t.end(None, 0);
+        assert!(!push.turn_from_pc(None));
+
+        // Event turn starts with turn_from_pc = false even if begin_turn(None, true) had been left set.
+        push.begin_turn(None, true);
+        assert!(
+            t.deliver(
+                "[seimei] watch fired".into(),
+                vec![],
+                Some(super::Source::Event("watch fired".into(), super::Class::Other, None))
+            )
+            .is_some()
+        );
+        assert!(!push.turn_from_pc(None));
+        t.step();
+        assert!(!push.turn_from_pc(None));
+        let _ = t.end(None, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

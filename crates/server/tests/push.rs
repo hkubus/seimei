@@ -1047,3 +1047,399 @@ async fn ntfy_emits_seimei_app_click_header_with_thread_target() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].1.get("click").unwrap().to_str().unwrap(), "seimei://chat?thread=338b0d0c");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pc_originated_turns_suppress_reply_and_thread_pushes_even_when_closed() {
+    let (f, addr) = fake().await;
+    let d = dir("pc-origin");
+    let events = Arc::new(EventLog::open(&d.join("e.jsonl")).unwrap());
+    let auth = Arc::new(Auth::with_brand(&d, "https://seimei.example", "kuro"));
+    let phone = pair(&auth, "pixel");
+    auth.set_push(&phone, Some(json!({"ws": seimei_core::push::secret_hash("s3cr3t")})));
+    let ntfy = Ntfy::new(NtfyConfig {
+        url: format!("http://{addr}/ntfy"),
+        topic: "pc-origin-topic".into(),
+        token_file: None,
+        click_url: Some("https://seimei.example".into()),
+        enabled: true,
+    });
+    let p = Push::with_ntfy(
+        events.clone(),
+        Some(auth.clone()),
+        Fcm::new(d.join("none.json")),
+        WebPush::new(d.join("vapid.pem"), "x"),
+        Apns::new(d.join("apns")),
+        ntfy,
+        "kuro",
+    );
+    tokio::spawn(p.clone().run());
+    settle().await;
+    let (_ws_id, mut ws_rx) = p.stream.connect(&phone);
+
+    // Simulate desktop client opening, sending a turn, then closing before the reply lands.
+    let desk_tok = auth.new_session("password", "seimei-desktop/0.2.0", None);
+    let mut desk_hdrs = HeaderMap::new();
+    desk_hdrs.insert("cookie", format!("{}={desk_tok}", auth.cookie).parse().unwrap());
+    let desk_id = auth.client_of(&desk_hdrs).unwrap();
+    let open_id = p.opened(Some(&desk_id), Box::new(|| true));
+    p.begin_turn(None, true);
+    p.begin_turn(Some("t1"), true);
+    p.closed(Some(&desk_id), open_id);
+    assert!(!p.is_open(&desk_id), "desktop is closed before replies arrive");
+
+    // Reply notification on Main and auto/notify replies on thread t1 are suppressed even though desktop is closed.
+    assert_eq!(p.ping("kuro replied", "main answer", "normal", None, true), 0);
+    assert_eq!(p.thread("t1", "scout", "thread answer"), 0);
+    assert_eq!(p.ping_for(Some("t1"), "scout", "thread notify reply", "normal", None, true), 0);
+    settle().await;
+    assert!(ws_rx.try_recv().is_err(), "paired phone must not get reply pushes for PC turns");
+    assert!(took_ntfy(&f).is_empty(), "ntfy must not get reply pushes for PC turns");
+
+    // Non-reply notifications (reply=false), watch pings, and approval cards still fire while closed.
+    assert_eq!(p.ping("disk alert", "95% full", "urgent", None, false), 2);
+    settle().await;
+    assert!(ws_rx.try_recv().is_ok(), "non-reply ping reaches phone");
+    assert_eq!(took_ntfy(&f).len(), 1, "non-reply ping reaches ntfy");
+
+    assert_eq!(p.ping_for(Some("t1"), "worker done", "finished build", "normal", None, false), 2);
+    settle().await;
+    assert!(ws_rx.try_recv().is_ok(), "non-reply thread ping reaches phone");
+    assert_eq!(took_ntfy(&f).len(), 1, "non-reply thread ping reaches ntfy");
+
+    let _ = events.add(json!({"type": "approval", "aid": "a-pc-1", "who": "seimei", "action": "command",
+                      "target": "run a command", "detail": "git push"}));
+    settle().await;
+    let approval_frame: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+    assert_eq!(approval_frame["tag"], "approval:a-pc-1");
+    assert_eq!(took_ntfy(&f).len(), 1, "approval card still reaches ntfy when closed");
+
+    // A separate thread started from phone still pushes normally while t1 is suppressed.
+    p.begin_turn(Some("t2"), false);
+    assert_eq!(p.thread("t2", "mobile-thread", "hello from phone turn"), 2);
+    settle().await;
+    let t2_frame: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+    assert_eq!(t2_frame["tag"], "thread:t2");
+    assert_eq!(took_ntfy(&f).len(), 1);
+
+    // Next turn from phone on Main and t1 resumes reply pushes normally.
+    p.begin_turn(None, false);
+    p.begin_turn(Some("t1"), false);
+    assert_eq!(p.ping("kuro replied", "phone main answer", "normal", None, true), 2);
+    assert_eq!(p.thread("t1", "scout", "phone thread answer"), 2);
+    settle().await;
+    assert!(ws_rx.try_recv().is_ok());
+    assert!(ws_rx.try_recv().is_ok());
+    assert_eq!(took_ntfy(&f).len(), 2);
+
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_cookie_presence_and_pc_notify_tool_behavior() {
+    use seimei_core::dispatcher;
+    use seimei_core::plugins::Plugins;
+
+    let (f, fake_addr) = fake().await;
+    let base = dir("http-presence");
+    let (state, work) = (base.join("state"), base.join("work"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://localhost:{port}");
+
+    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
+    let auth = Arc::new(Auth::with_brand(&state, &origin, "kuro"));
+    auth.set_password("supersecret1");
+    let ntfy = Ntfy::new(NtfyConfig {
+        url: format!("http://{fake_addr}/ntfy"),
+        topic: "cookie-presence".into(),
+        token_file: None,
+        click_url: Some(origin.clone()),
+        enabled: true,
+    });
+    let push = Push::with_ntfy(
+        events.clone(),
+        Some(auth.clone()),
+        Fcm::new(state.join("nofcm.json")),
+        WebPush::new(state.join("vapid.pem"), &origin),
+        Apns::new(state.join("noapns")),
+        ntfy,
+        "kuro",
+    );
+    tokio::spawn(push.clone().run());
+    let plugins = Arc::new(Plugins::load_at(&toml::Table::new(), &state, "", &[]));
+    let disp: toml::Table =
+        format!("model = \"opus\"\ncwd = \"{}\"\nname = \"seimei-test\"\n", work.display()).parse().unwrap();
+    let app = Arc::new(
+        seimei_server::App::new(seimei_server::Setup {
+            events: events.clone(),
+            auth: Some(auth.clone()),
+            origins: HashSet::from([origin.clone()]),
+            web: Some(state.join("noweb")),
+            state: state.clone(),
+            push: push.clone(),
+            dispatcher: dispatcher::Config::new(&disp, "default", "test machine", true),
+            shikigami: "default".into(),
+            terminal: String::new(),
+            plugins,
+            asr: None,
+            voice: seimei_core::voice::Config::from_toml(None),
+            memory: seimei_core::memory::Config::default(),
+            theme: Default::default(),
+        })
+        .unwrap(),
+    );
+    let server_handle = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let _ = axum::serve(listener, seimei_server::router(app)).await;
+        }
+    });
+
+    async fn raw_post(port: u16, path: &str, headers: &[(&str, &str)], body: &Value) -> (u16, String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let payload = body.to_string();
+        let mut req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            payload.len()
+        );
+        for (k, v) in headers {
+            req += &format!("{k}: {v}\r\n");
+        }
+        req += "\r\n";
+        req += &payload;
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, head.to_string(), resp_body.to_string())
+    }
+
+    async fn open_sse(port: u16, headers: &[(&str, &str)]) -> tokio::net::TcpStream {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut req =
+            format!("GET /api/stream?after=0 HTTP/1.1\r\nHost: localhost:{port}\r\nAccept: text/event-stream\r\n");
+        for (k, v) in headers {
+            req += &format!("{k}: {v}\r\n");
+        }
+        req += "\r\n";
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = s.read(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(head.starts_with("HTTP/1.1 200"), "unexpected SSE response: {head}");
+        s
+    }
+
+    // 1. Cookie-authenticated GPUI desktop login.
+    let (status, head, _) = raw_post(
+        port,
+        "/api/auth/password",
+        &[("User-Agent", "seimei-desktop/0.2.0"), ("X-Seimei-Client", "desktop")],
+        &json!({"password": "supersecret1"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let cookie = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("set-cookie").then(|| v.trim().split(';').next().unwrap().to_string())
+        })
+        .expect("set-cookie header");
+    let mut cookie_hdrs = HeaderMap::new();
+    cookie_hdrs.insert("cookie", cookie.parse().unwrap());
+    let browser_id = auth.client_of(&cookie_hdrs).expect("cookie resolves to b:<hash>");
+    assert!(browser_id.starts_with("b:"));
+
+    // 2. Opening /api/stream with the cookie marks the desktop session open and suppresses ntfy.
+    let sse_stream =
+        open_sse(port, &[("Cookie", &cookie), ("User-Agent", "seimei-desktop/0.2.0"), ("X-Seimei-Client", "desktop")])
+            .await;
+    settle().await;
+    assert!(push.is_open(&browser_id), "cookie SSE stream must mark desktop open");
+    assert_eq!(push.ping("kuro replied", "in chat", "normal", None, true), 0);
+    settle().await;
+    assert!(took_ntfy(&f).is_empty(), "focused cookie desktop on chat suppresses ntfy");
+
+    // 3. POST /api/presence updates view and focus for the cookie session.
+    let (status, _, _) = raw_post(
+        port,
+        "/api/presence",
+        &[("Cookie", &cookie), ("User-Agent", "seimei-desktop/0.2.0"), ("X-Seimei-Client", "desktop")],
+        &json!({"view": "agents", "focused": true}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(push.is_open(&browser_id));
+    // Off-chat view allows reply ping on Main to reach ntfy, while approval stays suppressed (window still open).
+    assert_eq!(push.ping("kuro replied", "switched to agents", "normal", None, true), 1);
+    settle().await;
+    assert_eq!(took_ntfy(&f).len(), 1);
+
+    let (status, _, _) =
+        raw_post(port, "/api/presence", &[("Cookie", &cookie)], &json!({"view": "chat", "focused": false})).await;
+    assert_eq!(status, 200);
+    assert!(!push.is_open(&browser_id), "unfocused cookie desktop counts as away");
+    let _ = events.add(json!({"type": "approval", "aid": "a-unfocus", "who": "seimei", "action": "command",
+                      "target": "run a command", "detail": "ls"}));
+    settle().await;
+    assert_eq!(took_ntfy(&f).len(), 1, "unfocused cookie desktop allows approval push to ntfy");
+
+    // 4. mcp__seimei__notify(reply=true) reports honest PC suppression text when a turn originated from PC.
+    push.begin_turn(None, true);
+    let resp = app
+        .dispatcher
+        .tools()
+        .clone()
+        .handle_for(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "notify",
+                    "arguments": {"title": "kuro replied", "body": "all done", "reply": true}
+                }
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let msg_text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(msg_text.contains("0 phone(s)") && msg_text.contains("PC"), "got: {msg_text}");
+    settle().await;
+    assert!(took_ntfy(&f).is_empty());
+
+    // Non-reply notify tool call still sends even during a PC turn while unfocused.
+    let resp2 = app
+        .dispatcher
+        .tools()
+        .clone()
+        .handle_for(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "notify",
+                    "arguments": {"title": "Watch alert", "body": "deploy finished", "reply": false}
+                }
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let msg_text2 = resp2["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(msg_text2.contains("Sent to 1 phone(s)"), "got: {msg_text2}");
+    settle().await;
+    assert_eq!(took_ntfy(&f).len(), 1);
+
+    drop(sse_stream);
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_nologin_presence_tracks_desktop_stream_and_focus() {
+    use seimei_core::dispatcher;
+    use seimei_core::plugins::Plugins;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (f, fake_addr) = fake().await;
+    let base = dir("http-nologin-presence");
+    let (state, work) = (base.join("state"), base.join("work"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://localhost:{port}");
+
+    let events = Arc::new(EventLog::open(&state.join("events.jsonl")).unwrap());
+    let ntfy = Ntfy::new(NtfyConfig {
+        url: format!("http://{fake_addr}/ntfy"),
+        topic: "nologin-presence".into(),
+        token_file: None,
+        click_url: Some(origin.clone()),
+        enabled: true,
+    });
+    let push = Push::with_ntfy(
+        events.clone(),
+        None,
+        Fcm::new(state.join("nofcm.json")),
+        WebPush::new(state.join("vapid.pem"), &origin),
+        Apns::new(state.join("noapns")),
+        ntfy,
+        "kuro",
+    );
+    let plugins = Arc::new(Plugins::load_at(&toml::Table::new(), &state, "", &[]));
+    let disp: toml::Table =
+        format!("model = \"opus\"\ncwd = \"{}\"\nname = \"seimei-test\"\n", work.display()).parse().unwrap();
+    let app = Arc::new(
+        seimei_server::App::new(seimei_server::Setup {
+            events,
+            auth: None,
+            origins: HashSet::from([origin.clone()]),
+            web: Some(state.join("noweb")),
+            state: state.clone(),
+            push: push.clone(),
+            dispatcher: dispatcher::Config::new(&disp, "default", "test machine", true),
+            shikigami: "default".into(),
+            terminal: String::new(),
+            plugins,
+            asr: None,
+            voice: seimei_core::voice::Config::from_toml(None),
+            memory: seimei_core::memory::Config::default(),
+            theme: Default::default(),
+        })
+        .unwrap(),
+    );
+    let server_handle = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let _ = axum::serve(listener, seimei_server::router(app)).await;
+        }
+    });
+
+    // Open SSE stream as desktop in no-login mode.
+    let mut sse = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!(
+        "GET /api/stream?after=0 HTTP/1.1\r\nHost: localhost:{port}\r\nAccept: text/event-stream\r\nX-Seimei-Client: desktop\r\n\r\n"
+    );
+    sse.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = [0u8; 512];
+    let n = sse.read(&mut buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"));
+    settle().await;
+    assert!(push.is_open("anon:pc"));
+    assert_eq!(push.ping("kuro replied", "in chat", "normal", None, true), 0);
+    settle().await;
+    assert!(took_ntfy(&f).is_empty());
+
+    // Unfocus via /api/presence -> ntfy resumes.
+    let mut post = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let body = json!({"view": "chat", "focused": false}).to_string();
+    let req = format!(
+        "POST /api/presence HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: {origin}\r\nX-Seimei-Client: desktop\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    post.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    post.read_to_end(&mut raw).await.unwrap();
+    assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"));
+    assert!(!push.is_open("anon:pc"));
+    assert_eq!(push.ping("kuro replied", "away now", "normal", None, true), 1);
+    settle().await;
+    assert_eq!(took_ntfy(&f).len(), 1);
+
+    drop(sse);
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}

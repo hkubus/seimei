@@ -1571,10 +1571,13 @@ impl Tools {
             "notify" => {
                 let level = Some(s("level")).filter(|l| !l.is_empty()).unwrap_or("normal".into());
                 let key = Some(s("key")).filter(|k| !k.is_empty());
-                let n =
-                    self.push.ping_for(thread_id, &s("title"), &s("body"), &level, key.as_deref(), a["reply"] == true);
+                let reply = a["reply"] == true;
+                let pc_suppressed = reply && self.push.turn_from_pc(thread_id);
+                let n = self.push.ping_for(thread_id, &s("title"), &s("body"), &level, key.as_deref(), reply);
                 let said = if n > 0 {
                     format!("Sent to {n} phone(s).")
+                } else if pc_suppressed {
+                    "Not sent (0 phone(s)): suppressed because the user sent this message from PC.".into()
                 } else {
                     "Not sent: no paired phone with notifications, or the app is in front of the user.".into()
                 };

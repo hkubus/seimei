@@ -117,7 +117,7 @@ Everything the page shows is an event in `events.jsonl` in the state folder. Cli
 
 Event ids are dense. They start from 1, or from the old last id after the log is cleared. Transient events, `events.flash`, are sent but never stored. The server sends a data ping every 15 seconds, and a client that hears nothing for 40 seconds shows "away". This matters because a suspended server never closes the socket.
 
-Push goes to phones only while they are away, so the server holds approvals and replies while the app is open and focused. Unfocused desktop or browser windows count as away, and watch pings still reach open devices so they are not lost silently. There are four ways to deliver:
+Push goes to phones only while they are away, so the server holds approvals and replies while the app is open and focused. Unfocused desktop or browser windows count as away, and watch pings still reach open devices so they are not lost silently. Replies to messages sent from the desktop app or a desktop browser are skipped on phones even after that window closes, while approval cards and non-reply alerts still follow normal presence. There are four ways to deliver:
 
 - FCM, for builds with a Firebase config.
 - APNs, for the iPhone app. iOS shows the notification from the `aps` part, and a take-back is a background push the app acts on.
