@@ -15,8 +15,7 @@ phone app / web page ──https──> proxy ──> 127.0.0.1:8417  seimei
             │ audit.rs:      every tool call, from the harness's events       │
             │ permissions.rs: harness permission prompts become cards         │
             │ sessions.rs / adopt.rs: the user's own terminal agent sessions  │
-            │ plugins/: desktop, browser, music, queue, watch,                │
-            │   homeassistant, proxmox, pbs, uptimekuma, t3code, peers (MCP)  │
+            │ plugins/: desktop, browser, music, queue, watch, peers (MCP)    │
             └─────────────────────────────────────────────────────────────────┘
                            │ stream-json, ACP or Codex over stdio (crates/proto)
                            ▼
@@ -27,7 +26,7 @@ The workspace has five parts:
 
 - `crates/proto`: the clients for Claude Code's stream-json protocol, ACP and Codex.
 - `crates/core`: state, sessions, the audit log, push and the plugin host.
-- `plugins/*`: one crate per built-in plugin, for desktop, browser, music, queue, watch, homeassistant, proxmox, pbs, uptimekuma, t3code and peers.
+- `plugins/*`: one crate per built-in plugin, for desktop, browser, music, queue, watch and peers.
 - `crates/server`: the HTTP routes. The web page in `web/` is built into the binary.
 - `crates/seimei`: the binary, with serve, setup, update and the account commands.
 
@@ -84,8 +83,6 @@ A dsh web session gets the same socket at `$XDG_RUNTIME_DIR/seimei/dsh/<id>.sock
 - Hand off and adopt work when an `[agents]` entry runs `agy` over ACP. The session goes on as a shikigami on that agent, through `session/load` on the same id and folder. A row's `pid` is a key, so adopt signals the `holder` process the row also carries. `agy` does not lock a conversation against a second process, so its own process ends before the shikigami loads the conversation. If the shikigami then fails to start, the session opens again in a terminal on the server. Without such an agent, Hand off is hidden and adopt refuses.
 - Take over and Open on server resume such a shikigami's conversation in a terminal with `agy --conversation <id>`.
 
-**The user's T3 Code threads** list next to them, as kind "t3code", whenever `[plugins.t3code]` is configured with its external MCP URL and token. seimei reads, messages and interrupts them over T3 Code's streamable HTTP MCP endpoint (`t3_thread_list`, `t3_thread_read`, `t3_thread_send`, `t3_thread_interrupt`), and polls `t3_thread_read` from the last item position. Settled threads are left out unless `settled = true`. Each thread also gets a peer messaging socket at `$XDG_RUNTIME_DIR/seimei/t3code/<id>.sock`, mode 600. On each watcher poll, active unsettled threads also mirror onto the task board with `source = "t3code"` and mark `done` once settled.
-
 A message to the dispatcher or a shikigami during its turn cuts in at once, as the terminal's "send now" does. A tool call that runs finishes first.
 
 While the dispatcher runs a long task in chat, `POST /api/send` defaults busy messages to `mode: "queue"` (accepting explicit `mode: "steer"`, and routing legacy `mode: "parallel"` from older clients to `queue`). `mode: "queue"` holds follow-up messages in `Turns::queued` and runs each as its own turn once the active turn finishes. `mode: "steer"` delivers the message directly into the running turn. If the dispatcher is idle or waiting on an approval card, busy sends fall back to the main dispatcher.
@@ -104,7 +101,6 @@ A watch rule pings the user, or wakes the dispatcher with its own note, when som
 
 - **Ping and event rules** fire on a shikigami or session that finishes, fails or asks, or on a plugin's trigger. `shikigami_*` and `session_*` rules can ping with a title, wake the dispatcher with a note, or both; `session_idle` also fires when an active session fails. Watch pings reach paired devices even when the app is open, and flash an in-app notice on open streams. They expire after their hours.
 - **command_exits** runs a shell command at nice 19 once the user approves its card, in a session of its own, with its output in `watch/<id>.out`. The exit code goes to `watch/<id>.exit`, and the dispatcher wakes with it and the last lines. Remove stops the command's process group.
-- **webhook** opens `POST /hooks/<id>` to senders outside, once the user approves the card the watch tool raises. A delivery proves itself with an HMAC of its body or with a token, and each one fires the rule: its title pings the user with the event and the JSON fields the rule names, and its note wakes the dispatcher with them fenced. The secret lives in `hooks.json`, with the delivery ids taken in the last 30 days, or the signatures of senders that name none, and shows only on the Watches page. The body goes to `watch/<id>-<time>-<random>.body`. A rule takes at most 24 deliveries a day. [security.md](security.md) has the proofs and limits.
 - **time** wakes the dispatcher at a local time or after a delay, and again every so often when it repeats. A time that passed while seimei was down fires once at the next start and says it came late. With `check`, seimei runs that shell command at nice 19 after a user approval card (with optional `timeout`, 5 to 300s, default 30s), stores its last stdout hash, truncated output and exit status, records the first exit-0 tick silently as baseline, skips waking the dispatcher when a subsequent tick exits 0 with unchanged stdout, and wakes with its exit code and fenced output when it exits non-zero or stdout changes.
 - **after_reboot** holds a note for the first start on a new boot. A shikigami leaves one with its own after_reboot tool.
 - **after_restart** holds a note for the next start of seimei (after a deploy settles through verify, or a plain restart). It expires after its hours. A one-shot `after_restart` file in the state folder also wakes the dispatcher once on startup and is deleted atomically.
@@ -162,7 +158,7 @@ seimei keeps its config in `~/.config/seimei/` and its state in `~/.local/share/
 | `~/.local/state/seimei/seimei.log` | the OpenRC service's log |
 | `$XDG_RUNTIME_DIR/seimei/browser.sock` | the browser connector's socket |
 
-The state folder holds events, the session id, workers, project threads (`threads.json`, `threads/<id>/notes.md`, `threads/<id>.jsonl`), tasks, notes, `auth.json`, uploads and the audit log. `swarms.json` holds the swarms (named groups of shikigami with a shared goal and message board; a member carries its swarm id in its worker record). `watches.json` holds watch rules, `hooks.json` holds webhook secrets, and `boot.json` with `sessions-seen.json` track reboot recovery. `secrets/` holds secrets given on cards (mode 600 in a mode 700 folder). `secrets.json` keeps their labels, times and devices without values. `usage.json` keeps each harness's rate-limit windows under `by_harness`, so one harness never overwrites another's reading. Its top-level `windows`, which the watch reads, belong to the dispatcher's harness. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
+The state folder holds events, the session id, workers, project threads (`threads.json`, `threads/<id>/notes.md`, `threads/<id>.jsonl`), tasks, notes, `auth.json`, uploads and the audit log. `swarms.json` holds the swarms (named groups of shikigami with a shared goal and message board; a member carries its swarm id in its worker record). `watches.json` holds watch rules, and `boot.json` with `sessions-seen.json` track reboot recovery. `secrets/` holds secrets given on cards (mode 600 in a mode 700 folder). `secrets.json` keeps their labels, times and devices without values. `usage.json` keeps each harness's rate-limit windows under `by_harness`, so one harness never overwrites another's reading. Its top-level `windows`, which the watch reads, belong to the dispatcher's harness. Each plugin process uses its session's token on `plugins.sock`. Under systemd the log goes to the journal instead of `seimei.log`.
 
 ## Themes
 
@@ -235,7 +231,6 @@ The code map lists where each part lives. Paths are relative to the repo root.
 - `dsh_web.rs`: the user's sessions in a dsh web server, through its HTTP API.
 - `vibe.rs`: the user's sessions in Vibe, read from its session store.
 - `agy.rs`: the user's sessions in Antigravity CLI, read from its transcript.
-- `t3_code.rs`: T3 Code's streamable HTTP MCP client and session source.
 - `terminal.rs`: types into the user's terminal windows through kitty remote control.
 - `tasks.rs`: the board.
 - `plan.rs`: the `[models]` plan.
@@ -251,7 +246,7 @@ The code map lists where each part lives. Paths are relative to the repo root.
 - `approvals.rs`: cards that wait for the user.
 - `secrets.rs`: the secret tool's card, the files it writes in `secrets/`, and the list and Delete in Settings.
 
-State and the user live in `crates/core/src` too. `events.rs` is the log, next to `auth.rs`, `brand.rs`, `theme.rs`, `push.rs`, `files.rs`, `uploads.rs`, `usage.rs`, `usage_cache.rs`, `cost.rs`, `metrics.rs`, `watches.rs`, `hooks.rs`, `boot.rs`, `archive.rs`, `aliases.rs`, `wake.rs`, `deploys.rs` and `util.rs`. `cost.rs` and `usage_cache.rs` track spend and prompt-cache hit and invalidation rates with persistent disk caches across harnesses. They separate idle expiries, stale replicas and prompt shrinks across Claude Code, Antigravity CLI and Codex transcripts.
+State and the user live in `crates/core/src` too. `events.rs` is the log, next to `auth.rs`, `brand.rs`, `theme.rs`, `push.rs`, `files.rs`, `uploads.rs`, `usage.rs`, `usage_cache.rs`, `cost.rs`, `metrics.rs`, `watches.rs`, `boot.rs`, `archive.rs`, `aliases.rs`, `wake.rs`, `deploys.rs` and `util.rs`. `cost.rs` and `usage_cache.rs` track spend and prompt-cache hit and invalidation rates with persistent disk caches across harnesses. They separate idle expiries, stale replicas and prompt shrinks across Claude Code, Antigravity CLI and Codex transcripts.
 
 Dictation, voice and plugins:
 

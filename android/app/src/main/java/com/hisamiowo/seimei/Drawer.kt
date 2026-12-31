@@ -45,8 +45,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.ClipEntry
-import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -452,21 +450,11 @@ private fun ahead(t: Double): String {
     }
 }
 
-private val WATCH_GROUPS = listOf("time" to "Timers", "exits" to "When it exits", "hook" to "Webhooks", "reboot" to "After reboot", "ping" to "Pings")
+private val WATCH_GROUPS = listOf("time" to "Timers", "exits" to "When it exits", "reboot" to "After reboot", "ping" to "Pings")
 
 @Composable
 fun WatchesTab(vm: Seimei) {
     var menu by remember { mutableStateOf<JSONObject?>(null) }
-    val clip = LocalClipboard.current
-    val scope = rememberCoroutineScope()
-    val copy = { label: String, text: String, secret: Boolean ->
-        menu = null
-        val data = android.content.ClipData.newPlainText(label, text)
-        // ClipDescription.EXTRA_IS_SENSITIVE: Android 13 and later keep a secret out of the clipboard preview.
-        if (secret) data.description.extras = android.os.PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
-        scope.launch { clip.setClipEntry(ClipEntry(data)) }
-        vm.snack = "Copied"
-    }
     val scroll = rememberScrollState()
     LaunchedEffect(scroll) { snapshotFlow { scroll.value > 0 }.collect { vm.lifted = it } }
     if (vm.watches.isEmpty()) {
@@ -489,19 +477,6 @@ fun WatchesTab(vm: Seimei) {
     }
     menu?.let { w ->
         Sheet({ menu = null }, w.str("title")) {
-            // A webhook's URL and secret: only this page shows the secret, never seimei.
-            w.optJSONObject("hook")?.takeIf { it.str("secret").isNotEmpty() }?.let { h ->
-                val url = vm.prefs.server.trimEnd('/') + h.str("path")
-                val secret = h.str("secret")
-                if (h.str("auth") == "token") {
-                    WatchOpt(Icons.copy, "Copy URL", "send the secret as Authorization: Bearer") { copy("URL", url, false) }
-                    WatchOpt(Icons.copy, "Copy secret", "the bearer token") { copy("secret", secret, true) }
-                    WatchOpt(Icons.copy, "Copy URL with token", "for a sender that cannot set a header") { copy("URL", "$url?token=$secret", true) }
-                } else {
-                    WatchOpt(Icons.copy, "Copy URL", "the payload URL, with content type JSON") { copy("URL", url, false) }
-                    WatchOpt(Icons.copy, "Copy secret", "the sender signs each delivery with it") { copy("secret", secret, true) }
-                }
-            }
             WatchOpt(Icons.trash, "Remove", "${vm.brand} will be notified.") {
                 menu = null
                 vm.removeWatch(w.str("id"))
@@ -551,7 +526,7 @@ private fun WatchRow(w: JSONObject, i: Int, n: Int, onClick: () -> Unit) {
                         Text(ownerName, style = MaterialTheme.typography.labelSmall, color = x.text2, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                // A timer shows when it rings; a command and a reboot note how long ago they were set, a webhook its last delivery; a ping has no time of its own
+                // A timer shows when it rings; a command and a reboot note how long ago they were set; a ping has no time of its own
                 val time = if (g == "time") due(at) else if (at > 0 && g != "ping") short(at) else ""
                 if (time.isNotEmpty()) Text(time, Modifier.padding(start = 8.dp),
                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), color = x.text3)

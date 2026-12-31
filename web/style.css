@@ -2011,8 +2011,6 @@ textarea.sfield { min-height: 120px; max-height: 40dvh; overflow-y: auto; }
 }
 
 /* Fork-only styles (migrated from m3x.css and post-m3x overrides) */
-.tr .tbadge { flex: none; font-size: 11px; line-height: 16px; font-weight: 500; padding: 1px 7px; border-radius: var(--shape-full); background: var(--container-high); color: var(--text-2); }
-.tgrp.needs .tr .tbadge { background: color-mix(in srgb, var(--on-warn-container) 12%, transparent); color: var(--on-warn-container); }
 
 /* Off-screen unread-above floating pill at the top of the chat viewport */
 .up-ping {

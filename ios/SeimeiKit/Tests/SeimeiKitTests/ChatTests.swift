@@ -147,21 +147,19 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(hit?.text, "p95 latency peaked at 412 ms")
     }
 
-    func testWatchRuleParsesGroupsAndWebhook() {
-        let hook = WatchRule(json: [
-            "id": "w-hook",
-            "group": "hook",
-            "title": "CI deploy webhook",
-            "sub": "GitHub Actions",
-            "running": false,
-            "hook": ["path": "/hooks/ci", "secret": "s3cr3t", "auth": "hmac"],
+    func testWatchRuleParsesGroups() {
+        let legacy = WatchRule(json: [
+            "id": "w-exits",
+            "group": "exits",
+            "title": "cargo test",
+            "sub": "check exit",
+            "running": true,
+            "hook": ["path": "/hooks/legacy", "secret": "ignored", "auth": "token"],
         ])
-        XCTAssertEqual(hook?.id, "w-hook")
-        XCTAssertEqual(hook?.group, "hook")
-        XCTAssertEqual(hook?.title, "CI deploy webhook")
-        XCTAssertEqual(hook?.hookPath, "/hooks/ci")
-        XCTAssertEqual(hook?.hookSecret, "s3cr3t")
-        XCTAssertEqual(hook?.hookAuth, "hmac")
+        XCTAssertEqual(legacy?.id, "w-exits")
+        XCTAssertEqual(legacy?.group, "exits")
+        XCTAssertEqual(legacy?.title, "cargo test")
+        XCTAssertEqual(legacy?.running, true)
 
         let timer = WatchRule(json: [
             "id": "w-time",
@@ -179,12 +177,12 @@ final class ChatTests: XCTestCase {
 
     func testSecretEntryAuditAndGalleryModels() {
         let secret = SecretEntry(json: [
-            "name": "ha_token",
-            "label": "Home Assistant",
+            "name": "api_token",
+            "label": "Service API",
             "by": "meimei",
             "t": 1_700_000_000.0,
         ])
-        XCTAssertEqual(secret?.name, "ha_token")
+        XCTAssertEqual(secret?.name, "api_token")
         XCTAssertEqual(secret?.by, "meimei")
         XCTAssertEqual(secret?.when, 1_700_000_000.0)
 
@@ -254,52 +252,6 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(session?.uiState, "ask")
         XCTAssertEqual(parseContextCap("400k"), 400_000)
         XCTAssertEqual(parseContextCap("1m"), 1_000_000)
-    }
-
-    func testMirroredT3CodeTaskParsing() {
-        let old = Date().timeIntervalSince1970 - 5 * 86400
-        let board = TaskBoard(json: [
-            "projects": [["name": "seimei", "paused": false]],
-            "tasks": [
-                [
-                    "id": "t3:11223344",
-                    "project": "seimei",
-                    "title": "Sync active threads",
-                    "owner": "t3code (model-a)",
-                    "state": "paused",
-                    "pos": 1,
-                    "source": "t3code",
-                    "branch": "feat/t3code-tasks-sync",
-                    "session_pid": 17_179_869_200,
-                    "since": old,
-                    "updated": old,
-                ],
-                [
-                    "id": "t3:55667788",
-                    "project": "seimei",
-                    "title": "Bare owner thread",
-                    "owner": "t3code",
-                    "state": "review",
-                    "pos": 2,
-                    "source": "t3code",
-                ],
-            ],
-            "archived": 0,
-        ])
-        XCTAssertEqual(board.tasks.count, 2)
-        let first = board.tasks[0]
-        XCTAssertTrue(first.isT3Code)
-        XCTAssertNil(first.worker)
-        XCTAssertEqual(first.branch, "feat/t3code-tasks-sync")
-        XCTAssertEqual(first.sessionPid, 17_179_869_200)
-        XCTAssertEqual(first.displayOwner, "model-a")
-        XCTAssertEqual(first.stale, 0)
-
-        let second = board.tasks[1]
-        XCTAssertTrue(second.isT3Code)
-        XCTAssertEqual(second.displayOwner, "")
-        XCTAssertNil(second.sessionPid)
-        XCTAssertEqual(board.now().review.count, 1)
     }
 
     func testActivitySummaryAndAllChartSpecs() {

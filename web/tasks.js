@@ -3,7 +3,7 @@
 // All tasks: one row per project; done items fold into "N done", and work done over a day ago goes to the Archived row.
 // The user ticks their own tasks (with Undo); a task with a shikigami opens its page.
 import { $, el, svg, post, keep, snack, clock, plural, wearShape, getJSON, dayLabel, ICON, createArchiveView } from './util.js';
-import { openWorker, openSession, marked } from './agents.js';
+import { openWorker, marked } from './agents.js';
 import { swarmTaskChip } from './swarms.js';
 
 let board = keep.read('tasks') || { tasks: [], projects: [], archived: 0 };
@@ -111,25 +111,14 @@ function bar(t) {
   return b;
 }
 
-const isT3 = (t) => t?.source === 't3code';
-
-function ownerLabel(t) {
-  if (!isT3(t)) return t.owner;
-  const m = t.owner?.match(/^t3code \((.+)\)$/);
-  if (m) return m[1];
-  return t.owner === 't3code' ? '' : t.owner;
-}
-
 function metaParts(t, showProject) {
   const out = [];
-  if (showProject && isT3(t) && t.project) out.push(t.project);
-  if (t.branch) out.push(t.branch);
-  const o = ownerLabel(t);
+  const o = t.owner;
   if (o && o !== 'you' && (showProject || o !== t.project)) out.push(o);
   return out;
 }
 
-// Supporting text with the board id or source badge pinned in its own non-shrinking slot.
+// Supporting text with the board id pinned in its own non-shrinking slot.
 function sub(parts, t, { ref = false } = {}) {
   const wrap = el('span', 'ts-row');
   const s = el('span', 'ts');
@@ -138,7 +127,6 @@ function sub(parts, t, { ref = false } = {}) {
     s.append(p);
   });
   wrap.append(s);
-  if (isT3(t)) wrap.append(el('span', 'tbadge', 'T3 Code'));
   const chip = swarmTaskChip(t);
   if (chip) wrap.append(chip);
   if (ref && t?.id?.startsWith('#')) wrap.append(el('span', 'ref', t.id));
@@ -147,7 +135,6 @@ function sub(parts, t, { ref = false } = {}) {
 
 // Days since a parked item (paused, or of a paused project) was touched, when that is STALE or more
 function stale(t) {
-  if (t.source) return 0;
   const parked = t.state === 'paused' || board.projects.some((p) => p.paused && p.name === t.project);
   const idle = Date.now() / 1000 - Math.max(t.since || 0, t.updated || 0);
   return t.state !== 'done' && parked && idle >= STALE ? Math.floor(idle / 86400) : 0;
@@ -159,9 +146,7 @@ const untouched = (days) => el('span', 'sw', `untouched ${days} days`);
 function row(t, kind, parts, { tile = true, run = false, cls = '', q = '' } = {}) {
   const r = el('div', `tr k-${kind}${cls}`);
   if (t.id != null) r.dataset.task = t.id;
-  const open = t.worker
-    ? () => openWorker(t.worker)
-    : (t.session_pid != null && t.state !== 'done' ? () => openSession(t.session_pid) : null);
+  const open = t.worker ? () => openWorker(t.worker) : null;
   if (open) {
     r.classList.add('go');
     r.tabIndex = 0;

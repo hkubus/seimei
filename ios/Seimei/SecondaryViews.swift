@@ -363,13 +363,7 @@ struct TasksView: View {
 
     private func taskSubtitle(_ task: TaskItem, suffix: String? = nil, includeProject: Bool) -> String {
         var parts: [String] = []
-        if includeProject && task.isT3Code && !task.project.isEmpty {
-            parts.append(task.project)
-        }
-        if let branch = task.branch, !branch.isEmpty {
-            parts.append(branch)
-        }
-        let owner = task.displayOwner
+        let owner = task.owner
         if !owner.isEmpty && !task.isYou && (includeProject || owner != task.project) {
             parts.append(owner)
         }
@@ -386,8 +380,7 @@ struct TasksView: View {
     ) -> some View {
         let fg = warm ? t.onWarnContainer : (task.isDone ? t.text3 : t.text)
         let subFg = warm ? t.onWarnContainer.opacity(0.8) : t.text3
-        let liveSessionPid: Int64? = (!task.isDone ? task.sessionPid : nil)
-        let canTap = task.worker != nil || liveSessionPid != nil || task.isYou
+        let canTap = task.worker != nil || task.isYou
         let card = VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 12) {
                 taskGlyph(task: task, kind: kind, warm: warm)
@@ -405,17 +398,6 @@ struct TasksView: View {
                     }
                 }
                 Spacer(minLength: 4)
-                if task.isT3Code {
-                    Text("T3 Code")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(warm ? t.onWarnContainer : t.text2)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            warm ? t.onWarnContainer.opacity(0.14) : t.containerHigh,
-                            in: Capsule()
-                        )
-                }
                 // A task of a swarm wears its chip, tapping it opens the swarm.
                 if !task.swarmTitle.isEmpty {
                     Button { model.openSwarm(task.swarmId) } label: {
@@ -458,8 +440,6 @@ struct TasksView: View {
                 Button {
                     if let wid = task.worker {
                         model.openWorker(wid)
-                    } else if let pid = liveSessionPid {
-                        model.openSession(pid)
                     } else if task.isYou {
                         model.toggleTask(task)
                     }
@@ -484,13 +464,6 @@ struct TasksView: View {
                     model.openWorker(wid)
                 } label: {
                     Label("Open shikigami", systemImage: "sparkles")
-                }
-            }
-            if let pid = liveSessionPid {
-                Button {
-                    model.openSession(pid)
-                } label: {
-                    Label("Open T3 Code thread", systemImage: "arrow.up.right.square")
                 }
             }
         }
@@ -562,8 +535,6 @@ struct TasksView: View {
             $0.title.lowercased().contains(q)
                 || $0.project.lowercased().contains(q)
                 || $0.id.lowercased().contains(q)
-                || ($0.branch?.lowercased().contains(q) ?? false)
-                || ($0.source?.lowercased().contains(q) ?? false)
         }
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
@@ -619,7 +590,7 @@ struct TasksView: View {
                 ForEach(Array(hits.enumerated()), id: \.element.id) { idx, item in
                     taskCard(
                         item, kind: "done",
-                        sub: [item.project, item.branch, item.displayOwner != item.project && !item.isYou ? item.displayOwner : nil, whenText(item.doneAt)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{00B7} "),
+                        sub: [item.project, item.owner != item.project && !item.isYou ? item.owner : nil, whenText(item.doneAt)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " \u{00B7} "),
                         shape: segmentShape(index: idx, count: hits.count),
                         warm: false, showBar: false
                     )
@@ -982,7 +953,7 @@ struct FilesView: View {
     }
 }
 
-// MARK: - Watches Screen (Grouped + Action Sheet with Webhook Secret Copy)
+// MARK: - Watches Screen (Grouped + Action Sheet)
 
 struct WatchesView: View {
     @Bindable var model: Model
@@ -992,7 +963,6 @@ struct WatchesView: View {
     private let groups: [(key: String, title: String)] = [
         ("time", "Timers"),
         ("exits", "When it exits"),
-        ("hook", "Webhooks"),
         ("reboot", "After reboot"),
         ("ping", "Pings"),
     ]
@@ -1119,29 +1089,6 @@ private struct WatchActionsSheet: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 6) {
-                if !rule.hookSecret.isEmpty {
-                    let base = model.server.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                    let url = base + rule.hookPath
-                    if rule.hookAuth == "token" {
-                        actionRow("doc.on.doc", "Copy URL", "send the secret as Authorization: Bearer") {
-                            copyValue(url, sensitive: false)
-                        }
-                        actionRow("key", "Copy secret", "the bearer token") {
-                            copyValue(rule.hookSecret, sensitive: true)
-                        }
-                        actionRow("link", "Copy URL with token", "for a sender that cannot set a header") {
-                            copyValue("\(url)?token=\(rule.hookSecret)", sensitive: true)
-                        }
-                    } else {
-                        actionRow("doc.on.doc", "Copy URL", "the payload URL, with content type JSON") {
-                            copyValue(url, sensitive: false)
-                        }
-                        actionRow("key", "Copy secret", "the sender signs each delivery with it") {
-                            copyValue(rule.hookSecret, sensitive: true)
-                        }
-                    }
-                }
-
                 actionRow("trash", "Remove", "\(model.brand) hears that you removed it", destructive: true) {
                     confirmRemove = true
                 }
@@ -1164,18 +1111,8 @@ private struct WatchActionsSheet: View {
                 model.removeWatch(rule.id)
             }
         } message: {
-            Text("\(model.brand) stops hearing this hook. The rule leaves the list.")
+            Text("\(model.brand) stops watching this rule. The rule leaves the list.")
         }
-    }
-
-    private func copyValue(_ value: String, sensitive: Bool) {
-        if sensitive {
-            UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: value]], options: [.localOnly: true])
-        } else {
-            UIPasteboard.general.string = value
-        }
-        dismiss()
-        model.showToast("Copied")
     }
 
     private func actionRow(_ icon: String, _ title: String, _ sub: String, destructive: Bool = false, action: @escaping () -> Void) -> some View {

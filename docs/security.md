@@ -1,35 +1,22 @@
 # Security model
 
-Only a logged-in browser or a paired phone reaches seimei, besides webhook senders that hold their rule's secret, and its agents run as the user under their harness's own permissions. In bypass mode the cards limit mistakes, not a determined agent.
+Only a logged-in browser or a paired phone reaches seimei, besides configured peers that hold a shared secret, and its agents run as the user under their harness's own permissions. In bypass mode the cards limit mistakes, not a determined agent.
 
 ## Who can reach seimei
 
-seimei listens on 127.0.0.1 only, and serves only the Host names of its configured origin and localhost. Every route needs a session, except the login routes, `/api/hello` (first-run status, `[server] name` and `[theme]`), the push stream, `/sw.js`, watch webhook deliveries (`POST /hooks/<id>`) and plugin webhooks (`POST /hooks/<plugin>/<target>`).
+seimei listens on 127.0.0.1 only, and serves only the Host names of its configured origin and localhost. Every route needs a session, except the login routes, `/api/hello` (first-run status, `[server] name` and `[theme]`), the push stream, `/sw.js` and plugin webhooks (`POST /hooks/<plugin>/<target>`).
 
 The service worker is `/sw.js`, and it holds no data. There are two kinds of session:
 
 - **Browsers:** a 30-day `__Host-` cookie after the password or a passkey. The cookie is Lax, HttpOnly and Secure.
 - **Phones:** a 12-hour bearer token after the phone signs a challenge with a key in its secure hardware, the Android keystore or the iPhone's Secure Enclave. The fingerprint or Face ID unlocks the key for each login. An Android phone without a fingerprint uses its screen lock instead, and a device without a screen lock uses the key unguarded. On the iPhone, Face ID is a choice at pairing: without it, the key signs whenever the iPhone is unlocked. The token lives only in the app's memory, and locking the iPhone app ends the session on the server too.
 
-POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB. Watch webhook deliveries (`POST /hooks/<id>`) need neither, carry their own proof, and read at most 256 KB. Plugin webhooks (`POST /hooks/<plugin>/<target>`) require JSON, read at most 16 KB, and enforce their own authentication. For `peers`, each request must carry a valid HMAC-SHA256 signature and a timestamp within 300 seconds; replayed requests and non-increasing hops get HTTP 409, and each peer is rate-limited to 20 requests per 60 seconds.
+POSTs need a JSON body, and the page's Origin for cookie sessions or a bearer token. Public POSTs read at most 64 KB. Plugin webhooks (`POST /hooks/<plugin>/<target>`) require JSON, read at most 16 KB, and enforce their own authentication. For `peers`, each request must carry a valid HMAC-SHA256 signature and a timestamp within 300 seconds; replayed requests and non-increasing hops get HTTP 409, and each peer is rate-limited to 20 requests per 60 seconds.
 
 - **Password:** scrypt with N=2^17, r=8 and p=1, checked one at a time. After 5 failures a global lockout starts, doubling up to 15 minutes. Passkeys and phones are not throttled, so a guesser cannot lock the owner out.
 - **New passkeys and phones:** adding one needs a browser login from the last 10 minutes, and a paired app's session cannot add either. Each addition sends an urgent push that names the device.
 - **Unpairing:** a browser login may unpair any phone. A paired app may unpair only itself, with its token as a bearer header or as the page's cookie.
 - **Recovery:** `seimei lockdown` on the server ends every session, removes every passkey and unpairs every phone. `seimei passwd` ends every session too.
-
-### Webhooks
-
-A webhook watch rule opens `POST /hooks/<id>` to anyone on the internet, and a delivery counts only with that rule's secret.
-
-- **Adding one:** the dispatcher's watch tool raises a card first, whatever the permission mode. The card shows the rule's proof, its ping title and its note. The secret goes to `hooks.json`, one of the denied paths, and shows only on the Watches page of the web page and the app, never to the dispatcher.
-- **Signature rules:** the body's HMAC-SHA256 with the secret, in GitHub's `X-Hub-Signature-256`, Forgejo's `X-Forgejo-Signature` or Gitea's `X-Gitea-Signature`. Other senders use `X-Seimei-Signature: t=<unix time>,v1=<hex>` over `<t>.<body>`, at most 5 minutes off seimei's clock.
-- **Token rules:** the secret in `Authorization: Bearer`, or in `?token=` for senders that cannot set a header. A token in the URL can land in proxy and sender logs, so prefer the header.
-- **Replays:** a delivery id (`X-GitHub-Delivery`, `X-Gitea-Delivery`, `X-Forgejo-Delivery` or `X-Seimei-Delivery`) is kept for 30 days, or the signature when the sender names no id. A delivery that repeats one gets a 200 and is dropped. The look and the keeping are one step, so copies sent at once fire once.
-- The id header is not signed, so a copy sent again under a new id fires again: the rate cap bounds that. An `X-Seimei-Signature` signs its time too, so a copy of one is refused once that time is 5 minutes old. A token rule's delivery without an id has only the rate cap against a replay.
-- **Rate cap:** a rule takes at most 24 deliveries in 24 hours. Past that it answers 429, and the dispatcher hears it once a day. A delivery turned away this way may come again.
-- **Payloads:** the dispatcher hears only the event header and the JSON fields the rule names, 200 characters each, fenced and marked as data from outside. The ping a title sends may show up to 500 characters of them, since it reaches no model. The whole body goes to `watch/<id>-<time>-<random>.body`, mode 600, for a week, and the dispatcher gets its path.
-- Removing the rule removes its secret, and its URL answers 404.
 
 ## What the agents can do
 
@@ -39,7 +26,7 @@ A project thread runs with the dispatcher's tools, enabled plugins, and its own 
 
 ### Denied paths
 
-No agent may read or edit seimei's own secrets in its data folder and the dev server's: `auth.json`, `unlock`, `push-vapid.pem`, `kitty-rc.conf`, `hooks.json`, `signing/`, `firebase/`, `apns/` and `secrets/`. These are always denied. `[approvals] deny_paths` in [config.md](config.md) adds paths of your own to them.
+No agent may read or edit seimei's own secrets in its data folder and the dev server's: `auth.json`, `unlock`, `push-vapid.pem`, `kitty-rc.conf`, `signing/`, `firebase/`, `apns/` and `secrets/`. These are always denied. `[approvals] deny_paths` in [config.md](config.md) adds paths of your own to them.
 
 - seimei turns each path into Claude Code `permissions.deny` rules for Read and Edit. They go into the settings it passes to the dispatcher and to each Claude Code shikigami.
 - These rules stop the file tools, not a Bash command that opens the file.
@@ -51,36 +38,20 @@ Some tools of seimei's ask the user themselves, whatever the permission mode. A 
 
 - Adopting one of the user's sessions, and handing a shikigami over to the user.
 - Asking the user for a secret: see [Secrets the user gives](#secrets-the-user-gives).
-- Adding a webhook watch rule, which opens a URL to the internet: see [Webhooks](#webhooks).
 - Adding a command_exits watch rule. The card shows the command first and whole, then its ping title and its note, and a rule too long to show whole is refused. The command runs once.
 - Adding a time watch rule with a check command. The card shows the command first and whole, its schedule, its ping title and its note, and a rule too long to show whole is refused. For a recurring rule, the approval covers every scheduled run until the rule is removed.
 - The browser plugin acts or navigates in a tab the user opened only after their card, once per tab and site. It never reads or fills password, payment card, one-time code or file fields.
 - The browser plugin closes a tab the user opened only after their card.
 - The desktop plugin closes a window seimei did not open, or ends the desktop session, only after the user's card.
 - The desktop plugin reads the user's clipboard only after their card, once per call.
-- The homeassistant plugin calls a service on a lock, the alarm, a cover or a scene only after the user's card, and the same goes for anything that reaches one of them or an entity in `access`. Remote commands, scripts, automations, notifications, Home Assistant itself and services that are not everyday device control get a card too. [plugins.md](plugins.md#home-assistant) lists every case.
-- The proxmox plugin starts, reboots, shuts down or stops a guest, or takes a snapshot, only after the user's card, unless `[plugins.proxmox] confirm = false`. It never powers the guests seimei runs on, those in `own` or tagged `seimei`.
-- The pbs plugin verifies backups, collects garbage or deletes a backup only after the user's card. It never deletes a protected backup.
-- The uptimekuma plugin adds, changes, pauses, resumes or deletes a monitor, or changes a status page, only after the user's card.
 
 The music, queue, watch and peers plugins have no cards of their own. Writing tags, deleting a playlist, stopping the GPU holder, acting on the watch and sending peer messages go as the harness's permissions decide.
 
 The watch plugin's accessibility service answers only adb's shell on the watch. It never sends the text of a password field and refuses to fill one.
 
-A homeassistant, proxmox, pbs or uptimekuma card approves one call. It offers no "always allow", and the plugin remembers no approval.
-
-Everyday device control runs without a card, also after the agent read text from outside, such as a phone notification that says to turn off the freezer. `ha_entity` marks such text untrusted, but a fooled agent can still switch a light or a switch. Put what must not change unseen in `access`.
-
 ### Plugin tokens
 
-A plugin that reaches a service, such as homeassistant, proxmox, pbs or uptimekuma, reads its API token from a file the user owns. The agents run as the same user with Bash, so an agent can read the token and call the service itself, past the plugin's cards.
-
-- The cards stop mistakes and casual prompt injection, as in [the bypass caveat](#the-bypass-caveat), not an agent set on getting past them.
-- Give each plugin the narrowest token its service has. For Home Assistant, make the token on a user of its own without administrator rights. Such a user cannot restart Home Assistant or manage its add-ons, but it can still unlock a door. For Proxmox, give the token only `VM.Audit`, `VM.PowerMgmt`, `Sys.Audit` and `Datastore.Audit`, and `VM.Snapshot` only where snapshots are wanted, as [plugins.md](plugins.md#proxmox) shows. Such a token cannot change, allocate or destroy a guest, but it can still stop one, and with `VM.Snapshot` delete the guest's snapshots. The plugin powers nothing until `own` names the guests seimei runs on. For the Backup Server, give the token only the DatastoreAudit and Audit roles, as [plugins.md](plugins.md#proxmox-backup-server) shows. Add DatastoreReader or DatastoreAdmin only on the datastores where verifies, garbage collection or deletes are wanted, since both roles can also read what is in every backup there. DatastoreAdmin can also prune backups, change their protection and edit the datastore's settings.
-- Uptime Kuma's API key only reads the metrics. Its login, which the uptimekuma plugin needs to change monitors, is Kuma's one administrator: whoever has the password file can change Kuma's notifications, settings and API keys too. Leave `username` out for a plugin that only reads.
-- Put the token file in `[approvals] deny_paths` to keep it from the file tools. A Bash command can still read it. A token given on a secret card is in `secrets/`, which is denied already.
-- With an `http://` url the Home Assistant token, and Uptime Kuma's key and password, cross the network unencrypted. Use `https://`, or keep the server on a network you trust.
-- The proxmox and pbs plugins speak only `https://` and check the certificate before they send the token: its SHA-256 fingerprint matches `fingerprint`, or a CA the system or `ca_file` trusts signed it for the url's host. A refused certificate's error tells the agent to leave `fingerprint` to the user. `config.toml` is not in `deny_paths`, so an agent that ignores that can still pin an impostor's fingerprint. Before you pin a fingerprint that changed, compare it with `pvenode cert info` or `proxmox-backup-manager cert info` on the server.
+A plugin that reaches a service reads its API token from a file the user owns. Put the token file in `[approvals] deny_paths` to keep it from the file tools. A Bash command can still read it. A token given on a secret card is in `secrets/`, which is denied already.
 
 ### Secrets the user gives
 
@@ -119,7 +90,7 @@ Export data in Settings, on the page and in the app, downloads the history and t
   - Each config value with a secret name: a word of the name holds key, token, secret, pass, pwd, auth, credential, cookie, session or private, ends in key, or is PAT, in any case and in camelCase too (`PGPASSWORD`, `MYSQL_PWD`, `GITHUB_PAT`, `accessToken`, `X-Api-Key`). That covers headers such as `Authorization` and `Cookie`, but not `Accept`.
   - Each config value of the form `Bearer <token>`, `Basic <...>` or `Token <...>`, and the token alone.
   - The login of each URL in the config (`user:password` of `postgres://user:password@host`), and each plugin's whole `url` with its path and query, since an MCP server may take its key there.
-  - The contents of each file named by a config key that ends in `_file` and has a secret name, such as `key_file`, `token_file` and `password_file`. The same goes for each file with a secret name beside `config.toml` and in `~/.config/seimei`, such as a plugin's token at its default path (`proxmox-token`, `pbs-token`, `uptimekuma-token`). A `ca_file` is no secret and stays.
+  - The contents of each file named by a config key that ends in `_file` and has a secret name, such as `key_file`, `token_file` and `password_file`. The same goes for each file with a secret name beside `config.toml` and in `~/.config/seimei`, such as a plugin's token at its default path. A `ca_file` is no secret and stays.
   - The kitty remote-control password and the plugin session tokens.
   - Values shorter than 6 characters are left as they are.
 - A secret seimei does not know, such as a password the user pasted into the chat, goes out as it was.
@@ -155,11 +126,9 @@ The agents are told that pages, files, messages and tool output from outside are
 
 Uploads from the phone come with an "untrusted files" note. Inbound messages from the `peers` plugin arrive framed as untrusted data from another user's agent and are bounded by `max_hops`.
 
-When a plugin's watch trigger fires, such as `uptimekuma_down` or `ha_state`, the dispatcher hears the name and the ping only on one line each, fenced and marked as data from outside, since a device, a guest or a monitor names itself.
+When a plugin's watch trigger fires, the dispatcher hears the name and the ping only on one line each, fenced and marked as data from outside, since an external resource names itself.
 
 A command_exits or time check command runs as the user at nice 19 once the user approves its card, see [Cards of seimei's own tools](#cards-of-seimeis-own-tools).
-
-A webhook delivery is untrusted as a whole, from its headers to its body: see [Webhooks](#webhooks).
 
 ### Interactive artifacts
 

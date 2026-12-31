@@ -737,16 +737,6 @@ pub struct UploadResponse {
     pub kind: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WatchHook {
-    #[serde(default, deserialize_with = "null_default")]
-    pub path: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub secret: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub auth: String,
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WatchItem {
     pub id: String,
@@ -768,8 +758,6 @@ pub struct WatchItem {
     pub last_checked: Option<f64>,
     #[serde(default)]
     pub state: Option<String>,
-    #[serde(default)]
-    pub hook: Option<WatchHook>,
     #[serde(default)]
     pub owner_thread: Option<String>,
     #[serde(default)]
@@ -1161,7 +1149,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_audit_local_config_watch_hook_and_session_fields() {
+    fn decodes_audit_local_config_watch_and_session_fields() {
         let audit: AuditResponse = serde_json::from_str(
             r#"{"calls":[{"event":"call","t":10.0,"who":"dispatcher","tool":"Bash","input":{"cmd":"ls"},"failed":true}]}"#,
         )
@@ -1172,15 +1160,14 @@ mod tests {
 
         let watch: WatchItem = serde_json::from_str(
             r#"{
-                "id":"hk1","group":"hook","title":"deploy","sub":"POST /hooks/hk1",
-                "running":false,"hook":{"path":"/hooks/hk1","secret":"s3cr3t","auth":"token"}
+                "id":"w1","group":"time","title":"check build","sub":"seimei",
+                "running":false,"hook":{"path":"/hooks/w1","secret":"legacy","auth":"token"}
             }"#,
         )
         .expect("watch decodes");
-        let hook = watch.hook.expect("hook present");
-        assert_eq!(hook.path, "/hooks/hk1");
-        assert_eq!(hook.secret, "s3cr3t");
-        assert_eq!(hook.auth, "token");
+        assert_eq!(watch.id, "w1");
+        assert_eq!(watch.group, "time");
+        assert_eq!(watch.title, "check build");
 
         let local: LocalFileResponse = serde_json::from_str(
             r#"{"kind":"text","name":"a.rs","path":"/tmp/a.rs","size":12,"lines":["fn main() {}"],"truncated":false}"#,

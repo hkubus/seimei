@@ -1,7 +1,7 @@
 // The drawer's quieter pages: the armed watch rules, and every picture and file shown or sent in the chat.
 import { $, S, hooks, brand, el, svg, ago, clock, dayKey, dayLabel, getJSON, snack, view } from './util.js';
 import { sheet, showSheet, closeSheet } from './sheet.js';
-import { COPY, fileChip } from './chat.js';
+import { fileChip } from './chat.js';
 import { postJSON } from './agents.js';
 
 // ---------- watches (crates/core/src/watches.rs rows) ----------
@@ -9,11 +9,10 @@ import { postJSON } from './agents.js';
 export const WATCH_ICON = {
   time: 'M10 2.5h4M12 14.5V10M12 6.5a7.5 7.5 0 1 1 0 15 7.5 7.5 0 0 1 0-15z',
   exits: 'M4 5h16v14H4zM7.5 9.5 10 12l-2.5 2.5M12.5 15H16',
-  hook: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1',
   reboot: 'M12 3v8M7 6.5a7 7 0 1 0 10 0',
   ping: 'M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15L6 16zM10 20.5a2 2 0 0 0 4 0',
 };
-const GROUPS = [['time', 'Timers'], ['exits', 'When it exits'], ['hook', 'Webhooks'], ['reboot', 'After reboot'], ['ping', 'Pings']];
+const GROUPS = [['time', 'Timers'], ['exits', 'When it exits'], ['reboot', 'After reboot'], ['ping', 'Pings']];
 
 S.watches = [];
 let watchFetch = 0;
@@ -59,7 +58,7 @@ function watchRow(w) {
   const top = el('span', 'top');
   top.append(el('b', null, w.title));
   if (w.owner_thread_name) top.append(el('span', 'tag', w.owner_thread_name));
-  // A timer shows when it rings and how soon; a command and a reboot note how long ago they were set, a webhook its last delivery; a ping has no time of its own.
+  // A timer shows when it rings and how soon; a command and a reboot note how long ago they were set; a ping has no time of its own.
   if (w.group === 'time' && w.at) {
     const wt = el('span', 'wtime');
     wt.append(el('time', null, due(w.at)), el('small', null, ahead(w.at)));
@@ -79,32 +78,6 @@ function watchRow(w) {
   return b;
 }
 
-// A row of the menu that copies text for the sender's settings.
-function copyOpt(label, hint, text) {
-  const b = el('button', 'mopt sl');
-  b.type = 'button';
-  const t = el('span', null, label);
-  t.append(el('small', null, hint));
-  b.append(svg(COPY, 22), t);
-  b.addEventListener('click', () => {
-    closeSheet();
-    navigator.clipboard?.writeText(text).then(() => snack('Copied'), () => null);
-  });
-  return b;
-}
-
-// A webhook's URL and secret: only this page shows the secret, never seimei.
-function hookOpts(h) {
-  const url = location.origin + h.path;
-  if (h.auth === 'token') {
-    return [copyOpt('Copy URL', 'send the secret as Authorization: Bearer', url),
-      copyOpt('Copy secret', 'the bearer token', h.secret),
-      copyOpt('Copy URL with token', 'for a sender that cannot set a header', `${url}?token=${h.secret}`)];
-  }
-  return [copyOpt('Copy URL', 'the payload URL, with content type JSON', url),
-    copyOpt('Copy secret', 'the sender signs each delivery with it', h.secret)];
-}
-
 function watchMenu(w) {
   const b = el('button', 'mopt sl');
   b.type = 'button';
@@ -120,7 +93,7 @@ function watchMenu(w) {
     hooks.drawer?.();
     snack('Removed');
   });
-  sheet.body.replaceChildren(el('div', 'mwho', w.title), ...(w.hook?.secret ? hookOpts(w.hook) : []), b);
+  sheet.body.replaceChildren(el('div', 'mwho', w.title), b);
   showSheet('rowmenu');
 }
 

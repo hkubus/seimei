@@ -570,7 +570,6 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         )
 
         let tasksByWorker = indexTasks(input.tasks) { $0.worker.flatMap { $0.isEmpty ? nil : $0 } }
-        let tasksBySession = indexTasks(input.tasks) { $0.sessionPid.flatMap { $0 > 0 ? $0 : nil } }
 
         let dispatcherDetail = resolveDispatcherDetail(input)
         let allItems = buildTaskItems(
@@ -582,8 +581,7 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
             runningWorkers: runningWorkers,
             runningSessions: runningSessions,
             runningThreads: runningThreads,
-            tasksByWorker: tasksByWorker,
-            tasksBySession: tasksBySession
+            tasksByWorker: tasksByWorker
         )
         let visibleItems = Array(allItems.prefix(maxItems))
         let extraCount = max(0, allItems.count - visibleItems.count)
@@ -679,7 +677,7 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
                     return snap(title: cleanLiveLine(worker.name, limit: 64), detail: detail, running: 1, phase: .running, route: .agents)
                 }
                 if let session = runningSessions.first {
-                    let detail = cleanLiveLine(runningSessionDetail(session, linkedTask: tasksBySession[session.pid]), limit: 80)
+                    let detail = cleanLiveLine(runningSessionDetail(session), limit: 80)
                     return snap(title: cleanLiveLine(session.name, limit: 64), detail: detail, running: 1, phase: .running, route: .agents)
                 }
             }
@@ -871,8 +869,7 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         runningWorkers: [WorkerInfo],
         runningSessions: [SessionInfo],
         runningThreads: [ThreadInfo],
-        tasksByWorker: [String: TaskItem],
-        tasksBySession: [Int64: TaskItem]
+        tasksByWorker: [String: TaskItem]
     ) -> [LiveActivityTaskItem] {
         var out: [LiveActivityTaskItem] = []
         func item(
@@ -908,7 +905,7 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
 
         for session in askingSessions {
             let detail = askingSessionDetail(session, fallback: "Waiting for OK")
-            item("session:\(session.pid)", name: session.name, detail: detail, phase: .waiting, linked: tasksBySession[session.pid])
+            item("session:\(session.pid)", name: session.name, detail: detail, phase: .waiting)
         }
 
         if input.dispatcherBusy {
@@ -922,9 +919,8 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         }
 
         for session in runningSessions {
-            let linked = tasksBySession[session.pid]
             item("session:\(session.pid)", name: session.name,
-                 detail: runningSessionDetail(session, linkedTask: linked), phase: .running, linked: linked)
+                 detail: runningSessionDetail(session), phase: .running)
         }
 
         for thread in runningThreads {
@@ -953,16 +949,14 @@ public struct LiveActivitySnapshot: Equatable, Hashable, Codable, Sendable {
         ])
     }
 
-    private static func runningSessionDetail(_ session: SessionInfo, linkedTask: TaskItem? = nil) -> String {
+    private static func runningSessionDetail(_ session: SessionInfo) -> String {
         let project = (!session.project.isEmpty && session.project != session.name) ? session.project : ""
         let model = shortModelName(session.model)
         let projectModel = [project, model].filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
         return firstNonEmpty([
             session.doing,
-            linkedTask?.currentStep ?? "",
             projectModel,
             session.line,
-            (session.via == "t3code" || session.kind == "t3code") ? "T3 Code" : "",
             "Running\u{2026}",
         ])
     }

@@ -1179,7 +1179,6 @@ func watchIcon(_ group: String) -> String {
     switch group {
     case "time": return "clock"
     case "exits": return "terminal"
-    case "hook": return "link"
     case "reboot": return "arrow.clockwise"
     default: return "bell.badge"
     }

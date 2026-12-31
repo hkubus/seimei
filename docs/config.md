@@ -40,32 +40,6 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 | | `shikigami` | `default` | the permission mode and ceiling for shikigami |
 | | `deny_paths` | `[]` | extra paths no agent may read or edit |
 | `[plugins]` | `enabled` | `[]` | the plugins to load |
-| `[plugins.homeassistant]` | `url` | none | Home Assistant's address |
-| | `token_file` | `~/.config/seimei/homeassistant-token` | its long-lived access token |
-| | `ca_file` | none | a PEM file of certificates to trust for it |
-| | `access` | `[]` | more entities that let someone in, such as `switch.gate` |
-| `[plugins.proxmox]` | `url` | none | Proxmox VE's `https://` address |
-| | `node` | none | the node's name, such as `pve` |
-| | `token_id` | none | the API token's id, such as `seimei@pve!seimei` |
-| | `token_file` | `~/.config/seimei/proxmox-token` | the API token's secret |
-| | `fingerprint` | none | the SHA-256 fingerprint of its certificate |
-| | `ca_file` | none | a PEM file of certificates to trust for it |
-| | `own` | `[]` | the ids of the guests seimei runs on, never powered |
-| | `confirm` | `true` | wait for a card before power actions and snapshots |
-| `[plugins.pbs]` | `url` | none | Proxmox Backup Server's `https://` address |
-| | `token_id` | none | the API token's id, such as `seimei@pbs!seimei` |
-| | `token_file` | `~/.config/seimei/pbs-token` | the API token's secret |
-| | `fingerprint` | none | the SHA-256 fingerprint of its certificate |
-| | `ca_file` | none | a PEM file of certificates to trust for it |
-| `[plugins.uptimekuma]` | `url` | none | Uptime Kuma's address |
-| | `token_file` | `~/.config/seimei/uptimekuma-token` | an API key, which reads the metrics |
-| | `username` | none | Kuma's login, without 2FA, to change monitors |
-| | `password_file` | `~/.config/seimei/uptimekuma-password` | that login's password |
-| | `ca_file` | none | a PEM file of certificates to trust for it |
-| `[plugins.t3code]` | `url` | none | T3 Code's external MCP URL |
-| | `token_file` | `~/.config/seimei/t3code-token` | bearer token for the T3 Code MCP server |
-| | `ca_file` | none | a PEM file of certificates to trust for it |
-| | `settled` | `false` | include settled threads in the Sessions list |
 | `[workers]` | `harness` | `claude` | default shikigami harness when summon names none |
 | `[agents.<name>]` | `command`, `args`, `env` | none | an ACP or Codex agent for sessions |
 | | `protocol` | `acp` | `codex` for `codex app-server` |
@@ -134,7 +108,6 @@ The table lists each section's keys, their defaults and what they set. Notes on 
 Notes on the keys:
 
 - `origin` is behind HTTPS, see [reach.md](reach.md). It is also the passkey domain, and the only Host served besides localhost.
-- A webhook watch rule's sender calls `<origin>/hooks/<id>`, so the origin must reach the internet, as a Cloudflare tunnel does. Tailscale serve reaches only the tailnet.
 - `web = false` still runs the plugins, the GPU queue among them.
 - `[server] name` and `[theme]` are returned unauthenticated on `/api/hello` so the login page can render them; avoid sensitive hostnames in `[server] name`.
 - `[theme]` sets defaults for clients that have not picked their own theme or light/dark mode. A hex `accent`/`primary` or any override under `[theme.dark]` or `[theme.light]` builds a custom theme on top of `preset` and derives readable container and foreground tokens. Overrides accept any palette token from `web/themes/` (`surface`, `surface-low`, `container`, `primary`, `text`, `text-2`, `text-3`, `outline`, `ok`, `warn`, `error`, and their `on-*` and `*-container` pairs). Underscores work in place of hyphens, alongside shorthand aliases (`bg`, `fg`, `muted`, `border`, `accent`). Invalid colors or presets log a warning and are ignored.
@@ -153,10 +126,8 @@ Notes on the keys:
 - `[sessions] terminal` opens a session the user takes over, as with "Open on server". It is a command line such as `foot -D {cwd} --title {title}`, and the session's command follows it. The default is `$TERMINAL`'s, else the first one installed of kitty, foot, alacritty, ghostty, wezterm, gnome-terminal, konsole and xfce4-terminal.
 - `[approvals]` takes Claude Code's mode names, see [Permission modes](#permission-modes). Project threads inherit the dispatcher's default harness, model, effort, and permission mode when created and can override each setting per thread.
 - `deny_paths` takes absolute paths or paths under `~`, with a trailing `/` for a folder. seimei's own secrets, which [security.md](security.md) lists, are always denied, and the list adds to them. Claude Code sessions get them all as Read and Edit deny rules.
-- `[plugins] enabled` takes the built-in plugins `desktop`, `browser`, `music`, `queue`, `watch`, `homeassistant`, `proxmox`, `pbs`, `uptimekuma` and `t3code`, and the names of external servers.
+- `[plugins] enabled` takes the built-in plugins `desktop`, `browser`, `music`, `queue`, `watch` and `peers`, and the names of external servers.
 - `[plugins.<name>]` tables configure each plugin, see [plugins.md](plugins.md).
-- `[plugins.homeassistant] access` takes entity ids. A service on one of them, or on a group that holds one, waits for the user's card.
-- `fingerprint` in `[plugins.proxmox]` and `[plugins.pbs]` takes the fingerprint as Proxmox shows it, `AB:CD:...:EF`, in either case and with or without the colons. Without it, only a certificate a trusted CA signed for the url's host passes.
 - Without a key in `[asr] google_key_file` or `[asr] key_file` the mic is not shown, see [asr.md](asr.md). `vocab_max` defaults to 100 and accepts up to 1,000 for Google and `keyterms` models.
 - `zdr` sets OpenRouter's `provider.zdr`. Both default models have such a provider.
 - With every `[asr.sources]` switch off, only the pins in `asr/words.txt` are sent.

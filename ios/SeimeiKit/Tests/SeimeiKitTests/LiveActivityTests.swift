@@ -95,7 +95,6 @@ final class LiveActivityTests: XCTestCase {
         title: String,
         state: String = "running",
         worker: String? = nil,
-        sessionPid: Int64? = nil,
         steps: [(title: String, state: String)] = []
     ) -> TaskItem {
         var json: [String: Any] = [
@@ -106,9 +105,6 @@ final class LiveActivityTests: XCTestCase {
         ]
         if let worker {
             json["worker"] = worker
-        }
-        if let sessionPid {
-            json["session_pid"] = sessionPid
         }
         return TaskItem(json: json)!
     }
@@ -164,8 +160,8 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(snap.routeURL, "seimei://agents")
     }
 
-    func testSingleRunningT3CodeSessionRoutesToAgents() throws {
-        let session = makeSession(pid: 9001, name: "Fix auth race", status: "busy", project: "seimei", via: "t3code")
+    func testSingleRunningExternalSessionRoutesToAgents() throws {
+        let session = makeSession(pid: 9001, name: "Fix auth race", status: "busy", project: "seimei", via: "dsh")
         let input = LiveActivityInput(sessions: [session])
         let snap = try XCTUnwrap(LiveActivitySnapshot.derive(from: input, previous: nil, now: baseNow))
         XCTAssertEqual(snap.phase, .running)
@@ -175,10 +171,10 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(snap.route, .agents)
     }
 
-    func testMultipleRunningAgentsAndT3Threads() throws {
+    func testMultipleRunningAgentsAndExternalSessions() throws {
         let w1 = makeWorker(id: "w1", name: "alpha", state: "running", doing: "Testing", updated: 200)
         let w2 = makeWorker(id: "w2", name: "beta", state: "starting", updated: 150)
-        let s1 = makeSession(pid: 101, name: "ios-island", status: "busy", via: "t3code", updated: 300)
+        let s1 = makeSession(pid: 101, name: "ios-island", status: "busy", via: "dsh", updated: 300)
         let archived = makeWorker(id: "w3", name: "old", state: "running", archived: true)
         let idle = makeSession(pid: 102, name: "idle-shell", status: "idle")
 
@@ -195,7 +191,7 @@ final class LiveActivityTests: XCTestCase {
 
     func testDispatcherPlusRunningAgentsCombinesCountsAndRoutesToChat() throws {
         let w1 = makeWorker(id: "w1", name: "alpha", state: "running")
-        let s1 = makeSession(pid: 202, name: "t3-thread", status: "running", via: "t3code")
+        let s1 = makeSession(pid: 202, name: "ext-session", status: "running", via: "dsh")
         let input = LiveActivityInput(
             brand: "meimei",
             dispatcherBusy: true,
@@ -259,8 +255,8 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(snap.route, .agents)
     }
 
-    func testAskingT3SessionSetsWaitingPhase() throws {
-        let asking = makeSession(pid: 55, name: "Deploy thread", status: "waiting", via: "t3code", waitingFor: "approval")
+    func testAskingExternalSessionSetsWaitingPhase() throws {
+        let asking = makeSession(pid: 55, name: "Deploy thread", status: "waiting", via: "dsh", waitingFor: "approval")
         let input = LiveActivityInput(sessions: [asking])
         let snap = try XCTUnwrap(LiveActivitySnapshot.derive(from: input, previous: nil, now: baseNow))
         XCTAssertEqual(snap.phase, .waiting)
@@ -381,7 +377,7 @@ final class LiveActivityTests: XCTestCase {
                 ["id": "w1", "name": "worker-1", "state": "running", "doing": "Linting"],
             ],
             "sessions": [
-                ["pid": 42, "name": "T3 feature", "status": "busy", "via": "t3code"],
+                ["pid": 42, "name": "External feature", "status": "busy", "via": "dsh"],
             ],
             "events": [
                 [
@@ -488,7 +484,7 @@ final class LiveActivityTests: XCTestCase {
     func testFiveActiveTasksCapItemsAtThreeAndReportExtraCount() throws {
         let w1 = makeWorker(id: "w1", name: "alpha", state: "running", doing: "Building", updated: 400)
         let w2 = makeWorker(id: "w2", name: "beta", state: "running", doing: "Testing", updated: 300)
-        let s1 = makeSession(pid: 101, name: "Fix island", status: "busy", project: "seimei", kind: "t3code", model: "claude-sonnet-4", updated: 250)
+        let s1 = makeSession(pid: 101, name: "Fix island", status: "busy", project: "seimei", kind: "dsh", model: "claude-sonnet-4", updated: 250)
         let t1 = makeThread(id: "t1", name: "Docs cleanup", doing: "Editing README.md", updated: 200)
         let input = LiveActivityInput(
             brand: "meimei",
@@ -624,7 +620,7 @@ final class LiveActivityTests: XCTestCase {
             name: "Fix island",
             status: "busy",
             project: "seimei",
-            kind: "t3code",
+            kind: "dsh",
             model: "claude-sonnet-4-6"
         )
         let snap2 = try XCTUnwrap(LiveActivitySnapshot.derive(

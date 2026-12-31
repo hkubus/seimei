@@ -13,7 +13,7 @@ use gpui::{
 use seimei_client::format::{
     ago, clock_local, day_key, day_label, format_bytes, now_secs, phase_ms, reset_clock_local, when_local,
 };
-use seimei_client::models::{SearchHit, WatchHook};
+use seimei_client::models::SearchHit;
 use serde_json::Value;
 
 use crate::app::SeimeiApp;
@@ -236,44 +236,6 @@ pub(crate) fn format_pair_countdown(expires_at: f64, now: f64) -> Option<String>
     Some(format!("Single-use, expires in {}:{:02}", rem / 60, rem % 60))
 }
 
-/// Builds the full webhook URL from the server base URL and the hook's `path` (or watch ID fallback).
-pub(crate) fn webhook_url(base: &str, hook_path: &str, watch_id: &str) -> String {
-    let base = base.trim_end_matches('/');
-    let rel = if hook_path.trim().is_empty() {
-        format!("hooks/{watch_id}")
-    } else {
-        hook_path.trim_start_matches('/').to_string()
-    };
-    format!("{base}/{rel}")
-}
-
-/// Returns the `(label, hint, clipboard_text, snack_text)` rows for a webhook watch detail sheet.
-pub(crate) fn webhook_copy_actions(
-    base: &str,
-    hook: &WatchHook,
-    watch_id: &str,
-) -> Vec<(&'static str, &'static str, String, &'static str)> {
-    let url = webhook_url(base, &hook.path, watch_id);
-    if hook.auth == "token" {
-        let with_token = format!("{url}?token={}", hook.secret);
-        vec![
-            ("Copy URL", "Send the secret as Authorization: Bearer", url, "Copied webhook URL"),
-            ("Copy secret", "The bearer token", hook.secret.clone(), "Copied webhook secret"),
-            (
-                "Copy URL with token",
-                "For a sender that cannot set a header",
-                with_token,
-                "Copied webhook URL with token",
-            ),
-        ]
-    } else {
-        vec![
-            ("Copy URL", "The payload URL, with content type JSON", url, "Copied webhook URL"),
-            ("Copy secret", "The sender signs each delivery with it", hook.secret.clone(), "Copied webhook secret"),
-        ]
-    }
-}
-
 /// Extracts the display host (without `https://` scheme) for phone pairing instructions.
 fn display_server_host(base: &str) -> String {
     base.strip_prefix("https://").or_else(|| base.strip_prefix("http://")).unwrap_or(base).to_string()
@@ -488,7 +450,6 @@ pub fn render_watches(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> impl Into
         for (grp_key, title, ic) in [
             ("time", "Timers", Icon::Timer),
             ("exits", "When it exits", Icon::Terminal),
-            ("hook", "Webhooks", Icon::Webhook),
             ("reboot", "After reboot", Icon::Reboot),
             ("ping", "Pings", Icon::Bell),
         ] {
@@ -1560,96 +1521,14 @@ pub fn render_secondary_sheet(app: &SeimeiApp, sheet: &ActiveSheet, cx: &mut Con
                 .and_then(|w| w.sub.as_deref().or_else(|| w.extra.get("sub").and_then(Value::as_str)))
                 .unwrap_or("")
                 .to_string();
-            let hook = w.and_then(|w| w.hook.as_ref()).filter(|h| !h.secret.is_empty());
             let wid = id.clone();
             let brand = app.state.brand.clone();
-            let mut box_el = div()
+            let box_el = div()
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
                 .child(div().text_size(px(20.0)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title))
                 .when(!sub.is_empty(), |el| el.child(div().text_size(px(14.0)).text_color(t.text_2).child(sub)));
-
-            if let (Some(h), Some(c)) = (hook, app.client.as_ref()) {
-                let actions = webhook_copy_actions(c.base(), h, id);
-                let mut hook_grp = div().flex().flex_col().gap(px(2.0));
-                let total = actions.len();
-                for (ai, (label, hint, clip_text, snack_msg)) in actions.into_iter().enumerate() {
-                    hook_grp = hook_grp.child(
-                        apply_stateful_group_radii(
-                            div()
-                                .id(ElementId::Name(SharedString::from(format!("watch-hook-{ai}"))))
-                                .w_full()
-                                .min_h(px(56.0))
-                                .px(px(14.0))
-                                .py(px(10.0))
-                                .bg(t.surface_lowest),
-                            ai,
-                            total,
-                            M3Shape::LG_INC,
-                            M3Shape::XS,
-                        )
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.container_high))
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            crate::app::chat_actions::write_clipboard_text(clip_text.clone(), cx);
-                            app.show_snack(snack_msg.into(), None, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.text)
-                                        .child(label),
-                                )
-                                .child(div().text_size(px(12.0)).text_color(t.text_3).child(hint)),
-                        )
-                        .child(icon(Icon::Copy, 18.0, t.primary)),
-                    );
-                }
-                box_el = box_el.child(hook_grp);
-            } else if let Some(w_item) = w.filter(|w| w.group == "hook")
-                && let Some(c) = &app.client
-            {
-                let u = webhook_url(c.base(), w_item.hook.as_ref().map(|h| h.path.as_str()).unwrap_or(""), &w_item.id);
-                let u_copy = u.clone();
-                box_el = box_el.child(
-                    div()
-                        .w_full()
-                        .p(px(12.0))
-                        .rounded(px(M3Shape::MD))
-                        .bg(t.surface_lowest)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font(mono_font())
-                                .text_size(px(12.0))
-                                .text_color(t.text_2)
-                                .truncate()
-                                .child(u),
-                        )
-                        .child(tonal_pill("watch-cp-url", "Copy URL", t).h(px(34.0)).on_click(cx.listener(
-                            move |app, _, _, cx| {
-                                crate::app::chat_actions::write_clipboard_text(u_copy.clone(), cx);
-                                app.show_snack("Copied webhook URL".into(), None, cx);
-                            },
-                        ))),
-                );
-            }
 
             // Watch remove row includes "{brand} will be notified." subtitle (`P3-H03`).
             let rm_hover = state_layer_hover(t.error, t.surface_lowest);
@@ -2064,25 +1943,6 @@ mod tests {
         assert_eq!(audit_what(&json!({"file_path": "/tmp/a.rs"})), "/tmp/a.rs");
         assert_eq!(audit_what(&json!("{}")), "");
         assert_eq!(audit_what(&json!({})), "");
-    }
-
-    #[test]
-    fn webhook_copy_actions_include_token_url_for_token_auth() {
-        let token_hook = WatchHook { path: "/hooks/w1".into(), secret: "sec123".into(), auth: "token".into() };
-        let rows = webhook_copy_actions("https://host.example/sub/", &token_hook, "w1");
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].0, "Copy URL");
-        assert_eq!(rows[0].2, "https://host.example/sub/hooks/w1");
-        assert_eq!(rows[1].0, "Copy secret");
-        assert_eq!(rows[1].2, "sec123");
-        assert_eq!(rows[2].0, "Copy URL with token");
-        assert_eq!(rows[2].2, "https://host.example/sub/hooks/w1?token=sec123");
-
-        let hmac_hook = WatchHook { path: "/hooks/w2".into(), secret: "hmac99".into(), auth: "hmac".into() };
-        let rows2 = webhook_copy_actions("https://host.example", &hmac_hook, "w2");
-        assert_eq!(rows2.len(), 2);
-        assert_eq!(rows2[0].2, "https://host.example/hooks/w2");
-        assert_eq!(rows2[1].2, "hmac99");
     }
 
     #[test]

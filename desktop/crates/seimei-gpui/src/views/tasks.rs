@@ -54,7 +54,6 @@ thread_local! {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TaskNavTarget {
     Worker(String),
-    Session(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,60 +74,26 @@ enum SubPart {
 }
 
 fn task_nav_target(item: &Value) -> Option<TaskNavTarget> {
-    if let Some(wid) = item["worker"].as_str().filter(|s| !s.is_empty()) {
-        return Some(TaskNavTarget::Worker(wid.to_string()));
-    }
-    let state = item["state"].as_str().unwrap_or("open");
-    if state != "done"
-        && let Some(pid) = item["session_pid"].as_u64()
-    {
-        return Some(TaskNavTarget::Session(pid));
-    }
-    None
+    item["worker"].as_str().filter(|s| !s.is_empty()).map(|wid| TaskNavTarget::Worker(wid.to_string()))
 }
 
 fn open_task_target(app: &mut SeimeiApp, target: &TaskNavTarget, cx: &mut Context<SeimeiApp>) {
     match target {
         TaskNavTarget::Worker(wid) => app.open_worker_detail(wid.clone(), cx),
-        TaskNavTarget::Session(pid) => app.open_session_detail(*pid, cx),
     }
-}
-
-fn is_t3(item: &Value) -> bool {
-    item["source"].as_str() == Some("t3code")
-}
-
-fn owner_label(item: &Value) -> String {
-    let raw = item["owner"].as_str().unwrap_or("");
-    if !is_t3(item) {
-        return raw.to_string();
-    }
-    if let Some(inner) = raw.strip_prefix("t3code (").and_then(|s| s.strip_suffix(')')) {
-        return inner.to_string();
-    }
-    if raw == "t3code" { String::new() } else { raw.to_string() }
 }
 
 fn meta_parts(item: &Value, show_project: bool) -> Vec<SubPart> {
     let mut out = Vec::new();
     let proj = item["project"].as_str().unwrap_or("");
-    if show_project && is_t3(item) && !proj.is_empty() {
-        out.push(SubPart::Plain(proj.to_string()));
-    }
-    if let Some(branch) = item["branch"].as_str().filter(|s| !s.is_empty()) {
-        out.push(SubPart::Plain(branch.to_string()));
-    }
-    let owner = owner_label(item);
+    let owner = item["owner"].as_str().unwrap_or("");
     if !owner.is_empty() && owner != "you" && (show_project || owner != proj) {
-        out.push(SubPart::Plain(owner));
+        out.push(SubPart::Plain(owner.to_string()));
     }
     out
 }
 
 fn stale_days(item: &Value, paused_projects: &HashSet<&str>, now: f64) -> u64 {
-    if item["source"].as_str().is_some_and(|s| !s.is_empty()) {
-        return 0;
-    }
     let state = item["state"].as_str().unwrap_or("open");
     if state == "done" {
         return 0;
@@ -428,21 +393,6 @@ fn render_sub_parts(
     let mut row = div().w_full().flex().items_center().gap(px(8.0)).child(text_row);
 
     if let Some(it) = item {
-        if is_t3(it) {
-            row = row.child(
-                div()
-                    .flex_none()
-                    .px(px(7.0))
-                    .py(px(1.0))
-                    .rounded_full()
-                    .bg(t.container_highest)
-                    .text_color(t.text_2)
-                    .text_size(px(11.0))
-                    .line_height(px(16.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("T3 Code"),
-            );
-        }
         if let Some(sid) = it["swarm_id"].as_str().filter(|s| !s.is_empty()) {
             let tid = it["id"].as_str().unwrap_or("task");
             if let Some(chip) = crate::views::swarms::render_swarm_task_chip(
@@ -822,8 +772,8 @@ fn render_now_tasks(app: &SeimeiApp, data: &Value, cx: &mut Context<SeimeiApp>) 
         let mut grp = div().w_full().flex().flex_col().gap(px(2.0));
         let n = up_next.len();
         for (i, item) in up_next.iter().enumerate() {
-            let owner = owner_label(item);
-            let parts = if owner.is_empty() { Vec::new() } else { vec![SubPart::Plain(owner)] };
+            let owner = item["owner"].as_str().unwrap_or("");
+            let parts = if owner.is_empty() { Vec::new() } else { vec![SubPart::Plain(owner.to_string())] };
             grp = grp.child(render_task_row(app, item, TaskKind::Open, parts, "upnext", i, n, false, false, "", cx));
         }
         col = col.child(grp);
@@ -1511,13 +1461,13 @@ fn render_tasks_archive(app: &SeimeiApp, cx: &mut Context<SeimeiApp>) -> Div {
         let prefix = format!("arch-{gi}");
         for (i, item) in rows.iter().enumerate() {
             let proj = item["project"].as_str().unwrap_or("");
-            let owner = owner_label(item);
+            let owner = item["owner"].as_str().unwrap_or("");
             let mut parts = Vec::new();
             if !proj.is_empty() {
                 parts.push(SubPart::Plain(proj.to_string()));
             }
             if !owner.is_empty() && owner != "you" && owner != proj {
-                parts.push(SubPart::Plain(owner));
+                parts.push(SubPart::Plain(owner.to_string()));
             }
             grp =
                 grp.child(render_task_row(app, item, TaskKind::Done, parts, &prefix, i, n, true, false, query_raw, cx));
@@ -1711,9 +1661,7 @@ fn render_running_row(
     .focus_visible(|s| focus_ring_style(s, t))
     .when(nav_target.is_some(), |el| el.hover(move |s| s.bg(hover)))
     .child(M3Type::TITLE_MD.apply(div().text_color(t.text).truncate()).child(title))
-    .when(!parts.is_empty() || is_t3(item), |el| {
-        el.child(render_sub_parts(app, &parts, Some(item), false, t.text_3, false, t, cx))
-    })
+    .when(!parts.is_empty(), |el| el.child(render_sub_parts(app, &parts, Some(item), false, t.text_3, false, t, cx)))
     .child(render_progress_bar(frac, &prog_label, app.freeze_motion, t));
     if !reduced {
         row = row.transitions(|tr| tr.bg(effects_fast()).rounded(spatial_fast()));
@@ -1809,7 +1757,7 @@ fn render_task_row(
             M3Type::TITLE_MD.apply(div().text_color(title_fg)).child(render_marked_text(title, highlight_query, t)),
         );
 
-    if !parts.is_empty() || is_t3(item) || (in_project && id.starts_with('#')) {
+    if !parts.is_empty() || (in_project && id.starts_with('#')) {
         tx_col = tx_col.child(render_sub_parts(app, &parts, Some(item), in_project, sub_fg, false, t, cx));
     }
     if show_bar {
@@ -1992,17 +1940,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn task_nav_target_prefers_worker_then_live_session_pid() {
-        let with_both = json!({ "worker": "w1", "session_pid": 4242, "state": "running" });
-        assert_eq!(task_nav_target(&with_both), Some(TaskNavTarget::Worker("w1".into())));
+    fn task_nav_target_links_worker() {
+        let linked = json!({ "worker": "w1", "state": "running" });
+        assert_eq!(task_nav_target(&linked), Some(TaskNavTarget::Worker("w1".into())));
 
-        let live_session = json!({ "worker": null, "session_pid": 4242, "state": "running" });
-        assert_eq!(task_nav_target(&live_session), Some(TaskNavTarget::Session(4242)));
-
-        let done_session = json!({ "worker": null, "session_pid": 4242, "state": "done" });
-        assert_eq!(task_nav_target(&done_session), None);
-
-        let done_worker = json!({ "worker": "w1", "session_pid": 4242, "state": "done" });
+        let done_worker = json!({ "worker": "w1", "state": "done" });
         assert_eq!(task_nav_target(&done_worker), Some(TaskNavTarget::Worker("w1".into())));
 
         let unlinked = json!({ "owner": "you", "state": "open" });
@@ -2010,19 +1952,15 @@ mod tests {
     }
 
     #[test]
-    fn t3_owner_label_meta_parts_and_stale_detection_match_web() {
-        let t3_named = json!({ "source": "t3code", "owner": "t3code (codex)", "project": "seimei", "branch": "main" });
-        assert_eq!(owner_label(&t3_named), "codex");
-        let parts: Vec<String> = meta_parts(&t3_named, true)
+    fn meta_parts_and_stale_detection_match_web() {
+        let item = json!({ "owner": "builder", "project": "seimei" });
+        let parts: Vec<String> = meta_parts(&item, true)
             .into_iter()
             .map(|p| match p {
                 SubPart::Plain(s) | SubPart::Warn(s) | SubPart::Accent(s) => s,
             })
             .collect();
-        assert_eq!(parts, vec!["seimei", "main", "codex"]);
-
-        let t3_bare = json!({ "source": "t3code", "owner": "t3code", "project": "seimei" });
-        assert_eq!(owner_label(&t3_bare), "");
+        assert_eq!(parts, vec!["builder"]);
 
         let paused = HashSet::from(["held"]);
         let now = 1_700_500_000.0;
@@ -2030,9 +1968,6 @@ mod tests {
         assert_eq!(stale_days(&stale_item, &paused, now), 4);
         let fresh_item = json!({ "project": "held", "state": "open", "updated": now - 2.0 * 86_400.0 });
         assert_eq!(stale_days(&fresh_item, &paused, now), 0);
-        let t3_parked =
-            json!({ "source": "t3code", "project": "held", "state": "paused", "updated": now - 10.0 * 86_400.0 });
-        assert_eq!(stale_days(&t3_parked, &paused, now), 0);
     }
 
     #[test]
