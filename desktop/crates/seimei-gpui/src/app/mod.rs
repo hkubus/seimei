@@ -1654,6 +1654,9 @@ impl SeimeiApp {
                     }
                     if was_offline {
                         self.on_stream_reconnected(cx);
+                    } else {
+                        // Opening /api/stream resets server-side view and focus, so re-send current presence.
+                        self.update_presence(None);
                     }
                 }
                 StreamStatus::Away { since_ms } => {
@@ -2138,6 +2141,12 @@ impl SeimeiApp {
         self.state.scrolled = header::compute_scrolled(self.state.tab, chat_near_bottom, page_scroll_top_px);
     }
     pub(crate) fn clear_before_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(h) = self.stream_abort.take() {
+            h.abort();
+        }
+        if let Some(client) = self.client.clone() {
+            self.runtime.report_presence(client, "hidden", false);
+        }
         self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
         self.state.thread_caches.clear();
         self.media_inflight.clear();

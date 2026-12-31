@@ -73,15 +73,26 @@ pub fn task_tick_path(tid: &str) -> String {
     format!("api/tasks/{enc}/tick")
 }
 
+fn desktop_default_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::HeaderName::from_static("x-seimei-client"),
+        reqwest::header::HeaderValue::from_static("desktop"),
+    );
+    headers
+}
+
 fn build_http_clients() -> (reqwest::Client, reqwest::Client) {
     let http = reqwest::Client::builder()
         .user_agent(crate::util::AGENT)
+        .default_headers(desktop_default_headers())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
         .build()
         .expect("reqwest client builds");
     let http_unbounded = reqwest::Client::builder()
         .user_agent(crate::util::AGENT)
+        .default_headers(desktop_default_headers())
         .connect_timeout(Duration::from_secs(15))
         .build()
         .expect("unbounded reqwest client builds");
@@ -944,5 +955,28 @@ mod tests {
         assert!(req2.starts_with("PATCH /api/threads/t1 HTTP/1.1"), "got: {req2}");
         let body2: Value = serde_json::from_str(req2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body2, json!({"icon": ""}));
+    }
+
+    #[tokio::test]
+    async fn send_and_thread_send_identify_desktop_client_headers() {
+        let (base, h1) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
+        let req = SendRequest {
+            text: Some("hello from pc".into()),
+            cid: None,
+            images: None,
+            files: None,
+            reply: None,
+            mode: None,
+        };
+        SeimeiClient::new(base, AuthMode::none()).send(&req).await.unwrap();
+        let raw1 = h1.await.unwrap().to_ascii_lowercase();
+        assert!(raw1.contains("user-agent: seimei-desktop/"), "missing desktop user-agent:\n{raw1}");
+        assert!(raw1.contains("x-seimei-client: desktop\r\n"), "missing X-Seimei-Client header:\n{raw1}");
+
+        let (base2, h2) = spawn_one_shot_server("200 OK", br#"{"ok":true}"#).await;
+        SeimeiClient::new(base2, AuthMode::none()).thread_send("t1", json!({"text": "hi thread"})).await.unwrap();
+        let raw2 = h2.await.unwrap().to_ascii_lowercase();
+        assert!(raw2.contains("user-agent: seimei-desktop/"), "missing desktop user-agent:\n{raw2}");
+        assert!(raw2.contains("x-seimei-client: desktop\r\n"), "missing X-Seimei-Client header:\n{raw2}");
     }
 }

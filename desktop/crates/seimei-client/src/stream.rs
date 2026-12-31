@@ -135,8 +135,14 @@ pub async fn run_stream_full(
     wake: Arc<Notify>,
     last_error: Option<Arc<Mutex<Option<String>>>>,
 ) {
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(
+        reqwest::header::HeaderName::from_static("x-seimei-client"),
+        reqwest::header::HeaderValue::from_static("desktop"),
+    );
     let http = reqwest::Client::builder()
         .user_agent(crate::util::AGENT)
+        .default_headers(default_headers)
         .connect_timeout(Duration::from_secs(15))
         .build()
         .expect("sse reqwest client builds");
