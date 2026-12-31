@@ -12,7 +12,7 @@ pub struct Skill {
 }
 
 /// Maximum characters shown for a skill summary in `/` autocomplete and `/help`.
-const SUMMARY_MAX: usize = 100;
+const SUMMARY_MAX: usize = 400;
 
 /// Frontmatter fields that affect slash commands.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -430,7 +430,12 @@ mod tests {
 
     #[test]
     fn summary_is_single_line_and_truncated_cleanly() {
-        let long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty";
+        let normal = "Does a thing across several lines of frontmatter and keeps the full 1-3 sentence description \
+                      that a real skill carries in its SKILL.md without cutting off in the middle of a sentence.";
+        assert!(normal.chars().count() < SUMMARY_MAX);
+        assert_eq!(summarize(&format!("  {normal}\n\n  ")), normal);
+
+        let long = "one two ".repeat(80);
         let short = summarize(&format!("  {long}\n\n  next line  "));
         assert!(short.chars().count() <= SUMMARY_MAX, "{}", short.chars().count());
         assert!(!short.contains('\n'));

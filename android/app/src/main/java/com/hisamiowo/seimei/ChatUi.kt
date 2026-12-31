@@ -1984,7 +1984,7 @@ fun Composer(vm: Seimei) {
                                 style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
                             val summary = c.str("summary")
                             if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.labelSmall,
-                                color = LocalExtra.current.text3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                color = LocalExtra.current.text3)
                         }
                     }
                 }

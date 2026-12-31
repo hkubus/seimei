@@ -1061,7 +1061,7 @@ private struct ChatComposerView: View {
                     Button {
                         pickSlashCommand(cmd)
                     } label: {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
                             HStack(alignment: .firstTextBaseline, spacing: 5) {
                                 Text("/\(cmd.name)")
                                     .font(.footnote.weight(.semibold).monospaced())
@@ -1072,13 +1072,12 @@ private struct ChatComposerView: View {
                                         .foregroundStyle(t.text3)
                                 }
                             }
-                            Spacer(minLength: 6)
                             if !cmd.summary.isEmpty {
                                 Text(cmd.summary)
                                     .font(.caption)
                                     .foregroundStyle(t.text2)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                         .padding(.horizontal, 12)
@@ -1092,7 +1091,7 @@ private struct ChatComposerView: View {
             .padding(6)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .frame(maxHeight: min(CGFloat(commands.count) * 40 + 14, 220))
+        .frame(maxHeight: min(CGFloat(commands.count) * 64 + 14, 260))
         .glassSurface(in: RoundedRectangle(cornerRadius: 18, style: .continuous), tint: t.container)
         .padding(.horizontal, 14)
     }
