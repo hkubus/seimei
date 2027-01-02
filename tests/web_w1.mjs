@@ -317,6 +317,7 @@ Object.defineProperties(logEl, {
 
 const body = makeNode('body');
 body._isRoot = true;
+const docListeners = new Map();
 globalThis.document = {
   body,
   documentElement: { clientHeight: 900 },
@@ -331,7 +332,13 @@ globalThis.document = {
     frag.nodeType = 11;
     return frag;
   },
-  addEventListener() {},
+  addEventListener(type, fn) {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  },
+  dispatchEvent(ev) {
+    for (const fn of [...(docListeners.get(ev.type) || [])]) fn(ev);
+  },
 };
 globalThis.addEventListener = () => {};
 globalThis.removeEventListener = () => {};
@@ -375,7 +382,7 @@ URL.revokeObjectURL = (u) => { revokedUrls.push(u); };
 
 const utilStub = `
 export const $ = (id) => globalThis.document.getElementById(id);
-export const S = { tab: 'chat', lane: 'c', online: true, session: {}, sessions: [], threads: [], voice: false };
+export const S = { tab: 'chat', lane: 'c', online: true, session: {}, sessions: [], workers: [], threads: [], voice: false };
 export const hooks = { chrome() {} };
 export const brand = () => 'seimei';
 export const whoName = (w) => w || 'seimei';
@@ -387,31 +394,48 @@ export const el = (tag, cls, text) => {
 };
 export const svg = () => globalThis.document.createElement('svg');
 export const clock = () => '12:00';
+export const at = () => 'at 12:00';
+export const duration = () => '1s';
+export const short = () => '1m';
+export const when = () => '12:00';
 export const dayKey = (t) => String(Math.floor((t || 0) / 86400));
 export const dayLabel = (t) => 'Day ' + Math.floor((t || 0) / 86400);
 export const fmtPct = (v) => Math.round(v * 100) + '%';
 export const home = (p) => p || '';
 export const humanEffort = (e) => e || '';
 export const humanModel = (m) => m || '';
+export const harnessModels = () => [];
+export const harnessEfforts = () => [];
 export const plural = (n, one, many) => n === 1 ? one : n + ' ' + many;
 export const post = async () => ({});
 export const view = () => {};
 export const snack = () => {};
 export const ask = async () => false;
-export const getJSON = async () => null;
+export const getJSON = async (path) => (globalThis.__getJSON ? globalThis.__getJSON(path) : null);
 export const finePointer = true;
 export const toLogin = () => {};
 export const ICON = { close: '', down: '', chev: '', send: '', arch: '', spark: '', check: '' };
+export const keep = { read: () => null, later() {}, drop() {} };
+export const createArchiveView = () => ({ isOpen: () => false, close() {}, sync() {}, render() {}, row: (lbl) => el('button', 'arch-row', lbl) });
 export const wearShape = () => {};
 export const say = () => {};
 export const enter = () => {};
-export const leave = () => ({ finished: Promise.resolve() });
+export const leave = () => ({ finished: Promise.resolve(), cancel() {}, onfinish: null });
 export const reduced = () => true;
 export const flash = () => false;
 export const scrollToBottom = (_el, { onDone } = {}) => { onDone?.(); };
 export const cancelScrollToBottom = () => {};
 export const copyText = async () => true;
 export const focusTrap = () => ({ release() {} });
+export function syncChildren(parent, next) {
+  const keepSet = new Set(next);
+  for (const ch of [...parent.children]) {
+    if (!keepSet.has(ch)) ch.remove();
+  }
+  for (let i = 0; i < next.length; i++) {
+    if (parent.children[i] !== next[i]) parent.insertBefore(next[i], parent.children[i] || null);
+  }
+}
 `;
 
 registerHooks({
@@ -419,29 +443,34 @@ registerHooks({
     if (specifier.endsWith('/util.js') || specifier === './util.js') return { url: 'stub://util', shortCircuit: true };
     if (specifier === './md.js') return { url: 'stub://md', shortCircuit: true };
     if (specifier === './tex.js') return { url: 'stub://tex', shortCircuit: true };
-    if (specifier === './agents.js') return { url: 'stub://agents', shortCircuit: true };
     if (specifier === './sheet.js') return { url: 'stub://sheet', shortCircuit: true };
     if (specifier === './artifact.js') return { url: 'stub://artifact', shortCircuit: true };
     if (specifier === './swarms.js') return { url: 'stub://swarms', shortCircuit: true };
+    if (specifier === './theme.js') return { url: 'stub://theme', shortCircuit: true };
+    if (specifier === './threads.js') return { url: 'stub://threads', shortCircuit: true };
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
     if (url === 'stub://util') return { format: 'module', source: utilStub, shortCircuit: true };
     if (url === 'stub://md') return { format: 'module', source: 'export const md = (t) => String(t || ""); export const mdBlocks = (t) => [String(t || "")];', shortCircuit: true };
     if (url === 'stub://tex') return { format: 'module', source: 'export const drawMaths = () => {};', shortCircuit: true };
-    if (url === 'stub://agents') return { format: 'module', source: 'export const openWorker = () => {};', shortCircuit: true };
-    if (url === 'stub://sheet') return { format: 'module', source: 'export const sheet = { body: globalThis.document.createElement("div") }; export const showSheet = () => {}; export const closeSheet = () => {};', shortCircuit: true };
+    if (url === 'stub://sheet') return { format: 'module', source: 'export const sheet = { body: globalThis.document.createElement("div") }; export const showSheet = () => {}; export const closeSheet = () => {}; export const sheetSeg = () => globalThis.document.createElement("div"); export const sheetForm = () => globalThis.document.createElement("form");', shortCircuit: true };
     if (url === 'stub://artifact') return { format: 'module', source: 'export const artifactCard = () => globalThis.document.createElement("div");', shortCircuit: true };
-    if (url === 'stub://swarms') return { format: 'module', source: 'export const swarmPill = () => globalThis.document.createElement("div"); export const swarmTrajRow = () => null; export const swarmEvent = () => {};', shortCircuit: true };
+    if (url === 'stub://swarms') return { format: 'module', source: 'export const swarmPill = () => globalThis.document.createElement("div"); export const swarmTrajRow = () => null; export const swarmEvent = () => {}; export const swarmCards = () => []; export const swarmPageOpen = () => !!globalThis.__swarmOpen;', shortCircuit: true };
+    if (url === 'stub://theme') return { format: 'module', source: 'export const current = {};', shortCircuit: true };
+    if (url === 'stub://threads') return { format: 'module', source: 'export const THR = "";', shortCircuit: true };
     return nextLoad(url, context);
   },
 });
 
+const util = await import('../web/util.js');
 const chat = await import('../web/chat.js');
+const agents = await import('../web/agents.js');
 const tableUi = await import('../web/table-ui.js');
 const mic = await import('../web/mic.js');
 const pcm = await import('../web/pcm.js');
 const chart = await import('../web/chart.js');
+await import('../web/local.js');
 
 // ---------------------------------------------------------------------------
 // 1. Renderer.pruneDisconnected() + turns/asks map caps
@@ -719,6 +748,141 @@ const chart = await import('../web/chart.js');
   ro.trigger([{ target: box, contentRect: { width: 460 } }]);
   flushRaf();
   assert.equal(box.querySelector(':scope > table.sr'), srFirst, 'sr table reused across width resizes');
+}
+
+// ---------------------------------------------------------------------------
+// 8. agents.js setWorkers() state transitions with unchanged total + allDirty flush
+// ---------------------------------------------------------------------------
+{
+  const agentsPage = getById('agents');
+  let workerFetches = 0;
+  let serverWorkers = [
+    { id: 'w1', name: 'alpha', state: 'running', updated: 100 },
+    { id: 'w2', name: 'beta', state: 'done', updated: 90 },
+  ];
+  globalThis.__getJSON = async (path) => {
+    if (path === 'api/workers') {
+      workerFetches++;
+      return { workers: serverWorkers.map((w) => ({ ...w })) };
+    }
+    return null;
+  };
+  util.S.tab = 'agents';
+  globalThis.__swarmOpen = false;
+  util.S.workers = serverWorkers.map((w) => ({ ...w }));
+  util.S.workersTotal = 2;
+  agents.showAgents();
+  await Promise.resolve();
+  assert.equal(workerFetches, 1, 'initial showAgents fetches api/workers once');
+
+  // Open the Finished disclosure so finished rows render in DOM.
+  const finSec = agentsPage.querySelector('.ag-finished');
+  const finToggle = finSec?.querySelector('.ag-thead');
+  assert.ok(finToggle, 'finished section present');
+  for (const fn of finToggle._listeners.get('click') || []) fn();
+
+  // Case A: running -> done with unchanged total=2; w1 must appear in Finished (not disappear).
+  agents.setWorkers({
+    total: 2,
+    list: [
+      { id: 'w1', name: 'alpha', state: 'done', updated: 200 },
+      { id: 'w2', name: 'beta', state: 'done', updated: 90 },
+    ],
+  });
+  assert.equal(workerFetches, 1, 'no extra api/workers fetch when total unchanged and all workers present');
+  assert.equal(agentsPage.querySelector('.agroup.work'), null, 'w1 removed from Working');
+  const finRowsAfterDone = (agentsPage.querySelector('.ag-finished')?.querySelectorAll('button.agent') || []).map((b) => b.dataset.id);
+  assert.deepEqual(finRowsAfterDone, ['w1', 'w2'], 'w1 moved cleanly into Finished');
+
+  // Case B: done -> running with unchanged total=2; w1 must render once (Working only, not duplicated in Finished).
+  agents.setWorkers({
+    total: 2,
+    list: [
+      { id: 'w1', name: 'alpha', state: 'running', updated: 300 },
+      { id: 'w2', name: 'beta', state: 'done', updated: 90 },
+    ],
+  });
+  const workRowsAfterResume = (agentsPage.querySelector('.agroup.work')?.querySelectorAll('button.agent') || []).map((b) => b.dataset.id);
+  const finRowsAfterResume = (agentsPage.querySelector('.ag-finished')?.querySelectorAll('button.agent') || []).map((b) => b.dataset.id);
+  assert.deepEqual(workRowsAfterResume, ['w1'], 'w1 resumed in Working');
+  assert.deepEqual(finRowsAfterResume, ['w2'], 'w1 not duplicated in Finished');
+
+  // Case C: covered by swarm page when total changes -> allDirty set, then agentsSync flushes immediately (< 2s).
+  globalThis.__swarmOpen = true;
+  serverWorkers = [
+    { id: 'w1', name: 'alpha', state: 'running', updated: 300 },
+    { id: 'w2', name: 'beta', state: 'done', updated: 90 },
+    { id: 'w3', name: 'gamma', state: 'done', updated: 350 },
+  ];
+  agents.setWorkers({ total: 3, list: [{ id: 'w1', name: 'alpha', state: 'running', updated: 300 }] });
+  assert.equal(workerFetches, 1, 'gated while swarm page covers agents tab');
+  globalThis.__swarmOpen = false;
+  util.hooks.agentsSync();
+  await Promise.resolve();
+  assert.equal(workerFetches, 2, 'agentsSync flushed allDirty immediately via refreshAll(true) even within 2s');
+
+  // Case D: active worker drops out of ev.list (e.g. released) with unchanged total while covered -> allDirty flushed on return.
+  globalThis.__swarmOpen = true;
+  agents.setWorkers({ total: 3, list: [] });
+  globalThis.__swarmOpen = false;
+  util.hooks.agentsSync();
+  await Promise.resolve();
+  assert.equal(workerFetches, 3, 'active worker dropping out of ev.list sets allDirty and flushes on return');
+
+  // Clean up tab state and agents timer.
+  util.S.tab = 'chat';
+  util.hooks.agentsSync();
+}
+
+// ---------------------------------------------------------------------------
+// 9. endSseBatch() preserves kind: 'updated' over later 'finished' on same node
+// ---------------------------------------------------------------------------
+{
+  chat.resetChat();
+  util.S.tab = 'chat';
+  util.S.lane = 'c';
+  // Scroll up so offscreen ping triggers for rows above viewport.
+  logEl.getBoundingClientRect = () => ({ top: 200, bottom: 800, height: 600, width: 360 });
+  chat.addEvent({ id: 500, type: 'assistant', text: 'first draft', t: 2000 }, false);
+  const msgNode = getById('thread').querySelector('.msg.assistant[data-id="500"]');
+  assert.ok(msgNode, 'initial message rendered');
+  msgNode.getBoundingClientRect = () => ({ top: -100, bottom: -20, height: 80, width: 320 });
+  _scrollHeight = 2400;
+  _scrollTop = 200;
+  _clientHeight = 600;
+
+  // In one SSE batch: in-place update ('updated') followed by turn_done ('finished') on same node.
+  chat.beginSseBatch();
+  chat.addEvent({ id: 501, type: 'assistant', text: 'edited draft', replaces: 500, turn_id: 99, t: 2001 }, false);
+  chat.addEvent({ id: 502, type: 'turn_done', turn_id: 99, final_id: 500, steps: 0, t: 2002 }, false);
+  chat.endSseBatch();
+
+  const pingPill = document.body.querySelector('.up-ping');
+  const pingLabel = document.body.querySelector('.up-ping-label');
+  assert.ok(pingPill && !pingPill.hidden, 'offscreen ping pill revealed');
+  assert.equal(pingLabel?.textContent, 'updated above', 'updated kind preserved over later finished in same batch');
+}
+
+// ---------------------------------------------------------------------------
+// 10. local.js caps initial window on wide #L10-L14000 links
+// ---------------------------------------------------------------------------
+{
+  const sheetMod = await import('./sheet.js');
+  const origFetch = globalThis.fetch;
+  const bigLines = Array.from({ length: 15000 }, (_, i) => `line ${i + 1}`);
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({ kind: 'text', name: 'big.txt', path: '/tmp/big.txt', lines: bigLines, truncated: false }),
+  });
+  const link = makeNode('a', 'file-link');
+  link.dataset.filePath = '/tmp/big.txt';
+  link.dataset.fileStart = '10';
+  link.dataset.fileEnd = '14000';
+  document.dispatchEvent({ type: 'click', target: link, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  const renderedLines = sheetMod.sheet.body.querySelectorAll('.local-line').length;
+  assert.ok(renderedLines > 0 && renderedLines <= 800, `expected <= 800 lines for #L10-L14000, rendered ${renderedLines}`);
+  globalThis.fetch = origFetch;
 }
 
 URL.revokeObjectURL = origRevoke;

@@ -79,6 +79,7 @@ function markSeen(s) {
 
 let all = null;
 let allFetch = 0;
+let allFetchTimer = 0;
 let agentsDirty = false;
 let allDirty = false;
 // The Finished disclosure on the Agents page survives a reload, like the per-thread groups do.
@@ -89,9 +90,19 @@ try { finishedOpen = localStorage.getItem(FIN_KEY) === '1'; } catch {}
 const agentsVisible = () => S.tab === 'agents' && !pageOpen() && !swarmPageOpen() && !document.hidden;
 
 export function setWorkers(ev) {
+  const prevList = S.workers || [];
   const prevTotal = S.workersTotal;
   S.workers = ev.list;
   S.workersTotal = ev.total ?? S.workersTotal;
+  // Keep the cached full list in sync when workers transition state without changing total.
+  if (all) {
+    const byId = new Map(all.map((w) => [w.id, w]));
+    for (const w of ev.list) {
+      const prev = byId.get(w.id);
+      byId.set(w.id, prev ? { ...prev, ...w } : w);
+    }
+    all = [...byId.values()];
+  }
   if (P?.kind === 'worker') {
     const w = S.workers.find((x) => x.id === P.id);
     if (w) {
@@ -100,8 +111,10 @@ export function setWorkers(ev) {
       head();
     }
   }
-  // Fetch the full worker list only when the total changed and the Agents tab is actually uncovered and visible.
-  if (ev.total != null && ev.total !== prevTotal) {
+  const nextIds = new Set(ev.list.map((w) => w.id));
+  const activeDropped = prevList.some((w) => ACTIVE.has(w.state) && !nextIds.has(w.id));
+  // Fetch the full worker list when the total changed or an active worker dropped out of the live list.
+  if ((ev.total != null && ev.total !== prevTotal) || activeDropped) {
     if (agentsVisible()) refreshAll();
     else allDirty = true;
   }
@@ -114,14 +127,28 @@ async function refreshAll(force = false) {
     return;
   }
   const now = Date.now();
-  if (!force && now - allFetch < 2000) return;
+  const wait = 2000 - (now - allFetch);
+  if (!force && wait > 0) {
+    allDirty = true;
+    if (!allFetchTimer) {
+      allFetchTimer = setTimeout(() => {
+        allFetchTimer = 0;
+        if (allDirty && agentsVisible()) refreshAll(true);
+      }, wait);
+    }
+    return;
+  }
+  clearTimeout(allFetchTimer);
+  allFetchTimer = 0;
   allFetch = now;
+  allDirty = false;
   const r = await getJSON('api/workers');
   if (r) {
     all = r.workers;
-    allDirty = false;
     if (agentsVisible()) renderAgents();
     else agentsDirty = true;
+  } else {
+    allDirty = true;
   }
 }
 
@@ -203,10 +230,7 @@ hooks.agentsSync = () => {
     agentsDirty = false;
     renderAgents();
   }
-  if (allDirty) {
-    allDirty = false;
-    refreshAll();
-  }
+  if (allDirty) refreshAll(true);
 };
 
 let agentsTimeTimer = 0;
@@ -1669,6 +1693,8 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     clearTimeout(pollTimer);
     pollTimer = 0;
+    clearTimeout(allFetchTimer);
+    allFetchTimer = 0;
     return;
   }
   if (P?.live?.dirty) schedulePageLive(P);
@@ -1679,10 +1705,7 @@ document.addEventListener('visibilitychange', () => {
     } else if (!arch.isOpen()) {
       refreshRelativeTimes(page);
     }
-    if (allDirty) {
-      allDirty = false;
-      refreshAll();
-    }
+    if (allDirty) refreshAll(true);
   }
   // If offline, app.js es.onopen will call refreshPage() once the stream reconnects.
   if (S.online) refreshPage();
@@ -2058,13 +2081,13 @@ function build(kind, id, row) {
   diffbar.hidden = true;
   if (P) {
     clearPageLive();
-    releasePageDom(P.thread);
     cancelScrollToBottom(P.main);
     savePageDraft(true);
     clearStopping(P);
     P.files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
     P.grow?.disconnect();
   }
+  releasePageDom(sp);
   sp.replaceChildren(bar, banner, diffbar, main, jumpBtn, foot);
   P = { kind, id, row, title, sub, ring: r, ringMode: null, ringClick: null, hand, banner, diffbar, diffKey: '', main, thread, older, jump: jumpBtn, foot, form, live: blankPageLive(), empty, qbox, note: noteEl, tray: trayEl, input, attach, send, stop,
     files: [], next: null, ask: null, askKey: undefined, pinned: true, jumping: false, missed: 0, renderer: new Renderer(thread, null, { consumeLive: (ev) => takePageLive(ev) }), byId: new Map(), raw: [], last: 0, firstId: 0, loadedEarlier: false, loadingOlder: false, pending: [],

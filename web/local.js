@@ -38,12 +38,13 @@ function showTextSheet(info, start, end) {
   const lo = start || 0;
   const hi = end >= lo ? end : lo;
 
-  // Render at most WINDOW_LINES synchronously so 15k-line files never stall the sheet open.
+  // Render at most WINDOW_LINES (2x when a range spans wider) synchronously so 15k-line files never stall the sheet open.
   let winStart = 1;
   let winEnd = Math.min(total, WINDOW_LINES);
   if (total > WINDOW_LINES && lo > 0) {
     winStart = Math.max(1, lo - Math.floor(WINDOW_LINES / 4));
-    winEnd = Math.min(total, Math.max(hi + Math.floor(WINDOW_LINES / 4), winStart + WINDOW_LINES - 1));
+    const maxEnd = Math.min(total, winStart + WINDOW_LINES * 2 - 1);
+    winEnd = Math.min(maxEnd, Math.max(hi + Math.floor(WINDOW_LINES / 4), winStart + WINDOW_LINES - 1));
     if (winEnd - winStart + 1 < WINDOW_LINES) winStart = Math.max(1, winEnd - WINDOW_LINES + 1);
   }
 

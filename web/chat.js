@@ -1594,6 +1594,7 @@ function audioChip(f, from, ext) {
   audio.addEventListener('ended', () => {
     loading = false;
     if (activeAudio === audio) activeAudio = null;
+    const dur = audio.duration;
     if (blobUrl) {
       releaseBlob();
       audio.removeAttribute('src');
@@ -1602,7 +1603,7 @@ function audioChip(f, from, ext) {
       triedBlob = false;
     }
     setBtn('play');
-    setProgress(audio.duration || 0, audio.duration);
+    setProgress(dur || 0, dur);
   });
   const onMeta = () => {
     if (pendingSeekRatio != null && Number.isFinite(audio.duration) && audio.duration > 0) {
@@ -3264,7 +3265,14 @@ export function endSseBatch() {
     }
     if (b.pings.length) {
       const byNode = new Map();
-      for (const info of b.pings) byNode.set(info.node, info);
+      for (const info of b.pings) {
+        const prev = byNode.get(info.node);
+        if (prev && prev.kind === 'updated' && info.kind !== 'updated') {
+          byNode.set(info.node, { ...info, kind: 'updated' });
+        } else {
+          byNode.set(info.node, info);
+        }
+      }
       for (const info of byNode.values()) {
         offscreenPing.notify(info.node, info.kind, info.id);
       }
