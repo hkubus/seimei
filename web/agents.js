@@ -82,6 +82,7 @@ let allFetch = 0;
 let allFetchTimer = 0;
 let agentsDirty = false;
 let allDirty = false;
+let agentsWasVisible = false;
 // The Finished disclosure on the Agents page survives a reload, like the per-thread groups do.
 const FIN_KEY = 'seimei.ag.finished';
 let finishedOpen = false;
@@ -148,6 +149,7 @@ async function refreshAll(force = false) {
     if (agentsVisible()) renderAgents();
     else agentsDirty = true;
   } else {
+    allFetch = Date.now();
     allDirty = true;
   }
 }
@@ -214,6 +216,7 @@ export function agentCounts() {
 }
 
 function changed() {
+  if (!agentsVisible()) agentsWasVisible = false;
   hooks.chrome();
   if (agentsVisible()) renderAgents();
   else if (S.tab === 'agents') agentsDirty = true;
@@ -224,13 +227,23 @@ hooks.agentsRender = () => {
   else if (S.tab === 'agents') agentsDirty = true;
 };
 hooks.agentsSync = () => {
+  const vis = agentsVisible();
+  const becameVisible = vis && !agentsWasVisible;
+  agentsWasVisible = vis;
   syncAgentsTimer();
-  if (!agentsVisible()) return;
+  if (!vis) {
+    clearTimeout(allFetchTimer);
+    allFetchTimer = 0;
+    return;
+  }
   if (agentsDirty) {
     agentsDirty = false;
     renderAgents();
   }
-  if (allDirty) refreshAll(true);
+  if (allDirty) {
+    if (becameVisible) refreshAll(true);
+    else if (!allFetchTimer) refreshAll(false);
+  }
 };
 
 let agentsTimeTimer = 0;
@@ -658,7 +671,9 @@ export function showAgents() {
   arch.sync();
   agentsDirty = false;
   allDirty = false;
-  if (agentsVisible()) {
+  const vis = agentsVisible();
+  agentsWasVisible = vis;
+  if (vis) {
     renderAgents();
     allFetch = 0;
     refreshAll(true);
@@ -812,6 +827,10 @@ async function handoff() {
   if (P) P.hand.disabled = false;
   if (!r.ok) return snack(r.error);
   if (isWorker) {
+    if (all) all = all.map((w) => (w.id === id ? { ...w, state: 'released' } : w));
+    allDirty = true;
+    agentsDirty = true;
+    refreshAll();
     snack(`Moved ${row.name} to your terminal.`);
     history.back();
   } else snack('Approve the handoff card in Chat.');
@@ -1691,6 +1710,7 @@ document.addEventListener('visibilitychange', () => {
   syncLiveTick();
   syncAgentsTimer();
   if (document.hidden) {
+    agentsWasVisible = false;
     clearTimeout(pollTimer);
     pollTimer = 0;
     clearTimeout(allFetchTimer);
@@ -1698,14 +1718,20 @@ document.addEventListener('visibilitychange', () => {
     return;
   }
   if (P?.live?.dirty) schedulePageLive(P);
-  if (agentsVisible()) {
+  const vis = agentsVisible();
+  const becameVisible = vis && !agentsWasVisible;
+  agentsWasVisible = vis;
+  if (vis) {
     if (agentsDirty) {
       agentsDirty = false;
       renderAgents();
     } else if (!arch.isOpen()) {
       refreshRelativeTimes(page);
     }
-    if (allDirty) refreshAll(true);
+    if (allDirty) {
+      if (becameVisible) refreshAll(true);
+      else if (!allFetchTimer) refreshAll(false);
+    }
   }
   // If offline, app.js es.onopen will call refreshPage() once the stream reconnects.
   if (S.online) refreshPage();

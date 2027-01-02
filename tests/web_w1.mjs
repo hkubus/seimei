@@ -751,11 +751,17 @@ await import('../web/local.js');
 }
 
 // ---------------------------------------------------------------------------
-// 8. agents.js setWorkers() state transitions with unchanged total + allDirty flush
+// 8. agents.js setWorkers() state transitions with unchanged total + throttle
 // ---------------------------------------------------------------------------
 {
+  const flushAsync = () => new Promise((r) => setTimeout(r, 0));
+  const origChrome = util.hooks.chrome;
+  // Match production: changed() -> hooks.chrome() -> renderDrawer() -> hooks.agentsSync().
+  util.hooks.chrome = () => util.hooks.agentsSync?.();
+
   const agentsPage = getById('agents');
   let workerFetches = 0;
+  let failFetch = false;
   let serverWorkers = [
     { id: 'w1', name: 'alpha', state: 'running', updated: 100 },
     { id: 'w2', name: 'beta', state: 'done', updated: 90 },
@@ -763,31 +769,32 @@ await import('../web/local.js');
   globalThis.__getJSON = async (path) => {
     if (path === 'api/workers') {
       workerFetches++;
+      if (failFetch) return null;
       return { workers: serverWorkers.map((w) => ({ ...w })) };
     }
     return null;
   };
   util.S.tab = 'agents';
   globalThis.__swarmOpen = false;
-  util.S.workers = serverWorkers.map((w) => ({ ...w }));
+  // S.workers only holds active workers; w2 only comes from api/workers (proving `all` populated).
+  util.S.workers = [{ id: 'w1', name: 'alpha', state: 'running', updated: 100 }];
   util.S.workersTotal = 2;
   agents.showAgents();
-  await Promise.resolve();
+  await flushAsync();
   assert.equal(workerFetches, 1, 'initial showAgents fetches api/workers once');
 
   // Open the Finished disclosure so finished rows render in DOM.
   const finSec = agentsPage.querySelector('.ag-finished');
   const finToggle = finSec?.querySelector('.ag-thead');
-  assert.ok(finToggle, 'finished section present');
+  assert.ok(finToggle, 'finished section present after all populated');
   for (const fn of finToggle._listeners.get('click') || []) fn();
+  const finRowsInitial = (agentsPage.querySelector('.ag-finished')?.querySelectorAll('button.agent') || []).map((b) => b.dataset.id);
+  assert.deepEqual(finRowsInitial, ['w2'], 'all populated with server-only finished worker w2');
 
-  // Case A: running -> done with unchanged total=2; w1 must appear in Finished (not disappear).
+  // Case A: running -> done with unchanged total=2; w1 must merge into all and appear in Finished.
   agents.setWorkers({
     total: 2,
-    list: [
-      { id: 'w1', name: 'alpha', state: 'done', updated: 200 },
-      { id: 'w2', name: 'beta', state: 'done', updated: 90 },
-    ],
+    list: [{ id: 'w1', name: 'alpha', state: 'done', updated: 200 }],
   });
   assert.equal(workerFetches, 1, 'no extra api/workers fetch when total unchanged and all workers present');
   assert.equal(agentsPage.querySelector('.agroup.work'), null, 'w1 removed from Working');
@@ -797,41 +804,63 @@ await import('../web/local.js');
   // Case B: done -> running with unchanged total=2; w1 must render once (Working only, not duplicated in Finished).
   agents.setWorkers({
     total: 2,
-    list: [
-      { id: 'w1', name: 'alpha', state: 'running', updated: 300 },
-      { id: 'w2', name: 'beta', state: 'done', updated: 90 },
-    ],
+    list: [{ id: 'w1', name: 'alpha', state: 'running', updated: 300 }],
   });
   const workRowsAfterResume = (agentsPage.querySelector('.agroup.work')?.querySelectorAll('button.agent') || []).map((b) => b.dataset.id);
   const finRowsAfterResume = (agentsPage.querySelector('.ag-finished')?.querySelectorAll('button.agent') || []).map((b) => b.dataset.id);
   assert.deepEqual(workRowsAfterResume, ['w1'], 'w1 resumed in Working');
   assert.deepEqual(finRowsAfterResume, ['w2'], 'w1 not duplicated in Finished');
 
-  // Case C: covered by swarm page when total changes -> allDirty set, then agentsSync flushes immediately (< 2s).
+  // Case C: burst of total changes while visible must respect the 2s throttle despite hooks.chrome -> agentsSync.
+  agents.setWorkers({ total: 3, list: [{ id: 'w1', name: 'alpha', state: 'running', updated: 301 }] });
+  agents.setWorkers({ total: 4, list: [{ id: 'w1', name: 'alpha', state: 'running', updated: 302 }] });
+  agents.setWorkers({ total: 5, list: [{ id: 'w1', name: 'alpha', state: 'running', updated: 303 }] });
+  await flushAsync();
+  assert.equal(workerFetches, 1, 'burst while visible stays throttled within 2s');
+
+  // Case D: failed fetch on visibility return sets allDirty but must not retry-storm on subsequent updates.
   globalThis.__swarmOpen = true;
+  util.hooks.agentsSync();
+  agents.setWorkers({ total: 6, list: [{ id: 'w1', name: 'alpha', state: 'running', updated: 304 }] });
+  failFetch = true;
+  globalThis.__swarmOpen = false;
+  util.hooks.agentsSync();
+  await flushAsync();
+  assert.equal(workerFetches, 2, 'return to Agents attempts 1 flush');
+  agents.setWorkers({ total: 6, list: [{ id: 'w1', name: 'alpha', state: 'running', updated: 305 }] });
+  agents.setWorkers({ total: 6, list: [{ id: 'w1', name: 'alpha', state: 'running', updated: 306 }] });
+  await flushAsync();
+  assert.equal(workerFetches, 2, 'failed fetch does not retry-storm on subsequent updates within 2s');
+  failFetch = false;
+
+  // Case E: covered by swarm page when total changes -> allDirty flushes immediately on false -> true transition.
+  globalThis.__swarmOpen = true;
+  util.hooks.agentsSync();
   serverWorkers = [
-    { id: 'w1', name: 'alpha', state: 'running', updated: 300 },
+    { id: 'w1', name: 'alpha', state: 'running', updated: 306 },
     { id: 'w2', name: 'beta', state: 'done', updated: 90 },
     { id: 'w3', name: 'gamma', state: 'done', updated: 350 },
   ];
-  agents.setWorkers({ total: 3, list: [{ id: 'w1', name: 'alpha', state: 'running', updated: 300 }] });
-  assert.equal(workerFetches, 1, 'gated while swarm page covers agents tab');
+  agents.setWorkers({ total: 7, list: [{ id: 'w1', name: 'alpha', state: 'running', updated: 306 }] });
+  assert.equal(workerFetches, 2, 'gated while swarm page covers agents tab');
   globalThis.__swarmOpen = false;
   util.hooks.agentsSync();
-  await Promise.resolve();
-  assert.equal(workerFetches, 2, 'agentsSync flushed allDirty immediately via refreshAll(true) even within 2s');
+  await flushAsync();
+  assert.equal(workerFetches, 3, 'agentsSync flushed allDirty immediately on visibility transition even within 2s');
 
-  // Case D: active worker drops out of ev.list (e.g. released) with unchanged total while covered -> allDirty flushed on return.
+  // Case F: active worker drops out of ev.list (e.g. released) with unchanged total while covered -> flushes on return.
   globalThis.__swarmOpen = true;
-  agents.setWorkers({ total: 3, list: [] });
+  util.hooks.agentsSync();
+  agents.setWorkers({ total: 7, list: [] });
   globalThis.__swarmOpen = false;
   util.hooks.agentsSync();
-  await Promise.resolve();
-  assert.equal(workerFetches, 3, 'active worker dropping out of ev.list sets allDirty and flushes on return');
+  await flushAsync();
+  assert.equal(workerFetches, 4, 'active worker dropping out of ev.list sets allDirty and flushes on return');
 
-  // Clean up tab state and agents timer.
+  // Clean up tab state, pending timers, and chrome hook.
   util.S.tab = 'chat';
   util.hooks.agentsSync();
+  util.hooks.chrome = origChrome;
 }
 
 // ---------------------------------------------------------------------------
@@ -882,6 +911,56 @@ await import('../web/local.js');
   await new Promise((r) => setTimeout(r, 10));
   const renderedLines = sheetMod.sheet.body.querySelectorAll('.local-line').length;
   assert.ok(renderedLines > 0 && renderedLines <= 800, `expected <= 800 lines for #L10-L14000, rendered ${renderedLines}`);
+  globalThis.fetch = origFetch;
+}
+
+// ---------------------------------------------------------------------------
+// 11. audioChip ended keeps final duration even if durationchange fires after unload
+// ---------------------------------------------------------------------------
+{
+  const origFetch = globalThis.fetch;
+  const origCreate = URL.createObjectURL;
+  URL.createObjectURL = () => 'blob:http://localhost/audio-ended-test';
+  globalThis.fetch = async () => ({
+    ok: true,
+    blob: async () => new Blob([new Uint8Array(8)], { type: 'audio/mpeg' }),
+  });
+
+  const chip = chat.fileChip({ id: 'a1', name: 'clip.mp3' }, Math.floor(Date.now() / 1000));
+  const audio = chip.querySelector('audio');
+  const playBtn = chip.querySelector('.achip-play');
+  const timeEl = chip.querySelector('.achip-time');
+  assert.ok(audio && playBtn && timeEl, 'audioChip elements built');
+
+  audio.paused = true;
+  audio.duration = 12;
+  audio.currentTime = 0;
+  let playAttempt = 0;
+  audio.play = () => {
+    playAttempt++;
+    if (playAttempt === 1) return Promise.reject(new Error('format unsupported'));
+    audio.paused = false;
+    return Promise.resolve();
+  };
+  audio.pause = () => { audio.paused = true; };
+  audio.load = () => {
+    audio.duration = Number.NaN;
+    audio.currentTime = 0;
+  };
+
+  // Click play -> first attempt rejects -> falls back to blobUrl -> loads and plays.
+  for (const fn of playBtn._listeners.get('click') || []) fn();
+  await new Promise((r) => setTimeout(r, 10));
+  audio.duration = 12;
+  audio.currentTime = 12;
+
+  // Dispatch ended (clears src + load()), then async durationchange with NaN duration.
+  for (const fn of audio._listeners.get('ended') || []) fn();
+  assert.equal(timeEl.textContent, '0:12 / 0:12', 'ended preserves final duration');
+  for (const fn of audio._listeners.get('durationchange') || []) fn();
+  assert.equal(timeEl.textContent, '0:12 / 0:12', 'async durationchange after unload does not reset to 0:00');
+
+  URL.createObjectURL = origCreate;
   globalThis.fetch = origFetch;
 }
 

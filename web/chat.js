@@ -1606,6 +1606,7 @@ function audioChip(f, from, ext) {
     setProgress(dur || 0, dur);
   });
   const onMeta = () => {
+    if (!loaded) return;
     if (pendingSeekRatio != null && Number.isFinite(audio.duration) && audio.duration > 0) {
       audio.currentTime = pendingSeekRatio * audio.duration;
       pendingSeekRatio = null;
