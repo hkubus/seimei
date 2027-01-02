@@ -1,4 +1,5 @@
 import BackgroundTasks
+import CryptoKit
 import Foundation
 import ImageIO
 import LocalAuthentication
@@ -7,6 +8,7 @@ import Observation
 import SeimeiKit
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import UserNotifications
 
 /// Back after this long in the background, the app locks and asks for Face ID again.
@@ -167,6 +169,123 @@ private final class StreamClock: @unchecked Sendable {
         let last = lastActivity
         lock.unlock()
         return Date().timeIntervalSince(last)
+    }
+}
+
+/// Bounded on-disk cache exclusively for immutable `/api/files/*` responses, kept separate from `.ephemeral` API/SSE.
+private actor MediaDiskCache {
+    private static let maxBytes: Int64 = 48 * 1024 * 1024
+    private static let maxSingleFileBytes = 16 * 1024 * 1024
+    private static let touchInterval: TimeInterval = 3600
+
+    private let directory: URL
+    private var minEpoch: UInt64 = 0
+
+    init() {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL.temporaryDirectory
+        self.directory = base.appendingPathComponent("seimei-media-cache", isDirectory: true)
+    }
+
+    func existingURL(server: String, path: String, epoch: UInt64) -> URL? {
+        guard epoch >= minEpoch else { return nil }
+        let url = fileURL(server: server, path: path)
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = values.fileSize, size > 0 else {
+            return nil
+        }
+        if let modified = values.contentModificationDate,
+           Date().timeIntervalSince(modified) > Self.touchInterval {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        }
+        return url
+    }
+
+    func store(_ data: Data, server: String, path: String, epoch: UInt64) -> URL? {
+        guard epoch >= minEpoch,
+              !data.isEmpty, data.count <= Self.maxSingleFileBytes else {
+            return nil
+        }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            let url = fileURL(server: server, path: path)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            pruneIfNeeded(keeping: url)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    func purge(minEpoch: UInt64) {
+        self.minEpoch = max(self.minEpoch, minEpoch)
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    private func fileURL(server: String, path: String) -> URL {
+        let digest = SHA256.hash(data: Data("\(server)\n\(path)".utf8))
+        let name = digest.map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent(name, isDirectory: false)
+    }
+
+    private func pruneIfNeeded(keeping keepURL: URL) {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        var entries: [(url: URL, size: Int64, mtime: Date)] = []
+        var total: Int64 = 0
+        for url in urls {
+            guard let vals = try? url.resourceValues(forKeys: keys),
+                  vals.isRegularFile == true else { continue }
+            let size = Int64(vals.fileSize ?? 0)
+            total += size
+            entries.append((url, size, vals.contentModificationDate ?? .distantPast))
+        }
+        guard total > Self.maxBytes else { return }
+        entries.sort { $0.mtime < $1.mtime }
+        for entry in entries where total > Self.maxBytes {
+            if entry.url == keepURL { continue }
+            try? fm.removeItem(at: entry.url)
+            total -= entry.size
+        }
+    }
+}
+
+/// Hardware-encrypted bounded snapshot of recent Main chat events for instant cold-launch hydration.
+private actor ChatDiskCache {
+    private static let maxBytes = 1_048_576
+
+    private let fileURL: URL
+    private var minEpoch: UInt64 = 0
+
+    init() {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL.temporaryDirectory
+        self.fileURL = base.appendingPathComponent("seimei-chat-cache.json", isDirectory: false)
+    }
+
+    func save(data: Data, epoch: UInt64) {
+        guard epoch >= minEpoch, data.count <= Self.maxBytes else { return }
+        try? data.write(to: fileURL, options: [.atomic, .completeFileProtection])
+    }
+
+    func loadRawData(epoch: UInt64) -> Data? {
+        guard epoch >= minEpoch,
+              let data = try? Data(contentsOf: fileURL),
+              !data.isEmpty, data.count <= Self.maxBytes else {
+            return nil
+        }
+        return data
+    }
+
+    func purge(minEpoch: UInt64) {
+        self.minEpoch = max(self.minEpoch, minEpoch)
+        try? FileManager.default.removeItem(at: fileURL)
     }
 }
 
@@ -362,6 +481,10 @@ final class Model {
     }()
     @ObservationIgnored private let imageCache = NSCache<NSString, UIImage>()
     @ObservationIgnored private let thumbCache = NSCache<NSString, UIImage>()
+    @ObservationIgnored private var inFlightImages: [String: Task<UIImage?, Never>] = [:]
+    @ObservationIgnored private let mediaDiskCache = MediaDiskCache()
+    @ObservationIgnored private let chatDiskCache = ChatDiskCache()
+    @ObservationIgnored private var diskCacheEpoch: UInt64 = 0
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
     @ObservationIgnored private var networkAvailable = true
     @ObservationIgnored private var networkInterfaceMask: UInt8 = 0
@@ -431,7 +554,7 @@ final class Model {
         chatDraft = defaults.string(forKey: "chatDraft") ?? ""
         dismissedServerProtocol = defaults.integer(forKey: "dismissedServerProtocol")
         imageCache.countLimit = 64
-        imageCache.totalCostLimit = 64 * 1024 * 1024
+        imageCache.totalCostLimit = 32 * 1024 * 1024
         thumbCache.countLimit = 32
         phase = device == nil ? .unpaired : .locked
         pathMonitor.pathUpdateHandler = { [weak self] path in
@@ -601,6 +724,7 @@ final class Model {
             away = Date()
             keepAliveTimedOut = false
             flushDraftSave()
+            persistMainHistorySnapshot()
             sendPresence(focused: false, immediate: true)
             if shouldKeepAlive {
                 syncLiveActivity()
@@ -823,6 +947,7 @@ final class Model {
                 }
                 busy = false
                 phase = .open
+                await hydrateCachedMainHistoryIfNeeded()
                 applyPendingDeepLink()
                 registerPush()
                 flushPendingPushToken()
@@ -883,6 +1008,7 @@ final class Model {
                 cookie = nil
                 busy = false
                 phase = .open
+                await hydrateCachedMainHistoryIfNeeded()
                 applyPendingDeepLink()
                 registerPush()
                 flushPendingPushToken()
@@ -914,6 +1040,19 @@ final class Model {
         endLiveActivityBgTask()
         if clearLiveActivity {
             liveActivity.endImmediately()
+            imageCache.removeAllObjects()
+            thumbCache.removeAllObjects()
+            for (_, task) in inFlightImages { task.cancel() }
+            inFlightImages.removeAll()
+            MarkdownParser.clearInlineMathCache()
+            diskCacheEpoch &+= 1
+            let nextEpoch = diskCacheEpoch
+            let mediaCache = mediaDiskCache
+            let historyCache = chatDiskCache
+            Task {
+                await mediaCache.purge(minEpoch: nextEpoch)
+                await historyCache.purge(minEpoch: nextEpoch)
+            }
         }
         stopStream()
         if isAuthenticated {
@@ -1031,6 +1170,18 @@ final class Model {
         searchMore = false
         searchedQuery = ""
         imageCache.removeAllObjects()
+        thumbCache.removeAllObjects()
+        for (_, task) in inFlightImages { task.cancel() }
+        inFlightImages.removeAll()
+        MarkdownParser.clearInlineMathCache()
+        diskCacheEpoch &+= 1
+        let nextEpoch = diskCacheEpoch
+        let mediaCache = mediaDiskCache
+        let historyCache = chatDiskCache
+        Task {
+            await mediaCache.purge(minEpoch: nextEpoch)
+            await historyCache.purge(minEpoch: nextEpoch)
+        }
         phase = .unpaired
         error = why
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
@@ -1209,6 +1360,7 @@ final class Model {
         pendingMessages.removeAll { echoed.contains($0.id) }
         rebuildLogs()
         historyGeneration += 1
+        persistMainHistorySnapshot()
     }
 
     func loadOlder() {
@@ -1738,25 +1890,162 @@ final class Model {
 
     // MARK: - Image Cache & File Downloads
 
+    /// Decodes a display-sized bitmap via ImageIO so multi-megapixel photos never decode full raw RGBA.
+    private nonisolated static func decodeDisplayImage(fromSource source: CGImageSource, maxPixelSize: Int) -> UIImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cg)
+    }
+
+    private nonisolated static func decodeDisplayImage(fromURL url: URL, maxPixelSize: Int) -> UIImage? {
+        autoreleasepool {
+            if let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+               let img = decodeDisplayImage(fromSource: source, maxPixelSize: maxPixelSize) {
+                return img
+            }
+            return UIImage(contentsOfFile: url.path)?.preparingForDisplay()
+        }
+    }
+
+    private nonisolated static func decodeDisplayImage(fromData data: Data, maxPixelSize: Int) -> UIImage? {
+        autoreleasepool {
+            if let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+               let img = decodeDisplayImage(fromSource: source, maxPixelSize: maxPixelSize) {
+                return img
+            }
+            return UIImage(data: data)?.preparingForDisplay()
+        }
+    }
+
+    private nonisolated static func decodedByteCost(_ image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(1, cg.bytesPerRow * cg.height)
+        }
+        return max(1, Int(image.size.width * image.size.height * image.scale * image.scale * 4))
+    }
+
+    func imageCacheKey(file: String, thumb: Bool, maxPixelSize: Int? = nil) -> String {
+        let path = thumb ? "api/files/\(Api.escape(file))?w=thumb" : "api/files/\(Api.escape(file))"
+        if let maxPixelSize {
+            return "\(path)#\(max(64, maxPixelSize))"
+        }
+        return path
+    }
+
     func cachedImage(for key: String) -> UIImage? {
         imageCache.object(forKey: key as NSString)
     }
 
-    func loadImage(file: String, thumb: Bool) async -> UIImage? {
+    func loadImage(file: String, thumb: Bool, maxPixelSize: Int? = nil) async -> UIImage? {
         let path = thumb ? "api/files/\(Api.escape(file))?w=thumb" : "api/files/\(Api.escape(file))"
-        if let hit = imageCache.object(forKey: path as NSString) {
+        let key = imageCacheKey(file: file, thumb: thumb, maxPixelSize: maxPixelSize)
+        if let hit = imageCache.object(forKey: key as NSString) {
             return hit
         }
-        guard let (data, _) = try? await api.bytes(path) else {
-            return nil
+        if let existing = inFlightImages[key] {
+            return await existing.value
         }
-        let img = await Task.detached(priority: .utility) {
-            UIImage(data: data)?.preparingForDisplay()
-        }.value
-        guard let img else { return nil }
-        let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
-        imageCache.setObject(img, forKey: path as NSString, cost: max(cost, data.count))
-        return img
+        let targetMaxPx = max(64, maxPixelSize ?? (thumb ? 1080 : 2048))
+        let currentServer = server
+        let currentApi = api
+        let diskCache = mediaDiskCache
+        let epoch = diskCacheEpoch
+        let task = Task<UIImage?, Never> { [weak self] in
+            defer {
+                self?.inFlightImages.removeValue(forKey: key)
+            }
+            if let diskURL = await diskCache.existingURL(server: currentServer, path: path, epoch: epoch) {
+                let decoded = await Task.detached(priority: .utility) {
+                    Model.decodeDisplayImage(fromURL: diskURL, maxPixelSize: targetMaxPx)
+                }.value
+                if let img = decoded {
+                    if let self, self.diskCacheEpoch == epoch {
+                        self.imageCache.setObject(img, forKey: key as NSString, cost: Model.decodedByteCost(img))
+                    }
+                    return img
+                }
+            }
+            guard let (data, http) = try? await currentApi.bytes(path),
+                  (200..<300).contains(http.statusCode),
+                  !data.isEmpty else {
+                return nil
+            }
+            let storedURL = await diskCache.store(
+                data, server: currentServer, path: path, epoch: epoch
+            )
+            let decoded = await Task.detached(priority: .utility) {
+                if let storedURL {
+                    return Model.decodeDisplayImage(fromURL: storedURL, maxPixelSize: targetMaxPx)
+                }
+                return Model.decodeDisplayImage(fromData: data, maxPixelSize: targetMaxPx)
+            }.value
+            guard let img = decoded else { return nil }
+            let cost = max(Model.decodedByteCost(img), data.count)
+            if let self, self.diskCacheEpoch == epoch {
+                self.imageCache.setObject(img, forKey: key as NSString, cost: cost)
+            }
+            return img
+        }
+        inFlightImages[key] = task
+        return await task.value
+    }
+
+    /// Hydrates recent Main events from the encrypted disk snapshot so cold launch renders before network finishes.
+    private func hydrateCachedMainHistoryIfNeeded() async {
+        guard activeThreadId == nil, rawEvents.isEmpty, lastEventId == 0, !server.isEmpty else { return }
+        let expectedServer = server
+        let epoch = diskCacheEpoch
+        guard let rawData = await chatDiskCache.loadRawData(epoch: epoch) else { return }
+        guard activeThreadId == nil, rawEvents.isEmpty, lastEventId == 0,
+              server == expectedServer, diskCacheEpoch == epoch else { return }
+        guard let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+              jsonStr(obj, "server") == expectedServer,
+              let evs = obj["events"] as? [[String: Any]], !evs.isEmpty else {
+            return
+        }
+        let cachedLast = jsonInt64(obj, "last")
+        guard cachedLast > 0 else { return }
+        rawEvents = evs
+        seenEventIds = Set(evs.compactMap {
+            let id = jsonInt64($0, "id")
+            return id > 0 ? id : nil
+        })
+        lastEventId = cachedLast
+        firstEventId = evs.first.map { jsonInt64($0, "id") } ?? 0
+        hasOlder = firstEventId > 1
+        rebuildLogs()
+        historyGeneration += 1
+        if slashCommands.isEmpty { refreshCommands() }
+    }
+
+    /// Persists up to 200 recent Main events to the encrypted disk cache off the main actor.
+    private func persistMainHistorySnapshot() {
+        guard phase == .open, !server.isEmpty else { return }
+        let events = activeThreadId == nil ? rawEvents : mainCache.rawEvents
+        let last = activeThreadId == nil ? lastEventId : mainCache.lastEventId
+        guard last > 0, !events.isEmpty else { return }
+        let tail = Array(events.suffix(200))
+        let payload: [String: Any] = [
+            "server": server,
+            "last": last,
+            "events": tail,
+        ]
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload) else {
+            return
+        }
+        let cache = chatDiskCache
+        let epoch = diskCacheEpoch
+        Task {
+            await cache.save(data: data, epoch: epoch)
+        }
     }
 
     func downloadUpload(_ file: FileRef) async throws -> URL {
@@ -2710,27 +2999,59 @@ final class Model {
 
     // MARK: - Chat Actions
 
-    /// Scales an image down to max 1568 px and encodes JPEG 0.85 bytes.
+    /// Downsamples via ImageIO to max 1568 px with EXIF orientation baked in and encodes JPEG 0.85 bytes.
+    /// Avoids decoding full-resolution bitmaps or inheriting 3x/16-bit Display P3 UIGraphicsImageRenderer defaults.
     private nonisolated static func encodePhotoJPEG(_ data: Data) -> Data? {
-        guard let image = UIImage(data: data) else { return nil }
-        let maxDim: CGFloat = 1568
-        let size = image.size
-        let scale = min(1.0, maxDim / max(size.width, size.height, 1))
-        let target: UIImage
-        if scale < 1.0 {
-            let newSize = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
-            let renderer = UIGraphicsImageRenderer(size: newSize)
-            target = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: newSize)) }
-        } else {
-            target = image
+        autoreleasepool {
+            let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            if let source = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) {
+                let thumbOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 1568,
+                    kCGImageSourceShouldCacheImmediately: false,
+                ]
+                if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
+                    let out = NSMutableData()
+                    if let dest = CGImageDestinationCreateWithData(
+                        out as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil
+                    ) {
+                        let destOpts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.85]
+                        CGImageDestinationAddImage(dest, cgImage, destOpts as CFDictionary)
+                        if CGImageDestinationFinalize(dest) {
+                            return out as Data
+                        }
+                    }
+                }
+            }
+            // Fallback for formats ImageIO could not thumbnail directly; pin 1x sRGB to avoid 3x/P3 blowup.
+            guard let image = UIImage(data: data) else { return nil }
+            let maxDim: CGFloat = 1568
+            let pixelW = image.size.width * image.scale
+            let pixelH = image.size.height * image.scale
+            let scale = min(1.0, maxDim / max(pixelW, pixelH, 1))
+            if scale < 1.0 {
+                let newSize = CGSize(
+                    width: max(1, (pixelW * scale).rounded()),
+                    height: max(1, (pixelH * scale).rounded())
+                )
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1.0
+                format.preferredRange = .standard
+                let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
+                let target = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: newSize)) }
+                return target.jpegData(compressionQuality: 0.85)
+            }
+            return image.jpegData(compressionQuality: 0.85)
         }
-        return target.jpegData(compressionQuality: 0.85)
     }
 
     /// Scales an image down to max 1568 px and encodes JPEG 0.85 as raw base64 (server rejects data-URL prefixes).
     private nonisolated static func encodePhotoPayload(_ data: Data) -> [String: String]? {
-        guard let jpeg = encodePhotoJPEG(data) else { return nil }
-        return ["data": jpeg.base64EncodedString(), "media_type": "image/jpeg"]
+        autoreleasepool {
+            guard let jpeg = encodePhotoJPEG(data) else { return nil }
+            return ["data": jpeg.base64EncodedString(), "media_type": "image/jpeg"]
+        }
     }
 
     func sendChatComposer() {
