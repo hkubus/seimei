@@ -13,6 +13,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
@@ -25,8 +26,11 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -41,7 +45,15 @@ class Dictation(val host: Host) {
         val scope: CoroutineScope
         val api: Api
         val voiceNoteMode: Boolean get() = false
+        val cacheDir: File? get() = null
         fun onVoiceNote(target: String, wav: ByteArray) {}
+        fun onVoiceNoteFile(target: String, wavFile: File) {
+            try {
+                onVoiceNote(target, wavFile.readBytes())
+            } finally {
+                wavFile.delete()
+            }
+        }
         fun tell(text: String, retry: (() -> Unit)?)
     }
 
@@ -117,10 +129,21 @@ class Dictation(val host: Host) {
 
     private var run: Run? = null
 
+    private class RecResult(val ok: Boolean, val voiceFile: File?)
+
+    private fun pcmInto(samples: ShortArray, out: ByteArray) {
+        var j = 0
+        for (x in samples) {
+            val v = x.toInt()
+            out[j++] = (v and 0xff).toByte()
+            out[j++] = ((v ushr 8) and 0xff).toByte()
+        }
+    }
+
     private fun pcmBytes(samples: ShortArray): ByteArray {
-        val b = ByteBuffer.allocate(samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
-        for (x in samples) b.putShort(x)
-        return b.array()
+        val out = ByteArray(samples.size * 2)
+        pcmInto(samples, out)
+        return out
     }
 
     @SuppressLint("MissingPermission") // the mic button asks for it first
@@ -138,11 +161,16 @@ class Dictation(val host: Host) {
         val r = Run(target, hint)
         run = r
         val voiceNote = host.voiceNoteMode
-        val voiceBuf = if (voiceNote) ByteArrayOutputStream() else null
         val cut = Phrases(
             send = { seq, frames -> host.scope.launch { send(r, seq, frames) } },
             cancel = { seq ->
-                synchronized(r) { r.slots[seq]?.takeIf { !it.shown }?.let { it.cancelled = true; true } ?: false }.also { recount(r) }
+                synchronized(r) {
+                    r.slots[seq]?.takeIf { !it.shown }?.let {
+                        it.cancelled = true
+                        it.wav = null
+                        true
+                    } ?: false
+                }.also { recount(r) }
             },
         )
         fun switchToFallback() {
@@ -230,21 +258,42 @@ class Dictation(val host: Host) {
             null
         }
         job = host.scope.launch {
-            val ok = withContext(Dispatchers.IO) {
+            val res = withContext(Dispatchers.IO) {
                 val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
                 val rec = try {
                     AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT, maxOf(min, FRAME * 2 * 16))
                 } catch (e: Exception) {
-                    return@withContext false
+                    return@withContext RecResult(false, null)
                 }
-                if (rec.state != AudioRecord.STATE_INITIALIZED) return@withContext false.also { rec.release() }
+                if (rec.state != AudioRecord.STATE_INITIALIZED) return@withContext RecResult(false, null).also { rec.release() }
+                var voiceFile: File? = null
+                var voiceOut: BufferedOutputStream? = null
+                var voiceBytes = 0L
+                var readyFile: File? = null
+                if (voiceNote) {
+                    try {
+                        voiceFile = File.createTempFile("voice-note-", ".wav", host.cacheDir)
+                        voiceOut = BufferedOutputStream(FileOutputStream(voiceFile), 4096).also {
+                            it.write(ByteArray(44))
+                        }
+                    } catch (e: IOException) {
+                        try { voiceOut?.close() } catch (_: IOException) {}
+                        voiceFile?.delete()
+                        rec.release()
+                        return@withContext RecResult(false, null)
+                    }
+                }
+                val pcmBuf = ByteArray(FRAME * 2)
+                val reuseFrame = if (voiceNote) ShortArray(FRAME) else null
                 var frames = 0
                 var heard = 0
+                var lastSec = 0
+                var writeFailed = false
                 try {
                     rec.startRecording()
                     while (isActive && state == State.RECORDING && frames < MAX_S * 50 && frames - heard < IDLE_S * 50) {
-                        val buf = ShortArray(FRAME)
+                        val buf = reuseFrame ?: ShortArray(FRAME)
                         var got = 0
                         while (got < FRAME) {
                             val n = rec.read(buf, got, FRAME - got)
@@ -255,13 +304,21 @@ class Dictation(val host: Host) {
                         frames++
                         val db = frameDb(buf)
                         if (voiceNote) {
-                            voiceBuf?.write(pcmBytes(buf))
+                            pcmInto(buf, pcmBuf)
+                            try {
+                                voiceOut?.write(pcmBuf, 0, pcmBuf.size)
+                                voiceBytes += pcmBuf.size
+                            } catch (e: IOException) {
+                                writeFailed = true
+                                break
+                            }
                             heard = frames
                         } else {
                             val streaming = synchronized(r) {
                                 when {
                                     r.wsReady && r.ws != null -> {
-                                        r.ws?.send(pcmBytes(buf).toByteString())
+                                        pcmInto(buf, pcmBuf)
+                                        r.ws?.send(pcmBuf.toByteString(0, pcmBuf.size))
                                         true
                                     }
                                     !r.wsFailed && r.ws != null -> {
@@ -298,17 +355,37 @@ class Dictation(val host: Host) {
                                 levelRing.copyInto(next)
                             }
                             levelSnapshot = next
-                            waveformTick++
+                            host.scope.launch { if (run === r && !r.dropped) waveformTick++ }
                         }
-                        seconds = frames / 50
+                        val sec = frames / 50
+                        if (sec != lastSec) {
+                            lastSec = sec
+                            host.scope.launch { if (run === r && !r.dropped) seconds = sec }
+                        }
                     }
                 } finally {
                     try { rec.stop() } catch (e: IllegalStateException) {}
                     rec.release()
+                    try { voiceOut?.close() } catch (_: IOException) {}
+                    if (voiceFile != null) {
+                        if (!r.dropped && !writeFailed && voiceBytes >= RATE * 2 / 5) {
+                            try {
+                                RandomAccessFile(voiceFile, "rw").use { raf ->
+                                    raf.seek(0)
+                                    raf.write(wavHeader(voiceBytes.toInt()))
+                                }
+                                readyFile = voiceFile
+                            } catch (_: IOException) {
+                                voiceFile.delete()
+                            }
+                        } else {
+                            voiceFile.delete()
+                        }
+                    }
                 }
-                true
+                RecResult(true, readyFile)
             }
-            if (!ok) {
+            if (!res.ok) {
                 synchronized(r) { r.ws?.close(1000, null); r.ws = null }
                 state = State.IDLE
                 run = null
@@ -318,14 +395,14 @@ class Dictation(val host: Host) {
             // Dropped with x: nothing goes in. Stopped (the square, the caps): attach voice note, flush stream, or send last phrase.
             if (r.dropped) {
                 synchronized(r) { r.ws?.close(1000, null); r.ws = null }
+                res.voiceFile?.let { f -> withContext(NonCancellable + Dispatchers.IO) { f.delete() } }
                 return@launch
             }
             if (voiceNote) {
-                val pcm = voiceBuf?.toByteArray() ?: ByteArray(0)
                 if (run === r) run = null
                 waiting = false
                 state = State.IDLE
-                if (pcm.size >= RATE * 2 / 5) host.onVoiceNote(r.target, wav(pcm))
+                res.voiceFile?.let { host.onVoiceNoteFile(r.target, it) }
                 return@launch
             }
             state = State.TRANSCRIBING
@@ -374,6 +451,7 @@ class Dictation(val host: Host) {
         cur?.ws?.send(JSONObject().put("type", "drop").toString())
         cur?.ws?.close(1000, null)
         cur?.ws = null
+        cur?.let { synchronized(it) { it.slots.clear() } }
         run = null
         results.clear()
         partial = ""
@@ -386,10 +464,21 @@ class Dictation(val host: Host) {
         val slot = Slot()
         synchronized(r) { r.slots[seq] = slot }
         recount(r)
-        val pcm = ByteBuffer.allocate(frames.size * FRAME * 2).order(ByteOrder.LITTLE_ENDIAN)
-        for (f in frames) for (x in f) pcm.putShort(x)
-        val audio = wav(pcm.array())
-        slot.wav = audio
+        val audio = withContext(Dispatchers.Default) {
+            val pcmSize = frames.size * FRAME * 2
+            val b = ByteBuffer.allocate(44 + pcmSize).order(ByteOrder.LITTLE_ENDIAN)
+            putWavHeader(b, pcmSize)
+            for (f in frames) for (x in f) b.putShort(x)
+            b.array()
+        }
+        val cancelled = synchronized(r) {
+            if (r.dropped || slot.cancelled) true
+            else {
+                slot.wav = audio
+                false
+            }
+        }
+        if (cancelled) return
         try {
             slot.text = ask(audio, r.hint.put("draft", r.said.takeLast(2000)))
         } catch (e: CancellationException) {
@@ -397,7 +486,10 @@ class Dictation(val host: Host) {
         } catch (e: Exception) {
             slot.failed = true
         }
-        slot.done = true
+        synchronized(r) {
+            slot.done = true
+            if (slot.cancelled || !slot.failed) slot.wav = null
+        }
         flush(r)
     }
 
@@ -428,6 +520,8 @@ class Dictation(val host: Host) {
                     if (slot.failed) slot.wav?.let { r.failed += it }
                     else if (slot.text.isNotEmpty()) out += slot.text
                 }
+                slot.wav = null
+                r.slots.remove(r.next)
                 r.next++
             }
         }
@@ -499,12 +593,24 @@ class Dictation(val host: Host) {
         const val BARS = 24
         const val PRE_FRAMES_MAX = 150
 
+        private fun putWavHeader(b: ByteBuffer, pcmSize: Int) {
+            b.put("RIFF".toByteArray()).putInt(36 + pcmSize).put("WAVE".toByteArray())
+            b.put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(1).putInt(RATE).putInt(RATE * 2).putShort(2).putShort(16)
+            b.put("data".toByteArray()).putInt(pcmSize)
+        }
+
+        /** 44-byte WAV header for [pcmSize] bytes of 16 kHz mono s16 PCM. */
+        fun wavHeader(pcmSize: Int): ByteArray {
+            val b = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+            putWavHeader(b, pcmSize)
+            return b.array()
+        }
+
         /** 16 kHz mono s16 PCM in a WAV header. */
         fun wav(pcm: ByteArray): ByteArray {
             val b = ByteBuffer.allocate(44 + pcm.size).order(ByteOrder.LITTLE_ENDIAN)
-            b.put("RIFF".toByteArray()).putInt(36 + pcm.size).put("WAVE".toByteArray())
-            b.put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(1).putInt(RATE).putInt(RATE * 2).putShort(2).putShort(16)
-            b.put("data".toByteArray()).putInt(pcm.size).put(pcm)
+            putWavHeader(b, pcm.size)
+            b.put(pcm)
             return b.array()
         }
     }
