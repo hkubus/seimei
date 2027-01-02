@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 /// A discovered skill with a valid slash token name, menu summary, and canonical SKILL.md path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,6 +15,31 @@ pub struct Skill {
 
 /// Maximum characters shown for a skill summary in `/` autocomplete and `/help`.
 const SUMMARY_MAX: usize = 400;
+/// How long a discovery result is trusted before its stamps are checked again.
+const CACHE_TTL: Duration = Duration::from_secs(5);
+const CACHE_MAX: usize = 32;
+
+#[derive(Clone, PartialEq, Eq)]
+struct Stamp {
+    mtime_ns: u128,
+    len: u64,
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns =
+        meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    Some(Stamp { mtime_ns, len: meta.len() })
+}
+
+struct Cached {
+    checked: Instant,
+    root_stamps: Vec<Option<Stamp>>,
+    file_stamps: Vec<Option<Stamp>>,
+    skills: Vec<Skill>,
+}
+
+static CACHE: LazyLock<Mutex<std::collections::HashMap<Vec<PathBuf>, Cached>>> = LazyLock::new(Mutex::default);
 
 /// Frontmatter fields that affect slash commands.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -21,8 +48,7 @@ struct Frontmatter {
     description: Option<String>,
 }
 
-/// Discovers skills for `cwd` plus the global directories, in priority order, sorted by name.
-pub fn discover(cwd: Option<&Path>) -> Vec<Skill> {
+fn roots_for(cwd: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(cwd) = cwd.filter(|p| !p.as_os_str().is_empty()) {
         roots.push(cwd.join(".agents/skills"));
@@ -32,7 +58,39 @@ pub fn discover(cwd: Option<&Path>) -> Vec<Skill> {
         roots.push(home.join(".claude/skills"));
         roots.push(home.join(".gemini/config/skills"));
     }
-    discover_in_roots(&roots)
+    roots
+}
+
+/// Discovers skills for `cwd` plus the global directories, in priority order, sorted by name.
+pub fn discover(cwd: Option<&Path>) -> Vec<Skill> {
+    let roots = roots_for(cwd);
+    discover_cached(&roots)
+}
+
+fn discover_cached(roots: &[PathBuf]) -> Vec<Skill> {
+    {
+        let cache = CACHE.lock().unwrap();
+        if let Some(entry) = cache.get(roots)
+            && entry.checked.elapsed() < CACHE_TTL
+            && entry.root_stamps == roots.iter().map(|r| stamp(r)).collect::<Vec<_>>()
+            && entry.file_stamps == entry.skills.iter().map(|s| stamp(&s.path)).collect::<Vec<_>>()
+        {
+            return entry.skills.clone();
+        }
+    }
+    let skills = discover_in_roots(roots);
+    let entry = Cached {
+        checked: Instant::now(),
+        root_stamps: roots.iter().map(|r| stamp(r)).collect(),
+        file_stamps: skills.iter().map(|s| stamp(&s.path)).collect(),
+        skills: skills.clone(),
+    };
+    let mut cache = CACHE.lock().unwrap();
+    if cache.len() >= CACHE_MAX && !cache.contains_key(roots) {
+        cache.clear();
+    }
+    cache.insert(roots.to_vec(), entry);
+    skills
 }
 
 /// Home used for global skill roots; SEIMEI_SKILLS_HOME overrides HOME for isolated tests.
@@ -441,5 +499,42 @@ mod tests {
         assert!(!short.contains('\n'));
         assert!(short.ends_with("..."));
         assert_eq!(summarize("alpha\n beta\t gamma"), "alpha beta gamma");
+    }
+
+    #[test]
+    fn discover_cache_invalidates_on_file_and_root_changes_and_ttl() {
+        let root = temp_root("cache");
+        let roots = vec![root.clone()];
+        write_skill(&root, "one", "---\nname: one\ndescription: first version\n---\n");
+        let first = discover_cached(&roots);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].summary, "first version");
+
+        // Cached result is returned while stamps stay unchanged.
+        assert_eq!(discover_cached(&roots), first);
+
+        // Editing an existing skill changes its file stamp.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        write_skill(&root, "one", "---\nname: one\ndescription: second version with more words\n---\n");
+        let edited = discover_cached(&roots);
+        assert_eq!(edited[0].summary, "second version with more words");
+
+        // Adding a skill changes the root directory stamp.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        write_skill(&root, "two", "---\nname: two\ndescription: added later\n---\n");
+        let added = discover_cached(&roots);
+        assert_eq!(added.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+
+        // A stale TTL entry is rescanned even when its stored stamps match the disk.
+        {
+            let mut cache = CACHE.lock().unwrap();
+            let entry = cache.get_mut(&roots).unwrap();
+            entry.checked = Instant::now() - CACHE_TTL - Duration::from_secs(1);
+            entry.skills[0].summary = "stale".into();
+        }
+        let refreshed = discover_cached(&roots);
+        assert_eq!(refreshed.len(), 2);
+        assert_eq!(refreshed[0].summary, "second version with more words");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

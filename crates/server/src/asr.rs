@@ -144,7 +144,7 @@ pub async fn status(State(app): Shared) -> Response {
 #[allow(clippy::too_many_arguments, clippy::ptr_arg)]
 async fn send_final(
     sock: &mut WebSocket,
-    asr: &seimei_core::asr::Asr,
+    asr: &Arc<seimei_core::asr::Asr>,
     raw: &str,
     terms: &[String],
     list: &Vec<(String, &'static str)>,
@@ -155,7 +155,14 @@ async fn send_final(
 ) -> bool {
     let secs = audio_bytes as f64 / 32_000.0;
     let ms = seg_started.elapsed().as_millis() as u64;
-    let out = asr.finalize_text(raw, terms, list, "", ctx, model, secs, ms, Value::Null, !terms.is_empty());
+    let me = asr.clone();
+    let (raw2, terms2, list2, ctx2, model2) =
+        (raw.to_string(), terms.to_vec(), list.clone(), ctx.clone(), model.to_string());
+    let out = tokio::task::spawn_blocking(move || {
+        me.finalize_text(&raw2, &terms2, &list2, "", &ctx2, &model2, secs, ms, Value::Null, !terms2.is_empty())
+    })
+    .await
+    .unwrap_or_else(|_| json!({"text": raw, "raw": raw, "fixed": [], "model": model}));
     let msg = json!({
         "type": "final",
         "text": out["text"],
@@ -300,7 +307,14 @@ pub async fn ws(
                 ev = live.recv() => match ev {
                     Some(LiveEvent::Partial(raw)) => {
                         last_partial = raw.clone();
-                        let cleaned = asr.clean(&raw, &terms);
+                        let (me, raw2, terms2) = (asr.clone(), raw.clone(), terms.clone());
+                        let cleaned = tokio::task::spawn_blocking(move || me.clean(&raw2, &terms2))
+                            .await
+                            .unwrap_or_else(|_| seimei_core::asr::fix::Fixed {
+                                text: raw.clone(),
+                                fixed: vec![],
+                                suspects: vec![],
+                            });
                         if sock.send(Message::Text(json!({
                             "type": "partial",
                             "text": cleaned.text,
@@ -380,15 +394,24 @@ async fn local_context(State(app): Shared, req: Request) -> Response {
     let hint = b["hint"].clone();
     let app2 = app.clone();
     let ctx = tokio::task::spawn_blocking(move || context(&app2, &hint, "dictate")).await.unwrap_or_default();
-    let (list, desc) = asr.list(&ctx);
+    let text = b["text"].as_str().map(String::from);
+    let (me, ctx2) = (asr.clone(), ctx.clone());
+    let (list, desc, cleaned) = tokio::task::spawn_blocking(move || {
+        let (list, desc) = me.list(&ctx2);
+        let cleaned = text.map(|text| {
+            let terms: Vec<String> = list.iter().map(|(w, _)| w.clone()).collect();
+            me.clean(&text, &terms)
+        });
+        (list, desc, cleaned)
+    })
+    .await
+    .unwrap_or_default();
     let mut out = json!({
         "context": {"chat": ctx.chat, "agent": ctx.agent, "names": ctx.names, "board": ctx.board},
         "terms": list.iter().map(|(w, s)| json!([w, s])).collect::<Vec<_>>(),
         "description": desc,
     });
-    if let Some(t) = b["text"].as_str() {
-        let terms: Vec<String> = list.into_iter().map(|(w, _)| w).collect();
-        let f = asr.clean(t, &terms);
+    if let Some(f) = cleaned {
         out["fixed"] = json!({"text": f.text, "fixed": f.fixed, "suspects": f.suspects});
     }
     ok(out)

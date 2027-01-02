@@ -30,7 +30,7 @@ use seimei_core::audit::Audit;
 use seimei_core::auth::Auth;
 use seimei_core::cost::Cost;
 use seimei_core::dispatcher::{self, Dispatcher};
-use seimei_core::events::{Event, EventLog};
+use seimei_core::events::{ClientGuard, Event, EventLog};
 use seimei_core::files::{Files, MAX_MODEL_BYTES};
 use seimei_core::metrics::WorkerEvents;
 use seimei_core::push::{self as push_mod, Push};
@@ -169,6 +169,64 @@ pub struct App {
     shutdown: tokio::sync::watch::Sender<bool>,
     /// The secrets the user gave on a card (docs/security.md).
     pub secrets: Arc<Secrets>,
+    /// Pre-framed SSE fanout: one frame per event, cloned to every connected client.
+    sse: Arc<SseHub>,
+}
+
+/// One pre-framed SSE event with its id, shared by every connected stream.
+struct SseFrame {
+    id: Option<i64>,
+    bytes: Bytes,
+}
+
+struct SseHubInner {
+    clients: Vec<mpsc::Sender<SseFrame>>,
+    pumping: bool,
+}
+
+/// Fans pre-framed SSE bytes out to all connected streams, framing each event once.
+struct SseHub {
+    events: Arc<EventLog>,
+    files: Arc<Files>,
+    inner: Mutex<SseHubInner>,
+}
+
+impl SseHub {
+    fn subscribe(self: &Arc<Self>) -> (mpsc::Receiver<SseFrame>, ClientGuard) {
+        let (tx, rx) = mpsc::channel(1024);
+        let (guard, sub) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.clients.push(tx);
+            let sub = if !inner.pumping {
+                inner.pumping = true;
+                Some(self.events.subscribe())
+            } else {
+                None
+            };
+            (self.events.client_guard(), sub)
+        };
+        if let Some(sub) = sub {
+            let hub = self.clone();
+            tokio::spawn(async move {
+                hub.pump(sub).await;
+            });
+        }
+        (rx, guard)
+    }
+
+    async fn pump(self: Arc<Self>, mut sub: mpsc::Receiver<Event>) {
+        while let Some(ev) = sub.recv().await {
+            let active = !self.inner.lock().unwrap().clients.is_empty();
+            if !active {
+                continue;
+            }
+            let id = ev.get("id").and_then(Value::as_i64);
+            let bytes = frame_event(&self.files, &ev);
+            let mut inner = self.inner.lock().unwrap();
+            inner.clients.retain(|tx| tx.try_send(SseFrame { id, bytes: bytes.clone() }).is_ok());
+        }
+        self.inner.lock().unwrap().pumping = false;
+    }
 }
 
 /// What the server is built from.
@@ -358,6 +416,11 @@ impl App {
         let watcher = Arc::new(Watcher::new(events.clone(), pool.clone()));
         let w_sessions = watcher.clone();
         let _ = watches.session_state.set(Box::new(move |id| w_sessions.session_state(id)));
+        let sse = Arc::new(SseHub {
+            events: events.clone(),
+            files: files.clone(),
+            inner: Mutex::new(SseHubInner { clients: Vec::new(), pumping: false }),
+        });
         Ok(App {
             brand,
             web_dir: web,
@@ -392,6 +455,7 @@ impl App {
             adb: Default::default(),
             shutdown: tokio::sync::watch::channel(false).0,
             secrets,
+            sse,
         })
     }
 
@@ -421,30 +485,7 @@ impl App {
 
     /// Pictures carry their size, so lazy images keep their space before they load.
     pub(crate) fn sized<'a>(&self, ev: &'a Value) -> Cow<'a, Value> {
-        let mut ev = Cow::Borrowed(ev);
-        if ev["type"] == "w" && ev.get("ev").is_some_and(Value::is_object) {
-            let inner = self.sized(&ev["ev"]);
-            if matches!(inner, Cow::Owned(_)) {
-                ev.to_mut()["ev"] = inner.into_owned();
-            }
-            return ev;
-        }
-        if ev["type"] == "image"
-            && ev.get("w").is_none()
-            && let Some([w, h]) = self.files.dims(ev["file"].as_str().unwrap_or(""))
-        {
-            let e = ev.to_mut();
-            e["w"] = json!(w);
-            e["h"] = json!(h);
-        }
-        if ev.get("sizes").is_none()
-            && let Some(images) = ev["images"].as_array().filter(|i| !i.is_empty())
-        {
-            let sizes: Vec<[u32; 2]> =
-                images.iter().map(|n| self.files.dims(n.as_str().unwrap_or("")).unwrap_or([0, 0])).collect();
-            ev.to_mut()["sizes"] = json!(sizes);
-        }
-        ev
+        sized_event(&self.files, ev)
     }
 
     fn state(&self) -> Value {
@@ -465,6 +506,59 @@ impl App {
     pub(crate) fn thread_metrics(&self, id: &str) -> Option<Value> {
         self.threads.metrics(&self.cost, id)
     }
+}
+
+fn sized_event<'a>(files: &Files, ev: &'a Value) -> Cow<'a, Value> {
+    let mut ev = Cow::Borrowed(ev);
+    if ev["type"] == "w" && ev.get("ev").is_some_and(Value::is_object) {
+        let inner = sized_event(files, &ev["ev"]);
+        if matches!(inner, Cow::Owned(_)) {
+            ev.to_mut()["ev"] = inner.into_owned();
+        }
+        return ev;
+    }
+    if ev["type"] == "image"
+        && ev.get("w").is_none()
+        && let Some([w, h]) = files.dims(ev["file"].as_str().unwrap_or(""))
+    {
+        let e = ev.to_mut();
+        e["w"] = json!(w);
+        e["h"] = json!(h);
+    }
+    if ev.get("sizes").is_none()
+        && let Some(images) = ev["images"].as_array().filter(|i| !i.is_empty())
+    {
+        let sizes: Vec<[u32; 2]> =
+            images.iter().map(|n| files.dims(n.as_str().unwrap_or("")).unwrap_or([0, 0])).collect();
+        ev.to_mut()["sizes"] = json!(sizes);
+    }
+    ev
+}
+
+/// The lightweight shape of a live `swarms` snapshot: boards are summarized instead of resent.
+fn summary_event(ev: &Value) -> Cow<'_, Value> {
+    if ev["type"] != "swarms" {
+        return Cow::Borrowed(ev);
+    }
+    let Some(obj) = ev.as_object() else { return Cow::Borrowed(ev) };
+    let mut out = serde_json::Map::with_capacity(obj.len());
+    for (key, value) in obj {
+        if key == "list" {
+            let rows: Vec<Value> =
+                value.as_array().map(|rows| rows.iter().map(swarms::summarize_ref).collect()).unwrap_or_default();
+            out.insert(key.clone(), Value::Array(rows));
+        } else {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    Cow::Owned(Value::Object(out))
+}
+
+/// One SSE frame for a stored or flashed event, sized and summarized once for all subscribers.
+fn frame_event(files: &Files, ev: &Value) -> Bytes {
+    let summary = summary_event(ev);
+    let sized = sized_event(files, summary.as_ref());
+    sse(sized.as_ref())
 }
 
 mod embedded {
@@ -1004,6 +1098,9 @@ fn content_type_is(headers: &HeaderMap, want: &str) -> bool {
     ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(want)
 }
 
+/// JSON bodies at least this large compress on a blocking thread.
+const GZIP_OFFLOAD: usize = 64 * 1024;
+
 async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     let host = host_of(req.headers());
     if !app.hosts.contains(host) {
@@ -1105,7 +1202,19 @@ async fn gate(State(app): Shared, req: Request, next: Next) -> Response {
     {
         let (mut parts, body) = resp.into_parts();
         if let Ok(raw) = axum::body::to_bytes(body, usize::MAX).await {
-            if let Some(gz) = gzip_bytes(&raw, flate2::Compression::fast()).filter(|g| g.len() < raw.len()) {
+            // Large JSON bodies compress on a blocking thread so the two Tokio workers stay responsive.
+            let (raw, gz) = if raw.len() >= GZIP_OFFLOAD {
+                tokio::task::spawn_blocking(move || {
+                    let gz = gzip_bytes(&raw, flate2::Compression::fast()).filter(|g| g.len() < raw.len());
+                    (raw, gz)
+                })
+                .await
+                .unwrap_or_else(|_| (Bytes::new(), None))
+            } else {
+                let gz = gzip_bytes(&raw, flate2::Compression::fast()).filter(|g| g.len() < raw.len());
+                (raw, gz)
+            };
+            if let Some(gz) = gz {
                 parts.headers.remove(header::CONTENT_LENGTH);
                 parts.headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
                 parts.headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
@@ -1563,7 +1672,7 @@ async fn history(State(app): Shared, Query(q): Query<HashMap<String, String>>) -
     // The swarms ride the history bootstrap too, so a phone that restarts shows them without waiting
     // for the stream's first snapshot or a mutation.
     buf.extend_from_slice(b",\"swarms\":");
-    let _ = serde_json::to_writer(&mut buf, &app.swarms.snapshot(&app.pool)["list"]);
+    let _ = serde_json::to_writer(&mut buf, &swarms::snapshot(&app)["list"]);
     buf.extend_from_slice(b",\"name\":");
     let _ = serde_json::to_writer(&mut buf, &app.brand);
     buf.extend_from_slice(b",\"commands\":");
@@ -1746,14 +1855,15 @@ async fn stream(State(app): Shared, headers: HeaderMap, Query(q): Query<HashMap<
         .or_else(|| q.get("after").cloned())
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let mut sub = app.events.subscribe_client();
+    let (mut frames, guard) = app.sse.subscribe();
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
     // A phone, desktop app, or browser with its stream open has the app on screen, so it gets no pushes meanwhile.
     let device = presence_client(&app, &headers);
     let alive = tx.clone();
     let opened = app.push.opened(device.as_deref(), Box::new(move || !alive.is_closed()));
     tokio::spawn(async move {
-        stream_events(&app, &headers, &mut sub, &tx, last).await;
+        let _guard = guard;
+        stream_events(&app, &headers, &mut frames, &tx, last).await;
         app.push.closed(device.as_deref(), opened);
     });
     (
@@ -1777,16 +1887,25 @@ async fn send_sse(
     shut: &mut tokio::sync::watch::Receiver<bool>,
     b: Bytes,
 ) -> bool {
-    tokio::select! {
-        _ = wait_shutdown(shut) => false,
-        r = tokio::time::timeout(STREAM_SEND_TIMEOUT, tx.send(Ok(b))) => matches!(r, Ok(Ok(()))),
+    if *shut.borrow() {
+        return false;
+    }
+    match tx.try_send(Ok(b)) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(Ok(b))) => {
+            tokio::select! {
+                _ = wait_shutdown(shut) => false,
+                r = tokio::time::timeout(STREAM_SEND_TIMEOUT, tx.send(Ok(b))) => matches!(r, Ok(Ok(()))),
+            }
+        }
+        Err(_) => false,
     }
 }
 
 async fn stream_events(
     app: &App,
     headers: &HeaderMap,
-    sub: &mut seimei_core::events::ClientSub,
+    frames: &mut mpsc::Receiver<SseFrame>,
     tx: &mpsc::Sender<Result<Bytes, Infallible>>,
     mut last: i64,
 ) {
@@ -1803,7 +1922,7 @@ async fn stream_events(
         last = 0;
     }
     for ev in missed {
-        if !send_sse(tx, &mut shut, sse(&app.sized(&ev))).await {
+        if !send_sse(tx, &mut shut, frame_event(&app.files, &ev)).await {
             return;
         }
         last = ev["id"].as_i64().unwrap_or(last);
@@ -1817,7 +1936,7 @@ async fn stream_events(
         app.threads.listing(),
         app.usage.snapshot(),
         app.watcher.snapshot(),
-        app.swarms.snapshot(&app.pool),
+        swarms::snapshot(app),
     ];
     for snap in snaps {
         if !send_sse(tx, &mut shut, sse(&snap)).await {
@@ -1825,6 +1944,7 @@ async fn stream_events(
         }
     }
     let mut checked = Instant::now();
+    let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
     loop {
         // Re-check the login on a clock, not only when quiet: a busy turn must not outlive an unpaired phone.
         if let Some(a) = &app.auth
@@ -1837,18 +1957,20 @@ async fn stream_events(
         }
         let chunk = tokio::select! {
             _ = wait_shutdown(&mut shut) => break,
-            got = tokio::time::timeout(HEARTBEAT, sub.recv()) => match got {
+            _ = beat.tick() => {
                 // A data event, not a comment, so the page can tell a silent dead link from a quiet one.
-                Err(_) => Bytes::from_static(b"data: {\"type\":\"ping\"}\n\n"),
-                Ok(None) => break,
-                Ok(Some(ev)) => {
-                    if let Some(id) = ev.get("id").and_then(Value::as_i64) {
+                Bytes::from_static(b"data: {\"type\":\"ping\"}\n\n")
+            }
+            got = frames.recv() => match got {
+                None => break,
+                Some(frame) => {
+                    if let Some(id) = frame.id {
                         if id <= last {
                             continue;
                         }
                         last = id;
                     }
-                    sse(&app.sized(&ev))
+                    frame.bytes
                 }
             },
         };
@@ -2191,23 +2313,57 @@ async fn local_file(State(app): Shared, Query(q): Query<HashMap<String, String>>
 async fn upload(State(app): Shared, Query(q): Query<HashMap<String, String>>, req: Request) -> Response {
     use futures_util::StreamExt;
     let name = q.get("name").cloned().unwrap_or("file".into());
-    let Ok(mut inc) = app.uploads.receive(&name) else {
-        return text(StatusCode::INTERNAL_SERVER_ERROR, "could not store the file");
-    };
+    enum WriteMsg {
+        Chunk(Bytes),
+        Abort,
+    }
+    let (tx, mut rx) = mpsc::channel::<WriteMsg>(8);
+    let uploads = app.uploads.clone();
+    let writer_name = name.clone();
+    let writer = tokio::task::spawn_blocking(move || -> Result<String, u8> {
+        let Ok(mut inc) = uploads.receive(&writer_name) else { return Err(0) };
+        while let Some(msg) = rx.blocking_recv() {
+            match msg {
+                WriteMsg::Chunk(chunk) => {
+                    if inc.write(&chunk).is_err() {
+                        return Err(1);
+                    }
+                }
+                WriteMsg::Abort => return Err(2),
+            }
+        }
+        Ok(inc.finish())
+    });
     let mut body = req.into_body().into_data_stream();
     let too_large = json!({"error": format!("files are limited to {} MB", seimei_core::uploads::MAX_BYTES >> 20)});
     while let Some(chunk) = body.next().await {
-        let Ok(chunk) = chunk else { return bad_request() };
-        // A slow disk holds this thread, not the runtime's others.
-        if tokio::task::block_in_place(|| inc.write(&chunk)).is_err() {
-            return json_status(StatusCode::PAYLOAD_TOO_LARGE, too_large);
+        let Ok(chunk) = chunk else {
+            let _ = tx.send(WriteMsg::Abort).await;
+            drop(tx);
+            let _ = writer.await;
+            return bad_request();
+        };
+        if tx.send(WriteMsg::Chunk(chunk)).await.is_err() {
+            break;
         }
     }
-    let id = inc.finish();
+    drop(tx);
+    let id = match writer.await {
+        Ok(Ok(id)) => id,
+        Ok(Err(1)) => return json_status(StatusCode::PAYLOAD_TOO_LARGE, too_large),
+        Ok(Err(2)) => return bad_request(),
+        _ => return text(StatusCode::INTERNAL_SERVER_ERROR, "could not store the file"),
+    };
     let uploads = app.uploads.clone();
     let id_c = id.clone();
-    let _ = tokio::task::spawn_blocking(move || uploads.prepare_media(&id_c)).await;
-    match app.uploads.info(&id) {
+    let info = tokio::task::spawn_blocking(move || {
+        let _ = uploads.prepare_media(&id_c);
+        uploads.info(&id_c)
+    })
+    .await
+    .ok()
+    .flatten();
+    match info {
         Some(i) => ok(json!({"id": i["id"], "name": i["name"], "size": i["size"], "kind": i["kind"]})),
         None => text(StatusCode::INTERNAL_SERVER_ERROR, "could not store the file"),
     }
@@ -2438,71 +2594,83 @@ const MAX_FILES: usize = 10;
 /// Validates, decodes, and stores inline base64 images, appending animated GIF sidecar entries into `infos`.
 pub(crate) async fn decode_images(
     app: &App,
-    mut images: Vec<Value>,
+    images: Vec<Value>,
     infos: &mut Vec<Value>,
 ) -> Result<(Vec<String>, Vec<(String, String)>), Response> {
     if images.len() > MAX_IMAGES {
         return Err(text(StatusCode::BAD_REQUEST, &format!("up to {MAX_IMAGES} images")));
     }
-    // Every image is checked before any is stored, so a refused one leaves none behind.
-    let mut decoded: Vec<(Vec<u8>, String)> = Vec::with_capacity(images.len());
-    for img in &mut images {
-        let Value::String(raw_b64) = img["data"].take() else {
-            return Err(text(StatusCode::BAD_REQUEST, "an image is not base64"));
-        };
-        let Some(data) = seimei_core::util::b64_decode(&raw_b64) else {
-            return Err(text(StatusCode::BAD_REQUEST, "an image is not base64"));
-        };
-        if data.len() > MAX_MODEL_BYTES {
-            return Err(text(StatusCode::BAD_REQUEST, "an image is larger than 5 MB"));
+    let files = app.files.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<_, (bool, String)> {
+        let mut images = images;
+        // Every image is checked before any is stored, so a refused one leaves none behind.
+        let mut decoded: Vec<(Vec<u8>, String)> = Vec::with_capacity(images.len());
+        for img in &mut images {
+            let Value::String(raw_b64) = img["data"].take() else {
+                return Err((true, "an image is not base64".into()));
+            };
+            let Some(data) = seimei_core::util::b64_decode(&raw_b64) else {
+                return Err((true, "an image is not base64".into()));
+            };
+            if data.len() > MAX_MODEL_BYTES {
+                return Err((true, "an image is larger than 5 MB".into()));
+            }
+            if let Err(e) = Files::check(&data) {
+                return Err((true, seimei_core::util::chars(&e, 200)));
+            }
+            decoded.push((data, raw_b64));
         }
-        if let Err(e) = Files::check(&data) {
-            return Err(text(StatusCode::BAD_REQUEST, &seimei_core::util::chars(&e, 200)));
-        }
-        decoded.push((data, raw_b64));
-    }
-    drop(images);
-    let (mut names, mut saved) = (vec![], vec![]);
-    for (data, raw_b64) in decoded {
-        let anim_gif = seimei_core::files::is_animated_gif(&data);
-        match app.files.save(&data) {
-            Ok((name, kind)) => {
-                names.push(name.clone());
-                if anim_gif {
-                    let files = app.files.clone();
-                    let n = name.clone();
-                    let converted =
-                        tokio::task::spawn_blocking(move || files.video(&n)).await.ok().and_then(Result::ok);
-                    if let Some(mp4) = converted
-                        && let Ok(meta) = std::fs::metadata(&mp4)
-                    {
-                        infos.push(json!({
-                            "hidden": true,
-                            "path": mp4.to_string_lossy(),
-                            "size": meta.len(),
-                            "kind": "video",
-                            "model_note": "converted from animated GIF",
-                        }));
+        drop(images);
+        let (mut names, mut saved, mut extra) = (vec![], vec![], vec![]);
+        for (data, raw_b64) in decoded {
+            let anim_gif = seimei_core::files::is_animated_gif(&data);
+            match files.save(&data) {
+                Ok((name, kind)) => {
+                    names.push(name.clone());
+                    if anim_gif {
+                        let converted = files.video(&name).ok();
+                        if let Some(mp4) = converted
+                            && let Ok(meta) = std::fs::metadata(&mp4)
+                        {
+                            extra.push(json!({
+                                "hidden": true,
+                                "path": mp4.to_string_lossy(),
+                                "size": meta.len(),
+                                "kind": "video",
+                                "model_note": "converted from animated GIF",
+                            }));
+                        } else {
+                            saved.push((kind.to_string(), raw_b64));
+                            if let Some(gif_path) = files.path(&name) {
+                                extra.push(json!({
+                                    "hidden": true,
+                                    "path": gif_path.to_string_lossy(),
+                                    "size": data.len() as u64,
+                                    "kind": "image",
+                                    "model_note": "animated GIF",
+                                }));
+                            }
+                        }
                     } else {
                         saved.push((kind.to_string(), raw_b64));
-                        if let Some(gif_path) = app.files.path(&name) {
-                            infos.push(json!({
-                                "hidden": true,
-                                "path": gif_path.to_string_lossy(),
-                                "size": data.len() as u64,
-                                "kind": "image",
-                                "model_note": "animated GIF",
-                            }));
-                        }
                     }
-                } else {
-                    saved.push((kind.to_string(), raw_b64));
                 }
+                Err(e) => return Err((false, seimei_core::util::chars(&e, 200))),
             }
-            Err(e) => return Err(text(StatusCode::INTERNAL_SERVER_ERROR, &seimei_core::util::chars(&e, 200))),
         }
+        Ok((names, saved, extra))
+    })
+    .await;
+    match result {
+        Ok(Ok((names, saved, extra))) => {
+            infos.extend(extra);
+            Ok((names, saved))
+        }
+        Ok(Err((bad, msg))) => {
+            Err(text(if bad { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR }, &msg))
+        }
+        Err(_) => Err(text(StatusCode::INTERNAL_SERVER_ERROR, "image decode task failed")),
     }
-    Ok((names, saved))
 }
 
 async fn send(State(app): Shared, headers: HeaderMap, bytes: Bytes) -> ApiResult {
@@ -4014,10 +4182,11 @@ surface = "#fafbff"
             }
         });
         let (tx, mut rx) = mpsc::channel(STREAM_REPLAY_CAP + 32);
-        let mut sub = app.events.subscribe_client();
+        let (mut frames, guard) = app.sse.subscribe();
         let app_clone = app.clone();
         let task = tokio::spawn(async move {
-            stream_events(&app_clone, &HeaderMap::new(), &mut sub, &tx, 1).await;
+            let _guard = guard;
+            stream_events(&app_clone, &HeaderMap::new(), &mut frames, &tx, 1).await;
         });
         let first = rx.recv().await.unwrap().unwrap();
         assert_eq!(first, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n"));
@@ -4027,15 +4196,65 @@ surface = "#fafbff"
 
         // Cursor ahead of log head also emits reset before replaying the head tail.
         let (tx2, mut rx2) = mpsc::channel(STREAM_REPLAY_CAP + 32);
-        let mut sub2 = app.events.subscribe_client();
+        let (mut frames2, guard2) = app.sse.subscribe();
         let app_clone2 = app.clone();
         let task2 = tokio::spawn(async move {
-            stream_events(&app_clone2, &HeaderMap::new(), &mut sub2, &tx2, 999_999).await;
+            let _guard = guard2;
+            stream_events(&app_clone2, &HeaderMap::new(), &mut frames2, &tx2, 999_999).await;
         });
         let first2 = rx2.recv().await.unwrap().unwrap();
         assert_eq!(first2, Bytes::from_static(b"id: 0\ndata: {\"type\":\"reset\"}\n\n"));
         task2.abort();
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sse_frames_once_and_swarm_summaries_keep_the_detail_board() {
+        let (app, dir) = test_app("sse-frame", None, Default::default(), |_, _, _| {});
+        let swarm = app.swarms.create("board", "goal", "/tmp", None).unwrap();
+        let (swarm, _) = app.swarms.post(&swarm.id, "coordinator", "hello board", vec![]).unwrap();
+
+        let (mut f1, g1) = app.sse.subscribe();
+        let (mut f2, g2) = app.sse.subscribe();
+        let ev = app.events.add(json!({"type": "user", "text": "hi"})).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), f1.recv()).await.unwrap().unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), f2.recv()).await.unwrap().unwrap();
+        assert_eq!(first.id, Some(ev["id"].as_i64().unwrap()));
+        assert_eq!(first.id, second.id);
+        assert_eq!(first.bytes, second.bytes);
+        assert_eq!(first.bytes.as_ptr(), second.bytes.as_ptr(), "both streams share one pre-framed buffer");
+        drop((g1, g2));
+
+        let hist = body_json(history(State(app.clone()), Query([("limit".into(), "10".into())].into())).await).await;
+        let rows = hist["swarms"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["id"] == swarm.id).unwrap();
+        assert!(row.get("board").is_none(), "list snapshot omits the board: {row}");
+        assert_eq!(row["board_count"], 1);
+        assert_eq!(row["last_post"]["text"], "hello board");
+
+        let detail = body_json(swarms::get(State(app), UrlPath(swarm.id.clone())).await.unwrap()).await;
+        assert_eq!(detail["board"].as_array().unwrap().len(), 1);
+        assert_eq!(detail["board"][0]["text"], "hello board");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upload_streams_to_the_blocking_writer_and_returns_its_info() {
+        let (app, dir) = test_app("upload-offload", None, Default::default(), |_, _, _| {});
+        let body = Bytes::from(vec![7u8; 100_000]);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/upload?name=blob.bin")
+            .header("content-type", "application/octet-stream")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = upload(State(app.clone()), Query([("name".into(), "blob.bin".into())].into()), req).await;
+        let v = body_json(resp).await;
+        assert_eq!(v["name"], "blob.bin");
+        assert_eq!(v["size"], 100_000);
+        let id = v["id"].as_str().unwrap().to_string();
+        assert_eq!(app.uploads.info(&id).unwrap()["size"], 100_000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

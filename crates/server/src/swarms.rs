@@ -17,16 +17,49 @@ fn swarm_of(app: &App, id: &str) -> Result<seimei_core::swarm::Swarm, Response> 
     app.swarms.find(id).ok_or_else(|| text(StatusCode::NOT_FOUND, "404: Not Found"))
 }
 
+/// A full swarm row with its complete board, for the single-swarm detail route and mutations.
+pub(crate) fn full_row(s: &seimei_core::swarm::Swarm, app: &App) -> Value {
+    let mut row = seimei_core::swarm::row(s, &app.pool);
+    row["board"] = json!(s.board);
+    row
+}
+
+/// A lightweight row for list snapshots: the board is omitted and summarized by count and last post.
+pub(crate) fn summarize_ref(row: &Value) -> Value {
+    let Some(obj) = row.as_object() else { return row.clone() };
+    let mut out = serde_json::Map::with_capacity(obj.len() + 2);
+    for (key, value) in obj {
+        if key != "board" {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(board) = obj.get("board").and_then(Value::as_array) {
+        out.insert("board_count".into(), json!(board.len()));
+        out.insert("last_post".into(), board.last().cloned().unwrap_or(Value::Null));
+    }
+    Value::Object(out)
+}
+
+pub(crate) fn summarize(row: Value) -> Value {
+    summarize_ref(&row)
+}
+
+/// The live `swarms` snapshot with lightweight rows, as `/api/history` and `/api/stream` carry it.
+pub(crate) fn snapshot(app: &App) -> Value {
+    let rows: Vec<Value> = app.swarms.all().iter().map(|s| summarize(seimei_core::swarm::row(s, &app.pool))).collect();
+    json!({"type": "swarms", "list": rows})
+}
+
 /// Every swarm with its members' live states, newest last as swarms.json keeps them.
 pub async fn list(State(app): Shared) -> Response {
-    let rows: Vec<Value> = app.swarms.all().iter().map(|s| seimei_core::swarm::row(s, &app.pool)).collect();
+    let rows: Vec<Value> = app.swarms.all().iter().map(|s| summarize(seimei_core::swarm::row(s, &app.pool))).collect();
     ok(json!({"swarms": rows}))
 }
 
 /// One swarm: its state, its board and its members' live states.
 pub async fn get(State(app): Shared, UrlPath(id): UrlPath<String>) -> ApiResult {
     let s = swarm_of(&app, &id)?;
-    Ok(ok(seimei_core::swarm::row(&s, &app.pool)))
+    Ok(ok(full_row(&s, &app)))
 }
 
 /// A user's message to the swarm: posted as the coordinator, waking the @mentioned (or @all) idle members.
