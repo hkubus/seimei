@@ -85,7 +85,9 @@ pub(crate) fn clear_static_caches() {
     if let Some(slot) = ATT_PREVIEW_PATHS.get()
         && let Ok(mut map) = slot.lock()
     {
-        map.clear();
+        for (_, path) in map.drain() {
+            let _ = std::fs::remove_file(path);
+        }
     }
     if let Some(slot) = UPLOADING_FILES.get()
         && let Ok(mut files) = slot.lock()
@@ -174,14 +176,44 @@ impl ClipboardImageData {
     /// Encode the RGBA pixels as PNG bytes (for file-upload attachment paths).
     pub(crate) fn to_png_bytes(&self) -> Result<Vec<u8>, String> {
         use image::ImageEncoder as _;
-        let img = image::RgbaImage::from_raw(self.width, self.height, self.rgba.clone())
-            .ok_or_else(|| "Invalid clipboard image buffer".to_string())?;
+        let expected = (self.width as usize).checked_mul(self.height as usize).and_then(|n| n.checked_mul(4));
+        if expected != Some(self.rgba.len()) {
+            return Err("Invalid clipboard image buffer".to_string());
+        }
         let mut out = Vec::new();
         image::codecs::png::PngEncoder::new(&mut out)
-            .write_image(img.as_raw(), self.width, self.height, image::ExtendedColorType::Rgba8)
+            .write_image(&self.rgba, self.width, self.height, image::ExtendedColorType::Rgba8)
             .map_err(|e| format!("PNG encode failed: {e}"))?;
         Ok(out)
     }
+}
+
+/// Shared concurrency cap for reading and uploading picked attachments.
+pub(crate) fn attachment_read_semaphore() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2))).clone()
+}
+
+/// Checks file size before opening and reads at most `max_bytes + 1` bytes so oversized picks cannot OOM.
+pub(crate) async fn read_bounded_attachment(
+    path: &std::path::Path,
+    name: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt as _;
+    let meta = tokio::fs::metadata(path).await.map_err(|e| format!("Couldn't read {name}: {e}"))?;
+    if meta.len() > max_bytes as u64 {
+        return Err(format!("{name} exceeds the 50 MB limit"));
+    }
+    let file = tokio::fs::File::open(path).await.map_err(|e| format!("Couldn't read {name}: {e}"))?;
+    let cap = (meta.len() as usize).min(max_bytes).min(1024 * 1024);
+    let mut bytes = Vec::with_capacity(cap);
+    let mut limited = file.take(max_bytes as u64 + 1);
+    limited.read_to_end(&mut bytes).await.map_err(|e| format!("Couldn't read {name}: {e}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("{name} exceeds the 50 MB limit"));
+    }
+    Ok(bytes)
 }
 
 /// Snapshot of the OS clipboard for paste decisions: whether an image target is
@@ -606,23 +638,36 @@ impl SeimeiApp {
     /// 300ms debounced persistence of the Chat composer draft (`P1-E09`).
     pub(crate) fn schedule_save_chat_draft(&mut self, cx: &mut Context<Self>) {
         let save_gen = DRAFT_SAVE_GEN.fetch_add(1, Ordering::Relaxed) + 1;
-        let data_dir = self.data_dir.clone();
-        let path = self.chat_draft_path();
-        let text = self.composer_input.read(cx).value().to_string();
         cx.spawn(async move |weak, cx| {
             cx.background_executor().timer(Duration::from_millis(300)).await;
             if DRAFT_SAVE_GEN.load(Ordering::Relaxed) != save_gen {
                 return;
             }
-            if text.is_empty() {
-                let _ = std::fs::remove_file(&path);
-            } else {
-                let _ = std::fs::create_dir_all(&data_dir);
-                let _ = std::fs::write(&path, text.as_bytes());
-            }
-            let _ = weak.update(cx, |app, _| {
+            let job = weak.update(cx, |app, cx| {
+                if DRAFT_SAVE_GEN.load(Ordering::Relaxed) != save_gen {
+                    return None;
+                }
                 app.state.chat_draft_saved_at = Some(Instant::now());
+                Some((
+                    app.runtime.clone(),
+                    app.data_dir.clone(),
+                    app.chat_draft_path(),
+                    app.composer_input.read(cx).value().to_string(),
+                ))
             });
+            if let Ok(Some((runtime, data_dir, path, text))) = job {
+                runtime.spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if text.is_empty() {
+                            let _ = std::fs::remove_file(&path);
+                        } else {
+                            let _ = std::fs::create_dir_all(&data_dir);
+                            let _ = util::write_atomic(&path, text.as_bytes(), true, false);
+                        }
+                    })
+                    .await;
+                });
+            }
         })
         .detach();
     }
@@ -635,14 +680,19 @@ impl SeimeiApp {
             let _ = std::fs::remove_file(&path);
         } else {
             let _ = std::fs::create_dir_all(&self.data_dir);
-            let _ = std::fs::write(&path, text.as_bytes());
+            let _ = util::write_atomic(&path, text.as_bytes(), true, false);
         }
     }
 
     fn clear_persisted_chat_draft(&mut self) {
         DRAFT_SAVE_GEN.fetch_add(1, Ordering::Relaxed);
         let path = self.chat_draft_path();
-        let _ = std::fs::remove_file(&path);
+        self.runtime.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(&path);
+            })
+            .await;
+        });
         self.state.chat_draft_saved_at = Some(Instant::now());
     }
 
@@ -1153,19 +1203,25 @@ impl SeimeiApp {
         let key_owned = key.to_string();
         let b64_owned = b64.to_string();
         let rx = self.runtime.dispatch(async move {
-            use base64::Engine as _;
-            let raw = base64::engine::general_purpose::STANDARD.decode(&b64_owned).map_err(|e| e.to_string())?;
-            let _ = std::fs::create_dir_all(&dir);
-            let seq = CID_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("att-preview-{seq}.img"));
-            std::fs::write(&path, &raw).map_err(|e| e.to_string())?;
-            Ok((key_owned, path))
+            tokio::task::spawn_blocking(move || {
+                use base64::Engine as _;
+                let raw = base64::engine::general_purpose::STANDARD.decode(&b64_owned).map_err(|e| e.to_string())?;
+                let _ = std::fs::create_dir_all(&dir);
+                let seq = CID_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = dir.join(format!("att-preview-{seq}.img"));
+                util::write_atomic(&path, &raw, true, false)?;
+                Ok((key_owned, path))
+            })
+            .await
+            .map_err(|e| e.to_string())?
         });
         self.spawn_bg(rx, cx, |_, res, cx| {
             if let Ok((k, path)) = res
                 && let Ok(mut map) = ATT_PREVIEW_PATHS.get_or_init(Default::default).lock()
             {
-                map.insert(k, path);
+                if let Some(old) = map.insert(k, path) {
+                    let _ = std::fs::remove_file(old);
+                }
                 cx.notify();
             }
         });
@@ -1177,6 +1233,7 @@ impl SeimeiApp {
         let mut cur_imgs = self.state.attachments.iter().filter(|a| a.image_b64.is_some()).count();
         let mut cur_files = self.state.attachments.iter().filter(|a| a.image_b64.is_none()).count();
         let runtime = self.runtime.clone();
+        let sem = attachment_read_semaphore();
 
         for p in paths {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
@@ -1204,11 +1261,15 @@ impl SeimeiApp {
             let client = c.clone();
             let name_bg = name.clone();
             let name_done = name.clone();
+            let sem = sem.clone();
             let rx = runtime.dispatch(async move {
-                let bytes = tokio::fs::read(&p).await.map_err(|e| format!("Couldn't read {name_bg}: {e}"))?;
-                if bytes.len() > media_prep::MAX_FILE_BYTES {
+                // Fast-reject oversized files before acquiring a read slot.
+                let meta = tokio::fs::metadata(&p).await.map_err(|e| format!("Couldn't read {name_bg}: {e}"))?;
+                if meta.len() > media_prep::MAX_FILE_BYTES as u64 {
                     return Err(format!("{name_bg} exceeds the 50 MB limit"));
                 }
+                let _permit = sem.acquire_owned().await.map_err(|_| "Attachment queue closed".to_string())?;
+                let bytes = read_bounded_attachment(&p, &name_bg, media_prep::MAX_FILE_BYTES).await?;
                 if is_img {
                     let b64 = tokio::task::spawn_blocking(move || media_prep::prepare_image_bytes(&name_bg, &bytes))
                         .await
@@ -1359,8 +1420,8 @@ impl SeimeiApp {
                         older.append(&mut app.state.events);
                         app.state.events = older;
                         app.state.events_rev = app.state.events_rev.wrapping_add(1);
-                        if target_thread.is_none() {
-                            app.runtime.schedule_chat_cache(app.data_dir.clone(), &app.state.events);
+                        if target_thread.is_none() && app.state.events.len() <= seimei_client::cache::KEEP_CHAT {
+                            app.mark_chat_cache_dirty(cx);
                         }
                         if !imgs.is_empty() {
                             app.prefetch_media(imgs, cx);
@@ -1581,24 +1642,37 @@ impl SeimeiApp {
         .detach();
     }
 
+    pub(crate) fn has_expiring_approval(&self) -> bool {
+        let now = seimei_client::format::now_secs();
+        let detail_evs = self.state.detail.as_ref().map(|d| d.events.as_slice()).unwrap_or(&[]);
+        self.state.events.iter().chain(detail_evs.iter()).any(|ev| {
+            if ev.kind != "approval" {
+                return false;
+            }
+            let aid = ev.str_field("aid").unwrap_or("");
+            let settled = (!aid.is_empty() && self.state.approval_outcomes.contains_key(aid))
+                || ev.str_field("status").is_some()
+                || ev.str_field("decision").is_some();
+            let expires = ev.f64_field("expires").unwrap_or(0.0);
+            !settled && expires > 0.0 && !crate::state::is_expired(expires, now)
+        })
+    }
+
     pub(crate) fn ensure_expiry_ticker(&self, cx: &mut Context<Self>) {
-        if self.freeze_motion {
+        if self.freeze_motion
+            || !self.host.current_presence().focused
+            || (self.state.tab != Tab::Chat && self.state.detail.is_none())
+        {
             return;
         }
         let mut prev_expiring = true;
         Self::spawn_poll_loop(&EXPIRY_TICKER_RUNNING, Duration::from_secs(1), cx, move |app, cx| {
-            let now = seimei_client::format::now_secs();
-            let any_expiring = app.state.events.iter().any(|ev| {
-                if ev.kind != "approval" {
-                    return false;
-                }
-                let aid = ev.str_field("aid").unwrap_or("");
-                let settled = (!aid.is_empty() && app.state.approval_outcomes.contains_key(aid))
-                    || ev.str_field("status").is_some()
-                    || ev.str_field("decision").is_some();
-                let expires = ev.f64_field("expires").unwrap_or(0.0);
-                !settled && expires > 0.0 && !crate::state::is_expired(expires, now)
-            });
+            let visible =
+                app.host.current_presence().focused && (app.state.tab == Tab::Chat || app.state.detail.is_some());
+            if !visible {
+                return false;
+            }
+            let any_expiring = app.has_expiring_approval();
             if any_expiring || prev_expiring {
                 cx.notify();
             }
@@ -1609,12 +1683,19 @@ impl SeimeiApp {
 
     /// 1s elapsed-clock ticker for running Activity blocks (`P1-E05`).
     pub(crate) fn ensure_live_clock_ticker(&self, cx: &mut Context<Self>) {
-        if self.freeze_motion {
+        if self.freeze_motion
+            || !self.host.current_presence().focused
+            || self.state.tab != Tab::Chat
+            || self.state.has_open_page()
+        {
             return;
         }
         Self::spawn_poll_loop(&LIVE_CLOCK_TICKER_RUNNING, Duration::from_secs(1), cx, |app, cx| {
-            let active = app.state.session.busy;
-            if active && app.state.tab == Tab::Chat && !app.state.has_open_page() {
+            let active = app.state.session.busy
+                && app.host.current_presence().focused
+                && app.state.tab == Tab::Chat
+                && !app.state.has_open_page();
+            if active {
                 cx.notify();
             }
             active
@@ -2187,5 +2268,33 @@ mod tests {
         assert_eq!(should_probe_arboard(false, Some("screenshot.png")), (false, true));
         // Empty GPUI read probes both text and image.
         assert_eq!(should_probe_arboard(false, None), (true, true));
+    }
+
+    #[test]
+    fn read_bounded_attachment_rejects_oversized_before_reading() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("seimei-att-limit-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let big = dir.join("big.bin");
+            std::fs::write(&big, vec![0xAB; 256]).unwrap();
+            let err = read_bounded_attachment(&big, "big.bin", 64).await.unwrap_err();
+            assert!(err.contains("exceeds the 50 MB limit"), "got: {err}");
+
+            let ok_file = dir.join("ok.bin");
+            std::fs::write(&ok_file, b"hello").unwrap();
+            let got = read_bounded_attachment(&ok_file, "ok.bin", 64).await.unwrap();
+            assert_eq!(got, b"hello");
+
+            let sem = attachment_read_semaphore();
+            let p1 = sem.clone().try_acquire_owned().expect("first attachment permit");
+            let p2 = sem.clone().try_acquire_owned().expect("second attachment permit");
+            assert!(sem.try_acquire_owned().is_err(), "concurrency cap must be 2");
+            drop((p1, p2));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

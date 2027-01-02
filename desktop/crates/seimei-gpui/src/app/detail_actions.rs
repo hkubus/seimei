@@ -32,11 +32,7 @@ const THREAD_SEEN_DEBOUNCE_MS: u64 = 800;
 const STOP_RETRY_MS: u64 = 3_000;
 const FLASH_CLEAR_MS: u64 = 1_400;
 
-fn cached_thread_events(events: &[EventRecord]) -> Arc<[EventRecord]> {
-    cache::tail_events(events)
-}
-
-fn cached_detail_events(events: &[EventRecord]) -> Arc<[EventRecord]> {
+pub(super) fn cached_detail_events(events: &[EventRecord]) -> Arc<[EventRecord]> {
     let mut tail: Vec<EventRecord> =
         events.iter().rev().filter(|e| !is_pending_detail_event(e)).take(cache::KEEP_CHAT).cloned().collect();
     tail.reverse();
@@ -495,7 +491,7 @@ impl SeimeiApp {
     /// Saves the currently active conversation (Main or project thread) back into its cache slot.
     fn park_active_conversation(&mut self, cx: &mut Context<Self>) {
         self.flush_chat_draft_now(cx);
-        let snapshot = ThreadChatCache {
+        let mut snapshot = ThreadChatCache {
             events: std::mem::take(&mut self.state.events),
             last_id: self.state.last_id,
             session: std::mem::take(&mut self.state.session),
@@ -505,9 +501,26 @@ impl SeimeiApp {
             has_more: self.state.chat_has_more,
         };
         if let Some(prev_tid) = self.state.active_thread.clone() {
-            self.state.thread_caches.insert(prev_tid, snapshot);
+            self.flush_eviction_candidate_if_dirty(&prev_tid);
+            self.state.cache_thread(prev_tid, snapshot);
         } else {
+            if crate::state::trim_events_tail(
+                &mut snapshot.events,
+                crate::state::MAX_RETAINED_EVENTS,
+                &self.state.approval_outcomes,
+            ) {
+                snapshot.has_more = true;
+            }
             self.state.main_cache = snapshot;
+        }
+    }
+
+    fn flush_eviction_candidate_if_dirty(&mut self, incoming_tid: &str) {
+        if self.state.thread_caches.len() >= crate::state::MAX_THREAD_CACHES
+            && !self.state.thread_caches.contains_key(incoming_tid)
+            && let Some(oldest) = self.state.thread_cache_order.front().cloned()
+        {
+            self.flush_dirty_page_key_async(&format!("thread:{oldest}"));
         }
     }
 
@@ -559,7 +572,7 @@ impl SeimeiApp {
             let next = match &target {
                 None => std::mem::take(&mut self.state.main_cache),
                 Some(tid) => {
-                    if let Some(cached) = self.state.thread_caches.remove(tid) {
+                    if let Some(cached) = self.state.take_thread_cache(tid) {
                         cached
                     } else if let Some(cp) = cache::read_cached_page(&self.data_dir, &format!("thread:{tid}")) {
                         let last_id = last_numeric_event_id(&cp.events);
@@ -699,18 +712,31 @@ impl SeimeiApp {
         }
         self.record_approval_outcomes(&incoming);
         let imgs = collect_event_images(&incoming);
-        if reset_flag || (is_switch && after_cursor.is_none()) {
+        if reset_flag {
+            self.state.live_main.clear();
+            self.state.live_streams.clear();
+            self.state.chat_missed = 0;
+            self.state.offscreen_ping = None;
+            self.state.events = incoming;
+        } else if is_switch && after_cursor.is_none() {
             self.state.events = incoming;
         } else {
             merge_worker_thread_events(&mut self.state.events, incoming);
         }
+        let cap = if self.state.chat_pinned {
+            crate::state::MAX_RETAINED_EVENTS
+        } else {
+            crate::state::MAX_SCROLLBACK_EVENTS
+        };
+        let trimmed = crate::state::trim_events_tail(&mut self.state.events, cap, &self.state.approval_outcomes);
         let ev_last = last_numeric_event_id(&self.state.events);
-        self.state.last_id = v["last"].as_u64().unwrap_or(0).max(ev_last).max(self.state.last_id);
-        if is_switch {
-            self.state.chat_has_more = first_numeric_event_id(&self.state.events) > 1;
+        let server_last = v["last"].as_u64().unwrap_or(0).max(ev_last);
+        self.state.last_id = if reset_flag { server_last } else { server_last.max(self.state.last_id) };
+        if is_switch || reset_flag || trimmed {
+            self.state.chat_has_more = trimmed || first_numeric_event_id(&self.state.events) > 1;
         }
         self.state.events_rev = self.state.events_rev.wrapping_add(1);
-        self.write_thread_disk_cache(tid, &self.state.events);
+        self.mark_page_cache_dirty(format!("thread:{tid}"), cx);
         if self.state.last_id > 0 {
             self.schedule_thread_seen(tid.to_string(), self.state.last_id, cx);
         }
@@ -755,26 +781,35 @@ impl SeimeiApp {
             if !imgs.is_empty() {
                 self.prefetch_media(imgs, cx);
             }
-            let mut replaced_in_place = false;
-            if let Some(rep) = rec.replaces {
-                if let Some(slot) = self.state.events.iter_mut().rev().find(|e| e.id == rep) {
-                    *slot = rec.clone();
-                    replaced_in_place = true;
-                } else {
-                    self.state.events.push(rec.clone());
-                }
+            let rec_id = rec.id;
+            let replace_idx = rec.replaces.and_then(|rep| self.state.events.iter().rposition(|e| e.id == rep));
+            let replaced_in_place = replace_idx.is_some();
+            self.on_chat_event_added(&rec, replaced_in_place, cx);
+            if let Some(idx) = replace_idx {
+                self.state.events[idx] = rec;
             } else {
-                self.state.events.push(rec.clone());
+                self.state.events.push(rec);
+            }
+            let cap = if self.state.chat_pinned {
+                crate::state::MAX_RETAINED_EVENTS
+            } else {
+                crate::state::MAX_SCROLLBACK_EVENTS
+            };
+            if crate::state::trim_events_tail(&mut self.state.events, cap, &self.state.approval_outcomes) {
+                self.state.chat_has_more = true;
             }
             self.state.events_rev = self.state.events_rev.wrapping_add(1);
-            self.on_chat_event_added(&rec, replaced_in_place, cx);
-            self.write_thread_disk_cache(tid, &self.state.events);
-            if rec.id > 0 {
-                self.schedule_thread_seen(tid.to_string(), rec.id, cx);
+            self.mark_page_cache_dirty(format!("thread:{tid}"), cx);
+            if rec_id > 0 {
+                self.schedule_thread_seen(tid.to_string(), rec_id, cx);
             }
             true
         } else {
-            let entry = self.state.thread_caches.entry(tid.to_string()).or_default();
+            self.flush_eviction_candidate_if_dirty(tid);
+            let _ = self.state.touch_thread_cache(tid);
+            let Some(entry) = self.state.thread_caches.get_mut(tid) else {
+                return false;
+            };
             if rec.id > 0 && rec.id <= entry.last_id && rec.replaces.is_none() {
                 return false;
             }
@@ -790,18 +825,16 @@ impl SeimeiApp {
             } else {
                 entry.events.push(rec);
             }
-            let evs = cached_thread_events(&entry.events);
-            let dir = self.data_dir.clone();
-            self.runtime.schedule_page_cache(dir, format!("thread:{tid}"), Value::Null, evs);
+            if crate::state::trim_events_tail(
+                &mut entry.events,
+                crate::state::MAX_RETAINED_EVENTS,
+                &self.state.approval_outcomes,
+            ) {
+                entry.has_more = true;
+            }
+            self.mark_page_cache_dirty(format!("thread:{tid}"), cx);
             false
         }
-    }
-
-    fn write_thread_disk_cache(&self, tid: &str, events: &[EventRecord]) {
-        let key = format!("thread:{tid}");
-        let evs = cached_thread_events(events);
-        let dir = self.data_dir.clone();
-        self.runtime.schedule_page_cache(dir, key, Value::Null, evs);
     }
 
     /// Opens the setup modal for creating a new persistent per-project thread.
@@ -1041,13 +1074,9 @@ impl SeimeiApp {
         self.detail_composer_input.update(cx, |i, cx| i.set_placeholder(ph, cx));
     }
 
-    fn write_open_detail_cache(&self) {
-        let Some(detail) = &self.state.detail else { return };
-        let key = detail_storage_key(&detail.kind);
-        let events = cached_detail_events(&detail.events);
-        let meta = detail.meta.clone();
-        let dir = self.data_dir.clone();
-        self.runtime.schedule_page_cache(dir, key, meta, events);
+    fn mark_open_detail_cache_dirty(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.state.detail.as_ref().map(|d| detail_storage_key(&d.kind)) else { return };
+        self.mark_page_cache_dirty(key, cx);
     }
 
     /// Evaluates whether `#spage` scroll handle is near the bottom and updates `detail.pinned`.
@@ -1099,6 +1128,9 @@ impl SeimeiApp {
         crate::smooth_scroll::cancel(crate::smooth_scroll::DETAIL);
         crate::smooth_scroll::cancel(crate::smooth_scroll::DIFF);
         self.save_current_detail_draft(cx);
+        if let Some(key) = self.state.detail.as_ref().map(|d| detail_storage_key(&d.kind)) {
+            self.flush_dirty_page_key_async(&key);
+        }
         self.session_poll_task = None;
         self.state.detail_open_gen = self.state.detail_open_gen.wrapping_add(1);
         self.state.detail = None;
@@ -1108,6 +1140,9 @@ impl SeimeiApp {
 
     /// Wakes the managed session poll loop when an SSE `SessionEvent` matches the open session.
     pub(crate) fn on_session_event(&mut self, v: &Value, cx: &mut Context<Self>) {
+        if !self.host.current_presence().focused {
+            return;
+        }
         let Some(DetailPageState { kind: DetailKind::Session(pid), .. }) = &self.state.detail else {
             return;
         };
@@ -1148,6 +1183,11 @@ impl SeimeiApp {
             prefetch.extend(collect_event_images(std::slice::from_ref(&ev_rec)));
             let kind_clone = detail.kind.clone();
             if merge_worker_thread_events(&mut detail.events, vec![ev_rec]) {
+                let cap =
+                    if detail.pinned { crate::state::MAX_RETAINED_EVENTS } else { crate::state::MAX_SCROLLBACK_EVENTS };
+                if crate::state::trim_events_tail(&mut detail.events, cap, &self.state.approval_outcomes) {
+                    detail.has_more = true;
+                }
                 cache_changed = true;
                 if detail.pinned {
                     detail.missed = 0;
@@ -1170,7 +1210,7 @@ impl SeimeiApp {
             self.fetch_detail_after(kind, after, cx);
         }
         if cache_changed {
-            self.write_open_detail_cache();
+            self.mark_open_detail_cache_dirty(cx);
         }
         dirty
     }
@@ -1286,6 +1326,14 @@ impl SeimeiApp {
                 let added = events.len();
                 if merge_worker_thread_events(&mut detail.events, events) {
                     detail.pinned = pinned_now;
+                    let cap = if detail.pinned {
+                        crate::state::MAX_RETAINED_EVENTS
+                    } else {
+                        crate::state::MAX_SCROLLBACK_EVENTS
+                    };
+                    if crate::state::trim_events_tail(&mut detail.events, cap, &app.state.approval_outcomes) {
+                        detail.has_more = true;
+                    }
                     if detail.pinned {
                         detail.missed = 0;
                         should_scroll = true;
@@ -1300,7 +1348,7 @@ impl SeimeiApp {
             if !imgs.is_empty() {
                 app.prefetch_media(imgs, cx);
             }
-            app.write_open_detail_cache();
+            app.mark_open_detail_cache_dirty(cx);
             cx.notify();
         });
     }
@@ -1589,10 +1637,15 @@ impl SeimeiApp {
                         } else {
                             detail.events = events;
                         }
-                        detail.has_more = first_numeric_event_id(&detail.events) > 1;
+                        let trimmed = crate::state::trim_events_tail(
+                            &mut detail.events,
+                            crate::state::MAX_RETAINED_EVENTS,
+                            &app.state.approval_outcomes,
+                        );
+                        detail.has_more = trimmed || first_numeric_event_id(&detail.events) > 1;
                     }
                     app.sync_open_detail_placeholder(cx);
-                    app.write_open_detail_cache();
+                    app.mark_open_detail_cache_dirty(cx);
                     app.prefetch_media(imgs, cx);
                     crate::smooth_scroll::scroll_to_bottom(crate::smooth_scroll::DETAIL, &app.detail_scroll);
                     cx.notify();
@@ -1650,8 +1703,11 @@ impl SeimeiApp {
     }
 
     /// Runs one single-flight polling loop for the open session `#spage`, replacing any prior poll task.
-    fn start_session_poll_loop(&mut self, pid: u64, delay_soon: bool, cx: &mut Context<Self>) {
+    pub(crate) fn start_session_poll_loop(&mut self, pid: u64, delay_soon: bool, cx: &mut Context<Self>) {
         self.session_poll_task = None;
+        if !self.host.current_presence().focused {
+            return;
+        }
         let open_gen = self.state.detail_open_gen;
         let Some(client) = self.client.clone() else {
             if let Some(detail) = &mut self.state.detail
@@ -1672,7 +1728,7 @@ impl SeimeiApp {
             }
             loop {
                 let cursor_info = weak.update(cx, |app, _| {
-                    if app.state.detail_open_gen != open_gen {
+                    if app.state.detail_open_gen != open_gen || !app.host.current_presence().focused {
                         return None;
                     }
                     let d = app.state.detail.as_ref()?;
@@ -1764,39 +1820,50 @@ impl SeimeiApp {
                             let was_loading = detail.loading;
                             let had_error = detail.error.take().is_some();
                             let had_stop_pending = std::mem::take(&mut detail.stop_pending);
-                            let prev_meta = detail.meta.clone();
-                            let prev_diff = detail.diff.clone();
-                            let prev_ask = detail.ask.clone();
-                            let prev_cursor = detail.next_cursor.clone();
-                            let prev_sid = detail.session_id.clone();
+                            let mut field_changed = false;
                             detail.loading = false;
                             detail.error = None;
 
-                            if let Some(next) = json_cursor_to_string(&v["next"]) {
+                            if let Some(next) = json_cursor_to_string(&v["next"])
+                                && detail.next_cursor.as_deref() != Some(next.as_str())
+                            {
                                 detail.next_cursor = Some(next);
+                                field_changed = true;
                             }
                             let sid_opt =
                                 v["session"]["session_id"].as_str().filter(|s| !s.is_empty()).map(String::from);
                             let act_opt = v["session"]["active"].as_f64();
-                            if let Some(sid) = &sid_opt {
+                            if let Some(sid) = &sid_opt
+                                && detail.session_id.as_deref() != Some(sid.as_str())
+                            {
                                 detail.session_id = Some(sid.clone());
+                                field_changed = true;
                             }
                             if v["session"].is_object() {
-                                merge_json_object(&mut detail.meta, v["session"].clone());
+                                field_changed |= merge_json_object(&mut detail.meta, v["session"].clone());
                             }
                             if !detail.meta.is_object() {
                                 detail.meta = json!({});
+                                field_changed = true;
                             }
                             if let Some(obj) = detail.meta.as_object_mut() {
-                                obj.insert("reach".into(), v["reach"].clone());
-                                obj.insert("via".into(), v["via"].clone());
-                                obj.insert("doing".into(), v["doing"].clone());
-                                obj.insert("live".into(), v["live"].clone());
+                                for k in ["reach", "via", "doing", "live"] {
+                                    let val = &v[k];
+                                    if obj.get(k) != Some(val) {
+                                        obj.insert(k.into(), val.clone());
+                                        field_changed = true;
+                                    }
+                                }
                             }
-                            if v.get("diff").is_some_and(Value::is_object) {
+                            if v.get("diff").is_some_and(Value::is_object) && detail.diff.as_ref() != v.get("diff") {
                                 detail.diff = Some(v["diff"].clone());
+                                field_changed = true;
                             }
-                            detail.ask = if v["ask"].is_null() { None } else { Some(v["ask"].clone()) };
+                            let incoming_ask = if v["ask"].is_null() { None } else { Some(&v["ask"]) };
+                            if detail.ask.as_ref() != incoming_ask {
+                                detail.ask = incoming_ask.cloned();
+                                field_changed = true;
+                            }
 
                             let incoming = parse_events(&v);
                             let inc_count = incoming.len();
@@ -1806,6 +1873,14 @@ impl SeimeiApp {
                             let updated = merge_session_events(&mut detail.events, incoming, is_reset);
 
                             detail.pinned = is_reset || pinned_now;
+                            if is_reset || updated {
+                                let cap = if detail.pinned {
+                                    crate::state::MAX_RETAINED_EVENTS
+                                } else {
+                                    crate::state::MAX_SCROLLBACK_EVENTS
+                                };
+                                crate::state::trim_events_tail(&mut detail.events, cap, &app.state.approval_outcomes);
+                            }
                             let should_scroll = if is_reset {
                                 detail.missed = 0;
                                 true
@@ -1828,11 +1903,7 @@ impl SeimeiApp {
                                 || updated
                                 || is_reset
                                 || should_scroll
-                                || detail.meta != prev_meta
-                                || detail.diff != prev_diff
-                                || detail.ask != prev_ask
-                                || detail.next_cursor != prev_cursor
-                                || detail.session_id != prev_sid;
+                                || field_changed;
                             if let (Some(sid), Some(act)) = (sid_opt.as_deref(), act_opt)
                                 && app.prefs.mark_session_seen(sid, act)
                             {
@@ -1840,7 +1911,7 @@ impl SeimeiApp {
                             }
                             app.sync_open_detail_placeholder(cx);
                             if is_reset || updated {
-                                app.write_open_detail_cache();
+                                app.mark_open_detail_cache_dirty(cx);
                             }
                             if !imgs.is_empty() {
                                 app.prefetch_media(imgs, cx);
@@ -2298,6 +2369,7 @@ impl SeimeiApp {
             return;
         };
         let runtime = self.runtime.clone();
+        let sem = crate::app::chat_actions::attachment_read_semaphore();
         for p in paths {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
             if file_count >= MAX_FILES {
@@ -2307,11 +2379,14 @@ impl SeimeiApp {
             file_count += 1;
             let client = c.clone();
             let name_bg = name.clone();
+            let sem = sem.clone();
             let rx = runtime.dispatch(async move {
-                let bytes = tokio::fs::read(&p).await.map_err(|e| format!("Couldn't read {name_bg}: {e}"))?;
-                if bytes.len() > MAX_FILE_BYTES {
+                let meta = tokio::fs::metadata(&p).await.map_err(|e| format!("Couldn't read {name_bg}: {e}"))?;
+                if meta.len() > MAX_FILE_BYTES as u64 {
                     return Err(format!("{name_bg} exceeds the 50 MB limit"));
                 }
+                let _permit = sem.acquire_owned().await.map_err(|_| "Attachment queue closed".to_string())?;
+                let bytes = crate::app::chat_actions::read_bounded_attachment(&p, &name_bg, MAX_FILE_BYTES).await?;
                 let up =
                     client.upload_file(&name_bg, bytes).await.map_err(|e| format!("Upload {name_bg} failed: {e}"))?;
                 Ok(PendingAttachment { name: up.name, upload_id: Some(up.id), image_b64: None })
@@ -2350,14 +2425,11 @@ impl SeimeiApp {
     ) {
         let name = format!("clipboard-{}.png", now_ms());
         if let Some(c) = self.client.clone() {
-            let bytes = match img.to_png_bytes() {
-                Ok(b) => b,
-                Err(e) => {
-                    self.show_snack(e, None, cx);
-                    return;
-                }
-            };
-            let rx = self.runtime.dispatch(async move { c.upload_file(&name, bytes).await.map_err(|e| e.to_string()) });
+            let rx = self.runtime.dispatch(async move {
+                let bytes =
+                    tokio::task::spawn_blocking(move || img.to_png_bytes()).await.map_err(|e| e.to_string())??;
+                c.upload_file(&name, bytes).await.map_err(|e| e.to_string())
+            });
             self.spawn_bg(rx, cx, |app, res, cx| match res {
                 Ok(up) => {
                     if let Some(d) = &mut app.state.detail {

@@ -17,6 +17,8 @@ use crate::models::{DispatcherState, EventRecord, StreamEvent, StreamStatus, The
 const SILENT_TIMEOUT: Duration = Duration::from_secs(40);
 const MIN_RETRY: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_secs(60);
+const SSE_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+const SSE_BUF_RETAIN_CAP: usize = 8 * 1024;
 
 /// Applies `0.8..1.2x` reconnect jitter to `base` from a unit random value in `[0.0, 1.0]`.
 pub fn jittered_delay(base: Duration, unit_rand: f64) -> Duration {
@@ -56,27 +58,41 @@ impl SseLineDecoder {
         if self.cursor == self.buf.len() {
             self.buf.clear();
             self.cursor = 0;
+            if self.buf.capacity() > SSE_BUF_SHRINK_THRESHOLD {
+                self.buf.shrink_to(SSE_BUF_RETAIN_CAP);
+            }
         } else if self.cursor >= 4096 {
             self.buf.drain(..self.cursor);
             self.cursor = 0;
         }
         lines
     }
+
+    /// Returns the current allocated byte capacity of the internal line buffer.
+    pub fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
 }
 
-fn decode_list<T: serde::de::DeserializeOwned>(v: &Value) -> Vec<T> {
-    v["list"].as_array().map(|arr| arr.iter().filter_map(|x| T::deserialize(x).ok()).collect()).unwrap_or_default()
+fn decode_list<T: serde::de::DeserializeOwned>(v: &mut Value) -> Vec<T> {
+    match v["list"].take() {
+        Value::Array(arr) => arr.into_iter().filter_map(|x| serde_json::from_value(x).ok()).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Parses one JSON payload from an SSE `data:` frame into a `StreamEvent`.
 pub fn parse_sse_payload(payload: &str) -> Option<StreamEvent> {
-    let v: Value = serde_json::from_str(payload).ok()?;
+    let mut v: Value = serde_json::from_str(payload).ok()?;
     let ty = v["type"].as_str().unwrap_or("");
     if ty == "ping" {
         return None;
     }
+    if ty == "reset" {
+        return Some(StreamEvent::Reset);
+    }
     if v["id"].as_u64().is_some_and(|id| id > 0) {
-        return EventRecord::from_value(v).map(StreamEvent::Stored);
+        return EventRecord::from_value(v).map(|rec| StreamEvent::Stored(Box::new(rec)));
     }
     match ty {
         "state" => serde_json::from_value::<DispatcherState>(v).ok().map(StreamEvent::State),
@@ -92,7 +108,7 @@ pub fn parse_sse_payload(payload: &str) -> Option<StreamEvent> {
         }
         "workers" => {
             // Decode item-by-item so one unexpected entry never discards the whole list.
-            let list: Vec<WorkerInfo> = decode_list(&v);
+            let list: Vec<WorkerInfo> = decode_list(&mut v);
             let total = v["total"].as_u64().map(|n| n as usize).unwrap_or(list.len());
             Some(StreamEvent::Workers { list, total })
         }
@@ -113,9 +129,9 @@ pub fn parse_sse_payload(payload: &str) -> Option<StreamEvent> {
             serde_json::from_value::<DispatcherState>(v).ok().map(|state| StreamEvent::ThreadState { thread, state })
         }
         "s" => Some(StreamEvent::SessionEvent(v)),
-        "sessions" => Some(StreamEvent::Sessions(decode_list(&v))),
+        "sessions" => Some(StreamEvent::Sessions(decode_list(&mut v))),
         "threads" => Some(StreamEvent::Threads(v)),
-        "swarms" => Some(StreamEvent::Swarms(decode_list(&v))),
+        "swarms" => Some(StreamEvent::Swarms(decode_list(&mut v))),
         "tasks" => Some(StreamEvent::Tasks(v)),
         "usage" => Some(StreamEvent::Usage(v)),
         "theme" => serde_json::from_value::<ThemeSeedRecord>(v).ok().map(StreamEvent::Theme),
@@ -134,6 +150,17 @@ pub async fn run_stream_full(
     tx: mpsc::UnboundedSender<StreamEvent>,
     wake: Arc<Notify>,
     last_error: Option<Arc<Mutex<Option<String>>>>,
+) {
+    run_stream_with_timeout(client, last_id, tx, wake, last_error, SILENT_TIMEOUT).await;
+}
+
+async fn run_stream_with_timeout(
+    client: SeimeiClient,
+    last_id: Arc<AtomicU64>,
+    tx: mpsc::UnboundedSender<StreamEvent>,
+    wake: Arc<Notify>,
+    last_error: Option<Arc<Mutex<Option<String>>>>,
+    silent_timeout: Duration,
 ) {
     let http = client.http().clone();
 
@@ -165,8 +192,9 @@ pub async fn run_stream_full(
         }
 
         let mut fatal_wait = false;
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
+        // Bound the response header wait so a stalled proxy or NAT never hangs reconnects.
+        match timeout(silent_timeout, req.send()).await {
+            Ok(Ok(resp)) if resp.status().is_success() => {
                 retry = MIN_RETRY;
                 away_since = None;
                 away_announced = false;
@@ -175,21 +203,29 @@ pub async fn run_stream_full(
                 let _ = tx.send(StreamEvent::Status(StreamStatus::Online));
                 let mut stream = resp.bytes_stream();
                 let mut decoder = SseLineDecoder::default();
-                while let Ok(Some(Ok(chunk))) = timeout(SILENT_TIMEOUT, stream.next()).await {
+                while let Ok(Some(Ok(chunk))) = timeout(silent_timeout, stream.next()).await {
                     for line in decoder.push(&chunk) {
                         if let Some(id_raw) = line.strip_prefix("id:") {
-                            if let Ok(n) = id_raw.trim().parse::<u64>()
-                                && n > 0
-                            {
-                                last_id.fetch_max(n, Ordering::AcqRel);
+                            if let Ok(n) = id_raw.trim().parse::<u64>() {
+                                if n == 0 {
+                                    last_id.store(0, Ordering::Release);
+                                } else {
+                                    last_id.fetch_max(n, Ordering::AcqRel);
+                                }
                             }
                             continue;
                         }
                         if let Some(rest) = line.strip_prefix("data:") {
                             let payload = rest.trim();
                             if let Some(ev) = parse_sse_payload(payload) {
-                                if let StreamEvent::Stored(ref rec) = ev {
-                                    last_id.fetch_max(rec.id, Ordering::AcqRel);
+                                match &ev {
+                                    StreamEvent::Reset => {
+                                        last_id.store(0, Ordering::Release);
+                                    }
+                                    StreamEvent::Stored(rec) => {
+                                        last_id.fetch_max(rec.id, Ordering::AcqRel);
+                                    }
+                                    _ => {}
                                 }
                                 if tx.send(ev).is_err() {
                                     return;
@@ -199,11 +235,11 @@ pub async fn run_stream_full(
                     }
                 }
             }
-            Ok(resp) if resp.status().as_u16() == 401 => {
+            Ok(Ok(resp)) if resp.status().as_u16() == 401 => {
                 let _ = tx.send(StreamEvent::Status(StreamStatus::Unauthorized));
                 return;
             }
-            Ok(resp) if matches!(resp.status().as_u16(), 403 | 421) => {
+            Ok(Ok(resp)) if matches!(resp.status().as_u16(), 403 | 421) => {
                 let code = resp.status().as_u16();
                 let body = resp.bytes().await.unwrap_or_default();
                 let msg = if code == 421 {
@@ -257,6 +293,7 @@ mod tests {
     #[test]
     fn parses_sse_variants() {
         assert!(parse_sse_payload(r#"{"type":"ping"}"#).is_none());
+        assert!(matches!(parse_sse_payload(r#"{"type":"reset"}"#), Some(StreamEvent::Reset)));
         let stored = parse_sse_payload(r#"{"id":42,"type":"assistant","text":"hi","t":1000}"#).unwrap();
         assert!(matches!(stored, StreamEvent::Stored(r) if r.id == 42 && r.text.as_deref() == Some("hi")));
         let delta = parse_sse_payload(r#"{"type":"delta","text":"hel","stream":"main","lane":"c"}"#).unwrap();
@@ -279,6 +316,86 @@ mod tests {
         assert!(
             matches!(tstate, StreamEvent::ThreadState { thread, state } if thread == "t1" && state.connected && state.busy)
         );
+    }
+
+    #[test]
+    fn sse_line_decoder_shrinks_buffer_after_large_frame() {
+        let mut decoder = SseLineDecoder::default();
+        let big = format!("data: {}\n", "x".repeat(128 * 1024));
+        let lines = decoder.push(big.as_bytes());
+        assert_eq!(lines.len(), 1);
+        assert!(
+            decoder.capacity() <= SSE_BUF_SHRINK_THRESHOLD,
+            "expected decoder buffer to shrink after draining, got {}",
+            decoder.capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_reset_and_id_zero_clear_last_id_watermark() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let body = concat!(
+                "id: 0\ndata: {\"type\":\"reset\"}\n\n",
+                "id: 3\ndata: {\"id\":3,\"type\":\"assistant\",\"text\":\"replayed\",\"t\":20}\n\n",
+            );
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}");
+            let _ = s.write_all(resp.as_bytes()).await;
+            drop(s);
+        });
+
+        let client = SeimeiClient::new(format!("http://{addr}"), AuthMode::none());
+        let last_id = Arc::new(AtomicU64::new(500));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let wake = Arc::new(Notify::new());
+
+        let task = tokio::spawn(run_stream_full(client, last_id.clone(), tx, wake, None));
+
+        let ev1 = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev1, StreamEvent::Status(StreamStatus::Online)));
+        let ev2 = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev2, StreamEvent::Reset));
+        let ev3 = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev3, StreamEvent::Stored(r) if r.id == 3 && r.text.as_deref() == Some("replayed")));
+        assert_eq!(last_id.load(Ordering::SeqCst), 3);
+
+        drop(rx);
+        task.abort();
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_header_stall_times_out_to_away() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            // Hold the connection open without sending response headers.
+            sleep(Duration::from_secs(2)).await;
+            drop(s);
+        });
+
+        let client = SeimeiClient::new(format!("http://{addr}"), AuthMode::none());
+        let last_id = Arc::new(AtomicU64::new(0));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let wake = Arc::new(Notify::new());
+
+        let task = tokio::spawn(run_stream_with_timeout(client, last_id, tx, wake, None, Duration::from_millis(80)));
+
+        let ev = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev, StreamEvent::Status(StreamStatus::Away { .. })));
+
+        drop(rx);
+        task.abort();
+        srv.abort();
     }
 
     #[test]

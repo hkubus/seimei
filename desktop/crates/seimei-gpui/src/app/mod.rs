@@ -101,9 +101,7 @@ impl SseNotifyGate {
 type MetaPrefetchTuple = (
     Option<seimei_client::models::AuthMe>,
     Option<Value>,
-    Option<Vec<seimei_client::models::SwarmInfo>>,
     Option<Vec<seimei_client::models::WatchItem>>,
-    Option<Value>,
     Option<seimei_client::models::AsrStatus>,
     Option<seimei_client::models::VoiceStatus>,
 );
@@ -255,6 +253,10 @@ pub struct SeimeiApp {
     /// login/logout/auth-loss. Async completions tag themselves with the
     /// generation they started in; stale completions are discarded (P0 fix).
     pub auth_gen: u64,
+    sse_tasks_received: bool,
+    dirty_chat_cache: bool,
+    dirty_page_caches: HashSet<String>,
+    _cache_flush_task: Option<Task<()>>,
     stream_abort: Option<tokio::task::JoinHandle<()>>,
     _stream_pump: Option<Task<()>>,
     _bootstrap_retry_task: Option<Task<()>>,
@@ -270,6 +272,7 @@ impl Drop for SeimeiApp {
         if let Some(h) = self.stream_abort.take() {
             h.abort();
         }
+        self.flush_dirty_caches_sync();
         self.runtime.flush_chat_cache();
         self.runtime.flush_page_cache();
         chat_actions::audio::stop_all_audio();
@@ -500,11 +503,14 @@ impl SeimeiApp {
                 app.rebuild_theme(window, cx);
             }
         });
-        let _activation_sub = cx.observe_window_activation(window, |app, window, _cx| {
+        let _activation_sub = cx.observe_window_activation(window, |app, window, cx| {
             let active = window.is_window_active();
             app.update_presence(Some(active));
-            if active && app.state.authenticated && !app.state.online {
-                app.runtime.wake_stream();
+            if active {
+                if app.state.authenticated && !app.state.online {
+                    app.runtime.wake_stream();
+                }
+                app.on_window_focused(cx);
             }
         });
 
@@ -570,6 +576,10 @@ impl SeimeiApp {
             search_debounce_task: None,
             last_id_atomic: Arc::new(AtomicU64::new(0)),
             auth_gen: 0,
+            sse_tasks_received: false,
+            dirty_chat_cache: false,
+            dirty_page_caches: HashSet::new(),
+            _cache_flush_task: None,
             stream_abort: None,
             _stream_pump: None,
             _bootstrap_retry_task: None,
@@ -583,6 +593,12 @@ impl SeimeiApp {
         app.restore_chat_draft(cx);
         app.start_relative_clock_ticker(cx);
         app.start_host_event_pump(cx);
+        let prune_dir = data_dir.clone();
+        if prune_dir.join("media").exists() || prune_dir.join("artifacts").exists() {
+            app.runtime.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || cache::prune_disk_caches(&prune_dir, true)).await;
+            });
+        }
 
         // Boot connection: CLI --server takes precedence, then any saved session on disk.
         if let Some(server) = cfg.server {
@@ -940,6 +956,104 @@ impl SeimeiApp {
         }));
     }
 
+    /// Resumes focus-gated tickers and active session polling when the window becomes active.
+    pub(crate) fn on_window_focused(&mut self, cx: &mut Context<Self>) {
+        if !self.state.authenticated {
+            return;
+        }
+        if self.state.session.busy {
+            self.ensure_live_clock_ticker(cx);
+        }
+        if self.has_expiring_approval() {
+            self.ensure_expiry_ticker(cx);
+        }
+        if let Some(DetailKind::Session(pid)) = self.state.detail.as_ref().map(|d| d.kind.clone()) {
+            self.start_session_poll_loop(pid, false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Marks the main chat cache dirty so one bounded tail snapshot is built when the debounce expires.
+    pub(crate) fn mark_chat_cache_dirty(&mut self, cx: &mut Context<Self>) {
+        self.dirty_chat_cache = true;
+        self.schedule_dirty_cache_flush(cx);
+    }
+
+    /// Marks one thread or detail page cache dirty so one bounded tail snapshot is built when the debounce expires.
+    pub(crate) fn mark_page_cache_dirty(&mut self, key: String, cx: &mut Context<Self>) {
+        if key.is_empty() {
+            return;
+        }
+        self.dirty_page_caches.insert(key);
+        self.schedule_dirty_cache_flush(cx);
+    }
+
+    fn schedule_dirty_cache_flush(&mut self, cx: &mut Context<Self>) {
+        self._cache_flush_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(cache::CHAT_CACHE_DEBOUNCE).await;
+            let _ = weak.update(cx, |app, _| {
+                app.flush_dirty_caches_async();
+            });
+        }));
+    }
+
+    fn snapshot_page_cache_key(&self, key: &str) -> Option<(Value, Arc<[EventRecord]>)> {
+        if let Some(tid) = key.strip_prefix("thread:") {
+            if self.state.active_thread.as_deref() == Some(tid) {
+                return Some((Value::Null, cache::tail_events(&self.state.events)));
+            }
+            if let Some(cached) = self.state.thread_caches.get(tid) {
+                return Some((Value::Null, cache::tail_events(&cached.events)));
+            }
+            return None;
+        }
+        if let Some(detail) = &self.state.detail
+            && detail_actions::detail_storage_key(&detail.kind) == key
+        {
+            return Some((detail.meta.clone(), detail_actions::cached_detail_events(&detail.events)));
+        }
+        None
+    }
+
+    /// Snapshots and writes one dirty page cache key in the background before it is closed or evicted.
+    pub(crate) fn flush_dirty_page_key_async(&mut self, key: &str) {
+        if !self.dirty_page_caches.remove(key) {
+            return;
+        }
+        let Some((meta, events)) = self.snapshot_page_cache_key(key) else { return };
+        self.runtime.schedule_page_cache(self.data_dir.clone(), key.to_string(), meta, events);
+    }
+
+    fn flush_dirty_caches_async(&mut self) {
+        self._cache_flush_task = None;
+        if std::mem::take(&mut self.dirty_chat_cache) {
+            let evs =
+                if self.state.active_thread.is_some() { &self.state.main_cache.events } else { &self.state.events };
+            self.runtime.schedule_chat_cache(self.data_dir.clone(), evs);
+        }
+        let keys: Vec<String> = self.dirty_page_caches.drain().collect();
+        for key in keys {
+            if let Some((meta, events)) = self.snapshot_page_cache_key(&key) {
+                self.runtime.schedule_page_cache(self.data_dir.clone(), key, meta, events);
+            }
+        }
+    }
+
+    fn flush_dirty_caches_sync(&mut self) {
+        self._cache_flush_task = None;
+        if std::mem::take(&mut self.dirty_chat_cache) {
+            let evs =
+                if self.state.active_thread.is_some() { &self.state.main_cache.events } else { &self.state.events };
+            cache::write_cached_chat(&self.data_dir, evs);
+        }
+        let keys: Vec<String> = self.dirty_page_caches.drain().collect();
+        for key in keys {
+            if let Some((meta, events)) = self.snapshot_page_cache_key(&key) {
+                cache::write_cached_page(&self.data_dir, &key, meta, &events);
+            }
+        }
+    }
+
     fn start_host_event_pump(&mut self, cx: &mut Context<Self>) {
         let mut rx = self.host.subscribe();
         self._host_events_task = Some(cx.spawn(async move |weak, cx| {
@@ -1099,6 +1213,10 @@ impl SeimeiApp {
         }
         self._stream_pump = None;
         self._bootstrap_retry_task = None;
+        self._cache_flush_task = None;
+        self.dirty_chat_cache = false;
+        self.dirty_page_caches.clear();
+        self.sse_tasks_received = false;
         self.session_poll_task = None;
         self.thread_seen_tasks.clear();
         self.search_debounce_task = None;
@@ -1161,7 +1279,7 @@ impl SeimeiApp {
         self.state.threads_archived_count = 0;
         self.state.active_thread = None;
         self.state.main_cache = crate::state::ThreadChatCache::default();
-        self.state.thread_caches.clear();
+        self.state.clear_thread_caches();
         self.state.threads_defaults = None;
         self.state.threads_recent_cwds.clear();
         self.state.threads_projects.clear();
@@ -1213,6 +1331,7 @@ impl SeimeiApp {
         // P0 fix: bump auth generation on login so completions from any prior
         // session are discarded.
         self.auth_gen = self.auth_gen.wrapping_add(1);
+        self.sse_tasks_received = false;
         self.client = Some(client.clone());
         self.state.authenticated = true;
         self.state.auth_busy = false;
@@ -1250,6 +1369,7 @@ impl SeimeiApp {
 
     fn bootstrap_session_attempt(&mut self, client: SeimeiClient, attempt: u32, cx: &mut Context<Self>) {
         self.state.connecting = true;
+        self.sse_tasks_received = false;
         let auth_gen_at_start = self.auth_gen;
         let cached_last = self.state.last_id;
         let client_done = client.clone();
@@ -1272,7 +1392,7 @@ impl SeimeiApp {
             if app.auth_gen != auth_gen_at_start {
                 return;
             }
-            app.finish_bootstrap_history(res, client_done, attempt, cx);
+            app.finish_bootstrap_history(res, client_done, cached_last, attempt, cx);
         });
     }
 
@@ -1280,7 +1400,7 @@ impl SeimeiApp {
         if !self.state.authenticated {
             return;
         }
-        let (me, tasks, swarms, watches, usage, asr, voice) = meta;
+        let (me, tasks, watches, asr, voice) = meta;
         if let Some(m) = &me {
             self.state.auth_enabled = m.auth;
             if self.state.brand.is_empty()
@@ -1295,17 +1415,16 @@ impl SeimeiApp {
                 self.theme_dirty = true;
             }
         }
-        if let Some(t) = tasks {
+        // Guard against clobbering newer SSE snapshots or tab-triggered fetches that arrived first.
+        if let Some(t) = tasks
+            && !self.sse_tasks_received
+        {
             self.apply_tasks_snapshot(t, cx);
         }
-        if let Some(sw) = swarms {
-            self.state.swarms = sw;
-        }
-        if let Some(w) = watches {
+        if let Some(w) = watches
+            && self.state.watches.is_empty()
+        {
             self.state.watches = w;
-        }
-        if let Some(u) = usage {
-            self.state.usage = Some(u);
         }
         if let Some(a) = asr {
             self.state.asr_enabled = a.enabled;
@@ -1319,6 +1438,7 @@ impl SeimeiApp {
         &mut self,
         res: Result<(seimei_client::models::HistoryResponse, bool), String>,
         client: SeimeiClient,
+        cached_last: u64,
         attempt: u32,
         cx: &mut Context<Self>,
     ) {
@@ -1344,13 +1464,33 @@ impl SeimeiApp {
                     self.fetch_phone_seed(cx);
                 }
                 if replace_events && !hist.events.is_empty() {
+                    // Keep any live SSE events that already arrived past `hist.last` unless the log rolled over.
+                    let newer_live: Vec<EventRecord> = if self.state.active_thread.is_none()
+                        && self.state.last_id > hist.last
+                        && hist.last >= cached_last
+                    {
+                        self.state.events.iter().filter(|e| e.id > hist.last).cloned().collect()
+                    } else {
+                        Vec::new()
+                    };
                     self.record_approval_outcomes(&hist.events);
                     let imgs = collect_event_images(&hist.events);
-                    self.state.events = hist.events;
+                    let mut merged = hist.events;
+                    merged.extend(newer_live);
+                    let final_last = merged.last().map(|e| e.id).unwrap_or(hist.last).max(hist.last);
+                    let trimmed = crate::state::trim_events_tail(
+                        &mut merged,
+                        crate::state::MAX_RETAINED_EVENTS,
+                        &self.state.approval_outcomes,
+                    );
+                    if trimmed {
+                        self.state.chat_has_more = true;
+                    }
+                    self.state.events = merged;
                     self.state.events_rev = self.state.events_rev.wrapping_add(1);
-                    self.state.last_id = hist.last;
-                    self.last_id_atomic.store(hist.last, Ordering::SeqCst);
-                    self.runtime.schedule_chat_cache(self.data_dir.clone(), &self.state.events);
+                    self.state.last_id = final_last;
+                    self.last_id_atomic.store(final_last, Ordering::SeqCst);
+                    self.mark_chat_cache_dirty(cx);
                     self.prefetch_media(imgs, cx);
                     self.scroll_chat_to_bottom_soon(cx);
                 }
@@ -1389,19 +1529,20 @@ impl SeimeiApp {
                 }
                 cx.notify();
 
-                // Secondary metadata runs concurrently in one parallel batch so it never blocks first chat render.
+                // Secondary metadata omits endpoints already populated by history, SSE, or `on_tab_entered`.
                 let auth_gen_at_start = self.auth_gen;
+                let fetch_tasks =
+                    self.state.tab != Tab::Tasks && !self.state.tasks_refreshing && !self.sse_tasks_received;
+                let fetch_watches = self.state.tab != Tab::Watches;
                 let meta_rx = self.runtime.dispatch(async move {
-                    let (me, tasks, swarms, watches, usage, asr, voice) = tokio::join!(
+                    let (me, tasks, watches, asr, voice) = tokio::join!(
                         client_meta.me(),
-                        client_meta.tasks(),
-                        client_meta.swarms(),
-                        client_meta.watches(),
-                        client_meta.usage(),
+                        async { if fetch_tasks { client_meta.tasks().await.ok() } else { None } },
+                        async { if fetch_watches { client_meta.watches().await.ok() } else { None } },
                         client_meta.asr_status(),
                         client_meta.voice_status(),
                     );
-                    Ok((me.ok(), tasks.ok(), swarms.ok(), watches.ok(), usage.ok(), asr.ok(), voice.ok()))
+                    Ok((me.ok(), tasks, watches, asr.ok(), voice.ok()))
                 });
                 self.spawn_bg(meta_rx, cx, move |app, res, cx| {
                     if app.auth_gen != auth_gen_at_start {
@@ -1534,40 +1675,102 @@ impl SeimeiApp {
                 self.state.approval_errors.remove(aid);
                 self.state.secret_revealed.remove(aid);
                 self.secret_inputs.remove(aid);
+                self.approval_notes.remove(aid);
                 changed = true;
             }
+        }
+        if changed && self.state.approval_outcomes.len() > 500 {
+            let mut keep_aids: HashSet<String> = HashSet::new();
+            let detail_slice = self.state.detail.as_ref().map(|d| d.events.as_slice()).unwrap_or(&[]);
+            for ev in self
+                .state
+                .events
+                .iter()
+                .chain(self.state.main_cache.events.iter())
+                .chain(detail_slice.iter())
+                .chain(self.state.thread_caches.values().flat_map(|c| c.events.iter()))
+            {
+                if matches!(ev.kind.as_str(), "approval" | "approval_done")
+                    && let Some(aid) = ev.str_field("aid")
+                    && !aid.is_empty()
+                {
+                    keep_aids.insert(aid.to_string());
+                }
+            }
+            self.state.approval_outcomes.retain(|aid, _| keep_aids.contains(aid));
         }
         changed
     }
 
     fn handle_stream_event(&mut self, ev: StreamEvent, cx: &mut Context<Self>) -> bool {
         match ev {
+            StreamEvent::Reset => {
+                self.last_id_atomic.store(0, Ordering::SeqCst);
+                self.state.main_cache.events.clear();
+                self.state.main_cache.last_id = 0;
+                self.state.main_cache.live_main.clear();
+                self.state.main_cache.live_streams.clear();
+                self.state.main_cache.has_more = true;
+                if self.state.active_thread.is_none() {
+                    self.state.events.clear();
+                    self.state.events_rev = self.state.events_rev.wrapping_add(1);
+                    self.state.last_id = 0;
+                    self.state.live_main.clear();
+                    self.state.live_streams.clear();
+                    self.state.chat_has_more = true;
+                    self.state.chat_missed = 0;
+                    self.state.offscreen_ping = None;
+                    self.state.approval_outcomes.clear();
+                    self.state.approval_errors.clear();
+                    self.state.secret_revealed.clear();
+                    self.approval_notes.clear();
+                    self.secret_inputs.clear();
+                    self.state.deny_note_card = None;
+                    if let Some(detail_events) = self.state.detail.as_ref().map(|d| d.events.clone()) {
+                        self.record_approval_outcomes(&detail_events);
+                    }
+                    self.mark_chat_cache_dirty(cx);
+                    true
+                } else {
+                    self.mark_chat_cache_dirty(cx);
+                    self.refresh_active_thread(cx);
+                    false
+                }
+            }
             StreamEvent::Stored(rec) => {
+                let rec = *rec;
                 if self.state.active_thread.is_some() {
                     if rec.id <= self.state.main_cache.last_id {
                         return false;
                     }
                     self.state.main_cache.last_id = rec.id;
                     let mut dirty = self.record_approval_outcomes(std::slice::from_ref(&rec));
-                    if let Some(rep) = rec.replaces {
-                        if let Some(slot) = self.state.main_cache.events.iter_mut().rev().find(|e| e.id == rep) {
-                            *slot = rec.clone();
-                        } else {
-                            self.state.main_cache.events.push(rec.clone());
-                        }
-                    } else {
-                        self.state.main_cache.events.push(rec.clone());
-                    }
-                    if !rec.is_trajectory()
+                    let is_unread_candidate = !rec.is_trajectory()
                         && matches!(
                             rec.kind.as_str(),
                             "assistant" | "approval" | "worker" | "image" | "file" | "artifact"
-                        )
-                    {
+                        );
+                    if let Some(rep) = rec.replaces {
+                        if let Some(slot) = self.state.main_cache.events.iter_mut().rev().find(|e| e.id == rep) {
+                            *slot = rec;
+                        } else {
+                            self.state.main_cache.events.push(rec);
+                        }
+                    } else {
+                        self.state.main_cache.events.push(rec);
+                    }
+                    if crate::state::trim_events_tail(
+                        &mut self.state.main_cache.events,
+                        crate::state::MAX_RETAINED_EVENTS,
+                        &self.state.approval_outcomes,
+                    ) {
+                        self.state.main_cache.has_more = true;
+                    }
+                    if is_unread_candidate {
                         self.state.unread += 1;
                         dirty = true;
                     }
-                    self.runtime.schedule_chat_cache(self.data_dir.clone(), &self.state.main_cache.events);
+                    self.mark_chat_cache_dirty(cx);
                     return dirty;
                 }
                 if rec.id <= self.state.last_id {
@@ -1582,26 +1785,29 @@ impl SeimeiApp {
                 if rec.kind == "assistant" {
                     self.clear_matching_live_stream(&rec);
                 }
-                let mut replaced_in_place = false;
-                if let Some(rep) = rec.replaces {
-                    if let Some(slot) = self.state.events.iter_mut().rev().find(|e| e.id == rep) {
-                        *slot = rec.clone();
-                        replaced_in_place = true;
-                    } else {
-                        self.state.events.push(rec.clone());
-                    }
+                let is_unread_candidate = !rec.is_trajectory()
+                    && matches!(rec.kind.as_str(), "assistant" | "approval" | "worker" | "image" | "file" | "artifact");
+                let replace_idx = rec.replaces.and_then(|rep| self.state.events.iter().rposition(|e| e.id == rep));
+                let replaced_in_place = replace_idx.is_some();
+                self.on_chat_event_added(&rec, replaced_in_place, cx);
+                if let Some(idx) = replace_idx {
+                    self.state.events[idx] = rec;
                 } else {
-                    self.state.events.push(rec.clone());
+                    self.state.events.push(rec);
+                }
+                let cap = if self.state.chat_pinned {
+                    crate::state::MAX_RETAINED_EVENTS
+                } else {
+                    crate::state::MAX_SCROLLBACK_EVENTS
+                };
+                if crate::state::trim_events_tail(&mut self.state.events, cap, &self.state.approval_outcomes) {
+                    self.state.chat_has_more = true;
                 }
                 self.state.events_rev = self.state.events_rev.wrapping_add(1);
-                self.on_chat_event_added(&rec, replaced_in_place, cx);
-                if (self.state.tab != Tab::Chat || self.state.has_open_page())
-                    && !rec.is_trajectory()
-                    && matches!(rec.kind.as_str(), "assistant" | "approval" | "worker" | "image" | "file" | "artifact")
-                {
+                if (self.state.tab != Tab::Chat || self.state.has_open_page()) && is_unread_candidate {
                     self.state.unread += 1;
                 }
-                self.runtime.schedule_chat_cache(self.data_dir.clone(), &self.state.events);
+                self.mark_chat_cache_dirty(cx);
                 true
             }
             StreamEvent::State(s) => {
@@ -1709,6 +1915,7 @@ impl SeimeiApp {
                 visible
             }
             StreamEvent::Tasks(v) => {
+                self.sse_tasks_received = true;
                 let changed = self.apply_tasks_snapshot(v, cx);
                 changed && self.state.tab == Tab::Tasks
             }
@@ -1777,7 +1984,13 @@ impl SeimeiApp {
                     self.on_chat_state_updated(was_busy, cx);
                     self.state.tab == Tab::Chat && !self.state.has_open_page()
                 } else {
-                    let entry = self.state.thread_caches.entry(thread).or_default();
+                    if self.state.thread_caches.len() >= crate::state::MAX_THREAD_CACHES
+                        && !self.state.thread_caches.contains_key(&thread)
+                        && let Some(oldest) = self.state.thread_cache_order.front().cloned()
+                    {
+                        self.flush_dirty_page_key_async(&format!("thread:{oldest}"));
+                    }
+                    let entry = self.state.touch_thread_cache(&thread);
                     if entry.session == state {
                         return false;
                     }
@@ -1900,7 +2113,11 @@ impl SeimeiApp {
 
     pub(crate) fn update_presence(&self, focused: Option<bool>) {
         let view = self.current_presence_view();
-        self.host.set_view(view.clone());
+        if let Some(f) = focused {
+            self.host.set_presence(view.clone(), f);
+        } else {
+            self.host.set_view(view.clone());
+        }
         if let Some(client) = self.client.clone() {
             let is_focused = focused.unwrap_or_else(|| self.host.current_presence().focused);
             self.runtime.report_presence(client, view, is_focused);
@@ -1980,13 +2197,24 @@ impl SeimeiApp {
             let sem = sem.clone();
             self.runtime.spawn(async move {
                 let disk = cache_dir.join(media_cache_filename(&p));
-                if disk.metadata().is_ok_and(|m| m.len() > 0) {
+                if tokio::fs::metadata(&disk).await.is_ok_and(|m| m.len() > 0) {
                     let _ = tx.send((p, Some(disk)));
                     return;
                 }
                 let _permit = sem.acquire_owned().await;
                 let res = match c.get_bytes(&p).await {
-                    Ok(bytes) if !bytes.is_empty() && std::fs::write(&disk, &bytes).is_ok() => Some(disk),
+                    Ok(bytes) if !bytes.is_empty() => {
+                        let disk_write = disk.clone();
+                        let written = tokio::task::spawn_blocking(move || {
+                            if let Some(parent) = disk_write.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            util::write_atomic(&disk_write, &bytes, true, false).is_ok()
+                        })
+                        .await
+                        .unwrap_or(false);
+                        written.then_some(disk)
+                    }
                     _ => None,
                 };
                 let _ = tx.send((p, res));
@@ -2150,7 +2378,7 @@ impl SeimeiApp {
                     Ok(_) => {
                         app.state.threads.retain(|t| t.id != id);
                         app.state.threads_all.retain(|t| t.id != id);
-                        app.state.thread_caches.remove(&id);
+                        app.state.remove_thread_cache(&id);
                         app.state.sheet = None;
                         if app.state.active_thread.as_deref() == Some(id.as_str()) {
                             app.select_thread(None, false, None, cx);
@@ -2305,15 +2533,20 @@ impl SeimeiApp {
         chat_actions::audio::clear_audio_errors();
         chat_actions::clear_static_caches();
         crate::theme::clear_resolved_theme_cache();
+        self.flush_dirty_caches_sync();
         self.runtime.flush_chat_cache();
         self.runtime.flush_page_cache();
         if let Some(client) = self.client.clone() {
             self.runtime.report_presence(client, "hidden", false);
         }
         self.image_cache.update(cx, |cache, cx| cache.clear(window, cx));
-        self.state.thread_caches.clear();
+        self.state.clear_thread_caches();
         self.media = MediaMap::default();
         self.media_inflight.clear();
+        let prune_dir = self.data_dir.clone();
+        self.runtime.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || cache::prune_disk_caches(&prune_dir, true)).await;
+        });
         crate::memory::clear_window_caches(window, cx);
     }
 }
@@ -2392,9 +2625,10 @@ impl Render for SeimeiApp {
 
         let voice_call_active = self.state.voice_call.as_ref().is_some_and(|v| v.active);
         let has_open_page = self.state.has_open_page();
+        let has_lightbox = self.state.lightbox.is_some();
         let chat_shows_callbar = self.state.tab == Tab::Chat && !has_open_page;
 
-        // Omit occluded header and screen_view while a full-screen swarm or detail page covers content_pane.
+        // Omit occluded header and views while a full-screen page or lightbox covers content_pane.
         let content_pane = div()
             .relative()
             .flex_1()
@@ -2403,7 +2637,7 @@ impl Render for SeimeiApp {
             .flex()
             .flex_col()
             .bg(theme.surface)
-            .when(!has_open_page, |el| {
+            .when(!has_open_page && !has_lightbox, |el| {
                 el.child(header::render_header_responsive(self, viewport, cx)).child(self.screen_view.clone()).when(
                     voice_call_active && !chat_shows_callbar,
                     |el| {
@@ -2416,8 +2650,8 @@ impl Render for SeimeiApp {
                     },
                 )
             })
-            .when(has_open_page, |el| el.child(self.detail_overlay_view.clone()))
-            .when(voice_call_active && has_open_page, |el| {
+            .when(has_open_page && !has_lightbox, |el| el.child(self.detail_overlay_view.clone()))
+            .when(voice_call_active && has_open_page && !has_lightbox, |el| {
                 el.child(
                     div()
                         .absolute()
@@ -2563,16 +2797,26 @@ impl Render for SeimeiApp {
     }
 }
 
-pub(super) fn merge_json_object(target: &mut Value, patch: Value) {
+pub(super) fn merge_json_object(target: &mut Value, patch: Value) -> bool {
     match (target, patch) {
         (Value::Object(dst), Value::Object(src)) => {
+            let mut changed = false;
             for (k, v) in src {
-                if !v.is_null() {
+                if !v.is_null() && dst.get(&k) != Some(&v) {
                     dst.insert(k, v);
+                    changed = true;
                 }
             }
+            changed
         }
-        (dst, src) => *dst = src,
+        (dst, src) => {
+            if *dst == src {
+                false
+            } else {
+                *dst = src;
+                true
+            }
+        }
     }
 }
 
@@ -4640,6 +4884,84 @@ mod tests {
                 .any(|(m, p, c)| m == "POST" && p == "/api/auth/logout" && c.as_deref() == Some("seimei=login-tok")),
             "expected POST /api/auth/logout with session cookie"
         );
+
+        drop(win);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stream_reset_clears_history_and_settled_approval_notes_and_bootstrap_dedups() {
+        let _guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let server = MockAuthServer::start("seimei=reset-tok");
+        let tmp = std::env::temp_dir().join(format!("seimei-gpui-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let saved = cache::SavedSession { server: server.base.clone(), cookie: Some("seimei=reset-tok".into()) };
+        cache::save_session(&tmp, &saved).unwrap();
+
+        let mut cx = TestApp::new();
+        let data_dir = tmp.clone();
+        let mut win = cx.open_window(move |window, cx| {
+            SeimeiApp::new(
+                LaunchConfig {
+                    data_dir: Some(data_dir),
+                    initial_route: Some("tasks".into()),
+                    freeze_motion: true,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            )
+        });
+
+        let settled = pump_until(&mut cx, || {
+            win.read(|app, _| app.state.online && !app.state.connecting && app.state.auth_enabled)
+                && server.requests().iter().any(|(_, p, _)| p == "/api/auth/me")
+        });
+        assert!(settled, "expected bootstrap and metadata batch to finish");
+
+        // Verify bootstrap does not fetch redundant swarms/usage or double-fetch tasks when booting on Tab::Tasks.
+        let reqs = server.requests();
+        assert_eq!(reqs.iter().filter(|(_, p, _)| p == "/api/swarms").count(), 0);
+        assert_eq!(reqs.iter().filter(|(_, p, _)| p == "/api/usage").count(), 0);
+        assert_eq!(reqs.iter().filter(|(_, p, _)| p == "/api/tasks").count(), 1);
+
+        // Populate history + approval_notes, settle one approval, then apply StreamEvent::Reset + lower ID replay.
+        win.update(|app, _, cx| {
+            let _ = app.ensure_approval_note_input("aid-1", false, "agent", cx);
+            let _ = app.ensure_approval_note_input("aid-2", false, "agent", cx);
+            assert_eq!(app.approval_notes.len(), 2);
+
+            let done = EventRecord::from_value(serde_json::json!({
+                "id": 90,
+                "type": "approval_done",
+                "aid": "aid-1",
+                "decision": "allow"
+            }))
+            .unwrap();
+            app.handle_stream_event(StreamEvent::Stored(Box::new(done)), cx);
+            assert!(!app.approval_notes.contains_key("aid-1"), "settled approval note must be removed");
+            assert!(app.approval_notes.contains_key("aid-2"));
+            assert_eq!(app.state.last_id, 90);
+
+            app.handle_stream_event(StreamEvent::Reset, cx);
+            assert_eq!(app.state.last_id, 0);
+            assert_eq!(app.last_id_atomic.load(Ordering::SeqCst), 0);
+            assert!(app.state.events.is_empty());
+            assert!(app.approval_notes.is_empty());
+
+            let replayed = EventRecord::from_value(serde_json::json!({
+                "id": 5,
+                "type": "assistant",
+                "text": "after reset"
+            }))
+            .unwrap();
+            assert!(app.handle_stream_event(StreamEvent::Stored(Box::new(replayed)), cx));
+            assert_eq!(app.state.last_id, 5);
+            assert_eq!(app.state.events.len(), 1);
+            assert_eq!(app.state.events[0].text.as_deref(), Some("after reset"));
+        });
 
         drop(win);
         drop(server);

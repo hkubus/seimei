@@ -917,7 +917,9 @@ pub struct VoiceStatus {
 #[derive(Clone, Debug)]
 pub enum StreamEvent {
     /// Stored chat/trajectory event with a dense monotonic `id`.
-    Stored(EventRecord),
+    Stored(Box<EventRecord>),
+    /// Server truncated or rolled the event log; clear cached main history before accepting replay.
+    Reset,
     /// Dispatcher busy/connected state update.
     State(DispatcherState),
     /// Streaming text delta for main or quick reply.

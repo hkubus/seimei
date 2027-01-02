@@ -1,6 +1,6 @@
 //! Pure UI state mirroring web/util.js `S` and web/app.js navigation state.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -11,6 +11,13 @@ use seimei_client::models::{
     WorkerInfo,
 };
 use serde_json::Value;
+
+/// Maximum retained events per active or parked conversation when pinned to the tail.
+pub const MAX_RETAINED_EVENTS: usize = 800;
+/// Hard ceiling while scrolled up in earlier history so scrollback stays usable without unbounded growth.
+pub const MAX_SCROLLBACK_EVENTS: usize = 2_000;
+/// Maximum number of inactive project thread conversations kept warm in memory.
+pub const MAX_THREAD_CACHES: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -357,6 +364,7 @@ pub struct UiState {
     pub thread_switch_gen: u64,
     pub main_cache: ThreadChatCache,
     pub thread_caches: HashMap<String, ThreadChatCache>,
+    pub thread_cache_order: VecDeque<String>,
     pub drawer_open: bool,
     pub scrolled: bool,
     pub unread: u32,
@@ -533,6 +541,7 @@ impl Default for UiState {
             thread_switch_gen: 0,
             main_cache: ThreadChatCache::default(),
             thread_caches: HashMap::new(),
+            thread_cache_order: VecDeque::new(),
             drawer_open: false,
             scrolled: false,
             unread: 0,
@@ -700,6 +709,63 @@ impl UiState {
         self.active_thread.as_deref().and_then(|id| self.find_thread(id))
     }
 
+    /// Parks a thread cache under the LRU cap, trimming its tail and evicting the oldest entry if full.
+    pub fn cache_thread(&mut self, tid: String, mut cache: ThreadChatCache) -> Option<String> {
+        if trim_events_tail(&mut cache.events, MAX_RETAINED_EVENTS, &self.approval_outcomes) {
+            cache.has_more = true;
+        }
+        self.thread_caches.insert(tid.clone(), cache);
+        self.promote_thread_cache_key(&tid);
+        self.evict_excess_thread_caches()
+    }
+
+    /// Marks `tid` most-recently-used in `thread_caches` (inserting default if absent) and enforces the LRU cap.
+    pub fn touch_thread_cache(&mut self, tid: &str) -> &mut ThreadChatCache {
+        if !self.thread_caches.contains_key(tid) {
+            self.thread_caches.insert(tid.to_string(), ThreadChatCache::default());
+        }
+        self.promote_thread_cache_key(tid);
+        self.evict_excess_thread_caches();
+        self.thread_caches.get_mut(tid).expect("just inserted thread cache")
+    }
+
+    /// Removes and returns a parked thread cache.
+    pub fn take_thread_cache(&mut self, tid: &str) -> Option<ThreadChatCache> {
+        self.thread_cache_order.retain(|k| k != tid);
+        self.thread_caches.remove(tid)
+    }
+
+    /// Drops one parked thread cache if present.
+    pub fn remove_thread_cache(&mut self, tid: &str) {
+        self.thread_cache_order.retain(|k| k != tid);
+        self.thread_caches.remove(tid);
+    }
+
+    /// Clears all parked thread caches.
+    pub fn clear_thread_caches(&mut self) {
+        self.thread_caches.clear();
+        self.thread_cache_order.clear();
+    }
+
+    fn promote_thread_cache_key(&mut self, tid: &str) {
+        self.thread_cache_order.retain(|k| k != tid);
+        self.thread_cache_order.push_back(tid.to_string());
+    }
+
+    fn evict_excess_thread_caches(&mut self) -> Option<String> {
+        let mut evicted = None;
+        while self.thread_caches.len() > MAX_THREAD_CACHES {
+            if let Some(oldest) = self.thread_cache_order.pop_front() {
+                if self.thread_caches.remove(&oldest).is_some() {
+                    evicted = Some(oldest);
+                }
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
     /// Extracts the 5-hour usage utilization and tone (`""`, `"warn"`, `"bad"`) for the drawer ring.
     pub fn drawer_usage_ring(&self) -> Option<(f32, String, &'static str)> {
         let u = self.usage.as_ref()?;
@@ -718,7 +784,99 @@ impl UiState {
     }
 }
 
+/// Trims `events` to its newest `max_len` entries while preserving any unsettled approval cards from the prefix.
+/// Returns true when at least one older event was dropped.
+pub fn trim_events_tail(
+    events: &mut Vec<EventRecord>,
+    max_len: usize,
+    approval_outcomes: &HashMap<String, Value>,
+) -> bool {
+    if events.len() <= max_len {
+        return false;
+    }
+    let drop_count = events.len() - max_len;
+    let mut open_approvals = Vec::new();
+    for ev in &events[..drop_count] {
+        if ev.kind == "approval" {
+            let aid = ev.str_field("aid").unwrap_or("");
+            let settled = (!aid.is_empty() && approval_outcomes.contains_key(aid))
+                || ev.str_field("status").is_some()
+                || ev.str_field("decision").is_some();
+            if !settled {
+                open_approvals.push(ev.clone());
+            }
+        }
+    }
+    events.drain(..drop_count);
+    if !open_approvals.is_empty() {
+        open_approvals.append(events);
+        *events = open_approvals;
+    }
+    true
+}
+
 /// Returns true when a positive Unix-seconds expiry timestamp has elapsed at `now`.
 pub fn is_expired(expires: f64, now: f64) -> bool {
     expires > 0.0 && expires <= now
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn mk_event(id: u64, kind: &str) -> EventRecord {
+        EventRecord::from_value(json!({"id": id, "type": kind, "text": format!("ev-{id}")})).unwrap()
+    }
+
+    #[test]
+    fn trim_events_tail_caps_length_and_preserves_unsettled_approvals() {
+        let mut outcomes = HashMap::new();
+        outcomes.insert("settled-aid".to_string(), json!({"decision": "allow"}));
+
+        let mut events = vec![
+            EventRecord::from_value(json!({"id": 1, "type": "approval", "aid": "open-aid"})).unwrap(),
+            EventRecord::from_value(json!({"id": 2, "type": "approval", "aid": "settled-aid"})).unwrap(),
+        ];
+        for id in 3..=20 {
+            events.push(mk_event(id, "assistant"));
+        }
+
+        assert!(trim_events_tail(&mut events, 5, &outcomes));
+        let ids: Vec<u64> = events.iter().map(|e| e.id).collect();
+        // Unsettled approval id=1 is retained alongside the 5 newest events (16..=20); settled id=2 is dropped.
+        assert_eq!(ids, vec![1, 16, 17, 18, 19, 20]);
+
+        // Under the cap, nothing is dropped.
+        assert!(!trim_events_tail(&mut events, 10, &outcomes));
+    }
+
+    #[test]
+    fn thread_caches_lru_evicts_oldest_and_trims_parked_events() {
+        let mut st = UiState::default();
+        for i in 0..=MAX_THREAD_CACHES {
+            let mut cache = ThreadChatCache::default();
+            if i == 0 {
+                cache.events = (1..=(MAX_RETAINED_EVENTS as u64 + 25)).map(|id| mk_event(id, "assistant")).collect();
+                cache.has_more = false;
+            }
+            st.cache_thread(format!("t{i}"), cache);
+            if i == 1 {
+                // Touch t0 so t1 becomes the oldest candidate once the cap is exceeded.
+                let _ = st.touch_thread_cache("t0");
+            }
+        }
+        assert_eq!(st.thread_caches.len(), MAX_THREAD_CACHES);
+        assert!(st.thread_caches.contains_key("t0"), "touched t0 must survive LRU eviction");
+        assert!(!st.thread_caches.contains_key("t1"), "least-recently-used t1 must be evicted");
+        let t0 = st.take_thread_cache("t0").unwrap();
+        assert_eq!(t0.events.len(), MAX_RETAINED_EVENTS);
+        assert!(t0.has_more, "trimming parked thread events sets has_more");
+        assert!(!st.thread_caches.contains_key("t0"));
+
+        st.clear_thread_caches();
+        assert!(st.thread_caches.is_empty());
+        assert!(st.thread_cache_order.is_empty());
+    }
 }
