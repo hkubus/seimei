@@ -144,6 +144,148 @@ pub(crate) fn write_json_compact(path: &Path, data: &impl Serialize) -> std::io:
     wrote
 }
 
+fn write_compact_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{n}", std::process::id()));
+    let wrote = (|| -> std::io::Result<()> {
+        let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+        w.write_all(bytes)?;
+        w.flush()?;
+        let f = w.into_inner().map_err(|e| e.into_error())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if wrote.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    wrote
+}
+
+/// Small state files are written inline before returning; larger ones coalesce and write on a blocking thread.
+const SAVE_INLINE_MAX: usize = 16 * 1024;
+const SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// Compact JSON state writer that debounces large saves off async threads.
+#[derive(Clone)]
+pub struct JsonSaver {
+    path: PathBuf,
+    state: std::sync::Arc<std::sync::Mutex<SaverState>>,
+}
+
+#[derive(Default)]
+struct SaverState {
+    pending: Option<Vec<u8>>,
+    scheduled: bool,
+}
+
+impl JsonSaver {
+    pub fn new(path: &Path) -> JsonSaver {
+        JsonSaver { path: path.into(), state: std::sync::Arc::new(std::sync::Mutex::new(SaverState::default())) }
+    }
+
+    pub fn save(&self, data: &impl Serialize) {
+        let bytes = match serde_json::to_vec(data) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("seimei: saving {}: {e}", self.path.display());
+                return;
+            }
+        };
+        if bytes.len() <= SAVE_INLINE_MAX {
+            if let Err(e) = write_compact_bytes(&self.path, &bytes) {
+                eprintln!("seimei: saving {}: {e}", self.path.display());
+            }
+            return;
+        }
+        let start = {
+            let mut st = self.state.lock().unwrap();
+            st.pending = Some(bytes);
+            if st.scheduled {
+                false
+            } else {
+                st.scheduled = true;
+                true
+            }
+        };
+        if !start {
+            return;
+        }
+        let (path, state) = (self.path.clone(), self.state.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                debounced_writes(path, state, true).await;
+            });
+        } else {
+            std::thread::spawn(move || {
+                std::thread::sleep(SAVE_DEBOUNCE);
+                loop {
+                    let bytes = {
+                        let mut st = state.lock().unwrap();
+                        match st.pending.take() {
+                            Some(b) => b,
+                            None => {
+                                st.scheduled = false;
+                                break;
+                            }
+                        }
+                    };
+                    if let Err(e) = write_compact_bytes(&path, &bytes) {
+                        eprintln!("seimei: saving {}: {e}", path.display());
+                    }
+                    std::thread::sleep(SAVE_DEBOUNCE);
+                }
+            });
+        }
+    }
+
+    /// Write any pending bytes now; inline saves were already persisted.
+    pub fn flush(&self) {
+        let bytes = {
+            let mut st = self.state.lock().unwrap();
+            st.pending.take()
+        };
+        if let Some(bytes) = bytes
+            && let Err(e) = write_compact_bytes(&self.path, &bytes)
+        {
+            eprintln!("seimei: saving {}: {e}", self.path.display());
+        }
+    }
+}
+
+async fn debounced_writes(path: PathBuf, state: std::sync::Arc<std::sync::Mutex<SaverState>>, delay: bool) {
+    if delay {
+        tokio::time::sleep(SAVE_DEBOUNCE).await;
+    }
+    loop {
+        let bytes = {
+            let mut st = state.lock().unwrap();
+            match st.pending.take() {
+                Some(b) => b,
+                None => {
+                    st.scheduled = false;
+                    return;
+                }
+            }
+        };
+        let p = path.clone();
+        let wrote = tokio::task::spawn_blocking(move || write_compact_bytes(&p, &bytes)).await;
+        match wrote {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("seimei: saving {}: {e}", path.display()),
+            Err(e) => eprintln!("seimei: saving {}: {e}", path.display()),
+        }
+        tokio::time::sleep(SAVE_DEBOUNCE).await;
+    }
+}
+
 /// Atomic write, 600: each write has its own tmp file so two writers of one file do not collide.
 pub fn write_file(path: &Path, buf: &[u8]) -> std::io::Result<()> {
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -521,6 +663,40 @@ mod tests {
         assert!(detach_argv_with(false, "", &dir, "seimei-sessions").is_empty());
         assert!(detach_argv_with(false, "0::/\n", &dir, "seimei-sessions").is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_saver_writes_small_state_inline_and_compactly() {
+        let dir = std::env::temp_dir().join(format!("seimei-saver-inline-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let saver = JsonSaver::new(&path);
+        saver.save(&serde_json::json!({"a": [1, 2, 3]}));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "{\"a\":[1,2,3]}");
+        assert!(!text.contains('\n'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn json_saver_debounces_large_state_writes() {
+        let dir = std::env::temp_dir().join(format!("seimei-saver-async-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let saver = JsonSaver::new(&path);
+        let big: Vec<String> = (0..2000).map(|i| format!("row-{i}")).collect();
+        let expected = serde_json::to_string(&big).unwrap();
+        saver.save(&big);
+        let mut ok = false;
+        for _ in 0..40 {
+            if path.exists() && std::fs::read_to_string(&path).ok().as_deref() == Some(expected.as_str()) {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(ok, "debounced save landed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

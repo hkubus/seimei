@@ -128,6 +128,8 @@ pub struct Spec {
     pub account: Option<String>,
     /// Shared ACP process pool, shared across the dispatcher, shikigami and side threads.
     pub acp: Arc<seimei_proto::acp::Pool>,
+    /// Idle lifetime for an ACP daemon spawned for this session (e.g. shorter for unique worktree folders).
+    pub acp_idle: Option<std::time::Duration>,
     /// The plugins' MCP servers (Streamable HTTP or stdio).
     pub mcp_servers: Map<String, Value>,
     /// The plugins' stdio MCP servers (fallback for ACP agents without HTTP MCP).

@@ -72,6 +72,16 @@ impl Proc {
         self.child = None;
         status
     }
+
+    /// Kill the process group at once and reap the leader; a failed connect has nothing to flush.
+    pub(crate) async fn close_now(&mut self) -> Option<ExitStatus> {
+        self.stop.cancel();
+        signal(self.pid, libc::SIGKILL);
+        let child = self.child.as_mut()?;
+        let status = child.wait().await.ok();
+        self.child = None;
+        status
+    }
 }
 
 fn signal(pid: Option<u32>, sig: i32) {
@@ -110,7 +120,14 @@ async fn write(mut stdin: ChildStdin, mut rx: mpsc::UnboundedReceiver<String>, s
                 break;
             }
         }
-        if stdin.write_all(&buf).await.is_err() || stdin.flush().await.is_err() {
+        let wrote = tokio::select! {
+            _ = stop.cancelled() => false,
+            r = async {
+                stdin.write_all(&buf).await?;
+                stdin.flush().await
+            } => r.is_ok(),
+        };
+        if !wrote {
             break;
         }
         if buf.capacity() > 256 * 1024 {
@@ -159,6 +176,16 @@ mod tests {
         let pid = p.pid().unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(200), p.close()).await.is_err());
         drop(p);
+        assert!(!group_alive(pid).await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_connect_kills_its_group_without_grace() {
+        let (mut p, _tx, _out) = Proc::spawn(Command::new("sh").args(["-c", "trap '' TERM; sleep 30"])).unwrap();
+        let pid = p.pid().unwrap();
+        let start = std::time::Instant::now();
+        assert!(tokio::time::timeout(Duration::from_millis(500), p.close_now()).await.is_ok());
+        assert!(start.elapsed() < Duration::from_millis(500));
         assert!(!group_alive(pid).await);
     }
 }

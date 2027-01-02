@@ -318,15 +318,8 @@ async fn load_goes_on_with_a_session() {
     again.load = Some(id.clone());
     let mut c = Client::connect(again.clone(), Pick::new(None)).await.unwrap();
     assert_eq!(c.session_id, id);
-    let mut replay = vec![];
-    for _ in 0..2 {
-        replay.push(tokio::time::timeout(Duration::from_secs(10), c.recv()).await.unwrap().unwrap());
-    }
-    let want = [
-        Event::Update(Update::User("the kingfisher is blue".into())),
-        Event::Update(text("You said: the kingfisher is blue")),
-    ];
-    assert_eq!(replay, want);
+    // Loaded history is discarded before DOM parsing: the owner already keeps it.
+    assert!(tokio::time::timeout(Duration::from_millis(150), c.recv()).await.is_err());
     c.prompt_text("and the heron?").unwrap();
     assert_eq!(turn(&mut c).await.0, [text("You said: and the heron?")]);
     c.close().await;

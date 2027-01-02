@@ -51,7 +51,7 @@ const QUOTE: usize = 200;
 /// Idle this long after a turn with at least IDLE_ROLLOVER_MIN tokens of context:
 /// roll over to a fresh session at a natural break instead of compacting mid-task.
 const IDLE_ROLLOVER: Duration = Duration::from_secs(45 * 60);
-const IDLE_ROLLOVER_MIN: i64 = 40_000;
+const IDLE_ROLLOVER_MIN: i64 = 110_000;
 /// Maximum time to wait for a rollover's trajectory-only flush turn before falling back without a recap.
 const ROLLOVER_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum length of the 1-hop recap carried into the fresh session.
@@ -1847,6 +1847,7 @@ impl Dispatcher {
             agent,
             account: None,
             acp: self.tools.pool.acp.clone(),
+            acp_idle: None,
             mcp_servers,
             mcp_stdio_servers,
             mcp_config_file,
@@ -1938,7 +1939,7 @@ impl Dispatcher {
                         let prepared_len = t.pending.len().saturating_sub(t.pending_raw_user.len());
                         if prepared_len > 0 && !t.pending[0].text.starts_with("[seimei] After compaction:") {
                             let first = std::mem::take(&mut t.pending[0].text);
-                            t.pending[0].text = t.restore(first).0;
+                            t.pending[0].text = t.restore(first, true).0;
                         }
                         t.style.on_compacted();
                         t.direct_tools = 0;
@@ -2434,7 +2435,7 @@ impl Turns {
         let prepared_len = self.pending.len().saturating_sub(self.pending_raw_user.len());
         if prepared_len > 0 && !self.pending[0].text.starts_with("[seimei] After compaction:") {
             let first = std::mem::take(&mut self.pending[0].text);
-            self.pending[0].text = self.restore(first).0;
+            self.pending[0].text = self.restore(first, true).0;
         }
         self.style.on_compacted();
         self.direct_tools = 0;
@@ -2941,6 +2942,7 @@ impl Turns {
                         if all_routine
                             && self.coalesce_window > Duration::ZERO
                             && self.peeked_cmds.is_empty()
+                            && self.scope_has_active_work()
                         {
                             self.coalesce_events.extend(batch);
                             let now = Instant::now();
@@ -2951,7 +2953,18 @@ impl Turns {
                         }
                     }
                     Some(Cmd::Deliver { text, images, src }) if self.rollover.is_some() => {
+                        let cancel_idle = matches!(
+                            self.rollover.as_ref().map(|r| &r.reason),
+                            Some(RolloverReason::Idle(_))
+                        ) && src.as_ref().is_some_and(Source::is_user);
                         self.after_rollover.push(Deferred { text, images, src });
+                        if cancel_idle {
+                            if self.connected {
+                                let _ = h.interrupt().await;
+                            }
+                            self.finish_rollover(None);
+                            return "session rollover".into();
+                        }
                     }
                     Some(Cmd::Deliver { text, images, src }) if self.compacting => {
                         self.after_compact.push(Deferred { text, images, src });
@@ -3288,7 +3301,7 @@ impl Turns {
         if allow_drift && let Some(drift) = self.d.drift.get().and_then(|f| f()) {
             text = if text.is_empty() { drift } else { format!("{drift}\n\n{text}") };
         }
-        let (text_restored, restored) = self.restore(text);
+        let (text_restored, restored) = self.restore(text, false);
         text = text_restored;
         // Append topic cues strictly to the end of the incoming user turn so prefix KV caches stay warm.
         if let Some(raw) = raw_user_text
@@ -3343,7 +3356,7 @@ impl Turns {
 
     /// The first message after a compaction or rollover puts back notes, board state, optional recap, and recent chat messages.
     /// A new session in place of one that could not be resumed gets what the last one handed off first.
-    fn restore(&mut self, mut text: String) -> (String, bool) {
+    fn restore(&mut self, mut text: String, rollover: bool) -> (String, bool) {
         let mut restored = false;
         let compacted = self.d.state.join("compacted");
         let recap_path = self.d.state.join("recap.md");
@@ -3358,13 +3371,14 @@ impl Turns {
             let _ = std::fs::remove_file(&recap_path);
             let state = self.d.recall.get().and_then(|f| f()).unwrap_or_default();
             let agy_hint = self.d.harness_key() == crate::agy::KIND;
-            let back = crate::recall::block_with_rules_for(
+            let back = crate::recall::block_with_rules_opts(
                 &self.d.global_state,
                 &self.d.notes_path(),
                 &self.events.before(None, 3000),
                 &state,
                 recap.as_deref(),
-                agy_hint,
+                chrono::Local::now().date_naive(),
+                crate::recall::BlockOpts { agy_hint, is_rollover: rollover, include_rules: !self.d.is_thread() },
             );
             text = if text.is_empty() { back } else { format!("{back}\n\n{text}") };
             restored = true;
@@ -3402,6 +3416,16 @@ impl Turns {
             && self.queued.is_empty()
             && self.queued_events.is_empty()
             && self.coalesce_events.is_empty()
+    }
+
+    /// Whether this dispatcher's scope still has another running worker or active swarm member.
+    fn scope_has_active_work(&self) -> bool {
+        let pool = &self.d.tools.pool;
+        let owner = self.d.thread_id();
+        if pool.active_in_scope(owner) > 0 {
+            return true;
+        }
+        pool.swarms.get().is_some_and(|s| s.active_members_for(owner, pool))
     }
 
     /// Whether the system prompt changed since this session started.
@@ -4869,7 +4893,7 @@ mod tests {
     #[tokio::test]
     async fn idle_rollover_respects_threshold_and_prompt_change() {
         assert_eq!(super::IDLE_ROLLOVER, std::time::Duration::from_secs(45 * 60));
-        assert_eq!(super::IDLE_ROLLOVER_MIN, 40_000);
+        assert_eq!(super::IDLE_ROLLOVER_MIN, 110_000);
 
         let (dir_low, _events, mut t_low) = test_turns("compact_window = 30000");
         t_low.set(Some(true), Some(false));
@@ -4882,12 +4906,12 @@ mod tests {
         assert_eq!(t_low.idle_rollover(&mut h).await, super::RolloverStep::Flushing);
         let _ = std::fs::remove_dir_all(&dir_low);
 
-        // Default threshold is 40_000 tokens; prompt_changed rolls over while idle but never while busy.
+        // Default threshold is 110_000 tokens; prompt_changed rolls over while idle but never while busy.
         let (dir_def, _events, mut t_def) = test_turns("");
         t_def.set(Some(true), Some(false));
         t_def.session_turns = 1;
-        assert_eq!(t_def.idle_rollover_min(), 40_000);
-        let ctx_def = std::sync::Arc::new(std::sync::Mutex::new(Some(39_999)));
+        assert_eq!(t_def.idle_rollover_min(), 110_000);
+        let ctx_def = std::sync::Arc::new(std::sync::Mutex::new(Some(109_999)));
         let (mut h_def, _ev_tx) = MockHarness::new(ctx_def.clone(), None, false);
         assert_eq!(t_def.idle_rollover(&mut h_def).await, super::RolloverStep::None);
         t_def.prompt_changed = true;
@@ -4897,7 +4921,7 @@ mod tests {
         assert_eq!(t_def.idle_rollover(&mut h_def).await, super::RolloverStep::Flushing);
         let _ = std::fs::remove_dir_all(&dir_def);
 
-        // compact_window = 0 disables post-turn window rollover, keeps idle threshold at 40_000.
+        // compact_window = 0 disables post-turn window rollover, keeps the idle threshold.
         let (dir_zero, _events, mut t_zero) = test_turns("compact_window = 0");
         t_zero.set(Some(true), Some(false));
         assert_eq!(t_zero.idle_rollover_min(), super::IDLE_ROLLOVER_MIN);
@@ -4910,6 +4934,37 @@ mod tests {
         let (mut h_none, _ev_tx) = MockHarness::new(std::sync::Arc::new(std::sync::Mutex::new(None)), None, false);
         assert_eq!(t_none.window_rollover(&mut h_none), super::RolloverStep::None);
         let _ = std::fs::remove_dir_all(&dir_none);
+    }
+
+    #[tokio::test]
+    async fn user_delivery_cancels_idle_rollover_flush_immediately() {
+        let (dir, events, mut t) = test_turns("");
+        std::fs::write(dir.join("notes.md"), "Durable note.").unwrap();
+        t.set(Some(true), Some(false));
+        t.session_turns = 2;
+        t.idle_due = Some(tokio::time::Instant::now());
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(Some(120_000)));
+        let (mut h, _ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = tokio::spawn(async move {
+            let why = t.session(&mut h, &mut cmd_rx).await;
+            (why, t, h.sent, h.interrupted)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let uid = events.add(json!({"type": "user", "text": "hi now", "lane": "c"})).unwrap()["id"].as_i64().unwrap();
+        cmd_tx
+            .send(super::Cmd::Deliver { text: "hi now".into(), images: vec![], src: Some(super::Source::User(uid)) })
+            .unwrap();
+        let (why, t, sent, interrupted) = tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("idle rollover flush cancelled promptly")
+            .unwrap();
+        assert_eq!(why, "session rollover");
+        assert!(t.rolling_over);
+        assert_eq!(interrupted, 1, "flush turn interrupted");
+        assert!(sent.iter().any(|s| s.contains("Session rollover")), "{sent:?}");
+        assert_eq!(t.after_rollover.len(), 1, "user message kept for the fresh session");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -6466,6 +6521,15 @@ mod tests {
         let (dir, events, mut t) = test_turns("");
         t.coalesce_window = std::time::Duration::from_millis(25);
         t.coalesce_max = std::time::Duration::from_millis(75);
+        t.d.tools.pool.add_record_for_test(crate::workers::Record {
+            id: "keepalive".into(),
+            name: "keepalive".into(),
+            state: "running".into(),
+            owner_thread: None,
+            created: crate::util::now(),
+            updated: crate::util::now(),
+            ..crate::workers::Record::default()
+        });
         let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
         let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6549,6 +6613,41 @@ mod tests {
         assert!(h.sent[2].contains("Since your last turn:"), "{}", h.sent[2]);
         assert!(h.sent[2].contains("shikigami w4 (dd44) finished: ok 4"), "{}", h.sent[2]);
         assert!(h.sent[2].contains("ping"), "{}", h.sent[2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn solo_routine_arrival_skips_the_coalesce_window() {
+        let (dir, _events, mut t) = test_turns("");
+        t.coalesce_window = std::time::Duration::from_secs(5);
+        let ctx = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (mut h, ev_tx) = MockHarness::new(ctx, None, false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.set(Some(true), Some(false));
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(async move {
+            let line = "shikigami w1 (aa11) finished: solo done";
+            cmd_tx
+                .send(super::Cmd::Deliver {
+                    text: format!("[seimei] {line}"),
+                    images: vec![],
+                    src: Some(super::Source::Event(super::why(line), super::class(line), None)),
+                })
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            ev_tx.send(super::Ev::Step).unwrap();
+            ev_tx.send(super::Ev::Reply("Handled.".into())).unwrap();
+            ev_tx.send(super::Ev::End(crate::harness::TurnEnd::default())).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = cmd_tx.send(super::Cmd::Close(close_tx));
+        });
+        let started = tokio::time::Instant::now();
+        let _ = t.session(&mut h, &mut cmd_rx).await;
+        driver.await.unwrap();
+        drop(close_rx);
+        assert_eq!(h.sent.len(), 1, "{:?}", h.sent);
+        assert!(h.sent[0].contains("solo done"), "{}", h.sent[0]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "waited {:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

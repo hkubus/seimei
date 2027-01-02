@@ -897,12 +897,12 @@ impl Tools {
                     }
                 }
                 let w_stats = w.clone();
-                let (ctx_used, compactions) =
-                    tokio::task::spawn_blocking(move || w_stats.freshness_stats()).await.unwrap_or((0, 0));
+                let stats = tokio::task::spawn_blocking(move || w_stats.freshness_stats());
                 let asked = w.state() == "asking";
                 let owner_thread = w.rec().owner_thread;
                 match w.send(&msg_text, None, vec![]).await {
                     Ok(()) => {
+                        let (ctx_used, compactions) = stats.await.unwrap_or((0, 0));
                         // A message to a shikigami that asks answers it: its open card settles in its owning thread.
                         if asked {
                             let _ = self.pool.events_for(owner_thread.as_deref()).add(json!({
@@ -920,7 +920,10 @@ impl Tools {
                         }
                         text(&said, false)
                     }
-                    Err(e) => text(&e, true),
+                    Err(e) => {
+                        let _ = stats.await;
+                        text(&e, true)
+                    }
                 }
             }
             "stop" => {
@@ -967,16 +970,45 @@ impl Tools {
                     return text(&format!("Not archived: {} has not ended ({state}); stop it first.", w.name()), true);
                 }
                 let mut said = format!("Archived {}.", w.name());
+                let mut background = false;
                 if flag(&a["remove_worktree"]) {
-                    match self.pool.remove_worktree(&w, flag(&a["force"])).await {
-                        Ok(done) => said += &format!(" {}.", upper_first(&done)),
-                        Err(e) => return text(&format!("Not archived: {e}"), true),
+                    let force = flag(&a["force"]);
+                    match tokio::time::timeout(std::time::Duration::from_secs(3), self.pool.remove_worktree(&w, force))
+                        .await
+                    {
+                        Ok(Ok(done)) => said += &format!(" {}.", upper_first(&done)),
+                        Ok(Err(e)) => return text(&format!("Not archived: {e}"), true),
+                        Err(_) => {
+                            background = true;
+                            let pool = self.pool.clone();
+                            let w2 = w.clone();
+                            tokio::spawn(async move {
+                                match pool.remove_worktree(&w2, force).await {
+                                    Ok(done) => {
+                                        let _ = pool
+                                            .events_for(w2.rec().owner_thread.as_deref())
+                                            .add(json!({"type": "system", "text": format!("Archived {}: {done}.", w2.name())}));
+                                    }
+                                    Err(e) => pool.tell(
+                                        &w2.id,
+                                        &format!("worktree removal failed: {e}"),
+                                        false,
+                                        Some(&format!("worktree:{}", w2.id)),
+                                    ),
+                                }
+                            });
+                        }
                     }
                 } else if let Some(t) = w.rec().worktree.filter(|t| !t.removed) {
                     said += &format!(" Its worktree {} stays; remove_worktree removes it.", t.path);
                 }
                 match self.pool.set_archived(&w, true) {
-                    Ok(()) => text(&said, false),
+                    Ok(()) => {
+                        if background {
+                            said += " Worktree removal runs in the background.";
+                        }
+                        text(&said, false)
+                    }
                     Err(e) => text(&format!("Not archived: {e}"), true),
                 }
             }
@@ -1023,7 +1055,10 @@ impl Tools {
             }
             "recall" => self.recall(a).await,
             "usage" => {
-                let _ = self.usage.refresh_agy(60.0).await;
+                let usage = self.usage.clone();
+                tokio::spawn(async move {
+                    let _ = usage.refresh_agy(60.0).await;
+                });
                 let me = self.clone();
                 tokio::task::spawn_blocking(move || {
                     text(&me.usage.report(Some(&me.cost), &me.pool.own_sessions()), false)
@@ -1095,11 +1130,13 @@ impl Tools {
                     .as_deref()
                     .and_then(|tid| self.pool.threads.get().and_then(|tm| tm.get(tid)))
                     .map(|t| t.project());
-                let mut added: Vec<String> = vec![];
+                let mut summons: Vec<Summon> = vec![];
+                let mut names: Vec<String> = vec![];
                 for (i, task) in tasks.iter().enumerate() {
                     let name = if tasks.len() > 1 { format!("{base}-{}", i + 1) } else { base.clone() };
                     let branch = format!("swarm-{}-{}", &s.id[..s.id.len().min(8)], name);
-                    let summons = Summon {
+                    names.push(name.clone());
+                    summons.push(Summon {
                         name: name.clone(),
                         task: task.clone(),
                         cwd: if arg(a, "cwd").is_empty() { s.cwd.clone() } else { arg(a, "cwd") },
@@ -1133,13 +1170,13 @@ impl Tools {
                             workspace: workspace.clone(),
                             branch: if workspace == "worktree" { branch.clone() } else { String::new() },
                         }),
-                    };
-                    match self.pool.summon(summons).await {
-                        Ok(w) => {
-                            // The board item the summon filed carries the swarm too.
-                            self.board.lock().unwrap().tag_current(&w.id, &s.id, &s.title);
-                            added.push(format!("{} ({})", w.name(), w.id));
-                        }
+                    });
+                }
+                let mut added: Vec<String> = vec![];
+                let results = self.pool.summon_swarm_batch(summons).await;
+                for (name, res) in names.into_iter().zip(results) {
+                    match res {
+                        Ok(w) => added.push(format!("{} ({})", w.name(), w.id)),
                         Err(e) => {
                             return text(
                                 &format!("Could not summon {name}: {e}. Added so far: {}.", added.join(", ")),
@@ -1152,12 +1189,42 @@ impl Tools {
             }
             "status" => {
                 let key = arg(a, "swarm_id");
+                let since = a["since_id"].as_u64().unwrap_or(0);
+                let include_board = flag(&a["include_board"]) || flag(&a["board"]) || since > 0;
+                let limit = a["limit"].as_u64().map_or(50usize, |n| n as usize);
+                let max_chars = a["max_chars"].as_u64().map_or(24_000usize, |n| n as usize);
                 if key.is_empty() {
-                    let rows: Vec<Value> = swarms.all().iter().map(|s| crate::swarm::row(s, &self.pool)).collect();
+                    let rows: Vec<Value> = swarms
+                        .all()
+                        .iter()
+                        .map(|s| {
+                            let mut row = if include_board {
+                                crate::swarm::row(s, &self.pool)
+                            } else {
+                                crate::swarm::row_summary(s, &self.pool)
+                            };
+                            if include_board {
+                                let (posts, truncated) = crate::swarm::board_page(s, since, limit, max_chars);
+                                row["board"] = json!(posts);
+                                row["board_truncated"] = json!(truncated);
+                            }
+                            row
+                        })
+                        .collect();
                     return text(&json!({"swarms": rows}).to_string(), false);
                 }
                 let Some(s) = swarms.find(&key) else { return text(&format!("No swarm \"{key}\"."), true) };
-                text(&crate::swarm::row(&s, &self.pool).to_string(), false)
+                let mut row = if include_board {
+                    crate::swarm::row(&s, &self.pool)
+                } else {
+                    crate::swarm::row_summary(&s, &self.pool)
+                };
+                if include_board {
+                    let (posts, truncated) = crate::swarm::board_page(&s, since, limit, max_chars);
+                    row["board"] = json!(posts);
+                    row["board_truncated"] = json!(truncated);
+                }
+                text(&row.to_string(), false)
             }
             "post" => {
                 let Some(s) = swarms.find(&arg(a, "swarm_id")) else {
@@ -1174,9 +1241,13 @@ impl Tools {
                 };
                 // The coordinator's post wakes the mentioned idle members, or all of them on @all.
                 let names = crate::swarm::wake_targets(&swarm, &mentions, None);
+                let post_id = swarm.board.last().map(|p| p.id).unwrap_or(0);
                 let note = format!(
-                    "[swarm \"{}\"] the coordinator posted: {}\nRead the board with swarm_read and answer if it is for you.",
-                    swarm.title, body
+                    "[swarm \"{}\"] the coordinator posted (#{}): {}\nRead the board with swarm_read (since_id={}) and answer if it is for you.",
+                    swarm.title,
+                    post_id,
+                    body,
+                    post_id.saturating_sub(1)
                 );
                 let woken = crate::swarm::wake_idle(&swarm, &self.pool, &names, &note).await;
                 let mut said = format!("Posted to swarm \"{}\".", swarm.title);
@@ -1190,13 +1261,18 @@ impl Tools {
                     return text(&format!("No swarm \"{}\".", arg(a, "swarm_id")), true);
                 };
                 if action == "stop" {
-                    for m in &s.members {
-                        if let Some(w) = self.pool.get(&m.worker_id)
-                            && crate::workers::stoppable(&w.state())
-                        {
+                    use futures_util::stream::{self, StreamExt};
+                    let workers: Vec<Arc<crate::workers::Worker>> = s
+                        .members
+                        .iter()
+                        .filter_map(|m| self.pool.get(&m.worker_id))
+                        .filter(|w| crate::workers::stoppable(&w.state()))
+                        .collect();
+                    stream::iter(workers)
+                        .for_each_concurrent(6, |w| async move {
                             w.stop().await;
-                        }
-                    }
+                        })
+                        .await;
                 }
                 match swarms.set_status(&s.id, if action == "pause" { "paused" } else { "stopped" }) {
                     Ok(s) => text(&format!("Swarm \"{}\" is {}.", s.title, s.status), false),
@@ -1217,11 +1293,14 @@ impl Tools {
                     return text(&format!("No swarm \"{}\".", arg(a, "swarm_id")), true);
                 };
                 if flag(&a["remove_worktrees"]) {
-                    for m in &s.members {
-                        if let Some(w) = self.pool.get(&m.worker_id) {
+                    use futures_util::stream::{self, StreamExt};
+                    let workers: Vec<Arc<crate::workers::Worker>> =
+                        s.members.iter().filter_map(|m| self.pool.get(&m.worker_id)).collect();
+                    stream::iter(workers)
+                        .for_each_concurrent(6, |w| async move {
                             let _ = self.pool.remove_worktree(&w, false).await;
-                        }
-                    }
+                        })
+                        .await;
                 }
                 match swarms.remove(&s.id) {
                     Ok(s) => {

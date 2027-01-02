@@ -364,7 +364,13 @@ async fn read(
                                 *turn.state.lock().unwrap() = TurnState::default();
                                 let _ = events.send(Event::TurnEnd(Err(e)));
                             }
-                            (Waiter::NewSession { .. } | Waiter::OrphanSession | Waiter::Prompt(_), _) => {}
+                            (
+                                Waiter::NewSession { .. }
+                                | Waiter::OrphanSession
+                                | Waiter::Load { .. }
+                                | Waiter::Prompt(_),
+                                _,
+                            ) => {}
                         }
                     }
                     (None, None) => {
@@ -542,6 +548,7 @@ mod tests {
             model: None,
             effort: None,
             instructions: None,
+            idle: None,
         };
         let cfg = mcp_config(&opts);
         assert_eq!(cfg["mcp_servers.seimei"]["url"], json!("http://127.0.0.1:8417/_mcp/seimei"));

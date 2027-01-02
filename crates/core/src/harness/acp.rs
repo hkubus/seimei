@@ -13,6 +13,31 @@ use super::{Callbacks, Ev, Fut, Harness, Role, Spec, TurnEnd};
 use crate::util::sh_quote;
 use crate::workers::first_line;
 
+/// Whether the agent command runs on Node (so its compile cache can be shared across cold starts).
+fn is_node_agent(command: &str) -> bool {
+    let path = Path::new(command);
+    if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n, "node" | "nodejs" | "dsh")) {
+        return true;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    use std::io::Read;
+    let mut head = [0u8; 128];
+    let n = std::io::Read::take(file, 128).read(&mut head).unwrap_or(0);
+    let text = String::from_utf8_lossy(&head[..n]);
+    text.starts_with("#!") && text.lines().next().is_some_and(|l| l.contains("node"))
+}
+
+/// Shared Node compile cache folder, created on demand.
+fn node_compile_cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    let dir = base.join("seimei/node-compile-cache");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
 /// Idle pause after the last text chunk before checking whether an Antigravity turn has settled while a background task holds `session/prompt` open.
 const AGY_TEXT_IDLE: Duration = Duration::from_millis(1500);
 /// Grace window after a text chunk during which `Superseded` defers flushing until a non-text boundary or idle pause.
@@ -124,6 +149,12 @@ impl Session {
         stdio.extend(spec.mcp_stdio_servers.clone());
         let mut env = spec.env.clone();
         env.extend(a.env);
+        if !env.iter().any(|(k, _)| k == "NODE_COMPILE_CACHE")
+            && is_node_agent(&a.command)
+            && let Some(cache) = node_compile_cache_dir()
+        {
+            env.push(("NODE_COMPILE_CACHE".into(), cache.display().to_string()));
+        }
         // An agent with account_command runs each process under the login a pool helper picks; a helper that fails fails the connect, so a session never silently lands on the default login.
         let mut env_remove: Vec<String> = vec![];
         let mut account: Option<String> = None;
@@ -162,6 +193,7 @@ impl Session {
             effort: spec.effort.clone(),
             // Codex takes the system prompt as developer instructions, on resumed threads too.
             instructions: (a.protocol == "codex" && is_dispatcher).then(|| spec.prompt.clone()),
+            idle: spec.acp_idle,
         };
         let mut own = spec.allowed_tools.clone();
         if let Some(name) = own_name {

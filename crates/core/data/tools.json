@@ -17,7 +17,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Start a shikigami: a worker agent session that works on a task on its own and reports back. Every call picks name, task, cwd, model, effort and context for this task: there are no defaults. Returns at once; the report arrives later. It goes on the task board as a new task (or as the task_id you name), whose state then follows it.",
+   "description": "Start a shikigami: a worker agent session that works on a task on its own and reports back. Returns at once; the report arrives later. Picks name, task, cwd, model, effort and context per task (no defaults); optional fields are documented below. It goes on the task board as a new task (or task_id), whose state then follows it.",
    "inputSchema": {
     "properties": {
      "name": {
@@ -79,7 +79,7 @@
      },
      "task_id": {
       "type": "string",
-      "description": "a board item this works on (#58 or t3); without it the board gets a new task (with the task's #NN when it starts with one)"
+      "description": "board item to work on (#58 or t3); otherwise a new task (task starting with #NN takes it)"
      },
      "project": {
       "type": "string",
@@ -95,23 +95,23 @@
        "dontAsk",
        "bypassPermissions"
       ],
-      "description": "its permission mode; default: the one set in config. Only the same or stricter (plan first, or only what's allowed)."
+      "description": "permission mode; default from config, only same or stricter"
      },
      "worktree": {
       "type": "string",
-      "description": "a branch name, like feat/foo: it works in a git worktree of its own on that branch (made from the HEAD of cwd's checkout when new), so it never shares a checkout. For code changes while another writer works in the same repo."
+      "description": "branch name like feat/foo: work in its own git worktree on that branch (from cwd checkout HEAD if new), for concurrent edits"
      },
      "quiet": {
       "type": "boolean",
-      "description": "when true, its reports and questions do not wake you (its cards and board state still update)"
+      "description": "when true, its reports/questions do not wake you (cards and board state still update)"
      },
      "ephemeral": {
       "type": "boolean",
-      "description": "when true, no board item is filed for this shikigami and it never triggers board drift (for one-shot lookups or scouting); its log, peek and watch work as usual"
+      "description": "when true, no board item is filed and it never triggers board drift (one-shot lookups); log, peek and watch work as usual"
      },
      "handoff_from": {
       "type": "string",
-      "description": "optional prior shikigami id or name; prepends its concise final summary and deduplicated list of edited/written files to the new task"
+      "description": "prior shikigami id/name; prepends its final summary and edited/written file list to the task"
      },
      "role": {
       "type": "string",
@@ -119,37 +119,37 @@
        "build",
        "gate"
       ],
-      "description": "optional worker role: build (default) for implementation or investigation, or gate for a fresh read-only adversarial verification pass"
+      "description": "build (default) for implementation/investigation, or gate for a fresh read-only adversarial verification pass"
      },
      "can_message": {
       "type": "array",
       "items": {
        "type": "string"
       },
-      "description": "optional list of existing shikigami names or ids this worker may message directly (bidirectional link; exposes mcp__shikigami__message_peer only when non-empty)"
+      "description": "existing shikigami names/ids this worker may message directly (bidirectional; adds mcp__shikigami__message_peer)"
      },
      "max_peer_turns": {
       "type": "integer",
       "minimum": 1,
       "maximum": 20,
-      "description": "optional cap on total peer-to-peer hops per linked pair before rejecting and escalating to you (default 6, hard cap 20)"
+      "description": "cap on total peer hops per linked pair before escalating (default 6, cap 20)"
      },
      "channel": {
       "type": "string",
-      "description": "optional shared channel name (shorthand for channels: [name]); members can message each other directly or broadcast to the channel"
+      "description": "shared channel name (shorthand for channels: [name]) for direct messages and broadcasts"
      },
      "channels": {
       "type": "array",
       "items": {
        "type": "string"
       },
-      "description": "optional list of shared channel names this worker joins (e.g. swarm-a); members can message each other directly or broadcast without listing pairwise can_message links"
+      "description": "shared channel names to join (e.g. swarm-a) for direct peer messages and broadcasts without pairwise links"
      },
      "max_channel_messages": {
       "type": "integer",
       "minimum": 1,
       "maximum": 50,
-      "description": "optional shared message cap per channel before rejecting and escalating to you (default 20, hard cap 50)"
+      "description": "shared message cap per channel before escalating (default 20, hard cap 50)"
      }
     },
     "required": [
@@ -787,7 +787,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "Watch rules: ping the user when something happens, or wake yourself later, without waiting for it. action add (trigger, target, title, body, level, key, reply, hours, repeat, note, every, check, timeout, session, message), list, or remove (id). Triggers: shikigami_done: a shikigami (target: its name, or * for any) finishes its task; shikigami_failed: a shikigami fails; shikigami_asks: a shikigami asks a question; shikigami_ends: a shikigami ends in any way: done, failed, stopped, interrupted; shikigami_all_done: every shikigami in target (names or ids, comma-separated) has ended in any way, counting those that ended before the rule, and it fires once; session_asks: one of the user's sessions (target: its name, or *) asks a question or waits on a prompt; session_idle: a session finishes its turn (busy -> idle or failed); session_all_idle: every session in target (names, ids, or aliases, comma-separated) is no longer busy (idle, failed, or ended), counting those already idle before the rule, and it fires once; command_exits: seimei runs target as a shell command once the user approves it on a card, niced and apart from every session, and wakes you with its exit code and last lines when it ends (remove stops it); time: wakes you at target (HH:MM, YYYY-MM-DD HH:MM, or a delay like 30m or 2h), and again each every when given; with check (a shell command, approved on a card first), seimei runs it niced on each tick, records the first exit-0 stdout silently as baseline, and wakes you only when it exits non-zero or its stdout changes; after_reboot: wakes you after the machine reboots, with what ran before (session and message: resume a session of the user's they approved the reboot for); after_restart: wakes you after seimei restarts (including after a deploy, once deploy.sh finishes verifying), with your note. {name} and {detail} in title/body are filled in. A ping rule fires once unless repeat, expires after hours (default 24, max 168), and you hear when it fires or expires. shikigami_* and session_* rules also take a note to wake you with a turn (and ping only when given a title). command_exits, time, after_reboot, after_restart, shikigami_all_done and session_all_idle start a turn of yours with note instead, and ping the user only when given a title; of those only after_reboot, after_restart, shikigami_all_done and session_all_idle expire. A command_exits command and a time rule with check wait for the user's card first.",
+   "description": "Watch rules: ping the user when something happens, or wake yourself later, without waiting for it. action add (trigger, target, title, body, level, key, reply, hours, repeat, note, every, check, timeout, session, message), list, or remove (id). Triggers: shikigami_done: a shikigami (target: its name, or * for any) finishes its task; shikigami_failed: a shikigami fails; shikigami_asks: a shikigami asks a question; shikigami_ends: a shikigami ends in any way: done, failed, stopped, interrupted; shikigami_all_done: every shikigami in target (names or ids, comma-separated) has ended in any way, counting those that ended before the rule, and it fires once; session_asks: one of the user's sessions (target: its name, or *) asks a question or waits on a prompt; session_idle: a session finishes its turn (busy -> idle or failed); session_all_idle: every session in target (names, ids, or aliases, comma-separated) is no longer busy (idle, failed, or ended), counting those already idle before the rule, and it fires once; command_exits: seimei runs target as a shell command once the user approves it on a card, niced and apart from every session, and wakes you with its exit code and last lines when it ends (remove stops it); time: wakes you at target (HH:MM, YYYY-MM-DD HH:MM, or a delay like 30m or 2h), and again each every when given; with check (a shell command, approved on a card first), seimei runs it niced on each tick, records the first exit-0 stdout silently as baseline, and wakes you only when it exits non-zero or its stdout changes; after_reboot: wakes you after the machine reboots, with what ran before (session and message: resume a session of the user's they approved the reboot for); after_restart: wakes you after seimei restarts (including after a deploy, once deploy.sh finishes verifying), with your note. {name} and {detail} in title/body are filled in. Ping rules fire once unless repeat and expire after hours (default 24, max 168); shikigami_* and session_* take a note to wake you with a turn and ping only with a title. command_exits, time, after_reboot, after_restart, shikigami_all_done and session_all_idle start a turn with note instead; only after_reboot, after_restart, shikigami_all_done and session_all_idle expire. command_exits and time with check wait for the user's card first.",
    "inputSchema": {
     "properties": {
      "action": {
@@ -900,7 +900,7 @@
    "_meta": {
     "anthropic/alwaysLoad": true
    },
-   "description": "The user's task board (the Tasks tab next to Chat | Trajectory), yours to keep current. summon and adopt file a task for each new shikigami by themselves (or link the one you name), and a linked task follows its shikigami: running while it works, asks while it waits on a question, review once it reports (finished or failed), paused when stopped or interrupted. A shikigami moves along its own queue itself: it starts an item (running; its previous one goes back to open unless shipped) and ships it (review, and it stays there). You mark it done after checking the report; the shikigami's own todo list shows live as the task's steps. The user's own to-dos are owner 'you' (they tick those off themselves). Each owner's items form a queue: the first open one shows as next. action: list | add | update | done | remove | order | project | archive. list: live work per project, what was done today, and a count of the archive (done items leave the board a day after they are done). add: title, project, owner (a shikigami's name, 'seimei' or 'you'), optional state (open, running, asks, review, paused, done; default open), worker (a shikigami id: tapping the task opens its page; its state then follows it), numbered (default true: the next #NN; false for the user's to-dos and small items) and note (a crisp 1-line resume state or parked reason); it goes to the end of its owner's queue. update: id plus any of title, project, owner, state, worker, note (empty string clears note). done: id or ids. remove: id or ids (drops items that will not be done; empty projects go too). order: ids, put first in their owners' queues in that order. project: name plus paused (true shuts it on the board) and/or color (#rrggbb, empty for the default tint). archive: optional q, searches the archived items (id, title, project, owner, note), newest first; an update on an archived id brings it back to the board (an update with just the id also marks a paused item as still wanted).",
+   "description": "The user's task board (Tasks tab), yours to keep current. summon and adopt file a task per shikigami (or link task_id); a linked task follows its state: running, asks, review (finished or failed), paused (stopped or interrupted). A shikigami starts and ships its own queue items (its previous item returns to open unless shipped) and its todo list shows live as the task's steps. User tasks have owner 'you' and tick themselves. Each owner's items form a queue; the first open one is next. action: list | add | update | done | remove | order | project | archive. list: live work per project, done today, archive count (done items leave the board after a day). add: title, project, owner (shikigami name, 'seimei' or 'you'), state (open default, running, asks, review, paused, done), worker (shikigami id: opens its page; state follows it), numbered (default true: next #NN; false for user to-dos and small items), note (1-line resume state or parked reason); appends to the owner's queue. update: id plus any of title, project, owner, state, worker, note (empty clears). done: id or ids. remove: id or ids (drops items; empty projects go too). order: ids put first in owners' queues. project: name plus paused (true shuts it on the board) and/or color (#rrggbb, empty for default tint). archive: q searches archived items (id, title, project, owner, note), newest first; update on an archived id brings it back (id alone still marks a paused item wanted).",
    "inputSchema": {
     "properties": {
      "action": {
@@ -1008,7 +1008,7 @@
    "name": "secret"
   },
   {
-   "description": "Project threads: persistent, per-project chats backed by their own dispatcher, notes and worker ownership. Main (depth 0) can spawn optional project-lead threads (depth 1) with a goal and worker_budget and retains full root override across all threads and workers; project threads can summon shikigami and swarms (depth 2) and wake Main only on verified milestones or blockers via notify_main. action: list | read | send | create | stop | notify_main. list: open and archived threads with project, harness, model, state, unread count, pending cards, budget and goal. read: thread, its recent chat transcript. send: thread and text, sent as from you; its reply comes back to you as a [seimei] line. create (Main only): name, optional project, cwd, harness, model, effort, mode, instructions, goal, worker_budget (1-12), pinned, and optional opening text. stop (Main or self): interrupt a running thread turn. notify_main (project threads only): text and optional kind ('milestone' or 'blocker') to wake Main.",
+   "description": "Project threads: persistent per-project chats with their own dispatcher, notes and worker ownership. Main (depth 0) can spawn project-lead threads (depth 1) with goal and worker_budget and keeps full root override; project threads can summon shikigami and swarms (depth 2) and wake Main only on verified milestones or blockers via notify_main. action: list | read | send | create | stop | notify_main. Fields are documented below.",
    "inputSchema": {
     "properties": {
      "action": {
@@ -1176,7 +1176,7 @@
    "name": "ask"
   },
   {
-   "description": "A swarm: a named group of shikigami that share one goal and one message board, with you as coordinator. create starts it; add summons its members (each a normal shikigami that also gets mcp__shikigami__swarm_post and swarm_read); the members post findings and @mention each other on the board, and you get woken when someone posts @coordinator, when the hop budget runs out, or when every member has ended. action: create | add | status | post | pause | resume | stop | close. create: title, goal, cwd, optional max_hops (default 24, cap 100). add: swarm_id, name, task or tasks (a list shards the work: <name>-1..N, one member per task), model, effort, context, optional harness, role, workspace (inherit: the swarm's cwd; worktree: each member gets its own branch and worktree), tools (plugin groups), quiet (default true: member wakeups stay notes). status: swarm_id optional; without it, every swarm with its members' live states, cost and tokens. post: swarm_id, text, optional mentions: posts as coordinator and wakes the @mentioned (or @all) idle members. pause: no new posts, members keep running. resume: a paused swarm runs again and takes posts. stop: stops every running member. close: swarm_id, optional remove_worktrees; removes the swarm, its shikigami keep running outside it.",
+   "description": "A swarm: a named group of shikigami sharing one goal and message board, with you as coordinator. add summons its members (each a normal shikigami that also gets mcp__shikigami__swarm_post and swarm_read); members post findings and @mention each other, and you wake on @coordinator, when the hop budget is spent, or when every member has ended. action: create | add | status | post | pause | resume | stop | close. status: swarm_id optional; without it, every swarm with members' live states, cost and tokens; board omitted unless include_board or since_id, bounded by limit/max_chars. post wakes @mentioned or @all idle members; pause stops new posts; resume reopens; stop stops running members; close removes the swarm (its shikigami keep running). Other fields are documented below.",
    "inputSchema": {
     "properties": {
      "action": {
@@ -1284,6 +1284,23 @@
       "type": "boolean",
       "default": false,
       "description": "close: also remove the members' worktree folders (branches stay)"
+     },
+     "include_board": {
+      "type": "boolean",
+      "default": false,
+      "description": "status: include the board posts (omitted by default; also true when since_id is given)"
+     },
+     "since_id": {
+      "type": "integer",
+      "description": "status: only board posts with an id above this (implies include_board)"
+     },
+     "limit": {
+      "type": "integer",
+      "description": "status: newest board posts to include (default 50; 0 for all)"
+     },
+     "max_chars": {
+      "type": "integer",
+      "description": "status: maximum characters of board text to include (default 24000)"
      }
     },
     "required": [
@@ -1520,6 +1537,18 @@
       "since_id": {
        "type": "integer",
        "description": "only posts with an id above this; omit for all"
+      },
+      "include_meta": {
+       "type": "boolean",
+       "description": "include goal, roster and hop counts (default: true when since_id is omitted, else false)"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "newest posts to return (default 50; 0 for all)"
+      },
+      "max_chars": {
+       "type": "integer",
+       "description": "maximum characters of post text to return (default 24000)"
       }
      },
      "type": "object"

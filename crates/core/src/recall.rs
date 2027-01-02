@@ -207,6 +207,35 @@ fn bounded_section(path: &Path, text: &str, cap: usize) -> (String, Option<Strin
     (format!("## {}\n{shown}\n{warn}", path.display()), Some(warn))
 }
 
+/// Keeps the newest `cap` characters of a state file, preferring a markdown section boundary near the cut.
+fn tail_keep(text: &str, cap: usize) -> String {
+    let count = text.chars().count();
+    if count <= cap {
+        return text.to_string();
+    }
+    let cut = count - cap;
+    let byte = text.char_indices().nth(cut).map_or(text.len(), |(i, _)| i);
+    let slice = &text[byte..];
+    let start = slice.find("\n## ").map_or(byte, |i| byte + i + 1);
+    text[start..].trim_start().to_string()
+}
+
+fn bounded_state_section(path: &Path, text: &str, cap: usize) -> (String, Option<String>) {
+    let count = text.chars().count();
+    if count <= cap {
+        return (format!("## {}\n{text}", path.display()), None);
+    }
+    let kept = tail_keep(text, cap);
+    let kept_count = kept.chars().count();
+    let dropped = count.saturating_sub(kept_count);
+    let warn = format!(
+        "WARNING: {} overflow ({count} > {cap} chars, {dropped} older chars clipped) - trim or archive it.",
+        path.display()
+    );
+    let shown = format!("[newest {kept_count} chars kept; {dropped} older chars clipped]\n{kept}");
+    (format!("## {}\n{shown}\n{warn}", path.display()), Some(warn))
+}
+
 fn paused_items_from_disk(dir: &Path) -> Option<String> {
     let bytes = std::fs::read(dir.join("tasks.json")).ok()?;
     let val = serde_json::from_slice::<Value>(&bytes).ok()?;
@@ -259,6 +288,29 @@ pub fn block_with_rules_for(
     block_with_rules_at_for(rules_dir, notes, events, state, recap, Local::now().date_naive(), agy_hint)
 }
 
+/// How much of the dispatcher prompt the recall block should duplicate.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BlockOpts {
+    pub agy_hint: bool,
+    /// Fresh-rollover sessions already carry the full prompt, so CORE_RULES is omitted.
+    pub is_rollover: bool,
+    /// False when the prompt already embeds rules.md (project threads).
+    pub include_rules: bool,
+}
+
+/// Like `block_with_rules_for`, with explicit rollover and rules-dedup options.
+pub fn block_with_rules_opts(
+    rules_dir: &Path,
+    notes: &Path,
+    events: &[Event],
+    state: &str,
+    recap: Option<&str>,
+    today: NaiveDate,
+    opts: BlockOpts,
+) -> String {
+    block_with_rules_at_opts(rules_dir, notes, events, state, recap, today, opts)
+}
+
 /// Like `block`, with an explicit `today` date for deterministic stale-state detection.
 pub fn block_at(notes: &Path, events: &[Event], state: &str, recap: Option<&str>, today: NaiveDate) -> String {
     let dir = notes.parent().unwrap_or(Path::new("."));
@@ -281,7 +333,28 @@ pub fn block_with_rules_at_for(
     today: NaiveDate,
     agy_hint: bool,
 ) -> String {
+    block_with_rules_at_opts(
+        rules_dir,
+        notes,
+        events,
+        state,
+        recap,
+        today,
+        BlockOpts { agy_hint, is_rollover: false, include_rules: true },
+    )
+}
+
+fn block_with_rules_at_opts(
+    rules_dir: &Path,
+    notes: &Path,
+    events: &[Event],
+    state: &str,
+    recap: Option<&str>,
+    today: NaiveDate,
+    opts: BlockOpts,
+) -> String {
     let notes_dir = notes.parent().unwrap_or(Path::new("."));
+    let agy_hint = opts.agy_hint;
     let same_dir = notes_dir == rules_dir;
     let rules_path = rules_dir.join("rules.md");
     let state_path = notes_dir.join("state.md");
@@ -303,14 +376,14 @@ pub fn block_with_rules_at_for(
         let state_text = if same_dir && state_path.is_file() { read_trimmed(&state_path) } else { String::new() };
         let assets_text = if same_dir && assets_path.is_file() { read_trimmed(&assets_path) } else { String::new() };
         let mut added = false;
-        if !rules_text.is_empty() {
+        if opts.include_rules && !rules_text.is_empty() {
             let (sec, warn) = bounded_section(&rules_path, &rules_text, RULES_MAX);
             body_parts.push(sec);
             warnings.extend(warn);
             added = true;
         }
         if !state_text.is_empty() {
-            let (mut sec, warn) = bounded_section(&state_path, &state_text, STATE_MAX);
+            let (mut sec, warn) = bounded_state_section(&state_path, &state_text, STATE_MAX);
             if let Some(hint) = stale_state_hint(&state_text, today) {
                 sec.push_str(&format!("\n\n{hint}"));
             }
@@ -344,7 +417,9 @@ pub fn block_with_rules_at_for(
     if !warnings.is_empty() {
         parts.push(warnings.join("\n"));
     }
-    parts.push(CORE_RULES.to_string());
+    if !opts.is_rollover {
+        parts.push(CORE_RULES.to_string());
+    }
     if let Some(summary) = recap.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(format!("## Recap from previous session\n{summary}"));
     }
@@ -511,6 +586,36 @@ mod tests {
         assert!(out.contains(&format!("overflow ({} > {ASSETS_MAX} chars, 37 clipped)", ASSETS_MAX + 37)), "{out}");
         assert!(out.contains("## Paused board items\n#42 (demo), project:parked-proj"), "{out}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollover_omits_duplicate_rules_and_state_keeps_its_tail() {
+        let dir = std::env::temp_dir().join(format!("seimei-recall-rollover-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes.md");
+        std::fs::write(dir.join("rules.md"), "- Standing rule one.\n").unwrap();
+        let state = format!("{}\n## latest [2026-12-10]\nNEWEST-MARKER\n", "old state line\n".repeat(1200));
+        std::fs::write(dir.join("state.md"), state).unwrap();
+        let base = BlockOpts { agy_hint: false, is_rollover: false, include_rules: true };
+        let thread_rollover = block_with_rules_opts(
+            &dir,
+            &notes,
+            &[],
+            "",
+            None,
+            ymd(2026, 12, 10),
+            BlockOpts { is_rollover: true, include_rules: false, ..base },
+        );
+        assert!(!thread_rollover.contains("## Core dispatcher rules"), "{thread_rollover}");
+        assert!(!thread_rollover.contains("Standing rule one"), "{thread_rollover}");
+        assert!(thread_rollover.contains("NEWEST-MARKER"), "{thread_rollover}");
+        assert!(thread_rollover.contains("older chars clipped"), "{thread_rollover}");
+        assert!(thread_rollover.matches("old state line").count() < 700, "{thread_rollover}");
+        let compaction = block_with_rules_opts(&dir, &notes, &[], "", None, ymd(2026, 12, 10), base);
+        assert!(compaction.contains("## Core dispatcher rules"), "{compaction}");
+        assert!(compaction.contains("Standing rule one"), "{compaction}");
+        assert!(compaction.contains("NEWEST-MARKER"), "{compaction}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

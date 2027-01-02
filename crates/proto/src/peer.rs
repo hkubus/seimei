@@ -14,7 +14,7 @@ pub const PROTOCOL: i64 = 1;
 /// The tag Claude Code wraps a peer's message in. Its attributes carry the sender's name and permission-mode class.
 const TAG: &str = "cross-session-message";
 /// A held or refused message is answered within milliseconds; silence after this long means it is in the inbox.
-const ANSWER: Duration = Duration::from_secs(1);
+const ANSWER: Duration = Duration::from_millis(200);
 const SEND: Duration = Duration::from_secs(5);
 
 /// What became of a message.
@@ -118,5 +118,27 @@ mod tests {
         let line = frame("ops", "default", "m1", &text, "uds:/r.sock").to_string();
         assert_eq!(received(&line), Some(("ops".into(), text)));
         assert_eq!(received("{\"message\": {\"content\": \"plain\"}}"), None);
+    }
+
+    #[tokio::test]
+    async fn a_silent_inbox_answers_in_under_a_second() {
+        use tokio::io::AsyncReadExt;
+        let dir = std::env::temp_dir().join(format!("seimei-peer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inbox = dir.join("inbox.sock");
+        let listener = UnixListener::bind(&inbox).unwrap();
+        let accepted = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let start = std::time::Instant::now();
+        let got = send(&inbox, "ops", "default", "abcdef0123456789", "hi").await.unwrap();
+        assert_eq!(got, Delivery::Inbox);
+        assert!(start.elapsed() < Duration::from_secs(1), "took {:?}", start.elapsed());
+        accepted.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

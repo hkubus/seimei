@@ -2,7 +2,7 @@
 //! A session opens with `session/new`, `session/load`, or `session/resume` when the agent can only resume (that one replays nothing).
 //! The agent's permission requests go to a [`Handler`]; seimei advertises no file system or terminal, so any other request is refused.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -109,6 +109,8 @@ pub struct Options {
     pub effort: Option<String>,
     /// Codex's developer instructions for the thread; an ACP agent has no place for them.
     pub instructions: Option<String>,
+    /// Overrides the pool's idle timeout for a daemon spawned for this session.
+    pub idle: Option<Duration>,
 }
 
 /// A tool call as the agent reports it; an update carries only what changed (empty strings, None, no content).
@@ -250,6 +252,11 @@ pub(crate) enum Waiter {
     },
     /// A timed-out shared `session/new`: a late reply must send `session/close` so the daemon does not leak it.
     OrphanSession,
+    /// An ACP `session/load`: its reply ends replay discarding before the reader takes the next line.
+    Load {
+        slot: Arc<SessionSlot>,
+        tx: oneshot::Sender<Result<Value, String>>,
+    },
     /// An ACP `session/prompt`: carries its session slot so steering and turn ends stay per session.
     Prompt(Arc<SessionSlot>),
 }
@@ -258,6 +265,8 @@ pub(crate) enum Waiter {
 pub(crate) struct SessionSlot {
     events: Mutex<Option<mpsc::UnboundedSender<Event>>>,
     handler: Arc<dyn Handler>,
+    /// True while `session/load` replays history that its owner already keeps, so replay updates are dropped before parsing.
+    discard_replay: AtomicBool,
     /// The latest in-flight `session/prompt` JSON-RPC id for this session (0 when none is active).
     active_prompt: AtomicU64,
     /// Open permission requests for this session: request key -> (JSON-RPC id, task, cancel answer).
@@ -271,6 +280,7 @@ impl SessionSlot {
         SessionSlot {
             events: Mutex::new(Some(events)),
             handler,
+            discard_replay: AtomicBool::new(false),
             active_prompt: AtomicU64::new(0),
             inflight: Mutex::default(),
             calls: Mutex::default(),
@@ -333,6 +343,10 @@ impl Router {
 
     fn drain(&self) -> Vec<Arc<SessionSlot>> {
         self.sessions.lock().unwrap().drain().map(|(_, s)| s).collect()
+    }
+
+    fn any_replaying(&self) -> bool {
+        self.sessions.lock().unwrap().values().any(|s| s.discard_replay.load(Ordering::SeqCst))
     }
 }
 
@@ -419,6 +433,7 @@ struct Daemon {
     idle_gen: AtomicU64,
     key: DaemonKey,
     pool: Weak<PoolInner>,
+    idle: Option<Duration>,
 }
 
 impl Daemon {
@@ -430,7 +445,7 @@ impl Daemon {
 
     fn schedule_idle(self: &Arc<Self>) {
         let Some(inner) = self.pool.upgrade() else { return };
-        let Some(dur) = inner.idle else { return };
+        let Some(dur) = self.idle.or(inner.idle) else { return };
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
         let epoch = self.idle_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let key = self.key.clone();
@@ -479,6 +494,7 @@ type DaemonSlot = Arc<tokio::sync::Mutex<Option<Arc<Daemon>>>>;
 
 struct PoolInner {
     slots: Mutex<HashMap<DaemonKey, DaemonSlot>>,
+    non_multiplex: Mutex<HashSet<DaemonKey>>,
     idle: Option<Duration>,
     closing: AtomicBool,
     request_timeout: Duration,
@@ -488,6 +504,14 @@ impl PoolInner {
     fn slot(&self, key: &DaemonKey) -> DaemonSlot {
         let mut slots = self.slots.lock().unwrap();
         slots.entry(key.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))).clone()
+    }
+
+    fn is_non_multiplex(&self, key: &DaemonKey) -> bool {
+        self.non_multiplex.lock().unwrap().contains(key)
+    }
+
+    fn mark_non_multiplex(&self, key: &DaemonKey) {
+        self.non_multiplex.lock().unwrap().insert(key.clone());
     }
 
     fn holds(&self, key: &DaemonKey, slot: &DaemonSlot) -> bool {
@@ -522,6 +546,7 @@ impl Pool {
         Pool {
             inner: Arc::new(PoolInner {
                 slots: Mutex::default(),
+                non_multiplex: Mutex::default(),
                 idle: Some(DEFAULT_IDLE),
                 closing: AtomicBool::new(false),
                 request_timeout: REQUEST_TIMEOUT,
@@ -558,11 +583,17 @@ impl Pool {
         if !opts.cwd.is_dir() {
             return Err(Error::NoFolder(opts.cwd.clone()));
         }
+        if opts.args.iter().any(|a| a == "--process-per-session") {
+            return self.connect_solo(opts, handler).await;
+        }
         let key = DaemonKey::from_opts(&opts);
         let mut retried = false;
         loop {
             if self.inner.closing.load(Ordering::Acquire) {
                 return Err(Error::Closed);
+            }
+            if self.inner.is_non_multiplex(&key) {
+                return self.connect_solo(opts, handler).await;
             }
             let slot = self.inner.slot(&key);
             let mut cur = slot.lock().await;
@@ -611,10 +642,11 @@ impl Pool {
             if self.inner.closing.load(Ordering::Acquire) {
                 self.inner.forget(&key, &slot);
                 drop(cur);
-                proc.close().await;
+                proc.close_now().await;
                 return Err(Error::Closed);
             }
             if !supports_multiplex(&init, &opts) {
+                self.inner.mark_non_multiplex(&key);
                 self.inner.forget(&key, &slot);
                 drop(cur);
                 let pid = proc.pid();
@@ -645,6 +677,7 @@ impl Pool {
                 idle_gen: AtomicU64::new(0),
                 key: key.clone(),
                 pool: Arc::downgrade(&self.inner),
+                idle: opts.idle,
             });
             let (evict_slot, evict_key, weak_inner) = (slot.clone(), key.clone(), Arc::downgrade(&self.inner));
             let weak_daemon = Arc::downgrade(&daemon);
@@ -685,9 +718,26 @@ impl Pool {
         }
     }
 
+    async fn connect_solo(&self, opts: Options, handler: Arc<dyn Handler>) -> Result<Client, Error> {
+        if self.inner.closing.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        let (mut proc, rpc, router, _state, init) = spawn_and_init(&opts, self.inner.request_timeout).await?;
+        if self.inner.closing.load(Ordering::Acquire) {
+            proc.close_now().await;
+            return Err(Error::Closed);
+        }
+        let pid = proc.pid();
+        if let Some(pid) = pid {
+            handler.spawned(pid);
+        }
+        open_session(&rpc, &router, &init, &opts, handler, Owner::Solo(proc), pid, self.inner.request_timeout).await
+    }
+
     /// Cleanly close every shared agent process in the pool without letting a slow slot block live daemons.
     pub async fn close_all(&self) {
         self.inner.closing.store(true, Ordering::Release);
+        self.inner.non_multiplex.lock().unwrap().clear();
         let slots: Vec<DaemonSlot> = self.inner.slots.lock().unwrap().drain().map(|(_, s)| s).collect();
         let closing: Vec<_> = slots
             .into_iter()
@@ -853,13 +903,13 @@ async fn spawn_and_init(
     let init = match rpc_request_timeout(&rpc, "initialize", params, timeout).await {
         Ok(v) => v,
         Err(e) => {
-            proc.close().await;
+            proc.close_now().await;
             return Err(e);
         }
     };
     let v = init["protocolVersion"].as_u64().unwrap_or(0);
     if v != PROTOCOL_VERSION {
-        proc.close().await;
+        proc.close_now().await;
         return Err(Error::Unsupported(format!("the agent speaks ACP version {v}, not {PROTOCOL_VERSION}")));
     }
     Ok((proc, rpc, router, state, init))
@@ -881,7 +931,7 @@ async fn open_shared(
 
 async fn fail_owner(mut owner: Owner, err: Error) -> Error {
     if let Owner::Solo(p) = &mut owner {
-        p.close().await;
+        p.close_now().await;
     }
     err
 }
@@ -924,11 +974,18 @@ async fn open_session(
                 );
             };
             params["sessionId"] = json!(id);
-            // Register before sending so history updates replayed during session/load reach this slot.
+            // Register before sending so history updates replayed during session/load are recognized and discarded.
             router.insert(id.clone(), slot.clone());
-            match rpc_request_timeout(rpc, method, params, timeout).await {
-                Ok(r) => (id.clone(), r),
+            slot.discard_replay.store(true, Ordering::SeqCst);
+            let load_slot = slot.clone();
+            match rpc_request_with(rpc, method, params, timeout, false, |tx| Waiter::Load { slot: load_slot, tx }).await
+            {
+                Ok(r) => {
+                    slot.discard_replay.store(false, Ordering::SeqCst);
+                    (id.clone(), r)
+                }
                 Err(e) => {
+                    slot.discard_replay.store(false, Ordering::SeqCst);
                     router.remove_if(id, &slot);
                     slot.close_events();
                     return Err(fail_owner(owner, e).await);
@@ -979,21 +1036,21 @@ async fn open_session(
             if client.session["models"]["currentModelId"].as_str() != Some(m)
                 && let Err(e) = client.set_model(m).await
             {
-                client.close().await;
+                client.abort().await;
                 return Err(e);
             }
         } else if let Some((id, val, current)) = resolve_config_model(&client.session, m) {
             if current.as_deref() != Some(val.as_str())
                 && let Err(e) = client.set_config_option(&id, &val).await
             {
-                client.close().await;
+                client.abort().await;
                 return Err(e);
             }
         } else if let Some(opt) = config_option(&client.session, "model", "model")
             && opt["currentValue"].as_str() != Some(m)
             && let Err(e) = client.set_model(m).await
         {
-            client.close().await;
+            client.abort().await;
             return Err(e);
         }
     }
@@ -1315,6 +1372,36 @@ impl Client {
             }
         }
     }
+
+    /// Tear down a session whose open failed: no transcript to flush, so a standalone process is killed at once.
+    async fn abort(&mut self) {
+        match &mut self.owner {
+            Owner::Solo(proc) => {
+                if let Some(slot) = &self.slot {
+                    slot.abort_inflight();
+                    slot.close_events();
+                } else {
+                    cancel_inflight_map(&self.rpc.inflight, &self.rpc);
+                }
+                proc.close_now().await;
+            }
+            Owner::Shared { daemon, closed, guard } => {
+                if !*closed {
+                    *closed = true;
+                    if detach_and_cancel(&self.slot, daemon, &self.rpc, &self.session_id) {
+                        let n = self.rpc.id();
+                        let _ = self.rpc.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": n,
+                            "method": "session/close",
+                            "params": {"sessionId": self.session_id}
+                        }));
+                    }
+                }
+                *guard = None;
+            }
+        }
+    }
 }
 
 pub(crate) fn s(v: &Value) -> String {
@@ -1428,6 +1515,33 @@ pub(crate) fn error_text(e: &Value) -> String {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ReplayEnvelope<'a> {
+    #[serde(default)]
+    method: Option<&'a str>,
+    #[serde(default)]
+    params: Option<ReplayParams<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReplayParams<'a> {
+    #[serde(rename = "sessionId", default)]
+    session_id: Option<&'a str>,
+}
+
+/// Whether `text` is a `session/update` notification replayed into a loading slot that discards it.
+fn is_discarded_replay(text: &str, router: &Router) -> bool {
+    if !text.contains("session/update") || !router.any_replaying() {
+        return false;
+    }
+    let Ok(env) = serde_json::from_str::<ReplayEnvelope>(text) else { return false };
+    if env.method != Some("session/update") {
+        return false;
+    }
+    let Some(sid) = env.params.as_ref().and_then(|p| p.session_id) else { return false };
+    router.get(sid).is_some_and(|slot| slot.discard_replay.load(Ordering::SeqCst))
+}
+
 async fn read(stdout: ChildStdout, rpc: Arc<Rpc>, router: Arc<Router>, state: Arc<DaemonState>) {
     let mut r = BufReader::with_capacity(1 << 16, stdout);
     let mut buf = Vec::new();
@@ -1446,6 +1560,9 @@ async fn read(stdout: ChildStdout, rpc: Arc<Rpc>, router: Arc<Router>, state: Ar
                 let text = String::from_utf8_lossy(&buf);
                 let t = text.trim();
                 if t.is_empty() {
+                    continue;
+                }
+                if is_discarded_replay(t, &router) {
                     continue;
                 }
                 let Ok(v) = serde_json::from_str::<Value>(t) else {
@@ -1560,6 +1677,10 @@ fn answered(rpc: &Rpc, router: &Router, n: u64, v: &Value) {
                     router.insert(sid, slot);
                 }
             }
+            let _ = tx.send(res);
+        }
+        Waiter::Load { slot, tx } => {
+            slot.discard_replay.store(false, Ordering::SeqCst);
             let _ = tx.send(res);
         }
         Waiter::OrphanSession => {
@@ -1749,6 +1870,34 @@ mod tests {
         assert!(!supports_multiplex(&without_close, &opts));
         let opt_out = Options { args: vec!["acp".into(), "--process-per-session".into()], ..opts };
         assert!(!supports_multiplex(&with_close, &opt_out));
+    }
+
+    #[test]
+    fn replay_updates_for_a_loading_slot_are_discarded() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let slot = Arc::new(SessionSlot::new(tx, Arc::new(Quiet)));
+        let router = Router::default();
+        router.insert("s1".into(), slot.clone());
+        let line = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "old history"}}}
+        })
+        .to_string();
+        assert!(!is_discarded_replay(&line, &router));
+        slot.discard_replay.store(true, Ordering::SeqCst);
+        assert!(is_discarded_replay(&line, &router));
+        assert!(!is_discarded_replay(&line.replace("\"s1\"", "\"s2\""), &router));
+        let other = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "s1", "update": {"sessionUpdate": "tool_call", "toolCallId": "c1"}}
+        })
+        .to_string();
+        assert!(is_discarded_replay(&other, &router));
+        slot.discard_replay.store(false, Ordering::SeqCst);
+        assert!(!is_discarded_replay(&line, &router));
     }
 
     struct Quiet;
@@ -2014,6 +2163,7 @@ for line in sys.stdin:
         let slot = Arc::new(SessionSlot {
             events: Mutex::new(Some(ev_tx)),
             handler: Arc::new(Quiet),
+            discard_replay: AtomicBool::new(false),
             active_prompt: AtomicU64::new(2),
             inflight: Mutex::default(),
             calls: Mutex::default(),

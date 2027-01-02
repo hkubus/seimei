@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::events::EventLog;
-use crate::util::{as_text, hex, now, random_bytes, save_json};
+use crate::util::{JsonSaver, as_text, chars, hex, now, random_bytes};
 use crate::workers::Pool;
 
 /// The hop budget a swarm gets unless create names one.
@@ -79,31 +79,97 @@ impl Swarm {
 /// A word that matches no roster name is no mention.
 pub fn parse_mentions(text: &str, roster: &[String]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '@')) {
-        let Some(name) = word.strip_prefix('@') else { continue };
-        if name.is_empty() {
+    // Drop fenced code blocks line by line, then inline backtick spans, before scanning words.
+    let mut plain = String::with_capacity(text.len());
+    let mut fence: Option<(u8, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let indent = body.bytes().take_while(|&b| b == b' ').count();
+        let rest = if indent <= 3 { &body[indent..] } else { "" };
+        let marker = rest.as_bytes().first().copied().filter(|c| *c == b'`' || *c == b'~');
+        let run = marker.map_or(0, |c| rest.bytes().take_while(|&b| b == c).count());
+        if let Some((ch, len)) = fence {
+            if marker == Some(ch) && run >= len && rest[run..].trim().is_empty() {
+                fence = None;
+            }
+            plain.push('\n');
             continue;
         }
-        let name = if name.eq_ignore_ascii_case("all") {
-            "all".to_string()
-        } else if name.eq_ignore_ascii_case("coordinator") {
-            "coordinator".to_string()
-        } else {
-            match roster.iter().find(|n| n.eq_ignore_ascii_case(name)) {
-                Some(n) => n.clone(),
-                None => continue,
+        if let Some(ch) = marker
+            && run >= 3
+        {
+            fence = Some((ch, run));
+            plain.push('\n');
+            continue;
+        }
+        plain.push_str(line);
+    }
+    let bytes = plain.as_bytes();
+    let mut scan = |segment: &str| {
+        for word in segment.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '@')) {
+            let Some(name) = word.strip_prefix('@') else { continue };
+            if name.is_empty() {
+                continue;
             }
-        };
-        if !out.contains(&name) {
-            out.push(name);
+            let name = if name.eq_ignore_ascii_case("all") {
+                "all".to_string()
+            } else if name.eq_ignore_ascii_case("coordinator") {
+                "coordinator".to_string()
+            } else {
+                match roster.iter().find(|n| n.eq_ignore_ascii_case(name)) {
+                    Some(n) => n.clone(),
+                    None => continue,
+                }
+            };
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    };
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let mut n = 1;
+        while i + n < bytes.len() && bytes[i + n] == b'`' {
+            n += 1;
+        }
+        let mut k = i + n;
+        let mut close = None;
+        while k < bytes.len() {
+            if bytes[k] != b'`' {
+                k += 1;
+                continue;
+            }
+            let mut m = 1;
+            while k + m < bytes.len() && bytes[k + m] == b'`' {
+                m += 1;
+            }
+            if m == n {
+                close = Some(k + m);
+                break;
+            }
+            k += m;
+        }
+        if let Some(end) = close {
+            scan(&plain[start..i]);
+            start = end;
+            i = end;
+        } else {
+            i += n;
         }
     }
+    scan(&plain[start..]);
     out
 }
 
 /// Every swarm, in swarms.json; the pool and the tools share one.
 pub struct Swarms {
     path: PathBuf,
+    saver: JsonSaver,
     events: Arc<EventLog>,
     list: Mutex<Vec<Swarm>>,
     /// The pool, for the live member states in a row; set by the wiring once both exist.
@@ -116,7 +182,13 @@ impl Swarms {
         let list = crate::util::read_state(path)
             .and_then(|v| serde_json::from_value::<Vec<Swarm>>(v).ok())
             .unwrap_or_default();
-        Arc::new(Swarms { path: path.into(), events, list: Mutex::new(list), pool: OnceLock::new() })
+        Arc::new(Swarms {
+            path: path.into(),
+            saver: JsonSaver::new(path),
+            events,
+            list: Mutex::new(list),
+            pool: OnceLock::new(),
+        })
     }
 
     pub fn set_pool(&self, pool: &Arc<Pool>) {
@@ -128,7 +200,14 @@ impl Swarms {
     }
 
     fn save(&self) {
-        save_json(&self.path, &*self.list.lock().unwrap());
+        let list = self.list.lock().unwrap().clone();
+        self.saver.save(&list);
+    }
+
+    /// Writes any debounced save now; small inline saves are already on disk.
+    pub fn flush(&self) {
+        let _ = &self.path;
+        self.saver.flush();
     }
 
     pub fn all(&self) -> Vec<Swarm> {
@@ -137,6 +216,23 @@ impl Swarms {
 
     pub fn get(&self, id: &str) -> Option<Swarm> {
         self.list.lock().unwrap().iter().find(|s| s.id == id).cloned()
+    }
+
+    /// A swarm by id without its board: members, status and metadata only.
+    pub fn get_meta(&self, id: &str) -> Option<Swarm> {
+        let list = self.list.lock().unwrap();
+        let s = list.iter().find(|s| s.id == id)?;
+        Some(Swarm { board: vec![], ..s.clone() })
+    }
+
+    /// The title of a swarm by id, without cloning its board.
+    pub fn title(&self, id: &str) -> Option<String> {
+        self.list.lock().unwrap().iter().find(|s| s.id == id).map(|s| s.title.clone())
+    }
+
+    /// The status of a swarm by id, without cloning its board.
+    pub fn status(&self, id: &str) -> Option<String> {
+        self.list.lock().unwrap().iter().find(|s| s.id == id).map(|s| s.status.clone())
     }
 
     /// A swarm by id, or by title when the id matches nothing.
@@ -215,12 +311,22 @@ impl Swarms {
     /// Adds a member; Err when the worker already sits in this swarm.
     /// A new member reopens a swarm that had settled: there is work again.
     pub fn add_member(&self, id: &str, member: SwarmMember) -> Result<Swarm, String> {
+        self.add_members(id, [member])
+    }
+
+    /// Adds members in one save; a duplicate worker rejects the whole batch unchanged.
+    pub fn add_members(&self, id: &str, members: impl IntoIterator<Item = SwarmMember>) -> Result<Swarm, String> {
+        let members: Vec<SwarmMember> = members.into_iter().collect();
         let mut list = self.list.lock().unwrap();
         let Some(s) = list.iter_mut().find(|s| s.id == id) else { return Err("no such swarm".into()) };
-        if s.members.iter().any(|m| m.worker_id == member.worker_id) {
-            return Err(format!("{} is in this swarm already", member.name));
+        let mut seen: std::collections::HashSet<String> =
+            s.members.iter().map(|m| m.worker_id.clone()).filter(|w| !w.is_empty()).collect();
+        for member in &members {
+            if !member.worker_id.is_empty() && !seen.insert(member.worker_id.clone()) {
+                return Err(format!("{} is in this swarm already", member.name));
+            }
         }
-        s.members.push(member);
+        s.members.extend(members);
         s.updated_at = now();
         s.settled_at = None;
         if s.status == "done" {
@@ -336,22 +442,54 @@ impl Swarms {
         fresh
     }
 
-    /// The list snapshot the pages get on every change.
+    /// The list snapshot the pages get on every change; boards stay out so snapshots stay small.
     pub fn snapshot(&self, pool: &Pool) -> Value {
-        let rows: Vec<Value> = self.all().iter().map(|s| row(s, pool)).collect();
+        let spend = pool.cost.get().map(|c| c.sessions(0.0, f64::INFINITY));
+        let rows: Vec<Value> = self.all().iter().map(|s| row_impl(s, pool, spend.as_ref(), false)).collect();
         json!({"type": "swarms", "list": rows})
     }
 
     /// Flashes the list snapshot to the live pages; without a pool there is no roll-up yet.
     pub fn changed(&self) {
+        if !self.events.has_subscribers() {
+            return;
+        }
         if let Some(pool) = self.pool() {
             self.events.flash(self.snapshot(&pool));
         }
+    }
+
+    /// Whether a running swarm owned by `owner` still has a member working.
+    pub fn active_members_for(&self, owner: Option<&str>, pool: &Pool) -> bool {
+        self.list.lock().unwrap().iter().any(|s| {
+            s.owner_thread.as_deref() == owner
+                && s.status == "running"
+                && s.members.iter().any(|m| {
+                    pool.get(&m.worker_id).is_some_and(|w| {
+                        let st = w.state();
+                        crate::workers::ACTIVE.contains(&st.as_str()) || st == "starting"
+                    })
+                })
+        })
     }
 }
 
 /// A swarm as the pages and the status action see it: its state plus the live roll-up of its members.
 pub fn row(s: &Swarm, pool: &Pool) -> Value {
+    row_impl(s, pool, None, true)
+}
+
+/// A swarm row without its board, for list snapshots and status summaries.
+pub fn row_summary(s: &Swarm, pool: &Pool) -> Value {
+    row_impl(s, pool, None, false)
+}
+
+fn row_impl(
+    s: &Swarm,
+    pool: &Pool,
+    spend: Option<&std::collections::HashMap<String, crate::cost::Spend>>,
+    board: bool,
+) -> Value {
     let members: Vec<Value> = s
         .members
         .iter()
@@ -363,19 +501,67 @@ pub fn row(s: &Swarm, pool: &Pool) -> Value {
                 "branch": m.branch, "state": state, "summary": summary})
         })
         .collect();
-    let (cost, tokens) = pool.swarm_cost(&s.members.iter().map(|m| m.worker_id.as_str()).collect::<Vec<_>>());
+    let (cost, tokens) = match spend {
+        Some(spend) => {
+            let (mut usd, mut tokens) = (0.0, 0u64);
+            for m in &s.members {
+                let Some(w) = pool.get(&m.worker_id) else { continue };
+                if let Some(sp) = spend.get(&w.rec().session_id) {
+                    usd += sp.usd;
+                    tokens += sp.input + sp.output + sp.cache_read + sp.cache_write;
+                }
+            }
+            (usd, tokens)
+        }
+        None => pool.swarm_cost(&s.members.iter().map(|m| m.worker_id.as_str()).collect::<Vec<_>>()),
+    };
     let owner_thread_name = s.owner_thread.as_deref().and_then(|id| pool.thread_name(id));
-    json!({"id": s.id, "title": s.title, "goal": s.goal, "cwd": s.cwd, "status": s.status,
-        "members": members, "board": s.board, "hop_count": s.hop_count, "max_hops": s.max_hops,
+    let mut out = json!({"id": s.id, "title": s.title, "goal": s.goal, "cwd": s.cwd, "status": s.status,
+        "members": members, "hop_count": s.hop_count, "max_hops": s.max_hops, "post_count": s.board.len(),
         "created_at": s.created_at, "updated_at": s.updated_at,
         "settled_at": s.settled_at, "capped_at": s.capped_at, "cost_usd": cost, "tokens": tokens,
-        "owner_thread": s.owner_thread, "owner_thread_name": owner_thread_name})
+        "owner_thread": s.owner_thread, "owner_thread_name": owner_thread_name});
+    if board {
+        out["board"] = json!(s.board);
+    }
+    out
 }
 
 /// Whether every member has ended: no member is starting, running or asking.
 pub fn all_ended(s: &Swarm, pool: &Pool) -> bool {
     !s.members.is_empty()
         && s.members.iter().all(|m| pool.get(&m.worker_id).map(|w| !BUSY.contains(&w.state().as_str())).unwrap_or(true))
+}
+
+/// Board posts after `since`, bounded by `limit` (0 for all) and `max_chars`, newest kept; returns (posts, truncated).
+pub fn board_page(s: &Swarm, since: u64, limit: usize, max_chars: usize) -> (Vec<Value>, bool) {
+    let all: Vec<&SwarmPost> = s.board.iter().filter(|p| p.id > since).collect();
+    let total = all.len();
+    let mut picked: Vec<(&SwarmPost, String)> = vec![];
+    let mut used = 0usize;
+    for p in all.iter().rev() {
+        if limit > 0 && picked.len() >= limit {
+            break;
+        }
+        let text = if max_chars > 0 && p.text.chars().count() > max_chars {
+            chars(&p.text, max_chars)
+        } else {
+            p.text.clone()
+        };
+        let size = text.chars().count() + p.from.chars().count() + 96;
+        if !picked.is_empty() && max_chars > 0 && used + size > max_chars {
+            break;
+        }
+        used += size;
+        picked.push((p, text));
+    }
+    picked.reverse();
+    let truncated = picked.len() < total;
+    let posts = picked
+        .into_iter()
+        .map(|(p, text)| json!({"id": p.id, "from": p.from, "text": text, "mentions": p.mentions, "ts": p.ts}))
+        .collect();
+    (posts, truncated)
 }
 
 /// Parses `@mentions` from `body` against `s`'s roster and merges any explicit `extra` names.
@@ -413,19 +599,30 @@ pub fn wake_targets(s: &Swarm, mentions: &[String], exclude: Option<&str>) -> Ve
 
 /// Sends `note` to every idle member in `names` and returns the names that were woken.
 pub async fn wake_idle(s: &Swarm, pool: &Pool, names: &[String], note: &str) -> Vec<String> {
-    let mut woken: Vec<String> = vec![];
-    for name in names {
-        let Some(m) = s.members.iter().find(|m| &m.name == name) else { continue };
-        let Some(w) = pool.get(&m.worker_id) else { continue };
-        let state = w.state();
-        if crate::workers::ACTIVE.contains(&state.as_str()) || state == "starting" {
-            continue;
-        }
-        if w.send(note, None, vec![]).await.is_ok() {
-            woken.push(name.clone());
-        }
-    }
-    woken
+    use futures_util::stream::{self, StreamExt};
+    let jobs: Vec<(usize, String, Arc<crate::workers::Worker>)> = names
+        .iter()
+        .enumerate()
+        .filter_map(|(i, name)| {
+            let m = s.members.iter().find(|m| &m.name == name)?;
+            let w = pool.get(&m.worker_id)?;
+            let state = w.state();
+            if crate::workers::ACTIVE.contains(&state.as_str()) || state == "starting" {
+                return None;
+            }
+            Some((i, name.clone(), w))
+        })
+        .collect();
+    let mut results: Vec<(usize, Option<String>)> = stream::iter(jobs)
+        .map(|(i, name, w)| {
+            let note = note.to_string();
+            async move { (i, w.send(&note, None, vec![]).await.ok().map(|()| name)) }
+        })
+        .buffer_unordered(6)
+        .collect()
+        .await;
+    results.sort_by_key(|(i, _)| *i);
+    results.into_iter().filter_map(|(_, name)| name).collect()
 }
 
 #[cfg(test)]
@@ -448,6 +645,43 @@ mod tests {
         assert_eq!(parse_mentions("@scout", &roster()), Vec::<String>::new());
         assert_eq!(parse_mentions("@scout-1x", &roster()), Vec::<String>::new());
         assert_eq!(parse_mentions("@scout-1x hi @scout-1", &roster()), vec!["scout-1"]);
+    }
+
+    #[test]
+    fn mentions_skip_inline_code_spans_and_fenced_blocks() {
+        assert_eq!(parse_mentions("ping `@all` not @fixer", &roster()), vec!["fixer"]);
+        assert_eq!(parse_mentions("use `` `@all` `` then @scout-2", &roster()), vec!["scout-2"]);
+        assert_eq!(parse_mentions("```\n@all @scout-1\n```\n@fixer", &roster()), vec!["fixer"]);
+        assert_eq!(parse_mentions("~~~\n@all\n~~~\n@scout-1", &roster()), vec!["scout-1"]);
+        assert_eq!(parse_mentions("```rust\n@all\n```\n@coordinator", &roster()), vec!["coordinator"]);
+        // An unmatched backtick is literal text, so later mentions still count.
+        assert_eq!(parse_mentions("`broken @fixer", &roster()), vec!["fixer"]);
+    }
+
+    #[test]
+    fn title_lookup_and_snapshot_omit_board_but_detail_rows_keep_it() {
+        let dir = std::env::temp_dir().join(format!("seimei-swarm-snap-{}", crate::util::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let swarms = Swarms::open(&dir.join("swarms.json"), events.clone());
+        let s = swarms.create("demo", "goal", "/tmp", None).unwrap();
+        swarms.post(&s.id, "coordinator", "hello", vec![]).unwrap();
+        assert_eq!(swarms.title(&s.id).as_deref(), Some("demo"));
+        let board = Arc::new(Mutex::new(crate::tasks::Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(crate::usage::Usage::new(&dir, None));
+        let approvals = Arc::new(crate::approvals::Approvals::new(events.clone()));
+        let audit = Arc::new(crate::audit::Audit::new(&dir));
+        let plugins = Arc::new(crate::plugins::Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = crate::workers::Parts { events, board, usage, approvals, audit, terminal: String::new(), plugins };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        let snap = swarms.snapshot(&pool);
+        let snap_row = &snap["list"][0];
+        assert!(snap_row.get("board").is_none(), "snapshot rows omit the board: {snap_row}");
+        assert_eq!(snap_row["post_count"], json!(1));
+        assert_eq!(snap_row["title"], json!("demo"));
+        let detail = row(&swarms.get(&s.id).unwrap(), &pool);
+        assert_eq!(detail["board"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

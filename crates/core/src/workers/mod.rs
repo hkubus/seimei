@@ -37,7 +37,7 @@ use crate::tasks::{Board, Fields};
 use crate::transcripts::{brief, project_of};
 use crate::uploads::Uploads;
 use crate::usage::Usage;
-use crate::util::{as_text, chars, far, hex, now, random_bytes, read_state, save_json, sh_quote, uuid4};
+use crate::util::{JsonSaver, as_text, chars, far, hex, now, random_bytes, read_state, sh_quote, uuid4};
 
 pub mod claude; // lint: allow scoped-name
 pub mod worktree;
@@ -116,6 +116,16 @@ const IDLE_DISCONNECT: Duration = Duration::from_secs(5);
 const WARM_IDLE_DISCONNECT: Duration = Duration::from_secs(300);
 /// Maximum finished Antigravity workers kept warm in the LRU pool at once; older idle workers are evicted.
 const WARM_IDLE_CAP: usize = 3;
+/// Maximum warm sessions kept on shared multiplexed daemons or active swarms.
+const WARM_IDLE_SESSIONS_CAP: usize = 24;
+/// Idle lifetime of a shared daemon opened for a worktree worker's unique folder.
+const WORKTREE_DAEMON_IDLE: Duration = Duration::from_secs(60);
+/// Pruned task/result length for ended workers older than a day.
+const ARCHIVE_FIELD_KEEP: usize = 500;
+/// Doing updates flash the worker list at most this often.
+const DOING_FLASH_EVERY: Duration = Duration::from_millis(150);
+/// A summon returns its worker id after waiting this long for the first handshake; slower launches continue in the background.
+const LAUNCH_WAIT: Duration = Duration::from_secs(1);
 /// Default context cap enforced at turn boundaries on Antigravity workers.
 const AGY_WORKER_CONTEXT_CAP: i64 = 280_000;
 /// Minimum additional token growth above the last compacted context required before re-compacting a worker.
@@ -196,7 +206,7 @@ pub fn agents_from(cfg: Option<&toml::Table>) -> BTreeMap<String, Agent> {
 
 /// Seconds to gather a burst of events into one message for the dispatcher.
 fn batch_wait() -> Duration {
-    let s = std::env::var("SEIMEI_BATCH").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(3.0);
+    let s = std::env::var("SEIMEI_BATCH").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.25);
     Duration::from_secs_f64(s.max(0.0))
 }
 
@@ -246,10 +256,27 @@ fn capitalize(s: &str) -> String {
     it.next().map(|c| c.to_uppercase().chain(it.flat_map(char::to_lowercase)).collect()).unwrap_or_default()
 }
 
+/// Whether the Antigravity lifecycle hooks that read `SEIMEI_WORKER` are installed for this user.
+fn agy_hooks_installed() -> bool {
+    Path::new(&expand("~/.gemini/antigravity-cli/hooks.json")).is_file()
+}
+
+/// Trims bloated task/result text on ended records older than a day while keeping summaries and metadata.
+fn prune_record(r: &mut Record, at: f64) {
+    if crate::archive::ENDED.contains(&r.state.as_str()) && at - r.updated > RECENT {
+        if r.task.chars().count() > ARCHIVE_FIELD_KEEP {
+            r.task = chars(&r.task, ARCHIVE_FIELD_KEEP);
+        }
+        if r.result.chars().count() > ARCHIVE_FIELD_KEEP {
+            r.result = chars(&r.result, ARCHIVE_FIELD_KEEP);
+        }
+    }
+}
+
 /// Project and context use from its transcript, as the user's sessions show them.
 fn brief_of(r: &Record) -> Value {
     let cwd = &r.cwd;
-    let b = (r.started)
+    let b = (r.started && r.harness.is_none())
         .then(|| transcript(&r.session_id, cwd))
         .flatten()
         .and_then(|p| brief(&p).ok())
@@ -481,6 +508,8 @@ pub struct Worker {
     worktree_lock: tokio::sync::RwLock<()>,
     /// Serializes a worker event's append and its flash, so clients see rising ids.
     flash_lock: Mutex<()>,
+    /// Cached user-turn lines for an ended worker; cleared when its log gains an event.
+    user_events: Mutex<Option<Vec<Value>>>,
 }
 
 impl Worker {
@@ -500,6 +529,7 @@ impl Worker {
             tools_stale: AtomicBool::new(false),
             worktree_lock: tokio::sync::RwLock::new(()),
             flash_lock: Mutex::new(()),
+            user_events: Mutex::new(None),
         })
     }
 
@@ -615,6 +645,7 @@ impl Worker {
         // Add and flash under one lock: two producers racing here would flash a higher id before a lower one.
         // A client that drops late lower ids would miss the event until a refresh.
         let _guard = self.flash_lock.lock().unwrap();
+        *self.user_events.lock().unwrap() = None;
         // A failed append publishes nothing: no flash of an event the log does not have.
         match self.log.add(ev) {
             Ok(ev) => self.pool().events.flash(json!({"type": "w", "worker": self.id, "ev": &*ev})),
@@ -622,10 +653,37 @@ impl Worker {
         }
     }
 
+    /// User-turn lines of its log, cached once it has ended.
+    fn user_events(&self) -> Vec<Value> {
+        let ended = {
+            let r = self.rec.lock().unwrap();
+            crate::archive::ENDED.contains(&r.state.as_str())
+        };
+        if !ended {
+            return self.log.scan_user_events();
+        }
+        let mut cache = self.user_events.lock().unwrap();
+        if let Some(v) = cache.as_ref() {
+            return v.clone();
+        }
+        let v = self.log.scan_user_events();
+        *cache = Some(v.clone());
+        v
+    }
+
     /// The latest step, for the Agents page; the next listing write carries it to disk.
     fn doing(&self, what: Value) {
         self.edit(|r| r.doing = what);
         let pool = self.pool();
+        if !pool.events.has_subscribers() {
+            return;
+        }
+        let mut last = pool.doing_flash.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < DOING_FLASH_EVERY) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        drop(last);
         pool.events.flash(pool.listing());
     }
 
@@ -778,7 +836,7 @@ impl Worker {
         let sid = r.swarm.as_deref()?;
         let pool = self.pool();
         let swarms = pool.swarms.get()?;
-        let s = swarms.get(sid)?;
+        let s = swarms.get_meta(sid)?;
         let m = s.members.iter().find(|m| m.worker_id == self.id);
         let (name, role) =
             m.map(|m| (m.name.clone(), m.role.clone())).unwrap_or((r.name.clone(), r.role.clone().unwrap_or_default()));
@@ -842,13 +900,15 @@ impl Worker {
             Some(a) => pool.plugins.env(if a.protocol == "codex" { &r.name } else { "seimei" }),
             None => self.env(),
         };
-        // Mark shikigami worker subprocesses so native agent hooks can scope to workers.
-        if agent.is_none()
-            || agent.as_ref().is_some_and(|a| a.protocol == "codex" || crate::agy::is_binary(Path::new(&a.command)))
-        {
+        // Mark worker subprocesses for native hooks; an Antigravity worker only needs it when those hooks are installed.
+        let agy = agent.as_ref().is_some_and(|a| crate::agy::is_binary(Path::new(&a.command)));
+        let mark_worker =
+            agent.is_none() || agent.as_ref().is_some_and(|a| a.protocol == "codex") || (agy && agy_hooks_installed());
+        if mark_worker {
             env.push(("SEIMEI_WORKER".into(), "1".into()));
         }
         let explicit_model = Some(r.model.clone()).filter(|m| !m.is_empty() && !m.starts_with("acp:"));
+        let acp_idle = r.worktree.as_ref().filter(|t| !t.removed).map(|_| WORKTREE_DAEMON_IDLE);
         Ok(Spec {
             role: Role::Worker,
             label: r.name,
@@ -864,6 +924,7 @@ impl Worker {
             agent,
             account: r.account.clone(),
             acp: pool.acp.clone(),
+            acp_idle,
             mcp_servers,
             mcp_stdio_servers,
             mcp_config_file,
@@ -1361,26 +1422,28 @@ impl Worker {
         };
         let pool = self.pool();
         let since = a["since_id"].as_u64().unwrap_or(0);
-        let roster: Vec<Value> = s
-            .members
-            .iter()
-            .map(|m| {
-                let state = pool.get(&m.worker_id).map(|w| w.state()).unwrap_or_else(|| "gone".into());
-                json!({"name": m.name, "role": m.role, "state": state, "worker_id": m.worker_id})
-            })
-            .collect();
-        let posts: Vec<Value> = s
-            .board
-            .iter()
-            .filter(|p| p.id > since)
-            .map(|p| json!({"id": p.id, "from": p.from, "text": p.text, "mentions": p.mentions, "ts": p.ts}))
-            .collect();
-        text(
-            &json!({"swarm_id": s.id, "title": s.title, "goal": s.goal, "status": s.status,
-                "hop_count": s.hop_count, "max_hops": s.max_hops, "roster": roster, "posts": posts})
-            .to_string(),
-            false,
-        )
+        let include_meta = a["include_meta"].as_bool().unwrap_or(since == 0);
+        let limit = a["limit"].as_u64().map_or(50usize, |n| n as usize);
+        let max_chars = a["max_chars"].as_u64().map_or(24_000usize, |n| n as usize);
+        let (posts, truncated) = crate::swarm::board_page(&s, since, limit, max_chars);
+        let last_id = s.board.last().map(|p| p.id).unwrap_or(0);
+        let mut out = json!({"swarm_id": s.id, "title": s.title, "status": s.status,
+            "post_count": s.board.len(), "last_id": last_id, "posts": posts, "truncated": truncated});
+        if include_meta {
+            let roster: Vec<Value> = s
+                .members
+                .iter()
+                .map(|m| {
+                    let state = pool.get(&m.worker_id).map(|w| w.state()).unwrap_or_else(|| "gone".into());
+                    json!({"name": m.name, "role": m.role, "state": state, "worker_id": m.worker_id})
+                })
+                .collect();
+            out["goal"] = json!(s.goal);
+            out["hop_count"] = json!(s.hop_count);
+            out["max_hops"] = json!(s.max_hops);
+            out["roster"] = json!(roster);
+        }
+        text(&out.to_string(), false)
     }
 
     /// swarm_post: appends to the board, wakes the mentioned idle members (or the coordinator), and
@@ -1409,11 +1472,13 @@ impl Worker {
         let spent = swarm.hop_count >= swarm.max_hops;
         let wake_coordinator = capped || mentions.iter().any(|m| m == "coordinator");
         let wake_names = if spent { vec![] } else { crate::swarm::wake_targets(&swarm, &mentions, Some(&from)) };
+        let post_id = swarm.board.last().map(|p| p.id).unwrap_or(0);
         let note = format!(
-            "[swarm \"{}\"] {} posted (#{}): {}\nRead the board with swarm_read and answer if the post is for you.",
+            "[swarm \"{}\"] {} posted (#{}): {}\nRead the board with swarm_read (since_id={}) and answer if the post is for you.",
             swarm.title,
             from,
-            swarm.board.last().map(|p| p.id).unwrap_or(0),
+            post_id,
+            post_id.saturating_sub(1),
             body
         );
         let woken = crate::swarm::wake_idle(&swarm, &pool, &wake_names, &note).await;
@@ -1580,21 +1645,24 @@ impl Worker {
             if !my_rec.channels.contains(&channel) {
                 return text(&format!("not a member of channel #{channel}."), true);
             }
-            let all = pool.all();
-            let all_recs: Vec<(Arc<Worker>, Record)> = all
-                .into_iter()
-                .map(|w| {
-                    let r = w.rec();
-                    (w, r)
-                })
-                .collect();
-            let recipients: Vec<Arc<Worker>> = all_recs
-                .iter()
-                .filter(|(w, r)| {
-                    w.id != self.id && !pool.archive.worker(r) && r.state != "released" && r.channels.contains(&channel)
-                })
-                .map(|(w, _)| w.clone())
-                .collect();
+            let mut recipients: Vec<Arc<Worker>> = vec![];
+            let mut cap: Option<u32> = None;
+            let mut used: u32 = 0;
+            for w in pool.all() {
+                let r = w.rec.lock().unwrap();
+                let active = !pool.archive.worker(&r) && r.state != "released";
+                if w.id != self.id && active && r.channels.contains(&channel) {
+                    recipients.push(w.clone());
+                }
+                if active
+                    && r.channels.contains(&channel)
+                    && let Some(m) = r.max_channel_messages
+                {
+                    cap = Some(cap.map_or(m, |c| c.min(m)));
+                }
+                used = used.saturating_add(r.channel_turns.get(&channel).copied().unwrap_or(0));
+            }
+            let cap = cap.unwrap_or(DEFAULT_MAX_CHANNEL_MESSAGES).clamp(1, HARD_MAX_CHANNEL_MESSAGES);
             if recipients.is_empty() {
                 return text(&format!("no other active workers in channel #{channel}."), true);
             }
@@ -1615,13 +1683,6 @@ impl Worker {
                     );
                 }
             }
-            let active_recs =
-                all_recs.iter().map(|(_, r)| r).filter(|r| !pool.archive.worker(r) && r.state != "released");
-            let cap = channel_cap(active_recs, &channel);
-            let used: u32 = all_recs
-                .iter()
-                .map(|(_, r)| r.channel_turns.get(&channel).copied().unwrap_or(0))
-                .fold(0u32, u32::saturating_add);
             if used >= cap {
                 let notice = format!("hit max_channel_messages ({used}/{cap}) in #{channel} - escalating to seimei");
                 self.add(json!({"type": "system", "level": "warn", "text": notice}));
@@ -1655,22 +1716,43 @@ impl Worker {
         let shown = format!("[from #{channel} - {sender_name} ({}), msg {msg_num}/{cap}]\n{msg_text}", self.id);
         let mut delivered: Vec<(String, String)> = vec![];
         let mut failed: Vec<(String, String)> = vec![];
-        for target in recipients {
-            let asked = target.state() == "asking";
-            let mut extra = Map::new();
-            extra.insert("from_worker".into(), json!(self.id));
-            extra.insert("from_name".into(), json!(sender_name));
-            extra.insert("channel".into(), json!(channel));
-            extra.insert("peer_hop".into(), json!(msg_num));
-            extra.insert("peer_cap".into(), json!(cap));
-            match target.send_with(&body, Some(&shown), vec![], extra).await {
-                Ok(()) => {
-                    if asked {
-                        pool.emit_settled(&target, &sender_name);
-                    }
-                    delivered.push((target.id.clone(), target.name()));
+        use futures_util::stream::{self, StreamExt};
+        type SendOutcome = Result<(String, String), (String, String)>;
+        let sent: Vec<(usize, SendOutcome)> = stream::iter(recipients.into_iter().enumerate())
+            .map(|(i, target)| {
+                let (body, shown, channel, sender_name) =
+                    (body.clone(), shown.clone(), channel.clone(), sender_name.clone());
+                let (self_id, msg_num, cap) = (self.id.clone(), msg_num, cap);
+                let pool = pool.clone();
+                async move {
+                    let asked = target.state() == "asking";
+                    let mut extra = Map::new();
+                    extra.insert("from_worker".into(), json!(self_id));
+                    extra.insert("from_name".into(), json!(sender_name.clone()));
+                    extra.insert("channel".into(), json!(channel));
+                    extra.insert("peer_hop".into(), json!(msg_num));
+                    extra.insert("peer_cap".into(), json!(cap));
+                    let res = match target.send_with(&body, Some(&shown), vec![], extra).await {
+                        Ok(()) => {
+                            if asked {
+                                pool.emit_settled(&target, &sender_name);
+                            }
+                            Ok((target.id.clone(), target.name()))
+                        }
+                        Err(e) => Err((target.name(), e)),
+                    };
+                    (i, res)
                 }
-                Err(e) => failed.push((target.name(), e)),
+            })
+            .buffer_unordered(6)
+            .collect()
+            .await;
+        let mut sent = sent;
+        sent.sort_by_key(|(i, _)| *i);
+        for (_, res) in sent {
+            match res {
+                Ok(pair) => delivered.push(pair),
+                Err(pair) => failed.push(pair),
             }
         }
         if delivered.is_empty() {
@@ -1900,6 +1982,8 @@ struct Session {
     deferred_sends: VecDeque<DeferredSend>,
     /// True after a compaction so the next follow-up message re-injects the concise worker closing contract.
     contract_due: bool,
+    /// Connect updated the record; the next state change save persists it instead of saving twice.
+    record_dirty: bool,
 }
 
 struct DeferredSend {
@@ -1918,6 +2002,7 @@ struct WarmPool {
 }
 
 impl WarmPool {
+    #[cfg(test)]
     fn touch(&mut self, id: &str, cap: usize) -> Vec<String> {
         self.order.retain(|x| x != id);
         self.order.push_back(id.to_string());
@@ -2075,6 +2160,7 @@ impl Session {
             last_compact_ctx: None,
             deferred_sends: VecDeque::new(),
             contract_due: false,
+            record_dirty: false,
         }
     }
 
@@ -2191,7 +2277,11 @@ impl Session {
                 let _ = done.send(self.set_mode(&mode).await);
             }
             Cmd::Start { done } => {
-                let _ = done.send(self.connect().await);
+                let res = self.connect().await;
+                if std::mem::take(&mut self.record_dirty) {
+                    self.pool.changed_workers();
+                }
+                let _ = done.send(res);
             }
             Cmd::Up { done } => {
                 let _ = done.send(self.session.is_some());
@@ -2247,7 +2337,15 @@ impl Session {
         }
         self.idle = None;
         self.pool.warm_remove(&self.w.id);
-        self.connect().await?;
+        if let Err(e) = self.connect().await {
+            if std::mem::take(&mut self.record_dirty) {
+                self.pool.changed_workers();
+            }
+            return Err(e);
+        }
+        if std::mem::take(&mut self.record_dirty) {
+            self.pool.changed_workers();
+        }
         let Some(h) = self.session.as_mut() else {
             return Err("not connected".into());
         };
@@ -2299,7 +2397,12 @@ impl Session {
         if !was_turn && self.shells.is_empty() && self.w.tools_stale.load(Ordering::SeqCst) {
             self.close().await;
         }
-        self.write_prompt_with(&styled, &images).await?;
+        if let Err(e) = self.write_prompt_with(&styled, &images).await {
+            if std::mem::take(&mut self.record_dirty) {
+                self.pool.changed_workers();
+            }
+            return Err(e);
+        }
         // Advance send_gen on every incoming message so an in-flight message_peer from the prior turn cannot suppress this report.
         self.w.send_gen.fetch_add(1, Ordering::SeqCst);
         self.w.clear_handed_off();
@@ -2312,6 +2415,7 @@ impl Session {
         }
         self.w.add(ev);
         self.w.set("running", |r| r.question = None);
+        self.record_dirty = false;
         self.turn = true;
         Ok(())
     }
@@ -2329,7 +2433,7 @@ impl Session {
             && r.account.as_deref() != Some(account.as_str())
         {
             self.w.edit(|r| r.account = Some(account));
-            self.pool.changed();
+            self.record_dirty = true;
         }
         // Its plugins run under this process: their session token is good only from there.
         self.pool.plugins.root(&r.name, Some(&self.w.id), h.pid());
@@ -2342,7 +2446,7 @@ impl Session {
                 changed
             });
             if changed {
-                self.pool.changed();
+                self.record_dirty = true;
             }
         } else {
             let (u, key) = (self.pool.usage.clone(), self.pool.harness_key(r.harness.as_deref()));
@@ -3277,8 +3381,45 @@ pub struct Pool {
     pub cost: OnceLock<Arc<Cost>>,
     /// The swarms these workers may belong to; set by the wiring once both exist.
     pub swarms: OnceLock<Arc<crate::swarm::Swarms>>,
-    /// Held from the snapshot to the rename: a slower save of an older list must not land last.
-    saving: Mutex<()>,
+    /// Debounced compact writer for workers.json.
+    saver: JsonSaver,
+    /// Last time doing updates flashed the worker list.
+    doing_flash: Mutex<Option<std::time::Instant>>,
+}
+
+/// A validated summon whose record is built but not yet added to the pool.
+struct PreparedSummon {
+    rec: Record,
+    task_prompt: String,
+    board_title: String,
+    ephemeral: bool,
+    project: Option<String>,
+    link: Option<String>,
+    peer_ids: Vec<String>,
+    replacing_peer_id: Option<String>,
+    created_new_wt: bool,
+    tree: Option<Worktree>,
+    swarm_member: Option<crate::swarm::SwarmMember>,
+}
+
+/// A registered summon ready to start its first turn.
+struct RegisteredSummon {
+    w: Arc<Worker>,
+    task_prompt: String,
+    peer_ids: Vec<String>,
+    replacing_peer_id: Option<String>,
+    created_new_wt: bool,
+    tree: Option<Worktree>,
+    touched_peers: bool,
+}
+
+/// Failure context kept for a launch that outlives the synchronous wait.
+struct FailCtx {
+    peer_ids: Vec<String>,
+    replacing_peer_id: Option<String>,
+    created_new_wt: bool,
+    tree: Option<Worktree>,
+    touched_peers: bool,
 }
 
 impl Pool {
@@ -3286,7 +3427,15 @@ impl Pool {
         let dir = state.join("workers");
         let path = state.join("workers.json");
         let archive = Archive::new(&state.join("archive.json"));
-        let logs = load_records(state, "workers", |r| crate::archive::ENDED.contains(&r.state.as_str()))?;
+        let at = now();
+        let logs: Vec<(Record, EventLog)> =
+            load_records(state, "workers", |r| crate::archive::ENDED.contains(&r.state.as_str()))?
+                .into_iter()
+                .map(|(mut rec, log)| {
+                    prune_record(&mut rec, at);
+                    (rec, log)
+                })
+                .collect();
         let pool = Arc::new_cyclic(|me: &Weak<Pool>| {
             let workers = logs.into_iter().map(|(rec, log)| Worker::new(rec, log, me.clone())).collect();
             Pool {
@@ -3297,7 +3446,7 @@ impl Pool {
                 mode: mode.into(),
                 about: about.into(),
                 dir,
-                path,
+                path: path.clone(),
                 state: state.into(),
                 events: parts.events,
                 board: parts.board,
@@ -3326,7 +3475,8 @@ impl Pool {
                 peer_lock: Mutex::new(PeerState::default()),
                 cost: OnceLock::new(),
                 swarms: OnceLock::new(),
-                saving: Mutex::new(()),
+                saver: JsonSaver::new(&path),
+                doing_flash: Mutex::new(None),
             }
         });
         // The session listings leave out what seimei's own agent processes hold.
@@ -3581,10 +3731,10 @@ impl Pool {
         }
         if let Some(sid) = r.swarm.as_deref()
             && let Some(swarms) = self.swarms.get()
-            && let Some(s) = swarms.get(sid)
+            && let Some(title) = swarms.title(sid)
         {
-            out["swarm_id"] = json!(s.id);
-            out["swarm_title"] = json!(s.title);
+            out["swarm_id"] = json!(sid);
+            out["swarm_title"] = json!(title);
         }
         if let Some(tid) = r.owner_thread.as_deref() {
             out["owner_thread"] = json!(tid);
@@ -3617,27 +3767,45 @@ impl Pool {
     /// The Agents page's live list: active ones and those that ended in the last day, released ones aside.
     pub fn listing(&self) -> Value {
         let at = now();
-        let list: Vec<Value> = (self.all().iter())
-            .map(|w| w.rec())
-            .filter(|r| r.state != "released" && (ACTIVE.contains(&r.state.as_str()) || at - r.updated < RECENT))
-            .map(|r| {
-                let mut row = self.info(&r);
-                for (k, v) in brief_of(&r).as_object().into_iter().flatten() {
-                    row[k] = v.clone();
+        let mut list: Vec<Value> = vec![];
+        for w in self.all() {
+            let rec = {
+                let r = w.rec.lock().unwrap();
+                if r.state == "released" || !(ACTIVE.contains(&r.state.as_str()) || at - r.updated < RECENT) {
+                    continue;
                 }
-                row
-            })
-            .collect();
+                r.clone()
+            };
+            let mut row = self.info(&rec);
+            for (k, v) in brief_of(&rec).as_object().into_iter().flatten() {
+                row[k] = v.clone();
+            }
+            list.push(row);
+        }
         json!({"type": "workers", "list": list, "total": self.workers.lock().unwrap().len()})
     }
 
     /// Saves workers.json and flashes the workers list.
     pub fn changed_workers(&self) {
-        let saving = self.saving.lock().unwrap();
-        let recs: Vec<Record> = self.all().iter().map(|w| w.rec()).collect();
-        save_json(&self.path, &recs);
-        drop(saving);
-        self.events.flash(self.listing());
+        let at = now();
+        let recs: Vec<Record> = self
+            .all()
+            .iter()
+            .map(|w| {
+                let mut rec = w.rec();
+                prune_record(&mut rec, at);
+                rec
+            })
+            .collect();
+        self.saver.save(&recs);
+        if self.events.has_subscribers() {
+            self.events.flash(self.listing());
+        }
+    }
+
+    /// Writes any debounced workers.json save now.
+    pub fn flush_save(&self) {
+        self.saver.flush();
     }
 
     /// Saves workers.json and sends the pages the new list.
@@ -3744,7 +3912,7 @@ impl Pool {
         let mut out = vec![];
         for w in self.newest_first().into_iter().filter(|w| only.is_none_or(|id| w.id == id)) {
             let rec = w.rec();
-            let log = w.log.scan_user_events();
+            let log = w.user_events();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
             let s = spend.get(&rec.session_id);
             let mut m = metrics::worker_evs(&rec, &log, evs, s, at);
@@ -3764,7 +3932,7 @@ impl Pool {
             if rec.state == "released" || rec.session_id.is_empty() {
                 continue;
             }
-            let log = w.log.scan_user_events();
+            let log = w.user_events();
             let evs = by_worker.get(&w.id).map_or(&[][..], Vec::as_slice);
             let m = metrics::worker_evs(&rec, &log, evs, None, at);
             out.insert(
@@ -3880,7 +4048,18 @@ impl Pool {
     pub fn notify_for(&self, owner: Option<&str>, line: &str, urgent: bool, key: Option<&str>) {
         let target = owner.map(String::from);
         queue(self.batches.lock().unwrap().entry(target).or_default(), line, urgent, key);
-        if !self.flushing.swap(true, Ordering::SeqCst) {
+        let instant = key.is_some_and(|k| k.starts_with("swarm:") && k.ends_with(":done"))
+            || (urgent && line.contains(" asks: "))
+            || (key.is_some_and(|k| k.starts_with("report:") || k.starts_with("swarm:"))
+                && self.active_in_scope(owner) == 0);
+        if instant {
+            let me = self.me.clone();
+            tokio::spawn(async move {
+                if let Some(p) = me.upgrade() {
+                    p.flush();
+                }
+            });
+        } else if !self.flushing.swap(true, Ordering::SeqCst) {
             let me = self.me.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(batch_wait()).await;
@@ -3891,11 +4070,22 @@ impl Pool {
         }
     }
 
+    /// Workers of `owner` that are running, asking or still starting.
+    pub fn active_in_scope(&self, owner: Option<&str>) -> usize {
+        self.all()
+            .iter()
+            .filter(|w| {
+                let r = w.rec();
+                r.owner_thread.as_deref() == owner && (ACTIVE.contains(&r.state.as_str()) || r.state == "starting")
+            })
+            .count()
+    }
+
     /// A member's state changed: the swarm's roll-up moves, and when every member has ended its coordinator hears it once.
     fn swarm_member_state(&self, w: &Worker, state: &str) {
         let Some(swarms) = self.swarms.get() else { return };
         let Some(sid) = w.rec().swarm.clone() else { return };
-        let Some(s) = swarms.get(&sid) else { return };
+        let Some(s) = swarms.get_meta(&sid) else { return };
         swarms.changed();
         if !crate::archive::ENDED.contains(&state) || s.status != "running" {
             return;
@@ -3919,7 +4109,6 @@ impl Pool {
     /// The cost and tokens of the sessions of these workers, for a swarm's roll-up.
     pub fn swarm_cost(&self, members: &[&str]) -> (f64, u64) {
         let Some(cost) = self.cost.get() else { return (0.0, 0) };
-        cost.refresh();
         let spend = cost.sessions(0.0, f64::INFINITY);
         let (mut usd, mut tokens) = (0.0, 0u64);
         for id in members {
@@ -3954,9 +4143,41 @@ impl Pool {
         }
     }
 
-    /// Registers a finished Antigravity worker in the warm LRU pool and evicts oldest idle workers beyond `WARM_IDLE_CAP`.
+    /// Registers a finished Antigravity worker in the warm LRU pool.
+    /// Unique-daemon/worktree workers count against 3 standalone processes; shared daemons and active swarms allow 24 sessions.
     fn warm_register(&self, id: &str) {
-        let evicted = self.warm_idle.lock().unwrap().touch(id, WARM_IDLE_CAP);
+        let mut evicted = vec![];
+        {
+            let mut pool = self.warm_idle.lock().unwrap();
+            pool.order.retain(|x| x != id);
+            pool.order.push_back(id.to_string());
+            loop {
+                let (mut standalone, mut expanded) = (0usize, 0usize);
+                for wid in &pool.order {
+                    let (is_standalone, is_expanded) = self.warm_class(wid);
+                    if is_standalone {
+                        standalone += 1;
+                    } else if is_expanded {
+                        expanded += 1;
+                    }
+                }
+                if standalone <= WARM_IDLE_CAP && expanded <= WARM_IDLE_SESSIONS_CAP {
+                    break;
+                }
+                let over_standalone = standalone > WARM_IDLE_CAP;
+                let idx = pool.order.iter().position(|wid| {
+                    let (is_standalone, is_expanded) = self.warm_class(wid);
+                    if over_standalone { is_standalone } else { is_expanded }
+                });
+                let Some(idx) = idx else { break };
+                if pool.order.len() <= 1 {
+                    break;
+                }
+                if let Some(old) = pool.order.remove(idx) {
+                    evicted.push(old);
+                }
+            }
+        }
         for old_id in evicted {
             if let Some(w) = self.get(&old_id)
                 && let Some(tx) = w.tx.lock().unwrap().as_ref()
@@ -3964,6 +4185,20 @@ impl Pool {
                 let _ = tx.send(Cmd::EvictIdle);
             }
         }
+    }
+
+    /// How a warm worker counts: standalone unique daemon (worktree) or shared/swarm session.
+    fn warm_class(&self, id: &str) -> (bool, bool) {
+        let Some(w) = self.get(id) else { return (false, true) };
+        let r = w.rec();
+        let worktree = r.worktree.as_ref().is_some_and(|t| !t.removed);
+        let active_swarm = r.swarm.as_deref().is_some_and(|sid| {
+            self.swarms
+                .get()
+                .and_then(|s| s.status(sid))
+                .is_some_and(|status| status == "running" || status == "paused")
+        });
+        if active_swarm || !worktree { (false, true) } else { (true, false) }
     }
 
     fn warm_remove(&self, id: &str) {
@@ -4228,6 +4463,17 @@ impl Pool {
         existing_wt: Option<Worktree>,
         inherited_comms: Option<InheritedComms>,
     ) -> Result<Arc<Worker>, String> {
+        let prep = self.prepare_summon(s, existing_wt, inherited_comms).await?;
+        let reg = self.register_summon(prep).await?;
+        self.launch_summon(reg).await
+    }
+
+    async fn prepare_summon(
+        &self,
+        s: Summon,
+        existing_wt: Option<Worktree>,
+        inherited_comms: Option<InheritedComms>,
+    ) -> Result<PreparedSummon, String> {
         let name = slug(&s.name);
         if let Some(m) = s.mode.as_deref().filter(|m| !crate::permissions::within(m, &self.mode)) {
             return Err(format!(
@@ -4300,8 +4546,17 @@ impl Pool {
                 } else {
                     return Err(format!("no shikigami \"{from_key}\" to hand off from"));
                 };
-                let summary = crate::tools::peek_log_last_assistant(&log_path).or(fallback_summary);
-                let (files, extra) = crate::tools::edited_files_from_log(&log_path, crate::tools::HANDOFF_FILES_MAX);
+                let (summary, files, extra) = {
+                    let (path, fallback) = (log_path.clone(), fallback_summary.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let summary = crate::tools::peek_log_last_assistant(&path).or(fallback);
+                        let (files, extra) =
+                            crate::tools::edited_files_from_log(&path, crate::tools::HANDOFF_FILES_MAX);
+                        (summary, files, extra)
+                    })
+                    .await
+                    .unwrap_or((fallback_summary, vec![], 0))
+                };
                 let block = crate::tools::format_handoff(&from_name, &from_id, summary.as_deref(), &files, extra);
                 format!("{block}\n\n---\n\n{}", s.task)
             }
@@ -4419,6 +4674,36 @@ impl Pool {
             owner_thread: s.owner_thread.clone(),
             ..Record::default()
         };
+        Ok(PreparedSummon {
+            rec,
+            task_prompt,
+            board_title,
+            ephemeral: s.ephemeral,
+            project: s.project.clone(),
+            link: s.link.clone(),
+            peer_ids,
+            replacing_peer_id,
+            created_new_wt,
+            tree,
+            swarm_member: s.swarm_member.clone(),
+        })
+    }
+
+    /// Adds a prepared summon to the pool, its swarm roster and the task board.
+    async fn register_summon(&self, prep: PreparedSummon) -> Result<RegisteredSummon, String> {
+        let PreparedSummon {
+            rec,
+            task_prompt,
+            board_title,
+            ephemeral,
+            project,
+            link,
+            peer_ids,
+            replacing_peer_id,
+            created_new_wt,
+            tree,
+            swarm_member,
+        } = prep;
         // Never started: no record and no newly created worktree stay behind.
         let undo = async |e: String| {
             if created_new_wt && let Some(wt) = &tree {
@@ -4433,7 +4718,7 @@ impl Pool {
         // A swarm member joins the roster before its session starts, so its first tools/list and system
         // prompt already carry the swarm tools and header. A late join (the session already started)
         // marks the tools stale so the next turn reconnects and re-fetches them.
-        if let (Some(mut member), Some(sid)) = (s.swarm_member.clone(), s.swarm.clone())
+        if let (Some(mut member), Some(sid)) = (swarm_member, rec.swarm.clone())
             && let Some(swarms) = self.swarms.get()
         {
             member.worker_id = w.id.clone();
@@ -4442,83 +4727,20 @@ impl Pool {
             }
             let started = w.rec().started;
             if let Err(e) = swarms.add_member(&sid, member) {
-                self.workers.lock().unwrap().retain(|x| x.id != w.id);
-                let _ = std::fs::remove_file(self.dir.join(format!("{}.jsonl", w.id)));
+                self.remove_worker(&w);
                 return undo(e).await;
             }
             if started {
                 w.tools_stale.store(true, Ordering::SeqCst);
             }
         }
-        // Record symmetric reverse links (or rewire them on rotate) under peer_lock before spawning.
-        let (touched_peers, newly_linked_peers) = {
-            let _guard = self.peer_lock.lock().unwrap();
-            let mut touched = false;
-            let mut newly_linked: Vec<Arc<Worker>> = vec![];
-            for peer_id in &peer_ids {
-                if let Some(peer) = self.get(peer_id) {
-                    let was_empty = peer.edit(|r| {
-                        let empty = r.can_message.is_empty();
-                        match replacing_peer_id.as_deref() {
-                            Some(old_id) => {
-                                rewire_peer_list(&mut r.can_message, old_id, &w.id);
-                                rewire_peer_turns(&mut r.peer_turns, old_id, &w.id);
-                            }
-                            None => {
-                                if !r.can_message.contains(&w.id) {
-                                    r.can_message.push(w.id.clone());
-                                }
-                            }
-                        }
-                        empty
-                    });
-                    touched = true;
-                    if was_empty && replacing_peer_id.is_none() {
-                        peer.tools_stale.store(true, Ordering::SeqCst);
-                        newly_linked.push(peer);
-                    }
-                }
-            }
-            (touched, newly_linked)
-        };
-        let rollback_peers = |clear_new: bool| {
-            let _guard = self.peer_lock.lock().unwrap();
-            for peer_id in &peer_ids {
-                if let Some(peer) = self.get(peer_id) {
-                    let now_empty = peer.edit(|r| {
-                        match replacing_peer_id.as_deref() {
-                            Some(old_id) => {
-                                rewire_peer_list(&mut r.can_message, &w.id, old_id);
-                                rewire_peer_turns(&mut r.peer_turns, &w.id, old_id);
-                            }
-                            None => {
-                                r.can_message.retain(|id| id != &w.id);
-                                r.peer_turns.remove(&w.id);
-                            }
-                        }
-                        r.can_message.is_empty()
-                    });
-                    if now_empty && replacing_peer_id.is_none() {
-                        peer.tools_stale.store(false, Ordering::SeqCst);
-                    }
-                }
-            }
-            if clear_new {
-                w.edit(|r| {
-                    r.can_message.clear();
-                    r.peer_turns.clear();
-                });
-            }
-        };
+        let (touched_peers, newly_linked_peers) = self.link_peers(&w, &peer_ids, replacing_peer_id.as_deref());
         if touched_peers {
             self.changed_workers();
         }
-        if !s.ephemeral
-            && let Err(e) = self.file(&w, &board_title, s.project.as_deref(), s.link.as_deref())
-        {
-            rollback_peers(false);
-            self.workers.lock().unwrap().retain(|x| x.id != w.id);
-            let _ = std::fs::remove_file(self.dir.join(format!("{}.jsonl", w.id)));
+        if !ephemeral && let Err(e) = self.file(&w, &board_title, project.as_deref(), link.as_deref()) {
+            self.rollback_peers(&w, &peer_ids, replacing_peer_id.as_deref(), false);
+            self.remove_worker(&w);
             if touched_peers {
                 self.changed_workers();
             }
@@ -4531,39 +4753,280 @@ impl Pool {
                 peer.evict_idle().await;
             }
         }
-        self.summoned(&w, &task_prompt);
-        if let Err(e) = w.send(&task_prompt, None, vec![]).await {
-            rollback_peers(true);
-            if touched_peers {
-                self.changed_workers();
-            }
-            // Remove a newly created worktree when initial launch fails so retries on the same branch are not blocked.
-            if created_new_wt && let Some(wt) = &tree {
-                w.close().await;
-                let _ = worktree::remove(wt, true).await;
-            }
-            // Its card is in the chat already: it shows as failed, not as starting for good.
-            // A swarm member gets no chat card; the swarm tool's add reports the failure to the coordinator.
-            self.plugins.forget(&w.name(), Some(&w.id));
-            w.set("failed", |r| {
-                r.summary = first_line(&e, 160);
-                if created_new_wt && let Some(wt) = &tree {
-                    r.worktree = Some(Worktree { removed: true, ..wt.clone() });
-                    r.cwd = wt.repo.clone();
-                } else if !created_new_wt {
-                    r.worktree = None;
+        Ok(RegisteredSummon { w, task_prompt, peer_ids, replacing_peer_id, created_new_wt, tree, touched_peers })
+    }
+
+    /// Registers retroactive/rotate peer links and returns whether any peer changed and which became newly linked.
+    fn link_peers(
+        &self,
+        w: &Arc<Worker>,
+        peer_ids: &[String],
+        replacing_peer_id: Option<&str>,
+    ) -> (bool, Vec<Arc<Worker>>) {
+        let _guard = self.peer_lock.lock().unwrap();
+        let mut touched = false;
+        let mut newly_linked: Vec<Arc<Worker>> = vec![];
+        for peer_id in peer_ids {
+            if let Some(peer) = self.get(peer_id) {
+                let was_empty = peer.edit(|r| {
+                    let empty = r.can_message.is_empty();
+                    match replacing_peer_id {
+                        Some(old_id) => {
+                            rewire_peer_list(&mut r.can_message, old_id, &w.id);
+                            rewire_peer_turns(&mut r.peer_turns, old_id, &w.id);
+                        }
+                        None => {
+                            if !r.can_message.contains(&w.id) {
+                                r.can_message.push(w.id.clone());
+                            }
+                        }
+                    }
+                    empty
+                });
+                touched = true;
+                if was_empty && replacing_peer_id.is_none() {
+                    peer.tools_stale.store(true, Ordering::SeqCst);
+                    newly_linked.push(peer);
                 }
-            });
-            if w.rec().swarm.is_none() {
-                let owner = w.rec().owner_thread.clone();
-                let _ = self
-                    .events_for(owner.as_deref())
-                    .add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
-                    "text": chars(&e, 4000)}));
             }
-            return Err(e);
         }
-        Ok(w)
+        (touched, newly_linked)
+    }
+
+    fn rollback_peers(&self, w: &Arc<Worker>, peer_ids: &[String], replacing_peer_id: Option<&str>, clear_new: bool) {
+        let _guard = self.peer_lock.lock().unwrap();
+        for peer_id in peer_ids {
+            if let Some(peer) = self.get(peer_id) {
+                let now_empty = peer.edit(|r| {
+                    match replacing_peer_id {
+                        Some(old_id) => {
+                            rewire_peer_list(&mut r.can_message, &w.id, old_id);
+                            rewire_peer_turns(&mut r.peer_turns, &w.id, old_id);
+                        }
+                        None => {
+                            r.can_message.retain(|id| id != &w.id);
+                            r.peer_turns.remove(&w.id);
+                        }
+                    }
+                    r.can_message.is_empty()
+                });
+                if now_empty && replacing_peer_id.is_none() {
+                    peer.tools_stale.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        if clear_new {
+            w.edit(|r| {
+                r.can_message.clear();
+                r.peer_turns.clear();
+            });
+        }
+    }
+
+    fn remove_worker(&self, w: &Worker) {
+        self.workers.lock().unwrap().retain(|x| x.id != w.id);
+        let _ = std::fs::remove_file(self.dir.join(format!("{}.jsonl", w.id)));
+    }
+
+    /// Starts the first turn; quick failures return Err, slow handshakes continue in the background.
+    async fn launch_summon(&self, reg: RegisteredSummon) -> Result<Arc<Worker>, String> {
+        let RegisteredSummon { w, task_prompt, peer_ids, replacing_peer_id, created_new_wt, tree, touched_peers } = reg;
+        self.summoned(&w, &task_prompt);
+        let me = self.me.upgrade().expect("the pool outlives its workers");
+        let w2 = w.clone();
+        let prompt = task_prompt.clone();
+        let mut handle = tokio::spawn(async move { w2.send(&prompt, None, vec![]).await });
+        match tokio::time::timeout(LAUNCH_WAIT, &mut handle).await {
+            Ok(Ok(Ok(()))) => Ok(w),
+            Ok(Ok(Err(e))) => {
+                let ctx = FailCtx { peer_ids, replacing_peer_id, created_new_wt, tree, touched_peers };
+                me.fail_summon_launch(&w, e.clone(), ctx).await;
+                Err(e)
+            }
+            Ok(Err(e)) => {
+                let e = format!("its launch task failed: {e}");
+                let ctx = FailCtx { peer_ids, replacing_peer_id, created_new_wt, tree, touched_peers };
+                me.fail_summon_launch(&w, e.clone(), ctx).await;
+                Err(e)
+            }
+            Err(_) => {
+                let ctx = FailCtx { peer_ids, replacing_peer_id, created_new_wt, tree, touched_peers };
+                let pool = me.clone();
+                let w3 = w.clone();
+                tokio::spawn(async move {
+                    if let Ok(Err(e)) = handle.await {
+                        pool.fail_summon_launch(&w3, e, ctx).await;
+                    }
+                });
+                Ok(w)
+            }
+        }
+    }
+
+    async fn fail_summon_launch(&self, w: &Arc<Worker>, e: String, ctx: FailCtx) {
+        self.rollback_peers(w, &ctx.peer_ids, ctx.replacing_peer_id.as_deref(), true);
+        if ctx.touched_peers {
+            self.changed_workers();
+        }
+        // Remove a newly created worktree when initial launch fails so retries on the same branch are not blocked.
+        if ctx.created_new_wt
+            && let Some(wt) = &ctx.tree
+        {
+            w.close().await;
+            let _ = worktree::remove(wt, true).await;
+        }
+        // Its card is in the chat already: it shows as failed, not as starting for good.
+        // A swarm member gets no chat card; the swarm tool's add reports the failure to the coordinator.
+        self.plugins.forget(&w.name(), Some(&w.id));
+        w.set("failed", |r| {
+            r.summary = first_line(&e, 160);
+            if ctx.created_new_wt
+                && let Some(wt) = &ctx.tree
+            {
+                r.worktree = Some(Worktree { removed: true, ..wt.clone() });
+                r.cwd = wt.repo.clone();
+            } else if !ctx.created_new_wt {
+                r.worktree = None;
+            }
+        });
+        if w.rec().swarm.is_none() {
+            let owner = w.rec().owner_thread.clone();
+            let _ = self
+                .events_for(owner.as_deref())
+                .add(json!({"type": "worker", "worker": w.id, "name": w.name(), "event": "failed",
+                "text": chars(&e, 4000)}));
+        }
+    }
+
+    /// Pre-registers all swarm members (one swarm and worker save), then launches them with bounded concurrency.
+    pub async fn summon_swarm_batch(&self, summons: Vec<Summon>) -> Vec<Result<Arc<Worker>, String>> {
+        use futures_util::stream::{self, StreamExt};
+        let n = summons.len();
+        let names: Vec<String> = summons.iter().map(|s| slug(&s.name)).collect();
+        let batch_error = |failed: usize, err: String| -> Vec<Result<Arc<Worker>, String>> {
+            (0..n)
+                .map(|i| {
+                    if i == failed {
+                        Err(err.clone())
+                    } else {
+                        Err(format!("not launched because {} failed", names[failed]))
+                    }
+                })
+                .collect()
+        };
+        let mut preps: Vec<PreparedSummon> = Vec::with_capacity(n);
+        for (i, s) in summons.into_iter().enumerate() {
+            match self.prepare_summon(s, None, None).await {
+                Ok(p) => preps.push(p),
+                Err(e) => {
+                    for p in &preps {
+                        if p.created_new_wt
+                            && let Some(wt) = &p.tree
+                        {
+                            let _ = worktree::remove(wt, true).await;
+                        }
+                    }
+                    return batch_error(i, e);
+                }
+            }
+        }
+        let mut slots: Vec<Option<PreparedSummon>> = preps.into_iter().map(Some).collect();
+        let mut ws: Vec<Option<Arc<Worker>>> = (0..n).map(|_| None).collect();
+        for i in 0..n {
+            let prep = slots[i].as_ref().expect("prepared");
+            match self.add_worker(prep.rec.clone()) {
+                Ok(w) => ws[i] = Some(w),
+                Err(e) => {
+                    for slot in ws.iter_mut().take(i) {
+                        if let Some(w) = slot.take() {
+                            self.remove_worker(&w);
+                        }
+                    }
+                    for p in slots.iter_mut().filter_map(Option::take) {
+                        if p.created_new_wt
+                            && let Some(wt) = &p.tree
+                        {
+                            let _ = worktree::remove(wt, true).await;
+                        }
+                    }
+                    return batch_error(i, e);
+                }
+            }
+        }
+        let mut members_by_swarm: BTreeMap<String, Vec<(usize, crate::swarm::SwarmMember)>> = BTreeMap::new();
+        for i in 0..n {
+            let prep = slots[i].as_ref().expect("prepared");
+            if let (Some(mut member), Some(sid)) = (prep.swarm_member.clone(), prep.rec.swarm.clone()) {
+                let w = ws[i].as_ref().expect("worker");
+                member.worker_id = w.id.clone();
+                if member.name.is_empty() {
+                    member.name = w.name();
+                }
+                members_by_swarm.entry(sid).or_default().push((i, member));
+            }
+        }
+        for (sid, members) in members_by_swarm {
+            let Some(swarms) = self.swarms.get() else { continue };
+            let idx = members.first().map_or(0, |(i, _)| *i);
+            if let Err(e) = swarms.add_members(&sid, members.into_iter().map(|(_, m)| m)) {
+                for w in ws.iter_mut().filter_map(Option::take) {
+                    self.remove_worker(&w);
+                }
+                for p in slots.iter_mut().filter_map(Option::take) {
+                    if p.created_new_wt
+                        && let Some(wt) = &p.tree
+                    {
+                        let _ = worktree::remove(wt, true).await;
+                    }
+                }
+                return batch_error(idx, e);
+            }
+        }
+        let mut regs: Vec<RegisteredSummon> = Vec::with_capacity(n);
+        for i in 0..n {
+            let prep = slots[i].take().expect("prepared");
+            let w = ws[i].as_ref().expect("worker").clone();
+            let (touched, newly_linked) = self.link_peers(&w, &prep.peer_ids, prep.replacing_peer_id.as_deref());
+            if let Err(e) = if prep.ephemeral {
+                Ok(())
+            } else {
+                self.file(&w, &prep.board_title, prep.project.as_deref(), prep.link.as_deref())
+            } {
+                self.rollback_peers(&w, &prep.peer_ids, prep.replacing_peer_id.as_deref(), false);
+                for w in ws.iter_mut().filter_map(Option::take) {
+                    self.remove_worker(&w);
+                }
+                return batch_error(i, e);
+            }
+            if let (Some(sid), Some(swarms)) = (prep.rec.swarm.as_deref(), self.swarms.get())
+                && let Some(title) = swarms.title(sid)
+            {
+                self.board.lock().unwrap().tag_current(&w.id, sid, &title);
+            }
+            for peer in &newly_linked {
+                self.warm_remove(&peer.id);
+                if !ACTIVE.contains(&peer.state().as_str()) {
+                    peer.evict_idle().await;
+                }
+            }
+            regs.push(RegisteredSummon {
+                w,
+                task_prompt: prep.task_prompt,
+                peer_ids: prep.peer_ids,
+                replacing_peer_id: prep.replacing_peer_id,
+                created_new_wt: prep.created_new_wt,
+                tree: prep.tree,
+                touched_peers: touched,
+            });
+        }
+        self.changed_workers();
+        let mut results: Vec<(usize, Result<Arc<Worker>, String>)> = stream::iter(regs.into_iter().enumerate())
+            .map(|(i, reg)| async move { (i, self.launch_summon(reg).await) })
+            .buffer_unordered(6)
+            .collect()
+            .await;
+        results.sort_by_key(|(i, _)| *i);
+        results.into_iter().map(|(_, r)| r).collect()
     }
 
     /// Its card in the conversation: how it starts out. A swarm member gets none: the swarm's row shows it.
@@ -4585,6 +5048,12 @@ impl Pool {
         let w = Worker::new(rec, log, self.me.clone());
         self.workers.lock().unwrap().push(w.clone());
         Ok(w)
+    }
+
+    /// Test-only helper to register a record without starting an agent session.
+    #[cfg(test)]
+    pub(crate) fn add_record_for_test(&self, rec: Record) -> Arc<Worker> {
+        self.add_worker(rec).expect("test worker record")
     }
 
     /// The command that resumes a session in a terminal, as the plugins run it (the queue's wrapper).
@@ -5008,6 +5477,21 @@ pub(crate) fn retitle(path: &std::path::Path, session_id: &str, title: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_pool(records: Value) -> (std::path::PathBuf, Arc<Pool>, Arc<EventLog>) {
+        let dir = std::env::temp_dir().join(format!("seimei-workers-unit-{}", uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("workers.json"), records.to_string()).unwrap();
+        let events = Arc::new(EventLog::open(&dir.join("events.jsonl")).unwrap());
+        let board = Arc::new(Mutex::new(Board::open(&dir.join("tasks.json"), None)));
+        let usage = Arc::new(Usage::new(&dir, None));
+        let approvals = Arc::new(Approvals::new(events.clone()));
+        let audit = Arc::new(Audit::new(&dir));
+        let plugins = Arc::new(Plugins::load(&toml::Table::new(), &dir, &[]));
+        let parts = Parts { events: events.clone(), board, usage, approvals, audit, terminal: "xterm".into(), plugins };
+        let pool = Pool::new(&dir, "default", "test", parts).unwrap();
+        (dir, pool, events)
+    }
 
     #[test]
     fn a_released_session_is_retitled_in_its_transcript() {
@@ -5532,7 +6016,8 @@ mod tests {
 
         let w1 = pool.get("w1").unwrap();
         let s1 = w1.spec().unwrap();
-        assert!(s1.env.iter().any(|(k, v)| k == "SEIMEI_WORKER" && v == "1"), "{:?}", s1.env);
+        let hooks = Path::new(&expand("~/.gemini/antigravity-cli/hooks.json")).is_file();
+        assert_eq!(s1.env.iter().any(|(k, v)| k == "SEIMEI_WORKER" && v == "1"), hooks, "{:?}", s1.env);
         let prompt = w1.prompt();
         assert!(prompt.contains("preconditions, invariants, and out-of-distribution bounds"), "{prompt}");
         assert!(prompt.contains("adversarial mutant or null-sanity checks"), "{prompt}");
@@ -6472,5 +6957,136 @@ mod tests {
         assert!(text.contains("Events:\n"), "{text}");
         assert!(text.contains("- Swarm \"audit\" (sw1): ux-1 posted: slice 1."), "{text}");
         assert!(text.contains("- Swarm \"audit\" (sw1): ux-2 posted: slice 2."), "{text}");
+    }
+
+    #[test]
+    fn brief_of_skips_claude_transcript_for_acp_workers() {
+        let dir = std::env::temp_dir().join(format!("seimei-brief-{}", uuid4()));
+        std::fs::create_dir_all(dir.join("proj")).unwrap();
+        let rec = Record {
+            id: "w1".into(),
+            name: "acp".into(),
+            cwd: dir.join("proj").display().to_string(),
+            harness: Some("acp:fake".into()),
+            started: true,
+            session_id: "not-a-claude-session".into(),
+            last_context: Some(37),
+            ..Record::default()
+        };
+        let b = brief_of(&rec);
+        assert_eq!(b["context"], json!(37));
+        assert!(b["effort_now"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_ended_records_prune_bloated_task_and_result() {
+        let at = now();
+        let mut rec = Record {
+            id: "old".into(),
+            state: "done".into(),
+            updated: at - RECENT - 60.0,
+            task: "t".repeat(2000),
+            result: "r".repeat(2000),
+            summary: "kept summary".into(),
+            ..Record::default()
+        };
+        prune_record(&mut rec, at);
+        assert_eq!(rec.summary, "kept summary");
+        assert_eq!(rec.task.chars().count(), ARCHIVE_FIELD_KEEP);
+        assert_eq!(rec.result.chars().count(), ARCHIVE_FIELD_KEEP);
+        let recent = Record {
+            id: "new".into(),
+            state: "done".into(),
+            updated: at,
+            task: "t".repeat(2000),
+            result: "r".repeat(2000),
+            ..Record::default()
+        };
+        let mut recent = recent;
+        prune_record(&mut recent, at);
+        assert_eq!(recent.task.chars().count(), 2000);
+        let mut running = Record {
+            id: "run".into(),
+            state: "running".into(),
+            updated: at - RECENT * 2.0,
+            task: "t".repeat(2000),
+            ..Record::default()
+        };
+        prune_record(&mut running, at);
+        assert_eq!(running.task.chars().count(), 2000);
+    }
+
+    #[test]
+    fn warm_pool_caps_worktree_processes_but_allows_shared_and_swarm_sessions() {
+        let records: Vec<Value> = (0..6)
+            .map(|i| {
+                json!({
+                    "id": format!("w{i}"),
+                    "name": format!("w{i}"),
+                    "state": "done",
+                    "cwd": format!("/tmp/w{i}"),
+                    "worktree": {"path": format!("/tmp/wt{i}"), "repo": "/tmp/repo", "branch": "b", "removed": false},
+                    "created": now(),
+                    "updated": now(),
+                })
+            })
+            .collect();
+        let (dir, pool, _events) = test_pool(Value::Array(records));
+        for i in 0..6 {
+            pool.warm_register(&format!("w{i}"));
+        }
+        assert_eq!(pool.warm_idle.lock().unwrap().order.len(), WARM_IDLE_CAP);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Shared daemon sessions (no worktree) keep up to 24 entries.
+        let records: Vec<Value> = (0..28)
+            .map(|i| {
+                json!({
+                    "id": format!("s{i}"),
+                    "name": format!("s{i}"),
+                    "state": "done",
+                    "cwd": "/tmp/shared",
+                    "created": now(),
+                    "updated": now(),
+                })
+            })
+            .collect();
+        let (dir, pool, _events) = test_pool(Value::Array(records));
+        for i in 0..28 {
+            pool.warm_register(&format!("s{i}"));
+        }
+        assert_eq!(pool.warm_idle.lock().unwrap().order.len(), WARM_IDLE_SESSIONS_CAP);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Worktree members of a running swarm share the 24-session allowance.
+        let records: Vec<Value> = (0..6)
+            .map(|i| {
+                json!({
+                    "id": format!("m{i}"),
+                    "name": format!("m{i}"),
+                    "state": "done",
+                    "cwd": format!("/tmp/wt{i}"),
+                    "swarm": "sw1",
+                    "worktree": {"path": format!("/tmp/wt{i}"), "repo": "/tmp/repo", "branch": "b", "removed": false},
+                    "created": now(),
+                    "updated": now(),
+                })
+            })
+            .collect();
+        let (dir, pool, events) = test_pool(Value::Array(records));
+        let swarm = json!([{
+            "id": "sw1", "title": "demo", "goal": "g", "cwd": "/tmp", "status": "running",
+            "max_hops": 24, "created_at": now(), "updated_at": now()
+        }]);
+        std::fs::write(dir.join("swarms.json"), swarm.to_string()).unwrap();
+        let swarms = crate::swarm::Swarms::open(&dir.join("swarms.json"), events);
+        swarms.set_pool(&pool);
+        let _ = pool.swarms.set(swarms.clone());
+        for i in 0..6 {
+            pool.warm_register(&format!("m{i}"));
+        }
+        assert_eq!(pool.warm_idle.lock().unwrap().order.len(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
