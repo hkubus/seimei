@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use auto_launch::AutoLaunchBuilder;
 use seimei_client::util;
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{broadcast, watch};
 #[cfg(not(target_os = "linux"))]
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 #[cfg(not(target_os = "linux"))]
@@ -49,8 +49,7 @@ pub struct GpuiHost {
     brand: Mutex<String>,
     presence_tx: watch::Sender<PresenceState>,
     events_tx: broadcast::Sender<HostEvent>,
-    shutdown_flag: AtomicBool,
-    shutdown_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl GpuiHost {
@@ -76,13 +75,8 @@ impl GpuiHost {
     pub fn new_isolated() -> Arc<Self> {
         let (presence_tx, _) = watch::channel(PresenceState::default());
         let (events_tx, _) = broadcast::channel(64);
-        Arc::new(GpuiHost {
-            brand: Mutex::new(util::DEFAULT_BRAND.into()),
-            presence_tx,
-            events_tx,
-            shutdown_flag: AtomicBool::new(false),
-            shutdown_notify: Arc::new(Notify::new()),
-        })
+        let (shutdown_tx, _) = watch::channel(false);
+        Arc::new(GpuiHost { brand: Mutex::new(util::DEFAULT_BRAND.into()), presence_tx, events_tx, shutdown_tx })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<HostEvent> {
@@ -98,12 +92,12 @@ impl GpuiHost {
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        self.shutdown_flag.load(Ordering::SeqCst)
+        *self.shutdown_tx.borrow()
     }
 
     /// Wakes long-lived tray loops when the application is shutting down.
-    pub fn shutdown_signal(&self) -> Arc<Notify> {
-        self.shutdown_notify.clone()
+    pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     pub fn brand(&self) -> String {
@@ -173,8 +167,7 @@ impl GpuiHost {
     /// Marks the process as shutting down so tray and hotkey loops stop.
     /// Idempotent so calling from both `on_app_quit` and `SeimeiApp::drop` is always safe.
     pub fn shutdown(&self) {
-        self.shutdown_flag.store(true, Ordering::SeqCst);
-        self.shutdown_notify.notify_waiters();
+        self.shutdown_tx.send_replace(true);
     }
 }
 
@@ -454,7 +447,7 @@ pub fn start_tray(host: Arc<GpuiHost>, rt: Arc<crate::runtime::AppRuntime>, cx: 
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
             let _ = menu_tx.send(event.id().as_ref().to_string());
         })));
-        cx.spawn(async move |cx| {
+        cx.spawn(async move |_cx| {
             let mut handles = match build_tray_handles(&host) {
                 Ok(h) => h,
                 Err(e) => {
@@ -464,13 +457,17 @@ pub fn start_tray(host: Arc<GpuiHost>, rt: Arc<crate::runtime::AppRuntime>, cx: 
             };
             refresh_tray_indicator(&mut handles, &host);
             let mut host_events = host.subscribe();
-            let shutdown = host.shutdown_signal();
+            let mut shutdown = host.shutdown_signal();
             loop {
-                if host.is_shutting_down() {
+                if host.is_shutting_down() || *shutdown.borrow() {
                     break;
                 }
                 tokio::select! {
-                    _ = shutdown.notified() => break,
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
                     Some(id) = menu_rx.recv() => match id.as_str() {
                         "open" => host.request_show(),
                         "login" => {
@@ -594,5 +591,16 @@ mod tests {
         host.shutdown();
         host.shutdown();
         assert!(host.is_shutting_down());
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_does_not_lose_wakeup_before_wait() {
+        let host = GpuiHost::new_isolated();
+        let mut signal = host.shutdown_signal();
+        host.shutdown();
+        assert!(*signal.borrow());
+        let changed = tokio::time::timeout(Duration::from_millis(200), signal.changed()).await;
+        assert!(changed.is_ok(), "shutdown before wait must not lose the wakeup");
+        assert!(*signal.borrow());
     }
 }

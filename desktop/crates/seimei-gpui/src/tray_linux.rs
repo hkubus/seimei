@@ -419,14 +419,18 @@ pub fn start(host: Arc<GpuiHost>, rt: Arc<AppRuntime>) {
         let mut last_brand = host.brand();
         let mut last_autostart = host.autostart();
         let mut host_events = host.subscribe();
-        let shutdown = host.shutdown_signal();
+        let mut shutdown = host.shutdown_signal();
 
         loop {
-            if host.is_shutting_down() {
+            if host.is_shutting_down() || *shutdown.borrow() {
                 break;
             }
             tokio::select! {
-                _ = shutdown.notified() => break,
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
                 ev = host_events.recv() => {
                     match ev {
                         Ok(HostEvent::BrandChanged { .. }) | Ok(HostEvent::AutostartChanged { .. }) => {}

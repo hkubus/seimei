@@ -2420,7 +2420,7 @@ pub fn render_detail_page_responsive(
                     let mut cache = v.borrow_mut();
                     for ((slot_idx, key, _, _), b) in rendered_slots.iter().zip(bounds.iter()) {
                         let measured = f32::from(b.size.height);
-                        delta_any += cache.record_measured(*slot_idx, key, measured);
+                        delta_any += cache.record_measured(*slot_idx, key, measured).abs();
                     }
                 });
                 if is_detail_virtualized && delta_any.abs() > 0.5 {

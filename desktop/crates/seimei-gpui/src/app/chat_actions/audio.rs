@@ -436,15 +436,13 @@ pub fn start_inline_audio(event_id: u64, bytes: Vec<u8>, ext: Option<&str>) -> R
     let frame_pos = Arc::new(AtomicUsize::new(0));
     let playing = Arc::new(AtomicBool::new(true));
     let stop = AudioSignal::new();
-    let finished = AudioSignal::new();
 
     let t_cb = track.clone();
     let pos_cb = frame_pos.clone();
     let play_cb = playing.clone();
     let stop_thread = stop.clone();
     let player_stop = stop.clone();
-    let finish_cb = finished.clone();
-    let finish_thread = finished.clone();
+    let finish_cb = stop.clone();
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
@@ -512,7 +510,7 @@ pub fn start_inline_audio(event_id: u64, bytes: Vec<u8>, ext: Option<&str>) -> R
             let _ = ready_tx.send(Ok(()));
             stop_thread.wait_stopped();
             drop(stream);
-            if finish_thread.is_finished()
+            if stop_thread.is_finished()
                 && !stop_thread.is_stopped()
                 && let Ok(mut guard) = ACTIVE_PLAYER.get_or_init(Default::default).lock()
                 && guard.as_ref().is_some_and(|p| p.event_id == event_id && Arc::ptr_eq(&p.stop, &player_stop))
@@ -1354,4 +1352,27 @@ fn spawn_phrase_post(
         };
         let _ = tx.send((seq, res));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_signal_finish_wakes_wait_stopped() {
+        let signal = AudioSignal::new();
+        let waiter = signal.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            waiter.wait_stopped();
+            (waiter.is_finished(), waiter.is_stopped())
+        });
+        started_rx.recv().expect("waiter started");
+        std::thread::sleep(Duration::from_millis(10));
+        signal.finish();
+        let (finished, stopped) = handle.join().expect("waiter thread joins");
+        assert!(finished, "finish() must set the finished state");
+        assert!(!stopped, "natural completion must not mark the signal stopped");
+    }
 }

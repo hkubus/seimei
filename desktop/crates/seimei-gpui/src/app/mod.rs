@@ -86,6 +86,16 @@ impl SseNotifyGate {
             false
         }
     }
+
+    fn take_pending(&mut self) -> bool {
+        if self.dirty {
+            self.dirty = false;
+            self.due = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 type MetaPrefetchTuple = (
@@ -1470,7 +1480,15 @@ impl SeimeiApp {
                             break;
                         }
                     }
-                    Some(None) => break,
+                    Some(None) => {
+                        let _ = weak.update(cx, |app, cx| {
+                            if app.auth_gen == auth_gen_at_start && gate.take_pending() {
+                                cx.notify();
+                            }
+                            true
+                        });
+                        break;
+                    }
                     Some(Some(first)) => {
                         let mut batch = vec![first];
                         while let Ok(more) = rx.try_recv() {
@@ -2676,6 +2694,11 @@ mod tests {
         gate.mark_dirty(t1, window);
         assert!(!gate.take_if_due(t1));
         assert!(gate.take_if_due(t1 + window));
+
+        let mut pending = SseNotifyGate::default();
+        pending.mark_dirty(t0, window);
+        assert!(pending.take_pending());
+        assert!(!pending.take_pending());
     }
 
     #[test]
